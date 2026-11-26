@@ -34,11 +34,12 @@ def main():
             if dep["kind"] != "dev" and name in packages and name not in required:
                 required.add(name)
                 pending.append(name)
-    # Package publishable members together so Cargo can resolve their in-flight versions.
-    command = ["cargo", "package", "--locked", "--no-verify"]
+    # Stage the same publishable set as cargo publish --workspace. cargo package
+    # --workspace also tries to normalize path-only, workspace-private crates.
+    stage = ["cargo", "package", "--locked", "--no-verify"]
     for name in sorted(packages):
-        command.extend(["--package", name])
-    subprocess.run(command, check=True)
+        stage.extend(["-p", name])
+    subprocess.run(stage, check=True)
     archives = Path(metadata["target_directory"]) / "package"
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
