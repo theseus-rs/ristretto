@@ -65,6 +65,9 @@ pub(crate) fn try_invoke(
     else {
         return Ok(None);
     };
+    if resolution.call_site_type.is_some() {
+        return Ok(None);
+    }
     let receiver_count = usize::from(kind != InvokeKind::Static);
     let (class, method, intrinsic) = if kind == InvokeKind::Static {
         if !resolution.declaring_class.is_initialized()? {
