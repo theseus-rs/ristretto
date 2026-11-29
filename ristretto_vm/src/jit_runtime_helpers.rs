@@ -1334,6 +1334,10 @@ where
 /// a pending exception (and untrusted bytecode cannot trigger a host-process abort by
 /// forcing an internal conversion failure).
 fn store_pending_error(ctx: &RuntimeContext, error: crate::Error) {
+    if matches!(error, crate::Error::Exit(_)) {
+        ctx.set_pending_exception(ctx.sentinel_throwable);
+        return;
+    }
     let bci = ctx.current_bci.load(Ordering::Relaxed);
     set_top_frame_pc(ctx, bci);
     let thread = thread_from_ctx(ctx);
@@ -1416,7 +1420,9 @@ fn resolve_class_ref_no_init(ctx: &RuntimeContext, cp_index: u16) -> Result<Arc<
     let constant_pool = class.constant_pool();
     let class_name = constant_pool.try_get_class(cp_index)?;
     let thread = thread_from_ctx(ctx);
-    match run_async(async { thread.load_referenced_class(&ctx.class, class_name).await }) {
+    match run_async(async {
+        crate::instruction::resolve_symbolic_class(thread, &ctx.class, class_name).await
+    }) {
         Ok(resolved) => Ok(entry.get_or_init(|| resolved).clone()),
         Err(error) => {
             let cached = CachedResolutionError::from_error(&error);
@@ -1461,9 +1467,7 @@ fn resolve_field_ref(ctx: &RuntimeContext, cp_index: u16) -> Result<Arc<Resolved
             Arc::from(constant_pool.try_get_utf8(*descriptor_index)?.to_string());
         let thread = thread_from_ctx(ctx);
         let field_class = run_async(async {
-            thread
-                .load_referenced_class(&ctx.class, field_class_name)
-                .await
+            crate::instruction::resolve_symbolic_class(thread, &ctx.class, field_class_name).await
         })?;
         Ok(Arc::new(ResolvedField {
             field_class,
@@ -2586,6 +2590,14 @@ extern "C" fn jit_exception_matches(context: *const u8, cp_class_index: i32) -> 
         };
         let pending = ctx.pending_exception();
         if pending == 0 {
+            return 0;
+        }
+        if thread_from_ctx(ctx)
+            .vm()
+            .ok()
+            .and_then(|vm| vm.exit_code())
+            .is_some()
+        {
             return 0;
         }
         match jit_exception_matches_impl(ctx, pending, cp_class_index) {

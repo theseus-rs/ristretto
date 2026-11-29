@@ -1682,6 +1682,9 @@ impl Frame {
         stack: &mut OperandStack,
         error: crate::Error,
     ) -> Result<()> {
+        if matches!(error, crate::Error::Exit(_)) {
+            return Err(error);
+        }
         let throwable = if let crate::Error::Throwable(throwable) = error {
             throwable
         } else {

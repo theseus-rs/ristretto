@@ -1015,6 +1015,14 @@ impl VM {
         &self.call_site_cache
     }
 
+    /// Return the VM's recorded exit status if `Shutdown.halt0` has been invoked.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        ristretto_types::VmExitState::for_vm(self)
+            .ok()
+            .and_then(|state| state.exit_code())
+    }
+
     /// Wait for all non-daemon threads to complete.
     ///
     /// This method should be called after the main method returns to ensure all spawned threads
@@ -1026,9 +1034,12 @@ impl VM {
     /// if waiting for threads fails
     #[cfg(not(target_family = "wasm"))]
     pub async fn wait_for_non_daemon_threads(&self) -> Result<()> {
-        // Poll until all spawned non-daemon threads have completed
+        // Poll until all spawned non-daemon threads have completed (or the VM halts)
         // We check for threads other than the primordial thread (id=1) and skip daemon threads
         loop {
+            if self.exit_code().is_some() {
+                break;
+            }
             // Collect join handles from non-daemon threads
             let mut handles_to_await = Vec::new();
 
@@ -1072,21 +1083,44 @@ impl VM {
             }
         }
 
-        // Abort all remaining daemon threads; they shouldn't prevent VM exit
-        let mut daemon_handles = Vec::new();
+        // JVMS §5.7: On normal termination (last non-daemon thread exited without halt),
+        // run registered shutdown hooks via java.lang.Shutdown.shutdown().
+        if self.exit_code().is_none() {
+            let class_loader = self.class_loader.read().await.clone();
+            if class_loader
+                .find_loaded(ristretto_classfile::JavaStr::try_from_str(
+                    "java/lang/Shutdown",
+                )?)
+                .await
+                .is_some()
+            {
+                let thread = self.primordial_thread().await?;
+                match thread
+                    .invoke("java/lang/Shutdown", "shutdown()V", &[] as &[Value])
+                    .await
+                {
+                    Ok(_) | Err(crate::Error::Exit(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        // Abort all remaining threads (daemon threads, or any threads left after halt)
+        let halted = self.exit_code().is_some();
+        let mut remaining_handles = Vec::new();
         {
             let mut handles = self.thread_handles.write().await;
             for (id, handle) in handles.iter_mut() {
-                if handle.daemon
+                if (handle.daemon || halted)
                     && let Some(join_handle) = handle.join_handle.take()
                 {
                     join_handle.abort();
-                    daemon_handles.push((*id, join_handle));
+                    remaining_handles.push((*id, join_handle));
                 }
             }
         }
         // Wait for aborted tasks to finish
-        for (_id, join_handle) in daemon_handles {
+        for (_id, join_handle) in remaining_handles {
             let _ = join_handle.await; // This will return Err(JoinError::Cancelled) which is expected
         }
 
@@ -1377,7 +1411,9 @@ mod tests {
                 Instruction::Invokespecial(super_constructor),
             ];
             code.extend(constructor_body);
-            code.push(Instruction::Return);
+            if !matches!(code.last(), Some(Instruction::Athrow | Instruction::Return)) {
+                code.push(Instruction::Return);
+            }
             methods.push(ristretto_classfile::Method {
                 access_flags: flags,
                 name_index: constant_pool.add_utf8(CONSTRUCTOR_NAME)?,

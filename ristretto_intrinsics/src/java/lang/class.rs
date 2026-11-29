@@ -1202,6 +1202,9 @@ pub async fn get_nest_host_0<T: Thread + 'static>(
     if let Some(host) = class.dynamic_nest_host() {
         return Ok(Some(host.to_object(&thread).await?));
     }
+    if class.is_hidden() {
+        return Ok(Some(object));
+    }
     let class_file = class.class_file();
     for attribute in &class_file.attributes {
         if let Attribute::NestHost {

@@ -273,8 +273,9 @@ impl ClassLoader {
     /// # Errors
     /// Returns a loading constraint violation if resolution would conflict with an earlier lookup.
     pub fn record_initiated(&self, class: &Arc<Class>) -> Result<()> {
-        // Descriptor constraints name the innermost reference component of an array.
-        if class.is_array() || class.is_primitive() {
+        // Descriptor constraints name the innermost reference component of an array,
+        // and hidden classes cannot be named in descriptors or participate in constraints.
+        if class.is_array() || class.is_primitive() || class.is_hidden() {
             return Ok(());
         }
         self.bindings.record(class)
@@ -1196,5 +1197,21 @@ mod tests {
         );
         assert_eq!(ClassLoader::package_from_class_name("MyClass"), "");
         assert_eq!(ClassLoader::package_from_class_name("a/b/c/D"), "a/b/c");
+    }
+
+    #[test]
+    fn test_record_initiated_ignores_hidden_classes() -> Result<()> {
+        let mut pool = ConstantPool::new();
+        let this_class = pool.add_class("HiddenTarget")?;
+        let class_file = ClassFile {
+            constant_pool: pool,
+            this_class,
+            ..Default::default()
+        };
+        let loader = ClassLoader::new("test", ClassPath::from(&["."]));
+        let hidden = Class::from_hidden(Some(Arc::downgrade(&loader)), class_file, 1)?;
+        loader.record_initiated(&hidden)?;
+        assert!(loader.bindings.is_empty());
+        Ok(())
     }
 }

@@ -261,8 +261,13 @@ pub fn get_security_manager<T: Thread + 'static>(
 #[intrinsic_method("java/lang/System.identityHashCode(Ljava/lang/Object;)I", Any)]
 pub fn identity_hash_code<T: Thread + 'static>(
     thread: Arc<T>,
-    parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop()?;
+    if value.is_null() {
+        return Ok(Some(Value::Int(0)));
+    }
+    parameters.push(value);
     hash_code(thread, parameters)
 }
 

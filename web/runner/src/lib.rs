@@ -283,6 +283,19 @@ async fn report_vm_error(
     vm: &VM,
     error: ristretto_vm::Error,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let ristretto_vm::Error::Exit(exit_code) = error {
+        if exit_code == 0 {
+            emit(&json!({"id": id, "type": "done", "exitCode": exit_code}))?;
+        } else {
+            emit(&json!({
+                "id": id,
+                "type": "error",
+                "message": format!("Java exited unsuccessfully (code {exit_code})."),
+                "reported": false,
+            }))?;
+        }
+        return Ok(());
+    }
     // A throwable belongs to this VM's heap; format it before the VM is dropped.
     let message = error.to_string();
     let reported = if let ristretto_vm::Error::Throwable(throwable) = error {

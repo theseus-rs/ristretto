@@ -51,9 +51,7 @@ pub(crate) async fn anewarray(
     let thread = frame.thread()?;
     let constant_pool = frame.class().constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
-    let component = thread
-        .load_referenced_class(frame.class(), class_name)
-        .await?;
+    let component = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
     let class = thread.array_class(&component, 1).await?;
     let count = stack.pop_int()?;
     if count < 0 {
@@ -105,9 +103,7 @@ pub(crate) async fn multianewarray(
     let thread = frame.thread()?;
     let constant_pool = frame.class().constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
-    let class = thread
-        .load_referenced_class(frame.class(), class_name)
-        .await?;
+    let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
 
     // Pop dimension sizes from stack (in reverse order)
     let mut dimension_sizes = Vec::new();

@@ -85,6 +85,9 @@ pub(crate) async fn process_throwable(
 ///
 /// if the error cannot be converted to a throwable
 pub(crate) async fn convert_error_to_throwable(thread: &Thread, error: Error) -> Result<Value> {
+    if matches!(error, Error::Exit(_)) {
+        return Err(error);
+    }
     if let JavaError(NullPointerException(None)) = error {
         return thread
             .object(

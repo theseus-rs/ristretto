@@ -743,9 +743,11 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
             return Err(InternalError(format!("Class::from failed: {error}")));
         }
     };
-    // An anonymous class is defined in the runtime package and module of its host class. This is
-    // required for module-aware reflection used by the Java 11 lambda metafactory.
+    // An anonymous class is defined in the runtime package, module, and nest of its host class.
+    // This is required for private lambda method access and module-aware reflection on Java 8-11.
     class.set_module_name(host_class.module_name()?)?;
+    let host = ristretto_types::method_resolution::nest_host(&*thread, &host_class).await?;
+    class.set_dynamic_nest_host(host)?;
 
     // Register the class with the class loader so it can be found later
     if let Some(loader) = class_loader {
@@ -912,6 +914,7 @@ pub fn full_fence<T: Thread + 'static>(
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn read_field_as(value: Value, base_type: Option<BaseType>) -> Value {
     match (value, base_type) {
+        (Value::Int(n), Some(BaseType::Boolean)) => Value::from(n != 0),
         (Value::Int(n), Some(BaseType::Byte)) => Value::from(n as i8),
         (Value::Int(n), Some(BaseType::Short)) => Value::from(n as i16),
         (Value::Int(n), Some(BaseType::Char)) => Value::from(n as u16),
@@ -1049,7 +1052,7 @@ async fn get_reference_type<T: Thread + 'static>(
                 buffer_prefix.copy_from_slice(slice_prefix);
 
                 let value = match base_type {
-                    BaseType::Boolean => Value::Int(i32::from(buffer[0])),
+                    BaseType::Boolean => Value::from(buffer[0] != 0),
                     BaseType::Byte => Value::Int(i32::from(i8::from_ne_bytes([buffer[0]]))),
                     BaseType::Char => {
                         let value = u16::from_ne_bytes([buffer[0], buffer[1]]);
@@ -1557,7 +1560,7 @@ pub async fn object_field_offset_1<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let field_name = parameters.pop()?.as_string()?;
     let class_object = parameters.pop()?;
-    let class = get_class(&*thread, &class_object).await?;
+    let class = get_class_no_init(&*thread, &class_object).await?;
     let offset = class.object_field_offset(&field_name)?;
     let offset = i64::try_from(offset)?;
     Ok(Some(Value::Long(offset)))

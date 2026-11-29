@@ -4,11 +4,10 @@ use crate::Error::{InternalError, PoisonedLock};
 use crate::JavaError::{IllegalAccessError, IncompatibleClassChangeError, NoSuchFieldError};
 use crate::Result;
 use crate::frame::Frame;
-use crate::instruction::method_resolver::check_jpms_access;
 use crate::reference_cache::ReferenceCache;
 use dashmap::DashMap;
 use ristretto_classfile::{
-    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, FieldAccessFlags, FieldType, JAVA_9,
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
 };
 use ristretto_classloader::{Class, Field, Object, Value};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -217,22 +216,13 @@ pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<R
     let name = pool.try_get_utf8(*name_index)?.to_string();
     let descriptor = pool.try_get_utf8(*descriptor_index)?.to_string();
     let field_type = FieldType::parse(&descriptor)?;
-    let target = frame
-        .thread()?
-        .load_referenced_class(frame.class(), pool.try_get_class(*class_index)?)
-        .await?;
-    check_jpms_access(frame, &target)?;
-    if !target
-        .class_file()
-        .access_flags
-        .contains(ClassAccessFlags::PUBLIC)
-        && !same_runtime_package(frame.class(), &target)?
-    {
-        return Err(IllegalAccessError(
-            [frame.class().name(), " cannot access ", target.name()].concat(),
-        )
-        .into());
-    }
+    let thread = frame.thread()?;
+    let target = crate::instruction::resolve_symbolic_class(
+        &thread,
+        frame.class(),
+        pool.try_get_class(*class_index)?,
+    )
+    .await?;
     let (declaring_class, field) = target
         .resolve_field(&name, Some(&field_type))?
         .ok_or_else(|| NoSuchFieldError([target.name(), ".", &name, ":", &descriptor].concat()))?;

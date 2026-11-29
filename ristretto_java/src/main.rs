@@ -42,8 +42,10 @@ async fn main() -> Result<()> {
     let cli = Arguments::parse();
     logging::initialize()?;
     startup_trace!("[cli] initialization");
-    if common_main(cli).await.is_err() {
-        std::process::exit(1);
+    match common_main(cli).await {
+        Ok(()) => {}
+        Err(Error::Exit(code)) => std::process::exit(code),
+        Err(_) => std::process::exit(1),
     }
     startup_trace!("[cli] main executed");
     Ok(())
@@ -62,8 +64,10 @@ async fn main() -> Result<()> {
     startup_trace!("[cli] argument parse");
     logging::initialize()?;
     startup_trace!("[cli] logging initialize");
-    if common_main(cli).await.is_err() {
-        std::process::exit(1);
+    match common_main(cli).await {
+        Ok(()) => {}
+        Err(Error::Exit(code)) => std::process::exit(code),
+        Err(_) => std::process::exit(1),
     }
     startup_trace!("[cli] main executed");
     Ok(())
@@ -171,6 +175,7 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
     };
     let result = match execution {
         Ok(()) => Ok(()),
+        Err(Error::Exit(code)) => Err(Error::Exit(code)),
         Err(error) => process_error(error),
     };
 
@@ -178,6 +183,12 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
     // This matches JVM behavior where the VM waits for all non-daemon threads
     if let Err(error) = vm.wait_for_non_daemon_threads().await {
         eprintln!("Error waiting for threads: {error}");
+    }
+
+    if result.is_ok()
+        && let Some(code) = vm.exit_code()
+    {
+        return Err(Error::Exit(code));
     }
 
     result

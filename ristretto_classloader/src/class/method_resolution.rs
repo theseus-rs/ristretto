@@ -1,7 +1,9 @@
 //! Method lookup and receiver selection over linked class hierarchies.
 
 use crate::{Class, Method, Value};
-use ristretto_classfile::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, JAVA_25, MethodAccessFlags};
+use ristretto_classfile::{
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, JAVA_25, MethodAccessFlags,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -361,6 +363,116 @@ impl Class {
             (Some(left), Some(right)) => Arc::ptr_eq(&left, &right),
             _ => false,
         })
+    }
+
+    /// Validate superclass, superinterface, and final-method overriding constraints
+    /// per JVMS §5.3.5 and §5.4.5.
+    ///
+    /// # Errors
+    /// Returns [`MethodResolutionError::IncompatibleClassChange`] when a class extends a
+    /// `final` class or an interface, implements a non-interface, or overrides a `final`
+    /// superclass instance method.
+    pub fn validate_hierarchy(self: &Arc<Self>) -> Result<(), MethodResolutionError> {
+        if self.is_array() || self.is_primitive() {
+            return Ok(());
+        }
+        if let Some(parent) = self.parent()? {
+            if self.is_interface() {
+                if parent.name() != "java/lang/Object" {
+                    return Err(MethodResolutionError::IncompatibleClassChange(
+                        [
+                            "interface ",
+                            self.name(),
+                            " must have java/lang/Object as superclass, found ",
+                            parent.name(),
+                        ]
+                        .concat(),
+                    ));
+                }
+            } else {
+                if parent.is_interface() {
+                    return Err(MethodResolutionError::IncompatibleClassChange(
+                        [
+                            "class ",
+                            self.name(),
+                            " cannot extend interface ",
+                            parent.name(),
+                        ]
+                        .concat(),
+                    ));
+                }
+                if parent
+                    .class_file()
+                    .access_flags
+                    .contains(ClassAccessFlags::FINAL)
+                {
+                    return Err(MethodResolutionError::IncompatibleClassChange(
+                        [
+                            "class ",
+                            self.name(),
+                            " cannot inherit from final class ",
+                            parent.name(),
+                        ]
+                        .concat(),
+                    ));
+                }
+            }
+        }
+        for interface in self.interfaces()? {
+            if !interface.is_interface() {
+                return Err(MethodResolutionError::IncompatibleClassChange(
+                    [
+                        "class ",
+                        self.name(),
+                        " cannot implement non-interface ",
+                        interface.name(),
+                    ]
+                    .concat(),
+                ));
+            }
+        }
+        if !self.is_interface() {
+            let mut ancestors = Vec::new();
+            let mut current = self.parent()?;
+            while let Some(ancestor) = current {
+                current = ancestor.parent()?;
+                ancestors.push(ancestor);
+            }
+            for method in self.methods() {
+                if method.is_static()
+                    || method.is_private()
+                    || method.name() == CONSTRUCTOR_NAME
+                    || method.name() == CLASS_INITIALIZER_NAME
+                {
+                    continue;
+                }
+                for ancestor in &ancestors {
+                    if let Some(ancestor_method) =
+                        ancestor.method(method.name(), method.descriptor())
+                        && !ancestor_method.is_static()
+                        && !ancestor_method.is_private()
+                        && ancestor_method
+                            .access_flags()
+                            .contains(MethodAccessFlags::FINAL)
+                        && can_override(self, ancestor, &ancestor_method)?
+                    {
+                        return Err(MethodResolutionError::IncompatibleClassChange(
+                            [
+                                "class ",
+                                self.name(),
+                                " overrides final method ",
+                                ancestor.name(),
+                                ".",
+                                method.name(),
+                                method.descriptor(),
+                            ]
+                            .concat(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

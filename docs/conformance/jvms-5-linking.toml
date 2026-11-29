@@ -136,7 +136,8 @@ object."""
 id = "JVMS.5.2"
 spec = ["s5_2"]
 java = "25"
-status = "planned"
+fixture = "linking/startup_and_primitives"
+evidence = ["Test.java#main"]
 expect = "The initial class is linked and initialized before its selected main method starts."
 
 [[case]]
@@ -187,7 +188,8 @@ expect = "Loading an array class does not run its component class initializer."
 id = "JVMS.5.3.3.PRIMITIVE"
 spec = ["s5_3_3"]
 java = "25"
-status = "planned"
+fixture = "linking/startup_and_primitives"
+evidence = ["Test.java#primitiveArrays"]
 expect = "A primitive array class has the bootstrap defining loader and is public."
 
 [[case]]
@@ -204,7 +206,8 @@ usable."""
 id = "JVMS.5.3.5"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#wrongBinaryName"]
 expect = """
 A class definition whose internal name differs from the requested binary name fails with \
 NoClassDefFoundError."""
@@ -213,7 +216,8 @@ NoClassDefFoundError."""
 id = "JVMS.5.3.5.FINAL_METHOD"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#finalMethodOverride"]
 expect = """
 Derivation fails with IncompatibleClassChangeError if a declared instance method can override a \
 final superclass method."""
@@ -222,7 +226,8 @@ final superclass method."""
 id = "JVMS.5.3.5.DUPLICATE"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#duplicateDefinition"]
 expect = """
 A loader cannot define the same binary name a second time. The attempt fails with LinkageError."""
 
@@ -230,7 +235,8 @@ A loader cannot define the same binary name a second time. The attempt fails wit
 id = "JVMS.5.3.5.CYCLE"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#circularHierarchy"]
 expect = """
 A circular superclass or superinterface dependency during derivation produces \
 ClassCircularityError."""
@@ -239,7 +245,8 @@ ClassCircularityError."""
 id = "JVMS.5.3.5.FINAL"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#finalSuperclass"]
 expect = """
 Derivation fails with IncompatibleClassChangeError when the proposed direct superclass is final."""
 
@@ -247,7 +254,8 @@ Derivation fails with IncompatibleClassChangeError when the proposed direct supe
 id = "JVMS.5.3.5.INTERFACE_KIND"
 spec = ["s5_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/class_derivation"
+evidence = ["Test.java#nonInterfaceSuperinterface"]
 expect = """
 A proposed direct superinterface that resolves to a class causes IncompatibleClassChangeError."""
 
@@ -263,7 +271,8 @@ expect = "Classes in sibling module layers retain their own module and loader id
 id = "JVMS.5.4"
 spec = ["s5_4"]
 java = "25"
-status = "planned"
+fixture = "linking/verify_and_prepare"
+evidence = ["Test.java#lazyLinkageError"]
 expect = """
 A linkage error may be discovered eagerly but is reported only at a point where an action could \
 require linkage."""
@@ -272,7 +281,8 @@ require linkage."""
 id = "JVMS.5.4.1"
 spec = ["s5_4_1"]
 java = "25"
-status = "planned"
+fixture = "linking/verify_and_prepare"
+evidence = ["Test.java#bytecodeVerification"]
 expect = "A class that fails bytecode verification raises VerifyError before its methods execute."
 
 [[case]]
@@ -287,7 +297,8 @@ expect = "Prepared static storage contains its default value before class initia
 id = "JVMS.5.4.2.DEFAULTS"
 spec = ["s5_4_2"]
 java = "25"
-status = "planned"
+fixture = "linking/verify_and_prepare"
+evidence = ["Test.java#preparationDefaults"]
 expect = """
 Preparation creates static fields with default values. ConstantValue assignments take place \
 during initialization."""
@@ -305,7 +316,8 @@ Repeating a failed invokedynamic linkage at one instruction preserves its linkag
 id = "JVMS.5.4.3.1"
 spec = ["s5_4_3_1"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#inaccessibleClass"]
 expect = """
 Resolving an inaccessible symbolic class raises IllegalAccessError in the referring class."""
 
@@ -313,7 +325,8 @@ Resolving an inaccessible symbolic class raises IllegalAccessError in the referr
 id = "JVMS.5.4.3.1.ARRAY"
 spec = ["s5_4_3_1"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#arrayElementResolution"]
 expect = """
 Resolving a reference array type requires successful resolution of its reference element type."""
 
@@ -331,7 +344,8 @@ owner."""
 id = "JVMS.5.4.3.2.ABSENT"
 spec = ["s5_4_3_2"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#absentField"]
 expect = """
 A missing field name and descriptor after the class, superinterface and superclass search causes \
 NoSuchFieldError."""
@@ -350,7 +364,8 @@ IncompatibleClassChangeError."""
 id = "JVMS.5.4.3.3.ABSENT"
 spec = ["s5_4_3_3"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#absentClassMethod"]
 expect = "A missing class method after the specified search causes NoSuchMethodError."
 
 [[case]]
@@ -367,14 +382,16 @@ IncompatibleClassChangeError."""
 id = "JVMS.5.4.3.4.OBJECT"
 spec = ["s5_4_3_4"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#interfaceObjectMethod"]
 expect = "A matching public non-static Object method can resolve through an interface reference."
 
 [[case]]
 id = "JVMS.5.4.3.4.ABSENT"
 spec = ["s5_4_3_4"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#absentInterfaceMethod"]
 expect = "Interface method resolution with no suitable declaration produces NoSuchMethodError."
 
 [[case]]
@@ -390,7 +407,8 @@ Resolving a method handle checks symbolic member access before loading the handl
 id = "JVMS.5.4.3.5.TYPE"
 spec = ["s5_4_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#methodTypeResolution"]
 expect = """
 Resolving a method type resolves its reference parameter and return types in the referring \
 class's loading context."""
@@ -399,7 +417,8 @@ class's loading context."""
 id = "JVMS.5.4.3.5.INITIALIZATION"
 spec = ["s5_4_3_5"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#methodHandleNoInit"]
 expect = "Resolving a handle to a static member alone does not initialize the declaring class."
 
 [[case]]
@@ -449,7 +468,8 @@ expect = "A bootstrap returning null instead of a CallSite causes BootstrapMetho
 id = "JVMS.5.4.3.6.CONCURRENCY"
 spec = ["s5_4_3_6"]
 java = "25"
-status = "planned"
+fixture = "linking/symbolic_resolution"
+evidence = ["Test.java#concurrentBootstrap"]
 expect = """
 Concurrent bootstrap invocations at one site can race. Normal executions subsequently observe \
 the one published call site."""
@@ -466,7 +486,8 @@ expect = "Qualified access is evaluated in the lookup class's run-time module."
 id = "JVMS.5.4.4.NEST"
 spec = ["s5_4_4"]
 java = "25"
-status = "planned"
+fixture = "class/hidden_identity"
+evidence = ["Test.java#checkHiddenNestHostIgnored"]
 expect = """
 Private member access between verified nestmates succeeds. A mere shared package does not grant \
 private access."""
@@ -475,7 +496,8 @@ private access."""
 id = "JVMS.5.4.4.PACKAGE"
 spec = ["s5_4_4"]
 java = "25"
-status = "planned"
+fixture = "linking/access_and_overriding"
+evidence = ["Test.java#runtimePackages"]
 expect = """
 Classes with the same package spelling but different defining loaders are in different run-time \
 packages."""
@@ -484,7 +506,8 @@ packages."""
 id = "JVMS.5.4.4.EXPORT"
 spec = ["s5_4_4"]
 java = "25"
-status = "planned"
+fixture = "linking/access_and_overriding"
+evidence = ["Test.java#moduleExportAccess"]
 expect = """
 Access from another named module requires readability and the applicable export of the declaring \
 class's package."""
@@ -503,7 +526,8 @@ another."""
 id = "JVMS.5.4.5.PRIVATE"
 spec = ["s5_4_5"]
 java = "25"
-status = "planned"
+fixture = "linking/access_and_overriding"
+evidence = ["Test.java#privateNotOverridden"]
 expect = """
 A private instance method cannot be overridden by a declaration of the same signature in a \
 subclass."""
@@ -546,7 +570,8 @@ expect = "An inherited static field access initializes the type that actually de
 id = "JVMS.5.5.DEFAULT_INTERFACES"
 spec = ["s5_5"]
 java = "25"
-status = "planned"
+fixture = "linking/initialization"
+evidence = ["Test.java#defaultInterfaceOrder"]
 expect = """
 Class initialization visits the relevant superinterfaces declaring default methods in the \
 specified order."""
@@ -555,7 +580,8 @@ specified order."""
 id = "JVMS.5.5.REENTRANT"
 spec = ["s5_5"]
 java = "25"
-status = "planned"
+fixture = "linking/initialization"
+evidence = ["Test.java#reentrantInit"]
 expect = """
 A recursive request from the initializing thread proceeds without rerunning its class \
 initializer."""
@@ -564,7 +590,8 @@ initializer."""
 id = "JVMS.5.5.CONTENDED"
 spec = ["s5_5"]
 java = "25"
-status = "planned"
+fixture = "linking/initialization"
+evidence = ["Test.java#contendedInit"]
 expect = """
 A second thread requesting initialization waits for the initializing thread and observes its \
 completed state."""
@@ -610,7 +637,8 @@ Calling a native method for which no implementation can be bound throws Unsatisf
 id = "JVMS.5.6.REBIND"
 spec = ["s5_6"]
 java = "25"
-status = "planned"
+fixture = "linking/native_binding"
+evidence = ["Test.java#nativeArgumentsAndReturns"]
 expect = """
 The implementation chosen for a native call receives the arguments and returns according to the \
 method descriptor."""
@@ -619,7 +647,8 @@ method descriptor."""
 id = "JVMS.5.7"
 spec = ["s5_7"]
 java = "25"
-status = "planned"
+fixture = "linking/termination"
+evidence = ["Test.java#normalExit"]
 expect = """
 When the last non-daemon thread exits normally, registered shutdown hooks can run before VM \
 termination."""
@@ -628,7 +657,8 @@ termination."""
 id = "JVMS.5.7.HALT"
 spec = ["s5_7"]
 java = "25"
-status = "planned"
+fixture = "linking/termination"
+evidence = ["Test.java#haltExit"]
 expect = """
 Runtime.halt terminates the VM without starting shutdown hooks and prevents remaining threads \
 from executing further Java code."""
@@ -637,7 +667,8 @@ from executing further Java code."""
 id = "JVMS.5.7.EXIT"
 spec = ["s5_7"]
 java = "25"
-status = "planned"
+fixture = "linking/termination"
+evidence = ["Test.java#orderlyExit"]
 expect = """
 A requested orderly exit waits for the shutdown hooks it started to terminate before VM \
 termination."""

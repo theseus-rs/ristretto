@@ -37,7 +37,7 @@ mod thread;
 mod vm;
 
 pub use assignable::Assignable;
-pub use class_registry::ClassRegistry;
+pub use class_registry::{ClassRegistry, VmExitState};
 pub use error::{Error, Result};
 pub use frame::Frame;
 pub use intrinsic::{

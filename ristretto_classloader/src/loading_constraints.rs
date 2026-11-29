@@ -43,6 +43,11 @@ impl LoaderBindings {
         group
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
     pub(crate) fn constrain(&self, other: &Self, name: &JavaStr) -> Result<()> {
         let mut left = self.group(name);
         let mut right = other.group(name);

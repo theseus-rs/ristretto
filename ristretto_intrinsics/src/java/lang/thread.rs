@@ -566,6 +566,20 @@ pub async fn start_0<T: Thread + 'static>(
 
     #[cfg(not(target_family = "wasm"))]
     {
+        // Register the thread handle before spawning so concurrent Unsafe.unpark() or
+        // Thread.interrupt() calls can always locate the thread once it starts executing.
+        let thread_handles = vm.thread_handles();
+        thread_handles
+            .insert(
+                internal_thread_id,
+                ThreadHandle {
+                    thread: new_thread,
+                    daemon: is_daemon,
+                    join_handle: None,
+                },
+            )
+            .await?;
+
         // Execution can release its last VM reference before termination bookkeeping.
         // Keep the Java heap alive until the task finishes accessing its thread object.
         let spawn_vm = vm.clone();
@@ -628,12 +642,12 @@ pub async fn start_0<T: Thread + 'static>(
             // thread synchronization when calling Thread.join() or VM shutdown.
         });
 
-        // Register the thread handle with the tokio JoinHandle and daemon flag
-        let thread_handle = ThreadHandle::from((new_thread, join_handle, is_daemon));
-        let thread_handles = vm.thread_handles();
-        thread_handles
-            .insert(internal_thread_id, thread_handle)
-            .await?;
+        // Attach the join handle to the pre-registered entry; abort if the VM already halted.
+        if let Some(mut handle) = thread_handles.get_mut(&internal_thread_id).await {
+            handle.join_handle = Some(join_handle);
+        } else {
+            join_handle.abort();
+        }
 
         // Yield to give the spawned task a chance to start running.
         // This helps ensure the new thread enters its run() method before
