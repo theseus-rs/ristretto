@@ -223,12 +223,14 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
-          cargo test --profile release-tests --workspace --all-features
+          cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
 
       - name: Tests
         if: ${{ !startsWith(matrix.platform, 'wasm32') && matrix.platform != 'linux-arm' && matrix.platform != 'linux-riscv64' && matrix.platform != 'linux-s390x' && matrix.platform != 'linux-x64' && matrix.platform != 'macos-arm' && matrix.platform != 'macos-x64' }}
         env:
           CARGO_TERM_COLOR: always
+          CONFORMANCE_JAVA: "25"
+          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-arm' && '1' || '4' }}
           GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
           RISTRETTO_COMPATIBILITY_THREADS: ${{ matrix.platform == 'windows-arm' && '1' || '4' }}
           RUST_BACKTRACE: 1
@@ -237,7 +239,7 @@ jobs:
           cargo test --profile release-tests --workspace --all-features
 
       # linux-x64 provides the full Linux compatibility pass. Avoid compiling the rest of the
-      # Linux ARM suite with expensive full LTO or running the same 786 compatibility cases twice.
+      # Linux ARM suite with expensive full LTO or running the same compatibility/conformance cases twice.
       - name: Tests
         if: ${{ matrix.platform == 'linux-arm' }}
         env:
@@ -249,7 +251,7 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests
+          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
 
       # The runtime download tests exercise shared external services. Run them once instead of
       # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.
@@ -279,7 +281,7 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests
+          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
 
       # The host benchmark spawns native tools and measures process groups; exercise it on
       # native runners because QEMU user emulation cannot run its subprocess protocol.
@@ -333,6 +335,8 @@ jobs:
         if: ${{ matrix.platform == 'macos-arm' }}
         env:
           CARGO_TERM_COLOR: always
+          CONFORMANCE_JAVA: "25"
+          CONFORMANCE_THREADS: "4"
           GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
           RUST_BACKTRACE: 1
           RUST_LOG: info

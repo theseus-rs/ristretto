@@ -1,0 +1,150 @@
+name: conformance
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Nightly full multi-OS conformance run at 06:00 UTC.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate catalogs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Validate conformance matrix
+        run: |
+          python3 docs/conformance/matrix.py
+          python3 docs/conformance/matrix.py --scorecard >> "$GITHUB_STEP_SUMMARY"
+
+  conformance-pr:
+    name: Conformance Java ${{ matrix.java }} (shard ${{ matrix.shard }})
+    needs: [ validate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+        shard: [ '1/2', '2/2' ]
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+      - name: Run conformance shard
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_PROFILE_RELEASE_TESTS_CODEGEN_UNITS: "256"
+          CARGO_PROFILE_RELEASE_TESTS_LTO: "false"
+          CARGO_PROFILE_RELEASE_TESTS_OPT_LEVEL: "2"
+          CONFORMANCE_JAVA: ${{ matrix.java }}
+          CONFORMANCE_SHARD: ${{ matrix.shard }}
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_REPORT: target/conformance/results-java${{ matrix.java }}-shard-${{ strategy.job-index }}.json
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests -p ristretto_vm --test conformance \
+            -- --exact conformance_tests --nocapture
+      - name: Upload conformance shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-linux-java${{ matrix.java }}-shard-${{ strategy.job-index }}
+          path: target/conformance/results-*.json
+
+  conformance-multi-os:
+    name: Conformance ${{ matrix.platform }} Java ${{ matrix.java }}
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [ validate ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ 'macos-arm', 'windows-x64' ]
+        java: [ '8', '11', '17', '21', '25' ]
+        include:
+          - platform: macos-arm
+            os: macos-26
+          - platform: windows-x64
+            os: windows-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+      - name: Run conformance suite
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_PROFILE_RELEASE_TESTS_CODEGEN_UNITS: "256"
+          CARGO_PROFILE_RELEASE_TESTS_LTO: "false"
+          CARGO_PROFILE_RELEASE_TESTS_OPT_LEVEL: "2"
+          CONFORMANCE_JAVA: ${{ matrix.java }}
+          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-x64' && '1' || '4' }}
+          CONFORMANCE_REPORT: target/conformance/results-${{ matrix.platform }}-java${{ matrix.java }}.json
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests -p ristretto_vm --test conformance \
+            -- --exact conformance_tests --nocapture
+      - name: Upload multi-OS results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-${{ matrix.platform }}-java${{ matrix.java }}
+          path: target/conformance/results-*.json
+
+  scorecard:
+    name: Publish conformance scorecard
+    if: always()
+    needs: [ conformance-pr ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Download conformance shard results
+        uses: actions/download-artifact@v4
+        with:
+          path: target/conformance/shards
+          pattern: conformance-linux-*
+          merge-multiple: true
+      - name: Generate merged scorecard
+        run: |
+          args=()
+          for f in target/conformance/shards/*.json; do
+            [ -f "$f" ] && args+=(--results "$f")
+          done
+          python3 docs/conformance/matrix.py --scorecard "${args[@]}" | tee target/conformance/scorecard.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload merged scorecard
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-scorecard
+          path: target/conformance/scorecard.md

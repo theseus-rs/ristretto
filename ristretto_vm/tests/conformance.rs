@@ -1,0 +1,1588 @@
+#![cfg_attr(target_family = "wasm", allow(unused_imports, dead_code))]
+#![cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::expect_used,
+        clippy::panic_in_result_fn,
+        clippy::unwrap_in_result,
+        reason = "conformance harness uses setup expects and assertions in Result-returning integration tests"
+    )
+)]
+
+#[cfg(not(target_family = "wasm"))]
+mod common;
+
+#[cfg(not(target_family = "wasm"))]
+use common::{java, process, toml};
+#[cfg(not(target_family = "wasm"))]
+use rayon::ThreadPoolBuilder;
+#[cfg(not(target_family = "wasm"))]
+use rayon::prelude::*;
+use regex::Regex;
+#[cfg(not(target_family = "wasm"))]
+use ristretto_gc::GarbageCollector;
+use ristretto_vm::Error::InternalError;
+use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM};
+#[cfg(not(target_family = "wasm"))]
+use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(target_family = "wasm"))]
+use std::fs;
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_family = "wasm"))]
+use tokio::sync;
+use tracing::metadata::LevelFilter;
+use tracing::{error, info, trace, warn};
+use tracing_subscriber::{EnvFilter, fmt};
+
+const TEST_CLASS_NAME: &str = "Test";
+const TEST_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+const ISOLATED_ENV_KEY: &str = "RISTRETTO_CONFORMANCE_ISOLATED_REQUEST";
+
+#[cfg(not(target_family = "wasm"))]
+const BUILTIN_SETS: &[(&str, &[&str])] = &[
+    ("all", &["8", "11", "17", "21", "25"]),
+    ("jdk11_plus", &["11", "17", "21", "25"]),
+    ("jdk17_plus", &["17", "21", "25"]),
+    ("jdk21_plus", &["21", "25"]),
+    ("jdk25", &["25"]),
+];
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OracleMode {
+    Differential,
+    Spec,
+    ExitCode,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Engine {
+    Int,
+    Jit,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Engine {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Jit => "jit",
+        }
+    }
+
+    fn is_interpreted(self) -> bool {
+        matches!(self, Self::Int)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug)]
+struct XfailRule {
+    java: BTreeSet<String>,
+    engines: BTreeSet<Engine>,
+    reason: String,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug)]
+struct ConformanceCase {
+    id: String,
+    suite: String,
+    fixture_rel: String,
+    source_dir: PathBuf,
+    class_dir: PathBuf,
+    global_support_dir: PathBuf,
+    suite_support_dir: Option<PathBuf>,
+    java_version: String,
+    java_release: Option<String>,
+    java_home: PathBuf,
+    jvm_args: Vec<String>,
+    system_properties: Vec<(String, String)>,
+    argument_sets: Vec<Vec<String>>,
+    oracle: OracleMode,
+    isolated: bool,
+    contended: bool,
+    timeout: Duration,
+    xfails: Vec<XfailRule>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ConformanceCase {
+    fn display_name(&self) -> String {
+        format!("{}@java{}", self.id, self.java_version)
+    }
+
+    fn xfail_reason(&self, engine: Engine) -> Option<&str> {
+        self.xfails
+            .iter()
+            .find(|rule| rule.java.contains(&self.java_version) && rule.engines.contains(&engine))
+            .map(|rule| rule.reason.as_str())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Pass,
+    Fail,
+    Xfail,
+    Xpass,
+    Skip,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ResultRecord {
+    id: String,
+    suite: String,
+    fixture: String,
+    java: String,
+    engine: String,
+    outcome: Outcome,
+    duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Serialize, Deserialize)]
+struct ConformanceReport {
+    records: Vec<ResultRecord>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Serialize, Deserialize)]
+struct IsolatedRequest {
+    class_paths: Vec<PathBuf>,
+    source_dir: PathBuf,
+    java_version: String,
+    system_properties: Vec<(String, String)>,
+    arguments: Vec<String>,
+    interpreted: bool,
+    worker_threads: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct ReferenceOutcome {
+    duration: Duration,
+    runs: Vec<ReferenceRun>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct ReferenceRun {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct HarnessConfig {
+    filter: Regex,
+    suite_prefix: Option<String>,
+    java_filter: Option<BTreeSet<String>>,
+    engines: Vec<Engine>,
+    shard: Option<(usize, usize)>,
+    report_path: PathBuf,
+    num_threads: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl HarnessConfig {
+    fn from_env(workspace_dir: &Path) -> Result<Self> {
+        let pattern = std::env::var("CONFORMANCE_FILTER")
+            .or_else(|_| std::env::var("TEST_FILTER"))
+            .unwrap_or_else(|_| ".*".to_string());
+        let filter = Regex::new(&pattern).map_err(|e| InternalError(e.to_string()))?;
+
+        let suite_prefix = std::env::var("CONFORMANCE_SUITE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let java_filter = std::env::var("CONFORMANCE_JAVA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| {
+                raw.split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect::<BTreeSet<_>>()
+            });
+
+        let engines = match std::env::var("CONFORMANCE_ENGINE")
+            .unwrap_or_else(|_| "all".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "int" => vec![Engine::Int],
+            "jit" => vec![Engine::Jit],
+            "all" | "" => vec![Engine::Int, Engine::Jit],
+            other => {
+                return Err(InternalError(format!(
+                    "invalid CONFORMANCE_ENGINE '{other}', expected int, jit, or all"
+                )));
+            }
+        };
+
+        let shard = match std::env::var("CONFORMANCE_SHARD") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let (idx_s, total_s) = raw.split_once('/').ok_or_else(|| {
+                    InternalError(format!("CONFORMANCE_SHARD must be i/n, got '{raw}'"))
+                })?;
+                let idx = idx_s
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|e| InternalError(e.to_string()))?;
+                let total = total_s
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|e| InternalError(e.to_string()))?;
+                if idx == 0 || total == 0 || idx > total {
+                    return Err(InternalError(format!(
+                        "CONFORMANCE_SHARD out of range: {idx}/{total}"
+                    )));
+                }
+                Some((idx, total))
+            }
+            _ => None,
+        };
+
+        let report_path = std::env::var_os("CONFORMANCE_REPORT").map_or_else(
+            || workspace_dir.join("target/conformance/results.json"),
+            |p| workspace_dir.join(PathBuf::from(p)),
+        );
+
+        let available_threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+        let default_threads = if cfg!(target_os = "windows") {
+            1
+        } else {
+            (available_threads / 4).max(1)
+        };
+        let num_threads = std::env::var("CONFORMANCE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .map_or(default_threads, |v| v.min(available_threads));
+
+        Ok(Self {
+            filter,
+            suite_prefix,
+            java_filter,
+            engines,
+            shard,
+            report_path,
+            num_threads,
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn conformance_tests() -> Result<()> {
+    let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_dir = cargo_manifest
+        .parent()
+        .ok_or_else(|| InternalError("crate directory has no parent".to_string()))?;
+    let config = HarnessConfig::from_env(workspace_dir)?;
+
+    initialize_tracing();
+
+    let (all_cases, java_homes) = load_conformance_cases(workspace_dir, &config)?;
+    info!(
+        "Loaded {} conformance case/JDK runs across {} JDK(s)",
+        all_cases.len(),
+        java_homes.len()
+    );
+
+    let output_root = workspace_dir
+        .join("target")
+        .join("conformance")
+        .join(format!(
+            "{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+
+    compile_support_and_cases(workspace_dir, &output_root, &java_homes, &all_cases)?;
+
+    let passed = AtomicUsize::new(0);
+    let xfailed = AtomicUsize::new(0);
+    let records: Arc<Mutex<Vec<ResultRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let failures: Arc<Mutex<Vec<ResultRecord>>> = Arc::new(Mutex::new(Vec::new()));
+
+    info!(
+        "Running conformance tests with {} thread(s)",
+        config.num_threads
+    );
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(config.num_threads)
+        .build()
+        .map_err(|e| InternalError(e.to_string()))?;
+
+    pool.install(|| {
+        all_cases.par_iter().for_each(|case| {
+            run_conformance_case(
+                case,
+                &config.engines,
+                &passed,
+                &xfailed,
+                &records,
+                &failures,
+            );
+        });
+    });
+
+    let mut all_records = std::mem::take(&mut *records.lock().expect("records lock"));
+    all_records.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.java.cmp(&b.java))
+            .then_with(|| a.engine.cmp(&b.engine))
+    });
+    write_report(&config.report_path, &all_records)?;
+
+    let failed_records = std::mem::take(&mut *failures.lock().expect("failures lock"));
+    let passed_count = passed.load(Ordering::Relaxed);
+    let xfail_count = xfailed.load(Ordering::Relaxed);
+    let fail_count = failed_records.len();
+
+    info!(
+        "Conformance summary: {passed_count} passed, {xfail_count} xfailed, {fail_count} failed/xpassed"
+    );
+    if fail_count > 0 {
+        error!("=== Conformance failures / unexpected passes ===");
+        for (i, rec) in failed_records.iter().enumerate() {
+            error!(
+                "[{}/{}] ({:?}, {}) {}@java{}: {}",
+                i + 1,
+                fail_count,
+                rec.outcome,
+                rec.engine,
+                rec.id,
+                rec.java,
+                rec.diagnostic.as_deref().unwrap_or("(no diagnostic)")
+            );
+        }
+        error!("=== End of conformance failures ({fail_count} total) ===");
+    }
+    assert_eq!(fail_count, 0, "{fail_count} conformance check(s) failed");
+    Ok(())
+}
+
+/// Isolated worker process invoked by `conformance_tests` when a case sets `isolated = true`.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "internal subprocess worker for isolated conformance cases"]
+fn conformance_isolated_worker() {
+    let Ok(raw) = std::env::var(ISOLATED_ENV_KEY) else {
+        return;
+    };
+    let request: IsolatedRequest =
+        serde_json::from_str(&raw).expect("valid isolated conformance request");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(request.worker_threads)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let code = runtime.block_on(async move {
+        let cp_refs: Vec<&Path> = request.class_paths.iter().map(PathBuf::as_path).collect();
+        let class_path = ClassPath::from(&cp_refs);
+        let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+        let gc = GarbageCollector::with_config(gc_config);
+        let user_dir = strip_verbatim(&request.source_dir);
+        let mut builder = ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(&request.java_version)
+            .main_class(TEST_CLASS_NAME)
+            .garbage_collector(gc)
+            .add_system_property("user.dir", user_dir)
+            .interpreted(request.interpreted);
+        if !request.interpreted {
+            builder = builder.batch_compilation(false);
+        }
+        for (k, v) in &request.system_properties {
+            builder = builder.add_system_property(k, v);
+        }
+        let configuration = match builder.build() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        };
+        let vm = match VM::new(configuration).await {
+            Ok(vm) => vm,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        };
+        let res = vm.invoke_main(&request.arguments).await;
+        let _ = vm.wait_for_non_daemon_threads().await;
+        match res {
+            Ok(_) => vm.exit_code().unwrap_or(0),
+            Err(ristretto_vm::Error::Exit(code)) => code,
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        }
+    });
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn initialize_tracing() {
+    let format = fmt::format()
+        .with_level(true)
+        .with_target(false)
+        .with_thread_names(true)
+        .with_timer(fmt::time::uptime())
+        .compact();
+
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy()
+        .add_directive("cranelift=warn".parse().expect("directive"))
+        .add_directive("ristretto_classloader=warn".parse().expect("directive"))
+        .add_directive("ristretto_vm=error".parse().expect("directive"));
+    let _ = fmt()
+        .with_env_filter(filter)
+        .fmt_fields(fmt::format::DefaultFields::new())
+        .event_format(format)
+        .try_init();
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn case_dir_name(id_prefix: &str, id: &str) -> String {
+    let suffix = id.strip_prefix(id_prefix).unwrap_or(id);
+    let normalized: String = suffix
+        .chars()
+        .map(|c| match c {
+            '.' | '-' => '_',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect();
+    if normalized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        format!("s{normalized}")
+    } else {
+        normalized
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn expand_selector(
+    value: &toml::Value,
+    sets: &BTreeMap<String, Vec<String>>,
+    parents: &[String],
+) -> Result<Vec<String>> {
+    let items: Vec<&str> = match value {
+        toml::Value::String(s) => vec![s.as_str()],
+        toml::Value::Array(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| InternalError(format!("expected string in selector: {v:?}")))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        other => {
+            return Err(InternalError(format!(
+                "expected string or array selector, got {other:?}"
+            )));
+        }
+    };
+    let mut expanded = Vec::new();
+    for item in items {
+        if let Some(set_name) = item.strip_prefix('$') {
+            if parents.iter().any(|p| p == set_name) {
+                return Err(InternalError(format!("cyclic set reference ${set_name}")));
+            }
+            let Some(members) = sets.get(set_name) else {
+                return Err(InternalError(format!("unknown set '${set_name}'")));
+            };
+            let mut next_parents = parents.to_vec();
+            next_parents.push(set_name.to_string());
+            let arr = toml::Value::Array(
+                members
+                    .iter()
+                    .map(|m| toml::Value::String(m.clone()))
+                    .collect(),
+            );
+            expanded.extend(expand_selector(&arr, sets, &next_parents)?);
+        } else {
+            expanded.push(item.to_string());
+        }
+    }
+    Ok(expanded)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_sets(root: &BTreeMap<String, toml::Value>) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut sets: BTreeMap<String, Vec<String>> = BUILTIN_SETS
+        .iter()
+        .map(|(k, v)| {
+            (
+                (*k).to_string(),
+                v.iter().map(|s| (*s).to_string()).collect(),
+            )
+        })
+        .collect();
+    if let Some(table) = root.get("sets").and_then(toml::Value::as_table) {
+        for (name, val) in table {
+            let raw: Vec<String> = match val {
+                toml::Value::String(s) => vec![s.clone()],
+                toml::Value::Array(arr) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| InternalError(format!("non-string in set {name}")))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Err(InternalError(format!("invalid set definition for {name}"))),
+            };
+            sets.insert(name.clone(), raw);
+        }
+    }
+    Ok(sets)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn argument_sets(specification: &str) -> Vec<Vec<String>> {
+    let mut sets = Vec::new();
+    for invocation in specification.split(';') {
+        let mut combinations = vec![Vec::new()];
+        for argument in invocation.split_whitespace() {
+            let mut next = Vec::new();
+            for prefix in &combinations {
+                for value in argument.split(',') {
+                    let mut arguments = prefix.clone();
+                    arguments.push(value.to_string());
+                    next.push(arguments);
+                }
+            }
+            combinations = next;
+        }
+        sets.extend(combinations);
+    }
+    sets
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct RawCaseSpec {
+    id: String,
+    suite: String,
+    fixture_rel: String,
+    source_dir: PathBuf,
+    java_version: String,
+    java_release: Option<String>,
+    jvm_args: Vec<String>,
+    system_properties: Vec<(String, String)>,
+    argument_sets: Vec<Vec<String>>,
+    oracle: OracleMode,
+    isolated: bool,
+    contended: bool,
+    timeout: Duration,
+    xfails: Vec<XfailRule>,
+    has_suite_support: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_catalog_cases(
+    catalog_path: &Path,
+    tests_root: &Path,
+    config: &HarnessConfig,
+    raw_cases: &mut Vec<RawCaseSpec>,
+) -> Result<()> {
+    let text = fs::read_to_string(catalog_path)?;
+    let root = toml::parse(&text)
+        .map_err(|e| InternalError(format!("{}: {e}", catalog_path.display())))?;
+    let version = root
+        .get("version")
+        .and_then(toml::Value::as_i64)
+        .ok_or_else(|| InternalError(format!("{}: missing version", catalog_path.display())))?;
+    if version != 2 {
+        return Err(InternalError(format!(
+            "{}: unsupported catalog version {version}",
+            catalog_path.display()
+        )));
+    }
+    let suite = root
+        .get("suite")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| InternalError(format!("{}: missing suite", catalog_path.display())))?
+        .to_string();
+    if let Some(prefix) = &config.suite_prefix
+        && !suite.starts_with(prefix)
+    {
+        return Ok(());
+    }
+    let id_prefix = root
+        .get("id_prefix")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    let sets = build_sets(&root)?;
+    let Some(cases) = root.get("case").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    let has_suite_support = tests_root.join(&suite).join("_support").is_dir();
+
+    for case in cases {
+        parse_single_case(
+            case,
+            catalog_path,
+            tests_root,
+            &suite,
+            id_prefix,
+            &sets,
+            has_suite_support,
+            config,
+            raw_cases,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_oracle(case: &toml::Value, id: &str) -> Result<OracleMode> {
+    match case
+        .get("oracle")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("differential")
+    {
+        "differential" => Ok(OracleMode::Differential),
+        "spec" => Ok(OracleMode::Spec),
+        "exit_code" => Ok(OracleMode::ExitCode),
+        other => Err(InternalError(format!("{id}: unknown oracle '{other}'"))),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(clippy::too_many_arguments, reason = "catalog case expansion context")]
+fn parse_single_case(
+    case: &toml::Value,
+    catalog_path: &Path,
+    tests_root: &Path,
+    suite: &str,
+    id_prefix: &str,
+    sets: &BTreeMap<String, Vec<String>>,
+    has_suite_support: bool,
+    config: &HarnessConfig,
+    raw_cases: &mut Vec<RawCaseSpec>,
+) -> Result<()> {
+    if case
+        .get("status")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("implemented")
+        != "implemented"
+    {
+        return Ok(());
+    }
+    if let Some(os) = case.get("os").and_then(toml::Value::as_str)
+        && os != std::env::consts::OS
+    {
+        return Ok(());
+    }
+    let id = case
+        .get("id")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| InternalError(format!("{}: case missing id", catalog_path.display())))?
+        .to_string();
+    let dir_name = case_dir_name(id_prefix, &id);
+    let fixture_rel = format!("{suite}/{dir_name}");
+    let source_dir = tests_root.join(&fixture_rel);
+
+    let java_val = case
+        .get("java")
+        .ok_or_else(|| InternalError(format!("{id}: missing java")))?;
+    let versions = expand_selector(java_val, sets, &[])?;
+
+    let java_release = case
+        .get("release")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
+    let jvm_args: Vec<String> = case
+        .get("jvm_args")
+        .and_then(toml::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
+    let system_properties: Vec<(String, String)> = case
+        .get("system_properties")
+        .and_then(toml::Value::as_table)
+        .map_or_default(|tbl| {
+            tbl.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        });
+    let arg_sets = argument_sets(
+        case.get("test_arguments")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(""),
+    );
+    let oracle = parse_oracle(case, &id)?;
+    let isolated = case
+        .get("isolated")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let contended = case
+        .get("contended")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let timeout = Duration::from_secs(
+        case.get("timeout_secs")
+            .and_then(toml::Value::as_i64)
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(120),
+    );
+    let xfails = parse_xfails(case, sets, &id)?;
+
+    for java_version in versions {
+        if let Some(filter_set) = &config.java_filter
+            && !filter_set.contains(&java_version)
+        {
+            continue;
+        }
+        let match_target = format!("{id}@{fixture_rel}@java{java_version}");
+        if !config.filter.is_match(&match_target)
+            && !config.filter.is_match(&id)
+            && !config.filter.is_match(&fixture_rel)
+        {
+            continue;
+        }
+        raw_cases.push(RawCaseSpec {
+            id: id.clone(),
+            suite: suite.to_string(),
+            fixture_rel: fixture_rel.clone(),
+            source_dir: source_dir.clone(),
+            java_version,
+            java_release: java_release.clone(),
+            jvm_args: jvm_args.clone(),
+            system_properties: system_properties.clone(),
+            argument_sets: arg_sets.clone(),
+            oracle,
+            isolated,
+            contended,
+            timeout,
+            xfails: xfails.clone(),
+            has_suite_support,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_conformance_cases(
+    workspace_dir: &Path,
+    config: &HarnessConfig,
+) -> Result<(Vec<ConformanceCase>, HashMap<String, PathBuf>)> {
+    let docs_root = workspace_dir.join("docs/conformance");
+    let tests_root = workspace_dir.join("tests/conformance");
+    let output_root = workspace_dir.join("target/conformance").join(format!(
+        "{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+
+    let mut catalog_paths = Vec::new();
+    for entry in walkdir::WalkDir::new(&docs_root) {
+        let entry = entry.map_err(|e| InternalError(e.to_string()))?;
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "toml")
+        {
+            catalog_paths.push(entry.into_path());
+        }
+    }
+    catalog_paths.sort();
+
+    let mut raw_cases = Vec::new();
+    for catalog_path in catalog_paths {
+        parse_catalog_cases(&catalog_path, &tests_root, config, &mut raw_cases)?;
+    }
+
+    let mut java_homes: HashMap<String, PathBuf> = HashMap::new();
+    let mut selected = Vec::new();
+    for (idx, item) in raw_cases.into_iter().enumerate() {
+        if let Some((shard_idx, shard_total)) = config.shard
+            && (idx % shard_total) + 1 != shard_idx
+        {
+            continue;
+        }
+        let java_home = if let Some(home) = java_homes.get(&item.java_version) {
+            home.clone()
+        } else {
+            let home = java::home(&item.java_version)?;
+            java_homes.insert(item.java_version.clone(), home.clone());
+            home
+        };
+        let jdk_out = output_root.join(format!("java{}", item.java_version));
+        let global_support_dir = jdk_out.join("_global_support");
+        let suite_support_dir = item
+            .has_suite_support
+            .then(|| jdk_out.join(&item.suite).join("_support"));
+        let class_dir = jdk_out.join(&item.fixture_rel);
+        selected.push(ConformanceCase {
+            id: item.id,
+            suite: item.suite,
+            fixture_rel: item.fixture_rel,
+            source_dir: item.source_dir,
+            class_dir,
+            global_support_dir,
+            suite_support_dir,
+            java_version: item.java_version,
+            java_release: item.java_release,
+            java_home,
+            jvm_args: item.jvm_args,
+            system_properties: item.system_properties,
+            argument_sets: item.argument_sets,
+            oracle: item.oracle,
+            isolated: item.isolated,
+            contended: item.contended,
+            timeout: item.timeout,
+            xfails: item.xfails,
+        });
+    }
+
+    Ok((selected, java_homes))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_xfails(
+    case: &toml::Value,
+    sets: &BTreeMap<String, Vec<String>>,
+    id: &str,
+) -> Result<Vec<XfailRule>> {
+    let Some(arr) = case.get("xfail").and_then(toml::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut rules = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let java_val = entry
+            .get("java")
+            .ok_or_else(|| InternalError(format!("{id}: xfail missing java")))?;
+        let java: BTreeSet<String> = expand_selector(java_val, sets, &[])?.into_iter().collect();
+        let engine_val = entry
+            .get("engine")
+            .ok_or_else(|| InternalError(format!("{id}: xfail missing engine")))?;
+        let raw_engines = expand_selector(engine_val, sets, &[])?;
+        let mut engines = BTreeSet::new();
+        for e in raw_engines {
+            match e.as_str() {
+                "int" => {
+                    engines.insert(Engine::Int);
+                }
+                "jit" => {
+                    engines.insert(Engine::Jit);
+                }
+                "all" => {
+                    engines.insert(Engine::Int);
+                    engines.insert(Engine::Jit);
+                }
+                other => {
+                    return Err(InternalError(format!(
+                        "{id}: unknown xfail engine '{other}'"
+                    )));
+                }
+            }
+        }
+        let reason = entry
+            .get("reason")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| InternalError(format!("{id}: xfail missing reason")))?
+            .to_string();
+        rules.push(XfailRule {
+            java,
+            engines,
+            reason,
+        });
+    }
+    Ok(rules)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn latest_java_mtime(dir: &Path) -> Result<Option<SystemTime>> {
+    let mut latest: Option<SystemTime> = None;
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry.map_err(|e| InternalError(e.to_string()))?;
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "java")
+        {
+            let mtime = entry
+                .metadata()
+                .map_err(|e| InternalError(e.to_string()))?
+                .modified()?;
+            latest = Some(match latest {
+                Some(prev) => prev.max(mtime),
+                None => mtime,
+            });
+        }
+    }
+    Ok(latest)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn collect_java_sources(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut sources = Vec::new();
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry.map_err(|e| InternalError(e.to_string()))?;
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "java")
+        {
+            sources.push(entry.into_path());
+        }
+    }
+    sources.sort();
+    Ok(sources)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_up_to_date(stamp_file: &Path, dep_mtimes: &[Option<SystemTime>]) -> bool {
+    let Ok(meta) = fs::metadata(stamp_file) else {
+        return false;
+    };
+    let Ok(stamp_mtime) = meta.modified() else {
+        return false;
+    };
+    dep_mtimes
+        .iter()
+        .flatten()
+        .all(|&src_mtime| stamp_mtime >= src_mtime)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_stamp(stamp_file: &Path) -> Result<()> {
+    fs::write(stamp_file, b"ok")?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn compile_global_support(
+    tests_root: &Path,
+    output_root: &Path,
+    java_homes: &HashMap<String, PathBuf>,
+) -> Result<HashMap<String, Option<SystemTime>>> {
+    let global_support_src = tests_root.join("support");
+    let mut global_stamps: HashMap<String, Option<SystemTime>> = HashMap::new();
+    if !global_support_src.is_dir() {
+        return Ok(global_stamps);
+    }
+    let global_support_mtime = latest_java_mtime(&global_support_src)?;
+    let sources = collect_java_sources(&global_support_src)?;
+    for (version, home) in java_homes {
+        let out_dir = output_root
+            .join(format!("java{version}"))
+            .join("_global_support");
+        let stamp = out_dir.join(".compiled");
+        if !sources.is_empty() && !is_up_to_date(&stamp, &[global_support_mtime]) {
+            info!("Compiling conformance support library for Java {version}");
+            java::compile_sources(
+                home,
+                &global_support_src,
+                &out_dir,
+                &sources,
+                &[],
+                Some("8"),
+                true,
+                Duration::from_secs(120),
+            )?;
+            write_stamp(&stamp)?;
+        }
+        let stamp_mtime = fs::metadata(&stamp).ok().and_then(|m| m.modified().ok());
+        global_stamps.insert(version.clone(), stamp_mtime);
+    }
+    Ok(global_stamps)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn compile_suite_supports(
+    tests_root: &Path,
+    output_root: &Path,
+    java_homes: &HashMap<String, PathBuf>,
+    cases: &[ConformanceCase],
+    global_stamps: &HashMap<String, Option<SystemTime>>,
+) -> Result<HashMap<(String, String), Option<SystemTime>>> {
+    let mut suite_support_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for case in cases {
+        if case.suite_support_dir.is_some() {
+            suite_support_pairs.insert((case.suite.clone(), case.java_version.clone()));
+        }
+    }
+    let mut suite_stamps: HashMap<(String, String), Option<SystemTime>> = HashMap::new();
+    for (suite, version) in suite_support_pairs {
+        let Some(home) = java_homes.get(&version) else {
+            continue;
+        };
+        let src_dir = tests_root.join(&suite).join("_support");
+        let out_dir = output_root
+            .join(format!("java{version}"))
+            .join(&suite)
+            .join("_support");
+        let global_out = output_root
+            .join(format!("java{version}"))
+            .join("_global_support");
+        let src_mtime = latest_java_mtime(&src_dir)?;
+        let global_mtime = global_stamps.get(&version).copied().flatten();
+        let stamp = out_dir.join(".compiled");
+        if !is_up_to_date(&stamp, &[src_mtime, global_mtime]) {
+            let sources = collect_java_sources(&src_dir)?;
+            if !sources.is_empty() {
+                info!("Compiling {suite}/_support for Java {version}");
+                let extra_cp = if global_out.is_dir() {
+                    vec![global_out]
+                } else {
+                    Vec::new()
+                };
+                let use_java8 = version == "8";
+                java::compile_sources(
+                    home,
+                    &src_dir,
+                    &out_dir,
+                    &sources,
+                    &extra_cp,
+                    None,
+                    use_java8,
+                    Duration::from_secs(120),
+                )?;
+                write_stamp(&stamp)?;
+            }
+        }
+        let stamp_mtime = fs::metadata(&stamp).ok().and_then(|m| m.modified().ok());
+        suite_stamps.insert((suite, version), stamp_mtime);
+    }
+    Ok(suite_stamps)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn compile_support_and_cases(
+    workspace_dir: &Path,
+    output_root: &Path,
+    java_homes: &HashMap<String, PathBuf>,
+    cases: &[ConformanceCase],
+) -> Result<()> {
+    let tests_root = workspace_dir.join("tests/conformance");
+    let global_stamps = compile_global_support(&tests_root, output_root, java_homes)?;
+    let suite_stamps =
+        compile_suite_supports(&tests_root, output_root, java_homes, cases, &global_stamps)?;
+
+    cases.par_iter().try_for_each(|case| {
+        let src_mtime = latest_java_mtime(&case.source_dir)?;
+        let global_mtime = global_stamps.get(&case.java_version).copied().flatten();
+        let suite_mtime = suite_stamps
+            .get(&(case.suite.clone(), case.java_version.clone()))
+            .copied()
+            .flatten();
+        let stamp = case.class_dir.join(".compiled");
+        if is_up_to_date(&stamp, &[src_mtime, global_mtime, suite_mtime]) {
+            trace!(
+                "Skipping up-to-date compilation for {}",
+                case.display_name()
+            );
+            return Ok(());
+        }
+        let mut extra_cp = Vec::new();
+        if case.global_support_dir.is_dir() {
+            extra_cp.push(case.global_support_dir.clone());
+        }
+        if let Some(suite_cp) = &case.suite_support_dir
+            && suite_cp.is_dir()
+        {
+            extra_cp.push(suite_cp.clone());
+        }
+        let java8_bytecode = case.java_release.is_none() && case.java_version == "8";
+        let output = java::compile_sources(
+            &case.java_home,
+            &case.source_dir,
+            &case.class_dir,
+            &[case.source_dir.join("Test.java")],
+            &extra_cp,
+            case.java_release.as_deref(),
+            java8_bytecode,
+            Duration::from_secs(120),
+        )?;
+        trace!("Compiled {}: {}", case.display_name(), output.stdout);
+        write_stamp(&stamp)?;
+        Ok(())
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_conformance_case(
+    case: &ConformanceCase,
+    engines: &[Engine],
+    passed: &AtomicUsize,
+    xfailed: &AtomicUsize,
+    records: &Mutex<Vec<ResultRecord>>,
+    failures: &Mutex<Vec<ResultRecord>>,
+) {
+    let name = case.display_name();
+    trace!("Running conformance {name}");
+
+    let reference = if case.oracle == OracleMode::Spec {
+        Ok(None)
+    } else {
+        obtain_reference(case).map(Some)
+    };
+
+    let reference = match reference {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("Reference OpenJDK execution failed: {err:?}");
+            error!("{name}: {msg}");
+            let mut rec_guard = records.lock().expect("records lock");
+            let mut fail_guard = failures.lock().expect("failures lock");
+            for &engine in engines {
+                let rec = ResultRecord {
+                    id: case.id.clone(),
+                    suite: case.suite.clone(),
+                    fixture: case.fixture_rel.clone(),
+                    java: case.java_version.clone(),
+                    engine: engine.as_str().to_string(),
+                    outcome: Outcome::Fail,
+                    duration_ms: 0,
+                    diagnostic: Some(msg.clone()),
+                };
+                rec_guard.push(rec.clone());
+                fail_guard.push(rec);
+            }
+            return;
+        }
+    };
+
+    for &engine in engines {
+        let start = Instant::now();
+        let run_result = execute_ristretto(case, engine, reference.as_ref());
+        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let xfail_reason = case.xfail_reason(engine);
+        let (outcome, diagnostic) = match (run_result, xfail_reason) {
+            (Ok(()), None) => {
+                passed.fetch_add(1, Ordering::Relaxed);
+                info!("Passed ({}) {name} in {duration_ms}ms", engine.as_str());
+                (Outcome::Pass, None)
+            }
+            (Ok(()), Some(reason)) => {
+                let msg =
+                    format!("Unexpected pass (XPASS) — remove stale xfail (reason was: {reason})");
+                error!("XPASS ({}) {name}: {msg}", engine.as_str());
+                (Outcome::Xpass, Some(msg))
+            }
+            (Err(err), Some(reason)) => {
+                xfailed.fetch_add(1, Ordering::Relaxed);
+                warn!("XFAIL ({}) {name} ({reason}): {err}", engine.as_str());
+                (Outcome::Xfail, Some(format!("xfail ({reason}): {err}")))
+            }
+            (Err(err), None) => {
+                error!("Failed ({}) {name}: {err}", engine.as_str());
+                (Outcome::Fail, Some(err))
+            }
+        };
+
+        let record = ResultRecord {
+            id: case.id.clone(),
+            suite: case.suite.clone(),
+            fixture: case.fixture_rel.clone(),
+            java: case.java_version.clone(),
+            engine: engine.as_str().to_string(),
+            outcome,
+            duration_ms,
+            diagnostic,
+        };
+        records.lock().expect("records lock").push(record.clone());
+        if matches!(outcome, Outcome::Fail | Outcome::Xpass) {
+            failures.lock().expect("failures lock").push(record);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn case_classpaths(case: &ConformanceCase) -> Vec<PathBuf> {
+    let mut cps = vec![case.class_dir.clone()];
+    if let Some(suite_cp) = &case.suite_support_dir
+        && suite_cp.is_dir()
+    {
+        cps.push(suite_cp.clone());
+    }
+    if case.global_support_dir.is_dir() {
+        cps.push(case.global_support_dir.clone());
+    }
+    cps
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
+    let start = Instant::now();
+    let cps = case_classpaths(case);
+    let cp_str = std::env::join_paths(&cps).map_err(|e| InternalError(e.to_string()))?;
+    let mut base_args = vec![
+        "-Dstdout.encoding=UTF-8".to_string(),
+        "-Dstderr.encoding=UTF-8".to_string(),
+    ];
+    base_args.extend(case.jvm_args.iter().cloned());
+    base_args.extend(
+        case.system_properties
+            .iter()
+            .map(|(k, v)| format!("-D{k}={v}")),
+    );
+    base_args.push("-cp".to_string());
+    base_args.push(cp_str.to_string_lossy().into_owned());
+    base_args.push(TEST_CLASS_NAME.to_string());
+
+    let mut runs = Vec::with_capacity(case.argument_sets.len());
+    for main_args in &case.argument_sets {
+        let mut cmd = java::command(&case.java_home, "java");
+        cmd.args(&base_args)
+            .args(main_args)
+            .current_dir(&case.source_dir);
+        let output = process::run(&mut cmd, case.timeout)?;
+        if case.oracle == OracleMode::Differential {
+            output.require_success()?;
+        } else if output.timed_out {
+            return Err(InternalError(format!(
+                "Reference OpenJDK timed out for {}",
+                case.display_name()
+            )));
+        }
+        runs.push(ReferenceRun {
+            exit_code: output.exit_code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        });
+    }
+    Ok(ReferenceOutcome {
+        duration: start.elapsed(),
+        runs,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn execute_ristretto(
+    case: &ConformanceCase,
+    engine: Engine,
+    reference: Option<&ReferenceOutcome>,
+) -> std::result::Result<(), String> {
+    let worker_threads = if case.contended { 2 } else { 1 };
+    let actual_runs = if case.isolated {
+        run_isolated(case, engine, worker_threads)?
+    } else {
+        run_in_process(case, engine, worker_threads)?
+    };
+
+    match case.oracle {
+        OracleMode::Spec => {
+            for (args, run) in case.argument_sets.iter().zip(&actual_runs) {
+                if run.exit_code != Some(0) {
+                    return Err(format!(
+                        "spec oracle failed (exit {:?}) for args {args:?}\nstdout: {}\nstderr: {}",
+                        run.exit_code, run.stdout, run.stderr
+                    ));
+                }
+            }
+            Ok(())
+        }
+        OracleMode::Differential => {
+            let Some(reference) = reference else {
+                return Err("missing reference output for differential oracle".to_string());
+            };
+            for (args, (expected, actual)) in case
+                .argument_sets
+                .iter()
+                .zip(reference.runs.iter().zip(&actual_runs))
+            {
+                if actual.exit_code != Some(0) {
+                    return Err(format!(
+                        "non-zero exit {:?} for args {args:?}\nstdout: {}\nstderr: {}",
+                        actual.exit_code, actual.stdout, actual.stderr
+                    ));
+                }
+                if expected.stdout != actual.stdout {
+                    return Err(format!(
+                        "output mismatch for args {args:?}: expected {:?}, actual {:?}",
+                        expected.stdout, actual.stdout
+                    ));
+                }
+            }
+            let _ = reference.duration;
+            Ok(())
+        }
+        OracleMode::ExitCode => {
+            let Some(reference) = reference else {
+                return Err("missing reference output for exit_code oracle".to_string());
+            };
+            for (args, (expected, actual)) in case
+                .argument_sets
+                .iter()
+                .zip(reference.runs.iter().zip(&actual_runs))
+            {
+                if expected.exit_code != actual.exit_code {
+                    return Err(format!(
+                        "exit code mismatch for args {args:?}: expected {:?}, actual {:?}\nexpected stderr: {}\nactual stderr: {}",
+                        expected.exit_code, actual.exit_code, expected.stderr, actual.stderr
+                    ));
+                }
+                if expected.stdout != actual.stdout {
+                    return Err(format!(
+                        "stdout mismatch for args {args:?}: expected {:?}, actual {:?}",
+                        expected.stdout, actual.stdout
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_isolated(
+    case: &ConformanceCase,
+    engine: Engine,
+    worker_threads: usize,
+) -> std::result::Result<Vec<ReferenceRun>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let class_paths = case_classpaths(case);
+    let mut runs = Vec::with_capacity(case.argument_sets.len());
+    for args in &case.argument_sets {
+        let req = IsolatedRequest {
+            class_paths: class_paths.clone(),
+            source_dir: case.source_dir.clone(),
+            java_version: case.java_version.clone(),
+            system_properties: case.system_properties.clone(),
+            arguments: args.clone(),
+            interpreted: engine.is_interpreted(),
+            worker_threads,
+        };
+        let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "conformance_isolated_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ISOLATED_ENV_KEY, payload)
+        .current_dir(&case.source_dir);
+        let output = process::run(&mut cmd, case.timeout).map_err(|e| format!("{e:?}"))?;
+        if output.timed_out {
+            return Err(format!(
+                "isolated test timed out after {}s\nstdout: {}\nstderr: {}",
+                case.timeout.as_secs(),
+                output.stdout,
+                output.stderr
+            ));
+        }
+        runs.push(ReferenceRun {
+            exit_code: output.exit_code,
+            stdout: strip_cargo_test_wrapper(&output.stdout),
+            stderr: output.stderr,
+        });
+    }
+    Ok(runs)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn strip_cargo_test_wrapper(raw: &str) -> String {
+    // Strip the libtest harness header/footer around `--nocapture` output.
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if let Some(pos) = lines.iter().position(|l| l.starts_with("running 1 test")) {
+        lines.drain(..=pos);
+    }
+    if let Some(pos) = lines
+        .iter()
+        .rposition(|l| l.starts_with("test conformance_isolated_worker ..."))
+    {
+        lines.truncate(pos);
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_in_process(
+    case: &ConformanceCase,
+    engine: Engine,
+    worker_threads: usize,
+) -> std::result::Result<Vec<ReferenceRun>, String> {
+    let case = case.clone();
+    let timeout = case.timeout;
+    let join_res = std::thread::Builder::new()
+        .stack_size(TEST_THREAD_STACK_SIZE)
+        .spawn(move || {
+            std::panic::catch_unwind(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_threads)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let mut runs = Vec::with_capacity(case.argument_sets.len());
+                    for args in &case.argument_sets {
+                        let stdout = Arc::new(sync::Mutex::new(Vec::new()));
+                        let stderr = Arc::new(sync::Mutex::new(Vec::new()));
+                        let inv = run_vm_invocation(
+                            &case,
+                            args,
+                            engine.is_interpreted(),
+                            stdout.clone(),
+                            stderr.clone(),
+                        );
+                        if let Ok(res) = tokio::time::timeout(timeout, inv).await {
+                            runs.push(res?);
+                        } else {
+                            let out = String::from_utf8_lossy(&stdout.lock().await).into_owned();
+                            let err = String::from_utf8_lossy(&stderr.lock().await).into_owned();
+                            return Err(format!(
+                                "Test timed out after {}s (args: {args:?})\nstdout: {out}\nstderr: {err}",
+                                timeout.as_secs()
+                            ));
+                        }
+                    }
+                    Ok(runs)
+                })
+            })
+        })
+        .expect("spawn conformance thread")
+        .join()
+        .expect("conformance thread panicked");
+
+    match join_res {
+        Ok(res) => res,
+        Err(panic_payload) => Err(format!("panic: {panic_payload:?}")),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn run_vm_invocation(
+    case: &ConformanceCase,
+    arguments: &[String],
+    interpreted: bool,
+    stdout: Arc<sync::Mutex<Vec<u8>>>,
+    stderr: Arc<sync::Mutex<Vec<u8>>>,
+) -> std::result::Result<ReferenceRun, String> {
+    let cps = case_classpaths(case);
+    let cp_refs: Vec<&Path> = cps.iter().map(PathBuf::as_path).collect();
+    let class_path = ClassPath::from(&cp_refs);
+
+    let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+    let gc = GarbageCollector::with_config(gc_config);
+    let user_dir = strip_verbatim(&case.source_dir);
+
+    let mut builder = ConfigurationBuilder::new()
+        .class_path(class_path)
+        .java_version(&case.java_version)
+        .main_class(TEST_CLASS_NAME)
+        .stdout(stdout.clone())
+        .stderr(stderr.clone())
+        .garbage_collector(gc)
+        .add_system_property("user.dir", user_dir)
+        .interpreted(interpreted);
+    if !interpreted {
+        builder = builder.batch_compilation(false);
+    }
+    for (k, v) in &case.system_properties {
+        builder = builder.add_system_property(k, v);
+    }
+    let configuration = builder.build().map_err(|e| format!("{e:?}"))?;
+    let vm = VM::new(configuration).await.map_err(|e| format!("{e:?}"))?;
+
+    let mut exit_code: Option<i32> = Some(0);
+    let mut err_text: Option<String> = None;
+    match vm.invoke_main(arguments).await {
+        Ok(_) | Err(ristretto_vm::Error::Exit(0)) => {}
+        Err(ristretto_vm::Error::Exit(code)) => {
+            exit_code = Some(code);
+        }
+        Err(err) => {
+            exit_code = Some(1);
+            err_text = Some(err.to_string());
+        }
+    }
+    let _ = vm.wait_for_non_daemon_threads().await;
+    if exit_code == Some(0)
+        && let Some(code) = vm.exit_code()
+        && code != 0
+    {
+        exit_code = Some(code);
+    }
+
+    let out_str = String::from_utf8_lossy(&stdout.lock().await).into_owned();
+    let mut err_str = String::from_utf8_lossy(&stderr.lock().await).into_owned();
+    if let Some(extra) = err_text {
+        if !err_str.is_empty() && !err_str.ends_with('\n') {
+            err_str.push('\n');
+        }
+        err_str.push_str(&extra);
+    }
+
+    Ok(ReferenceRun {
+        exit_code,
+        stdout: out_str,
+        stderr: err_str,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn strip_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_report(path: &Path, records: &[ResultRecord]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let report = ConformanceReport {
+        records: records.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&report).map_err(|e| InternalError(e.to_string()))?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn deterministic_id_mapping_matches_matrix() {
+    assert_eq!(case_dir_name("JVMS.", "JVMS.5.3.5"), "s5_3_5");
+    assert_eq!(
+        case_dir_name("JVMS.", "JVMS.5.3.5.FINAL_METHOD"),
+        "s5_3_5_final_method"
+    );
+    assert_eq!(case_dir_name("JVMS.", "JVMS.6.IADD"), "s6_iadd");
+    assert_eq!(
+        case_dir_name("VH.", "VH.FIELD_ARRAY.MODES"),
+        "field_array_modes"
+    );
+    assert_eq!(
+        case_dir_name("VH.", "JVMS.LDC.VARHANDLE"),
+        "jvms_ldc_varhandle"
+    );
+}
+
+#[cfg(target_family = "wasm")]
+#[test]
+fn conformance_tests() {
+    let _ = (TEST_CLASS_NAME, TEST_THREAD_STACK_SIZE, ISOLATED_ENV_KEY);
+    info!("conformance_tests skipped on wasm: subprocess/threading unsupported");
+}

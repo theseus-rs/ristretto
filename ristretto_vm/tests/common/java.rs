@@ -41,26 +41,70 @@ pub fn compile(
     java8_bytecode: bool,
     timeout: Duration,
 ) -> Result<Output> {
+    compile_sources(
+        home,
+        source_dir,
+        class_dir,
+        &[source_dir.join("Test.java")],
+        &[],
+        java_release,
+        java8_bytecode,
+        timeout,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit javac invocation parameters"
+)]
+pub fn compile_sources(
+    home: &Path,
+    source_dir: &Path,
+    class_dir: &Path,
+    sources: &[PathBuf],
+    extra_classpath: &[PathBuf],
+    java_release: Option<&str>,
+    java8_bytecode: bool,
+    timeout: Duration,
+) -> Result<Output> {
     std::fs::create_dir_all(class_dir)?;
     let mut javac = command(home, "javac");
     javac.arg("-parameters");
     if let Some(release) = java_release {
-        // Fixtures using records or nest attributes can opt into newer bytecode.
-        javac.args(["--release", release]);
+        if release == "8" && is_jdk8_home(home) {
+            // JDK 8 javac does not recognize `--release`.
+            javac.args(["-source", "8", "-target", "8"]);
+        } else {
+            javac.args(["--release", release]);
+        }
     } else if java8_bytecode {
         javac.args(["-source", "8", "-target", "8"]);
     }
-    // javac also compiles referenced helper sources from the fixture directory.
+    let mut cp_entries = Vec::with_capacity(extra_classpath.len() + 1);
+    cp_entries.push(source_dir.to_path_buf());
+    cp_entries.extend(extra_classpath.iter().cloned());
+    let classpath =
+        std::env::join_paths(&cp_entries).map_err(|error| InternalError(error.to_string()))?;
     javac
         .arg("-d")
         .arg(class_dir)
         .arg("-cp")
-        .arg(source_dir)
-        .arg(source_dir.join("Test.java"))
+        .arg(classpath)
+        .args(sources)
         .current_dir(source_dir);
     let output = process::run(&mut javac, timeout)?;
     output.require_success()?;
     Ok(output)
+}
+
+fn is_jdk8_home(home: &Path) -> bool {
+    home.join("lib/tools.jar").is_file()
+        || home.join("jre/lib/rt.jar").is_file()
+        || home.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s == "8" || s.starts_with("8."))
+        })
 }
 
 pub fn runtime_properties(path: &Path) -> Result<HashMap<String, String>> {

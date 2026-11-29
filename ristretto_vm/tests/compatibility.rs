@@ -274,6 +274,9 @@ fn collect_test_dirs(tests_root_dir: &PathBuf) -> Result<Vec<PathBuf>> {
             && let Some(test_dir) = entry.path().parent()
         {
             let test_dir = test_dir.strip_prefix(tests_root_dir).unwrap_or(test_dir);
+            if test_dir.starts_with("conformance") {
+                continue;
+            }
             test_paths.push(test_dir.to_path_buf());
         }
     }
