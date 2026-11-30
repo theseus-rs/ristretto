@@ -1,0 +1,90 @@
+# Java SE 8-25 JLS Modern Language Features (Java 11-25) conformance catalog (jls/modern_features).
+version = 2
+suite = "jls/modern_features"
+id_prefix = "JLS."
+inventory = true
+
+[spec]
+jls3_10 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.6"
+jls7_7 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.4"
+jls8_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2"
+jls8_8 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.8.7"
+jls8_10 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10"
+jls14_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4"
+jls14_11 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11"
+jls14_30 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30"
+jls15_28 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28"
+
+[[case]]
+id = "JLS.14.4.LOCAL_VAR_INFERENCE"
+spec = ["jls14_4"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Local variable type inference (var) preserves non-denotable anonymous types and works in enhanced for/try."
+
+[[case]]
+id = "JLS.7.7.NESTMATES_PRIVATE_ACCESS"
+spec = ["jls7_7"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Nestmates access private members directly and report consistent getNestHost/getNestMembers/isNestmateOf metadata."
+
+[[case]]
+id = "JLS.3.10.TEXT_BLOCKS"
+spec = ["jls3_10"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Text blocks strip incidental indentation and process \\s and line-continuation escapes."
+
+[[case]]
+id = "JLS.15.28.SWITCH_EXPRESSIONS"
+spec = ["jls15_28"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Switch expressions evaluate arrow arms, multi-constants, yield blocks, and exhaustive enums."
+
+[[case]]
+id = "JLS.8.10.RECORDS"
+spec = ["jls8_10"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Records execute compact constructors, synthesize equals/hashCode/toString, and expose reflection metadata."
+
+[[case]]
+id = "JLS.8.1.SEALED_CLASSES"
+spec = ["jls8_1"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Sealed classes expose isSealed() and getPermittedSubclasses() matching permitted final/non-sealed subtypes."
+[[case.xfail]]
+java = "$jdk17_plus"
+engine = ["all"]
+reason = "Class.isSealed()/getPermittedSubclasses() does not reflect PermittedSubclasses attribute in Ristretto"
+
+[[case]]
+id = "JLS.14.30.PATTERN_INSTANCEOF"
+spec = ["jls14_30"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Pattern matching for instanceof binds pattern variables safely and handles null as false."
+
+[[case]]
+id = "JLS.14.30.RECORD_PATTERNS"
+spec = ["jls14_30"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Nested record patterns deconstruct components recursively including generic records."
+
+[[case]]
+id = "JLS.14.11.SWITCH_PATTERNS"
+spec = ["jls14_11"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Pattern matching for switch supports type patterns, guarded when clauses, case null, and sealed exhaustiveness."
+
+[[case]]
+id = "JLS.8.8.FLEXIBLE_CONSTRUCTOR_BODIES"
+spec = ["jls8_8"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Flexible constructor bodies (JEP 513) execute prologue validation and field initialization before super()."

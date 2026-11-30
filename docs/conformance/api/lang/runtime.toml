@@ -1,0 +1,93 @@
+# Java SE 8-25 Java SE java.lang Runtime conformance catalog (api/lang/runtime).
+version = 2
+suite = "api/lang/runtime"
+id_prefix = "API.LANG."
+inventory = true
+
+[spec]
+lang = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/package-summary.html"
+ref = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html"
+
+[[case]]
+id = "API.LANG.CLASSLOADER_DELEGATION"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Custom ClassLoader delegates java.lang.* to parent and isolates its own defined classes."
+
+[[case]]
+id = "API.LANG.THREADS_LIFECYCLE"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Thread transitions NEW -> RUNNABLE -> TERMINATED, supports daemon flag and UncaughtExceptionHandler."
+
+[[case]]
+id = "API.LANG.THREAD_LOCAL"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ThreadLocal isolates per-thread values and remove() resets to initialValue; InheritableThreadLocal propagates to child."
+
+[[case]]
+id = "API.LANG.VIRTUAL_THREADS"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Virtual threads report isVirtual() == true and run concurrently through Thread.ofVirtual() and ExecutorService."
+
+[[case]]
+id = "API.LANG.STACK_WALKER"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "StackWalker walks frames in top-down order and identifies getCallerClass() with RETAIN_CLASS_REFERENCE."
+[[case.xfail]]
+java = ["11", "17", "21"]
+engine = ["all"]
+reason = "StackWalker throws NullPointerException on Java 11/17/21 in Ristretto"
+
+[[case]]
+id = "API.LANG.REFERENCES"
+spec = ["ref"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "WeakReference, SoftReference, and PhantomReference return expected referents and support clear()/ReferenceQueue."
+
+[[case]]
+id = "API.LANG.STRING_ENCODING"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "String UTF-8/UTF-16 byte conversions, surrogate code points, and intern() preserve exact character semantics."
+
+[[case]]
+id = "API.LANG.MATH_STRICT_MATH"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Math exact arithmetic detects overflow, floorDiv/floorMod round toward -infinity, and NaN/signed-zero rules hold."
+
+[[case]]
+id = "API.LANG.SYSTEM_ARRAYCOPY"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "System.arraycopy handles overlapping regions safely and throws ArrayStoreException on incompatible elements."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "System.arraycopy does not preserve copied prefix before throwing ArrayStoreException"
+
+[[case]]
+id = "API.LANG.MODULE_LAYER"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "ModuleLayer.boot() exposes java.base with expected name, descriptor, and exported packages."

@@ -1,0 +1,94 @@
+# Java SE 8-25 Java SE I/O, NIO, Net, Security & Serialization conformance catalog (api/io_net_security/intrinsics).
+version = 2
+suite = "api/io_net_security/intrinsics"
+id_prefix = "API.STDLIB."
+inventory = true
+
+[spec]
+io = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/package-summary.html"
+nio = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/package-summary.html"
+net = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/package-summary.html"
+sec = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/security/package-summary.html"
+
+[[case]]
+id = "API.STDLIB.IO_FILE_STREAMS"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileOutputStream, FileInputStream, and RandomAccessFile read, write, seek, and delete temporary files accurately."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 FileOutputStream/RandomAccessFile throws InternalError in Ristretto"
+
+[[case]]
+id = "API.STDLIB.NIO_BYTE_BUFFER"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Heap and direct ByteBuffers honor byte order, flip/compact/slice, and typed views."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 DirectByteBuffer/asIntBuffer byte order mismatch in Ristretto"
+
+[[case]]
+id = "API.STDLIB.NIO_FILE_CHANNEL"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Files and FileChannel support positional read/write, truncate, and round-trip byte arrays."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 FileChannel.open throws InternalError in Ristretto"
+
+[[case]]
+id = "API.STDLIB.ZIP_DEFLATE"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ZipOutputStream, ZipInputStream, and CRC32 compress and decompress entries losslessly."
+
+[[case]]
+id = "API.STDLIB.NET_LOOPBACK_TCP"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ServerSocket and Socket transfer bytes reliably over IPv4 loopback on an ephemeral port."
+[[case.xfail]]
+java = ["17"]
+engine = ["all"]
+reason = "Java 17 ServerSocket/Socket loopback throws SocketException in Ristretto"
+
+[[case]]
+id = "API.STDLIB.NET_LOOPBACK_UDP"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+timeout_secs = 30
+expect = "DatagramSocket sends and receives UDP packets over loopback on an ephemeral port."
+
+[[case]]
+id = "API.STDLIB.SECURITY_DIGEST_RANDOM"
+spec = ["sec"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MessageDigest computes exact SHA-256 vectors and SecureRandom produces non-constant random bytes."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 security provider lookup throws NoSuchAlgorithmException for SHA-256 in Ristretto"
+
+[[case]]
+id = "API.STDLIB.SERIALIZATION_ROUNDTRIP"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ObjectOutputStream/ObjectInputStream round-trip cyclic object graphs while skipping transient fields."
+[[case.xfail]]
+java = ["8", "11", "17", "21"]
+engine = ["all"]
+reason = "Ristretto verifier rejects generated ObjectStreamClass reflection accessor on Java 8-21"

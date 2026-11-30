@@ -8,6 +8,7 @@ APIs across all supported LTS releases (**Java 8, 11, 17, 21, and 25**).
 
 Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/` 1:1:
 
+**JVMS Layer (`jvms/`)**
 - `docs/conformance/jvms/ch1_intro.toml` ↔ `tests/conformance/jvms/ch1_intro/`
 - `docs/conformance/jvms/ch2_structure.toml` ↔ `tests/conformance/jvms/ch2_structure/`
 - `docs/conformance/jvms/ch3_compiling.toml` ↔ `tests/conformance/jvms/ch3_compiling/`
@@ -15,7 +16,21 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/jvms/ch5_linking.toml` ↔ `tests/conformance/jvms/ch5_linking/`
 - `docs/conformance/jvms/ch6_instructions.toml` ↔ `tests/conformance/jvms/ch6_instructions/`
 - `docs/conformance/jvms/ch7_opcodes.toml` ↔ `tests/conformance/jvms/ch7_opcodes/`
+
+**JLS Layer (`jls/`)**
+- `docs/conformance/jls/jmm.toml` ↔ `tests/conformance/jls/jmm/`
+- `docs/conformance/jls/types_generics.toml` ↔ `tests/conformance/jls/types_generics/`
+- `docs/conformance/jls/lambdas_methods.toml` ↔ `tests/conformance/jls/lambdas_methods/`
+- `docs/conformance/jls/modern_features.toml` ↔ `tests/conformance/jls/modern_features/`
+
+**Core SE API Layer (`api/`)**
 - `docs/conformance/api/invoke/varhandle.toml` ↔ `tests/conformance/api/invoke/varhandle/`
+- `docs/conformance/api/invoke/methodhandle.toml` ↔ `tests/conformance/api/invoke/methodhandle/`
+- `docs/conformance/api/reflect/reflection.toml` ↔ `tests/conformance/api/reflect/reflection/`
+- `docs/conformance/api/lang/runtime.toml` ↔ `tests/conformance/api/lang/runtime/`
+- `docs/conformance/api/foreign/ffm.toml` ↔ `tests/conformance/api/foreign/ffm/`
+- `docs/conformance/api/concurrent/concurrency.toml` ↔ `tests/conformance/api/concurrent/concurrency/`
+- `docs/conformance/api/io_net_security/intrinsics.toml` ↔ `tests/conformance/api/io_net_security/intrinsics/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 
