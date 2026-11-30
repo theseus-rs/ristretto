@@ -49,6 +49,9 @@ jobs:
           key: build-checks
           shared-key: build-checks
 
+      - name: Verify the alpha JVM's collector dependencies
+        run: python3 benchmarks/gc/release/verify_alpha_heap.py
+
       - name: Check the project
         run: cargo check --workspace --all-targets --all-features
 
@@ -64,15 +67,14 @@ jobs:
       - name: Build the packaged native preview features
         run: |
           python3 .github/scripts/check-packaged-features.py \
-            ristretto_gc/experimental-canonical-runtime \
-            ristretto_vm/experimental-canonical-jit \
+            ristretto_gc \
+            ristretto_vm/execution-profile ristretto_vm/experimental-reference-dispatch \
             ristretto_jit/experimental-reference-dispatch
 
-      - name: Build the packaged WASI interpreter features
+      - name: Build the packaged WASI interpreter and collector
         run: |
           python3 .github/scripts/check-packaged-features.py --target wasm32-wasip2 \
-            ristretto_gc/experimental-canonical-runtime \
-            ristretto_vm/experimental-canonical-runtime
+            ristretto_vm/execution-profile
 
   release-builds:
     name: Release builds
@@ -117,7 +119,7 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +217,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: wasmtime
+
+      - name: Test bare WebAssembly garbage collection
+        if: ${{ matrix.platform == 'wasm32' }}
+        run: |
+          cargo build -p ristretto_gc --example wasm_smoke --target wasm32-unknown-unknown
+          wasmtime run --invoke gc_smoke target/wasm32-unknown-unknown/debug/examples/wasm_smoke.wasm
 
       - name: Tests (wasm32-wasip2)
         if: ${{ matrix.platform == 'wasm32' }}
@@ -492,8 +500,9 @@ jobs:
         run: |
           cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
 
-      # The host benchmark spawns native tools and measures process groups; exercise it on
-      # native runners because QEMU user emulation cannot run its subprocess protocol.
+      # The host benchmark and process test helpers spawn native tools/subprocesses and measure
+      # process groups; exercise them on native runners because QEMU user emulation cannot run
+      # their subprocess protocol.
       - name: Tests (linux-riscv64)
         if: ${{ matrix.platform == 'linux-riscv64' }}
         env:
@@ -510,10 +519,11 @@ jobs:
             --exclude ristretto_java \
             --exclude ristretto_javac \
             --exclude ristretto_playground \
+            --exclude ristretto_test_util \
             --exclude embedded_jvm \
             --exclude ristretto_vm
 
-      # Keep host benchmark process tests on native runners, as for RISC-V above.
+      # Keep host benchmark and subprocess helper tests on native runners, as for RISC-V above.
       - name: Tests (linux-s390x)
         if: ${{ matrix.platform == 'linux-s390x' }}
         env:
@@ -530,6 +540,7 @@ jobs:
             --exclude ristretto_java \
             --exclude ristretto_javac \
             --exclude ristretto_playground \
+            --exclude ristretto_test_util \
             --exclude embedded_jvm \
             --exclude ristretto_jit \
             --exclude ristretto_vm

@@ -553,6 +553,13 @@ mod tests {
     }
 
     #[test]
+    fn test_instantiation_error() {
+        let error = JavaError::InstantiationError("AbstractTarget".to_string());
+        assert_eq!(error.class_name(), "java.lang.InstantiationError");
+        assert_eq!(error.message(), "AbstractTarget");
+    }
+
+    #[test]
     fn test_io_exception() {
         let error = JavaError::IoException("foo".to_string());
         assert_eq!(error.class_name(), "java.io.IOException");

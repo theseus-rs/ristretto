@@ -11,7 +11,7 @@ fn session_id(parameters: &mut Parameters) -> Result<i64> {
     let session = parameters
         .pop_reference()?
         .ok_or(JavaError::NullPointerException(None))?;
-    Ok(session.as_ptr_i64())
+    Ok(session.as_handle_i64())
 }
 
 fn try_close<T: Thread + 'static>(

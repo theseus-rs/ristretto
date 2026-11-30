@@ -1,4 +1,4 @@
-//! Protocol checks only; canonical collector ownership is tested by the VM bridge.
+//! Protocol checks only; GC collector ownership is tested by the VM bridge.
 #![allow(unsafe_code)]
 #![expect(
     clippy::cast_ptr_alignment,

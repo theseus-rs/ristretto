@@ -10,7 +10,7 @@ use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use crate::{Result, Value};
 use ristretto_classfile::ClassAccessFlags;
-use ristretto_classloader::{Class, Object, Reference};
+use ristretto_classloader::{Class, Object, Reference, ReferenceWriteGuardExt};
 use ristretto_gc::Gc;
 use ristretto_gc::sync::RwLock;
 use ristretto_types::Assignable;
@@ -223,31 +223,25 @@ pub(crate) fn aastore_sync(stack: &mut OperandStack) -> Result<bool> {
     let mut deferred_value = Some(value);
     let can_fast_store = {
         let mut guard = reference.write();
-        let Reference::Array(object_array) = &mut *guard else {
-            return Err(InvalidStackValue {
-                expected: "reference array".to_string(),
-                actual: guard.to_string(),
-            });
+        let (length, is_object_array) = {
+            let Reference::Array(object_array) = &*guard else {
+                return Err(InvalidStackValue {
+                    expected: "reference array".to_string(),
+                    actual: guard.to_string(),
+                });
+            };
+            (
+                object_array.elements.len(),
+                object_array.class.name() == "[Ljava/lang/Object;",
+            )
         };
-        let length = object_array.elements.len();
-        let original_index = index;
-        let idx = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        })?;
-        if idx >= length {
-            return Err(ArrayIndexOutOfBoundsException {
-                index: original_index,
-                length,
-            }
-            .into());
-        }
+        let idx = reference_array_index(index, length)?;
         let is_null = deferred_value.as_ref().is_some_and(Option::is_none);
-        if is_null || object_array.class.name() == "[Ljava/lang/Object;" {
-            if let Some(element) = object_array.elements.get_mut(idx)
-                && let Some(val) = deferred_value.take()
-            {
-                *element = Value::Object(val);
+        if is_null || is_object_array {
+            if let Some(val) = deferred_value.take() {
+                guard
+                    .set_array_element(idx, Value::Object(val))
+                    .map_err(|_| ArrayIndexOutOfBoundsException { index, length })?;
             }
             true
         } else {
@@ -273,54 +267,65 @@ pub(crate) async fn aastore(frame: &Frame, stack: &mut OperandStack) -> Result<E
     let Some(reference) = stack.pop_object()? else {
         return Err(NullPointerException(None).into());
     };
+    let thread = frame.thread()?;
+    store_reference_array(&thread, &reference, index, value).await?;
+    Ok(Continue)
+}
 
-    let (array_class, idx) = {
+/// Checked reference-array publication shared by interpreter and compiled helpers.
+/// Array/value owners outlive every await; payload guards never cross resolution.
+pub(crate) async fn store_reference_array(
+    thread: &Thread,
+    reference: &Gc<RwLock<Reference>>,
+    index: i32,
+    value: Option<Gc<RwLock<Reference>>>,
+) -> Result<()> {
+    let class = {
         let guard = reference.read();
-        let Reference::Array(object_array) = &*guard else {
+        let Reference::Array(array) = &*guard else {
             return Err(InvalidStackValue {
-                expected: "reference array".to_string(),
+                expected: "reference array".to_owned(),
                 actual: guard.to_string(),
             });
         };
-        let length = object_array.elements.len();
-        let original_index = index;
-        let idx = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        })?;
-        if idx >= length {
-            return Err(ArrayIndexOutOfBoundsException {
-                index: original_index,
-                length,
-            }
-            .into());
-        }
-        (object_array.class.clone(), idx)
+        reference_array_index(index, array.elements.len())?;
+        array.class.clone()
     };
-
-    if let Some(ref val_ref) = value {
-        let thread = frame.thread()?;
-        let component_class = thread.array_component_class(&array_class).await?;
-        if !is_instance_of(&thread, val_ref, &component_class).await? {
-            let value_class_name = val_ref.read().class_name()?.replace('/', ".");
+    if let Some(value) = &value {
+        // Resolve the actual component definition, including hidden/sibling-loader
+        // classes. A type test must not initialize either component or value class.
+        let component = thread.array_component_class(&class).await?;
+        if !is_instance_of(thread, value, &component).await? {
+            let value_class_name = value.read().class_name()?.replace('/', ".");
             return Err(ArrayStoreException(value_class_name).into());
         }
     }
-
     let mut guard = reference.write();
-    let Reference::Array(object_array) = &mut *guard else {
-        return Err(InvalidStackValue {
-            expected: "reference array".to_string(),
-            actual: guard.to_string(),
-        });
+    let Reference::Array(array) = &*guard else {
+        return Err(InternalError(
+            "array storage changed during aastore".to_owned(),
+        ));
     };
-    let length = object_array.elements.len();
-    if let Some(element) = object_array.elements.get_mut(idx) {
-        *element = Value::Object(value);
-    } else {
-        return Err(ArrayIndexOutOfBoundsException { index, length }.into());
+    // Java array class/length are immutable. Native embedding can still replace
+    // a managed value; reject a changed type rather than commit an unchecked edge.
+    if !Arc::ptr_eq(&class, &array.class) {
+        return Err(InternalError(
+            "array class changed during aastore".to_owned(),
+        ));
     }
-    Ok(Continue)
+    let slot = reference_array_index(index, array.elements.len())?;
+    let length = array.elements.len();
+    guard
+        .set_array_element(slot, Value::Object(value))
+        .map_err(|_| ArrayIndexOutOfBoundsException { index, length })?;
+    Ok(())
+}
+
+fn reference_array_index(index: i32, length: usize) -> Result<usize> {
+    usize::try_from(index)
+        .ok()
+        .filter(|index| *index < length)
+        .ok_or_else(|| ArrayIndexOutOfBoundsException { index, length }.into())
 }
 
 /// # References
@@ -370,25 +375,26 @@ pub(crate) async fn new(
     index: u16,
 ) -> Result<ExecutionResult> {
     let thread = frame.thread()?;
-    let constant_pool = frame.class().constant_pool();
-    let class_name = constant_pool.try_get_class(index)?;
-    // Resolve and validate that the class is concrete (not interface or abstract) before
-    // initializing it per JVMS §6.5.new.
-    let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
-    if class.is_interface()
-        || class
-            .class_file()
-            .access_flags
-            .contains(ClassAccessFlags::ABSTRACT)
+    let class = frame.allocation_class(&thread, index).await?;
+    // Allocate object with all instance fields zeroed (does NOT call constructor)
+    let object = Object::new_in_async(thread.vm()?.garbage_collector(), class).await?;
+    let reference =
+        Value::try_new_object_async(thread.vm()?.garbage_collector(), Reference::Object(object))
+            .await?;
+    stack.push(reference)?;
+    Ok(Continue)
+}
+
+/// Check the resolved target before `new` can run its class initializer (JVMS §6.5).
+pub(crate) fn check_new_target(class: &Class) -> Result<()> {
+    if class
+        .class_file()
+        .access_flags
+        .intersects(ClassAccessFlags::ABSTRACT | ClassAccessFlags::INTERFACE)
     {
         return Err(InstantiationError(class.name().replace('/', ".")).into());
     }
-    thread.initialize_class(&class).await?;
-    // Allocate object with all instance fields zeroed (does NOT call constructor)
-    let object = Object::new(class)?;
-    let reference = Value::new_object(thread.vm()?.garbage_collector(), Reference::Object(object));
-    stack.push(reference)?;
-    Ok(Continue)
+    Ok(())
 }
 
 /// # References
@@ -454,7 +460,7 @@ pub(crate) async fn instanceof(
 }
 
 #[inline]
-async fn is_instance_of(
+pub(crate) async fn is_instance_of(
     thread: &Thread,
     object: &Gc<RwLock<Reference>>,
     class: &Arc<Class>,
@@ -485,6 +491,10 @@ async fn is_instance_of(
 
     class.is_assignable_from(thread, &object_class).await
 }
+
+#[cfg(test)]
+#[path = "reference_store_tests.rs"]
+mod reference_store_tests;
 
 #[cfg(test)]
 mod tests {
@@ -629,7 +639,7 @@ mod tests {
         let class = thread.class("java/lang/Object").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![42i8].into_boxed_slice()),
+            Reference::ByteArray(vec![42i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
@@ -666,7 +676,7 @@ mod tests {
         let class = thread.class("java/lang/Object").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![42i8].into_boxed_slice()),
+            Reference::ByteArray(vec![42i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
@@ -688,7 +698,7 @@ mod tests {
         let class = thread.class("java/lang/Object").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![42i8].into_boxed_slice()),
+            Reference::ByteArray(vec![42i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
@@ -720,7 +730,7 @@ mod tests {
         let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![3i8].into_boxed_slice()),
+            Reference::ByteArray(vec![3i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
@@ -794,6 +804,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aastore_rejects_incompatible_value_without_store() -> Result<()> {
+        let (vm, thread, frame) = crate::test::frame().await?;
+        let array_class = thread.class("[Ljava/lang/String;").await?;
+        let array = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((array_class, vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let class = thread.class("java/lang/Object").await?;
+        let value = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::Object(Object::new_in_async(vm.garbage_collector(), class).await?),
+        )
+        .await?;
+        let mut stack = OperandStack::with_max_size(3);
+        stack.push(array.clone())?;
+        stack.push_int(0)?;
+        stack.push(value)?;
+        let result = aastore(&frame, &mut stack).await;
+        assert!(
+            matches!(result, Err(JavaError(ArrayStoreException(_)))),
+            "{result:?}"
+        );
+        assert!(
+            array
+                .as_class_vec_ref()?
+                .1
+                .first()
+                .is_some_and(Value::is_null)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_aastore_invalid_value() -> Result<()> {
         let (_vm, thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
@@ -820,7 +864,7 @@ mod tests {
         let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![3i8].into_boxed_slice()),
+            Reference::ByteArray(vec![3i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
@@ -843,7 +887,7 @@ mod tests {
         let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
-            Reference::ByteArray(vec![3i8].into_boxed_slice()),
+            Reference::ByteArray(vec![3i8].into()),
         );
         let reference = Reference::try_from((class, vec![object.clone()]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);

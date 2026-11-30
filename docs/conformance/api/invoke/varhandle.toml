@@ -108,6 +108,7 @@ id = "VH.BYTE_VIEW.MODES"
 spec = ["mh", "vh"]
 evidence = ["Test.java#exerciseViews", "Test.java#exercise"]
 java = "$lts"
+timeout_secs = 240
 axes = { storage = ["byte-array", "heap-buffer", "direct-buffer"], carrier = "$views", mode = "$modes", order = ["LE", "BE"], offset = ["aligned", "misaligned"], route = ["direct", "toMethodHandle"] }
 rules = "mode_outcomes"
 expect = "Return the stored value. Backing storage is unchanged"

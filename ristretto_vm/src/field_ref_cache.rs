@@ -9,7 +9,8 @@ use dashmap::DashMap;
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
 };
-use ristretto_classloader::{Class, Field, Object, Value};
+use ristretto_classloader::{Class, Field, Object, Reference, ReferenceWriteGuardExt, Value};
+use ristretto_gc::sync::RwLockWriteGuard;
 use std::sync::{Arc, OnceLock, RwLock};
 
 pub(crate) type FieldRefEntry = OnceLock<Arc<ResolvedFieldRef>>;
@@ -62,6 +63,10 @@ pub(crate) struct ResolvedFieldRef {
 }
 
 impl ResolvedFieldRef {
+    pub(crate) fn field_type(&self) -> &FieldType {
+        self.field.field_type()
+    }
+
     pub(crate) fn is_static(&self) -> bool {
         matches!(self.storage, FieldStorage::Static(_))
     }
@@ -87,15 +92,20 @@ impl ResolvedFieldRef {
 
     /// Final writes are checked for each instruction, since frames share resolved references.
     pub(crate) fn check_write(&self, frame: &Frame) -> Result<()> {
+        self.check_write_from(frame.class(), Some(frame.method().name()))
+    }
+
+    /// Embedding helpers without a Java frame cannot authorize constructor-only writes.
+    pub(crate) fn check_write_from(&self, caller: &Arc<Class>, method: Option<&str>) -> Result<()> {
         if self.field.access_flags().contains(FieldAccessFlags::FINAL)
-            && (!Arc::ptr_eq(frame.class(), &self.declaring_class)
+            && (!Arc::ptr_eq(caller, &self.declaring_class)
                 || (self.declaring_class.class_file().version >= JAVA_9
-                    && frame.method().name()
-                        != if self.is_static() {
+                    && method
+                        != Some(if self.is_static() {
                             CLASS_INITIALIZER_NAME
                         } else {
                             CONSTRUCTOR_NAME
-                        }))
+                        })))
         {
             return Err(IllegalAccessError(
                 [
@@ -104,9 +114,9 @@ impl ResolvedFieldRef {
                     ".",
                     self.field.name(),
                     " from ",
-                    frame.class().name(),
+                    caller.name(),
                     ".",
-                    frame.method().name(),
+                    method.unwrap_or("<no Java frame>"),
                 ]
                 .concat(),
             )
@@ -171,8 +181,12 @@ impl ResolvedFieldRef {
         Ok(object.value_at_slot(self.instance_slot(object)?)?)
     }
 
-    pub(crate) fn put(&self, object: &mut Object, value: Value) -> Result<()> {
-        let slot = self.instance_slot(object)?;
+    pub(crate) fn put(
+        &self,
+        object: &mut RwLockWriteGuard<'_, Reference>,
+        value: Value,
+    ) -> Result<()> {
+        let slot = self.instance_slot(object.as_object_ref()?)?;
         let value = self.field.checked_value(value)?;
         Ok(object.set_value_at_slot(slot, value)?)
     }
@@ -206,27 +220,42 @@ pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<R
         .field_refs()?
         .get(index)
         .ok_or(ristretto_classfile::Error::InvalidConstantPoolIndex(index))?;
+    // Preserve the interpreter's cache-hit path without upgrading its weak thread.
+    if let Some(resolved) = entry.get() {
+        return Ok(resolved.clone());
+    }
+    let thread = frame.thread()?;
+    resolve_field_reference(&thread, frame.class(), entry, index).await
+}
+
+/// Resolution shared by interpreter frames and owning JIT contexts. The entry
+/// belongs to this exact referring class's VM-owned constant-pool table.
+pub(crate) async fn resolve_field_reference(
+    thread: &crate::Thread,
+    caller: &Arc<Class>,
+    entry: &FieldRefEntry,
+    index: u16,
+) -> Result<Arc<ResolvedFieldRef>> {
     if let Some(resolved) = entry.get() {
         return Ok(resolved.clone());
     }
 
-    let pool = frame.class().constant_pool();
+    let pool = caller.constant_pool();
     let (class_index, name_and_type) = pool.try_get_field_ref(index)?;
     let (name_index, descriptor_index) = pool.try_get_name_and_type(*name_and_type)?;
     let name = pool.try_get_utf8(*name_index)?.to_string();
     let descriptor = pool.try_get_utf8(*descriptor_index)?.to_string();
     let field_type = FieldType::parse(&descriptor)?;
-    let thread = frame.thread()?;
     let target = crate::instruction::resolve_symbolic_class(
-        &thread,
-        frame.class(),
+        thread,
+        caller,
         pool.try_get_class(*class_index)?,
     )
     .await?;
     let (declaring_class, field) = target
         .resolve_field(&name, Some(&field_type))?
         .ok_or_else(|| NoSuchFieldError([target.name(), ".", &name, ":", &descriptor].concat()))?;
-    let protected_receiver = check_access(frame, &declaring_class, &field).await?;
+    let protected_receiver = check_access(thread, caller, &declaring_class, &field).await?;
     let slot = declaring_class.field_storage_slot(&field)?;
     let storage = if field.access_flags().contains(FieldAccessFlags::STATIC) {
         FieldStorage::Static(declaring_class.static_storage(slot)?)
@@ -244,22 +273,7 @@ pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<R
 }
 
 fn same_runtime_package(first: &Arc<Class>, second: &Arc<Class>) -> Result<bool> {
-    let first_package = first
-        .name()
-        .rsplit_once('/')
-        .map_or("", |(package, _)| package);
-    let second_package = second
-        .name()
-        .rsplit_once('/')
-        .map_or("", |(package, _)| package);
-    if first_package != second_package {
-        return Ok(false);
-    }
-    Ok(match (first.class_loader()?, second.class_loader()?) {
-        (Some(first), Some(second)) => Arc::ptr_eq(&first, &second),
-        (None, None) => true,
-        _ => false,
-    })
+    Ok(first.same_runtime_package(second)?)
 }
 
 fn is_subclass_or_same(class: &Arc<Class>, parent: &Arc<Class>) -> Result<bool> {
@@ -274,23 +288,17 @@ fn is_subclass_or_same(class: &Arc<Class>, parent: &Arc<Class>) -> Result<bool> 
 }
 
 async fn check_access(
-    frame: &Frame,
+    thread: &crate::Thread,
+    caller: &Arc<Class>,
     class: &Arc<Class>,
     field: &Field,
 ) -> Result<Option<Arc<Class>>> {
-    let caller = frame.class();
     let flags = field.access_flags();
     if Arc::ptr_eq(caller, class) || flags.contains(FieldAccessFlags::PUBLIC) {
         return Ok(None);
     }
     if flags.contains(FieldAccessFlags::PRIVATE) {
-        if ristretto_types::method_resolution::are_nestmates(
-            frame.thread()?.as_ref(),
-            caller,
-            class,
-        )
-        .await?
-        {
+        if ristretto_types::method_resolution::are_nestmates(thread, caller, class).await? {
             return Ok(None);
         }
     } else if same_runtime_package(caller, class)? {

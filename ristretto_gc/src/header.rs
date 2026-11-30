@@ -1,0 +1,729 @@
+//! Uniform 16-byte managed object header and type descriptors for both flat JVM
+//! objects/arrays and the Rust `Gc<T>` facade.
+
+use crate::collector::{GarbageCollector, HeapOwner, Trace};
+use crate::finalizer::FinalizerFn;
+use crate::weak::ReferenceKind;
+use portable_atomic::AtomicU64;
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Size and alignment of every managed object header (16 bytes).
+pub const HEADER_SIZE: usize = 16;
+/// Minimum allocation granule (16 bytes).
+pub const GRANULE_SIZE: usize = 16;
+/// Shift for granule index (`1 << 4 == 16`).
+pub const GRANULE_SHIFT: usize = 4;
+
+/// Low 2 bits of `mark_word`: full-cycle mark color (`0` = unmarked, `1` = A, `2` = B).
+/// Only flipped on Full cycles so Old objects never suffer stale mark collisions across Young cycles.
+pub const FULL_MARK_MASK: u64 = 0b11;
+/// Full-cycle color A.
+pub const MARK_COLOR_A: u64 = 0b01;
+/// Full-cycle color B.
+pub const MARK_COLOR_B: u64 = 0b10;
+/// Alias for `FULL_MARK_MASK` (retained for compatibility).
+pub const MARK_MASK: u64 = FULL_MARK_MASK;
+/// Bit 2: object belongs to the old generation.
+pub const OLD_BIT: u64 = 1 << 2;
+/// Bit 3: object lives in Large Object Space (multi-block arena span or external LOS).
+pub const LOS_BIT: u64 = 1 << 3;
+/// Bit 4: `0` = flat JVM object/array (`TypeTable`), `1` = Rust `Gc<T>` (`RustTypeTable`).
+pub const RUST_KIND_BIT: u64 = 1 << 4;
+/// Bit 5: object requires Drop, Finalize, or `HeapOwner` cleanup on sweep.
+pub const HAS_DROP_BIT: u64 = 1 << 5;
+/// Bit 6: object is a `java.lang.ref.Reference` subclass.
+pub const IS_REFERENCE_BIT: u64 = 1 << 6;
+/// Bit 7: object has a cold `handle_index` registration to clean up on sweep.
+pub const HANDLE_REGISTERED_BIT: u64 = 1 << 7;
+/// Bits 8..10: young-cycle mark color (`0` = unmarked, `1` = A, `2` = B), flipped only on Young cycles.
+pub const YOUNG_MARK_SHIFT: u32 = 8;
+pub const YOUNG_MARK_MASK: u64 = 0b11 << YOUNG_MARK_SHIFT;
+/// Young-cycle color A (pre-shifted).
+pub const YOUNG_MARK_A: u64 = 0b01 << YOUNG_MARK_SHIFT;
+/// Young-cycle color B (pre-shifted).
+pub const YOUNG_MARK_B: u64 = 0b10 << YOUNG_MARK_SHIFT;
+/// Union of full and young mark bitfields.
+pub const ANY_MARK_MASK: u64 = FULL_MARK_MASK | YOUNG_MARK_MASK;
+/// Bits 10..12: 2-bit young survival age (`0..=3`).
+pub const AGE_SHIFT: u32 = 10;
+pub const AGE_MASK: u64 = 0b11 << AGE_SHIFT;
+/// Bits 12..14: monitor/lock state (`00` unlocked, `01` thin, `10` inflated, `11` reserved).
+pub const LOCK_SHIFT: u32 = 12;
+pub const LOCK_MASK: u64 = 0b11 << LOCK_SHIFT;
+/// Bit 14: bits 16..63 carry an initialized identity hash or `ObjectId`.
+pub const HASH_BIT: u64 = 1 << 14;
+/// Bit 15: LOS object allocated outside the contiguous arena via `std::alloc`.
+pub const EXTERNAL_LOS_BIT: u64 = 1 << 15;
+/// Bits 16..63: 48-bit identity hash, `ObjectId`, thin-lock owner, or monitor index.
+pub const ID_HASH_SHIFT: u32 = 16;
+pub const ID_HASH_MASK: u64 = !((1_u64 << ID_HASH_SHIFT) - 1);
+
+/// Mask + color value pair for cycle-scoped marking (separate bitfields for Young vs Full cycles).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MarkColor {
+    /// Bitmask selecting either `FULL_MARK_MASK` or `YOUNG_MARK_MASK`.
+    pub mask: u64,
+    /// Pre-shifted nonzero color bits within `mask`.
+    pub bits: u64,
+}
+
+impl MarkColor {
+    /// Full-cycle color A.
+    pub const FULL_A: Self = Self {
+        mask: FULL_MARK_MASK,
+        bits: MARK_COLOR_A,
+    };
+    /// Full-cycle color B.
+    pub const FULL_B: Self = Self {
+        mask: FULL_MARK_MASK,
+        bits: MARK_COLOR_B,
+    };
+    /// Young-cycle color A.
+    pub const YOUNG_A: Self = Self {
+        mask: YOUNG_MARK_MASK,
+        bits: YOUNG_MARK_A,
+    };
+    /// Young-cycle color B.
+    pub const YOUNG_B: Self = Self {
+        mask: YOUNG_MARK_MASK,
+        bits: YOUNG_MARK_B,
+    };
+}
+
+/// Align a byte size up to the 16-byte allocation granule.
+#[inline]
+#[must_use]
+pub const fn align_granule(size: usize) -> usize {
+    (size.saturating_add(GRANULE_SIZE - 1)) & !(GRANULE_SIZE - 1)
+}
+
+/// Uniform 16-byte managed object header at the start of every Immix and LOS object.
+///
+/// The payload begins immediately at `(self as *mut u8).add(HEADER_SIZE)` and is
+/// always 16-byte aligned.
+#[repr(C, align(16))]
+#[derive(Debug)]
+pub struct ObjectHeader {
+    /// GC mark color, generation, flags, age, lock bits, and 48-bit hash/id/lock payload.
+    pub mark_word: AtomicU64,
+    /// `klass_id` for flat JVM objects (`RUST_KIND_BIT == 0`) or `rust_type_id` (`RUST_KIND_BIT == 1`).
+    pub type_id: u32,
+    /// Array element count for flat arrays, or total allocation size in bytes for instances/Rust objects.
+    pub aux: u32,
+}
+
+const _: () = assert!(size_of::<ObjectHeader>() == HEADER_SIZE);
+const _: () = assert!(align_of::<ObjectHeader>() == HEADER_SIZE);
+
+impl ObjectHeader {
+    /// Initialize a fresh header in uninitialized memory.
+    #[inline]
+    pub fn init(&mut self, mark_word: u64, type_id: u32, aux: u32) {
+        self.mark_word = AtomicU64::new(mark_word);
+        self.type_id = type_id;
+        self.aux = aux;
+    }
+
+    /// Payload pointer immediately following this 16-byte header.
+    #[inline]
+    #[must_use]
+    pub const fn payload_ptr(header: *mut Self) -> *mut u8 {
+        // SAFETY: caller ensures `header` points to a valid allocation with payload following.
+        unsafe { header.cast::<u8>().add(HEADER_SIZE) }
+    }
+
+    /// Recover the header pointer from a 16-byte-aligned payload pointer.
+    ///
+    /// # Safety
+    /// `payload` must have been produced by `ObjectHeader::payload_ptr` on a valid header.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "payload pointers are always 16-byte aligned right after ObjectHeader"
+    )]
+    pub const unsafe fn from_payload_ptr(payload: *const u8) -> *mut Self {
+        // SAFETY: caller guarantees `payload` sits `HEADER_SIZE` bytes past an `ObjectHeader`.
+        unsafe { payload.sub(HEADER_SIZE).cast_mut().cast::<Self>() }
+    }
+
+    /// Current mark color bits (`0`, `MARK_COLOR_A`, or `MARK_COLOR_B`).
+    #[inline]
+    #[must_use]
+    pub fn mark_color(&self) -> u64 {
+        self.mark_word.load(Ordering::Acquire) & MARK_MASK
+    }
+
+    /// Returns true if this object is marked with `color`.
+    #[inline]
+    #[must_use]
+    pub fn is_marked(&self, color: MarkColor) -> bool {
+        (self.mark_word.load(Ordering::Acquire) & color.mask) == color.bits
+    }
+
+    /// Atomically attempts to mark this object with `color`.
+    /// Returns `true` if this thread won the transition to `color`.
+    #[inline]
+    pub fn try_mark(&self, color: MarkColor) -> bool {
+        let mut word = self.mark_word.load(Ordering::Relaxed);
+        loop {
+            if (word & color.mask) == color.bits {
+                return false;
+            }
+            let next = (word & !color.mask) | color.bits;
+            match self.mark_word.compare_exchange_weak(
+                word,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => word = observed,
+            }
+        }
+    }
+
+    /// Returns true if the object belongs to the old generation.
+    #[inline]
+    #[must_use]
+    pub fn is_old(&self) -> bool {
+        (self.mark_word.load(Ordering::Acquire) & OLD_BIT) != 0
+    }
+
+    /// Marks the object as belonging to the old generation.
+    #[inline]
+    pub fn set_old(&self) {
+        self.mark_word.fetch_or(OLD_BIT, Ordering::Release);
+    }
+
+    /// Increments the 2-bit young survival age and returns the new age.
+    #[inline]
+    pub fn bump_age(&self) -> u8 {
+        let mut word = self.mark_word.load(Ordering::Relaxed);
+        loop {
+            let age = ((word & AGE_MASK) >> AGE_SHIFT) as u8;
+            let next_age = age.saturating_add(1).min(3);
+            let next = (word & !AGE_MASK) | (u64::from(next_age) << AGE_SHIFT);
+            match self.mark_word.compare_exchange_weak(
+                word,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next_age,
+                Err(observed) => word = observed,
+            }
+        }
+    }
+
+    /// Returns true if this header represents a Rust `Gc<T>` allocation.
+    #[inline]
+    #[must_use]
+    pub fn is_rust_gc(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & RUST_KIND_BIT) != 0
+    }
+
+    /// Returns true if this object resides in Large Object Space.
+    #[inline]
+    #[must_use]
+    pub fn is_los(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & LOS_BIT) != 0
+    }
+
+    /// Returns true if this object lives in an external (non-arena) LOS allocation.
+    #[inline]
+    #[must_use]
+    pub fn is_external_los(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & EXTERNAL_LOS_BIT) != 0
+    }
+
+    /// Returns true if this object needs drop/finalization on sweep.
+    #[inline]
+    #[must_use]
+    pub fn has_drop(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & HAS_DROP_BIT) != 0
+    }
+
+    /// Returns true if this object has a cold handle-table registration.
+    #[inline]
+    #[must_use]
+    pub fn has_handle_registration(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & HANDLE_REGISTERED_BIT) != 0
+    }
+
+    /// Atomically marks the object as having a cold handle-table registration,
+    /// returning `true` only on the first `0 -> 1` transition.
+    #[inline]
+    pub fn try_set_handle_registered(&self) -> bool {
+        (self
+            .mark_word
+            .fetch_or(HANDLE_REGISTERED_BIT, Ordering::AcqRel)
+            & HANDLE_REGISTERED_BIT)
+            == 0
+    }
+
+    /// Returns or lazily assigns a unique 48-bit identity stored in `mark_word[16..64]`.
+    #[inline]
+    pub fn get_or_init_id(&self, allocate_id: impl FnOnce() -> u64) -> u64 {
+        let word = self.mark_word.load(Ordering::Acquire);
+        if (word & HASH_BIT) != 0 {
+            return word >> ID_HASH_SHIFT;
+        }
+        let fresh = allocate_id() & ((1_u64 << 48) - 1);
+        let fresh = if fresh == 0 { 1 } else { fresh };
+        let mut cur = word;
+        loop {
+            if (cur & HASH_BIT) != 0 {
+                return cur >> ID_HASH_SHIFT;
+            }
+            let next = (cur & !ID_HASH_MASK) | HASH_BIT | (fresh << ID_HASH_SHIFT);
+            match self.mark_word.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return fresh,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Reads an already-assigned 48-bit identity without allocating one.
+    #[inline]
+    #[must_use]
+    pub fn existing_id(&self) -> Option<u64> {
+        let word = self.mark_word.load(Ordering::Acquire);
+        ((word & HASH_BIT) != 0).then_some(word >> ID_HASH_SHIFT)
+    }
+}
+
+/// Raw, non-owning, `!Send`/`!Sync` managed object pointer used in JIT registers,
+/// interpreter stacks/locals, and flat object reference fields.
+///
+/// Null is represented by a null pointer (`HeapRef::NULL`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct HeapRef(pub *mut ObjectHeader);
+
+impl HeapRef {
+    /// Null managed reference.
+    pub const NULL: Self = Self(std::ptr::null_mut());
+
+    /// Returns true if this reference is null.
+    #[inline]
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Returns the raw header address as a `usize` (`0` for null).
+    #[inline]
+    #[must_use]
+    pub fn addr(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Constructs a `HeapRef` from a header pointer.
+    #[inline]
+    #[must_use]
+    pub const fn from_header(header: *mut ObjectHeader) -> Self {
+        Self(header)
+    }
+
+    /// Returns a pointer to the object's inline payload (after the 16-byte header).
+    #[inline]
+    #[must_use]
+    pub const fn payload_ptr(self) -> *mut u8 {
+        ObjectHeader::payload_ptr(self.0)
+    }
+}
+
+impl Default for HeapRef {
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
+/// Kind of flat JVM heap object described by a [`TypeDescriptor`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlatObjectKind {
+    /// Regular Java class instance with packed inline fields.
+    Instance,
+    /// Contiguous inline primitive array (`boolean[]`, `byte[]`, `int[]`, etc.).
+    PrimitiveArray {
+        /// Element width in bytes (`1`, `2`, `4`, or `8`).
+        element_size: u8,
+    },
+    /// Contiguous inline reference array (`Object[]`, `T[]`).
+    ReferenceArray,
+}
+
+/// Immutable per-class layout descriptor registered in a collector's [`TypeTable`]
+/// so the GC can trace flat JVM instances and arrays without enum dispatch.
+#[derive(Clone, Debug)]
+pub struct TypeDescriptor {
+    /// Flat object shape.
+    pub kind: FlatObjectKind,
+    /// For `Instance`: total aligned byte size including the 16-byte header.
+    /// For arrays: `HEADER_SIZE` (payload size is computed from `aux * elem_size`).
+    pub instance_size: u32,
+    /// Byte offsets (relative to object header start, `>= HEADER_SIZE`) of every
+    /// strong reference field in an `Instance`. Empty for arrays and primitive-only classes.
+    pub ref_offsets: Box<[u32]>,
+    /// If this class subclasses `java.lang.ref.Reference`, its reachability strength.
+    pub reference_kind: Option<ReferenceKind>,
+    /// Byte offset (relative to object header start) of `Reference.referent` when
+    /// `reference_kind.is_some()`.
+    pub referent_offset: u32,
+    /// Opaque VM class metadata pointer/token (e.g., pinned `Class` address) for fast dispatch.
+    pub klass_token: usize,
+}
+
+impl TypeDescriptor {
+    /// Computes the exact aligned allocation size (including header) for an object
+    /// with this descriptor and header `aux` word.
+    #[inline]
+    #[must_use]
+    pub fn total_alloc_size(&self, aux: u32) -> usize {
+        match self.kind {
+            FlatObjectKind::Instance => align_granule(self.instance_size as usize),
+            FlatObjectKind::PrimitiveArray { element_size } => {
+                let bytes = (aux as usize).saturating_mul(usize::from(element_size));
+                align_granule(HEADER_SIZE.saturating_add(bytes))
+            }
+            FlatObjectKind::ReferenceArray => {
+                let bytes = (aux as usize).saturating_mul(size_of::<HeapRef>());
+                align_granule(HEADER_SIZE.saturating_add(bytes))
+            }
+        }
+    }
+}
+
+const TYPE_PAGE_SIZE: usize = 256;
+const MAX_TYPE_PAGES: usize = 256;
+
+struct TypePage {
+    entries: [AtomicPtr<TypeDescriptor>; TYPE_PAGE_SIZE],
+}
+
+impl TypePage {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            entries: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
+    }
+}
+
+/// Append-only, lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`].
+///
+/// Uses fixed-size 256-entry atomic pointer pages so GC marking, sweeping, and JIT/VM lookups
+/// take zero locks (2 `Acquire` pointer loads).
+pub struct TypeTable {
+    pages: [AtomicPtr<TypePage>; MAX_TYPE_PAGES],
+    next_id: AtomicU32,
+}
+
+// SAFETY: `TypeDescriptor` and `TypePage` allocations are immutable once published and freed in `Drop`.
+unsafe impl Send for TypeTable {}
+// SAFETY: all slot and page accesses are atomic.
+unsafe impl Sync for TypeTable {}
+
+impl std::fmt::Debug for TypeTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeTable")
+            .field(
+                "registered",
+                &self.next_id.load(Ordering::Relaxed).saturating_sub(1),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TypeTable {
+    fn drop(&mut self) {
+        for page_slot in &mut self.pages {
+            let page_ptr = *page_slot.get_mut();
+            if !page_ptr.is_null() {
+                // SAFETY: `page_ptr` was allocated via `Box::into_raw(TypePage::new_boxed())`.
+                let mut page = unsafe { Box::from_raw(page_ptr) };
+                for entry_slot in &mut page.entries {
+                    let desc_ptr = *entry_slot.get_mut();
+                    if !desc_ptr.is_null() {
+                        // SAFETY: `desc_ptr` was allocated via `Box::into_raw(Box::new(descriptor))`.
+                        unsafe { drop(Box::from_raw(desc_ptr)) };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for TypeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeTable {
+    /// Creates an empty lock-free type descriptor table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            next_id: AtomicU32::new(1),
+        }
+    }
+
+    fn ensure_page(&self, page_idx: usize) -> Option<&TypePage> {
+        let slot = self.pages.get(page_idx)?;
+        let mut ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let fresh = Box::into_raw(TypePage::new_boxed());
+            match slot.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published.
+                    unsafe { drop(Box::from_raw(fresh)) };
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `ptr` lives until `TypeTable::drop`.
+        Some(unsafe { &*ptr })
+    }
+
+    /// Registers a new flat JVM type descriptor and returns its nonzero `u32` ID.
+    pub fn register(&self, descriptor: TypeDescriptor) -> u32 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let index = id as usize;
+        let page_idx = index / TYPE_PAGE_SIZE;
+        let slot_idx = index % TYPE_PAGE_SIZE;
+        if let Some(page) = self.ensure_page(page_idx)
+            && let Some(slot) = page.entries.get(slot_idx)
+        {
+            let raw = Box::into_raw(Box::new(descriptor));
+            slot.store(raw, Ordering::Release);
+        }
+        id
+    }
+
+    /// Lock-free O(1) lookup returning a direct reference to the registered [`TypeDescriptor`].
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: u32) -> Option<&TypeDescriptor> {
+        let index = id as usize;
+        let page_idx = index / TYPE_PAGE_SIZE;
+        let slot_idx = index % TYPE_PAGE_SIZE;
+        let page_ptr = self.pages.get(page_idx)?.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: published `TypePage` lives until `TypeTable::drop`.
+        let page = unsafe { &*page_ptr };
+        let desc_ptr = page.entries.get(slot_idx)?.load(Ordering::Acquire);
+        if desc_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: published `TypeDescriptor` is immutable and lives until `TypeTable::drop`.
+        Some(unsafe { &*desc_ptr })
+    }
+
+    /// Invokes `f` with the registered descriptor for `id`, if present (lock-free).
+    #[inline]
+    pub fn with_descriptor<R>(&self, id: u32, f: impl FnOnce(&TypeDescriptor) -> R) -> Option<R> {
+        self.get(id).map(f)
+    }
+}
+
+/// Static vtable descriptor for a Rust `Gc<T>` facade type.
+#[derive(Clone, Copy)]
+pub(crate) struct RustTypeDescriptor {
+    pub type_id: TypeId,
+    pub total_size: usize,
+    pub payload_size: usize,
+    pub align: usize,
+    pub needs_drop: bool,
+    pub may_contain_refs: bool,
+    pub trace_fn: unsafe fn(*const u8, &GarbageCollector),
+    pub trace_step_fn:
+        unsafe fn(*const u8, &GarbageCollector, usize, usize) -> crate::TraceProgress,
+    pub drop_fn: unsafe fn(*mut u8),
+    pub finalize_fn: Option<FinalizerFn>,
+    pub heap_owner_fn: unsafe fn(*const u8) -> Option<Arc<dyn HeapOwner>>,
+    pub external_size_fn: unsafe fn(*const u8) -> usize,
+}
+
+impl std::fmt::Debug for RustTypeDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustTypeDescriptor")
+            .field("type_id", &self.type_id)
+            .field("total_size", &self.total_size)
+            .field("payload_size", &self.payload_size)
+            .field("align", &self.align)
+            .field("needs_drop", &self.needs_drop)
+            .field("has_finalizer", &self.finalize_fn.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+unsafe fn rust_trace<T: Trace>(payload: *const u8, collector: &GarbageCollector) {
+    // SAFETY: `payload` points to a live initialized `T`.
+    unsafe { (&*payload.cast::<T>()).trace(collector) };
+}
+
+unsafe fn rust_trace_step<T: Trace>(
+    payload: *const u8,
+    collector: &GarbageCollector,
+    offset: usize,
+    budget: usize,
+) -> crate::TraceProgress {
+    // SAFETY: `payload` points to a live initialized `T`.
+    unsafe { (&*payload.cast::<T>()).trace_step(collector, offset, budget) }
+}
+
+unsafe fn rust_drop<T>(payload: *mut u8) {
+    // SAFETY: `payload` points to an initialized `T` being swept once.
+    unsafe { std::ptr::drop_in_place(payload.cast::<T>()) };
+}
+
+unsafe fn rust_heap_owner<T: Trace>(payload: *const u8) -> Option<Arc<dyn HeapOwner>> {
+    // SAFETY: `payload` points to a live initialized `T`.
+    unsafe { (&*payload.cast::<T>()).heap_owner() }
+}
+
+unsafe fn rust_external_size<T: Trace>(payload: *const u8) -> usize {
+    // SAFETY: `payload` points to a live initialized `T`.
+    unsafe { (&*payload.cast::<T>()).external_size() }
+}
+
+const RUST_TYPE_PAGE_SIZE: usize = 256;
+const MAX_RUST_TYPE_PAGES: usize = 64;
+
+struct RustTypePage {
+    entries: [AtomicPtr<RustTypeDescriptor>; RUST_TYPE_PAGE_SIZE],
+}
+
+impl RustTypePage {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            entries: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
+    }
+}
+
+struct GlobalRustTypes {
+    by_key: RwLock<HashMap<(TypeId, bool), u32>>,
+    pages: [AtomicPtr<RustTypePage>; MAX_RUST_TYPE_PAGES],
+    next_id: AtomicU32,
+}
+
+// SAFETY: process-lifetime `RustTypeDescriptor` and `RustTypePage` entries are immutable once published.
+unsafe impl Send for GlobalRustTypes {}
+// SAFETY: all lookup fields are atomic; rare registrations synchronize via `by_key` write lock.
+unsafe impl Sync for GlobalRustTypes {}
+
+static RUST_TYPES: OnceLock<GlobalRustTypes> = OnceLock::new();
+
+fn rust_types() -> &'static GlobalRustTypes {
+    RUST_TYPES.get_or_init(|| GlobalRustTypes {
+        by_key: RwLock::new(HashMap::new()),
+        pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        next_id: AtomicU32::new(1),
+    })
+}
+
+/// Returns (registering once per process) the compact `u32` ID for Rust `Gc<T>`.
+pub(crate) fn rust_type_id<T: Trace + 'static>(finalize_fn: Option<FinalizerFn>) -> u32 {
+    let table = rust_types();
+    let key = (TypeId::of::<T>(), finalize_fn.is_some());
+    {
+        let guard = table
+            .by_key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&id) = guard.get(&key) {
+            return id;
+        }
+    }
+    let mut guard = table
+        .by_key
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&id) = guard.get(&key) {
+        return id;
+    }
+    let payload_size = size_of::<T>().max(1);
+    let align = align_of::<T>().max(HEADER_SIZE);
+    let total_size = align_granule(HEADER_SIZE.saturating_add(payload_size));
+    let descriptor = RustTypeDescriptor {
+        type_id: TypeId::of::<T>(),
+        total_size,
+        payload_size: size_of::<T>(),
+        align,
+        needs_drop: std::mem::needs_drop::<T>() || finalize_fn.is_some(),
+        may_contain_refs: T::may_contain_gc_references(),
+        trace_fn: rust_trace::<T>,
+        trace_step_fn: rust_trace_step::<T>,
+        drop_fn: rust_drop::<T>,
+        finalize_fn,
+        heap_owner_fn: rust_heap_owner::<T>,
+        external_size_fn: rust_external_size::<T>,
+    };
+    let id = table.next_id.fetch_add(1, Ordering::Relaxed);
+    let index = id.saturating_sub(1) as usize;
+    let page_idx = index / RUST_TYPE_PAGE_SIZE;
+    let slot_idx = index % RUST_TYPE_PAGE_SIZE;
+    if let Some(page_slot) = table.pages.get(page_idx) {
+        let mut page_ptr = page_slot.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            let fresh = Box::into_raw(RustTypePage::new_boxed());
+            page_slot.store(fresh, Ordering::Release);
+            page_ptr = fresh;
+        }
+        // SAFETY: process-lifetime `RustTypePage` initialized under `by_key` write lock.
+        let page = unsafe { &*page_ptr };
+        if let Some(entry_slot) = page.entries.get(slot_idx) {
+            entry_slot.store(Box::into_raw(Box::new(descriptor)), Ordering::Release);
+        }
+    }
+    guard.insert(key, id);
+    id
+}
+
+/// Lock-free O(1) fetch of the `RustTypeDescriptor` for a previously registered `rust_type_id`.
+#[inline]
+#[must_use]
+pub(crate) fn rust_type_descriptor(id: u32) -> Option<RustTypeDescriptor> {
+    let table = RUST_TYPES.get()?;
+    let index = id.checked_sub(1)? as usize;
+    let page_idx = index / RUST_TYPE_PAGE_SIZE;
+    let slot_idx = index % RUST_TYPE_PAGE_SIZE;
+    let page_ptr = table.pages.get(page_idx)?.load(Ordering::Acquire);
+    if page_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published process-lifetime `RustTypePage`.
+    let page = unsafe { &*page_ptr };
+    let desc_ptr = page.entries.get(slot_idx)?.load(Ordering::Acquire);
+    if desc_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published immutable process-lifetime `RustTypeDescriptor`.
+    Some(unsafe { *desc_ptr })
+}
+
+/// Fast check that a header's Rust type matches `T`.
+#[inline]
+#[must_use]
+pub(crate) fn rust_type_matches<T: 'static>(id: u32) -> bool {
+    rust_type_descriptor(id).is_some_and(|desc| desc.type_id == TypeId::of::<T>())
+}

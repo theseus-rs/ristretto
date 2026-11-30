@@ -41,8 +41,8 @@ until the host has acquired an independent owner.
 
 The context must outlive the activation, suspension and result handoff, and its
 Drop must release roots even when the token table is borrowed. This JIT protocol
-alone does not implement collector ownership: the canonical frame adapter is a
-separate dependent change. `resume` without context rejects a reference-bearing
+alone does not implement collector ownership: the VM frame adapter handles
+collector root ownership. `resume` without context rejects a reference-bearing
 function before entry. The fallback compiler rejects request-only compilation
 on WASI and other unsupported targets.
 

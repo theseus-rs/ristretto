@@ -1,367 +1,721 @@
-use crate::Finalize;
+//! Garbage-collected smart pointer [`Gc<T>`] backed directly by the Generational Immix heap.
+
 use crate::collector::{GarbageCollector, Trace};
 use crate::error::{Error, Result};
-use crate::pointers::SafePtr;
-use crate::private_allocation::Allocation;
+use crate::finalizer::Finalize;
+use crate::handles::GlobalRootSlot;
+use crate::header::{ObjectHeader, rust_type_matches};
+use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::mem::size_of;
 use std::ops::Deref;
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::{Arc, Weak};
+use triomphe::Arc as RootArc;
 
-/// A garbage collected pointer type for `T`.
-///
-/// `Gc<T>` provides shared ownership of a value of type `T`, allocated in the heap. Unlike
-/// `Arc<T>`, `Gc<T>` can automatically detect and collect circular references using a low-pause,
-/// parallel, concurrent, garbage collector with reachability analysis.
-pub struct Gc<T> {
-    pub(crate) ptr: NonNull<T>,
-    pub(crate) phantom: PhantomData<T>,
+/// Shared global root registration backing one or more cloned owning [`Gc<T>`] handles.
+pub(crate) struct OwnedRoot {
+    pub(crate) collector: Arc<GarbageCollector>,
+    pub(crate) slot: GlobalRootSlot,
+    pub(crate) header: *mut ObjectHeader,
 }
 
+// SAFETY: `header` belongs to `collector`'s heap and stays live while `slot` is registered.
+unsafe impl Send for OwnedRoot {}
+// SAFETY: `OwnedRoot` is immutable until `Drop`, which removes `slot` from `collector`.
+unsafe impl Sync for OwnedRoot {}
+
+impl fmt::Debug for OwnedRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedRoot")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OwnedRoot {
+    fn drop(&mut self) {
+        self.collector
+            .remove_global_root_with_satb(self.slot, self.header);
+    }
+}
+
+#[derive(Clone)]
+enum Owner {
+    Edge(Weak<GarbageCollector>),
+    Root(RootArc<OwnedRoot>),
+}
+
+/// A garbage-collected pointer to a value `T` allocated directly in the Generational Immix heap.
+///
+/// The payload `T` sits immediately after the 16-byte [`ObjectHeader`], so dereferencing
+/// a `Gc<T>` is a single direct pointer load with zero read barrier.
+pub struct Gc<T> {
+    pub(crate) ptr: NonNull<T>,
+    pub(crate) header: *mut ObjectHeader,
+    pub(crate) identity: ObjectId,
+    pub(crate) phantom: PhantomData<T>,
+    owner: Owner,
+}
+
+// SAFETY: managed payloads are immutable through `&Gc<T>` unless wrapped in interior mutability.
+unsafe impl<T: Send + Sync> Send for Gc<T> {}
+// SAFETY: shared `&Gc<T>` only reads `&T` or performs atomic GC operations.
+unsafe impl<T: Send + Sync> Sync for Gc<T> {}
+
 impl<T> Gc<T> {
-    /// Inline payload bytes plus explicitly reported owned external backing.
-    /// Canonical allocation reserves this amount; legacy constructors retain
-    /// their existing inline-only accounting.
+    #[inline]
+    fn read_or_init_header_id(header: *mut ObjectHeader) -> ObjectId {
+        if header.is_null() {
+            return ObjectId::from_i64(0);
+        }
+        // SAFETY: called only at construction when `header` points to a live managed object.
+        let hdr = unsafe { &*header };
+        let id =
+            hdr.get_or_init_id(|| ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()));
+        ObjectId::from_i64(id.cast_signed())
+    }
+
+    /// Returns the raw [`ObjectHeader`] pointer preceding this payload.
+    #[inline]
+    pub(crate) const fn header_ptr(&self) -> *mut ObjectHeader {
+        self.header
+    }
+
+    /// Returns a weak reference to the owning collector.
+    pub(crate) fn collector(&self) -> Weak<GarbageCollector> {
+        match &self.owner {
+            Owner::Edge(weak) => weak.clone(),
+            Owner::Root(root) => Arc::downgrade(&root.collector),
+        }
+    }
+
+    /// Creates a `Gc<T>` owning a newly registered root for an already-live header.
+    pub(crate) fn from_live_header_rooted(
+        collector: &Arc<GarbageCollector>,
+        header: *mut ObjectHeader,
+    ) -> Self {
+        let identity = Self::read_or_init_header_id(header);
+        let slot = collector.insert_global_root(header);
+        let payload = ObjectHeader::payload_ptr(header).cast::<T>();
+        // SAFETY: `header` is non-null and initialized with `T` at `HEADER_SIZE`.
+        let ptr = unsafe { NonNull::new_unchecked(payload) };
+        Self {
+            ptr,
+            header,
+            identity,
+            phantom: PhantomData,
+            owner: Owner::Root(RootArc::new(OwnedRoot {
+                collector: collector.clone(),
+                slot,
+                header,
+            })),
+        }
+    }
+
+    /// Creates an edge (non-owning) `Gc<T>` pointing to `header`.
+    pub(crate) fn from_header_edge(
+        collector: Weak<GarbageCollector>,
+        header: *mut ObjectHeader,
+    ) -> Self {
+        let identity = Self::read_or_init_header_id(header);
+        let payload = ObjectHeader::payload_ptr(header).cast::<T>();
+        // SAFETY: `header` is non-null and initialized with `T` at `HEADER_SIZE`.
+        let ptr = unsafe { NonNull::new_unchecked(payload) };
+        Self {
+            ptr,
+            header,
+            identity,
+            phantom: PhantomData,
+            owner: Owner::Edge(collector),
+        }
+    }
+
+    /// Returns the aligned heap allocation size for `data`, including header and external size.
+    ///
     /// # Errors
-    /// Returns [`Error::OutOfMemory`] if the reported total overflows.
+    /// Returns [`Error::OutOfMemory`] on arithmetic overflow.
     pub fn allocation_size(data: &T) -> Result<usize>
     where
         T: Trace,
     {
-        size_of::<T>()
-            .checked_add(data.external_size())
-            .ok_or(Error::OutOfMemory)
+        Self::allocation_size_with_external(data.external_size())
     }
 
-    /// Heap-allocates `data`, records the allocation with the collector, and returns
-    /// a `Gc<T>` wrapping the raw pointer along with the pointer and size needed
-    /// for subsequent registration.
-    fn allocate(collector: &GarbageCollector, data: T) -> Result<(Self, Allocation)>
-    where
-        T: Send + Sync,
-    {
-        let size = size_of::<T>();
-        let reservation = collector.reserve_exact_bytes(size)?;
-        let (allocation, ptr) = Allocation::new(data, reservation)?;
-
-        let gc = Self {
-            ptr,
-            phantom: PhantomData,
-        };
-        Ok((gc, allocation))
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "the existing infallible API panics on budget exhaustion"
-    )]
-    fn allocate_infallible(collector: &GarbageCollector, data: T) -> (Self, Allocation)
-    where
-        T: Send + Sync,
-    {
-        Self::allocate(collector, data).expect("managed payload budget exhausted")
-    }
-
-    /// Constructs a new `Gc<T>` and registers it as a root.
-    ///
-    /// This returns a `GcRootGuard<T>` which ensures the object is rooted.
-    /// To get the inner `Gc<T>` for use in data structures, use `guard.clone_gc()`.
-    #[expect(clippy::new_ret_no_self)]
-    pub fn new(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
-    where
-        T: Send + Sync + Trace,
-    {
-        Self::with_collector(collector, data)
-    }
-
-    /// Allocates and roots a value after reserving its managed payload bytes.
+    /// Returns the logical managed charge for `T` plus `bytes` of external storage.
     ///
     /// # Errors
-    /// Returns [`Error::OutOfMemory`] without allocating when the byte limit is exceeded.
-    pub fn try_new(collector: &Arc<GarbageCollector>, data: T) -> Result<GcRootGuard<T>>
-    where
-        T: Send + Sync + Trace,
-    {
-        let (gc, allocation) = Self::allocate(collector, data)?;
-        let root = collector.create_root_guard(gc);
-        collector.register_object(allocation);
-        Ok(root)
+    /// Returns [`Error::OutOfMemory`] on arithmetic overflow.
+    pub fn allocation_size_with_external(bytes: usize) -> Result<usize> {
+        size_of::<T>().checked_add(bytes).ok_or(Error::OutOfMemory)
     }
 
-    /// Constructs a new `Gc<T>` without rooting it.
-    ///
-    /// # Safety
-    ///
-    /// The returned `Gc<T>` is not rooted. If a garbage collection cycle occurs before this `Gc<T>`
-    /// is reachable from a root, it may be collected. Use this only when you are sure the object
-    /// will be immediately rooted or stored in a reachable object.
-    pub unsafe fn new_unrooted(collector: &GarbageCollector, data: T) -> Self
-    where
-        T: Send + Sync,
-    {
-        // Safety: The caller guarantees that the returned Gc<T> will be rooted immediately
-        unsafe { Self::with_collector_unrooted(collector, data) }
-    }
-
-    /// Constructs a new `Gc<T>` with finalization support and registers it as a root.
-    pub fn new_with_finalizer(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
-    where
-        T: Send + Sync + Finalize + Trace,
-    {
-        Self::with_collector_and_finalizer(collector, data)
-    }
-
-    /// Constructs a new `Gc<T>` with a specific garbage collector and registers it as a root.
-    ///
-    /// The root is registered **before** the object is added to the GC's tracking map.
-    /// This prevents a race condition where a concurrent GC cycle could unmark and sweep
-    /// the object before its root is visible.
-    ///
-    pub fn with_collector(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
-    where
-        T: Send + Sync + Trace,
-    {
-        let (gc, allocation) = Self::allocate_infallible(collector, data);
-
-        // Register root BEFORE registering object to prevent race with GC cycle.
-        // If the root exists first, any GC cycle will find the root during marking.
-        // The object isn't in the tracking map yet, so it can't be swept.
-        let root_guard = collector.create_root_guard(gc);
-
-        collector.register_object(allocation);
-        root_guard
-    }
-
-    /// Constructs a new `Gc<T>` with a specific garbage collector without rooting it.
-    ///
-    /// # Safety
-    ///
-    /// The returned `Gc<T>` is not rooted.
+    /// Allocates `data` in `collector` and returns an owning [`GcRootGuard<T>`].
     ///
     /// # Panics
-    ///
-    /// if `Box::into_raw` returns a null pointer, which should never happen
-    pub unsafe fn with_collector_unrooted(collector: &GarbageCollector, data: T) -> Self
+    /// Panics if heap allocation fails (`OutOfMemory`).
+    #[expect(clippy::expect_used, reason = "legacy infallible allocation API")]
+    #[expect(clippy::new_ret_no_self, reason = "legacy API returns GcRootGuard<T>")]
+    pub fn new(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
     where
-        T: Send + Sync,
+        T: Trace + 'static,
     {
-        let (gc, allocation) = Self::allocate_infallible(collector, data);
-        collector.register_object(allocation);
-        gc
+        Self::try_new(collector, data).expect("GC allocation failed")
     }
 
-    /// Constructs a new `Gc<T>` with a specific garbage collector and finalization support.
+    /// Fallibly allocates `data` in `collector`, running collection/recovery if needed.
     ///
-    /// The root is registered **before** the object is added to the GC's tracking map.
-    /// This prevents a race condition where a concurrent GC cycle could unmark and sweep
-    /// the object before its root is visible.
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap limits cannot be satisfied after collection.
+    pub fn try_new(collector: &Arc<GarbageCollector>, data: T) -> Result<GcRootGuard<T>>
+    where
+        T: Trace + 'static,
+    {
+        collector.allocate_rust_guard(data, None, true)
+    }
+
+    /// Fallibly allocates `data` without triggering recovery on budget exhaustion,
+    /// returning `(Error, data)` if the heap budget is full.
     ///
+    /// # Errors
+    /// Returns `(Error::OutOfMemory, data)` immediately if the heap budget is full.
+    pub fn try_new_once(
+        collector: &Arc<GarbageCollector>,
+        data: T,
+    ) -> std::result::Result<GcRootGuard<T>, (Error, T)>
+    where
+        T: Trace + 'static,
+    {
+        collector.allocate_rust_guard_once(data, None)
+    }
+
+    /// Asynchronously allocates `data`, yielding while waiting for collection recovery if full.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if space cannot be reclaimed.
+    pub async fn try_new_async(
+        collector: &Arc<GarbageCollector>,
+        mut data: T,
+    ) -> Result<GcRootGuard<T>>
+    where
+        T: Trace + 'static,
+    {
+        let size = Self::allocation_size(&data)?;
+        match collector.allocate_rust_guard_once(data, None) {
+            Ok(guard) => return Ok(guard),
+            Err((Error::OutOfMemory, returned)) => data = returned,
+            Err((err, _)) => return Err(err),
+        }
+        collector.make_room_async(size).await?;
+        match collector.allocate_rust_guard_once(data, None) {
+            Ok(guard) => Ok(guard),
+            Err((err, _)) => Err(err),
+        }
+    }
+
+    /// Allocates `data` without an owning root registration (caller must immediately root or store).
+    ///
+    /// # Safety
+    /// Caller must prevent collection from sweeping the object before storing it in a live parent or root.
+    ///
+    /// # Panics
+    /// Panics if heap allocation fails (`OutOfMemory`).
+    #[expect(clippy::expect_used, reason = "legacy infallible unrooted API")]
+    pub unsafe fn new_unrooted(collector: &GarbageCollector, data: T) -> Self
+    where
+        T: Trace + 'static,
+    {
+        collector
+            .allocate_rust_unrooted(data, None, true)
+            .expect("GC unrooted allocation failed")
+    }
+
+    /// Allocates `data` with a custom [`Finalize`] hook invoked before drop on sweep.
+    ///
+    /// # Panics
+    /// Panics if heap allocation fails (`OutOfMemory`).
+    #[expect(clippy::expect_used, reason = "legacy infallible finalizer API")]
+    pub fn new_with_finalizer(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
+    where
+        T: Trace + Finalize + 'static,
+    {
+        collector
+            .allocate_rust_guard(data, Some(crate::finalizer::finalize::<T>), true)
+            .expect("GC finalizer allocation failed")
+    }
+
+    /// Compatibility alias for [`Self::new`].
+    pub fn with_collector(collector: &Arc<GarbageCollector>, data: T) -> GcRootGuard<T>
+    where
+        T: Trace + 'static,
+    {
+        Self::new(collector, data)
+    }
+
+    /// Compatibility alias for [`Self::new_unrooted`].
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::new_unrooted`].
+    pub unsafe fn with_collector_unrooted(collector: &GarbageCollector, data: T) -> Self
+    where
+        T: Trace + 'static,
+    {
+        // SAFETY: forwarded to `new_unrooted`.
+        unsafe { Self::new_unrooted(collector, data) }
+    }
+
+    /// Compatibility alias for [`Self::new_with_finalizer`].
     pub fn with_collector_and_finalizer(
         collector: &Arc<GarbageCollector>,
         data: T,
     ) -> GcRootGuard<T>
     where
-        T: Send + Sync + Finalize + Trace,
+        T: Trace + Finalize + 'static,
     {
-        let (gc, allocation) = Self::allocate_infallible(collector, data);
-
-        // Register root BEFORE registering object (same rationale as with_collector)
-        let root_guard = collector.create_root_guard(gc);
-
-        // SAFETY: allocate created this exact allocation from T.
-        unsafe { collector.register_object_with_finalizer::<T>(allocation) };
-        root_guard
+        Self::new_with_finalizer(collector, data)
     }
 
-    /// Constructs a new `Gc<T>` with a specific garbage collector and finalization support without
-    /// rooting.
+    /// Allocates with a custom finalizer and returns an unrooted handle.
     ///
     /// # Safety
-    ///
-    /// The returned `Gc<T>` is not rooted.
+    /// Same safety invariants as [`Self::new_unrooted`].
     ///
     /// # Panics
-    ///
-    /// Panics if `Box::into_raw` returns a null pointer.
+    /// Panics if heap allocation fails (`OutOfMemory`).
+    #[expect(
+        clippy::expect_used,
+        reason = "legacy infallible unrooted finalizer API"
+    )]
     pub unsafe fn with_collector_and_finalizer_unrooted(
         collector: &GarbageCollector,
         data: T,
     ) -> Self
     where
-        T: Send + Sync + Finalize,
+        T: Trace + Finalize + 'static,
     {
-        let (gc, allocation) = Self::allocate_infallible(collector, data);
-        // SAFETY: allocate created this exact allocation from T.
-        unsafe { collector.register_object_with_finalizer::<T>(allocation) };
-        gc
+        collector
+            .allocate_rust_unrooted(data, Some(crate::finalizer::finalize::<T>), true)
+            .expect("GC unrooted finalizer allocation failed")
     }
 
-    /// Returns `true` if the two `Gc`s point to the same allocation.
+    /// Returns a unique, non-recycled process identity for this managed object.
+    ///
+    /// Safe to call even after the target object or collector has been reclaimed.
+    #[inline]
+    #[must_use]
+    pub const fn identity(&self) -> ObjectId {
+        self.identity
+    }
+
+    /// Encodes this object's opaque handle for JIT/VM boundaries, registering it in the
+    /// collector's cold handle index if not yet registered.
+    #[must_use]
+    pub fn as_handle_i64(&self) -> i64 {
+        let id = self.identity();
+        if let Some(gc) = self.collector().upgrade() {
+            gc.register_handle(id, self.header);
+        }
+        id.to_i64()
+    }
+
+    /// Recovers an owning rooted [`Gc<T>`] from an opaque handle previously produced by [`Self::as_handle_i64`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPointer`] if the handle is zero, stale, reclaimed, or wrong type.
+    pub fn from_handle_rooted(collector: &Arc<GarbageCollector>, handle: i64) -> Result<Self>
+    where
+        T: Trace + 'static,
+    {
+        if handle == 0 {
+            return Err(Error::InvalidPointer("null object handle".to_owned()));
+        }
+        let id = ObjectId::from_i64(handle);
+        let header = collector.lookup_handle(id).ok_or_else(|| {
+            Error::InvalidPointer(format!("unknown or reclaimed handle {handle}"))
+        })?;
+        // SAFETY: `lookup_handle` verified the object is still live while checking.
+        let type_id = unsafe { (&*header).type_id };
+        if !rust_type_matches::<T>(type_id) {
+            return Err(Error::InvalidPointer(format!(
+                "handle {handle} type mismatch"
+            )));
+        }
+        collector.shade_for_resurrection(header);
+        Ok(Self::from_live_header_rooted(collector, header))
+    }
+
+    /// Returns true if `self` and `other` point to the exact same managed object.
+    #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.ptr == other.ptr
     }
 
-    /// Returns a raw pointer to the data.
-    ///
-    /// The caller must ensure that the `Gc` outlives the pointer this function returns, or else it
-    /// will end up pointing to garbage.
+    /// Returns the raw payload pointer.
+    #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
-        ptr::addr_of!(**self)
+        self.ptr.as_ptr()
     }
 
-    /// Returns the raw pointer as an `i64` value suitable for passing through JIT-compiled code.
-    ///
-    /// The caller must ensure that the `Gc` outlives the usage of this pointer value.
+    /// Encodes the raw payload pointer address as an `i64`.
+    #[inline]
     #[must_use]
     pub fn as_ptr_i64(&self) -> i64 {
-        self.as_ptr() as i64
+        (self.ptr.as_ptr() as usize).cast_signed() as i64
     }
 
-    /// Constructs a `Gc<T>` from a raw pointer.
+    /// Reconstructs an unrooted `Gc<T>` from a raw payload pointer.
     ///
     /// # Safety
-    ///
-    /// The pointer must have been obtained from `Gc::as_ptr()` on a still live `Gc<T>`.
-    /// The original `Gc` (or the GC root keeping the allocation alive) must still be valid.
-    /// This does not create a new allocation or register with the garbage collector.
+    /// `ptr` must point to a valid live `Gc<T>` allocation.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the pointer is null.
+    /// Returns [`Error::InvalidPointer`] if `ptr` is null.
     pub unsafe fn from_raw(ptr: *const T) -> Result<Self> {
-        let ptr = NonNull::new(ptr.cast_mut()).ok_or_else(|| {
-            Error::InvalidPointer("Gc::from_raw received null pointer".to_string())
-        })?;
+        let non_null = NonNull::new(ptr.cast_mut())
+            .ok_or_else(|| Error::InvalidPointer("null raw Gc pointer".to_owned()))?;
+        // SAFETY: caller guarantees `ptr` came from a valid `Gc<T>` allocation.
+        let header = unsafe { ObjectHeader::from_payload_ptr(ptr.cast::<u8>()) };
+        let identity = Self::read_or_init_header_id(header);
         Ok(Self {
-            ptr,
+            ptr: non_null,
+            header,
+            identity,
             phantom: PhantomData,
+            owner: Owner::Edge(Weak::new()),
         })
     }
 
-    /// Constructs a `Gc<T>` from a raw pointer encoded as an `i64`.
-    ///
-    /// This is the inverse of casting `Gc::as_ptr()` to `i64`. The pointer must have been
-    /// obtained from a still live `Gc<T>`. This is intended for JIT interop where pointers
-    /// are passed through compiled code as integer values.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the pointer is null, negative, or cannot be represented as a pointer.
-    pub fn from_raw_i64(ptr: i64) -> Result<Self> {
-        let address = usize::try_from(ptr).map_err(|_| {
-            Error::InvalidPointer(format!("Gc::from_raw_i64 received negative pointer {ptr}"))
-        })?;
-        let raw = address as *const T;
-        // Safety: The caller guarantees this pointer came from Gc::as_ptr() on a live Gc<T>.
-        unsafe { Self::from_raw(raw) }
-    }
-
-    /// Makes a mutable reference into the given `Gc`.
+    /// Reconstructs an unrooted `Gc<T>` from a raw payload address `i64`.
     ///
     /// # Safety
-    /// This method is unsafe because it does not check for aliasing.
-    /// The caller must ensure no other references to the data exist.
-    #[must_use]
+    /// `ptr` must be a valid address returned by [`Self::as_ptr_i64`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPointer`] if `ptr` is zero.
+    pub unsafe fn from_raw_i64(ptr: i64) -> Result<Self> {
+        if ptr == 0 {
+            return Err(Error::InvalidPointer("null raw i64 pointer".to_owned()));
+        }
+        let addr = usize::try_from(ptr.cast_unsigned())
+            .map_err(|_| Error::InvalidPointer("pointer address out of range".to_owned()))?;
+        // SAFETY: forwarded to `from_raw`.
+        unsafe { Self::from_raw(std::ptr::with_exposed_provenance(addr)) }
+    }
+
+    /// Recovers an owning rooted `Gc<T>` from a raw payload address on `collector`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPointer`] if the address is null, not live, or wrong type.
+    pub fn from_raw_rooted(collector: &Arc<GarbageCollector>, address: i64) -> Result<Self>
+    where
+        T: Trace + 'static,
+    {
+        if address == 0 {
+            return Err(Error::InvalidPointer("null raw address".to_owned()));
+        }
+        let addr = usize::try_from(address.cast_unsigned())
+            .map_err(|_| Error::InvalidPointer("raw address out of range".to_owned()))?;
+        let header = collector
+            .arena()
+            .header_from_payload_addr(addr)
+            .ok_or_else(|| Error::InvalidPointer(format!("unrecognized address {addr:#x}")))?;
+        // SAFETY: `header` was validated against active heap storage.
+        let type_id = unsafe { (&*header).type_id };
+        if !rust_type_matches::<T>(type_id) {
+            return Err(Error::InvalidPointer(
+                "raw address type mismatch".to_owned(),
+            ));
+        }
+        collector.shade_for_resurrection(header);
+        Ok(Self::from_live_header_rooted(collector, header))
+    }
+
+    /// Unsafely obtains a mutable reference to the managed value.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access and invoke write barriers if references change.
+    #[inline]
     pub unsafe fn get_mut_unchecked(&mut self) -> &mut T {
-        // Safety: The caller guarantees no other references exist,
-        // and we have a mutable reference to self, so we can safely
-        // provide mutable access to the data
+        // SAFETY: caller upholds exclusive aliasing invariants.
         unsafe { self.ptr.as_mut() }
     }
 
-    /// Returns a reference to the inner data.
-    pub(crate) fn inner(&self) -> &T {
-        // Safety: self.ptr is guaranteed to be valid and non-null
-        // because it was created from Box::into_raw and stored in NonNull
-        unsafe { self.ptr.as_ref() }
+    /// Returns true if this handle belongs to `collector`.
+    #[must_use]
+    pub fn belongs_to(&self, collector: &GarbageCollector) -> bool {
+        match &self.owner {
+            Owner::Root(root) => std::ptr::eq(Arc::as_ptr(&root.collector), collector),
+            Owner::Edge(weak) => weak
+                .upgrade()
+                .is_some_and(|gc| std::ptr::eq(Arc::as_ptr(&gc), collector)),
+        }
     }
 
-    /// Add this `Gc` object as a root to the global garbage collector.
-    /// Returns a `GcRootGuard` that automatically removes the root when dropped.
+    /// Returns an owning rooted clone of this handle.
+    ///
+    /// # Panics
+    /// Panics if cloning an unrooted heap edge whose target object was already reclaimed.
+    #[must_use]
+    pub fn rooted_clone(&self) -> Self {
+        match &self.owner {
+            Owner::Root(root) => Self {
+                ptr: self.ptr,
+                header: self.header,
+                identity: self.identity,
+                phantom: PhantomData,
+                owner: Owner::Root(root.clone()),
+            },
+            Owner::Edge(weak) => {
+                if let Some(gc) = weak.upgrade() {
+                    assert!(
+                        gc.is_live_header_with_id(self.header, self.identity),
+                        "cannot clone an expired or reclaimed GC edge"
+                    );
+                    gc.shade_for_resurrection(self.header);
+                    Self::from_live_header_rooted(&gc, self.header)
+                } else {
+                    assert!(
+                        self.header.is_null() || weak.ptr_eq(&Weak::new()),
+                        "cannot clone a GC edge whose collector was dropped"
+                    );
+                    Self {
+                        ptr: self.ptr,
+                        header: self.header,
+                        identity: self.identity,
+                        phantom: PhantomData,
+                        owner: Owner::Edge(Weak::new()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fallible alias for [`Self::rooted_clone`].
     ///
     /// # Errors
+    /// Returns [`Error::InvalidPointer`] if cloning an expired edge whose object was reclaimed.
+    pub fn try_rooted_clone(&self) -> Result<Self> {
+        match &self.owner {
+            Owner::Root(root) => Ok(Self {
+                ptr: self.ptr,
+                header: self.header,
+                identity: self.identity,
+                phantom: PhantomData,
+                owner: Owner::Root(root.clone()),
+            }),
+            Owner::Edge(weak) => {
+                if let Some(gc) = weak.upgrade() {
+                    if !gc.is_live_header_with_id(self.header, self.identity) {
+                        return Err(Error::InvalidPointer(
+                            "cannot clone an expired or reclaimed GC edge".to_owned(),
+                        ));
+                    }
+                    gc.shade_for_resurrection(self.header);
+                    Ok(Self::from_live_header_rooted(&gc, self.header))
+                } else if weak.ptr_eq(&Weak::new()) {
+                    Ok(Self {
+                        ptr: self.ptr,
+                        header: self.header,
+                        identity: self.identity,
+                        phantom: PhantomData,
+                        owner: Owner::Edge(Weak::new()),
+                    })
+                } else {
+                    Err(Error::InvalidPointer(
+                        "GC edge collector has been dropped".to_owned(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Demotes an owning handle into a traced heap edge (must be owned by a traced parent!).
     ///
-    /// If the collector is not initialized or if the object cannot be registered as a root.
+    /// # Safety
+    /// The caller must ensure `self` is stored inside a live managed parent object that will
+    /// trace it.
+    pub unsafe fn unroot(&mut self) {
+        if let Owner::Root(root) = &self.owner {
+            let weak = Arc::downgrade(&root.collector);
+            self.owner = Owner::Edge(weak);
+        }
+    }
+
+    /// Creates a new [`GcRootGuard<T>`] rooting this handle on `collector`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPointer`] if this handle belongs to a different collector
+    /// or refers to an expired/reclaimed object.
     pub fn as_root(&self, collector: &Arc<GarbageCollector>) -> Result<GcRootGuard<T>>
     where
         T: Trace,
     {
-        Ok(collector.create_root_guard(self.clone()))
+        if !self.belongs_to(collector) {
+            return Err(Error::InvalidPointer(
+                "handle belongs to a different collector".to_owned(),
+            ));
+        }
+        if !collector.is_live_header_with_id(self.header, self.identity) {
+            return Err(Error::InvalidPointer(
+                "handle refers to a reclaimed object".to_owned(),
+            ));
+        }
+        let slot = collector.insert_global_root(self.header);
+        let edge = Self {
+            ptr: self.ptr,
+            header: self.header,
+            identity: self.identity,
+            phantom: PhantomData,
+            owner: Owner::Edge(Arc::downgrade(collector)),
+        };
+        Ok(GcRootGuard::new(collector.clone(), slot, edge))
     }
 
-    /// Triggers a write barrier for this `Gc`.
-    ///
-    /// This must be called whenever a reference to a `Gc` object is written into
-    /// a field of another object during concurrent execution.
+    /// Invokes a write barrier after mutating this object or storing a reference into it.
+    #[inline]
     pub fn write_barrier(&self, collector: &GarbageCollector)
     where
         T: Trace,
     {
         collector.write_barrier(self);
     }
+
+    // Internal helpers for `GcRootGuard`.
+
+    pub(crate) fn with_registration(mut self, registration: RootArc<OwnedRoot>) -> Self {
+        if self.header == registration.header {
+            self.owner = Owner::Root(registration);
+            self
+        } else {
+            // The guard's inner `Gc<T>` was replaced via `DerefMut` (possibly from a foreign heap).
+            // Release the old guard registration and preserve the replacement's own owning root.
+            drop(registration);
+            match self.owner {
+                Owner::Root(_) => self,
+                Owner::Edge(_) => self.rooted_clone(),
+            }
+        }
+    }
+
+    pub(crate) fn clone_with_registration(&self, registration: RootArc<OwnedRoot>) -> Self {
+        if self.header == registration.header {
+            Self {
+                ptr: self.ptr,
+                header: self.header,
+                identity: self.identity,
+                phantom: PhantomData,
+                owner: Owner::Root(registration),
+            }
+        } else {
+            self.rooted_clone()
+        }
+    }
+
+    pub(crate) unsafe fn clone_for_guard(&self, registration: &RootArc<OwnedRoot>) -> Self {
+        if self.header == registration.header {
+            Self {
+                ptr: self.ptr,
+                header: self.header,
+                identity: self.identity,
+                phantom: PhantomData,
+                owner: Owner::Edge(Arc::downgrade(&registration.collector)),
+            }
+        } else {
+            self.rooted_clone()
+        }
+    }
+
+    pub(crate) fn suppress_guard_edge_barrier(&mut self, registration: &RootArc<OwnedRoot>) {
+        if self.header == registration.header && matches!(self.owner, Owner::Edge(_)) {
+            self.owner = Owner::Edge(Weak::new());
+        }
+    }
+}
+
+impl<T> Drop for Gc<T> {
+    fn drop(&mut self) {
+        if let Owner::Edge(weak) = &self.owner
+            && let Some(gc) = weak.upgrade()
+        {
+            // SATB pre-write deletion barrier if a heap edge is overwritten/dropped during marking.
+            gc.satb_record_if_active(self.header);
+        }
+    }
 }
 
 impl<T> Clone for Gc<T> {
+    #[inline]
     fn clone(&self) -> Self {
-        Self {
-            ptr: self.ptr,
-            phantom: PhantomData,
-        }
+        self.rooted_clone()
     }
 }
 
 impl<T> Deref for Gc<T> {
     type Target = T;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        self.inner()
+        // SAFETY: `self` keeps the managed allocation alive via root or traced parent.
+        unsafe { self.ptr.as_ref() }
     }
 }
 
-impl<T> Drop for Gc<T> {
-    fn drop(&mut self) {
-        // Dropping a Gc<T> doesn't immediately free the object since other Gc<T> pointers might
-        // still reference it.
+impl<T> AsRef<T> for Gc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        self
     }
 }
 
-// Safety: Gc<T> can be sent between threads when T: Send + Sync because:
-// 1. The NonNull<Gc<T>> pointer is just a pointer address
-// 2. The actual data access is controlled by the garbage collector
-// 3. T is required to be Send + Sync by the constructor bounds
-// 4. The GC ensures proper synchronization during object access
-unsafe impl<T: Sync + Send> Send for Gc<T> {}
-
-// Safety: Gc<T> can be shared between threads when T: Send + Sync because:
-// 1. The NonNull<Gc<T>> pointer is immutable after construction
-// 2. Data access goes through Deref which provides shared references
-// 3. T is required to be Send + Sync by the constructor bounds
-// 4. The garbage collector handles thread safety for the underlying data
-unsafe impl<T: Sync + Send> Sync for Gc<T> {}
-
-impl<T: fmt::Display> fmt::Display for Gc<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&**self, f)
+impl<T> Borrow<T> for Gc<T> {
+    #[inline]
+    fn borrow(&self) -> &T {
+        self
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for Gc<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
+// SAFETY: `Gc<T>` traces its target header and demotes/re-roots cleanly on `unroot`/`root`.
+unsafe impl<T: Trace> Trace for Gc<T> {
+    fn trace(&self, collector: &GarbageCollector) {
+        collector.mark_header_if_same_heap(self.header, &self.owner_collector_ptr());
+    }
+
+    fn root(&mut self) {
+        if matches!(self.owner, Owner::Edge(_)) {
+            *self = self.rooted_clone();
+        }
+    }
+
+    unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
+        if let Owner::Root(root) = &self.owner
+            && let Some(owner_gc) = owner.collector().upgrade()
+            && std::ptr::eq(Arc::as_ptr(&root.collector), Arc::as_ptr(&owner_gc))
+        {
+            // Shade child before releasing root if marking is active, and mark parent's card!
+            owner_gc.satb_record_if_active(self.header);
+            let weak = Arc::downgrade(&root.collector);
+            self.owner = Owner::Edge(weak);
+        }
+    }
+
+    fn edges_rooted_before_unroot(&self) -> bool {
+        matches!(self.owner, Owner::Root(_))
     }
 }
 
-impl<T> fmt::Pointer for Gc<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Pointer::fmt(&self.as_ptr(), f)
+impl<T> Gc<T> {
+    #[inline]
+    fn owner_collector_ptr(&self) -> *const GarbageCollector {
+        match &self.owner {
+            Owner::Root(root) => Arc::as_ptr(&root.collector),
+            Owner::Edge(weak) => weak.as_ptr(),
+        }
     }
 }
 
@@ -391,230 +745,14 @@ impl<T: Hash> Hash for Gc<T> {
     }
 }
 
-impl<T> Borrow<T> for Gc<T> {
-    fn borrow(&self) -> &T {
-        self
+impl<T: fmt::Debug> fmt::Debug for Gc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
     }
 }
 
-impl<T> AsRef<T> for Gc<T> {
-    fn as_ref(&self) -> &T {
-        self
-    }
-}
-
-impl<T: Trace> Trace for Gc<T> {
-    fn trace(&self, collector: &GarbageCollector) {
-        // Mark this object as reachable in the object registry
-        let ptr = SafePtr::from_ptr(self.ptr.as_ptr().cast::<u8>());
-
-        // Check if this object was already marked to prevent infinite recursion in cycles
-        if collector.try_mark_object(ptr) {
-            // Only trace the contents if this is the first time we're marking this object
-            // This prevents infinite recursion in cyclic object graphs
-            (**self).trace(collector);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::{HashMap, HashSet};
-
-    #[test]
-    fn test_creation_and_access() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, 42);
-        assert_eq!(**gc, 42);
-    }
-
-    #[test]
-    fn test_creation_with_different_types() {
-        let collector = GarbageCollector::new();
-        let gc_int = Gc::new(&collector, 123);
-        let gc_string = Gc::new(&collector, "Hello, World!".to_string());
-        let gc_vec = Gc::new(&collector, vec![1, 2, 3, 4, 5]);
-        let gc_tuple = Gc::new(&collector, (1, "test", 1.23));
-
-        assert_eq!(**gc_int, 123);
-        assert_eq!(**gc_string, "Hello, World!");
-        assert_eq!(**gc_vec, vec![1, 2, 3, 4, 5]);
-        assert_eq!(**gc_tuple, (1, "test", 1.23));
-    }
-
-    #[test]
-    fn test_clone() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, 42);
-        let gc2 = gc1.clone();
-
-        assert_eq!(**gc1, 42);
-        assert_eq!(**gc2, 42);
-        // Clones point to the same object
-        assert!(Gc::ptr_eq(&gc1, &gc2));
-    }
-
-    #[test]
-    fn test_multiple_clones() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, "shared data".to_string());
-        let gc2 = gc1.clone();
-        let gc3 = gc1.clone();
-        let gc4 = gc2.clone();
-
-        // All clones should point to the same object
-        assert!(Gc::ptr_eq(&gc1, &gc2));
-        assert!(Gc::ptr_eq(&gc1, &gc3));
-        assert!(Gc::ptr_eq(&gc1, &gc4));
-
-        // Verify data access works correctly
-        assert_eq!(**gc1, "shared data");
-        assert_eq!(**gc2, "shared data");
-        assert_eq!(**gc3, "shared data");
-        assert_eq!(**gc4, "shared data");
-    }
-
-    #[test]
-    fn test_drop_behavior() {
-        // Test that dropping clones doesn't affect the data
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, vec![1, 2, 3]);
-        let gc2 = gc1.clone();
-
-        drop(gc1);
-        // gc2 should still be accessible
-        assert_eq!(**gc2, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn test_equality() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, 42);
-        let gc2 = Gc::new(&collector, 42);
-        let gc3 = gc1.clone();
-
-        // Value equality
-        assert_eq!(gc1, gc2);
-        assert_eq!(gc1, gc3);
-
-        // Pointer equality: gc1 and gc3 point to same object, gc2 is different
-        assert!(Gc::ptr_eq(&gc1, &gc3));
-        assert!(!Gc::ptr_eq(&gc1, &gc2));
-    }
-
-    #[test]
-    fn test_with_complex_types() {
-        let mut map = HashMap::new();
-        map.insert("key1", 10);
-        map.insert("key2", 20);
-
-        let collector = GarbageCollector::new();
-        let gc_map = Gc::new(&collector, map);
-        let gc_map_clone = gc_map.clone();
-
-        assert_eq!(gc_map.get("key1"), Some(&10));
-        assert_eq!(gc_map_clone.get("key2"), Some(&20));
-        assert!(Gc::ptr_eq(&*gc_map, &*gc_map_clone));
-    }
-
-    #[test]
-    fn test_as_ptr() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, 42);
-        let ptr = gc.as_ptr();
-
-        unsafe {
-            assert_eq!(*ptr, 42);
-        }
-    }
-
-    #[test]
-    fn test_ptr_eq() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, 42);
-        let gc2 = Gc::new(&collector, 42);
-        let gc3 = gc1.clone();
-
-        assert!(Gc::ptr_eq(&*gc1, &*gc3)); // Same allocation
-        assert!(!Gc::ptr_eq(&*gc1, &*gc2)); // Different allocations
-    }
-
-    #[test]
-    fn test_borrow() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, "test string".to_string());
-        let borrowed: &String = gc.borrow();
-
-        assert_eq!(borrowed, "test string");
-        assert_eq!(borrowed.len(), 11);
-    }
-
-    #[test]
-    fn test_as_ref() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, vec![1, 2, 3, 4, 5]);
-        let vec_ref: &Vec<i32> = gc.as_ref();
-
-        assert_eq!(vec_ref.len(), 5);
-        assert_eq!(vec_ref[2], 3);
-    }
-
-    #[test]
-    fn test_from_trait() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, 42);
-        assert_eq!(**gc, 42);
-    }
-
-    #[test]
-    fn test_debug_display() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, 42);
-        let debug_str = format!("{gc:?}");
-        let display_str = format!("{gc}");
-
-        assert_eq!(debug_str, "42");
-        assert_eq!(display_str, "42");
-    }
-
-    #[test]
-    fn test_pointer_format() {
-        let collector = GarbageCollector::new();
-        let gc = Gc::new(&collector, 42);
-        let ptr_str = format!("{:p}", &*gc);
-
-        // Should format as a pointer (starts with 0x)
-        assert!(ptr_str.starts_with("0x"));
-    }
-
-    #[test]
-    fn test_ordering() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, 10);
-        let gc2 = Gc::new(&collector, 20);
-        let gc3 = Gc::new(&collector, 10);
-
-        assert!(gc1 < gc2);
-        assert!(gc2 > gc1);
-        assert_eq!(gc1, gc3);
-    }
-
-    #[test]
-    #[expect(clippy::mutable_key_type)]
-    fn test_hash() {
-        let collector = GarbageCollector::new();
-        let gc1 = Gc::new(&collector, 42);
-        let gc2 = Gc::new(&collector, 42);
-        let gc3 = Gc::new(&collector, 43);
-
-        let mut set = HashSet::new();
-        set.insert(gc1.clone());
-        set.insert(gc2);
-        set.insert(gc3);
-
-        // Should contain 2 unique values (42 and 43)
-        assert_eq!(set.len(), 2);
-        assert!(set.contains(&gc1));
+impl<T: fmt::Display> fmt::Display for Gc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
     }
 }

@@ -369,7 +369,8 @@ pub(super) async fn get_method_type(
     }
     let class_array = thread.class("[Ljava/lang/Class;").await?;
     let reference_array = Reference::try_from((class_array, argument_classes))?;
-    let arguments = Value::new_object(thread.vm()?.garbage_collector(), reference_array);
+    let arguments =
+        Value::try_new_object_async(thread.vm()?.garbage_collector(), reference_array).await?;
 
     let method = method_type_class.try_get_method(
         "methodType",
@@ -567,12 +568,9 @@ pub(super) async fn resolve_method_handle(
     caller: &Arc<Class>,
     index: u16,
 ) -> Result<Value> {
-    cached_constant(
-        thread,
-        caller,
-        index,
-        link_method_handle(thread, caller, index),
-    )
+    cached_constant(thread, caller, index, || {
+        link_method_handle(thread, caller, index)
+    })
     .await
 }
 
@@ -582,21 +580,20 @@ pub(super) async fn resolve_dynamic_constant(
     index: u16,
     resolving: &[u16],
 ) -> Result<Value> {
-    cached_constant(
-        thread,
-        caller,
-        index,
-        resolve_dynamic_constant_uncached(thread, caller, index, resolving),
-    )
+    cached_constant(thread, caller, index, || {
+        Box::pin(resolve_dynamic_constant_uncached(
+            thread, caller, index, resolving,
+        ))
+    })
     .await
 }
 
 /// Publish a dynamic constant or method handle (including linkage failures) once per CP entry.
-async fn cached_constant(
+async fn cached_constant<F: Future<Output = Result<Value>>>(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
     index: u16,
-    resolve: impl Future<Output = Result<Value>>,
+    resolve: impl FnOnce() -> F,
 ) -> Result<Value> {
     let entries = thread.vm()?.resolved_constants.for_class(caller);
     let entry = entries
@@ -605,7 +602,7 @@ async fn cached_constant(
     if let Some(value) = entry.get() {
         return value.clone().map_err(crate::Error::Throwable);
     }
-    let resolved = match resolve.await {
+    let resolved = match resolve().await {
         Ok(value) => Ok(value),
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
@@ -660,7 +657,7 @@ async fn resolve_dynamic_constant_uncached(
     let values =
         resolve_static_bootstrap_arguments(thread, caller, pool, &bootstrap, &path).await?;
     let array = Reference::try_from((thread.class("[Ljava/lang/Object;").await?, values))?;
-    let arguments = Value::new_object(thread.vm()?.garbage_collector(), array);
+    let arguments = Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
     thread.try_invoke("java/lang/invoke/MethodHandleNatives",
         "linkDynamicConstantImpl(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;",
         &[caller.to_object(thread).await?, handle, name, mirror, arguments]).await
@@ -777,7 +774,7 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
     let mut arguments = vec![caller_lookup, method_name, method_type.clone()];
     arguments.extend(static_arguments);
     let array = Reference::try_from((thread.class("[Ljava/lang/Object;").await?, arguments))?;
-    let arguments = Value::new_object(thread.vm()?.garbage_collector(), array);
+    let arguments = Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
 
     match invoke_call_site_bootstrap(&thread, handle, arguments, method_type).await {
         Ok(site) => Ok(site),

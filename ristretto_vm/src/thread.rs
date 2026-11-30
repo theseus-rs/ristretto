@@ -21,7 +21,7 @@ use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType,
     JAVA_PREVIEW_MINOR_VERSION, JavaStr, JavaString, MethodAccessFlags,
 };
-use ristretto_classloader::{Class, ClassLoaderType, Method, Object, Reference, Value};
+use ristretto_classloader::{Class, ClassLoaderType, Method, Object, Value};
 use ristretto_intrinsics::get_monitor_id;
 use ristretto_macros::async_method;
 use ristretto_types::method_resolution;
@@ -45,10 +45,34 @@ const NATIVE_STACK_RED_ZONE: usize = 512 * 1024;
 // Tighter native stack red zone allowed while constructing/unwinding a StackOverflowError.
 const NATIVE_STACK_RESERVE_RED_ZONE: usize = 128 * 1024;
 
+#[path = "explicit_monitors.rs"]
+mod explicit_monitors;
+use explicit_monitors::ExplicitMonitors;
+
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
 /// Number of bytecodes to dispatch before yielding to the Tokio runtime.
 const INSTRUCTION_YIELD_COUNT: u32 = 4096;
+
+/// A cancelled initializer cannot leave other logical threads waiting forever,
+/// or allow its partial side effects to replay on a later initialization attempt.
+struct ClassInitializationGuard<'a> {
+    class: &'a Class,
+    thread_id: u64,
+}
+
+impl Drop for ClassInitializationGuard<'_> {
+    fn drop(&mut self) {
+        if matches!(self.class.initialization_state(),
+            Ok(ristretto_classloader::InitializationState::BeingInitialized { thread_id })
+                if thread_id == self.thread_id)
+        {
+            let _ = self
+                .class
+                .fail_initialization("Class initialization cancelled".to_owned());
+        }
+    }
+}
 
 struct RuntimeVerificationContext<'a> {
     class: &'a Arc<Class>,
@@ -332,29 +356,50 @@ impl Drop for InstructionBudget<'_> {
     }
 }
 
+/// Ordinary frames pay only for the optional pointer. A synchronized method
+/// keeps its receiver or class mirror rooted until after monitor release.
+#[derive(Debug, Default)]
+pub(crate) struct MonitorGuard(Option<Box<MethodMonitor>>);
+
 #[derive(Debug)]
-struct MonitorGuard {
-    monitor: Option<Arc<ristretto_types::monitor::Monitor>>,
+struct MethodMonitor {
+    monitor: Arc<ristretto_types::monitor::Monitor>,
     thread_id: u64,
+    released: bool,
+    _object: Value,
 }
 
 impl MonitorGuard {
-    fn new(monitor: Option<Arc<ristretto_types::monitor::Monitor>>, thread_id: u64) -> Self {
-        Self { monitor, thread_id }
+    pub(crate) fn held(
+        monitor: Arc<ristretto_types::monitor::Monitor>,
+        thread_id: u64,
+        object: Value,
+    ) -> Self {
+        Self(Some(Box::new(MethodMonitor {
+            monitor,
+            thread_id,
+            released: false,
+            _object: object,
+        })))
+    }
+
+    fn is_held(&self) -> bool {
+        self.0.is_some()
     }
 
     fn release(&mut self) -> Result<()> {
-        if let Some(monitor) = self.monitor.take() {
-            monitor.release(self.thread_id)?;
+        if let Some(mut held) = self.0.take() {
+            held.released = true;
+            held.monitor.release(held.thread_id)?;
         }
         Ok(())
     }
 }
 
-impl Drop for MonitorGuard {
+impl Drop for MethodMonitor {
     fn drop(&mut self) {
-        if let Some(monitor) = self.monitor.take() {
-            let _ = monitor.release(self.thread_id);
+        if !self.released {
+            let _ = self.monitor.release(self.thread_id);
         }
     }
 }
@@ -377,8 +422,8 @@ impl Drop for ClassVerifyingGuard<'_> {
 
 /// Remove an in-progress Java class lookup even when loading fails or panics.
 struct ClassLoadingGuard<'a> {
-    loading: &'a Mutex<HashSet<(usize, String)>>,
-    name: Option<(usize, String)>,
+    loading: &'a Mutex<HashSet<(ristretto_gc::ObjectId, String)>>,
+    name: Option<(ristretto_gc::ObjectId, String)>,
 }
 
 impl Drop for ClassLoadingGuard<'_> {
@@ -482,7 +527,12 @@ impl JavaStack {
         true
     }
 
-    fn push_interpreted(&mut self, thread: &Thread, call: MethodCall) -> Result<()> {
+    fn push_interpreted(
+        &mut self,
+        thread: &Thread,
+        call: MethodCall,
+        #[cfg(feature = "execution-profile")] vm: &VM,
+    ) -> Result<()> {
         let MethodCall {
             class,
             method,
@@ -505,9 +555,11 @@ impl JavaStack {
             state: Some(state),
             slots,
             has_return_type,
-            monitor: MonitorGuard::new(None, thread.id),
+            monitor: MonitorGuard::default(),
             _scoped_access: None,
         });
+        #[cfg(feature = "execution-profile")]
+        vm.execution_recorder.interpreted(&class, &method);
         Ok(())
     }
 
@@ -572,15 +624,24 @@ impl JavaStack {
         Ok(used_slots)
     }
 
-    fn push_jit(&mut self, frame: Arc<Frame>, has_return_type: bool, monitor: MonitorGuard) {
+    fn push_jit(
+        &mut self,
+        frame: Arc<Frame>,
+        has_return_type: bool,
+        monitor: MonitorGuard,
+    ) -> Result<()> {
+        let slots = frame.stack_slots()?;
+        let used_slots = self.checked_used_slots(slots, frame.class(), frame.method())?;
+        self.used_slots = used_slots;
         self.entries.push(StackEntry {
             frame,
             state: None,
-            slots: 0,
+            slots,
             has_return_type,
             monitor,
             _scoped_access: None,
         });
+        Ok(())
     }
 
     fn pop(&mut self) -> Option<StackEntry> {
@@ -644,12 +705,19 @@ enum InterpreterExit {
 struct ExecutionBoundary<'a> {
     thread: &'a Thread,
     depth: usize,
+    monitor_checkpoint: u64,
+    completed: bool,
 }
 
 impl Drop for ExecutionBoundary<'_> {
     fn drop(&mut self) {
         while self.thread.stack.read().entries.len() > self.depth {
             let _ = self.thread.pop_frame();
+        }
+        if !self.completed {
+            self.thread
+                .explicit_monitors
+                .cancel_since(self.monitor_checkpoint);
         }
     }
 }
@@ -722,10 +790,12 @@ pub struct Thread {
     stack: parking_lot::RwLock<JavaStack>,
     instruction_yield_count: AtomicU32,
     jit_runtime: ThreadRuntime,
+    explicit_monitors: ExplicitMonitors,
+    gc_context: Option<ristretto_gc::ExecutionContext>,
     /// Tracks (loader, name) pairs currently being loaded on this thread, preventing infinite
     /// recursion when `loadClass()` internally triggers further class resolution.
     /// Uses `std::sync::Mutex` (not tokio) so it can be accessed from `Drop`.
-    java_cl_loading: Mutex<HashSet<(usize, String)>>,
+    java_cl_loading: Mutex<HashSet<(ristretto_gc::ObjectId, String)>>,
     verifying_classes: Mutex<HashSet<usize>>,
     park_state: ParkState,
 }
@@ -737,6 +807,11 @@ impl Thread {
         let vm_ref = vm.clone();
         let max_stack_size = vm.upgrade().map_or(DEFAULT_MAX_JAVA_STACK_SIZE, |vm| {
             vm.configuration().max_java_stack_size()
+        });
+        let gc_context = vm.upgrade().and_then(|vm| {
+            let gc = vm.garbage_collector();
+            gc.execution_contexts_enabled()
+                .then(|| gc.register_context())
         });
         let max_stack_slots = max_stack_size / JAVA_STACK_SLOT_SIZE;
         let name = format!("Thread-{id}");
@@ -750,6 +825,8 @@ impl Thread {
             stack: parking_lot::RwLock::new(JavaStack::new(max_stack_slots)),
             instruction_yield_count: AtomicU32::new(0),
             jit_runtime: ThreadRuntime::default(),
+            explicit_monitors: ExplicitMonitors::default(),
+            gc_context,
             java_cl_loading: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
@@ -1483,7 +1560,7 @@ impl Thread {
         }
 
         let loader_id = match &java_classloader {
-            Value::Object(Some(reference)) => reference.as_ptr() as usize,
+            Value::Object(Some(reference)) => reference.identity(),
             _ => return Err(InternalError("invalid Java class loader".to_string())),
         };
         let loading_key = (loader_id, class_name_str.clone());
@@ -1586,10 +1663,24 @@ impl Thread {
     /// if the class initialization fails
     #[async_method]
     pub(crate) async fn initialize_class(&self, class: &Arc<Class>) -> Result<()> {
+        self.vm()?.garbage_collector().register_heap_owner(class);
         if !self.claim_class_initialization(class).await? {
             return Ok(());
         }
-        self.initialize_class_contents(class).await
+        let _claim = ClassInitializationGuard {
+            class,
+            thread_id: self.id,
+        };
+        let result = self.initialize_class_contents(class).await;
+        if let Err(error) = &result
+            && matches!(
+                class.initialization_state()?,
+                ristretto_classloader::InitializationState::BeingInitialized { .. }
+            )
+        {
+            class.fail_initialization(error.to_string())?;
+        }
+        result
     }
 
     /// Waits for another initializer or claims initialization for this thread.
@@ -1878,32 +1969,39 @@ impl Thread {
         class: &Arc<Class>,
         method: &Arc<Method>,
         parameters: &[Value],
-    ) -> Result<Option<Arc<ristretto_types::monitor::Monitor>>> {
+    ) -> Result<MonitorGuard> {
         if !method
             .access_flags()
             .contains(MethodAccessFlags::SYNCHRONIZED)
         {
-            return Ok(None);
+            return Ok(MonitorGuard::default());
         }
-        let monitor_id = if method.is_static() {
-            if let Ok(Some(Value::Object(Some(ref reference)))) = class.object() {
-                get_monitor_id(&reference.read())
-            } else {
-                None
-            }
+        let owner = if method.is_static() {
+            let mirror = match class.object()? {
+                Some(mirror) => mirror,
+                None => Box::pin(class.to_object(self)).await?,
+            };
+            let Value::Object(Some(reference)) = mirror else {
+                return Err(InternalError(
+                    "Invalid synchronized class mirror".to_owned(),
+                ));
+            };
+            reference.try_rooted_clone()?
         } else if let Some(Value::Object(Some(reference))) = parameters.first() {
-            get_monitor_id(&reference.read())
+            reference.try_rooted_clone()?
         } else {
-            None
+            return Ok(MonitorGuard::default());
         };
-        if let Some(id) = monitor_id {
-            let vm = self.vm()?;
-            let monitor = vm.monitor_registry().monitor(id);
-            monitor.acquire(self.id).await?;
-            Ok(Some(monitor))
-        } else {
-            Ok(None)
-        }
+        let Some(id) = get_monitor_id(&owner) else {
+            return Ok(MonitorGuard::default());
+        };
+        let monitor = self.vm()?.monitor_registry().monitor(id);
+        monitor.acquire(self.id).await?;
+        Ok(MonitorGuard::held(
+            monitor,
+            self.id,
+            Value::Object(Some(owner)),
+        ))
     }
 
     #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
@@ -1934,26 +2032,66 @@ impl Thread {
         method: &Arc<Method>,
         parameters: &[impl RustValue],
     ) -> Result<Option<Value>> {
+        self.execute_with_call_site_type(class, method, parameters, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_call_site_type(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        parameters: &[impl RustValue],
+        call_site_type: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let mut execution =
+            std::pin::pin!(self.execute_in_context(class, method, parameters, call_site_type));
+        std::future::poll_fn(|cx| {
+            if let Some(context) = &self.gc_context {
+                context.with(|| execution.as_mut().poll(cx))
+            } else {
+                execution.as_mut().poll(cx)
+            }
+        })
+        .await
+    }
+
+    async fn execute_in_context(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        parameters: &[impl RustValue],
+        call_site_type: Option<&Value>,
+    ) -> Result<Option<Value>> {
         #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
-        self.check_native_stack(class, method)?;
+        if !crate::native_stack::in_compiled_stack() {
+            self.check_native_stack(class, method)?;
+        }
         let parameters = process_values(self, parameters).await?;
         let base_depth = self.stack.read().entries.len();
-        let _boundary = ExecutionBoundary {
+        let mut boundary = ExecutionBoundary {
             thread: self,
             depth: base_depth,
+            monitor_checkpoint: self.explicit_monitors.checkpoint(),
+            completed: false,
         };
         let call = MethodCall {
             intrinsic: crate::frame::IntrinsicBinding::Unresolved,
             class: class.clone(),
             method: method.clone(),
-            parameters: parameters.into(),
+            parameters: match call_site_type {
+                Some(method_type) => CallParameters::Polymorphic(parameters, method_type.clone()),
+                None => parameters.into(),
+            },
             has_return_type: false,
         };
 
-        match self.dispatch_method(call, None).await? {
-            DispatchResult::FramePushed => self.run_interpreter(base_depth).await,
-            DispatchResult::Completed(value) => Ok(value),
-        }
+        let result = match self.dispatch_method(call, None).await {
+            Ok(DispatchResult::FramePushed) => self.run_interpreter(base_depth).await,
+            Ok(DispatchResult::Completed(value)) => Ok(value),
+            Err(error) => Err(error),
+        };
+        boundary.completed = true;
+        result
     }
 
     fn begin_scoped_access(
@@ -1980,16 +2118,38 @@ impl Thread {
                             | "jdk/internal/foreign/MemorySessionImpl"
                     )
                 )
-                .then(|| session.as_ptr_i64())
+                .then(|| session.as_handle_i64())
             });
         vm.native_memory().begin_scoped_access(sessions)
     }
 
-    #[expect(clippy::too_many_lines)]
     async fn dispatch_method(
         &self,
         call: MethodCall,
         caller: Option<&mut FrameState>,
+    ) -> Result<DispatchResult> {
+        #[cfg(not(target_family = "wasm"))]
+        crate::native_stack::check_entry()?;
+        let vm = self.vm()?;
+
+        let arguments = call.parameters.as_slice(caller.as_deref())?;
+        let scoped_access = Self::begin_scoped_access(&vm, &call.method, arguments);
+        let monitor_guard = self
+            .acquire_sync_monitor(&call.class, &call.method, arguments)
+            .await?;
+
+        self.dispatch_ordinary_method(vm, call, caller, monitor_guard, scoped_access)
+            .await
+    }
+
+    #[expect(clippy::too_many_lines)]
+    async fn dispatch_ordinary_method(
+        &self,
+        vm: Arc<VM>,
+        call: MethodCall,
+        caller: Option<&mut FrameState>,
+        mut monitor_guard: MonitorGuard,
+        scoped_access: Option<Arc<ScopedAccess>>,
     ) -> Result<DispatchResult> {
         let MethodCall {
             intrinsic,
@@ -2001,15 +2161,6 @@ impl Thread {
         let class_name = class.name();
         let method_name = method.name();
         let method_descriptor = method.descriptor();
-        let vm = self.vm()?;
-
-        let arguments = parameters.as_slice(caller.as_deref())?;
-        let scoped_access = Self::begin_scoped_access(&vm, &method, arguments);
-        let sync_monitor = self
-            .acquire_sync_monitor(&class, &method, arguments)
-            .await?;
-        let mut monitor_guard = MonitorGuard::new(sync_monitor, self.id);
-
         let method_registry = vm.method_registry();
         let rust_method = match intrinsic {
             crate::frame::IntrinsicBinding::Resolved(method) => method,
@@ -2043,6 +2194,9 @@ impl Thread {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
             let parameters = parameters.into_parameters(caller)?;
+            #[cfg(feature = "execution-profile")]
+            vm.execution_recorder.intrinsic(&class, &method);
+            drop(vm);
             let result = match rust_method {
                 IntrinsicMethod::Sync(function) => function(thread, parameters),
                 IntrinsicMethod::Async(function) => function(thread, parameters).await,
@@ -2061,17 +2215,22 @@ impl Thread {
             };
             {
                 let mut stack = self.stack.write();
+                // Reject before taking a pooled frame or moving the monitor guard
+                // under the stack lock. Compiled and interpreted frames share one
+                // Java budget; native stack consumption is a separate constraint.
+                stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
                 let frame = stack.take_frame(&self.thread, &class, &method);
-                stack.push_jit(frame, has_return_type, monitor_guard);
+                stack.push_jit(frame, has_return_type, monitor_guard)?;
             }
-            let result = jit::execute(
+            let result = jit::execute_cooperatively(
                 &jit_method,
                 parameters.as_slice(caller.as_deref())?,
                 gc,
                 &vm,
                 &thread,
                 &class,
-            );
+            )
+            .await;
             let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
             if let CallParameters::Stack(count) = parameters {
                 let caller = caller.ok_or_else(|| {
@@ -2099,6 +2258,8 @@ impl Thread {
         parameters.initialize(&mut state, &class, &method, caller)?;
         let frame = stack.take_frame(&self.thread, &class, &method);
         stack.push(frame, state, has_return_type, monitor_guard, scoped_access)?;
+        #[cfg(feature = "execution-profile")]
+        vm.execution_recorder.interpreted(&class, &method);
         Ok(DispatchResult::FramePushed)
     }
 
@@ -2174,13 +2335,18 @@ impl Thread {
                             ExecutionResult::Call(call),
                         )));
                     }
-                    if let Err(error) = stack.push_interpreted(self, call) {
+                    if let Err(error) = stack.push_interpreted(
+                        self,
+                        call,
+                        #[cfg(feature = "execution-profile")]
+                        vm,
+                    ) {
                         return Ok(InterpreterExit::Boundary(BatchExit::Fault(error)));
                     }
                 }
                 BatchExit::Complete(ExecutionResult::Return(value)) => {
                     // Release monitors and log results outside the stack lock.
-                    if debug || entry.monitor.monitor.is_some() {
+                    if debug || entry.monitor.is_held() {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(value),
                         )));
@@ -2212,9 +2378,12 @@ impl Thread {
     }
 
     async fn run_interpreter(&self, base_depth: usize) -> Result<Option<Value>> {
-        let vm = self.vm()?;
         loop {
-            let boundary = match self.run_sync_interpreter(&vm, base_depth) {
+            let batch = {
+                let vm = self.vm()?;
+                self.run_sync_interpreter(&vm, base_depth)
+            };
+            let boundary = match batch {
                 Ok(InterpreterExit::Completed(value)) => return Ok(value),
                 Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Continue))) => {
                     continue;
@@ -2426,10 +2595,10 @@ impl Thread {
 
         let parameters = process_values(self, parameters).await?;
         let mut constructor_parameters = Vec::with_capacity(parameters.len() + 1);
-        let object = Value::new_object(
-            self.vm()?.garbage_collector(),
-            Reference::Object(Object::new(class.clone())?),
-        );
+        let vm = self.vm()?;
+        let gc = vm.garbage_collector();
+        let instance = Object::new_in_async(gc, class.clone()).await?;
+        let object = Value::try_from_object_async(gc, instance).await?;
         constructor_parameters.push(object.clone());
         constructor_parameters.extend(parameters);
         Box::pin(self.execute(&class, &constructor, &constructor_parameters)).await?;
@@ -2620,6 +2789,10 @@ impl ristretto_types::Thread for Thread {
         })
     }
 }
+
+#[cfg(all(test, any(not(target_family = "wasm"), target_os = "wasi")))]
+#[path = "synchronized_method_tests.rs"]
+mod synchronized_method_tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
@@ -2925,7 +3098,12 @@ mod tests {
             parameters: vec![Value::Int(3)].into(),
             has_return_type: false,
         };
-        thread.stack.write().push_interpreted(&thread, call)?;
+        thread.stack.write().push_interpreted(
+            &thread,
+            call,
+            #[cfg(feature = "execution-profile")]
+            &vm,
+        )?;
         let count = thread.instruction_count();
         assert!(matches!(
             thread.run_sync_interpreter(&vm, 0)?,
@@ -2935,6 +3113,20 @@ mod tests {
         assert_eq!(31, thread.instruction_count().wrapping_sub(count));
         assert!(thread.frames()?.is_empty());
         assert_eq!(0, thread.stack.read().used_slots);
+        #[cfg(feature = "execution-profile")]
+        {
+            let profile = vm.execution_profile();
+            let method = profile
+                .methods
+                .iter()
+                .find(|m| m.class == "InterpreterRecursionTest" && m.name == "recurse")
+                .expect("recursive method coverage");
+            assert_eq!(
+                method.interpreter_entries, 6,
+                "both dispatch and fast frame pushes must count"
+            );
+            assert_eq!(method.compiled_entries, 0);
+        }
         Ok(())
     }
 
@@ -3176,12 +3368,14 @@ mod tests {
             let _boundary = ExecutionBoundary {
                 thread: &thread,
                 depth: 0,
+                monitor_checkpoint: thread.explicit_monitors.checkpoint(),
+                completed: false,
             };
             thread.stack.write().push(
                 frame,
                 FrameState::default(),
                 false,
-                MonitorGuard::new(Some(monitor.clone()), thread.id()),
+                MonitorGuard::held(monitor.clone(), thread.id(), Value::Object(None)),
                 None,
             )?;
         }
@@ -3200,8 +3394,10 @@ mod tests {
         let class = thread.class("java/lang/Object").await?;
         let object = Value::from_object(vm.garbage_collector(), Object::new(class.clone())?);
         let monitor_id = {
-            let reference = object.as_reference()?;
-            get_monitor_id(&reference)
+            let Value::Object(Some(reference)) = &object else {
+                return Err(InternalError("missing object".into()));
+            };
+            get_monitor_id(reference)
                 .ok_or_else(|| InternalError("object monitor ID missing".to_owned()))?
         };
         let monitor = vm.monitor_registry().monitor(monitor_id);
@@ -3478,3 +3674,33 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_endian = "big",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        all(target_os = "windows", target_arch = "aarch64")
+    ))
+))]
+#[path = "jit_stack_tests.rs"]
+mod jit_stack_tests;
+
+#[cfg(all(
+    test,
+    not(any(
+        target_family = "wasm",
+        target_endian = "big",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        all(target_os = "windows", target_arch = "aarch64")
+    ))
+))]
+#[path = "jit_monitor_tests.rs"]
+mod jit_monitor_tests;

@@ -1,12 +1,18 @@
 import java.nio.*;
 import java.nio.channels.*;
 import java.io.*;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Tests for java.nio memory-mapped files and advanced channel operations
  */
 public class Test {
+    // Keep mapped buffers strongly reachable until after cleanup() so Windows
+    // delete behavior does not depend on whether GC ran cleaners in the interim.
+    private static final List<MappedByteBuffer> ACTIVE_MAPPINGS = new ArrayList<>();
+
     public static void main(String[] args) {
         System.out.println("=== Java NIO Memory-Mapped Files Tests ===");
 
@@ -19,6 +25,7 @@ public class Test {
 
         // Cleanup any test files
         cleanup();
+        ACTIVE_MAPPINGS.clear();
 
         System.out.println("=== Memory-Mapped Files Tests Complete ===");
     }
@@ -45,6 +52,7 @@ public class Test {
 
             // Test read-only memory mapping
             MappedByteBuffer readOnlyMap = channel.map(FileChannel.MapMode.READ_ONLY, 0, fileSize);
+            ACTIVE_MAPPINGS.add(readOnlyMap);
             System.out.println("Read-only mapped buffer created: " + (readOnlyMap != null));
             System.out.println("Mapped buffer capacity: " + readOnlyMap.capacity());
             System.out.println("Mapped buffer is direct: " + readOnlyMap.isDirect());
@@ -59,6 +67,7 @@ public class Test {
 
             // Test read-write memory mapping
             MappedByteBuffer readWriteMap = channel.map(FileChannel.MapMode.READ_WRITE, 0, fileSize);
+            ACTIVE_MAPPINGS.add(readWriteMap);
             System.out.println("Read-write mapped buffer created: " + (readWriteMap != null));
 
             // Modify data through mapped buffer
@@ -78,6 +87,7 @@ public class Test {
             // Test private memory mapping (copy-on-write)
             channel.position(0);
             MappedByteBuffer privateMap = channel.map(FileChannel.MapMode.PRIVATE, 0, fileSize);
+            ACTIVE_MAPPINGS.add(privateMap);
             System.out.println("Private mapped buffer created: " + (privateMap != null));
 
             // Modify private map (should not affect file)
@@ -191,9 +201,11 @@ public class Test {
 
         File testFile = new File("test_scatter_gather.txt");
 
+        RandomAccessFile raf = null;
+        FileChannel channel = null;
         try {
-            RandomAccessFile raf = new RandomAccessFile(testFile, "rw");
-            FileChannel channel = raf.getChannel();
+            raf = new RandomAccessFile(testFile, "rw");
+            channel = raf.getChannel();
 
             // Test gathering write
             ByteBuffer buffer1 = ByteBuffer.wrap("Hello ".getBytes());
@@ -270,6 +282,19 @@ public class Test {
         } catch (Exception e) {
             System.out.println("ERROR in scattering/gathering test: " + e.getMessage());
             e.printStackTrace();
+        } finally {
+            try {
+                if (channel != null) {
+                    channel.close();
+                }
+            } catch (IOException ignored) {
+            }
+            try {
+                if (raf != null) {
+                    raf.close();
+                }
+            } catch (IOException ignored) {
+            }
         }
     }
 

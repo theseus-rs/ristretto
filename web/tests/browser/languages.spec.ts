@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { LOAD_TIMEOUT, SCRIPT_TIMEOUT } from '../../shared/protocol';
 import { disconnectNetwork } from './offline';
 
 const targets = [
@@ -52,7 +53,7 @@ async function select(page: Page, target: (typeof targets)[number]) {
 
 async function finish(page: Page) {
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeDisabled({
-    timeout: 755_000,
+    timeout: LOAD_TIMEOUT + SCRIPT_TIMEOUT + 5_000,
   });
 }
 

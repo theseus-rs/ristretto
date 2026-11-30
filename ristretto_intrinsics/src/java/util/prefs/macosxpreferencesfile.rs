@@ -163,13 +163,13 @@ pub async fn get_children_for_node<T: Thread + 'static>(
         }
     };
 
-    let string_class = thread.class("java/lang/String").await?;
+    let string_class = thread.class("[Ljava/lang/String;").await?;
     let mut values: Vec<Value> = Vec::new();
     for child in &children {
         values.push(child.to_object(&thread).await?);
     }
     let reference = Reference::try_from((string_class, values))?;
-    let result = Value::new_object(thread.vm()?.garbage_collector(), reference);
+    let result = Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
     Ok(Some(result))
 }
 
@@ -236,13 +236,13 @@ pub async fn get_keys_for_node<T: Thread + 'static>(
         }
     };
 
-    let string_class = thread.class("java/lang/String").await?;
+    let string_class = thread.class("[Ljava/lang/String;").await?;
     let mut values: Vec<Value> = Vec::new();
     for key in &keys {
         values.push(key.to_object(&thread).await?);
     }
     let reference = Reference::try_from((string_class, values))?;
-    let result = Value::new_object(thread.vm()?.garbage_collector(), reference);
+    let result = Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
     Ok(Some(result))
 }
 

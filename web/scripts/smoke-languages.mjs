@@ -5,8 +5,9 @@ import { registerHooks } from 'node:module';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import definitions from '../languages.json' with { type: 'json' };
+import { LOAD_TIMEOUT, SCRIPT_TIMEOUT } from '../shared/protocol.ts';
 
-const CHILD_TIMEOUT_MS = 755_000;
+const CHILD_TIMEOUT_MS = LOAD_TIMEOUT + 2 * SCRIPT_TIMEOUT + 5_000;
 
 // A parent process enforces a deadline even if synchronous WASM execution blocks Node.
 if (!process.argv.includes('--child')) {
@@ -98,7 +99,7 @@ if (!process.argv.includes('--child')) {
       if (event.type === 'phase' || event.type === 'error' || event.type === 'output')
         console.log(target, event);
     });
-    engine.execute({
+    await engine.execute({
       id: 1,
       action,
       language: target.startsWith('scala') ? 'scala' : target,

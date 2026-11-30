@@ -1,0 +1,205 @@
+//! Conditional heap references (`Soft`, `Weak`, `Final`, `Phantom`, `PhantomRetained`)
+//! integrated with the Generational Immix collector's 5-step Java reference processor.
+
+use crate::collector::{GarbageCollector, Trace};
+use crate::gc::Gc;
+use crate::header::{ObjectHeader, rust_type_matches};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Weak};
+
+/// Reachability strength of a Java reference's referent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceKind {
+    /// Soft references use an eager clearing policy.
+    Soft,
+    /// A weak edge does not keep the referent alive.
+    Weak,
+    /// A final reference retains its referent until the finalizer clears it.
+    Final,
+    /// Phantom processing follows final-reference tracing.
+    Phantom,
+    /// Java 8 phantom references retain the referent until explicitly cleared.
+    PhantomRetained,
+}
+
+/// Internal tracking slot for one conditional edge registered on a collector.
+pub(crate) struct WeakSlot {
+    pub target: AtomicPtr<ObjectHeader>,
+    pub owner: AtomicPtr<ObjectHeader>,
+    pub kind: ReferenceKind,
+    pub cleared: AtomicBool,
+    pub enqueued: AtomicBool,
+    /// True once `target` has been promoted to the old generation; minor collections skip it.
+    pub target_old: AtomicBool,
+}
+
+// SAFETY: pointers in `WeakSlot` belong to the collector's heap and are synchronized under
+// the collector's reference-processing lock during clear/upgrade transitions.
+unsafe impl Send for WeakSlot {}
+// SAFETY: all fields are atomic and synchronized with the collector.
+unsafe impl Sync for WeakSlot {}
+
+impl std::fmt::Debug for WeakSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakSlot")
+            .field("kind", &self.kind)
+            .field("cleared", &self.cleared.load(Ordering::Relaxed))
+            .field("enqueued", &self.enqueued.load(Ordering::Relaxed))
+            .field("target_old", &self.target_old.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A conditional edge that can be upgraded to a separately rooted handle while its referent lives.
+#[derive(Debug)]
+pub struct GcWeak<T> {
+    collector: Weak<GarbageCollector>,
+    slot: Arc<WeakSlot>,
+    marker: PhantomData<T>,
+}
+
+// SAFETY: `WeakSlot` synchronization ensures safe cross-thread reference inspection/upgrade.
+unsafe impl<T: Send + Sync> Send for GcWeak<T> {}
+// SAFETY: shared `GcWeak` only performs atomic/synchronized slot operations.
+unsafe impl<T: Send + Sync> Sync for GcWeak<T> {}
+
+impl<T> Clone for GcWeak<T> {
+    fn clone(&self) -> Self {
+        Self {
+            collector: self.collector.clone(),
+            slot: self.slot.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Trace + 'static> GcWeak<T> {
+    /// Makes a weak edge. `owner` is the managed Reference payload address, or `0` for a host weak handle.
+    #[must_use]
+    pub fn new(target: &Gc<T>, kind: ReferenceKind, owner: usize) -> Self {
+        let collector = target.collector();
+        let target_header = target.header_ptr();
+        let gc = collector.upgrade();
+        let owner_header = if owner == 0 {
+            std::ptr::null_mut()
+        } else {
+            gc.as_ref()
+                .and_then(|gc| gc.arena().header_from_payload_addr(owner))
+                .unwrap_or_else(|| {
+                    // Fallback if caller passed an address outside current lookup.
+                    // SAFETY: best-effort header recovery from payload address.
+                    unsafe {
+                        ObjectHeader::from_payload_ptr(std::ptr::with_exposed_provenance(owner))
+                    }
+                })
+        };
+        // SAFETY: `target` is a live `Gc<T>`, so `target_header` is initialized.
+        let target_old = !target_header.is_null() && unsafe { (&*target_header).is_old() };
+        let slot = Arc::new(WeakSlot {
+            target: AtomicPtr::new(target_header),
+            owner: AtomicPtr::new(owner_header),
+            kind,
+            cleared: AtomicBool::new(target_header.is_null()),
+            enqueued: AtomicBool::new(false),
+            target_old: AtomicBool::new(target_old),
+        });
+        if let Some(gc) = &gc {
+            gc.register_weak_slot(&slot);
+        }
+        Self {
+            collector,
+            slot,
+            marker: PhantomData,
+        }
+    }
+
+    /// Returns true if this weak edge still refers to `target`.
+    #[must_use]
+    pub fn refers_to(&self, target: &Gc<T>) -> bool {
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return false;
+        }
+        let current = self.slot.target.load(Ordering::Acquire);
+        !current.is_null() && current == target.header_ptr()
+    }
+
+    /// Returns true if this reference has been cleared (explicitly or by GC).
+    #[must_use]
+    pub fn is_cleared(&self) -> bool {
+        self.slot.cleared.load(Ordering::Acquire)
+            || self.slot.target.load(Ordering::Acquire).is_null()
+    }
+
+    /// Attempts to upgrade this conditional reference into an owning rooted [`Gc<T>`].
+    ///
+    /// Synchronizes with reference clearing and executes a SATB resurrection barrier so
+    /// an upgraded referent is guaranteed to survive any concurrent marking cycle.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<Gc<T>> {
+        let gc = self.collector.upgrade()?;
+        let _guard = gc.reference_processing_lock();
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return None;
+        }
+        let header = self.slot.target.load(Ordering::Acquire);
+        if header.is_null() {
+            return None;
+        }
+        // SAFETY: while holding `reference_processing_lock` with `!cleared`, `header` is live.
+        let type_id = unsafe { (&*header).type_id };
+        if !rust_type_matches::<T>(type_id) {
+            return None;
+        }
+        // SATB resurrection barrier: ensure concurrently marking collector keeps upgraded referent live.
+        gc.shade_for_resurrection(header);
+        Some(Gc::from_live_header_rooted(&gc, header))
+    }
+
+    /// Permanently clears this reference.
+    pub fn clear(&self) {
+        if let Some(gc) = self.collector.upgrade() {
+            let _guard = gc.reference_processing_lock();
+            self.slot.cleared.store(true, Ordering::Release);
+            self.slot
+                .target
+                .store(std::ptr::null_mut(), Ordering::Release);
+        } else {
+            self.slot.cleared.store(true, Ordering::Release);
+            self.slot
+                .target
+                .store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// Updates the managed `Reference` owner object address associated with this slot.
+    pub fn set_owner(&self, owner: usize) {
+        let owner_header = if owner == 0 {
+            std::ptr::null_mut()
+        } else {
+            self.collector
+                .upgrade()
+                .and_then(|gc| gc.arena().header_from_payload_addr(owner))
+                .unwrap_or_else(|| {
+                    // SAFETY: fallback payload-to-header offset.
+                    unsafe {
+                        ObjectHeader::from_payload_ptr(std::ptr::with_exposed_provenance(owner))
+                    }
+                })
+        };
+        self.slot.owner.store(owner_header, Ordering::Release);
+    }
+}
+
+// SAFETY: `GcWeak` is a conditional edge; strong tracing does not keep its referent alive.
+unsafe impl<T: Trace> Trace for GcWeak<T> {
+    fn may_contain_gc_references() -> bool {
+        false
+    }
+
+    fn needs_write_barrier(&self) -> bool {
+        false
+    }
+
+    fn trace(&self, _collector: &GarbageCollector) {}
+}

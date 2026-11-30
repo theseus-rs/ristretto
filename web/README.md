@@ -70,8 +70,8 @@ Additional checks:
   across visits when available. Reloading the site still requires a connection.
 - Files exist only in memory under `/jdk`, `/languages`, `/workspace`, and `/tmp`. Programs cannot access host
   files or environment variables. Java allocations remain until the VM shuts down.
-- Runtime loading is limited to 120 seconds. Script checking and execution, Java compilation, and each JShell submission have
-  a 10 minute limit. Script Run includes any compilation required to execute the source, without a separate Check step. Java program execution has a 30 second limit. Combined stdout and stderr are
+- Runtime loading is limited to 120 seconds. Script checking and execution have a 15 minute limit;
+  Java compilation and each JShell submission have a 10 minute limit. Script Run includes any compilation required to execute the source, without a separate Check step. Java program execution has a 30 second limit. Combined stdout and stderr are
   limited to 1 MiB per request. Exceeding a limit ends the worker and its session.
 - Compilation is interpreted and typically takes tens of seconds in Chromium and WebKit, or
   several minutes in Firefox.

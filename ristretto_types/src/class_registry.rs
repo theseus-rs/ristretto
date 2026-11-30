@@ -45,10 +45,9 @@ type PackageModules = AHashMap<String, Arc<GcRootGuard<RwLock<Reference>>>>;
 /// alive also preserves classes' weak references to their defining loaders.
 #[derive(Debug, Default)]
 pub struct ClassRegistry {
-    mirrors: RwLock<AHashMap<usize, Arc<Class>>>,
-    named_packages: RwLock<AHashMap<i64, PackageModules>>,
-
-    loaders: Mutex<AHashMap<usize, Arc<ClassLoader>>>,
+    mirrors: RwLock<AHashMap<ristretto_gc::ObjectId, Arc<Class>>>,
+    named_packages: RwLock<AHashMap<ristretto_gc::ObjectId, PackageModules>>,
+    loaders: Mutex<AHashMap<ristretto_gc::ObjectId, Arc<ClassLoader>>>,
     initiated_classes: RwLock<AHashMap<i64, InitiatingLoaderClasses>>,
     deriving: RwLock<AHashSet<(u64, usize, String)>>,
 }
@@ -74,6 +73,15 @@ struct InitiatingLoaderClasses {
 }
 
 impl ClassRegistry {
+    /// Releases mirror and static roots when their owning VM shuts down.
+    /// Classes without instances must participate as well as allocation metadata owners.
+    pub fn release_heap_roots(&self) {
+        let classes: Vec<_> = self.mirrors.read().values().cloned().collect();
+        for class in classes {
+            ristretto_gc::HeapOwner::release_heap_roots(&*class);
+        }
+    }
+
     /// Get the registry owned by this VM.
     ///
     /// # Errors
@@ -106,9 +114,7 @@ impl ClassRegistry {
     /// Associate a class with its canonical Java mirror.
     pub fn register_mirror(&self, mirror: &Value, class: Arc<Class>) {
         if let Value::Object(Some(reference)) = mirror {
-            self.mirrors
-                .write()
-                .insert(reference.as_ptr() as usize, class);
+            self.mirrors.write().insert(reference.identity(), class);
         }
     }
 
@@ -117,10 +123,7 @@ impl ClassRegistry {
         let Value::Object(Some(reference)) = mirror else {
             return None;
         };
-        self.mirrors
-            .read()
-            .get(&(reference.as_ptr() as usize))
-            .cloned()
+        self.mirrors.read().get(&(reference.identity())).cloned()
     }
 
     /// Associate a named module's packages with their defining Java loader.
@@ -138,7 +141,7 @@ impl ClassRegistry {
             // Rooting the module also retains its loader, so identities cannot be recycled.
             let root = Arc::new(collector.create_root_guard(module.clone()));
             let mut all = self.named_packages.write();
-            let by_package = all.entry(loader.as_ptr_i64()).or_default();
+            let by_package = all.entry(loader.identity()).or_default();
             for package in packages {
                 by_package.insert(package.replace('.', "/"), root.clone());
             }
@@ -154,7 +157,7 @@ impl ClassRegistry {
         let package = ClassLoader::package_from_class_name(class.name());
         self.named_packages
             .read()
-            .get(&loader.as_ptr_i64())?
+            .get(&loader.identity())?
             .get(package)
             .map(|module| Value::Object(Some(module.clone_gc())))
     }
@@ -167,10 +170,10 @@ impl ClassRegistry {
         };
         self.initiated_classes
             .read()
-            .get(&loader.as_ptr_i64())?
+            .get(&loader.as_handle_i64())?
             .classes
             .get(name)
-            .map(|class| Value::Object(Some(class.clone_gc())))
+            .map(|class| Value::Object(Some(class.rooted_clone())))
     }
 
     /// Record a successful resolution using its binary class name before initialization.
@@ -187,7 +190,7 @@ impl ClassRegistry {
         };
         self.initiated_classes
             .write()
-            .entry(loader.as_ptr_i64())
+            .entry(loader.as_handle_i64())
             .or_insert_with(|| InitiatingLoaderClasses {
                 _loader: collector.create_root_guard(loader.clone()),
                 classes: AHashMap::default(),
@@ -252,7 +255,7 @@ impl ClassRegistry {
                 "missing bootstrap class loader".to_string(),
             ));
         };
-        let id = reference.as_ptr() as usize;
+        let id = reference.identity();
         let registry = Self::for_vm(&*vm)?;
         if let Some(loader) = registry.loaders.lock().await.get(&id).cloned() {
             return Ok(loader);

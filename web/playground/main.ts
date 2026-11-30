@@ -11,6 +11,7 @@ import { loadWorker } from '../shared/worker-client';
 import { examples, examplesFor, javaSourceForVersion } from './examples';
 import {
   COMPILE_TIMEOUT,
+  SCRIPT_TIMEOUT,
   LOAD_TIMEOUT,
   RUN_TIMEOUT,
   JAVA_25,
@@ -336,7 +337,7 @@ async function start(action: Request['action']) {
               'busy',
             );
             timeout(
-              compiling || language !== 'java' ? COMPILE_TIMEOUT : RUN_TIMEOUT,
+              language !== 'java' ? SCRIPT_TIMEOUT : compiling ? COMPILE_TIMEOUT : RUN_TIMEOUT,
               compiling ? 'Compilation' : 'Execution',
             );
           }
