@@ -112,8 +112,8 @@ expect = "Sparse switch keys select their associated cases and a missing key sel
 [[case]]
 id = "JVMS.3.11"
 spec = ["s3_11"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A compiled field post-increment expression yields the old value while storing the incremented value."
 
 [[case]]

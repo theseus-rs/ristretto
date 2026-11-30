@@ -103,8 +103,8 @@ s2_13 = ["-100", "-110", "-120", "-120-A", "-120-B", "-130"]
 [[case]]
 id = "JVMS.2.1"
 spec = ["s2_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode a multi-byte class-file quantity with its most significant byte first."
 
 [[case]]
@@ -124,8 +124,8 @@ expect = "Addition at the signed int boundary yields the low 32 bits of the math
 [[case]]
 id = "JVMS.2.3.1.DOMAINS"
 spec = ["s2_3_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Long values use signed 64-bit two's complement. Byte and short are signed while char represents an unsigned UTF-16 code unit."
 
 [[case]]
@@ -138,15 +138,15 @@ expect = "The double fixture distinguishes NaN and infinities from finite double
 [[case]]
 id = "JVMS.2.3.2.ZERO"
 spec = ["s2_3_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Positive and negative zero compare equal. Dividing a positive finite number by them produces infinities of opposite sign."
 
 [[case]]
 id = "JVMS.2.3.3"
 spec = ["s2_3_3"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "In legacy subroutine bytecode, ret resumes at the instruction following the calling jsr."
 
 [[case]]
@@ -166,8 +166,9 @@ expect = "An array is an object whose class has the reference-type supertypes Ob
 [[case]]
 id = "JVMS.2.5.1"
 spec = ["s2_5_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
 expect = "A suspended thread resumes its own bytecode stream at the correct instruction after another thread runs."
 
 [[case]]
@@ -180,44 +181,71 @@ expect = "Recursive calls that exhaust the Java stack raise StackOverflowError."
 [[case]]
 id = "JVMS.2.5.2.EXPANSION"
 spec = ["s2_5_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "On a VM with dynamically expanding stacks, failure to obtain memory for stack expansion throws OutOfMemoryError."
 
 [[case]]
 id = "JVMS.2.5.3"
 spec = ["s2_5_3"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+jvm_args = ["-Xmx16m"]
+isolated = true
+timeout_secs = 30
 expect = "If an object allocation requires more heap than the VM can provide after reclamation, it throws OutOfMemoryError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto does not enforce -Xmx heap OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.4"
 spec = ["s2_5_4"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+jvm_args = ["-Xmx64m", "-XX:MaxMetaspaceSize=16m"]
+isolated = true
+timeout_secs = 30
 expect = "If the method area cannot satisfy a class-data allocation, the VM throws OutOfMemoryError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto does not enforce -XX:MaxMetaspaceSize method-area OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.5"
 spec = ["s2_5_5"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Two defining classes may use the same numerical pool index for different constants. Each resolves its own entry."
 
 [[case]]
 id = "JVMS.2.5.5.ALLOCATION"
 spec = ["s2_5_5"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+jvm_args = ["-Xmx64m", "-XX:MaxMetaspaceSize=16m"]
+isolated = true
+timeout_secs = 30
 expect = "If a new run-time constant pool cannot be allocated in the method area, class creation throws OutOfMemoryError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto does not enforce -XX:MaxMetaspaceSize constant-pool OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.6"
 spec = ["s2_5_6"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+isolated = true
+timeout_secs = 15
 expect = "On a VM using native method stacks, exceeding the permitted native stack depth raises StackOverflowError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Recursive reflective invocation overflows Rust native stack before raising StackOverflowError"
 
 [[case]]
 id = "JVMS.2.6"
@@ -236,15 +264,15 @@ expect = "A method reads mixed-width parameters from their respective local slot
 [[case]]
 id = "JVMS.2.6.1.OVERLAP"
 spec = ["s2_6_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Writing a local slot that holds the upper half of a two-slot value makes the original wide value unusable."
 
 [[case]]
 id = "JVMS.2.6.1.ARGUMENT_ZERO"
 spec = ["s2_6_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "On an instance call local zero receives the target. On a static call the first argument starts at zero."
 
 [[case]]
@@ -278,15 +306,15 @@ expect = "An exception propagates to the matching handler without delivering a n
 [[case]]
 id = "JVMS.2.8"
 spec = ["s2_8"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "For float and double, compare raw results for signed zero, subnormal operands and halfway rounding under Java 25 strict arithmetic."
 
 [[case]]
 id = "JVMS.2.8.GRADUAL_UNDERFLOW"
 spec = ["s2_8"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A floating-point operation whose exact magnitude falls below the normal range may produce a nonzero subnormal result."
 
 [[case]]
@@ -320,15 +348,15 @@ expect = "An uncaught throwable reaches the terminating thread's uncaught-except
 [[case]]
 id = "JVMS.2.10.HANDLER_ORDER"
 spec = ["s2_10"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When two exception table entries cover an instruction and match the thrown type, the earlier entry handles it."
 
 [[case]]
 id = "JVMS.2.10.ATHROW_PC"
 spec = ["s2_10"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A protected range includes its start offset and excludes its end offset."
 
 [[case]]
@@ -369,8 +397,8 @@ expect = "A newly allocated reference array contains null until elements are sto
 [[case]]
 id = "JVMS.2.11.6"
 spec = ["s2_11_6"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Each legal dup form preserves the duplicated values and category widths in the specified stack order."
 
 [[case]]
@@ -405,13 +433,19 @@ expect = "A waiting thread reacquires its monitor before handling the interrupt 
 [[case]]
 id = "JVMS.2.11.10.REENTRANT"
 spec = ["s2_11_10"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 15
 expect = "A thread can reenter an owned monitor. Another thread cannot acquire it until the ownership count drops to zero."
+[[case.xfail]]
+java = ["21"]
+engine = ["all"]
+reason = "Java 21 contended reentrant monitor synchronization hangs in Ristretto"
 
 [[case]]
 id = "JVMS.2.12"
 spec = ["s2_12"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolve and call a required platform class from application code using its standard binary name."

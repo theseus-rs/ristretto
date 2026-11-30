@@ -22,7 +22,7 @@ use regex::Regex;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_gc::GarbageCollector;
 use ristretto_vm::Error::InternalError;
-use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM};
+use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM, VerifyMode};
 #[cfg(not(target_family = "wasm"))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_family = "wasm"))]
@@ -168,10 +168,25 @@ struct IsolatedRequest {
     class_paths: Vec<PathBuf>,
     source_dir: PathBuf,
     java_version: String,
+    jvm_args: Vec<String>,
     system_properties: Vec<(String, String)>,
     arguments: Vec<String>,
     interpreted: bool,
     worker_threads: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> ConfigurationBuilder {
+    for arg in jvm_args {
+        match arg.as_str() {
+            "--enable-preview" => builder = builder.preview_features(),
+            "-Xverify:all" => builder = builder.verify_mode(VerifyMode::All),
+            "-Xverify:remote" => builder = builder.verify_mode(VerifyMode::Remote),
+            "-Xverify:none" => builder = builder.verify_mode(VerifyMode::None),
+            _ => {}
+        }
+    }
+    builder
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -410,6 +425,7 @@ fn conformance_isolated_worker() {
             .garbage_collector(gc)
             .add_system_property("user.dir", user_dir)
             .interpreted(request.interpreted);
+        builder = apply_jvm_args(builder, &request.jvm_args);
         if !request.interpreted {
             builder = builder.batch_compilation(false);
         }
@@ -1363,6 +1379,7 @@ fn run_isolated(
             class_paths: class_paths.clone(),
             source_dir: case.source_dir.clone(),
             java_version: case.java_version.clone(),
+            jvm_args: case.jvm_args.clone(),
             system_properties: case.system_properties.clone(),
             arguments: args.clone(),
             interpreted: engine.is_interpreted(),
@@ -1497,6 +1514,7 @@ async fn run_vm_invocation(
         .garbage_collector(gc)
         .add_system_property("user.dir", user_dir)
         .interpreted(interpreted);
+    builder = apply_jvm_args(builder, &case.jvm_args);
     if !interpreted {
         builder = builder.batch_compilation(false);
     }

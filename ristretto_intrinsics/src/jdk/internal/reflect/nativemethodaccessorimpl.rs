@@ -1,4 +1,5 @@
 use crate::java::lang::class;
+use crate::jdk::internal::reflect::nativeconstructoraccessorimpl::unbox_primitive;
 use ristretto_classfile::MethodAccessFlags;
 use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::{JAVA_11, JAVA_21};
@@ -42,10 +43,13 @@ pub async fn invoke_0<T: Thread + 'static>(
     let access_flags = MethodAccessFlags::from_bits_truncate(u16::try_from(modifiers)?);
 
     let mut method_parameters = String::new();
-    for parameter_type in &parameter_types {
+    for (index, parameter_type) in parameter_types.iter().enumerate() {
         let parameter_type_class = class::get_class(&thread, parameter_type).await?;
         let descriptor = Class::convert_to_descriptor(parameter_type_class.name());
         method_parameters.push_str(&descriptor);
+        if parameter_type_class.is_primitive() && index < arguments.len() {
+            unbox_primitive(&mut arguments, index)?;
+        }
     }
 
     let return_type_class = class::get_class(&thread, &return_type).await?;

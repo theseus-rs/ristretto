@@ -164,15 +164,15 @@ s7 = ["-100", "-200"]
 [[case]]
 id = "JVMS.7.NOP"
 spec = ["s7", "s6_5_nop"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x00 as nop."
 
 [[case]]
 id = "JVMS.7.ACONST_NULL"
 spec = ["s7", "s6_5_aconst_null"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x01 as aconst_null."
 
 [[case]]
@@ -451,8 +451,8 @@ expect = "Decode 0x28 as dload_2."
 [[case]]
 id = "JVMS.7.DLOAD_3"
 spec = ["s7", "s6_5_dload_n"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x29 as dload_3."
 
 [[case]]
@@ -682,8 +682,8 @@ expect = "Decode 0x49 as dstore_2."
 [[case]]
 id = "JVMS.7.DSTORE_3"
 spec = ["s7", "s6_5_dstore_n"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x4a as dstore_3."
 
 [[case]]
@@ -773,15 +773,15 @@ expect = "Decode 0x56 as sastore."
 [[case]]
 id = "JVMS.7.POP"
 spec = ["s7", "s6_5_pop"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x57 as pop."
 
 [[case]]
 id = "JVMS.7.POP2"
 spec = ["s7", "s6_5_pop2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x58 as pop2."
 
 [[case]]
@@ -794,15 +794,15 @@ expect = "Decode 0x59 as dup."
 [[case]]
 id = "JVMS.7.DUP_X1"
 spec = ["s7", "s6_5_dup_x1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x5a as dup_x1."
 
 [[case]]
 id = "JVMS.7.DUP_X2"
 spec = ["s7", "s6_5_dup_x2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x5b as dup_x2."
 
 [[case]]
@@ -815,22 +815,22 @@ expect = "Decode 0x5c as dup2."
 [[case]]
 id = "JVMS.7.DUP2_X1"
 spec = ["s7", "s6_5_dup2_x1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x5d as dup2_x1."
 
 [[case]]
 id = "JVMS.7.DUP2_X2"
 spec = ["s7", "s6_5_dup2_x2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x5e as dup2_x2."
 
 [[case]]
 id = "JVMS.7.SWAP"
 spec = ["s7", "s6_5_swap"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0x5f as swap."
 
 [[case]]
@@ -1340,15 +1340,15 @@ expect = "Decode 0xa7 as goto."
 [[case]]
 id = "JVMS.7.JSR"
 spec = ["s7", "s6_5_jsr"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xa8 as jsr."
 
 [[case]]
 id = "JVMS.7.RET"
 spec = ["s7", "s6_5_ret"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xa9 as ret."
 
 [[case]]
@@ -1375,15 +1375,15 @@ expect = "Decode 0xac as ireturn."
 [[case]]
 id = "JVMS.7.LRETURN"
 spec = ["s7", "s6_5_lreturn"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xad as lreturn."
 
 [[case]]
 id = "JVMS.7.FRETURN"
 spec = ["s7", "s6_5_freturn"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xae as freturn."
 
 [[case]]
@@ -1536,15 +1536,15 @@ expect = "Decode 0xc3 as monitorexit."
 [[case]]
 id = "JVMS.7.WIDE"
 spec = ["s7", "s6_5_wide"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xc4 as wide."
 
 [[case]]
 id = "JVMS.7.MULTIANEWARRAY"
 spec = ["s7", "s6_5_multianewarray"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xc5 as multianewarray."
 
 [[case]]
@@ -1564,41 +1564,41 @@ expect = "Decode 0xc7 as ifnonnull."
 [[case]]
 id = "JVMS.7.GOTO_W"
 spec = ["s7", "s6_5_goto_w"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xc8 as goto_w."
 
 [[case]]
 id = "JVMS.7.JSR_W"
 spec = ["s7", "s6_5_jsr_w"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode 0xc9 as jsr_w."
 
 [[case]]
 id = "JVMS.7.BREAKPOINT"
 spec = ["s7", "s6_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "0xca is reserved for breakpoint and cannot encode an instruction in a class file."
 
 [[case]]
 id = "JVMS.7.IMPDEP1"
 spec = ["s7", "s6_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "0xfe is reserved for impdep1 and cannot encode an instruction in a class file."
 
 [[case]]
 id = "JVMS.7.IMPDEP2"
 spec = ["s7", "s6_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "0xff is reserved for impdep2 and cannot encode an instruction in a class file."
 
 [[case]]
 id = "JVMS.7.UNASSIGNED"
 spec = ["s7", "s4_9_1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "This byte has no assigned instruction in Java SE 25. Reject it at an instruction boundary."
