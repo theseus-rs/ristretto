@@ -190,7 +190,7 @@ pub fn get_entry<T: Thread + 'static>(
 
     // Read the name bytes from the byte array reference
     let name_bytes: Vec<u8> = {
-        let guard = name_ref.read();
+        let guard = name_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         bytes
             .iter()
@@ -653,7 +653,7 @@ pub fn open<T: Thread + 'static>(
 
     // Extract the file path string from the Java String reference
     let path = {
-        let guard = name_ref.read();
+        let guard = name_ref.as_reference()?;
         guard.as_string()?
     };
 
@@ -818,7 +818,7 @@ pub fn read<T: Thread + 'static>(
 
     // Copy data into the output array
     {
-        let mut guard = output_ref.write();
+        let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
         let output_end = off.checked_add(to_read).ok_or({
             ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
@@ -873,7 +873,7 @@ pub fn starts_with_loc<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Reference;
+    use ristretto_classloader::GcObject;
     use ristretto_types::JavaObject;
     use std::io::Write;
 
@@ -937,7 +937,7 @@ mod tests {
     async fn create_string_ref<T: Thread + 'static>(
         thread: &Arc<T>,
         s: &str,
-    ) -> Result<Option<ristretto_gc::Gc<RwLock<Reference>>>> {
+    ) -> Result<Option<GcObject>> {
         let value = s.to_object(thread.as_ref()).await?;
         let Value::Object(gc_ref) = value else {
             return Err(ristretto_types::Error::InternalError(
@@ -948,13 +948,13 @@ mod tests {
     }
 
     /// Helper: create a byte array reference (for entry name lookups).
-    fn create_byte_array_ref(
-        gc: &Arc<ristretto_gc::GarbageCollector>,
-        bytes: &[u8],
-    ) -> ristretto_gc::Gc<RwLock<Reference>> {
+    fn create_byte_array_ref(gc: &Arc<ristretto_gc::GarbageCollector>, bytes: &[u8]) -> GcObject {
         let signed_bytes: Vec<i8> = bytes.iter().map(|&b| b.cast_signed()).collect();
-        let reference = Reference::from(signed_bytes);
-        ristretto_gc::Gc::new(gc, RwLock::new(reference)).clone_gc()
+        let Value::Object(Some(reference)) = Value::new_object(gc, Reference::from(signed_bytes))
+        else {
+            panic!("expected byte array object");
+        };
+        reference
     }
 
     /// Helper: open a zip file and return the handle.
@@ -1356,7 +1356,10 @@ mod tests {
 
         // Verify the data
         {
-            let guard = wrapped_output.as_ref().expect("output ref").read();
+            let guard = wrapped_output
+                .as_ref()
+                .expect("output ref")
+                .as_reference()?;
             let bytes = guard.as_byte_vec_ref()?;
             let data: Vec<u8> = bytes.iter().take(13).map(|&b| b.cast_unsigned()).collect();
             assert_eq!(b"Hello, World!", data.as_slice());
@@ -1422,7 +1425,10 @@ mod tests {
         assert_eq!(5, bytes_read);
 
         {
-            let guard = wrapped_output.as_ref().expect("output ref").read();
+            let guard = wrapped_output
+                .as_ref()
+                .expect("output ref")
+                .as_reference()?;
             let bytes = guard.as_byte_vec_ref()?;
             let data: Vec<u8> = bytes.iter().take(5).map(|&b| b.cast_unsigned()).collect();
             assert_eq!(b"World", data.as_slice());
@@ -1684,7 +1690,10 @@ mod tests {
         assert_eq!(45, bytes_read);
 
         {
-            let guard = wrapped_output.as_ref().expect("output ref").read();
+            let guard = wrapped_output
+                .as_ref()
+                .expect("output ref")
+                .as_reference()?;
             let bytes = guard.as_byte_vec_ref()?;
             let data: Vec<u8> = bytes.iter().take(45).map(|&b| b.cast_unsigned()).collect();
             assert_eq!(

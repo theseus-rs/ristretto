@@ -87,7 +87,7 @@ pub(crate) async fn select_virtual_target(
         let object_class = if let Some(class) = receiver_class(receiver)? {
             class
         } else {
-            let class_name = reference.read().class_name()?;
+            let class_name = reference.class_name()?;
             thread.class(&class_name).await?
         };
         if let Some(target) = resolution.dispatch.get(&object_class) {

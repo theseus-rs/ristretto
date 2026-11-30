@@ -58,7 +58,7 @@ fn multicast_interface_v4(network_interface: &Value) -> Result<Ipv4Addr> {
         interface.value("addrs")?
     };
     let (_, addresses) = addresses.as_class_vec_ref()?;
-    for address in addresses.iter() {
+    for address in &addresses {
         if let InetAddressValue::V4(address) = inet_address_value(address)? {
             return Ok(address);
         }

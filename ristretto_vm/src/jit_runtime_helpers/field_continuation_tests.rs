@@ -3,7 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::{class_from_methods, install_experimental, method, register};
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classfile::{ConstantPool, FieldAccessFlags, FieldType};
-use ristretto_classloader::InitializationState;
+use ristretto_classloader::{InitializationState, Object, Reference};
 use ristretto_jit::{ExecutionStep, FieldAccess};
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -69,7 +69,7 @@ async fn vm(concurrent: bool, compact: bool, workers: usize) -> Result<(Arc<VM>,
     Ok((vm, thread))
 }
 
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     if let Value::Object(Some(owner)) = value {
         Ok(owner)
     } else {
@@ -197,8 +197,7 @@ async fn typed_access(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
     )
     .await?;
     let array =
-        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![99].into()))
-            .await?;
+        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![99])).await?;
     for (label, descriptor, values) in [
         (
             "Z",
@@ -481,8 +480,8 @@ async fn ordinary_store_during_initialization(cancel: bool) -> Result<()> {
     let caller = ordinary_long_caller(&thread, &target).await?;
     thread.initialize_class(&caller).await?;
     let gc = vm.garbage_collector();
-    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
-    let weak = ristretto_gc::GcWeak::new(owner(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
+    let weak = owner(&value)?.downgrade();
     caller.set_static_value("initial", value)?;
     let outer = caller.try_get_method("outer", "()I")?;
     let mut run = Box::pin(thread.execute(&caller, &outer, &[] as &[Value]));
@@ -564,9 +563,9 @@ async fn initialization_lifetime(
     let function = install_experimental(vm, &caller, "run", "([I)[I")?;
     let gc = vm.garbage_collector();
     let context = RuntimeContext::new(gc, vm, thread, &caller)?;
-    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
+    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
     let handle = owner(&value)?.as_handle_i64();
-    let weak = ristretto_gc::GcWeak::new(owner(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner(&value)?.downgrade();
     let mut activation = function.activation(&[ristretto_jit::Value::Ptr(handle)])?;
     let ExecutionStep::Field(request) =
         activation.resume_with_context(NonZeroU32::MIN, context.as_ptr())?
@@ -593,9 +592,8 @@ async fn initialization_lifetime(
             thread_id: thread.id()
         }
     );
-    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-    let garbage_weak =
-        ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+    let garbage_weak = owner(&garbage)?.downgrade();
     drop(garbage);
     collect(gc)?;
     assert!(weak.upgrade().is_some());

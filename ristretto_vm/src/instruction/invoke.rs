@@ -3,45 +3,45 @@
 use crate::Error::InternalError;
 use crate::JavaError::NullPointerException;
 use crate::Result;
+use crate::flat_fast;
 use crate::frame::{CallParameters, ExecutionResult, Frame, MethodCall};
+use crate::local_variables::FrameValue;
 use crate::method_ref_cache::{InvokeKind, ReceiverCache, ReceiverTarget};
 use crate::operand_stack::OperandStack;
-use ristretto_classloader::{Class, Reference, Value};
+use ristretto_classloader::{Class, Value};
+use ristretto_gc::GarbageCollector;
 use std::sync::Arc;
 
 /// Ordinary objects and reference arrays carry their actual class, including loader identity.
 /// Primitive arrays need the class-loading slow path.
 pub(crate) fn receiver_class(value: &Value) -> Result<Option<Arc<Class>>> {
     match value {
-        Value::Object(Some(reference)) => {
-            let reference = reference.read();
-            Ok(match &*reference {
-                Reference::Object(object) => Some(object.class().clone()),
-                Reference::Array(array) => Some(array.class.clone()),
-                _ => None,
-            })
-        }
+        Value::Object(Some(reference)) => Ok(reference.object_class().ok()),
         Value::Object(None) => Err(NullPointerException(None).into()),
         _ => Err(InternalError("Expected object reference".to_string())),
     }
 }
 
-/// Borrow the receiver's class only long enough to probe the checked dispatch cache.
-/// The target is owned by the cache, so a hit needs no temporary class Arc clone.
+/// Borrow the receiver's class directly from its flat `HeapRef` with zero atomic refcounts.
+#[inline]
 fn receiver_target<'a>(
-    value: &Value,
+    gc: Option<&GarbageCollector>,
+    value: FrameValue,
     cache: &'a ReceiverCache,
 ) -> Result<Option<&'a ReceiverTarget>> {
     match value {
-        Value::Object(Some(reference)) => {
-            let reference = reference.read();
-            Ok(match &*reference {
-                Reference::Object(object) => cache.get(object.class()),
-                Reference::Array(array) => cache.get(&array.class),
-                _ => None,
-            })
+        FrameValue::Object(href) => {
+            if href.is_null() {
+                return Err(NullPointerException(None).into());
+            }
+            let Some(gc) = gc else {
+                return Ok(None);
+            };
+            let Some(class) = flat_fast::header_class_ref(gc, href) else {
+                return Ok(None);
+            };
+            Ok(cache.get_by_ref(class))
         }
-        Value::Object(None) => Err(NullPointerException(None).into()),
         _ => Err(InternalError("Expected object reference".to_string())),
     }
 }
@@ -79,14 +79,14 @@ pub(crate) fn try_invoke(
             resolution.intrinsic,
         )
     } else {
-        let receiver = stack.peek_at(resolution.param_count)?;
+        let receiver = stack.peek_frame_at(resolution.param_count)?;
         if kind == InvokeKind::Special
             || (kind == InvokeKind::Virtual && resolution.method.is_private())
         {
             // These calls still require a non-null reference, but no receiver-class lookup.
             match receiver {
-                Value::Object(Some(_)) => {}
-                Value::Object(None) => return Err(NullPointerException(None).into()),
+                FrameValue::Object(href) if !href.is_null() => {}
+                FrameValue::Object(_) => return Err(NullPointerException(None).into()),
                 _ => return Err(InternalError("Expected object reference".to_string())),
             }
             if kind == InvokeKind::Special {
@@ -101,7 +101,8 @@ pub(crate) fn try_invoke(
                 )
             }
         } else {
-            let Some(target) = receiver_target(receiver, &resolution.dispatch)? else {
+            let gc = stack.collector().map(Arc::as_ref);
+            let Some(target) = receiver_target(gc, receiver, &resolution.dispatch)? else {
                 return Ok(None);
             };
             (

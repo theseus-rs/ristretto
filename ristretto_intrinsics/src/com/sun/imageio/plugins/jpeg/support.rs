@@ -2,9 +2,8 @@
 use super::codec::{Codec, Tables};
 use parking_lot::Mutex;
 use portable_atomic::{AtomicI32, AtomicI64};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{GcObject, Reference, Value};
 use ristretto_gc::sync::RwLock;
-use ristretto_gc::{Gc, GcRootGuard};
 use ristretto_types::{Error, JavaError, JavaObject, Result, Thread, VM};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -271,23 +270,22 @@ pub(super) struct Input<'a, T: Thread> {
     thread: &'a T,
     receiver: &'a Value,
     buffer: Value,
-    _buffer_root: GcRootGuard<RwLock<Reference>>,
     pending: Vec<u8>,
     position: usize,
 }
 
 impl<'a, T: Thread> Input<'a, T> {
     pub async fn new(thread: &'a T, receiver: &'a Value) -> Result<Self> {
-        let root = Gc::try_new_async(
+        let buffer_obj = GcObject::try_new_primitive_array_async(
             thread.vm()?.garbage_collector(),
-            RwLock::new(Reference::from(vec![0_i8; 4096])),
+            &ristretto_classfile::BaseType::Byte,
+            4096,
         )
         .await?;
         Ok(Self {
             thread,
             receiver,
-            buffer: Value::Object(Some(root.rooted_clone())),
-            _buffer_root: root,
+            buffer: Value::Object(Some(buffer_obj)),
             pending: Vec::new(),
             position: 0,
         })

@@ -38,7 +38,11 @@ pub const HAS_DROP_BIT: u64 = 1 << 5;
 pub const IS_REFERENCE_BIT: u64 = 1 << 6;
 /// Bit 7: object has a cold `handle_index` registration to clean up on sweep.
 pub const HANDLE_REGISTERED_BIT: u64 = 1 << 7;
-/// Bits 8..10: young-cycle mark color (`0` = unmarked, `1` = A, `2` = B), flipped only on Young cycles.
+/// Bit 8: flat `java.lang.ref.Reference` owner has already been enqueued to `pending_refs`.
+pub const REF_ENQUEUED_BIT: u64 = 1 << 8;
+/// Bit 9: flat `java.lang.ref.Reference` referent has been cleared.
+pub const REF_CLEARED_BIT: u64 = 1 << 9;
+/// Bits 8..10: legacy young-cycle mark mask (superseded by per-block `mark_bitmap`).
 pub const YOUNG_MARK_SHIFT: u32 = 8;
 pub const YOUNG_MARK_MASK: u64 = 0b11 << YOUNG_MARK_SHIFT;
 /// Young-cycle color A (pre-shifted).
@@ -47,6 +51,25 @@ pub const YOUNG_MARK_A: u64 = 0b01 << YOUNG_MARK_SHIFT;
 pub const YOUNG_MARK_B: u64 = 0b10 << YOUNG_MARK_SHIFT;
 /// Union of full and young mark bitfields.
 pub const ANY_MARK_MASK: u64 = FULL_MARK_MASK | YOUNG_MARK_MASK;
+
+/// Fixed `TypeTable` ID for `boolean[]` (`[Z`).
+pub const TYPE_ID_BOOLEAN_ARRAY: u32 = 1;
+/// Fixed `TypeTable` ID for `byte[]` (`[B`).
+pub const TYPE_ID_BYTE_ARRAY: u32 = 2;
+/// Fixed `TypeTable` ID for `char[]` (`[C`).
+pub const TYPE_ID_CHAR_ARRAY: u32 = 3;
+/// Fixed `TypeTable` ID for `short[]` (`[S`).
+pub const TYPE_ID_SHORT_ARRAY: u32 = 4;
+/// Fixed `TypeTable` ID for `int[]` (`[I`).
+pub const TYPE_ID_INT_ARRAY: u32 = 5;
+/// Fixed `TypeTable` ID for `long[]` (`[J`).
+pub const TYPE_ID_LONG_ARRAY: u32 = 6;
+/// Fixed `TypeTable` ID for `float[]` (`[F`).
+pub const TYPE_ID_FLOAT_ARRAY: u32 = 7;
+/// Fixed `TypeTable` ID for `double[]` (`[D`).
+pub const TYPE_ID_DOUBLE_ARRAY: u32 = 8;
+/// First dynamically assigned `TypeTable` ID (classes and reference arrays).
+pub const FIRST_DYNAMIC_TYPE_ID: u32 = 9;
 /// Bits 10..12: 2-bit young survival age (`0..=3`).
 pub const AGE_SHIFT: u32 = 10;
 pub const AGE_MASK: u64 = 0b11 << AGE_SHIFT;
@@ -265,6 +288,27 @@ impl ObjectHeader {
             == 0
     }
 
+    /// Returns true if this flat `java.lang.ref.Reference` object has already been enqueued.
+    #[inline]
+    #[must_use]
+    pub fn is_ref_enqueued(&self) -> bool {
+        (self.mark_word.load(Ordering::Acquire) & REF_ENQUEUED_BIT) != 0
+    }
+
+    /// Atomically marks a flat `java.lang.ref.Reference` object as enqueued,
+    /// returning `true` only on the first `0 -> 1` transition.
+    #[inline]
+    pub fn try_set_ref_enqueued(&self) -> bool {
+        (self.mark_word.fetch_or(REF_ENQUEUED_BIT, Ordering::AcqRel) & REF_ENQUEUED_BIT) == 0
+    }
+
+    /// Returns true if this object is a flat `java.lang.ref.Reference` subclass.
+    #[inline]
+    #[must_use]
+    pub fn is_reference_object(&self) -> bool {
+        (self.mark_word.load(Ordering::Relaxed) & IS_REFERENCE_BIT) != 0
+    }
+
     /// Returns or lazily assigns a unique 48-bit identity stored in `mark_word[16..64]`.
     #[inline]
     pub fn get_or_init_id(&self, allocate_id: impl FnOnce() -> u64) -> u64 {
@@ -308,6 +352,13 @@ impl ObjectHeader {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct HeapRef(pub *mut ObjectHeader);
+
+// SAFETY: `HeapRef` points into the thread-safe `GarbageCollector` Immix/LOS arena.
+// Liveness is maintained by stack frame root scanners, `ExecutionContext` handshakes, or
+// `GlobalRootSlot` registrations.
+unsafe impl Send for HeapRef {}
+// SAFETY: concurrent field/element access through `HeapRef` uses JMM atomics.
+unsafe impl Sync for HeapRef {}
 
 impl HeapRef {
     /// Null managed reference.
@@ -379,8 +430,12 @@ pub struct TypeDescriptor {
     /// Byte offset (relative to object header start) of `Reference.referent` when
     /// `reference_kind.is_some()`.
     pub referent_offset: u32,
-    /// Opaque VM class metadata pointer/token (e.g., pinned `Class` address) for fast dispatch.
+    /// Opaque VM class metadata pointer/token (e.g., pinned `Arc::as_ptr(&class) as usize`) for
+    /// 1-instruction lock-free dispatch. Kept alive by `klass_owner`.
     pub klass_token: usize,
+    /// Strong type-erased owner (e.g., `Arc<Class>`) keeping `klass_token` valid for the
+    /// lifetime of this collector's [`TypeTable`].
+    pub klass_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl TypeDescriptor {
@@ -469,13 +524,40 @@ impl Default for TypeTable {
 }
 
 impl TypeTable {
-    /// Creates an empty lock-free type descriptor table.
+    /// Creates a lock-free type descriptor table pre-populated with fixed primitive array IDs (`1..=8`).
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let table = Self {
             pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
-            next_id: AtomicU32::new(1),
+            next_id: AtomicU32::new(FIRST_DYNAMIC_TYPE_ID),
+        };
+        let primitives: [(u32, u8); 8] = [
+            (TYPE_ID_BOOLEAN_ARRAY, 1),
+            (TYPE_ID_BYTE_ARRAY, 1),
+            (TYPE_ID_CHAR_ARRAY, 2),
+            (TYPE_ID_SHORT_ARRAY, 2),
+            (TYPE_ID_INT_ARRAY, 4),
+            (TYPE_ID_LONG_ARRAY, 8),
+            (TYPE_ID_FLOAT_ARRAY, 4),
+            (TYPE_ID_DOUBLE_ARRAY, 8),
+        ];
+        if let Some(page) = table.ensure_page(0) {
+            for (id, element_size) in primitives {
+                let desc = TypeDescriptor {
+                    kind: FlatObjectKind::PrimitiveArray { element_size },
+                    instance_size: u32::try_from(HEADER_SIZE).unwrap_or(16),
+                    ref_offsets: Box::new([]),
+                    reference_kind: None,
+                    referent_offset: 0,
+                    klass_token: 0,
+                    klass_owner: None,
+                };
+                if let Some(slot) = page.entries.get(id as usize) {
+                    slot.store(Box::into_raw(Box::new(desc)), Ordering::Release);
+                }
+            }
         }
+        table
     }
 
     fn ensure_page(&self, page_idx: usize) -> Option<&TypePage> {

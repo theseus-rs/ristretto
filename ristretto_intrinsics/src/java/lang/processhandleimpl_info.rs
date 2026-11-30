@@ -1,7 +1,7 @@
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 #[cfg(not(target_family = "wasm"))]
-use ristretto_classloader::Reference;
+use ristretto_classloader::FlatReferenceMut;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 #[cfg(target_family = "wasm")]
@@ -45,8 +45,8 @@ pub async fn info_0<T: Thread + 'static>(
                 None
             };
 
-            let mut guard = info_ref.write();
-            if let Reference::Object(object) = &mut *guard {
+            let mut guard = info_ref.as_reference_mut()?;
+            if let FlatReferenceMut::Object(object) = &mut guard {
                 if let Some(cmd) = command_value {
                     object.set_value("command", cmd)?;
                 }
@@ -81,7 +81,7 @@ pub fn init_ids<T: Thread + 'static>(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    use ristretto_classloader::{FlatReference, Object, Reference};
 
     #[tokio::test]
     async fn test_info_0_empty_params() {
@@ -149,11 +149,11 @@ mod tests {
 
         // Verify the command field was populated
         let guard = info_clone.as_reference()?;
-        if let Reference::Object(ref obj) = *guard {
+        if let FlatReference::Object(obj) = &*guard {
             let command = obj.value("command")?;
             assert_ne!(command, Value::Object(None), "command should be set");
         } else {
-            panic!("expected Reference::Object");
+            panic!("expected FlatReference::Object");
         }
         Ok(())
     }
@@ -176,12 +176,12 @@ mod tests {
 
         // Verify the startTime field was populated with a positive epoch millis value
         let guard = info_clone.as_reference()?;
-        if let Reference::Object(ref obj) = *guard {
+        if let FlatReference::Object(obj) = &*guard {
             let start_time = obj.value("startTime")?;
             let millis = start_time.as_i64()?;
             assert!(millis > 0, "startTime should be positive epoch millis");
         } else {
-            panic!("expected Reference::Object");
+            panic!("expected FlatReference::Object");
         }
         Ok(())
     }
@@ -204,11 +204,11 @@ mod tests {
 
         // Verify totalTime is set to -1 (unavailable)
         let guard = info_clone.as_reference()?;
-        if let Reference::Object(ref obj) = *guard {
+        if let FlatReference::Object(obj) = &*guard {
             let total_time = obj.value("totalTime")?;
             assert_eq!(total_time.as_i64()?, -1);
         } else {
-            panic!("expected Reference::Object");
+            panic!("expected FlatReference::Object");
         }
         Ok(())
     }

@@ -217,9 +217,15 @@ pub struct ReceiverCache {
 
 impl ReceiverCache {
     pub fn get(&self, receiver_class: &Arc<Class>) -> Option<&ReceiverTarget> {
+        self.get_by_ref(receiver_class.as_ref())
+    }
+
+    #[inline]
+    pub fn get_by_ref(&self, receiver_class: &Class) -> Option<&ReceiverTarget> {
+        let ptr = std::ptr::from_ref(receiver_class);
         for slot in &self.targets {
             let target = slot.get()?;
-            if Arc::ptr_eq(&target.receiver_class, receiver_class) {
+            if std::ptr::eq(Arc::as_ptr(&target.receiver_class), ptr) {
                 return Some(target);
             }
         }

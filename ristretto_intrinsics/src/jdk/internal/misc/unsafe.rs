@@ -6,9 +6,9 @@ use crate::java::lang::thread::{ThreadState, set_thread_status};
 use ristretto_classfile::ClassFile;
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{BaseType, FieldAccessFlags, FieldType, JAVA_11, JAVA_17};
-use ristretto_classloader::{Class, Field, Object, Reference, Value};
-#[cfg(test)]
-use ristretto_gc::Gc;
+use ristretto_classloader::{
+    Class, Field, FlatObjectView, FlatReference, FlatReferenceMut, Object, Value,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, InvalidOperand};
 use ristretto_types::JavaError::{
@@ -148,25 +148,15 @@ fn exchange_bytes<T: Thread + 'static, const N: usize>(
             .native_memory()
             .compare_exchange(offset, expected, replacement));
     }
-    let mut reference = base.as_reference_mut()?;
-    let Some(bytes) = reference.as_bytes_mut() else {
+    if offset & STATIC_FIELD_OFFSET_MASK != 0 {
+        return Ok(None);
+    }
+    let Value::Object(Some(obj)) = base else {
         return Ok(None);
     };
     let start = usize::try_from(offset)?;
-    // The JDK exchanges an aligned word even for the final byte or short. Match
-    // its padded word read, and only write the portion backed by this array.
-    let tail = bytes
-        .get_mut(start..)
-        .filter(|tail| !tail.is_empty())
-        .ok_or_else(|| InternalError("Unsafe atomic access outside array".to_owned()))?;
-    let count = N.min(tail.len());
-    let (word, _) = tail.split_at_mut(count);
-    let mut old = [0; N];
-    old.split_at_mut(count).0.copy_from_slice(word);
-    if old == expected {
-        word.copy_from_slice(replacement.split_at(count).0);
-    }
-    Ok(Some(old))
+    obj.compare_exchange_bytes(start, expected, replacement)
+        .map_err(|err| InternalError(err.to_string()))
 }
 
 // A floating-point field and the integer word used by Unsafe must have identical bits,
@@ -189,7 +179,11 @@ fn checked_field_word(field: &Field, value: Value) -> Result<Value> {
     Ok(field.checked_value(value)?)
 }
 
-fn store_instance_field_word(object: &mut Object, slot: usize, value: Value) -> Result<()> {
+fn store_instance_field_word(
+    object: &mut FlatObjectView<'_>,
+    slot: usize,
+    value: Value,
+) -> Result<()> {
     let layout = object.class().object_field_layout()?;
     let field = layout
         .get(slot)
@@ -229,8 +223,8 @@ async fn exchange_field_word<T: Thread + 'static>(
 }
 
 // The JDK implements subword exchanges by aligning a byte address down to a word.
-// Field offsets in this VM are storage slots. Keep the slot intact and perform the
-// comparison and write under the same field lock used for full-width exchanges.
+// Field offsets in this VM are storage slots. Use hardware atomic CAS on flat instance
+// fields and static lock synchronization on static fields.
 async fn exchange_int_word<T: Thread + 'static, const N: usize>(
     thread: &T,
     mut parameters: Parameters,
@@ -253,7 +247,7 @@ async fn exchange_int_word<T: Thread + 'static, const N: usize>(
     }
     let witness = if base.is_null() {
         i32::try_from(offset)?
-    } else {
+    } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         exchange_field_word(thread, &base, offset, BaseType::Int, |old| {
             let old = old.as_i32()?;
             Ok(((old & mask) == (expected & mask))
@@ -261,6 +255,10 @@ async fn exchange_int_word<T: Thread + 'static, const N: usize>(
         })
         .await?
         .as_i32()?
+    } else {
+        let index = usize::try_from(offset)?;
+        let object = base.as_object_ref()?;
+        object.compare_exchange_int_slot(index, expected, new, mask)?
     };
     Ok(Some(Value::Int(decode(encode(witness)))))
 }
@@ -344,12 +342,16 @@ pub async fn compare_and_exchange_long<T: Thread + 'static>(
     } else if base.is_null() {
         // Match Unsafe reads of an unallocated address.
         offset
-    } else {
+    } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         exchange_field_word(&*thread, &base, offset, BaseType::Long, |old| {
             Ok((old.as_i64()? == expected).then_some(Value::Long(new)))
         })
         .await?
         .as_i64()?
+    } else {
+        let index = usize::try_from(offset)?;
+        let object = base.as_object_ref()?;
+        object.compare_exchange_long_slot(index, expected, new)?
     };
     Ok(Some(Value::Long(witness)))
 }
@@ -409,30 +411,19 @@ async fn exchange_reference<T: Thread + 'static>(
     }
     let mut reference = base.as_reference_mut()?;
     match &mut *reference {
-        Reference::Object(object) => {
-            let old = object.value(slot)?;
-            let equal = matches(&old);
-            if equal {
-                object.set_value(slot, replacement)?;
-            }
-            Ok((old, equal))
+        FlatReferenceMut::Object(object) => {
+            Ok(object.compare_exchange_ref_slot(slot, &expected, replacement)?)
         }
-        Reference::Array(array) => {
-            let element = array
-                .elements
-                .get_mut(slot / REFERENCE_SIZE)
-                .ok_or_else(|| InternalError("Invalid reference array index".into()))?;
+        FlatReferenceMut::Array(array) => {
             if !matches!(replacement, Value::Object(_)) {
                 return Err(InvalidOperand {
                     expected: "object".into(),
                     actual: replacement.to_string(),
                 });
             }
-            if matches(element) {
-                Ok((std::mem::replace(element, replacement), true))
-            } else {
-                Ok((element.clone(), false))
-            }
+            array
+                .compare_exchange(slot / REFERENCE_SIZE, &expected, replacement)
+                .map_err(|_| InternalError("Invalid reference array index".into()))
         }
         _ => Err(InternalError("Invalid reference type".into())),
     }
@@ -526,7 +517,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
             let Value::Object(Some(src_ref)) = &source else {
                 return Ok(None);
             };
-            let guard = src_ref.read();
+            let guard = src_ref.as_reference()?;
             if let Some(src_bytes) = guard.as_bytes() {
                 let src_off = usize::try_from(source_offset)?;
                 let copy_len = bytes.min(src_bytes.len().saturating_sub(src_off));
@@ -543,7 +534,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
                 return Ok(None);
             };
             let data = native_mem.read_bytes(source_offset, bytes);
-            let mut guard = dst_ref.write();
+            let mut guard = dst_ref.as_reference_mut()?;
             if let Some(dst_bytes) = guard.as_bytes_mut() {
                 let dst_off = usize::try_from(destination_offset)?;
                 let copy_len = bytes.min(dst_bytes.len().saturating_sub(dst_off));
@@ -564,7 +555,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
             };
 
             let data = {
-                let guard = src_ref.read();
+                let guard = src_ref.as_reference()?;
                 let Some(src_bytes) = guard.as_bytes() else {
                     return Ok(None);
                 };
@@ -579,7 +570,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
                 return Ok(None);
             }
 
-            let mut guard = dst_ref.write();
+            let mut guard = dst_ref.as_reference_mut()?;
             if let Some(dst_bytes) = guard.as_bytes_mut() {
                 let dst_off = usize::try_from(destination_offset)?;
                 let copy_len = data.len().min(dst_bytes.len().saturating_sub(dst_off));
@@ -906,6 +897,7 @@ pub fn full_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     Ok(None)
 }
 
@@ -988,21 +980,20 @@ async fn get_reference_type<T: Thread + 'static>(
         let class = get_class_no_init(&*thread, &mirror).await?;
         Ok(Some(read_field_as(class.static_value(offset)?, base_type)))
     } else {
-        let guard = reference.read();
-        match &*guard {
-            Reference::Array(object_array) => {
-                let array = &object_array.elements;
+        let guard = reference.as_reference()?;
+        match &guard {
+            FlatReference::Array(object_array) => {
                 let offset = offset / REFERENCE_SIZE;
-                let Some(value) = array.get(offset) else {
+                let Some(value) = object_array.get(offset) else {
                     return Err(ArrayIndexOutOfBoundsException {
                         index: i32::try_from(offset)?,
-                        length: array.len(),
+                        length: object_array.len(),
                     }
                     .into());
                 };
-                Ok(Some(value.clone()))
+                Ok(Some(value))
             }
-            Reference::Object(object) => {
+            FlatReference::Object(object) => {
                 let class = object.class();
                 let value = object.value(offset).map_err(|error| {
                     InternalError(format!(
@@ -1159,27 +1150,25 @@ async fn put_reference_type<T: Thread + 'static>(
             .write()
             .map_err(|e| ristretto_types::Error::PoisonedLock(e.to_string()))? = value;
     } else {
-        let mut guard = reference.write();
-        match &mut *guard {
-            Reference::Array(object_array) => {
+        let mut guard = reference.as_reference_mut()?;
+        match &mut guard {
+            FlatReferenceMut::Array(object_array) => {
                 let Value::Object(object_value) = value else {
                     return Err(InternalError(
                         "putReferenceType: Invalid value type for object array".to_string(),
                     ));
                 };
                 let offset = offset / REFERENCE_SIZE;
-                let array = &mut object_array.elements;
-                if let Some(element) = array.get_mut(offset) {
-                    *element = Value::Object(object_value);
-                } else {
+                if offset >= object_array.len() {
                     return Err(ArrayIndexOutOfBoundsException {
                         index: i32::try_from(offset)?,
-                        length: array.len(),
+                        length: object_array.len(),
                     }
                     .into());
                 }
+                object_array.set(offset, Value::Object(object_value))?;
             }
-            Reference::Object(object) => {
+            FlatReferenceMut::Object(object) => {
                 let class_name = object.class().name().to_string();
                 store_instance_field_word(object, offset, value).map_err(|error| {
                     InternalError(format!(
@@ -1396,8 +1385,8 @@ pub fn get_load_average_0<T: Thread + 'static>(
     #[cfg(target_family = "wasm")]
     let averages: [f64; 3] = [0.0, 0.0, 0.0];
 
-    let mut guard = reference.write();
-    let Reference::DoubleArray(array) = &mut *guard else {
+    let mut guard = reference.as_reference_mut()?;
+    let FlatReferenceMut::DoubleArray(array) = &mut guard else {
         return Ok(Some(Value::Int(-1)));
     };
 
@@ -1527,6 +1516,7 @@ pub fn load_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     Ok(None)
 }
 
@@ -1980,6 +1970,7 @@ pub fn store_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     Ok(None)
 }
 
@@ -2130,6 +2121,7 @@ mod tests {
 
     use super::*;
     use ristretto_classfile::JavaStr;
+    use ristretto_classloader::Reference;
     use std::time::Duration;
 
     #[tokio::test]
@@ -2160,7 +2152,7 @@ mod tests {
         );
         let observed = holder.as_object_ref()?.value("value")?;
         assert!(
-            matches!((&observed, &current), (Value::Object(Some(a)), Value::Object(Some(b))) if Gc::ptr_eq(a, b))
+            matches!((&observed, &current), (Value::Object(Some(a)), Value::Object(Some(b))) if a.ptr_eq(b))
         );
 
         let parameters = Parameters::new(vec![
@@ -2402,7 +2394,7 @@ mod tests {
 
         // After byte swap, 0x0102 becomes 0x0201, etc.
         let dest_guard = dest_value.as_reference()?;
-        if let Reference::ShortArray(arr) = &*dest_guard {
+        if let FlatReference::ShortArray(arr) = &*dest_guard {
             assert!(arr.iter().copied().eq([0x0201, 0x0403, 0x0605, 0x0807]));
         }
 
@@ -2427,7 +2419,7 @@ mod tests {
         assert_eq!(None, copy_memory_0(thread.clone(), parameters)?);
         {
             let destination_guard = destination.as_reference()?;
-            let Reference::ByteArray(bytes) = &*destination_guard else {
+            let FlatReference::ByteArray(bytes) = &*destination_guard else {
                 panic!("expected byte array");
             };
             assert_eq!(&[2, 3, 4, 0], &bytes[..]);
@@ -2612,13 +2604,13 @@ mod tests {
         parameters.push_int(3); // nelems
         let result = get_load_average_0(thread, parameters)?;
         let guard = loadavg_value.as_reference()?;
-        let Reference::DoubleArray(array) = &*guard else {
+        let FlatReference::DoubleArray(array) = &*guard else {
             panic!("Expected DoubleArray");
         };
         if cfg!(windows) {
             // sysinfo reports unsupported on Windows; preserve the caller's array.
             assert_eq!(result, Some(Value::Int(-1)));
-            assert_eq!(array.as_ref(), &[-1.0; 3]);
+            assert_eq!(*array, &[-1.0; 3]);
         } else {
             assert_eq!(result, Some(Value::Int(3)));
             assert!(array.iter().all(|average| *average >= 0.0));
@@ -2739,7 +2731,7 @@ mod tests {
 
         // Verify the array was filled
         let guard = arr_value.as_reference()?;
-        if let Reference::ByteArray(arr) = &*guard {
+        if let FlatReference::ByteArray(arr) = &*guard {
             assert!(arr.iter().copied().eq([-1; 8]));
         }
         Ok(())

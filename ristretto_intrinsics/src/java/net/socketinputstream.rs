@@ -2,7 +2,7 @@ use crate::bounds;
 use crate::net_helpers::socket_io_error;
 use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
@@ -90,7 +90,7 @@ pub async fn socket_read_0<T: Thread + 'static>(
     let (n, data) = result;
     if n > 0 {
         let mut arr_guard = buf.as_reference_mut()?;
-        let Reference::ByteArray(byte_array) = &mut *arr_guard else {
+        let ristretto_classloader::FlatReferenceMut::ByteArray(byte_array) = &mut *arr_guard else {
             return Err(InternalError("not a byte array".to_string()));
         };
         for (index, byte) in data.into_iter().enumerate() {

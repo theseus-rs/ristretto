@@ -5,7 +5,7 @@ use crate::jit::static_call_tests::{
 };
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::{ExceptionTableEntry, Instruction, MaxStack};
-use ristretto_classloader::Reference;
+use ristretto_classloader::{GcObject, Reference};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
@@ -190,7 +190,7 @@ async fn fixture(thread: &Thread) -> Result<Arc<Class>> {
     Ok(class)
 }
 
-fn owner(value: &Value) -> Result<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing object".to_owned())),
@@ -201,7 +201,7 @@ async fn semantics(concurrent: bool, workers: usize, compiled: bool) -> Result<(
     let (vm, thread) = vm_with_workers(concurrent, workers).await?;
     let class = fixture(&thread).await?;
     let gc = vm.garbage_collector();
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![0].into())).await?;
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![0])).await?;
     let monitor = vm.monitor_registry().monitor(
         get_monitor_id(owner(&array)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -299,8 +299,8 @@ async fn cancellation(concurrent: bool, workers: usize, compiled: bool) -> Resul
         None
     };
     let gc = vm.garbage_collector();
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![0].into())).await?;
-    let weak = ristretto_gc::GcWeak::new(owner(&array)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![0])).await?;
+    let weak = owner(&array)?.downgrade();
     let monitor = vm.monitor_registry().monitor(
         get_monitor_id(owner(&array)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -344,9 +344,8 @@ async fn cancellation(concurrent: bool, workers: usize, compiled: bool) -> Resul
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
-    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-    let garbage_weak =
-        ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+    let garbage_weak = owner(&garbage)?.downgrade();
     drop(garbage);
     gc.collect_full()?;
     gc.collect_full()?;
@@ -385,7 +384,7 @@ async fn cancellation(concurrent: bool, workers: usize, compiled: bool) -> Resul
     let _ = function;
 
     // Cancellation while queued must neither steal nor release another owner's lock.
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![1].into())).await?;
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![1])).await?;
     let monitor = vm.monitor_registry().monitor(
         get_monitor_id(owner(&array)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -406,7 +405,7 @@ async fn cancellation(concurrent: bool, workers: usize, compiled: bool) -> Resul
     assert!(thread.frames()?.is_empty());
     assert!(monitor.release(999)?);
     // The catch-all path must release both entries when array access throws.
-    let empty = Value::try_new_object_async(gc, Reference::IntArray(vec![].into())).await?;
+    let empty = Value::try_new_object_async(gc, Reference::IntArray(vec![])).await?;
     let empty_monitor = vm.monitor_registry().monitor(
         get_monitor_id(owner(&empty)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -481,8 +480,8 @@ async fn direct_roots(concurrent: bool, workers: usize) -> Result<()> {
     let gc = vm.garbage_collector();
     let function = install_experimental(&vm, &class, "hold", "(Ljava/lang/Object;)V")?;
     let context = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let object = Value::try_new_object_async(gc, Reference::IntArray(vec![11].into())).await?;
-    let weak = ristretto_gc::GcWeak::new(owner(&object)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let object = Value::try_new_object_async(gc, Reference::IntArray(vec![11])).await?;
+    let weak = owner(&object)?.downgrade();
     let monitor = vm.monitor_registry().monitor(
         get_monitor_id(owner(&object)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -568,16 +567,15 @@ async fn direct_roots(concurrent: bool, workers: usize) -> Result<()> {
 
     // Remaining reference operands are restored after each monitor request.
     let function = install_experimental(&vm, &class, "retain", "(Ljava/lang/Object;[I)[I")?;
-    let lock = Value::try_new_object_async(gc, Reference::IntArray(vec![0].into())).await?;
-    let result = Value::try_new_object_async(gc, Reference::IntArray(vec![42].into())).await?;
+    let lock = Value::try_new_object_async(gc, Reference::IntArray(vec![0])).await?;
+    let result = Value::try_new_object_async(gc, Reference::IntArray(vec![42])).await?;
     let expected = ristretto_jit::Value::Ptr(owner(&result)?.as_handle_i64());
     let context = RuntimeContext::new(gc, &vm, &thread, &class)?;
     let mut activation = function.activation(&[
         ristretto_jit::Value::Ptr(owner(&lock)?.as_handle_i64()),
         ristretto_jit::Value::Ptr(owner(&result)?.as_handle_i64()),
     ])?;
-    let result_weak =
-        ristretto_gc::GcWeak::new(owner(&result)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let result_weak = owner(&result)?.downgrade();
     let mut inputs = Some((lock, result));
     for kind in [MonitorKind::Enter, MonitorKind::Exit] {
         let ExecutionStep::Monitor(request) =

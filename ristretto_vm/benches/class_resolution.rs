@@ -6,7 +6,7 @@
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use ristretto_classfile::{ClassFile, ConstantPool, VerifyMode};
-use ristretto_classloader::{Class, Reference, Value};
+use ristretto_classloader::{Class, FlatReference, Reference, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_intrinsics::java::lang::class::{for_name_0, get_class_no_init};
 use ristretto_intrinsics::java::lang::reflect::array::{multi_new_array, new_array};
@@ -155,10 +155,11 @@ fn validate_array(value: &Value, descriptor: &str, dimensions: &[i32]) {
     let (&length, remaining) = dimensions.split_first().expect("array dimensions");
     let length = usize::try_from(length).expect("nonnegative length");
     match &*reference {
-        Reference::Array(array) => {
-            assert_eq!(array.elements.len(), length);
+        FlatReference::Array(array) => {
+            let elements = array.to_vec();
+            assert_eq!(elements.len(), length);
             if dimensions.len() > 1 {
-                for child in &array.elements {
+                for child in &elements {
                     validate_array(
                         child,
                         descriptor.strip_prefix('[').expect("array descriptor"),
@@ -166,15 +167,10 @@ fn validate_array(value: &Value, descriptor: &str, dimensions: &[i32]) {
                     );
                 }
             } else {
-                assert!(
-                    array
-                        .elements
-                        .iter()
-                        .all(|v| matches!(v, Value::Object(None)))
-                );
+                assert!(elements.iter().all(|v| matches!(v, Value::Object(None))));
             }
         }
-        Reference::IntArray(array) => {
+        FlatReference::IntArray(array) => {
             assert_eq!(dimensions.len(), 1);
             assert_eq!(array.len(), length);
             assert!(array.iter().all(|&v| v == 0));

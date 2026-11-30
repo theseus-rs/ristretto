@@ -21,13 +21,13 @@ pub fn bytes_to_doubles<T: Thread + 'static>(
     let Some(destination) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("destination cannot be null".to_string())).into());
     };
-    let mut destination_guard = destination.write();
+    let mut destination_guard = destination.as_reference_mut()?;
     let destination = destination_guard.as_double_vec_mut()?;
     let source_position = usize::try_from(parameters.pop_int()?)?;
     let Some(source) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("source cannot be null".to_string())).into());
     };
-    let source_guard = source.read();
+    let source_guard = source.as_reference()?;
     let source = source_guard.as_byte_vec_ref()?;
 
     if source_position.saturating_add(number_of_doubles) > source.len() {
@@ -73,13 +73,13 @@ pub fn bytes_to_floats<T: Thread + 'static>(
     let Some(destination) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("destination cannot be null".to_string())).into());
     };
-    let mut destination_guard = destination.write();
+    let mut destination_guard = destination.as_reference_mut()?;
     let destination = destination_guard.as_float_vec_mut()?;
     let source_position = usize::try_from(parameters.pop_int()?)?;
     let Some(source) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("source cannot be null".to_string())).into());
     };
-    let source_guard = source.read();
+    let source_guard = source.as_reference()?;
     let source = source_guard.as_byte_vec_ref()?;
 
     if source_position.saturating_add(number_of_floats) > source.len() {

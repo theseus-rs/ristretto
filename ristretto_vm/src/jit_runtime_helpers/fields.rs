@@ -1,8 +1,8 @@
 //! Checked field access shared by synchronous helpers and owning field requests.
 use super::{
-    Arc, CachedResolutionError, InternalError, NullPointerException, Ordering, Reference,
-    ResolvedFieldRef, Result, RuntimeContext, RwLock, Value, calls, gc_ref_from_ptr,
-    set_top_frame_pc, store_pending_error_async,
+    Arc, CachedResolutionError, FlatReference, FlatReferenceMut, InternalError,
+    NullPointerException, Ordering, ResolvedFieldRef, Result, RuntimeContext, RwLock, Value, calls,
+    gc_ref_from_ptr, set_top_frame_pc, store_pending_error_async,
 };
 use ristretto_jit::{FieldAccess, FieldRequest};
 
@@ -83,9 +83,9 @@ fn read(ctx: &RuntimeContext, resolved: &ResolvedFieldRef, receiver: Option<i64>
         return Err(NullPointerException(None).into());
     }
     let owner = gc_ref_from_ptr(ctx, receiver)?;
-    let guard = owner.read();
-    match &*guard {
-        Reference::Object(object) => resolved.get(object),
+    let guard = owner.as_reference()?;
+    match &guard {
+        FlatReference::Object(object) => resolved.get(object),
         _ => Err(InternalError(
             "getfield: expected object reference".to_owned(),
         )),
@@ -105,9 +105,9 @@ fn write(
         return Err(NullPointerException(None).into());
     }
     let owner = gc_ref_from_ptr(ctx, receiver)?;
-    let mut guard = owner.write();
-    match &*guard {
-        Reference::Object(_) => resolved.put(&mut guard, value),
+    let mut guard = owner.as_reference_mut()?;
+    match &guard {
+        FlatReferenceMut::Object(_) => resolved.put(&mut guard, value),
         _ => Err(InternalError(
             "putfield: expected object reference".to_owned(),
         )),

@@ -25,7 +25,7 @@ async fn reference_handler_survives_host_calls() -> Result<()> {
     let queue = vm
         .object("java/lang/ref/ReferenceQueue", "", &[] as &[Value])
         .await?;
-    let target = Value::try_new_object(&gc, Reference::ByteArray(vec![7; 1024].into()))?;
+    let target = Value::try_new_object(&gc, Reference::ByteArray(vec![7; 1024]))?;
     let weak = vm
         .object(
             "java/lang/ref/WeakReference",

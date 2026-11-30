@@ -1,7 +1,7 @@
 use crate::java::lang::thread::{ThreadState, clear_thread_interrupted_flag, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{FlatReference, GcObject, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::Error::InternalError;
@@ -45,9 +45,7 @@ async fn register_finalizer<T: Thread + 'static>(thread: &Arc<T>, value: &Value)
 
 /// Helper to get a stable identifier for an object to use as a monitor key.
 #[must_use]
-pub fn get_monitor_id(
-    reference: &ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>,
-) -> Option<i64> {
+pub fn get_monitor_id(reference: &GcObject) -> Option<i64> {
     let id = reference.as_handle_i64();
     (id != 0).then_some(id)
 }
@@ -68,13 +66,13 @@ pub async fn clone<T: Thread + 'static>(
         ));
     };
 
-    let object_class = match &*reference.read() {
-        Reference::Object(object) => Some(object.class().clone()),
+    let object_class = match reference.as_reference()? {
+        FlatReference::Object(object) => Some(object.class().clone()),
         _ => None,
     };
     if let Some(object_class) = &object_class {
         if object_class.name() == "java/lang/Class" {
-            return Ok(Some(Value::from(reference.rooted_clone())));
+            return Ok(Some(Value::Object(Some(reference.rooted_clone()))));
         }
         let cloneable_class = thread.class("java.lang.Cloneable").await?;
         if !cloneable_class
@@ -92,13 +90,8 @@ pub async fn clone<T: Thread + 'static>(
             .into());
         }
     }
-    let gc = thread.vm()?.garbage_collector().clone();
-    let size = ristretto_gc::Gc::allocation_size(&*reference)?;
-    gc.make_room_async(size).await?;
-    // Release the source guard before publication can suspend for recovery.
-    // The source handle and copied reference fields retain owning roots.
-    let cloned = reference.read().try_clone()?;
-    let value = Value::try_new_object_async(&gc, cloned).await?;
+    let cloned = reference.try_clone_async().await?;
+    let value = Value::Object(Some(cloned));
     if object_class.is_some() {
         register_finalizer(&thread, &value).await?;
     }
@@ -250,7 +243,7 @@ pub async fn wait_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    use ristretto_classloader::{Object, Reference};
 
     #[tokio::test]
     async fn test_notify_all() -> Result<()> {

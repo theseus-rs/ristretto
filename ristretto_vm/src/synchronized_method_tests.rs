@@ -3,7 +3,7 @@ use super::*;
 use crate::ConfigurationBuilder;
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
-use ristretto_gc::{GarbageCollector, GcWeak, ReferenceKind};
+use ristretto_gc::GarbageCollector;
 use std::task::{Context, Waker};
 
 // An embedding can transfer its only owner during argument conversion.
@@ -92,7 +92,7 @@ async fn synchronized_receiver_survives_local_clear_until_return_or_cancellation
         let Value::Object(Some(reference)) = &object else {
             return Err(InternalError("missing receiver".into()));
         };
-        let witness = GcWeak::new(reference, ReferenceKind::Weak, 0);
+        let witness = reference.downgrade();
         let id =
             get_monitor_id(reference).ok_or_else(|| InternalError("missing monitor ID".into()))?;
         let monitor = vm.monitor_registry().monitor(id);

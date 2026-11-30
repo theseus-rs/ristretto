@@ -752,8 +752,8 @@ async fn interface_native_calls_handle_primitive_array_receivers() -> Result<()>
     let native = object.try_get_method("getClass", "()Ljava/lang/Class;")?;
     assert!(native.is_native());
     for array in [
-        Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?,
-        Value::try_new_object_async(gc, Reference::ByteArray(vec![11].into())).await?,
+        Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?,
+        Value::try_new_object_async(gc, Reference::ByteArray(vec![11])).await?,
     ] {
         let expected = thread
             .execute(&object, &native, std::slice::from_ref(&array))
@@ -867,7 +867,7 @@ async fn interface_calls_preserve_primitive_bits_and_transfer_reference_results(
                 "[I",
                 vec![
                     Value::Object(None),
-                    Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?,
+                    Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?,
                 ],
             ),
         ]
@@ -910,8 +910,7 @@ async fn interface_calls_preserve_primitive_bits_and_transfer_reference_results(
                 }
                 drop(parameter);
                 if let Value::Object(Some(owner)) = &result {
-                    let weak =
-                        ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+                    let weak = owner.downgrade();
                     gc.collect_full()?;
                     gc.collect_full()?;
                     assert_eq!(&[77], &*result.as_int_vec_ref()?);
@@ -1040,11 +1039,7 @@ async fn interface_exceptions_transfer_owners_and_release_receiver_roots() -> Re
                     receiver(&thread, &child).await?,
                     receiver(&thread, &thread.class("java/lang/RuntimeException").await?).await?,
                 ];
-                let receiver_weak = ristretto_gc::GcWeak::new(
-                    reference_owner(&parameters[0])?,
-                    ristretto_gc::ReferenceKind::Weak,
-                    0,
-                );
+                let receiver_weak = reference_owner(&parameters[0])?.downgrade();
                 let result = thread
                     .execute(
                         &base,
@@ -1064,11 +1059,7 @@ async fn interface_exceptions_transfer_owners_and_release_receiver_roots() -> Re
                     reference_owner(&parameters[1])?.as_handle_i64()
                 );
                 drop(parameters);
-                let weak = ristretto_gc::GcWeak::new(
-                    reference_owner(&value)?,
-                    ristretto_gc::ReferenceKind::Weak,
-                    0,
-                );
+                let weak = reference_owner(&value)?.downgrade();
                 gc.collect_full()?;
                 gc.collect_full()?;
                 assert_eq!(

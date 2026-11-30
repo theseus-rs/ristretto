@@ -80,11 +80,7 @@ async fn special_constructor_crosses_real_frames_and_returns_the_owned_receiver(
                 )
                 .await?
                 .ok_or_else(|| InternalError("missing constructed receiver".to_owned()))?;
-            let weak = ristretto_gc::GcWeak::new(
-                reference_owner(&value)?,
-                ristretto_gc::ReferenceKind::Weak,
-                0,
-            );
+            let weak = reference_owner(&value)?.downgrade();
             gc.collect_full()?;
             gc.collect_full()?;
             assert_eq!(value.as_object_ref()?.value("value")?, Value::Int(77));
@@ -219,20 +215,12 @@ async fn pressure_constructor(concurrent: bool, workers: usize, compiled: bool) 
             diagnostics.worker_steps.count
         );
     }
-    let weak = ristretto_gc::GcWeak::new(
-        reference_owner(&value)?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    );
+    let weak = reference_owner(&value)?.downgrade();
     gc.collect_full()?;
     gc.collect_full()?;
     let array = value.as_object_ref()?.value("array")?;
     assert_eq!(&[77], &*array.as_int_vec_ref()?);
-    let array_weak = ristretto_gc::GcWeak::new(
-        reference_owner(&array)?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    );
+    let array_weak = reference_owner(&array)?.downgrade();
     drop((array, value));
     gc.collect_full()?;
     gc.collect_full()?;
@@ -442,11 +430,7 @@ async fn special_constructor_exceptions_transfer_owners_and_unwind_frames() -> R
                     reference_owner(&parameters[0])?.as_handle_i64()
                 );
                 drop(parameters);
-                let weak = ristretto_gc::GcWeak::new(
-                    reference_owner(&value)?,
-                    ristretto_gc::ReferenceKind::Weak,
-                    0,
-                );
+                let weak = reference_owner(&value)?.downgrade();
                 gc.collect_full()?;
                 gc.collect_full()?;
                 assert_eq!(
@@ -743,7 +727,7 @@ async fn special_private_calls_preserve_wide_bits_and_reference_results() -> Res
                 "[I",
                 vec![
                     Value::Object(None),
-                    Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?,
+                    Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?,
                 ],
             ),
         ]
@@ -786,8 +770,7 @@ async fn special_private_calls_preserve_wide_bits_and_reference_results() -> Res
                 }
                 drop(parameter);
                 if let Value::Object(Some(owner)) = &result {
-                    let weak =
-                        ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+                    let weak = owner.downgrade();
                     gc.collect_full()?;
                     gc.collect_full()?;
                     assert_eq!(&[77], &*result.as_int_vec_ref()?);

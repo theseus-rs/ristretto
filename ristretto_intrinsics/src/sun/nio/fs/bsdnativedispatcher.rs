@@ -307,7 +307,7 @@ pub async fn fsstat_entry<T: Thread + 'static>(
                 ),
             ];
             let mut guard = mount_entry.as_reference_mut()?;
-            let Reference::Object(object) = &mut *guard else {
+            let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
                 return Err(InternalError(
                     "fsstatEntry: mount entry is not an object".to_string(),
                 ));

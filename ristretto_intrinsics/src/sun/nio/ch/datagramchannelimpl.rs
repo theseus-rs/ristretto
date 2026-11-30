@@ -461,7 +461,7 @@ pub async fn receive_0_0<T: Thread + 'static>(
     }
     let (inet_address, socket_address) = inet_socket_address_value(&thread, sender).await?;
     let mut receiver = receiver.as_reference_mut()?;
-    let Reference::Object(receiver) = &mut *receiver else {
+    let ristretto_classloader::FlatReferenceMut::Object(receiver) = &mut *receiver else {
         return Err(InternalError(
             "DatagramChannelImpl receiver is not an object".to_string(),
         ));

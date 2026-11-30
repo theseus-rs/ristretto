@@ -209,7 +209,7 @@ pub fn inflate_bytes<T: Thread + 'static>(
 
     // Copy output to array
     if bytes_written > 0 {
-        let mut guard = output_ref.write();
+        let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
         copy_output_bytes(output_bytes, off, &output_buffer, bytes_written)?;
     }
@@ -285,7 +285,7 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
             ))
             .into());
         };
-        let guard = input_ref.read();
+        let guard = input_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         // If input_len is 0, return empty vec (no data to process)
         if input_len == 0 {
@@ -353,7 +353,7 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
             ))
             .into());
         };
-        let mut guard = output_ref.write();
+        let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let bytes_written = bytes_written as usize;
@@ -453,7 +453,7 @@ pub fn set_dictionary<T: Thread + 'static>(
             ))
             .into());
         };
-        let guard = dict_ref.read();
+        let guard = dict_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         if len == 0 {
             Vec::new()

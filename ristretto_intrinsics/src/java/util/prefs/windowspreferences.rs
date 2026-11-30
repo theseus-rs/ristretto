@@ -862,7 +862,7 @@ mod tests {
             .expect("value");
         let handle_val = {
             let result_ref = result.as_reference()?;
-            let Reference::LongArray(arr) = &*result_ref else {
+            let ristretto_classloader::FlatReference::LongArray(arr) = &*result_ref else {
                 panic!("Expected LongArray result");
             };
             successful_handle(arr)
@@ -896,7 +896,7 @@ mod tests {
             .expect("value");
         let handle = {
             let result_ref = result.as_reference()?;
-            let Reference::LongArray(arr) = &*result_ref else {
+            let ristretto_classloader::FlatReference::LongArray(arr) = &*result_ref else {
                 panic!("Expected LongArray result");
             };
             successful_handle(arr)
@@ -934,7 +934,7 @@ mod tests {
             .await?
             .expect("value");
         let result_ref = result.as_reference()?;
-        let Reference::LongArray(arr) = &*result_ref else {
+        let ristretto_classloader::FlatReference::LongArray(arr) = &*result_ref else {
             panic!("Expected LongArray result");
         };
         assert_eq!(5, arr.len());
@@ -963,7 +963,7 @@ mod tests {
             .expect("value");
         let handle = {
             let create_ref = create_result.as_reference()?;
-            if let Reference::LongArray(arr) = &*create_ref {
+            if let ristretto_classloader::FlatReference::LongArray(arr) = &*create_ref {
                 successful_handle(arr)
             } else {
                 panic!("Expected LongArray");
@@ -992,7 +992,7 @@ mod tests {
             .expect("value");
         let handle = {
             let open_ref = open_result.as_reference()?;
-            if let Reference::LongArray(arr) = &*open_ref {
+            if let ristretto_classloader::FlatReference::LongArray(arr) = &*open_ref {
                 successful_handle(arr)
             } else {
                 panic!("Expected LongArray");
@@ -1080,7 +1080,7 @@ mod tests {
             .expect("value");
         let handle = {
             let result_ref = result.as_reference()?;
-            let Reference::IntArray(arr) = &*result_ref else {
+            let ristretto_classloader::FlatReference::IntArray(arr) = &*result_ref else {
                 panic!("Expected IntArray result");
             };
             assert_eq!(2, arr.len());
@@ -1114,7 +1114,7 @@ mod tests {
             .expect("value");
         let handle = {
             let result_ref = result.as_reference()?;
-            let Reference::IntArray(arr) = &*result_ref else {
+            let ristretto_classloader::FlatReference::IntArray(arr) = &*result_ref else {
                 panic!("Expected IntArray result");
             };
             assert_eq!(3, arr.len());
@@ -1151,7 +1151,7 @@ mod tests {
             .await?
             .expect("value");
         let result_ref = result.as_reference()?;
-        let Reference::IntArray(arr) = &*result_ref else {
+        let ristretto_classloader::FlatReference::IntArray(arr) = &*result_ref else {
             panic!("Expected IntArray result");
         };
         assert_eq!(5, arr.len());
@@ -1180,7 +1180,7 @@ mod tests {
             .expect("value");
         let handle = {
             let create_ref = create_result.as_reference()?;
-            if let Reference::IntArray(arr) = &*create_ref {
+            if let ristretto_classloader::FlatReference::IntArray(arr) = &*create_ref {
                 successful_v8_handle(arr)
             } else {
                 panic!("Expected IntArray");
@@ -1200,7 +1200,7 @@ mod tests {
             .expect("value");
         let handle = {
             let open_ref = open_result.as_reference()?;
-            if let Reference::IntArray(arr) = &*open_ref {
+            if let ristretto_classloader::FlatReference::IntArray(arr) = &*open_ref {
                 successful_v8_handle(arr)
             } else {
                 panic!("Expected IntArray");
@@ -1278,7 +1278,7 @@ mod tests {
             .expect("value");
         let handle = {
             let open_ref = open_result.as_reference()?;
-            if let Reference::IntArray(arr) = &*open_ref {
+            if let ristretto_classloader::FlatReference::IntArray(arr) = &*open_ref {
                 successful_v8_handle(arr)
             } else {
                 panic!("Expected IntArray");

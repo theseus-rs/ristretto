@@ -1,8 +1,11 @@
+use crate::Error::InternalError;
+use crate::JavaError::NullPointerException;
+use crate::Result;
 use crate::frame::{ExecutionResult, Frame, MethodCall};
 use crate::instruction::resolve_method_ref;
+use crate::local_variables::FrameValue;
 use crate::method_ref_cache::InvokeKind;
 use crate::operand_stack::OperandStack;
-use crate::{Result, instruction};
 
 /// Invokespecial instruction implementation.
 ///
@@ -18,7 +21,11 @@ pub(crate) async fn invokespecial(
     // Resolve the method with JPMS checks and caching
     let resolution = resolve_method_ref(frame, method_index, InvokeKind::Special).await?;
 
-    instruction::receiver_class(stack.peek_at(resolution.param_count)?)?;
+    match stack.peek_frame_at(resolution.param_count)? {
+        FrameValue::Object(href) if !href.is_null() => {}
+        FrameValue::Object(_) => return Err(NullPointerException(None).into()),
+        _ => return Err(InternalError("Expected object reference".to_string())),
+    }
     let (target, intrinsic) =
         resolution.select_special(frame.class(), frame.thread()?.vm()?.method_registry())?;
 

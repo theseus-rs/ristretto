@@ -3,6 +3,7 @@
 //! workload. VM startup, warmup, content checks and collection are outside timing.
 use super::*;
 use ristretto_classfile::{ClassFile, ConstantPool};
+use ristretto_gc::TYPE_ID_INT_ARRAY;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -85,26 +86,24 @@ async fn measure_frame_publication() -> Result<()> {
         };
         let targets = (0..count * if changing { 2 } else { 1 })
             .map(|_| {
-                Ok(
-                    Gc::try_new(&gc, RwLock::new(Reference::IntArray(vec![42].into())))?
-                        .into_rooted(),
-                )
+                Ok(GcObject::try_from_primitive_slice(
+                    &gc,
+                    TYPE_ID_INT_ARRAY,
+                    &[42],
+                )?)
             })
             .collect::<Result<Vec<_>>>()?;
-        let weak = targets
-            .iter()
-            .map(|target| ristretto_gc::GcWeak::new(target, ristretto_gc::ReferenceKind::Weak, 0))
-            .collect::<Vec<_>>();
+        let weak = targets.iter().map(GcObject::downgrade).collect::<Vec<_>>();
         let first = targets
             .iter()
             .take(count)
-            .map(Gc::as_handle_i64)
+            .map(GcObject::as_handle_i64)
             .collect::<Vec<_>>();
         let mut second = if changing {
             targets
                 .iter()
                 .skip(count)
-                .map(Gc::as_handle_i64)
+                .map(GcObject::as_handle_i64)
                 .collect::<Vec<_>>()
         } else {
             first.clone()
@@ -159,8 +158,8 @@ async fn measure_frame_publication() -> Result<()> {
         assert_eq!(actual, expected);
         let mut payload_checksum = 0;
         for target in &targets {
-            match &*target.read() {
-                Reference::IntArray(array) => {
+            match target.as_reference()? {
+                FlatReference::IntArray(array) => {
                     payload_checksum += i64::from(
                         *array
                             .first()

@@ -1,7 +1,7 @@
 use crate::Result;
 use ristretto_classfile::{JAVA_8, JAVA_17, Version};
-use ristretto_classloader::{Class, Object, Reference, Value};
-use ristretto_gc::{GarbageCollector, HeapBuffer};
+use ristretto_classloader::{Class, GcObject, Object, Reference, Value};
+use ristretto_gc::{GarbageCollector, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY};
 use std::sync::Arc;
 use zerocopy::IntoBytes;
 
@@ -93,30 +93,33 @@ impl StringFactory {
     ) -> Result<Value> {
         check_guards()?;
         let encoding = utf8_encoding(string).await;
-        let (coder, reference) = match self.layout {
+        let (coder, array_obj) = match self.layout {
             Layout::Legacy => {
                 let units = string.encode_utf16();
                 (
                     None,
-                    Reference::CharArray(payload(collector, encoding.units, units).await?),
+                    payload(collector, TYPE_ID_CHAR_ARRAY, encoding.units, units).await?,
                 )
             }
             Layout::Compact { .. } if encoding.characters == string.len() => (
                 Some(0),
-                Reference::ByteArray(
-                    payload(collector, string.len(), string.bytes().map(u8::cast_signed)).await?,
-                ),
+                payload(
+                    collector,
+                    TYPE_ID_BYTE_ARRAY,
+                    string.len(),
+                    string.bytes().map(u8::cast_signed),
+                )
+                .await?,
             ),
             Layout::Compact { .. } if encoding.latin1 => (
                 Some(0),
-                Reference::ByteArray(
-                    payload(
-                        collector,
-                        encoding.characters,
-                        string.chars().map(|c| c as i8),
-                    )
-                    .await?,
-                ),
+                payload(
+                    collector,
+                    TYPE_ID_BYTE_ARRAY,
+                    encoding.characters,
+                    string.chars().map(|c| c as i8),
+                )
+                .await?,
             ),
             Layout::Compact { .. } => {
                 let units = string.encode_utf16();
@@ -127,11 +130,11 @@ impl StringFactory {
                 let bytes = units.flat_map(|unit| unit.to_ne_bytes().map(u8::cast_signed));
                 (
                     Some(1),
-                    Reference::ByteArray(payload(collector, length, bytes).await?),
+                    payload(collector, TYPE_ID_BYTE_ARRAY, length, bytes).await?,
                 )
             }
         };
-        self.publish_async(class, collector, coder, reference).await
+        self.publish_async(class, collector, coder, array_obj).await
     }
 
     /// Creates a string from UTF-16, retaining lone surrogates across suspension.
@@ -148,10 +151,16 @@ impl StringFactory {
     ) -> Result<Value> {
         check_guards()?;
         let latin1 = matches!(self.layout, Layout::Compact { .. }) && utf16_is_latin1(&units).await;
-        let (coder, reference) = match self.layout {
+        let (coder, array_obj) = match self.layout {
             Layout::Legacy => (
                 None,
-                Reference::CharArray(payload(collector, units.len(), units.into_iter()).await?),
+                payload(
+                    collector,
+                    TYPE_ID_CHAR_ARRAY,
+                    units.len(),
+                    units.into_iter(),
+                )
+                .await?,
             ),
             Layout::Compact { .. } if latin1 => {
                 #[expect(
@@ -161,7 +170,7 @@ impl StringFactory {
                 let bytes = units.into_iter().map(|unit| unit as i8);
                 (
                     Some(0),
-                    Reference::ByteArray(payload(collector, bytes.len(), bytes).await?),
+                    payload(collector, TYPE_ID_BYTE_ARRAY, bytes.len(), bytes).await?,
                 )
             }
             Layout::Compact { .. } => {
@@ -174,11 +183,11 @@ impl StringFactory {
                     .flat_map(|unit| unit.to_ne_bytes().map(u8::cast_signed));
                 (
                     Some(1),
-                    Reference::ByteArray(payload(collector, length, bytes).await?),
+                    payload(collector, TYPE_ID_BYTE_ARRAY, length, bytes).await?,
                 )
             }
         };
-        self.publish_async(class, collector, coder, reference).await
+        self.publish_async(class, collector, coder, array_obj).await
     }
 
     async fn publish_async(
@@ -186,10 +195,10 @@ impl StringFactory {
         class: Arc<Class>,
         collector: &Arc<GarbageCollector>,
         coder: Option<i32>,
-        reference: Reference,
+        array_obj: GcObject,
     ) -> Result<Value> {
         // Keep the payload rooted while field allocation or final publication waits.
-        let array = Value::try_new_object_async(collector, reference).await?;
+        let array = Value::Object(Some(array_obj));
         let mut object = Object::new_in_async(collector, class).await?;
         if let Some(coder) = coder {
             object.set_value("coder", Value::Int(coder))?;
@@ -199,7 +208,7 @@ impl StringFactory {
         }
         object.set_value("value", array)?;
         object.set_value("hash", Value::Int(0))?;
-        Ok(Value::try_new_object_async(collector, Reference::Object(object)).await?)
+        Ok(Value::try_from_object_async(collector, object).await?)
     }
 }
 
@@ -274,15 +283,18 @@ async fn yield_once() {
     .await;
 }
 
-async fn payload<T>(
-    collector: &GarbageCollector,
+async fn payload<T: Copy + Send>(
+    collector: &Arc<GarbageCollector>,
+    type_id: u32,
     length: usize,
     mut values: impl Iterator<Item = T>,
-) -> Result<HeapBuffer<T>> {
-    Ok(HeapBuffer::try_with_fn_in_async(collector, length, |_| {
-        values.next().ok_or(ristretto_gc::Error::OutOfMemory)
-    })
-    .await?)
+) -> Result<GcObject> {
+    Ok(
+        GcObject::try_from_primitive_iter_async(collector, type_id, length, |_| {
+            values.next().ok_or(ristretto_gc::Error::OutOfMemory.into())
+        })
+        .await?,
+    )
 }
 
 fn legacy_utf8(
@@ -299,7 +311,7 @@ fn legacy_utf16(
     units: Vec<u16>,
 ) -> Result<Value> {
     let mut object = Object::new(class)?;
-    let array = Value::try_new_object(collector, Reference::CharArray(units.into()))?;
+    let array = Value::try_new_object(collector, Reference::CharArray(units))?;
     object.set_value("value", array)?;
     object.set_value("hash", Value::Int(0))?;
     Ok(Value::try_from_object(collector, object)?)
@@ -414,7 +426,6 @@ mod tests {
         if let Some(heap) = gc.region_heap() {
             let stats = heap.statistics();
             assert_eq!(stats.occupied_bytes, 0);
-            assert_eq!(stats.bytes_staged, 0);
         }
         Ok(())
     }
@@ -495,8 +506,11 @@ mod tests {
         for compact in [false, true] {
             for version in [JAVA_8, JAVA_11, JAVA_17] {
                 let gc = collector(compact, 256 * 1024);
-                let bytes = HeapBuffer::try_with_fn_in(&gc, 100 * 1024, |_| Ok(7_i8))?;
-                let source = Value::try_new_object(&gc, Reference::ByteArray(bytes))?;
+                let source = Value::Object(Some(GcObject::try_from_primitive_slice(
+                    &gc,
+                    TYPE_ID_BYTE_ARRAY,
+                    &vec![7_i8; 100 * 1024],
+                )?));
                 let factory = StringFactory::new(&version);
                 let result = factory
                     .create_utf16_async(string_class(version)?, &gc, vec![0xD800; 100 * 1024])
@@ -521,8 +535,8 @@ mod tests {
         let gc = collector(false, 1024 * 1024);
         let factory = StringFactory::new(&JAVA_17);
         let class = string_class(JAVA_17)?;
-        let source = Value::try_new_object(&gc, Reference::from(vec![7_i8]))?;
-        let guard = source.as_byte_vec_ref()?;
+        let source = ristretto_gc::Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(7_i8))?;
+        let guard = source.read();
         let input = "a".repeat(128 * 1024);
         let mut cx = Context::from_waker(Waker::noop());
         let mut utf8 = std::pin::pin!(factory.create_utf8_async(class.clone(), &gc, &input));
@@ -540,7 +554,7 @@ mod tests {
                 ristretto_gc::Error::CollectionPhaseError(_)
             )))
         ));
-        assert_eq!(&*guard, &[7]);
+        assert_eq!(*guard, 7);
         Ok(())
     }
 

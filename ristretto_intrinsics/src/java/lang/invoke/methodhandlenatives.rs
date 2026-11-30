@@ -11,7 +11,8 @@ use ristretto_classfile::{
     JAVA_8, JAVA_11, JAVA_17, JavaStr, MethodAccessFlags, ReferenceKind,
 };
 use ristretto_classloader::{
-    Class, Method, MethodResolutionError, POLYMORPHIC_METHODS, Reference, ResolvedMethod, Value,
+    Class, FlatReference, FlatReferenceMut, Method, MethodResolutionError, POLYMORPHIC_METHODS,
+    Reference, ResolvedMethod, Value,
 };
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
@@ -144,21 +145,16 @@ pub async fn copy_out_bootstrap_arguments<T: Thread + 'static>(
 
     // Get mutable reference to the output buffer
     let mut buffer_reference = buffer.as_reference_mut()?;
-    let buffer_array = match &mut *buffer_reference {
-        Reference::Array(arr) => &mut arr.elements,
-        _ => return Err(InternalError("buf is not an array".to_string())),
+    let FlatReferenceMut::Array(buffer_array) = &mut *buffer_reference else {
+        return Err(InternalError("buf is not an array".to_string()));
     };
 
     for value in values {
         if pos >= buffer_array.len() {
             break;
         }
-        if let Some(slot) = buffer_array.get_mut(pos) {
-            *slot = value;
-            pos += 1;
-        } else {
-            break;
-        }
+        buffer_array.set(pos, value)?;
+        pos += 1;
     }
 
     Ok(None)
@@ -682,7 +678,7 @@ pub async fn get_members<T: Thread + 'static>(
     let results_len = {
         let results_guard = results.as_reference()?;
         match &*results_guard {
-            Reference::Array(arr) => arr.elements.len(),
+            FlatReference::Array(arr) => arr.len(),
             _ => return Err(InternalError("results is not an array".to_string())),
         }
     };
@@ -703,9 +699,8 @@ pub async fn get_members<T: Thread + 'static>(
     }
 
     let mut results_guard = results.as_reference_mut()?;
-    let results_array = match &mut *results_guard {
-        Reference::Array(arr) => &mut arr.elements,
-        _ => return Err(InternalError("results is not an array".to_string())),
+    let FlatReferenceMut::Array(results_array) = &mut *results_guard else {
+        return Err(InternalError("results is not an array".to_string()));
     };
 
     let mut count = 0;
@@ -715,8 +710,8 @@ pub async fn get_members<T: Thread + 'static>(
         }
 
         if let Some(Value::Object(Some(member_name_ref))) = results_array.get(count) {
-            let mut member_name = member_name_ref.write();
-            if let Reference::Object(ref mut object) = *member_name {
+            let mut member_name = member_name_ref.as_reference_mut()?;
+            if let FlatReferenceMut::Object(ref mut object) = member_name {
                 object.set_value("clazz", class_val)?;
                 object.set_value("name", name_val)?;
                 object.set_value("type", type_val)?;
@@ -793,10 +788,10 @@ pub async fn get_named_con<T: Thread + 'static>(
         if !box_array.is_null() {
             let name_value = name.to_object(&thread).await?;
             let mut array_ref = box_array.as_reference_mut()?;
-            if let Reference::Array(arr) = &mut *array_ref
-                && let Some(element) = arr.elements.first_mut()
+            if let FlatReferenceMut::Array(arr) = &mut *array_ref
+                && !arr.is_empty()
             {
-                *element = name_value;
+                arr.set(0, name_value)?;
             }
         }
         Ok(Some(Value::Int(value)))
@@ -1463,8 +1458,9 @@ async fn resolve_method<T: Thread + 'static>(
             }
             // elements[0] is return type (Class)
             // elements[1..] are parameter types (Class)
-            let return_type = bounds::index(elements, 0, "MethodHandleNatives return type")?;
-            let return_class_name = get_class_name(&*return_type.as_object_ref()?)?;
+            let return_type = bounds::index(&elements, 0, "MethodHandleNatives return type")?;
+            let return_type_obj = return_type.as_object_ref()?;
+            let return_class_name = get_class_name(&return_type_obj)?;
             let return_descriptor = Class::convert_to_descriptor(&return_class_name);
 
             let mut parameter_descriptors = Vec::with_capacity(elements.len() - 1);

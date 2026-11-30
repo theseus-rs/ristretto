@@ -1,8 +1,7 @@
 //! Allocation awaits run with no generated frame, raw managed borrow or context lock active.
 use super::{
-    Arc, BaseType, Class, InternalError, NegativeArraySizeException, Object, Ordering, Reference,
-    Result, RuntimeContext, Value, allocate_null_reference_array_in_async,
-    allocate_primitive_array_in_async, build_multianewarray, resolve_allocation_class,
+    Arc, BaseType, Class, GcObject, InternalError, NegativeArraySizeException, Ordering, Result,
+    RuntimeContext, Value, build_multianewarray, resolve_allocation_class,
     resolve_class_ref_no_init_async, set_top_frame_pc, store_pending_error_async,
 };
 use ristretto_classfile::attributes::ArrayType;
@@ -69,14 +68,9 @@ fn single_size(arguments: &[i64]) -> Result<i32> {
     Ok(i32::try_from(*size)?)
 }
 
-async fn publish(ctx: &RuntimeContext, reference: Reference) -> Result<i64> {
-    let value = Value::try_new_object_async(ctx.garbage_collector(), reference).await?;
-    retain(ctx, value)
-}
-
 fn retain(ctx: &RuntimeContext, value: Value) -> Result<i64> {
     match value {
-        Value::Object(Some(owner)) => ctx.retain_helper_result(&owner),
+        Value::Object(Some(owner)) => ctx.retain_owned_helper_result(owner),
         Value::Object(None) => Ok(0),
         other => Err(InternalError(format!(
             "allocation returned a non-reference: {other:?}"
@@ -92,16 +86,19 @@ pub(super) async fn primitive_array(
     if count < 0 {
         return Err(NegativeArraySizeException(count.to_string()).into());
     }
-    let reference =
-        allocate_primitive_array_in_async(ctx.garbage_collector(), kind, usize::try_from(count)?)
-            .await?;
-    publish(ctx, reference).await
+    let owner = GcObject::try_new_primitive_array_async(
+        ctx.garbage_collector(),
+        kind,
+        usize::try_from(count)?,
+    )
+    .await?;
+    ctx.retain_owned_helper_result(owner)
 }
 
 pub(super) async fn object(ctx: &RuntimeContext, index: u16) -> Result<i64> {
     let class = resolve_allocation_class(ctx, index).await?;
-    let object = Object::new_in_async(ctx.garbage_collector(), class).await?;
-    publish(ctx, Reference::Object(object)).await
+    let owner = GcObject::try_new_instance_async(ctx.garbage_collector(), &class).await?;
+    ctx.retain_owned_helper_result(owner)
 }
 
 pub(super) async fn reference_array(ctx: &RuntimeContext, index: u16, count: i32) -> Result<i64> {
@@ -110,13 +107,13 @@ pub(super) async fn reference_array(ctx: &RuntimeContext, index: u16, count: i32
     if count < 0 {
         return Err(NegativeArraySizeException(count.to_string()).into());
     }
-    let reference = allocate_null_reference_array_in_async(
+    let owner = GcObject::try_new_reference_array_async(
         ctx.garbage_collector(),
-        array_class,
+        &array_class,
         usize::try_from(count)?,
     )
     .await?;
-    publish(ctx, reference).await
+    ctx.retain_owned_helper_result(owner)
 }
 
 pub(super) async fn multi_array(

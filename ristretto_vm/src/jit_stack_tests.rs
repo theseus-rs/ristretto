@@ -3,7 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::{class_from_methods, method, register, vm_with_workers};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::Instruction;
-use ristretto_classloader::Reference;
+use ristretto_classloader::{GcObject, Reference};
 
 fn pad_locals(method: &mut ristretto_classfile::Method, slots: u16) {
     for attribute in &mut method.attributes {
@@ -220,7 +220,7 @@ fn install_recursive(
     Ok(functions)
 }
 
-fn reference(value: &Value) -> Result<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>> {
+fn reference(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing recursive reference".to_owned())),
@@ -256,8 +256,8 @@ async fn recursive_overflow(concurrent: bool, modes: [bool; 3], synchronized: bo
         "synchronized method needs a monitor"
     );
     drop(acquired);
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
-    let weak = ristretto_gc::GcWeak::new(reference(&array)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
+    let weak = reference(&array)?.downgrade();
     let normal = thread
         .try_execute(&class, &even, &[Value::Int(2), array.clone()])
         .await?;
@@ -329,7 +329,7 @@ async fn recursive_overflow(concurrent: bool, modes: [bool; 3], synchronized: bo
         "recursive argument root survived unwind"
     );
     check_error_owners(gc, errors)?;
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![88].into())).await?;
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![88])).await?;
     assert_eq!(
         &[88],
         &*thread
@@ -344,13 +344,7 @@ async fn recursive_overflow(concurrent: bool, modes: [bool; 3], synchronized: bo
 fn check_error_owners(gc: &Arc<ristretto_gc::GarbageCollector>, errors: Vec<Value>) -> Result<()> {
     let error_weak: Vec<_> = errors
         .iter()
-        .map(|error| {
-            Ok(ristretto_gc::GcWeak::new(
-                reference(error)?,
-                ristretto_gc::ReferenceKind::Weak,
-                0,
-            ))
-        })
+        .map(|error| Ok(reference(error)?.downgrade()))
         .collect::<Result<_>>()?;
     for error in &errors {
         assert_eq!(
@@ -367,7 +361,7 @@ fn check_error_owners(gc: &Arc<ristretto_gc::GarbageCollector>, errors: Vec<Valu
 
 fn check_backtrace(error: &Value, caught: bool) -> Result<()> {
     let backtrace = error.as_object_ref()?.value("backtrace")?;
-    let entries = backtrace.as_class_vec_ref()?.1.to_vec();
+    let entries = backtrace.as_class_vec_ref()?.1;
     let expected = if caught {
         vec![
             ("odd", "(I[I)[I", 8),
@@ -618,8 +612,8 @@ async fn native_recursion(
         .monitor
         .clone();
     drop(acquired);
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![99].into())).await?;
-    let weak = ristretto_gc::GcWeak::new(reference(&array)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![99])).await?;
+    let weak = reference(&array)?.downgrade();
     let argument_monitor = vm.monitor_registry().monitor(
         get_monitor_id(reference(&array)?)
             .ok_or_else(|| InternalError("missing argument monitor".to_owned()))?,
@@ -689,7 +683,7 @@ async fn native_recursion(
         "native overflow leaked argument root"
     );
     check_error_owners(gc, errors)?;
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![88].into())).await?;
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![88])).await?;
     assert_eq!(
         &[88],
         &*thread

@@ -86,7 +86,7 @@ impl Telemetry {
             backlog_operations: due.saturating_sub(completed),
             logical_bytes: statistics.bytes_managed,
             retired_bytes: diagnostic.enabled.then_some(diagnostic.retired_bytes),
-            shared_committed_bytes: regions.shared_committed_bytes,
+            shared_committed_bytes: regions.committed_bytes,
             descriptor_committed_bytes: diagnostic
                 .enabled
                 .then_some(diagnostic.descriptor_committed_bytes),

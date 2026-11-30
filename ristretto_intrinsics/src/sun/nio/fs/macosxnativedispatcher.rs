@@ -19,7 +19,7 @@ pub async fn normalizepath<T: Thread + 'static>(
     let path = parameters.pop()?;
     let chars = {
         let reference = path.as_reference()?;
-        let Reference::CharArray(chars) = &*reference else {
+        let ristretto_classloader::FlatReference::CharArray(chars) = &*reference else {
             return Err(ristretto_types::Error::InternalError(
                 "normalizepath: path is not a char array".to_string(),
             ));
@@ -62,11 +62,8 @@ pub async fn normalizepath<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     Ok(Some(
-        Value::try_new_object_async(
-            vm.garbage_collector(),
-            Reference::CharArray(normalized.into()),
-        )
-        .await?,
+        Value::try_new_object_async(vm.garbage_collector(), Reference::CharArray(normalized))
+            .await?,
     ))
 }
 
@@ -90,10 +87,7 @@ mod tests {
     async fn test_normalizepath_ascii() {
         let (vm, thread) = crate::test::thread().await.expect("thread");
         let chars: Vec<u16> = vec!['/' as u16, 't' as u16, 'm' as u16, 'p' as u16];
-        let char_array = Value::new_object(
-            vm.garbage_collector(),
-            Reference::CharArray(chars.clone().into()),
-        );
+        let char_array = Value::new_object(vm.garbage_collector(), Reference::CharArray(chars));
 
         let mut params = Parameters::default();
         params.push(char_array.clone());
@@ -110,8 +104,7 @@ mod tests {
         let (vm, thread) = crate::test::thread().await.expect("thread");
         // Unicode path with accented character (é = U+00E9)
         let chars: Vec<u16> = vec!['/' as u16, 'c' as u16, 'a' as u16, 'f' as u16, 0x00E9];
-        let char_array =
-            Value::new_object(vm.garbage_collector(), Reference::CharArray(chars.into()));
+        let char_array = Value::new_object(vm.garbage_collector(), Reference::CharArray(chars));
 
         let mut params = Parameters::default();
         params.push(char_array);
@@ -127,8 +120,7 @@ mod tests {
     async fn test_normalizepath_empty() {
         let (vm, thread) = crate::test::thread().await.expect("thread");
         let chars: Vec<u16> = vec![];
-        let char_array =
-            Value::new_object(vm.garbage_collector(), Reference::CharArray(chars.into()));
+        let char_array = Value::new_object(vm.garbage_collector(), Reference::CharArray(chars));
 
         let mut params = Parameters::default();
         params.push(char_array);

@@ -3,6 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::{class_from_methods, install_experimental, method, register};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::Instruction;
+use ristretto_classloader::Reference;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn reference_constants_return_owning_requests() -> Result<()> {
@@ -39,7 +40,7 @@ use std::time::Duration;
 
 const OBJECT: &str = "()Ljava/lang/Object;";
 
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing constant fixture owner".to_owned())),
@@ -384,12 +385,11 @@ async fn suspended_resolution(
     let function = install_experimental(vm, &class, "run", descriptor)?;
     let gc = vm.garbage_collector();
     let context = RuntimeContext::new(gc, vm, thread, &class)?;
-    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
+    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
     let handle = owner(&value)?.as_handle_i64();
-    let weak = ristretto_gc::GcWeak::new(owner(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
-    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-    let garbage_weak =
-        ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner(&value)?.downgrade();
+    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+    let garbage_weak = owner(&garbage)?.downgrade();
     drop(garbage);
     let mut activation = function.activation(&[ristretto_jit::Value::Ptr(handle)])?;
     let ExecutionStep::Constant(request) =

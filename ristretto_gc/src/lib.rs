@@ -51,9 +51,14 @@ pub use gc::Gc;
 pub use handles::{
     GlobalRootSlot, HandleScope, HandleStorage, RootStatistics, ScopedHandle, ShadowFrame,
 };
-pub use header::{FlatObjectKind, HEADER_SIZE, HeapRef, ObjectHeader, TypeDescriptor, TypeTable};
+pub use header::{
+    FIRST_DYNAMIC_TYPE_ID, FlatObjectKind, HEADER_SIZE, HeapRef, IS_REFERENCE_BIT, ObjectHeader,
+    TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
+    TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
+    TypeDescriptor, TypeTable, align_granule,
+};
 pub use identity::ObjectId;
 pub use root_guard::GcRootGuard;
 pub use tlab::{ExecutionContext, Tlab};
 pub use trace_owner::TraceOwner;
-pub use weak::{GcWeak, ReferenceKind};
+pub use weak::{FlatWeak, GcWeak, ReferenceKind};

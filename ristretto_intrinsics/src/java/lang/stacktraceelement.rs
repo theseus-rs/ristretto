@@ -2,9 +2,7 @@ use crate::java::lang::class::{get_class_name, get_class_no_init};
 use ristretto_classfile::VersionSpecification::{Between, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{Class, Method, Object, Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::RwLock;
+use ristretto_classloader::{Class, FlatObjectView, FlatReference, GcObject, Method, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{IndexOutOfBoundsException, NullPointerException};
@@ -101,7 +99,7 @@ pub async fn init_stack_trace_elements_1<T: Thread + 'static>(
 /// \[3\] = Integer (program counter/BCI)
 async fn init_stack_trace_elements_impl<T: Thread + 'static>(
     thread: Arc<T>,
-    stack_trace_ref: Gc<RwLock<Reference>>,
+    stack_trace_ref: GcObject,
     back_trace: Value,
     depth: i32,
 ) -> Result<Option<Value>> {
@@ -117,40 +115,42 @@ async fn init_stack_trace_elements_impl<T: Thread + 'static>(
     // OpenJDK requires the caller to allocate both the array and every element. The native fills
     // those exact objects; replacing them would violate observable object identity.
     let stack_trace_elements = {
-        let stack_trace_guard = stack_trace_ref.read();
-        let Reference::Array(stack_trace_array) = &*stack_trace_guard else {
+        let stack_trace_guard = stack_trace_ref.as_reference()?;
+        let FlatReference::Array(stack_trace_array) = &stack_trace_guard else {
             return Err(InternalError(
                 "Stack trace object is not an object array".to_string(),
             ));
         };
-        if stack_trace_array.elements.len() != depth {
+        if stack_trace_array.len() != depth {
             return Err(IndexOutOfBoundsException {
-                index: i32::try_from(stack_trace_array.elements.len()).unwrap_or(i32::MAX),
+                index: i32::try_from(stack_trace_array.len()).unwrap_or(i32::MAX),
                 size: i32::try_from(depth).unwrap_or(i32::MAX),
             }
             .into());
         }
-        stack_trace_array.elements.to_vec()
+        stack_trace_array.to_vec()
     };
 
     let back_trace_elements = {
         let back_trace_guard = back_trace.as_reference()?;
-        let Reference::Array(back_trace_array) = &*back_trace_guard else {
+        let FlatReference::Array(back_trace_array) = &*back_trace_guard else {
             return Err(InternalError(
                 "Back trace object is not an object array".to_string(),
             ));
         };
-        if back_trace_array.elements.len() < depth {
+        if back_trace_array.len() < depth {
             return Err(InternalError(format!(
                 "Back trace has {} frames but depth is {depth}",
-                back_trace_array.elements.len()
+                back_trace_array.len()
             )));
         }
-        back_trace_array
-            .elements
-            .get(..depth)
-            .ok_or_else(|| InternalError("Back trace depth changed while decoding".to_string()))?
-            .to_vec()
+        let mut elements = Vec::with_capacity(depth);
+        for i in 0..depth {
+            elements.push(back_trace_array.get(i).ok_or_else(|| {
+                InternalError("Back trace depth changed while decoding".to_string())
+            })?);
+        }
+        elements
     };
 
     for (index, (element, back_trace_element)) in stack_trace_elements
@@ -180,22 +180,24 @@ fn back_trace_frame(value: &Value, index: usize) -> Result<StackTraceFrame> {
 
     let values = {
         let frame_guard = value.as_reference()?;
-        let Reference::Array(frame_array) = &*frame_guard else {
+        let FlatReference::Array(frame_array) = &*frame_guard else {
             return Err(InternalError(format!(
                 "Back trace frame at index {index} is not an object array"
             )));
         };
-        if frame_array.elements.len() < 4 {
+        if frame_array.len() < 4 {
             return Err(InternalError(format!(
                 "Back trace frame at index {index} has {} fields; expected 4",
-                frame_array.elements.len()
+                frame_array.len()
             )));
         }
-        frame_array
-            .elements
-            .get(..4)
-            .ok_or_else(|| InternalError(format!("Back trace frame at index {index} changed")))?
-            .to_vec()
+        let mut items = Vec::with_capacity(4);
+        for i in 0..4 {
+            items.push(frame_array.get(i).ok_or_else(|| {
+                InternalError(format!("Back trace frame at index {index} changed"))
+            })?);
+        }
+        items
     };
 
     let [
@@ -280,7 +282,7 @@ fn stack_frame_info(value: &Value) -> Result<StackTraceFrame> {
     })
 }
 
-fn first_non_null_value(object: &Object, names: &[&str]) -> Option<Value> {
+fn first_non_null_value(object: &FlatObjectView<'_>, names: &[&str]) -> Option<Value> {
     names
         .iter()
         .find_map(|name| object.value(*name).ok().filter(|value| !value.is_null()))
@@ -360,12 +362,12 @@ fn method_descriptor(value: &Value) -> Result<Option<String>> {
 
 fn object_array_values(value: &Value, description: &str) -> Result<Vec<Value>> {
     let reference = value.as_reference()?;
-    let Reference::Array(array) = &*reference else {
+    let FlatReference::Array(array) = &*reference else {
         return Err(InternalError(
             [description, " is not an object array"].concat(),
         ));
     };
-    Ok(array.elements.to_vec())
+    Ok(array.to_vec())
 }
 
 fn class_mirror_descriptor(value: &Value) -> Result<String> {
@@ -803,10 +805,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        let Some(element) = array.elements.first() else {
+        let Some(element) = array.get(0) else {
             panic!("Expected stack trace element");
         };
         assert!(!element.is_null());
@@ -829,15 +831,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        assert!(
-            array
-                .elements
-                .first()
-                .is_some_and(|element| !element.is_null())
-        );
+        assert!(array.get(0).is_some_and(|element| !element.is_null()));
         Ok(())
     }
 
@@ -882,10 +879,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        for (i, element) in array.elements.iter().take(count).enumerate() {
+        for (i, element) in array.to_vec().iter().take(count).enumerate() {
             assert!(!element.is_null(), "element {i} should not be null");
         }
         Ok(())
@@ -949,10 +946,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        let Some(element) = array.elements.first() else {
+        let Some(element) = array.get(0) else {
             panic!("Expected stack trace element");
         };
         assert!(!element.is_null());
@@ -978,15 +975,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        assert!(
-            array
-                .elements
-                .first()
-                .is_some_and(|element| !element.is_null())
-        );
+        assert!(array.get(0).is_some_and(|element| !element.is_null()));
         Ok(())
     }
 
@@ -1020,10 +1012,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        for (i, element) in array.elements.iter().take(count).enumerate() {
+        for (i, element) in array.to_vec().iter().take(count).enumerate() {
             assert!(!element.is_null(), "element {i} should not be null");
         }
         Ok(())
@@ -1048,13 +1040,11 @@ mod tests {
         let stack_trace = create_stack_trace_array(&vm, &thread, 1).await?;
         let original_element = {
             let stack_trace_ref = stack_trace.as_reference()?;
-            let Reference::Array(array) = &*stack_trace_ref else {
+            let FlatReference::Array(array) = &*stack_trace_ref else {
                 panic!("Expected array");
             };
             array
-                .elements
-                .first()
-                .cloned()
+                .get(0)
                 .ok_or_else(|| InternalError("Expected original element".to_string()))?
         };
         let backtrace = create_backtrace(&vm, &thread, 1).await?;
@@ -1064,13 +1054,11 @@ mod tests {
 
         let populated_element = {
             let stack_trace_ref = stack_trace.as_reference()?;
-            let Reference::Array(array) = &*stack_trace_ref else {
+            let FlatReference::Array(array) = &*stack_trace_ref else {
                 panic!("Expected array");
             };
             array
-                .elements
-                .first()
-                .cloned()
+                .get(0)
                 .ok_or_else(|| InternalError("Expected populated element".to_string()))?
         };
         let Value::Object(Some(original_element)) = original_element else {
@@ -1094,12 +1082,11 @@ mod tests {
         init_stack_trace_elements_1(thread, parameters).await?;
 
         let stack_trace_ref = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_ref else {
+        let FlatReference::Array(array) = &*stack_trace_ref else {
             panic!("Expected array");
         };
         let line_number = array
-            .elements
-            .first()
+            .get(0)
             .ok_or_else(|| InternalError("Expected stack trace element".to_string()))?
             .as_object_ref()?
             .value("lineNumber")?
@@ -1173,10 +1160,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        let Some(element) = array.elements.first() else {
+        let Some(element) = array.get(0) else {
             panic!("Expected stack trace element");
         };
         let element_ref = element.as_object_ref()?;
@@ -1217,10 +1204,10 @@ mod tests {
         assert_eq!(result, None);
 
         let stack_trace_guard = stack_trace.as_reference()?;
-        let Reference::Array(array) = &*stack_trace_guard else {
+        let FlatReference::Array(array) = &*stack_trace_guard else {
             panic!("Expected array");
         };
-        let Some(element) = array.elements.first() else {
+        let Some(element) = array.get(0) else {
             panic!("Expected stack trace element");
         };
         let element_ref = element.as_object_ref()?;

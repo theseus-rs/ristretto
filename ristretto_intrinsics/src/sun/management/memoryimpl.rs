@@ -94,8 +94,7 @@ pub fn set_verbose_gc<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_family = "wasm"))]
-    use ristretto_classloader::Reference;
+    use ristretto_classloader::FlatReference;
     #[cfg(not(target_family = "wasm"))]
     use std::time::Duration;
 
@@ -107,20 +106,16 @@ mod tests {
             .expect("get memory managers")
             .expect("memory managers");
         let reference = result.as_reference().expect("memory managers reference");
-        let Reference::Array(managers) = &*reference else {
+        let FlatReference::Array(managers) = &*reference else {
             panic!("expected an object array");
         };
         assert_eq!(
             "[Ljava/lang/management/MemoryManagerMXBean;",
             managers.class.name()
         );
-        assert_eq!(1, managers.elements.len());
-        let manager = managers
-            .elements
-            .first()
-            .expect("manager element")
-            .as_object_ref()
-            .expect("manager object");
+        assert_eq!(1, managers.len());
+        let manager_value = managers.get(0).expect("manager element");
+        let manager = manager_value.as_object_ref().expect("manager object");
         assert_eq!(
             "sun/management/GarbageCollectorImpl",
             manager.class().name()
@@ -165,7 +160,7 @@ mod tests {
         let array_bytes = i64::try_from(ARRAY_BYTES)?;
         let retained = Value::new_object(
             vm.garbage_collector(),
-            Reference::ByteArray(vec![42; ARRAY_BYTES].into()),
+            Reference::ByteArray(vec![42; ARRAY_BYTES]),
         );
         let before = get_memory_usage_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
             .await?

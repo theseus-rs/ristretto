@@ -1,6 +1,6 @@
 //! Typed handler lookup without a generated frame or payload guard across waits.
 use super::{
-    InternalError, Ordering, Reference, Result, RuntimeContext, gc_ref_from_ptr,
+    FlatReference, InternalError, Ordering, Result, RuntimeContext, gc_ref_from_ptr,
     resolve_class_ref_no_init_async, set_top_frame_pc, store_pending_error_async,
 };
 use ristretto_jit::ExceptionMatchRequest;
@@ -43,16 +43,13 @@ pub(super) async fn matches(ctx: &RuntimeContext, index: u16) -> Result<bool> {
     // Own the exact throwable before the loader or payload access can suspend.
     let owner = gc_ref_from_ptr(ctx, pending)?;
     let target = resolve_class_ref_no_init_async(ctx, index).await?;
-    let source = loop {
-        if let Some(value) = owner.try_read() {
-            let Reference::Object(object) = &*value else {
-                return Err(InternalError(
-                    "pending throwable is not an object".to_owned(),
-                ));
-            };
-            break object.class().clone();
+    let source = match owner.as_reference()? {
+        FlatReference::Object(object) => object.class().clone(),
+        _ => {
+            return Err(InternalError(
+                "pending throwable is not an object".to_owned(),
+            ));
         }
-        tokio::task::yield_now().await;
     };
     target.is_assignable_from(&ctx.thread, &source).await
 }

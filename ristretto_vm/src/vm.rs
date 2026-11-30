@@ -4,6 +4,7 @@ use crate::Error::InternalError;
 use crate::RustValue;
 use crate::call_site_cache::CallSiteCache;
 use crate::field_ref_cache::FieldRefCache;
+use crate::flat_fast::AllocRefCache;
 use crate::intrinsic_methods::MethodRegistry;
 use crate::java_object::JavaObject;
 use crate::jit::Compiler;
@@ -106,6 +107,8 @@ pub struct VM {
     method_ref_cache: MethodRefCache,
     /// Field reference cache for caching resolved field references.
     field_ref_cache: FieldRefCache,
+    /// Allocation target cache for `new` and `anewarray` fast paths.
+    alloc_ref_cache: AllocRefCache,
     /// The monitor registry for object monitors.
     monitor_registry: MonitorRegistry,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
@@ -233,6 +236,7 @@ impl VM {
                     resolved_constants: ReferenceCache::new(),
                     method_ref_cache: MethodRefCache::new(),
                     field_ref_cache: FieldRefCache::new(),
+                    alloc_ref_cache: AllocRefCache::new(),
                     monitor_registry: MonitorRegistry::new(),
                     module_system,
                 });
@@ -633,6 +637,11 @@ impl VM {
     /// Get the per-class constant-pool tables for resolved fields.
     pub(crate) fn field_ref_cache(&self) -> &FieldRefCache {
         &self.field_ref_cache
+    }
+
+    /// Get the per-class constant-pool tables for resolved allocation targets.
+    pub(crate) fn alloc_ref_cache(&self) -> &AllocRefCache {
+        &self.alloc_ref_cache
     }
 
     /// Get the method reference cache for caching resolved method refs.

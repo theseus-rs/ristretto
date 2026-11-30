@@ -3,7 +3,9 @@
 //! MODE: field-store/element-borrow/slice-borrow/load, or primitive-borrow/bytes/whole/load.
 #![expect(clippy::print_stdout)]
 use ristretto_classfile::{ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType};
-use ristretto_classloader::{Class, Object, ObjectArray, Reference, ReferenceWriteGuardExt, Value};
+use ristretto_classloader::{
+    Class, FlatReference, FlatReferenceMut, GcObject, Object, ObjectArray, Reference, Value,
+};
 use ristretto_gc::{Configuration, GarbageCollector, RootStorage};
 use std::hint::black_box;
 use std::time::Instant;
@@ -77,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let first = Value::new_object(&gc, Reference::from(vec![1_i8; 16]));
         let second = Value::new_object(&gc, Reference::from(vec![2_i8; 16]));
         let source = if mode.starts_with("primitive-") {
-            Value::new_object(&gc, Reference::IntArray(vec![7_i32; length].into()))
+            Value::new_object(&gc, Reference::IntArray(vec![7_i32; length]))
         } else if mode == "field-store" {
             let mut object = Object::new(class)?;
             for index in 0..length {
@@ -89,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &gc,
                 Reference::Array(ObjectArray {
                     class,
-                    elements: vec![first.clone(); length].into(),
+                    elements: vec![first.clone(); length],
                 }),
             )
         };
@@ -111,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "primitive-whole" => {
                         let mut guard = source.as_reference_mut()?;
-                        let Reference::IntArray(array) = &mut *guard else {
+                        let FlatReferenceMut::IntArray(array) = &mut *guard else {
                             return Err("int array expected".into());
                         };
                         *array.get_mut(black_box(slot)).ok_or("index")? = black_box(7);
@@ -123,12 +125,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "field-store" => {
                         let input = if index % 2 == 0 { &first } else { &second };
                         let mut guard = source.as_reference_mut()?;
-                        guard.set_value_at_slot(black_box(slot), input.clone())?;
+                        guard
+                            .as_object_mut()?
+                            .set_value_at_slot(black_box(slot), input.clone())?;
                     }
                     "element-borrow" => {
                         let mut guard = source.as_reference_mut()?;
-                        let value = guard.array_element_mut(black_box(slot)).ok_or("index")?;
-                        black_box(std::mem::replace(value, first.clone()));
+                        guard.set_array_element(black_box(slot), first.clone())?;
                     }
                     "slice-borrow" => {
                         let mut guard = source.as_class_vec_mut()?;
@@ -155,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else if mode == "field-store" {
             let guard = source.as_reference()?;
-            let Reference::Object(object) = &*guard else {
+            let FlatReference::Object(object) = &*guard else {
                 return Err("object expected".into());
             };
             for index in 0..length {
@@ -167,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else {
             let guard = source.as_class_vec_ref()?;
-            for value in guard.1.iter() {
+            for value in &guard.1 {
                 if value.as_byte_vec_ref()?.first() != Some(&1) {
                     return Err("bad array contents".into());
                 }
@@ -181,10 +184,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if stats.bytes_managed != 0 || stats.live_objects != 0 {
         return Err("teardown leak".into());
     }
-    let cell_size = size_of::<ristretto_gc::cell::RwLock<Reference>>();
-    let writer_size = size_of::<ristretto_gc::cell::RwLockWriteGuard<'static, Reference>>();
-    let mapped_writer_size =
-        size_of::<ristretto_gc::cell::MappedRwLockWriteGuard<'static, [i32], Reference>>();
+    let cell_size = size_of::<GcObject>();
+    let writer_size = size_of::<FlatReferenceMut<'static>>();
+    let mapped_writer_size = size_of::<ristretto_classloader::FlatSliceMut<'static, i32>>();
     let reference_size = size_of::<Reference>();
     println!(
         "{{\"mode\":\"{mode}\",\"operations\":{operations},\"length\":{length},\"counted\":{counted},\"compact\":{compact},\"contexts\":{contexts},\"elapsed_ns\":{elapsed},\"live_objects\":0,\"bytes_allocated\":0,\"cell_size\":{cell_size},\"writer_size\":{writer_size},\"mapped_writer_size\":{mapped_writer_size},\"reference_size\":{reference_size}}}"

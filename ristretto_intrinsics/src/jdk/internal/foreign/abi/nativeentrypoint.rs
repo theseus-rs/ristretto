@@ -9,8 +9,7 @@
 use portable_atomic::{AtomicI64, Ordering};
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{JAVA_21, JAVA_25};
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::sync;
+use ristretto_classloader::{GcObject, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
@@ -106,10 +105,8 @@ fn class_name(value: &Value) -> Result<String> {
     Ok(class.value("name")?.as_string()?)
 }
 
-fn decode_method_type(
-    reference: &ristretto_gc::Gc<sync::RwLock<Reference>>,
-) -> Result<MethodTypeDescriptor> {
-    let method_type = reference.read();
+fn decode_method_type(reference: &GcObject) -> Result<MethodTypeDescriptor> {
+    let method_type = reference.as_reference()?;
     let method_type = method_type.as_object_ref()?;
     if method_type.class().name() != "java/lang/invoke/MethodType" {
         return Err(InternalError(
@@ -165,10 +162,8 @@ fn decode_vm_storage(value: &Value) -> Result<Option<VMStorageDescriptor>> {
     }))
 }
 
-fn decode_vm_storages(
-    reference: &ristretto_gc::Gc<sync::RwLock<Reference>>,
-) -> Result<Vec<Option<VMStorageDescriptor>>> {
-    let storages = reference.read();
+fn decode_vm_storages(reference: &GcObject) -> Result<Vec<Option<VMStorageDescriptor>>> {
+    let storages = reference.as_reference()?;
     let (storage_array_class, storages) = storages.as_class_vec_ref()?;
     if storage_array_class.name() != "[Ljdk/internal/foreign/abi/VMStorage;" {
         return Err(InternalError(
@@ -223,7 +218,7 @@ fn decode_vm_storage_matrix(value: &Value) -> Result<Vec<Vec<VMStorageDescriptor
         .collect()
 }
 
-fn decode_abi(reference: &ristretto_gc::Gc<sync::RwLock<Reference>>) -> Result<AbiDescriptor> {
+fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
     let (
         architecture,
         input_storage,
@@ -234,7 +229,7 @@ fn decode_abi(reference: &ristretto_gc::Gc<sync::RwLock<Reference>>) -> Result<A
         scratch1,
         scratch2,
     ) = {
-        let abi = reference.read();
+        let abi = reference.as_reference()?;
         let abi = abi.as_object_ref()?;
         if abi.class().name() != "jdk/internal/foreign/abi/ABIDescriptor" {
             return Err(InternalError(
@@ -383,7 +378,7 @@ pub fn register_natives<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    use ristretto_classloader::{Object, Reference};
     use ristretto_types::JavaObject;
 
     async fn method_type<T: Thread + 'static>(

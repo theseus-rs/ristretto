@@ -2,7 +2,7 @@
 
 use crate::{JavaError, Result, Thread};
 use ristretto_classfile::attributes::Attribute;
-use ristretto_classloader::{Class, Reference, Value};
+use ristretto_classloader::{Class, FlatReference, Value};
 use std::sync::Arc;
 
 /// Get the run-time class of an object or array receiver.
@@ -19,8 +19,8 @@ pub async fn receiver_class<T: Thread + ?Sized>(
     let name = {
         let reference = receiver.as_reference()?;
         match &*reference {
-            Reference::Object(object) => return Ok(object.class().clone()),
-            Reference::Array(array) => return Ok(array.class.clone()),
+            FlatReference::Object(object) => return Ok(object.class().clone()),
+            FlatReference::Array(array) => return Ok(array.class.clone()),
             _ => reference.class_name()?,
         }
     };

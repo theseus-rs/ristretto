@@ -201,7 +201,7 @@ mod tests {
         let data = Value::new_object(vm.garbage_collector(), Reference::from(vec![1_i8, 2, 3]));
         let password = Value::new_object(
             vm.garbage_collector(),
-            Reference::CharArray(vec![112_u16, 119].into()),
+            Reference::CharArray(vec![112_u16, 119]),
         );
         let handle = add_item_to_keychain(
             thread.clone(),
@@ -242,7 +242,7 @@ mod tests {
         let password = || {
             Value::new_object(
                 vm.garbage_collector(),
-                Reference::CharArray(vec![112_u16, 119].into()),
+                Reference::CharArray(vec![112_u16, 119]),
             )
         };
         let add = |alias: Value, data: Vec<i8>, password: Value| {

@@ -8,8 +8,6 @@ use ristretto_classfile::JAVA_25;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::Equal;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-#[cfg(not(target_family = "wasm"))]
-use ristretto_classloader::Reference;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 #[cfg(not(target_family = "wasm"))]
@@ -127,13 +125,13 @@ pub async fn init_1<T: Thread + 'static>(
         .await
         .map_err(|error| InternalError(format!("FileKey.init: {error}")))?;
 
-    let mut guard = finfo.write();
-    let Reference::LongArray(values) = &mut *guard else {
+    let mut guard = finfo.as_reference_mut()?;
+    let ristretto_classloader::FlatReferenceMut::LongArray(values) = &mut guard else {
         return Err(InternalError(
             "FileKey.init: finfo is not a long array".to_string(),
         ));
     };
-    let [device, inode, ..] = values.as_mut() else {
+    let [device, inode, ..] = values else {
         return Err(InternalError("FileKey.init: finfo length < 2".to_string()));
     };
     #[expect(clippy::cast_possible_wrap)]
@@ -167,13 +165,13 @@ pub async fn init_2<T: Thread + 'static>(
             .await
             .ok_or_else(|| InternalError("FileKey.init: file identity unavailable".to_string()))?;
 
-    let mut guard = finfo.write();
-    let Reference::IntArray(values) = &mut *guard else {
+    let mut guard = finfo.as_reference_mut()?;
+    let ristretto_classloader::FlatReferenceMut::IntArray(values) = &mut guard else {
         return Err(InternalError(
             "FileKey.init: finfo is not an int array".to_string(),
         ));
     };
-    let [serial_value, index_high, index_low, ..] = values.as_mut() else {
+    let [serial_value, index_high, index_low, ..] = values else {
         return Err(InternalError("FileKey.init: finfo length < 3".to_string()));
     };
     #[expect(clippy::cast_possible_wrap)]
@@ -201,7 +199,9 @@ pub fn init_ids<T: Thread + 'static>(
 #[cfg(not(target_family = "wasm"))]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    #[cfg(target_family = "unix")]
+    use ristretto_classloader::FlatReference;
+    use ristretto_classloader::{Object, Reference};
     use ristretto_types::handles::{FileHandle, FileModeFlags};
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -326,7 +326,7 @@ mod tests {
         let result = init_1(thread, Parameters::new(vec![fd, finfo.clone()])).await?;
         assert_eq!(None, result);
         let guard = finfo.as_reference()?;
-        let Reference::LongArray(values) = &*guard else {
+        let FlatReference::LongArray(values) = &*guard else {
             panic!("expected long array");
         };
         // st_ino should be non-zero for a real file on a real filesystem.

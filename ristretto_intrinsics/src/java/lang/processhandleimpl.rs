@@ -3,7 +3,7 @@ use crate::bounds;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 #[cfg(not(target_family = "wasm"))]
-use ristretto_classloader::Reference;
+use ristretto_classloader::FlatReferenceMut;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 #[cfg(target_family = "wasm")]
@@ -97,18 +97,18 @@ pub fn get_process_pids_0<T: Thread + 'static>(
             return Ok(Some(Value::Int(-1)));
         };
 
-        let mut start_times_guard = start_times_ref.write();
-        let Reference::LongArray(start_times) = &mut *start_times_guard else {
+        let mut start_times_guard = start_times_ref.as_reference_mut()?;
+        let FlatReferenceMut::LongArray(start_times) = &mut start_times_guard else {
             return Ok(Some(Value::Int(-1)));
         };
 
-        let mut ppids_guard = ppids_ref.write();
-        let Reference::LongArray(ppids) = &mut *ppids_guard else {
+        let mut ppids_guard = ppids_ref.as_reference_mut()?;
+        let FlatReferenceMut::LongArray(ppids) = &mut ppids_guard else {
             return Ok(Some(Value::Int(-1)));
         };
 
-        let mut pids_guard = pids_ref.write();
-        let Reference::LongArray(pids) = &mut *pids_guard else {
+        let mut pids_guard = pids_ref.as_reference_mut()?;
+        let FlatReferenceMut::LongArray(pids) = &mut pids_guard else {
             return Ok(Some(Value::Int(-1)));
         };
 
@@ -302,6 +302,7 @@ pub async fn wait_for_process_exit_0<T: Thread + 'static>(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
 
     #[cfg(not(target_family = "wasm"))]
     use std::process;

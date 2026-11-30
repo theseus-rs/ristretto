@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 #[path = "handler_continuation_tests.rs"]
 mod handlers;
 
-type WeakReference = ristretto_gc::GcWeak<RwLock<Reference>>;
+type WeakReference = ristretto_classloader::GcObjectWeak;
 
 fn only_root(context: &RuntimeContext) -> Result<WeakReference> {
     let roots = context.reference_roots.lock();
@@ -22,11 +22,7 @@ fn only_root(context: &RuntimeContext) -> Result<WeakReference> {
         .values()
         .next()
         .ok_or_else(|| InternalError("missing root".to_owned()))?;
-    Ok(ristretto_gc::GcWeak::new(
-        owner,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    ))
+    Ok(owner.downgrade())
 }
 
 fn collect_twice(gc: &GarbageCollector) -> Result<()> {
@@ -320,8 +316,7 @@ async fn resumed_helper_exception_owns_its_throwable_after_context_drop() -> Res
         let exception = context
             .take_pending_exception_owner()
             .ok_or_else(|| InternalError("missing resumed exception".to_owned()))?;
-        let throwable_weak =
-            ristretto_gc::GcWeak::new(&exception, ristretto_gc::ReferenceKind::Weak, 0);
+        let throwable_weak = exception.downgrade();
         drop(context);
         drop(activation);
         collect_twice(gc)?;

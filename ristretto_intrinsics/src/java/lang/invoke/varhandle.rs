@@ -2,7 +2,7 @@ use crate::bounds;
 use crate::java::lang::class::get_class_name;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{FlatReference, Value};
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, PoisonedLock};
@@ -15,6 +15,7 @@ use ristretto_types::Thread;
 use ristretto_types::method_resolution::receiver_class;
 use ristretto_types::{Assignable, Parameters, Result, VM};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Access mode categories for `VarHandle` operations.
 #[derive(Debug, Clone, Copy)]
@@ -134,9 +135,47 @@ fn apply_numeric_result(old: &Value, result: i64) -> Result<Value> {
 /// A mode yields a return value and, when the operation succeeds, a new storage value.
 impl AccessMode {
     fn read_only(self) -> bool {
+        self.load_ordering().is_some()
+    }
+
+    const fn load_ordering(self) -> Option<Ordering> {
+        match self {
+            Self::Get | Self::GetOpaque => Some(Ordering::Relaxed),
+            Self::GetAcquire => Some(Ordering::Acquire),
+            Self::GetVolatile => Some(Ordering::SeqCst),
+            _ => None,
+        }
+    }
+
+    const fn store_ordering(self) -> Option<Ordering> {
+        match self {
+            Self::Set | Self::SetOpaque => Some(Ordering::Relaxed),
+            Self::SetRelease => Some(Ordering::Release),
+            Self::SetVolatile => Some(Ordering::SeqCst),
+            _ => None,
+        }
+    }
+
+    const fn is_cas(self) -> bool {
         matches!(
             self,
-            Self::Get | Self::GetVolatile | Self::GetAcquire | Self::GetOpaque
+            Self::CompareAndSet
+                | Self::WeakCompareAndSet
+                | Self::WeakCompareAndSetAcquire
+                | Self::WeakCompareAndSetRelease
+                | Self::WeakCompareAndSetPlain
+                | Self::CompareAndExchange
+                | Self::CompareAndExchangeAcquire
+                | Self::CompareAndExchangeRelease
+        )
+    }
+
+    const fn returns_witness(self) -> bool {
+        matches!(
+            self,
+            Self::CompareAndExchange
+                | Self::CompareAndExchangeAcquire
+                | Self::CompareAndExchangeRelease
         )
     }
 
@@ -237,7 +276,7 @@ impl AccessMode {
         let values = class.static_value("$VALUES")?;
         let array = values.as_reference()?;
         let (_, elements) = array.as_class_vec_ref()?;
-        Ok(bounds::index(elements, self as usize, "VarHandle access mode")?.clone())
+        Ok(bounds::index(&elements, self as usize, "VarHandle access mode")?.clone())
     }
 }
 
@@ -338,7 +377,7 @@ fn signature(method_type: &Value) -> Result<(Vec<Value>, Value)> {
     let object = method_type.as_object_ref()?;
     let params = object.value("ptypes")?;
     let array = params.as_reference()?;
-    Ok((array.as_class_vec_ref()?.1.to_vec(), object.value("rtype")?))
+    Ok((array.as_class_vec_ref()?.1, object.value("rtype")?))
 }
 
 // Use the JDK atomic accessor for subword operands. Verified bytecode can pass any JVM int,
@@ -606,15 +645,47 @@ fn dispatch_field_instance(
     if target.is_null() {
         return Err(NullPointerException(None).into());
     }
-    if mode.read_only() {
-        return Ok(Some(target.as_object_ref()?.value(offset)?));
+    if let Some(ordering) = mode.load_ordering() {
+        return Ok(Some(
+            target.as_object_ref()?.value_ordered(offset, ordering)?,
+        ));
     }
-    let mut object = target.as_object_mut()?;
-    let (result, new) = mode.update(object.value(offset)?, operands)?;
-    if let Some(value) = new {
-        object.set_value(offset, value)?;
+    if let Some(ordering) = mode.store_ordering() {
+        let value = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        target
+            .as_object_mut()?
+            .set_value_ordered(offset, value.clone(), ordering)?;
+        return Ok(None);
     }
-    Ok(result)
+    let object = target.as_object_ref()?;
+    if mode.is_cas() {
+        let expected = bounds::index(operands, 0, "VarHandle expected value")?;
+        let replacement = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        let (witness, succeeded) =
+            object.compare_exchange_slot(offset, expected, replacement.clone())?;
+        let result = if mode.returns_witness() {
+            witness
+        } else {
+            Value::from(succeeded)
+        };
+        return Ok(Some(result));
+    }
+    let mut current = object.value_ordered(offset, Ordering::SeqCst)?;
+    loop {
+        let (result, new) = mode.update(current.clone(), operands)?;
+        let Some(replacement) = new else {
+            return Ok(result);
+        };
+        let (witness, succeeded) = object.compare_exchange_slot(offset, &current, replacement)?;
+        if succeeded {
+            return Ok(result);
+        }
+        current = witness;
+    }
 }
 
 async fn dispatch_array<T: Thread + 'static>(
@@ -629,50 +700,23 @@ async fn dispatch_array<T: Thread + 'static>(
         return Err(NullPointerException(None).into());
     }
     let index = index.as_i32()?;
-    let read = |array: &Reference| -> Result<Value> {
-        macro_rules! element {
-            ($elements:expr) => {{
-                let elements = &$elements;
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|i| elements.get(i))
-                    .cloned()
-                    .map(Value::from)
-                    .ok_or_else(|| {
-                        ArrayIndexOutOfBoundsException {
-                            index,
-                            length: elements.len(),
-                        }
-                        .into()
-                    })
-            }};
-        }
-        match array {
-            Reference::BooleanArray(a) | Reference::ByteArray(a) => element!(a),
-            Reference::CharArray(a) => element!(a),
-            Reference::ShortArray(a) => element!(a),
-            Reference::IntArray(a) => element!(a),
-            Reference::LongArray(a) => element!(a),
-            Reference::FloatArray(a) => element!(a),
-            Reference::DoubleArray(a) => element!(a),
-            Reference::Array(a) => element!(a.elements),
-            Reference::Object(_) => Err(InternalError("Expected array".into())),
-        }
+    let Value::Object(Some(obj)) = target else {
+        return Err(InternalError("Expected array".into()));
     };
-    if mode.read_only() {
-        return Ok(Some(read(&*target.as_reference()?)?));
+    let Some(length) = obj.array_len() else {
+        return Err(InternalError("Expected array".into()));
+    };
+    let Ok(idx) = usize::try_from(index) else {
+        return Err(ArrayIndexOutOfBoundsException { index, length }.into());
+    };
+    if idx >= length {
+        return Err(ArrayIndexOutOfBoundsException { index, length }.into());
+    }
+    if let Some(ordering) = mode.load_ordering() {
+        return Ok(Some(obj.array_get_ordered(idx, ordering)?));
     }
     let array_class = match &*target.as_reference()? {
-        Reference::Array(a) => {
-            if usize::try_from(index).map_or(true, |i| i >= a.elements.len()) {
-                return Err(ArrayIndexOutOfBoundsException {
-                    index,
-                    length: a.elements.len(),
-                }
-                .into());
-            }
-            Some(a.class.clone())
-        }
+        FlatReference::Array(a) => Some(a.class.clone()),
         _ => None,
     };
     if let Some(class) = array_class
@@ -689,78 +733,39 @@ async fn dispatch_array<T: Thread + 'static>(
             return Err(ArrayStoreException(source.name().to_owned()).into());
         }
     }
-    let mut array = target.as_reference_mut()?;
-    let (result, new) = mode.update(read(&array)?, operands)?;
-    if let Some(value) = new {
-        write_to_ref(&mut array, usize::try_from(index)?, &value)?;
+    if let Some(ordering) = mode.store_ordering() {
+        let value = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        obj.array_set_ordered(idx, value.clone(), ordering)?;
+        return Ok(None);
     }
-    Ok(result)
-}
-
-/// Write a value to a mutable reference at the given array index.
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn write_to_ref(reference: &mut Reference, index: usize, new_value: &Value) -> Result<()> {
-    match reference {
-        Reference::IntArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_i32()?;
-        }
-        Reference::LongArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_i64()?;
-        }
-        Reference::FloatArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_f32()?;
-        }
-        Reference::DoubleArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_f64()?;
-        }
-        Reference::BooleanArray(array) => {
-            *bounds::index_mut(array, index, "boolean array store")? =
-                (new_value.as_i32()? & 1) as i8;
-        }
-        Reference::ByteArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_i32()? as i8;
-        }
-        Reference::CharArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_i32()? as u16;
-        }
-        Reference::ShortArray(array) => {
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.as_i32()? as i16;
-        }
-        Reference::Array(object_array) => {
-            let slot = object_array
-                .elements
-                .get_mut(index)
-                .ok_or_else(|| InternalError(format!("array index {index} out of bounds")))?;
-            *slot = new_value.clone();
-        }
-        Reference::Object(_) => {
-            return Err(InternalError(
-                "VarHandle array: unsupported array type for write".into(),
-            ));
-        }
+    if mode.is_cas() {
+        let expected = bounds::index(operands, 0, "VarHandle expected value")?;
+        let replacement = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        let (witness, succeeded) =
+            obj.array_compare_exchange(idx, expected, replacement.clone())?;
+        let result = if mode.returns_witness() {
+            witness
+        } else {
+            Value::from(succeeded)
+        };
+        return Ok(Some(result));
     }
-    Ok(())
+    let mut current = obj.array_get_ordered(idx, Ordering::SeqCst)?;
+    loop {
+        let (result, new) = mode.update(current.clone(), operands)?;
+        let Some(replacement) = new else {
+            return Ok(result);
+        };
+        let (witness, succeeded) = obj.array_compare_exchange(idx, &current, replacement)?;
+        if succeeded {
+            return Ok(result);
+        }
+        current = witness;
+    }
 }
 
 /// Compare two values for equality using their actual `Value` types.

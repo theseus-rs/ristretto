@@ -6,7 +6,7 @@ use crate::operand_stack::OperandStack;
 /// - [JVMS §6.5.pop](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.pop)
 #[inline]
 pub(crate) fn pop(stack: &mut OperandStack) -> Result<()> {
-    let _ = stack.pop()?;
+    let _ = stack.pop_frame_value()?;
     Ok(())
 }
 
@@ -15,9 +15,9 @@ pub(crate) fn pop(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.pop2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.pop2)
 #[inline]
 pub(crate) fn pop2(stack: &mut OperandStack) -> Result<()> {
-    let value = stack.pop()?;
+    let value = stack.pop_frame_value()?;
     if value.is_category_1() {
-        let _ = stack.pop()?;
+        let _ = stack.pop_frame_value()?;
     }
     Ok(())
 }
@@ -27,9 +27,9 @@ pub(crate) fn pop2(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup)
 #[inline]
 pub(crate) fn dup(stack: &mut OperandStack) -> Result<()> {
-    let value = stack.pop()?;
-    stack.push(value.clone())?;
-    stack.push(value)?;
+    let value = stack.pop_frame_value()?;
+    stack.push_frame_value(value)?;
+    stack.push_frame_value(value)?;
     Ok(())
 }
 
@@ -38,11 +38,11 @@ pub(crate) fn dup(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup_x1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup_x1)
 #[inline]
 pub(crate) fn dup_x1(stack: &mut OperandStack) -> Result<()> {
-    let value1 = stack.pop()?;
-    let value2 = stack.pop()?;
-    stack.push(value1.clone())?;
-    stack.push(value2)?;
-    stack.push(value1)?;
+    let value1 = stack.pop_frame_value()?;
+    let value2 = stack.pop_frame_value()?;
+    stack.push_frame_value(value1)?;
+    stack.push_frame_value(value2)?;
+    stack.push_frame_value(value1)?;
     Ok(())
 }
 
@@ -51,18 +51,18 @@ pub(crate) fn dup_x1(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup_x2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup_x2)
 #[inline]
 pub(crate) fn dup_x2(stack: &mut OperandStack) -> Result<()> {
-    let value1 = stack.pop()?;
-    let value2 = stack.pop()?;
+    let value1 = stack.pop_frame_value()?;
+    let value2 = stack.pop_frame_value()?;
     if value2.is_category_1() {
-        let value3 = stack.pop()?;
-        stack.push(value1.clone())?;
-        stack.push(value3)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        let value3 = stack.pop_frame_value()?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value3)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     } else {
-        stack.push(value1.clone())?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     }
     Ok(())
 }
@@ -72,16 +72,16 @@ pub(crate) fn dup_x2(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2)
 #[inline]
 pub(crate) fn dup2(stack: &mut OperandStack) -> Result<()> {
-    let value1 = stack.pop()?;
+    let value1 = stack.pop_frame_value()?;
     if value1.is_category_1() {
-        let value2 = stack.pop()?;
-        stack.push(value2.clone())?;
-        stack.push(value1.clone())?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        let value2 = stack.pop_frame_value()?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     } else {
-        stack.push(value1.clone())?;
-        stack.push(value1)?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value1)?;
     }
     Ok(())
 }
@@ -91,19 +91,19 @@ pub(crate) fn dup2(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup2_x1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2_x1)
 #[inline]
 pub(crate) fn dup2_x1(stack: &mut OperandStack) -> Result<()> {
-    let value1 = stack.pop()?;
-    let value2 = stack.pop()?;
+    let value1 = stack.pop_frame_value()?;
+    let value2 = stack.pop_frame_value()?;
     if value1.is_category_1() {
-        let value3 = stack.pop()?;
-        stack.push(value2.clone())?;
-        stack.push(value1.clone())?;
-        stack.push(value3)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        let value3 = stack.pop_frame_value()?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value3)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     } else {
-        stack.push(value1.clone())?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        stack.push_frame_value(value1)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     }
     Ok(())
 }
@@ -113,31 +113,31 @@ pub(crate) fn dup2_x1(stack: &mut OperandStack) -> Result<()> {
 /// - [JVMS §6.5.dup2_x2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2_x2)
 #[inline]
 pub(crate) fn dup2_x2(stack: &mut OperandStack) -> Result<()> {
-    let value1 = stack.pop()?;
-    let value2 = stack.pop()?;
+    let value1 = stack.pop_frame_value()?;
+    let value2 = stack.pop_frame_value()?;
     if value1.is_category_1() {
-        let value3 = stack.pop()?;
+        let value3 = stack.pop_frame_value()?;
         if value3.is_category_1() {
-            let value4 = stack.pop()?;
-            stack.push(value2.clone())?;
-            stack.push(value1.clone())?;
-            stack.push(value4)?;
+            let value4 = stack.pop_frame_value()?;
+            stack.push_frame_value(value2)?;
+            stack.push_frame_value(value1)?;
+            stack.push_frame_value(value4)?;
         } else {
-            stack.push(value1.clone())?;
+            stack.push_frame_value(value1)?;
         }
-        stack.push(value3)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
+        stack.push_frame_value(value3)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     } else {
         if value2.is_category_1() {
-            let value3 = stack.pop()?;
-            stack.push(value1.clone())?;
-            stack.push(value3)?;
+            let value3 = stack.pop_frame_value()?;
+            stack.push_frame_value(value1)?;
+            stack.push_frame_value(value3)?;
         } else {
-            stack.push(value1.clone())?;
+            stack.push_frame_value(value1)?;
         }
-        stack.push(value2)?;
-        stack.push(value1)?;
+        stack.push_frame_value(value2)?;
+        stack.push_frame_value(value1)?;
     }
     Ok(())
 }
@@ -150,10 +150,10 @@ pub(crate) fn swap(stack: &mut OperandStack) -> Result<()> {
     // Swapping category 2 values (Double and Long) is not supported by the JVM specification and
     // there is no mention of what should happen in this case. We will just swap the values and
     // ignore the fact that category 2 values could be swapped here.
-    let value1 = stack.pop()?;
-    let value2 = stack.pop()?;
-    stack.push(value1)?;
-    stack.push(value2)?;
+    let value1 = stack.pop_frame_value()?;
+    let value2 = stack.pop_frame_value()?;
+    stack.push_frame_value(value1)?;
+    stack.push_frame_value(value2)?;
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 
 use crate::collector::{GarbageCollector, Trace};
 use crate::gc::Gc;
+use crate::handles::GlobalRootSlot;
 use crate::header::{ObjectHeader, rust_type_matches};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -202,4 +203,101 @@ unsafe impl<T: Trace> Trace for GcWeak<T> {
     }
 
     fn trace(&self, _collector: &GarbageCollector) {}
+}
+
+/// Host-side conditional weak edge pointing directly to a flat Immix [`ObjectHeader`].
+///
+/// Cleared automatically during GC reference processing when the target becomes unreachable.
+#[derive(Clone, Debug)]
+pub struct FlatWeak {
+    collector: Weak<GarbageCollector>,
+    slot: Arc<WeakSlot>,
+}
+
+// SAFETY: `WeakSlot` synchronization ensures safe cross-thread reference inspection/upgrade.
+unsafe impl Send for FlatWeak {}
+// SAFETY: shared `FlatWeak` only performs atomic/synchronized slot operations.
+unsafe impl Sync for FlatWeak {}
+
+impl FlatWeak {
+    /// Creates a new weak edge targeting `target_header` in `collector`.
+    ///
+    /// # Safety
+    /// `target_header` must be null or point to a currently live flat Immix object belonging to `collector`.
+    #[must_use]
+    pub unsafe fn new(
+        collector: Weak<GarbageCollector>,
+        target_header: *mut ObjectHeader,
+        kind: ReferenceKind,
+    ) -> Self {
+        let gc = collector.upgrade();
+        // SAFETY: caller guarantees `target_header` is null or live.
+        let target_old = !target_header.is_null() && unsafe { (&*target_header).is_old() };
+        let slot = Arc::new(WeakSlot {
+            target: AtomicPtr::new(target_header),
+            owner: AtomicPtr::new(std::ptr::null_mut()),
+            kind,
+            cleared: AtomicBool::new(target_header.is_null()),
+            enqueued: AtomicBool::new(false),
+            target_old: AtomicBool::new(target_old),
+        });
+        if let Some(gc) = &gc {
+            gc.register_weak_slot(&slot);
+        }
+        Self { collector, slot }
+    }
+
+    /// Returns true if this weak reference still points to `target_header`.
+    #[must_use]
+    pub fn refers_to(&self, target_header: *mut ObjectHeader) -> bool {
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return false;
+        }
+        let current = self.slot.target.load(Ordering::Acquire);
+        !current.is_null() && current == target_header
+    }
+
+    /// Returns true if this weak reference has been cleared.
+    #[must_use]
+    pub fn is_cleared(&self) -> bool {
+        self.slot.cleared.load(Ordering::Acquire)
+            || self.slot.target.load(Ordering::Acquire).is_null()
+    }
+
+    /// Upgrades to a rooted `(Arc<GarbageCollector>, *mut ObjectHeader, GlobalRootSlot)` if live,
+    /// firing the SATB resurrection barrier under `reference_lock`.
+    #[must_use]
+    pub fn upgrade_rooted(
+        &self,
+    ) -> Option<(Arc<GarbageCollector>, *mut ObjectHeader, GlobalRootSlot)> {
+        let gc = self.collector.upgrade()?;
+        let guard = gc.reference_processing_lock();
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return None;
+        }
+        let header = self.slot.target.load(Ordering::Acquire);
+        if header.is_null() {
+            return None;
+        }
+        gc.shade_for_resurrection(header);
+        let root_slot = gc.root_flat_header(header);
+        drop(guard);
+        Some((gc, header, root_slot))
+    }
+
+    /// Permanently clears this weak reference.
+    pub fn clear(&self) {
+        if let Some(gc) = self.collector.upgrade() {
+            let _guard = gc.reference_processing_lock();
+            self.slot.cleared.store(true, Ordering::Release);
+            self.slot
+                .target
+                .store(std::ptr::null_mut(), Ordering::Release);
+        } else {
+            self.slot.cleared.store(true, Ordering::Release);
+            self.slot
+                .target
+                .store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
 }

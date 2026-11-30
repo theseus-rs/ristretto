@@ -588,7 +588,7 @@ mod tests {
             .expect("value");
         let (class, elements) = value.as_class_vec_ref().expect("array");
         assert_eq!("[Ljava/lang/String;", class.name());
-        assert!(elements.is_empty());
+        assert_eq!(elements, [] as [Value; 0]);
     }
 
     #[tokio::test]

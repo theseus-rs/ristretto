@@ -2,7 +2,7 @@ use super::sctpnet::{build_socket_address, duplicate_socket, socket_info};
 use crate::java::io::socketfiledescriptor::set_fd;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::handles::{SocketHandle, SocketType};
@@ -103,17 +103,17 @@ pub async fn accept0<T: Thread + 'static>(
 
     let address = build_socket_address(&thread, bytes, port, scope_id).await?;
     let mut guard = addresses.as_reference_mut()?;
-    let Reference::Array(array) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Array(array) = &mut *guard else {
         return Err(InternalError(
             "accept0 expected InetSocketAddress[]".to_string(),
         ));
     };
-    let Some(first) = array.elements.first_mut() else {
+    if array.is_empty() {
         return Err(InternalError(
             "accept0 requires a one-element address array".to_string(),
         ));
-    };
-    *first = address;
+    }
+    array.set(0, address)?;
     Ok(Some(Value::Int(1)))
 }
 

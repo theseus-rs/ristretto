@@ -252,7 +252,7 @@ async fn interpret_name<T: Thread + 'static>(
 fn get_object_array_elements(value: &Value) -> Result<Vec<Value>> {
     let ref_guard = value.as_reference()?;
     let (_, elements) = ref_guard.as_class_vec_ref()?;
-    Ok(elements.to_vec())
+    Ok(elements)
 }
 
 /// Resolve a `LambdaForm` argument; if it's a `Name`, look up its value

@@ -3,8 +3,10 @@ use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instructio
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, ConstantPool, JAVA_5, Method, MethodAccessFlags,
 };
-use ristretto_classloader::{ClassPath, ClassPathEntry, Memory, Reference, Value};
-use ristretto_gc::{GarbageCollector, GcWeak, ReferenceKind};
+use ristretto_classloader::{
+    ClassPath, ClassPathEntry, GcObject, GcObjectWeak, Memory, Reference, Value,
+};
+use ristretto_gc::{GarbageCollector, ReferenceKind};
 use ristretto_vm::{ConfigurationBuilder, Result, Thread, VM};
 use std::future::Future;
 use std::sync::Arc;
@@ -69,7 +71,7 @@ async fn class_path() -> Result<ClassPath> {
     Ok(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
 }
 
-fn owner(value: &Value) -> Result<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(ristretto_vm::Error::InternalError(
@@ -112,9 +114,9 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
         let class = vm.class("PortableMonitor").await?;
         let method = class.try_get_method("spin", "([I)V")?;
         assert!(!ristretto_jit::Compiler::can_compile(method.definition()));
-        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![0].into())).await?;
+        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![0])).await?;
         let lock = monitor(&vm, &array)?;
-        let weak = GcWeak::new(owner(&array)?, ReferenceKind::Weak, 0);
+        let weak = GcObjectWeak::new(owner(&array)?, ReferenceKind::Weak);
         let parameters = [array];
         let mut execution = Box::pin(thread.execute(&class, &method, &parameters));
         assert!(
@@ -134,8 +136,8 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        let garbage = Value::try_new_object_async(&gc, Reference::IntArray(vec![7].into())).await?;
-        let garbage_weak = GcWeak::new(owner(&garbage)?, ReferenceKind::Weak, 0);
+        let garbage = Value::try_new_object_async(&gc, Reference::IntArray(vec![7])).await?;
+        let garbage_weak = GcObjectWeak::new(owner(&garbage)?, ReferenceKind::Weak);
         drop(garbage);
         gc.collect_full()?;
         gc.collect_full()?;
@@ -160,7 +162,7 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
         gc.collect_full()?;
         assert!(weak.upgrade().is_none());
 
-        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![1].into())).await?;
+        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![1])).await?;
         let lock = monitor(&vm, &array)?;
         lock.acquire(999).await?;
         let parameters = [array];
@@ -178,7 +180,7 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
         assert!(!lock.is_owned_by(thread.id()));
         assert!(thread.frames()?.is_empty());
 
-        let empty = Value::try_new_object_async(&gc, Reference::IntArray(vec![].into())).await?;
+        let empty = Value::try_new_object_async(&gc, Reference::IntArray(vec![])).await?;
         let lock = monitor(&vm, &empty)?;
         let result = thread.execute(&class, &method, &[empty]).await;
         assert!(

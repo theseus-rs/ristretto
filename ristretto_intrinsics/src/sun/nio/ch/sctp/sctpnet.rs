@@ -197,7 +197,7 @@ fn inet_address_value(value: &Value) -> Result<InetAddressValue> {
     let address_value = holder.value("ipaddress")?;
     let scope_id = holder.value("scope_id")?.as_i32()?;
     let address_guard = address_value.as_reference()?;
-    let Reference::ByteArray(bytes) = &*address_guard else {
+    let ristretto_classloader::FlatReference::ByteArray(bytes) = &*address_guard else {
         return Err(InternalError(
             "Inet6Address.ipaddress is not byte[]".to_string(),
         ));
@@ -594,19 +594,17 @@ pub async fn bindx<T: Thread + 'static>(
         let info = socket_info(&vm, fd).await?;
         let mut buffer = Vec::with_capacity(address_count.saturating_mul(28));
         let guard = address_array.as_reference()?;
-        let Reference::Array(array) = &*guard else {
+        let ristretto_classloader::FlatReference::Array(array) = &*guard else {
             return Err(InternalError("expected InetAddress[]".to_string()));
         };
         for index in 0..address_count {
-            let address =
-                array
-                    .elements
-                    .get(index)
-                    .ok_or(JavaError::ArrayIndexOutOfBoundsException {
-                        index: i32::try_from(index).unwrap_or(i32::MAX),
-                        length: array.elements.len(),
-                    })?;
-            let address = inet_address_value(address)?;
+            let address = array
+                .get(index)
+                .ok_or(JavaError::ArrayIndexOutOfBoundsException {
+                    index: i32::try_from(index).unwrap_or(i32::MAX),
+                    length: array.len(),
+                })?;
+            let address = inet_address_value(&address)?;
             let (sockaddr, length) = make_sockaddr(address, port, prefer_ipv6 && info.is_ipv6);
             buffer.extend_from_slice(sockaddr_bytes(&sockaddr, length)?);
         }
@@ -806,11 +804,11 @@ pub async fn get_init_msg_option_0<T: Thread + 'static>(
             ));
         }
         let mut guard = output.as_reference_mut()?;
-        let Reference::IntArray(values) = &mut *guard else {
+        let ristretto_classloader::FlatReferenceMut::IntArray(values) = &mut *guard else {
             return Err(InternalError("expected int[]".to_string()));
         };
         let output_length = values.len();
-        let [inbound, outbound, ..] = values.as_mut() else {
+        let [inbound, outbound, ..] = values else {
             return Err(JavaError::ArrayIndexOutOfBoundsException {
                 index: 1,
                 length: output_length,

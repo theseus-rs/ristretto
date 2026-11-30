@@ -1,13 +1,14 @@
 use crate::Error::{InternalError, InvalidStackValue};
 use crate::JavaError::{NegativeArraySizeException, NullPointerException};
 use crate::Result;
+use crate::flat_fast;
 use crate::frame::ExecutionResult::Continue;
 use crate::frame::{ExecutionResult, Frame};
 use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use ristretto_classfile::BaseType;
 use ristretto_classfile::attributes::ArrayType;
-use ristretto_classloader::{Class, Reference, ReferenceWriteGuardExt, Value};
+use ristretto_classloader::{Class, GcObject, Value};
 use ristretto_types::array::{
     ArrayNodeBudget, allocate_null_reference_array_in_async, allocate_primitive_array_in_async,
 };
@@ -65,9 +66,16 @@ pub(crate) async fn anewarray(
     }
     let count = usize::try_from(count)?;
     let vm = thread.vm()?;
-    let reference =
-        allocate_null_reference_array_in_async(vm.garbage_collector(), class, count).await?;
-    let array = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
+    let gc = vm.garbage_collector();
+    if let Ok(entries) = frame.alloc_refs()
+        && let Some(entry) = entries.get(index)
+        && entry.ref_array.get().is_none()
+        && let Ok(type_id) = class.gc_type_id(gc)
+    {
+        let _ = entry.ref_array.set((type_id, class.clone()));
+    }
+    let reference = allocate_null_reference_array_in_async(gc, class, count).await?;
+    let array = Value::try_new_object_async(gc, reference).await?;
     stack.push(array)?;
     Ok(Continue)
 }
@@ -75,25 +83,20 @@ pub(crate) async fn anewarray(
 /// See: <https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.arraylength>
 #[inline]
 pub(crate) fn arraylength(stack: &mut OperandStack) -> Result<()> {
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
+        return Err(NullPointerException(None).into());
+    }
+    let Some(gc) = stack.collector() else {
         return Err(NullPointerException(None).into());
     };
-    let guard = reference.read();
-    let length = match &*guard {
-        Reference::BooleanArray(array) | Reference::ByteArray(array) => array.len(),
-        Reference::CharArray(array) => array.len(),
-        Reference::FloatArray(array) => array.len(),
-        Reference::DoubleArray(array) => array.len(),
-        Reference::ShortArray(array) => array.len(),
-        Reference::IntArray(array) => array.len(),
-        Reference::LongArray(array) => array.len(),
-        Reference::Array(object_array) => object_array.elements.len(),
-        object @ Reference::Object(_) => {
-            return Err(InvalidStackValue {
-                expected: "array".to_string(),
-                actual: object.to_string(),
-            });
-        }
+    let Some(length) = flat_fast::array_length(gc, href) else {
+        let actual = GcObject::from_heap_ref_rooted(gc, href)
+            .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+        return Err(InvalidStackValue {
+            expected: "array".to_string(),
+            actual,
+        });
     };
     stack.push_int(i32::try_from(length)?)?;
     Ok(())
@@ -219,6 +222,7 @@ mod tests {
     use crate::frame::ExecutionResult::Continue;
     use crate::java_object::JavaObject;
     use ristretto_classfile::attributes::ArrayType;
+    use ristretto_classloader::{FlatReference, Reference};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -291,7 +295,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Boolean).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::BooleanArray(_)));
+        assert!(matches!(*reference, FlatReference::BooleanArray(_)));
         Ok(())
     }
 
@@ -303,7 +307,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Byte).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::ByteArray(_)));
+        assert!(matches!(*reference, FlatReference::ByteArray(_)));
         Ok(())
     }
 
@@ -315,7 +319,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Char).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::CharArray(_)));
+        assert!(matches!(*reference, FlatReference::CharArray(_)));
         Ok(())
     }
 
@@ -327,7 +331,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Double).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::DoubleArray(_)));
+        assert!(matches!(*reference, FlatReference::DoubleArray(_)));
         Ok(())
     }
 
@@ -339,7 +343,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Float).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::FloatArray(_)));
+        assert!(matches!(*reference, FlatReference::FloatArray(_)));
         Ok(())
     }
 
@@ -351,7 +355,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Int).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::IntArray(_)));
+        assert!(matches!(*reference, FlatReference::IntArray(_)));
         Ok(())
     }
 
@@ -363,7 +367,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Long).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::LongArray(_)));
+        assert!(matches!(*reference, FlatReference::LongArray(_)));
         Ok(())
     }
 
@@ -375,7 +379,7 @@ mod tests {
         newarray(&frame, stack, &ArrayType::Short).await?;
         let object = stack.pop()?;
         let reference = object.as_reference()?;
-        assert!(matches!(*reference, Reference::ShortArray(_)));
+        assert!(matches!(*reference, FlatReference::ShortArray(_)));
         Ok(())
     }
 
@@ -397,7 +401,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_anewarray_large_null_array_preserves_its_last_store() -> Result<()> {
-        use ristretto_gc::{GcWeak, ReferenceKind};
         let (vm, _thread, mut frame) = crate::test::frame().await?;
         let index = Arc::get_mut(frame.class_mut())
             .expect("class")
@@ -418,7 +421,7 @@ mod tests {
         let Value::Object(Some(handle)) = &child else {
             return Err(InternalError("missing allocated child".to_owned()));
         };
-        let witness = GcWeak::new(handle, ReferenceKind::Weak, 0);
+        let witness = handle.downgrade();
         array
             .as_reference_mut()?
             .set_array_element(4096, child)

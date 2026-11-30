@@ -39,6 +39,7 @@ fn register_node_type(gc: &GarbageCollector) -> u32 {
         reference_kind: None,
         referent_offset: 0,
         klass_token: 0x1001,
+        klass_owner: None,
     })
 }
 
@@ -50,6 +51,7 @@ fn register_byte_array_type(gc: &GarbageCollector) -> u32 {
         reference_kind: None,
         referent_offset: 0,
         klass_token: 0x1002,
+        klass_owner: None,
     })
 }
 
@@ -61,6 +63,7 @@ fn register_ref_array_type(gc: &GarbageCollector) -> u32 {
         reference_kind: None,
         referent_offset: 0,
         klass_token: 0x1003,
+        klass_owner: None,
     })
 }
 

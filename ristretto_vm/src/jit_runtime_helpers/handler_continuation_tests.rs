@@ -3,6 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::install_experimental;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, MaxStack};
 use ristretto_classfile::{FieldAccessFlags, FieldType, MethodAccessFlags};
+use ristretto_classloader::Reference;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -90,10 +91,10 @@ fn handler_roots(context: &RuntimeContext) -> Result<(WeakReference, WeakReferen
     let mut array = None;
     let mut exception = None;
     for owner in roots.values() {
-        let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
-        match &*owner.read() {
-            Reference::IntArray(_) => array = Some(weak),
-            Reference::Object(object) => {
+        let weak = owner.downgrade();
+        match owner.as_reference()? {
+            FlatReference::IntArray(_) => array = Some(weak),
+            FlatReference::Object(object) => {
                 assert_eq!(object.class().name(), "java/lang/NullPointerException");
                 exception = Some(weak);
             }
@@ -315,11 +316,7 @@ fn weak(value: &Value) -> Result<WeakReference> {
     let Value::Object(Some(owner)) = value else {
         return Err(InternalError("missing reference".to_owned()));
     };
-    Ok(ristretto_gc::GcWeak::new(
-        owner,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    ))
+    Ok(owner.downgrade())
 }
 
 #[expect(
@@ -397,7 +394,7 @@ async fn handler_call(
         .join()
         .map_err(|_| InternalError("handler call migration panicked".to_owned()))?;
     }
-    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99].into())).await?;
+    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99])).await?;
     let unrelated_weak = weak(&unrelated)?;
     drop(unrelated);
     collect_twice(gc)?;

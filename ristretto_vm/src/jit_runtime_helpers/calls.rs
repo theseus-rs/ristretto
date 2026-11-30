@@ -280,7 +280,7 @@ pub(super) fn encode_result(
             Some(Value::Int(value)),
         ) => i64::from(value),
         (Some(FieldType::Object(_) | FieldType::Array(_)), Some(Value::Object(Some(owner)))) => {
-            ctx.retain_helper_result(&owner)?
+            ctx.retain_owned_helper_result(owner)?
         }
         (kind, result) => {
             return Err(InternalError(format!(

@@ -3,6 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::{class_from_methods, install_experimental, method, register};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::Instruction;
+use ristretto_classloader::{Object, Reference};
 
 async fn fixture(thread: &Thread) -> Result<Arc<Class>> {
     let mut pool = ConstantPool::new();
@@ -59,7 +60,7 @@ use std::num::NonZeroU32;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing type-check reference".to_owned())),
@@ -145,12 +146,11 @@ async fn suspended_resolution(
     let function = install_experimental(vm, &class, "run", descriptor)?;
     let gc = vm.garbage_collector();
     let context = RuntimeContext::new(gc, vm, thread, &class)?;
-    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
+    let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
     let handle = owner(&value)?.as_handle_i64();
-    let weak = ristretto_gc::GcWeak::new(owner(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
-    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-    let garbage_weak =
-        ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner(&value)?.downgrade();
+    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+    let garbage_weak = owner(&garbage)?.downgrade();
     drop(garbage);
     let mut activation = function.activation(&[ristretto_jit::Value::Ptr(handle)])?;
     let ExecutionStep::TypeCheck(request) =
@@ -403,8 +403,8 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
     let object = thread.class("java/lang/Object").await?;
     let mut values = vec![Value::Object(None)];
     for reference in [
-        Reference::IntArray(vec![77].into()),
-        Reference::LongArray(vec![78].into()),
+        Reference::IntArray(vec![77]),
+        Reference::LongArray(vec![78]),
         Reference::Object(Object::new_in_async(gc, object).await?),
         Reference::Object(Object::new_in_async(gc, target.clone()).await?),
     ] {
@@ -417,7 +417,7 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
                 gc,
                 Reference::Array(ristretto_classloader::ObjectArray {
                     class: array,
-                    elements: vec![Value::Object(None)].into(),
+                    elements: vec![Value::Object(None)],
                 }),
             )
             .await?,

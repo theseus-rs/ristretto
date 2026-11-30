@@ -25,7 +25,7 @@ pub async fn get_host_by_addr<T: Thread + 'static>(
         .into());
     };
     let address = {
-        let guard = array_ref.read();
+        let guard = array_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         if let Some(addr) = ipv4_from_java_bytes(bytes) {
             IpAddr::V4(addr)
@@ -72,7 +72,7 @@ pub async fn is_reachable_0<T: Thread + 'static>(
         return Ok(Some(Value::Int(0)));
     };
     let address = {
-        let guard = addr_ref.read();
+        let guard = addr_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         if let Some(address) = ipv4_from_java_bytes(bytes) {
             InetAddressValue::V4(address)
@@ -83,7 +83,7 @@ pub async fn is_reachable_0<T: Thread + 'static>(
         }
     };
     let source = if let Some(source) = if_ref {
-        let source = source.read();
+        let source = source.as_reference()?;
         let bytes = source.as_byte_vec_ref()?;
         if let Some(address) = ipv4_from_java_bytes(bytes) {
             Some(InetAddressValue::V4(address))
@@ -171,10 +171,7 @@ mod tests {
     use super::*;
 
     fn byte_array<V: VM + ?Sized>(vm: &V, bytes: &[i8]) -> Value {
-        Value::new_object(
-            vm.garbage_collector(),
-            Reference::ByteArray(bytes.to_vec().into()),
-        )
+        Value::new_object(vm.garbage_collector(), Reference::ByteArray(bytes.to_vec()))
     }
 
     #[tokio::test]

@@ -4,10 +4,10 @@ use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::Any;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-#[cfg(not(target_family = "wasm"))]
-use ristretto_classloader::Reference;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_classloader::Value;
+#[cfg(not(target_family = "wasm"))]
+use ristretto_classloader::{FlatReference, FlatReferenceMut, GcObject};
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_macros::intrinsic_method;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
@@ -84,8 +84,8 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 
         // Set environment variables from envBlock (null-separated KEY=VALUE pairs)
         if let Some(env_ref) = &env_block_ref {
-            let env_guard = env_ref.read();
-            if let Reference::ByteArray(env_bytes) = &*env_guard
+            let env_guard = env_ref.as_reference()?;
+            if let FlatReference::ByteArray(env_bytes) = env_guard
                 && !env_bytes.is_empty()
             {
                 command.env_clear();
@@ -100,8 +100,8 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 
         // Set working directory
         if let Some(dir_r) = &dir_ref {
-            let dir_guard = dir_r.read();
-            if let Reference::ByteArray(dir_bytes) = &*dir_guard
+            let dir_guard = dir_r.as_reference()?;
+            if let FlatReference::ByteArray(dir_bytes) = dir_guard
                 && !dir_bytes.is_empty()
             {
                 let dir_str = bytes_to_string(dir_bytes);
@@ -148,7 +148,7 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 #[cfg(all(unix, not(target_family = "wasm")))]
 async fn register_child_pipes<T: Thread + 'static>(
     thread: &Arc<T>,
-    fds_ref: Option<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>>,
+    fds_ref: Option<&GcObject>,
     child: &mut tokio::process::Child,
 ) -> Result<()> {
     use std::os::fd::{AsFd, AsRawFd};
@@ -178,10 +178,10 @@ async fn register_child_pipes<T: Thread + 'static>(
         pipe_data.push((2usize, owned_fd));
     }
 
-    // Store fd numbers in the Java fds array (under parking_lot lock, no await)
+    // Store fd numbers in the Java fds array (no await)
     if let Some(fds_r) = fds_ref {
-        let mut fds_guard = fds_r.write();
-        if let Reference::IntArray(fds) = &mut *fds_guard {
+        let mut fds_guard = fds_r.as_reference_mut()?;
+        if let FlatReferenceMut::IntArray(fds) = &mut fds_guard {
             for (idx, owned_fd) in &pipe_data {
                 if let Some(slot) = fds.get_mut(*idx) {
                     *slot = owned_fd.as_raw_fd();
@@ -207,12 +207,12 @@ async fn register_child_pipes<T: Thread + 'static>(
 #[expect(clippy::unused_async)]
 async fn register_child_pipes<T: Thread + 'static>(
     _thread: &Arc<T>,
-    fds_ref: Option<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>>,
+    fds_ref: Option<&GcObject>,
     _child: &mut tokio::process::Child,
 ) -> Result<()> {
     if let Some(fds_r) = fds_ref {
-        let mut fds_guard = fds_r.write();
-        if let Reference::IntArray(fds) = &mut *fds_guard {
+        let mut fds_guard = fds_r.as_reference_mut()?;
+        if let FlatReferenceMut::IntArray(fds) = &mut fds_guard {
             if let Some(slot) = fds.first_mut() {
                 *slot = -1;
             }
@@ -229,14 +229,11 @@ async fn register_child_pipes<T: Thread + 'static>(
 
 /// Extract a null-terminated string from an optional byte array reference.
 #[cfg(not(target_family = "wasm"))]
-fn extract_null_terminated_string(
-    reference: Option<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>>,
-) -> String {
+fn extract_null_terminated_string(reference: Option<&GcObject>) -> String {
     let Some(r) = reference else {
         return String::new();
     };
-    let guard = r.read();
-    let Reference::ByteArray(bytes) = &*guard else {
+    let Ok(FlatReference::ByteArray(bytes)) = r.as_reference() else {
         return String::new();
     };
     bytes_to_string_null_terminated(bytes)
@@ -244,14 +241,11 @@ fn extract_null_terminated_string(
 
 /// Extract null-separated strings from an optional byte array reference.
 #[cfg(not(target_family = "wasm"))]
-fn extract_null_separated_strings(
-    reference: Option<&ristretto_gc::Gc<ristretto_gc::sync::RwLock<Reference>>>,
-) -> Vec<String> {
+fn extract_null_separated_strings(reference: Option<&GcObject>) -> Vec<String> {
     let Some(r) = reference else {
         return Vec::new();
     };
-    let guard = r.read();
-    let Reference::ByteArray(bytes) = &*guard else {
+    let Ok(FlatReference::ByteArray(bytes)) = r.as_reference() else {
         return Vec::new();
     };
     split_null_terminated(bytes)
@@ -392,8 +386,8 @@ pub fn create<T: Thread + 'static>(
 
     // Set stdHandles to -1 (null streams)
     if let Some(ref handles_gc) = std_handles_ref {
-        let mut guard = handles_gc.write();
-        if let Reference::LongArray(handles) = &mut *guard {
+        let mut guard = handles_gc.as_reference_mut()?;
+        if let FlatReferenceMut::LongArray(handles) = &mut guard {
             for slot in handles.iter_mut().take(3) {
                 *slot = -1;
             }
@@ -584,6 +578,7 @@ pub use wait_for_timeout_interruptibly as wait_for_timeout_interruptibly_windows
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
     use ristretto_gc::GarbageCollector;
 
     /// Returns the platform-appropriate command for echoing text.
@@ -861,8 +856,9 @@ mod tests {
         let gc = GarbageCollector::new();
         #[expect(clippy::cast_possible_wrap)]
         let bytes: Vec<i8> = b"test\0".iter().map(|&b| b as i8).collect();
-        let gc_ref =
-            ristretto_gc::Gc::new(&gc, ristretto_gc::sync::RwLock::new(Reference::from(bytes)));
+        let Value::Object(Some(gc_ref)) = Value::new_object(&gc, Reference::from(bytes)) else {
+            panic!("expected byte array object");
+        };
         let result = extract_null_terminated_string(Some(&gc_ref));
         assert_eq!(result, "test");
     }
@@ -878,8 +874,9 @@ mod tests {
         let gc = GarbageCollector::new();
         #[expect(clippy::cast_possible_wrap)]
         let bytes: Vec<i8> = b"one\0two\0".iter().map(|&b| b as i8).collect();
-        let gc_ref =
-            ristretto_gc::Gc::new(&gc, ristretto_gc::sync::RwLock::new(Reference::from(bytes)));
+        let Value::Object(Some(gc_ref)) = Value::new_object(&gc, Reference::from(bytes)) else {
+            panic!("expected byte array object");
+        };
         let result = extract_null_separated_strings(Some(&gc_ref));
         assert_eq!(result, vec!["one", "two"]);
     }
@@ -887,10 +884,10 @@ mod tests {
     #[test]
     fn test_extract_null_terminated_string_non_byte_array() {
         let gc = GarbageCollector::new();
-        let gc_ref = ristretto_gc::Gc::new(
-            &gc,
-            ristretto_gc::sync::RwLock::new(Reference::from(vec![1i32, 2, 3])),
-        );
+        let Value::Object(Some(gc_ref)) = Value::new_object(&gc, Reference::from(vec![1i32, 2, 3]))
+        else {
+            panic!("expected int array object");
+        };
         let result = extract_null_terminated_string(Some(&gc_ref));
         assert_eq!(result, "");
     }
@@ -898,10 +895,10 @@ mod tests {
     #[test]
     fn test_extract_null_separated_strings_non_byte_array() {
         let gc = GarbageCollector::new();
-        let gc_ref = ristretto_gc::Gc::new(
-            &gc,
-            ristretto_gc::sync::RwLock::new(Reference::from(vec![1i32, 2, 3])),
-        );
+        let Value::Object(Some(gc_ref)) = Value::new_object(&gc, Reference::from(vec![1i32, 2, 3]))
+        else {
+            panic!("expected int array object");
+        };
         let result = extract_null_separated_strings(Some(&gc_ref));
         assert_eq!(result, [] as [String; 0]);
     }

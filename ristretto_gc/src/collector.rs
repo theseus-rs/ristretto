@@ -37,12 +37,14 @@ use crate::handles::{GlobalRootSlot, GlobalRoots, RootStatistics};
 use crate::handshake::{HandshakeCoordinator, MutatorSlot};
 use crate::header::{
     EXTERNAL_LOS_BIT, FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT,
-    LOS_BIT, ObjectHeader, RUST_KIND_BIT, TypeDescriptor, TypeTable, align_granule,
-    rust_type_descriptor, rust_type_id, rust_type_matches,
+    IS_REFERENCE_BIT, LOS_BIT, ObjectHeader, RUST_KIND_BIT, TypeDescriptor, TypeTable,
+    align_granule, rust_type_descriptor, rust_type_id, rust_type_matches,
 };
 use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
-use crate::tlab::{ExecutionContext, Tlab, current_thread_slot, with_current_tlab};
+use crate::tlab::{
+    ExecutionContext, Tlab, current_thread_slot, try_with_current_tlab, with_current_tlab,
+};
 use crate::weak::{ReferenceKind, WeakSlot};
 use portable_atomic::AtomicU64;
 use std::cell::Cell;
@@ -434,6 +436,13 @@ impl Drop for MarkBarrier<'_> {
     }
 }
 
+/// Header retained in the flat-reference registry until sweeping removes it.
+#[derive(Clone, Copy)]
+struct FlatReferencePtr(*mut ObjectHeader);
+
+// SAFETY: the registry is mutex-protected and entries are removed before reclamation.
+unsafe impl Send for FlatReferencePtr {}
+
 /// Send-safe wrapper for the cold `handle_index` map.
 #[derive(Clone, Copy)]
 struct HandlePtr(*mut ObjectHeader);
@@ -528,6 +537,12 @@ pub struct GarbageCollector {
     /// Weak/Soft/Final/Phantom reference registry and lock synchronizing `upgrade()` vs clearing.
     reference_lock: Mutex<()>,
     weak_slots: Mutex<Vec<Weak<WeakSlot>>>,
+    /// Live flat `java.lang.ref.Reference` subclass instances (zero overhead for non-Reference classes).
+    flat_refs: Mutex<Vec<FlatReferencePtr>>,
+    /// Cold flag indicating at least one flat slot currently holds a foreign-collector owner.
+    has_foreign_slots: AtomicBool,
+    /// Cold side table retaining foreign-collector owners stored in flat slots (`(owner, offset)`).
+    foreign_slots: Mutex<HashMap<(usize, usize), Arc<dyn std::any::Any + Send + Sync>>>,
     /// Pending cleared/finalizable reference owners kept strongly rooted until popped.
     pending_refs: Mutex<VecDeque<PendingReference>>,
     /// Async wakers waiting in `wait_for_pending_references`.
@@ -627,6 +642,9 @@ impl GarbageCollector {
             fallback: Mutex::new(None),
             reference_lock: Mutex::new(()),
             weak_slots: Mutex::new(Vec::new()),
+            flat_refs: Mutex::new(Vec::new()),
+            has_foreign_slots: AtomicBool::new(false),
+            foreign_slots: Mutex::new(HashMap::new()),
             pending_refs: Mutex::new(VecDeque::new()),
             pending_wakers: Mutex::new(Vec::new()),
             handle_index: RwLock::new(HashMap::new()),
@@ -660,6 +678,16 @@ impl GarbageCollector {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Returns a strong `Arc<Self>` handle to this collector.
+    #[inline]
+    #[must_use]
+    pub fn self_arc(&self) -> Option<Arc<Self>> {
+        self.self_weak
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
     }
 
     /// Returns the underlying Immix [`Arena`].
@@ -914,6 +942,449 @@ impl GarbageCollector {
             unsafe { self.arena.mark_card_for_addr(owner.0, slot_addr) };
         }
         self.satb_record_if_active(old_ref.0);
+    }
+
+    /// Marks the generational card range covering `[owner + start_offset .. owner + end_offset)`.
+    ///
+    /// # Safety
+    /// `owner` must point to a valid live object in this collector.
+    #[inline]
+    pub unsafe fn write_barrier_range(
+        &self,
+        owner: *mut ObjectHeader,
+        start_offset: usize,
+        end_offset: usize,
+    ) {
+        // SAFETY: caller guarantees `owner` is a live object in this arena.
+        unsafe {
+            self.arena
+                .mark_card_range_for_addr(owner, start_offset, end_offset);
+        }
+    }
+
+    /// Returns true if SATB concurrent marking is currently active.
+    #[inline]
+    #[must_use]
+    pub fn satb_is_active(&self) -> bool {
+        self.satb_active.load(Ordering::Acquire) != 0
+    }
+
+    /// Allocates a flat zero-initialized JVM object or array and returns its header pointer
+    /// together with an owning [`GlobalRootSlot`].
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap budget or arena storage is exhausted.
+    pub fn alloc_flat_zeroed_rooted(
+        &self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+        self.alloc_flat_raw(total_size, type_id, aux, extra_flags, true, true)
+    }
+
+    /// Asynchronously allocates a flat zero-initialized JVM object or array, awaiting
+    /// collection recovery instead of running synchronous recovery cycles inline.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap budget or arena storage remains exhausted.
+    pub async fn alloc_flat_zeroed_rooted_async(
+        &self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        match self.alloc_flat_raw(aligned, type_id, aux, extra_flags, false, true) {
+            Ok(pair) => return Ok(pair),
+            Err(Error::OutOfMemory) => {}
+            Err(err) => return Err(err),
+        }
+        self.make_room_async(aligned).await?;
+        self.alloc_flat_raw(aligned, type_id, aux, extra_flags, false, true)
+    }
+
+    /// Ultra-fast synchronous TLAB bump allocation for the interpreter/JIT hot path.
+    /// Never triggers TLAB refill, safepoints, or blocking recovery; returns `None` on
+    /// slow path (TLAB full, budget hit, or LOS > 16 KiB).
+    #[inline]
+    pub fn try_alloc_flat_fast_unrooted(
+        &self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Option<HeapRef> {
+        if (extra_flags & IS_REFERENCE_BIT) != 0 {
+            return None;
+        }
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        if aligned > MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        if self.try_reserve_managed_bytes_once(aligned).is_err() {
+            return None;
+        }
+        let alloc = try_with_current_tlab(self, |tlab, slot| {
+            if slot.safepoint_flag.load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            let raw = tlab.alloc_fast_uncounted(aligned)?;
+            // SAFETY: `raw` is a fresh 16-byte-aligned region of `aligned` bytes inside `tlab.block`.
+            unsafe {
+                if aligned > HEADER_SIZE {
+                    std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
+                }
+                let header = raw.cast::<ObjectHeader>();
+                (*header).init(tlab.alloc_mark_word | extra_flags, type_id, aux);
+                if !tlab.block.is_null() {
+                    let blk = &*tlab.block;
+                    let offset = (raw as usize) & BLOCK_MASK;
+                    blk.set_object_start(offset);
+                    blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
+                    blk.object_count.fetch_add(1, Ordering::Relaxed);
+                }
+                self.live_objects.fetch_add(1, Ordering::Relaxed);
+                Some(HeapRef(header))
+            }
+        })
+        .flatten();
+        if alloc.is_none() {
+            self.release_managed_bytes(aligned);
+        }
+        alloc
+    }
+
+    /// Asynchronously clones a flat JVM object or array directly into Immix storage,
+    /// preserving exact payload contents while issuing a fresh unlocked header.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap budget or arena storage is exhausted.
+    ///
+    /// # Safety
+    /// `src` must point to a valid, rooted flat JVM `ObjectHeader` belonging to this collector.
+    pub async unsafe fn alloc_flat_clone_rooted_async(
+        &self,
+        src: HeapRef,
+    ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+        // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
+        let (type_id, aux, is_ref, total_size, has_refs) = unsafe {
+            let hdr = &*src.0;
+            let desc = self.types.get(hdr.type_id).ok_or(Error::OutOfMemory)?;
+            let total = desc.total_alloc_size(hdr.aux);
+            let refs = match desc.kind {
+                FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
+                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::PrimitiveArray { .. } => false,
+            };
+            (hdr.type_id, hdr.aux, hdr.is_reference_object(), total, refs)
+        };
+        let extra_flags = if is_ref { IS_REFERENCE_BIT } else { 0 };
+        let (dst, slot) = self
+            .alloc_flat_zeroed_rooted_async(total_size, type_id, aux, extra_flags)
+            .await?;
+        let payload_len = total_size.saturating_sub(HEADER_SIZE);
+        if payload_len > 0 {
+            // SAFETY: both `src` and `dst` are rooted live flat allocations of `total_size` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ObjectHeader::payload_ptr(src.0),
+                    ObjectHeader::payload_ptr(dst),
+                    payload_len,
+                );
+            }
+        }
+        if has_refs && self.satb_active.load(Ordering::Acquire) != 0 {
+            self.enqueue_mark_root(dst);
+        }
+        Ok((dst, slot))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic flat JVM allocation and publication across TLAB and LOS paths"
+    )]
+    fn alloc_flat_raw(
+        &self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+        allow_recovery: bool,
+        register_root: bool,
+    ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        if allow_recovery {
+            self.reserve_managed_bytes(aligned)?;
+        } else {
+            self.try_reserve_managed_bytes_once(aligned)?;
+        }
+
+        let publish_flat = |header: *mut ObjectHeader, is_los: bool, is_ext: bool| {
+            let los_flag = if is_los { LOS_BIT } else { 0 };
+            let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
+            let mark_word = self.current_alloc_mark_word() | extra_flags | los_flag | ext_flag;
+            // SAFETY: `header` is a freshly allocated `aligned`-byte region.
+            unsafe {
+                if aligned > HEADER_SIZE {
+                    std::ptr::write_bytes(
+                        header.cast::<u8>().add(HEADER_SIZE),
+                        0,
+                        aligned - HEADER_SIZE,
+                    );
+                }
+                (*header).init(mark_word, type_id, aux);
+            }
+            if !is_los {
+                // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
+                let blk = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+                let offset = (header as usize) & BLOCK_MASK;
+                blk.set_object_start(offset);
+                blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
+                blk.object_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if (extra_flags & IS_REFERENCE_BIT) != 0 {
+                self.register_flat_reference(header);
+            }
+            let root_slot = if register_root {
+                self.insert_global_root(header)
+            } else {
+                GlobalRootSlot::from_usize(0)
+            };
+            self.live_objects.fetch_add(1, Ordering::Relaxed);
+            (header, root_slot)
+        };
+
+        if aligned <= MAX_IMMIX_OBJECT_SIZE {
+            let run_tlab = |tlab: &mut Tlab,
+                            slot: &MutatorSlot,
+                            attach_for_publish: bool|
+             -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+                if tlab.remaining_bytes() < aligned {
+                    if allow_recovery {
+                        tlab.refill(self, slot, aligned, false)?;
+                    } else {
+                        tlab.retire_block(self, slot);
+                        let blk = self.arena.acquire_empty_block()?;
+                        tlab.block = blk;
+                        tlab.recycling = false;
+                        tlab.cursor = BlockHeader::payload_start(blk);
+                        tlab.limit = BlockHeader::payload_end(blk);
+                        slot.active_tlab_block.store(blk, Ordering::Release);
+                    }
+                }
+                let _publish_attach = attach_for_publish.then(|| {
+                    let prev = slot.attach();
+                    DetachSlot(slot, prev)
+                });
+                let raw = tlab
+                    .alloc_fast_uncounted(aligned)
+                    .ok_or(Error::OutOfMemory)?;
+                Ok(publish_flat(raw.cast::<ObjectHeader>(), false, false))
+            };
+
+            let res = if let Some(res) =
+                with_current_tlab(self, |tlab, slot| run_tlab(tlab, slot, false))
+            {
+                res
+            } else {
+                let mut fallback = lock(&self.fallback);
+                match fallback.as_mut() {
+                    Some(fb) => run_tlab(&mut fb.tlab, &fb.slot, true),
+                    None => Err(Error::OutOfMemory),
+                }
+            };
+            match res {
+                Ok(pair) => Ok(pair),
+                Err(err) => {
+                    self.release_managed_bytes(aligned);
+                    Err(err)
+                }
+            }
+        } else {
+            let fallback_attach = if current_thread_slot().is_none() {
+                let slot = lock(&self.fallback).as_ref().map(|fb| fb.slot.clone());
+                slot.map(|s| {
+                    let prev = s.attach();
+                    (s, prev)
+                })
+            } else {
+                None
+            };
+            let _detach_guard = DetachFallback(fallback_attach);
+            let born_cycle = self.current_cycle_id();
+            let (header, is_ext) =
+                match self
+                    .arena
+                    .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.release_managed_bytes(aligned);
+                        return Err(err);
+                    }
+                };
+            Ok(publish_flat(header, true, is_ext))
+        }
+    }
+
+    /// Registers a newly allocated flat `java.lang.ref.Reference` subclass instance.
+    #[inline]
+    pub fn register_flat_reference(&self, header: *mut ObjectHeader) {
+        if !header.is_null() {
+            lock(&self.flat_refs).push(FlatReferencePtr(header));
+        }
+    }
+
+    /// Reads `Reference.referent` at `referent_offset` with SATB resurrection barrier and
+    /// synchronization against concurrent reference clearing (`execute_ref_process`).
+    ///
+    /// # Safety
+    /// `ref_obj` must point to a live flat `java.lang.ref.Reference` object in this collector.
+    #[inline]
+    pub unsafe fn read_referent_barrier(
+        &self,
+        ref_obj: *mut ObjectHeader,
+        referent_offset: usize,
+    ) -> *mut ObjectHeader {
+        // SAFETY: caller guarantees `ref_obj + referent_offset` is a valid aligned pointer field.
+        let slot = unsafe {
+            &*ref_obj
+                .cast::<u8>()
+                .add(referent_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        if self.satb_active.load(Ordering::Acquire) == 0 {
+            return slot.load(Ordering::Acquire);
+        }
+        let _guard = lock(&self.reference_lock);
+        let referent = slot.load(Ordering::Acquire);
+        if !referent.is_null() {
+            self.shade_for_resurrection(referent);
+        }
+        referent
+    }
+
+    /// Tests `Reference.refersTo(candidate)` without resurrecting the referent.
+    ///
+    /// # Safety
+    /// `ref_obj` must point to a live flat `java.lang.ref.Reference` object in this collector.
+    #[inline]
+    pub unsafe fn refers_to_barrier(
+        &self,
+        ref_obj: *mut ObjectHeader,
+        referent_offset: usize,
+        candidate: *mut ObjectHeader,
+    ) -> bool {
+        // SAFETY: caller guarantees `ref_obj + referent_offset` is a valid aligned pointer field.
+        let slot = unsafe {
+            &*ref_obj
+                .cast::<u8>()
+                .add(referent_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        if self.satb_active.load(Ordering::Acquire) == 0 {
+            return slot.load(Ordering::Acquire) == candidate;
+        }
+        let _guard = lock(&self.reference_lock);
+        slot.load(Ordering::Acquire) == candidate
+    }
+
+    /// Writes `Reference.referent` at `referent_offset` (constructor init or `clear0`),
+    /// synchronizing with `execute_ref_process` when concurrent GC is active.
+    ///
+    /// # Safety
+    /// `ref_obj` must point to a live flat `java.lang.ref.Reference` object in this collector.
+    #[inline]
+    pub unsafe fn write_referent_barrier(
+        &self,
+        ref_obj: *mut ObjectHeader,
+        referent_offset: usize,
+        new_val: *mut ObjectHeader,
+    ) {
+        // SAFETY: caller guarantees `ref_obj + referent_offset` is a valid aligned pointer field.
+        let slot = unsafe {
+            &*ref_obj
+                .cast::<u8>()
+                .add(referent_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        if self.satb_active.load(Ordering::Acquire) != 0 {
+            let _guard = lock(&self.reference_lock);
+            slot.store(new_val, Ordering::Release);
+            if !new_val.is_null() {
+                let slot_addr = (ref_obj as usize).saturating_add(referent_offset);
+                // SAFETY: `ref_obj` is a live managed object in this arena.
+                unsafe { self.arena.mark_card_for_addr(ref_obj, slot_addr) };
+            }
+        } else {
+            slot.store(new_val, Ordering::Release);
+            if !new_val.is_null() {
+                let slot_addr = (ref_obj as usize).saturating_add(referent_offset);
+                // SAFETY: `ref_obj` is a live managed object in this arena.
+                unsafe { self.arena.mark_card_for_addr(ref_obj, slot_addr) };
+            }
+        }
+    }
+
+    /// Inserts a global root for a live flat JVM object header.
+    #[inline]
+    #[must_use]
+    pub fn root_flat_header(&self, header: *mut ObjectHeader) -> GlobalRootSlot {
+        self.insert_global_root(header)
+    }
+
+    /// Removes a global root for a flat JVM object header (with SATB barrier if marking).
+    #[inline]
+    pub fn unroot_flat_header(&self, slot: GlobalRootSlot, header: *mut ObjectHeader) {
+        self.remove_global_root_with_satb(slot, header);
+    }
+
+    /// Returns or lazily assigns the stable 48-bit [`ObjectId`] stored inside `header`'s mark word.
+    ///
+    /// # Safety
+    /// `header` must point to a valid live object allocated in this collector.
+    #[inline]
+    #[must_use]
+    pub unsafe fn flat_object_identity(&self, header: *mut ObjectHeader) -> ObjectId {
+        // SAFETY: caller guarantees `header` is live.
+        let hdr = unsafe { &*header };
+        let raw =
+            hdr.get_or_init_id(|| ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()));
+        ObjectId::from_i64(raw.cast_signed())
+    }
+
+    /// Registers `header` in the cold numeric handle index and returns its stable `i64` handle.
+    ///
+    /// # Safety
+    /// `header` must point to a valid live object allocated in this collector.
+    pub unsafe fn register_flat_handle(&self, header: *mut ObjectHeader) -> i64 {
+        // SAFETY: caller guarantees `header` is live.
+        let id = unsafe { self.flat_object_identity(header) };
+        self.register_handle(id, header);
+        id.to_i64()
+    }
+
+    /// Resolves a numeric handle previously created by [`Self::register_flat_handle`],
+    /// returning a newly rooted `(*mut ObjectHeader, GlobalRootSlot)` if still live.
+    #[must_use]
+    pub fn lookup_flat_handle(&self, handle: i64) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let id = ObjectId::from_i64(handle);
+        let header = self.lookup_handle(id)?;
+        if !self.is_live_header_with_id(header, id) {
+            return None;
+        }
+        // Reject Rust `Gc<T>` allocations (`RUST_KIND_BIT` set) so they can never be
+        // type-confused with flat JVM objects or arrays sharing `handle_index`.
+        // SAFETY: `is_live_header_with_id` verified `header` belongs to an active block/LOS.
+        if unsafe { (&*header).is_rust_gc() } {
+            return None;
+        }
+        self.shade_for_resurrection(header);
+        let slot = self.insert_global_root(header);
+        Some((header, slot))
     }
 
     // -----------------------------------------------------------------------
@@ -1724,10 +2195,14 @@ impl GarbageCollector {
                 unsafe { &*ptr }
             });
         let mut discovered_roots = Vec::with_capacity(256);
-        self.handshake
-            .execute_handshake(self_slot, self.config.diagnostics, |hdr| {
+        self.handshake.execute_handshake(
+            self_slot,
+            self.current_alloc_mark_word(),
+            self.config.diagnostics,
+            |hdr| {
                 discovered_roots.push(hdr);
-            });
+            },
+        );
 
         // 2. Scan all 16 sharded GlobalRoots (owning Gc<T>, Java statics, class mirrors, pending refs).
         self.global_roots.visit_all(|hdr| {
@@ -1977,10 +2452,14 @@ impl GarbageCollector {
                 unsafe { &*ptr }
             });
         let mut satb_roots = Vec::new();
-        self.handshake
-            .execute_handshake(self_slot, self.config.diagnostics, |hdr| {
+        self.handshake.execute_handshake(
+            self_slot,
+            self.current_alloc_mark_word(),
+            self.config.diagnostics,
+            |hdr| {
                 satb_roots.push(hdr);
-            });
+            },
+        );
         // Also re-scan global roots created concurrently during marking.
         self.global_roots.visit_all(|hdr| {
             satb_roots.push(hdr);
@@ -2090,7 +2569,9 @@ impl GarbageCollector {
         let mut woke_waiters = false;
 
         let mut tentative_enqueues: Vec<(Arc<WeakSlot>, *mut ObjectHeader)> = Vec::new();
+        let mut flat_tentative_enqueues: Vec<*mut ObjectHeader> = Vec::new();
         let live_slots: Vec<Arc<WeakSlot>>;
+        let live_flat_refs: Vec<(*mut ObjectHeader, ReferenceKind, usize)>;
         let mut final_marked_any = false;
 
         // Drain any SATB/mutation work enqueued after remark before weak/soft clearing.
@@ -2113,6 +2594,27 @@ impl GarbageCollector {
                     }
                 });
                 active
+            };
+            live_flat_refs = {
+                let guard = lock(&self.flat_refs);
+                guard
+                    .iter()
+                    .filter_map(|entry| {
+                        let ptr = entry.0;
+                        if ptr.is_null() {
+                            return None;
+                        }
+                        // SAFETY: `flat_refs` only holds headers not yet swept.
+                        let type_id = unsafe { (&*ptr).type_id };
+                        let desc = self.types.get(type_id)?;
+                        let ref_kind = desc.reference_kind?;
+                        let ref_off = desc.referent_offset as usize;
+                        if ref_off < HEADER_SIZE {
+                            return None;
+                        }
+                        Some((ptr, ref_kind, ref_off))
+                    })
+                    .collect()
             };
 
             // Step 1: Soft & Weak clearing (precedes Finalization!).
@@ -2140,6 +2642,30 @@ impl GarbageCollector {
                     }
                 }
             }
+            for &(ref_obj, ref_kind, ref_off) in &live_flat_refs {
+                if !matches!(ref_kind, ReferenceKind::Soft | ReferenceKind::Weak) {
+                    continue;
+                }
+                // SAFETY: `ref_obj` is a valid flat Reference header with pointer field at `ref_off`.
+                let slot = unsafe {
+                    &*ref_obj
+                        .cast::<u8>()
+                        .add(ref_off)
+                        .cast::<AtomicPtr<ObjectHeader>>()
+                };
+                let target = slot.load(Ordering::Acquire);
+                if target.is_null() {
+                    continue;
+                }
+                examined += 1;
+                if !self.is_live_for_cycle(target, kind, cycle_id) {
+                    slot.store(std::ptr::null_mut(), Ordering::Release);
+                    // SAFETY: `ref_obj` is live until Sweep.
+                    if unsafe { !(&*ref_obj).is_ref_enqueued() } {
+                        flat_tentative_enqueues.push(ref_obj);
+                    }
+                }
+            }
 
             // Step 2: Final references retain their referent until explicitly cleared and
             // enqueue their owner once the referent becomes finalizer-reachable.
@@ -2164,13 +2690,39 @@ impl GarbageCollector {
                     }
                 }
             }
+            for &(ref_obj, ref_kind, ref_off) in &live_flat_refs {
+                if ref_kind != ReferenceKind::Final {
+                    continue;
+                }
+                // SAFETY: `ref_obj` is a valid flat Reference header with pointer field at `ref_off`.
+                let slot = unsafe {
+                    &*ref_obj
+                        .cast::<u8>()
+                        .add(ref_off)
+                        .cast::<AtomicPtr<ObjectHeader>>()
+                };
+                let target = slot.load(Ordering::Acquire);
+                if target.is_null() {
+                    continue;
+                }
+                examined += 1;
+                if !self.is_live_for_cycle(target, kind, cycle_id) {
+                    self.mark_header(target, kind, cycle_id);
+                    final_marked_any = true;
+                    // SAFETY: `ref_obj` is live until Sweep.
+                    if unsafe { !(&*ref_obj).is_ref_enqueued() } {
+                        flat_tentative_enqueues.push(ref_obj);
+                    }
+                }
+            }
         }
 
         if final_marked_any {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
         }
 
-        // Scope 2: Enqueue reachable Soft/Weak/Final owners and process Phantom references.
+        // Scope 2: Enqueue reachable Soft/Weak/Final owners, process Phantom references,
+        // and prune unreachable flat Reference objects before Sweep.
         let mut phantom_retained_any = false;
         {
             let _ref_guard = lock(&self.reference_lock);
@@ -2185,6 +2737,19 @@ impl GarbageCollector {
                 {
                     let root_slot = self.insert_global_root(owner);
                     lock(&self.pending_refs).push_back(PendingReference { owner, root_slot });
+                    woke_waiters = true;
+                }
+            }
+            for ref_obj in flat_tentative_enqueues {
+                if self.is_live_for_cycle(ref_obj, kind, cycle_id)
+                    // SAFETY: `ref_obj` is live in this cycle.
+                    && unsafe { (&*ref_obj).try_set_ref_enqueued() }
+                {
+                    let root_slot = self.insert_global_root(ref_obj);
+                    lock(&self.pending_refs).push_back(PendingReference {
+                        owner: ref_obj,
+                        root_slot,
+                    });
                     woke_waiters = true;
                 }
             }
@@ -2229,9 +2794,71 @@ impl GarbageCollector {
                     }
                 }
             }
+            for &(ref_obj, ref_kind, ref_off) in &live_flat_refs {
+                if !matches!(
+                    ref_kind,
+                    ReferenceKind::Phantom | ReferenceKind::PhantomRetained
+                ) {
+                    continue;
+                }
+                // SAFETY: `ref_obj` is a valid flat Reference header with pointer field at `ref_off`.
+                let slot = unsafe {
+                    &*ref_obj
+                        .cast::<u8>()
+                        .add(ref_off)
+                        .cast::<AtomicPtr<ObjectHeader>>()
+                };
+                let target = slot.load(Ordering::Acquire);
+                if target.is_null() {
+                    continue;
+                }
+                examined += 1;
+                if !self.is_live_for_cycle(target, kind, cycle_id) {
+                    if ref_kind == ReferenceKind::Phantom {
+                        slot.store(std::ptr::null_mut(), Ordering::Release);
+                    } else {
+                        self.mark_header(target, kind, cycle_id);
+                        phantom_retained_any = true;
+                    }
+                    if self.is_live_for_cycle(ref_obj, kind, cycle_id)
+                        // SAFETY: `ref_obj` is live in this cycle.
+                        && unsafe { (&*ref_obj).try_set_ref_enqueued() }
+                    {
+                        let root_slot = self.insert_global_root(ref_obj);
+                        lock(&self.pending_refs).push_back(PendingReference {
+                            owner: ref_obj,
+                            root_slot,
+                        });
+                        woke_waiters = true;
+                    }
+                }
+            }
         }
         if phantom_retained_any {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
+        }
+        // Step 5: Prune unreachable flat Reference objects and foreign-slot owners before Sweep!
+        {
+            let mut guard = lock(&self.flat_refs);
+            guard.retain(|entry| self.is_live_for_cycle(entry.0, kind, cycle_id));
+        }
+        if self.has_foreign_slots.load(Ordering::Acquire) {
+            let mut dropped_foreign = Vec::new();
+            {
+                let mut guard = lock(&self.foreign_slots);
+                guard.retain(|&(owner, _), val| {
+                    if self.is_live_for_cycle(owner as *mut ObjectHeader, kind, cycle_id) {
+                        true
+                    } else {
+                        dropped_foreign.push(Arc::clone(val));
+                        false
+                    }
+                });
+                if guard.is_empty() {
+                    self.has_foreign_slots.store(false, Ordering::Release);
+                }
+            }
+            drop(dropped_foreign);
         }
 
         if woke_waiters {
@@ -2908,14 +3535,13 @@ impl GarbageCollector {
 
     #[cold]
     fn satb_record_slow(&self, header: *mut ObjectHeader) {
-        if let Some(slot_ptr) = current_thread_slot() {
-            // SAFETY: active thread's `AttachGuard` keeps slot alive.
-            let slot = unsafe { &*slot_ptr };
-            if slot.safepoint_flag.load(Ordering::Acquire) != 0 {
-                let target_epoch = self.handshake.current_epoch();
-                slot.acknowledge_self(target_epoch, |ptr| self.enqueue_mark_root(ptr));
-            }
-        }
+        // Do NOT call `slot.acknowledge_self()` here: `satb_record_slow` runs from `Drop`
+        // (e.g. `GcObject::drop`) and heap write barriers, which may execute while the mutator
+        // holds VM locks (such as `Thread::stack.write()` during `run_sync_interpreter`). Invoking
+        // `frame_root_scanner` from inside a write barrier or destructor would self-deadlock on
+        // non-reentrant VM locks. Handshakes are serviced at explicit safepoint polls and TLAB
+        // slow paths outside VM locks.
+        //
         // Mark & enqueue directly rather than buffering in `slot.satb_buffer`:
         // `mark_header` is lock-free when already marked (or old during Young), and direct
         // publication guarantees SATB records emitted after `execute_remark`'s handshake
@@ -3122,6 +3748,59 @@ impl GarbageCollector {
         self.record_owner_mutation_with_barrier(target.header_ptr(), true);
     }
 
+    /// Returns `true` if any flat slot in this collector currently holds a foreign-collector reference.
+    #[inline]
+    #[must_use]
+    pub fn has_foreign_slots(&self) -> bool {
+        self.has_foreign_slots.load(Ordering::Relaxed)
+    }
+
+    /// Retains a foreign-collector owner associated with `(owner, byte_offset)`.
+    #[cold]
+    pub fn set_foreign_slot(
+        &self,
+        owner: *mut ObjectHeader,
+        byte_offset: usize,
+        foreign_owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        let mut guard = lock(&self.foreign_slots);
+        guard.insert((owner as usize, byte_offset), foreign_owner);
+        self.has_foreign_slots.store(true, Ordering::Release);
+    }
+
+    /// Releases any foreign-collector owner stored at `(owner, byte_offset)`.
+    #[cold]
+    pub fn clear_foreign_slot(&self, owner: *mut ObjectHeader, byte_offset: usize) {
+        if !self.has_foreign_slots.load(Ordering::Acquire) {
+            return;
+        }
+        let removed = {
+            let mut guard = lock(&self.foreign_slots);
+            let removed = guard.remove(&(owner as usize, byte_offset));
+            if guard.is_empty() {
+                self.has_foreign_slots.store(false, Ordering::Release);
+            }
+            removed
+        };
+        drop(removed);
+    }
+
+    /// Returns the foreign-collector owner stored at `(owner, byte_offset)`, if any.
+    #[cold]
+    #[must_use]
+    pub fn get_foreign_slot(
+        &self,
+        owner: *mut ObjectHeader,
+        byte_offset: usize,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if !self.has_foreign_slots.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.foreign_slots)
+            .get(&(owner as usize, byte_offset))
+            .cloned()
+    }
+
     // -----------------------------------------------------------------------
     // Pending Reference Queue (Java ReferenceHandler Integration)
     // -----------------------------------------------------------------------
@@ -3150,6 +3829,14 @@ impl GarbageCollector {
             }
         }
         PendingFuture(self).await;
+    }
+
+    /// Transfers the next pending flat `java.lang.ref.Reference` owner together with its
+    /// owning [`GlobalRootSlot`].
+    #[must_use]
+    pub fn take_pending_flat_reference(&self) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let pending = lock(&self.pending_refs).pop_front()?;
+        Some((pending.owner, pending.root_slot))
     }
 
     /// Transfers the next pending reference owner into an owning rooted [`Gc<T>`].
@@ -3262,11 +3949,14 @@ impl Drop for GarbageCollector {
         let _ = self.stop();
         self.release_vm_roots();
 
-        // Drain any pending reference roots before final teardown.
+        // Drain any pending reference roots and foreign-collector slot owners before final teardown.
         let pending: Vec<PendingReference> = lock(&self.pending_refs).drain(..).collect();
         for item in pending {
             let _ = self.global_roots.remove(item.root_slot);
         }
+        let foreign: Vec<_> = lock(&self.foreign_slots).drain().collect();
+        self.has_foreign_slots.store(false, Ordering::Release);
+        drop(foreign);
 
         // Destroy every remaining Rust object with `HAS_DROP_BIT` across all active Immix blocks,
         // arena LOS spans, and external LOS entries so Miri/ASan see zero leaks on drop!

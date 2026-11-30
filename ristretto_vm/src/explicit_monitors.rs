@@ -4,9 +4,8 @@
 //! normal Java completion still relies on its generated monitor-exit handlers.
 use super::{InternalError, Result, Thread};
 use portable_atomic::{AtomicU64, Ordering};
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::{Mutex, RwLock};
+use ristretto_classloader::{GcObject, Value};
+use ristretto_gc::sync::Mutex;
 use ristretto_intrinsics::get_monitor_id;
 use ristretto_intrinsics::java::lang::thread::{ThreadState, set_thread_status};
 use ristretto_types::monitor::Monitor;
@@ -18,7 +17,7 @@ struct HeldMonitor {
     monitor: Option<Arc<Monitor>>,
     thread_id: u64,
     // Locks keep their objects alive even if the last Java local is dead.
-    _object: Gc<RwLock<Reference>>,
+    _object: GcObject,
 }
 
 impl Drop for HeldMonitor {
@@ -76,7 +75,7 @@ impl Drop for BlockedStatus {
 }
 
 impl Thread {
-    pub(crate) async fn enter_monitor(&self, reference: &Gc<RwLock<Reference>>) -> Result<()> {
+    pub(crate) async fn enter_monitor(&self, reference: &GcObject) -> Result<()> {
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
@@ -102,7 +101,7 @@ impl Thread {
         Ok(())
     }
 
-    pub(crate) fn exit_monitor(&self, reference: &Gc<RwLock<Reference>>) -> Result<()> {
+    pub(crate) fn exit_monitor(&self, reference: &GcObject) -> Result<()> {
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;

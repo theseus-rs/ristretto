@@ -1,11 +1,13 @@
 use crate::Error::InvalidStackValue;
 use crate::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
+use crate::flat_fast;
 use crate::frame::ExecutionResult;
 use crate::frame::ExecutionResult::Return;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use crate::{Result, Value};
-use ristretto_classloader::Reference;
+use ristretto_classloader::{FastArrayAccess, GcObject};
+use ristretto_gc::TYPE_ID_FLOAT_ARRAY;
 
 /// # References
 ///
@@ -170,32 +172,29 @@ pub(crate) fn fstore_3(locals: &mut LocalVariables, stack: &mut OperandStack) ->
 #[inline]
 pub(crate) fn faload(stack: &mut OperandStack) -> Result<()> {
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let guard = reference.read();
-    let Reference::FloatArray(array) = &*guard else {
-        return Err(InvalidStackValue {
-            expected: "float array".to_string(),
-            actual: guard.to_string(),
-        });
-    };
-
-    let original_index = index;
-    let length = array.len();
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    let Some(value) = array.get(index) else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
+    }
+    match flat_fast::read_prim_elem::<f32>(href, TYPE_ID_FLOAT_ARRAY, index) {
+        FastArrayAccess::Ok(value) => {
+            stack.push_float(value)?;
+            Ok(())
         }
-        .into());
-    };
-    stack.push_float(*value)?;
-    Ok(())
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "float array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 /// # References
@@ -205,33 +204,26 @@ pub(crate) fn faload(stack: &mut OperandStack) -> Result<()> {
 pub(crate) fn fastore(stack: &mut OperandStack) -> Result<()> {
     let value = stack.pop_float()?;
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let mut guard = reference.write();
-    let Reference::FloatArray(array) = &mut *guard else {
-        return Err(InvalidStackValue {
-            expected: "float array".to_string(),
-            actual: guard.to_string(),
-        });
-    };
-
-    let length = array.len();
-    let original_index = index;
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    if let Some(element) = array.get_mut(index) {
-        *element = value;
-    } else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        }
-        .into());
     }
-    Ok(())
+    match flat_fast::write_prim_elem::<f32>(href, TYPE_ID_FLOAT_ARRAY, index, value) {
+        FastArrayAccess::Ok(()) => Ok(()),
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "float array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 /// # References
@@ -350,6 +342,7 @@ pub(crate) fn freturn(stack: &mut OperandStack) -> Result<ExecutionResult> {
 mod tests {
     use super::*;
     use crate::Error::{InvalidOperand, JavaError};
+    use ristretto_classloader::Reference;
 
     #[test]
     fn test_fconst_0() -> Result<()> {

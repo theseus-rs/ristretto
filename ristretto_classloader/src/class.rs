@@ -5,25 +5,143 @@ use ahash::AHashMap;
 use indexmap::IndexMap;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{
-    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, Constant, ConstantPool,
-    FieldAccessFlags, JavaStr, JavaString, MethodAccessFlags,
+    BaseType, CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, Constant,
+    ConstantPool, FieldAccessFlags, FieldType, JavaStr, JavaString, MethodAccessFlags,
 };
-use ristretto_gc::ReferenceKind;
+use ristretto_gc::{
+    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ReferenceKind, TYPE_ID_BOOLEAN_ARRAY,
+    TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
+    TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY, TypeDescriptor, align_granule,
+};
 use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Notify;
 
 mod method_resolution;
 pub use method_resolution::{MethodResolutionError, ResolvedMethod};
 
-#[derive(Debug)]
-struct InstanceLayout {
-    fields: Box<[Arc<Field>]>,
-    reference_kind: Option<ReferenceKind>,
+/// Storage kind of a packed instance field in a flat Immix Java object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlatFieldKind {
+    Boolean,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    Reference,
+}
+
+impl FlatFieldKind {
+    /// Classifies a JVM [`FieldType`] into its flat inline storage kind.
+    #[must_use]
+    pub fn from_field_type(field_type: &FieldType) -> Self {
+        match field_type {
+            FieldType::Base(BaseType::Boolean) => Self::Boolean,
+            FieldType::Base(BaseType::Byte) => Self::Byte,
+            FieldType::Base(BaseType::Char) => Self::Char,
+            FieldType::Base(BaseType::Short) => Self::Short,
+            FieldType::Base(BaseType::Int) => Self::Int,
+            FieldType::Base(BaseType::Long) => Self::Long,
+            FieldType::Base(BaseType::Float) => Self::Float,
+            FieldType::Base(BaseType::Double) => Self::Double,
+            FieldType::Object(_) | FieldType::Array(_) => Self::Reference,
+        }
+    }
+
+    /// Natural size and alignment in bytes inside a flat Immix instance.
+    #[must_use]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::Boolean | Self::Byte => 1,
+            Self::Char | Self::Short => 2,
+            Self::Int | Self::Float => 4,
+            Self::Long | Self::Double => 8,
+            Self::Reference => size_of::<HeapRef>(),
+        }
+    }
+
+    /// Packing priority (smaller numbers are placed first inside a class level):
+    /// references grouped contiguously first, then 8B, 4B, 2B, 1B primitives.
+    #[must_use]
+    const fn pack_order(self) -> u8 {
+        match self {
+            Self::Reference => 0,
+            Self::Long | Self::Double => 1,
+            Self::Int | Self::Float => 2,
+            Self::Char | Self::Short => 3,
+            Self::Boolean | Self::Byte => 4,
+        }
+    }
+}
+
+/// Packed flat instance layout computed once when linking a class.
+#[derive(Clone, Debug)]
+pub struct InstanceLayout {
+    pub fields: Box<[Arc<Field>]>,
+    /// Byte offset from `ObjectHeader` start (`>= HEADER_SIZE`) for each field slot `0..fields.len()`.
+    pub slot_offsets: Box<[u32]>,
+    /// Flat inline storage kind for each field slot `0..fields.len()`.
+    pub slot_kinds: Box<[FlatFieldKind]>,
+    /// Byte offsets of all reference fields (including inherited ones) for enum-free GC tracing.
+    pub ref_offsets: Box<[u32]>,
+    /// Unpadded byte end of fields so subclasses pack right after their parent with zero offset drift.
+    pub raw_instance_end: u32,
+    /// Total 16-byte-aligned allocation size in bytes (including the 16-byte `ObjectHeader`).
+    pub instance_size: u32,
+    pub reference_kind: Option<ReferenceKind>,
     reference_fields: Option<Arc<ReferenceSlots>>,
+    /// Byte offset of `java.lang.ref.Reference.referent` when `reference_kind.is_some()`.
+    pub referent_byte_offset: Option<u32>,
+}
+
+/// Pack a class's declared fields starting at `start_offset`, preserving inherited offsets verbatim.
+fn pack_class_fields(
+    parent_layout: Option<&InstanceLayout>,
+    declared_fields: &[Arc<Field>],
+) -> (Vec<u32>, Vec<FlatFieldKind>, Vec<u32>, u32, u32) {
+    let mut slot_offsets = parent_layout.map_or_else(Vec::new, |l| l.slot_offsets.to_vec());
+    let mut slot_kinds = parent_layout.map_or_else(Vec::new, |l| l.slot_kinds.to_vec());
+    let mut ref_offsets = parent_layout.map_or_else(Vec::new, |l| l.ref_offsets.to_vec());
+    let mut cursor = parent_layout.map_or(HEADER_SIZE, |l| l.raw_instance_end as usize);
+
+    let inherited = slot_offsets.len();
+    slot_offsets.resize(inherited + declared_fields.len(), 0);
+    let mut order: Vec<(usize, FlatFieldKind)> = declared_fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i, FlatFieldKind::from_field_type(f.field_type())))
+        .collect();
+    for &(_, kind) in &order {
+        slot_kinds.push(kind);
+    }
+    order.sort_by_key(|&(i, kind)| (kind.pack_order(), i));
+    for (local_idx, kind) in order {
+        let align = kind.byte_size();
+        let offset = (cursor + align - 1) & !(align - 1);
+        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+        if let Some(slot) = slot_offsets.get_mut(inherited + local_idx) {
+            *slot = offset_u32;
+        }
+        if kind == FlatFieldKind::Reference {
+            ref_offsets.push(offset_u32);
+        }
+        cursor = offset + align;
+    }
+    let raw_end = u32::try_from(cursor).unwrap_or(u32::MAX);
+    let instance_size = u32::try_from(align_granule(cursor.max(HEADER_SIZE))).unwrap_or(u32::MAX);
+    (
+        slot_offsets,
+        slot_kinds,
+        ref_offsets,
+        raw_end,
+        instance_size,
+    )
 }
 
 #[derive(Debug)]
@@ -57,7 +175,7 @@ impl JavaReferenceField {
         let (name, target) = self.definition();
         fields.iter().position(|field| {
             field.name() == name
-                && matches!(field.field_type(), ristretto_classfile::FieldType::Object(t) if t == target)
+                && matches!(field.field_type(), FieldType::Object(t) if t == target)
         })
     }
 
@@ -362,6 +480,11 @@ pub struct Class {
     parent: RwLock<Option<Arc<Class>>>,
     /// Published after linking; ancestor slots are a stable prefix of descendant layouts.
     field_layout: OnceLock<InstanceLayout>,
+    /// Fast-path single-VM cache mapping collector address -> registered Immix `TypeTable` ID.
+    cached_collector: AtomicUsize,
+    cached_type_id: AtomicU32,
+    /// Cold fallback for classes shared across multiple collectors in tests.
+    extra_type_ids: OnceLock<Mutex<Vec<(usize, u32)>>>,
     /// Verification is independent of linking and initialization.
     verification: OnceLock<std::result::Result<(), String>>,
     interfaces: RwLock<Vec<Arc<Class>>>,
@@ -431,6 +554,10 @@ impl Class {
         Ok(class)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "class construction wires fields, methods, and caches"
+    )]
     fn from_definition(
         class_loader: Option<Weak<ClassLoader>>,
         mut class_file: Arc<ClassFile<'static>>,
@@ -533,6 +660,9 @@ impl Class {
             parent: RwLock::new(None),
             dynamic_nest_host: OnceLock::new(),
             field_layout: OnceLock::new(),
+            cached_collector: AtomicUsize::new(0),
+            cached_type_id: AtomicU32::new(0),
+            extra_type_ids: OnceLock::new(),
             verification: OnceLock::new(),
             interfaces: RwLock::new(Vec::new()),
             static_fields,
@@ -585,7 +715,7 @@ impl Class {
             let constant_pool = &mut class_file.constant_pool;
             let name_index = constant_pool.add_utf8(name)?;
             let descriptor_index = constant_pool.add_utf8(descriptor)?;
-            let field_type = ristretto_classfile::FieldType::parse(descriptor)?;
+            let field_type = FieldType::parse(descriptor)?;
             let field = ristretto_classfile::Field {
                 access_flags: FieldAccessFlags::PRIVATE | FieldAccessFlags::SYNTHETIC,
                 name_index,
@@ -1194,12 +1324,19 @@ impl Class {
             .transpose()?;
         let mut fields = parent_layout.map_or_else(Vec::new, |layout| layout.fields.to_vec());
         fields.extend(self.object_fields.iter().cloned());
+        let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
+            pack_class_fields(parent_layout, &self.object_fields);
         let reference_kind = self
             .declared_reference_kind()
             .or_else(|| parent_layout.and_then(|layout| layout.reference_kind));
         // Resolve the declaring class once. A subclass may declare a strong field with
         // the same name and descriptor, while its inherited slot stays at the same offset.
-        let reference_fields = if self.name() == "java/lang/ref/Reference" {
+        // Standalone synthetic reference classes without a `java/lang/ref/Reference` parent
+        // also bind their own declared `referent`/`discovered`/`queue` fields.
+        let parent_ref_fields = parent_layout.and_then(|layout| layout.reference_fields.clone());
+        let reference_fields = if self.name() == "java/lang/ref/Reference"
+            || (parent_ref_fields.is_none() && self.declared_reference_kind().is_some())
+        {
             use JavaReferenceField::{Discovered, Queue, Referent};
             let inherited = fields.len() - self.object_fields.len();
             let slot = |member: JavaReferenceField| {
@@ -1213,14 +1350,256 @@ impl Class {
                 queue: slot(Queue),
             }))
         } else {
-            parent_layout.and_then(|layout| layout.reference_fields.clone())
+            parent_ref_fields
         };
+        let referent_byte_offset = reference_fields
+            .as_deref()
+            .and_then(|slots| slots.referent)
+            .and_then(|slot| slot_offsets.get(slot).copied());
         let _ = self.field_layout.set(InstanceLayout {
             fields: fields.into_boxed_slice(),
+            slot_offsets: slot_offsets.into_boxed_slice(),
+            slot_kinds: slot_kinds.into_boxed_slice(),
+            ref_offsets: ref_offsets.into_boxed_slice(),
+            raw_instance_end,
+            instance_size,
             reference_kind,
             reference_fields,
+            referent_byte_offset,
         });
         Ok(())
+    }
+
+    /// Borrow the packed flat instance layout of a linked class, or compute it for unlinked classes.
+    ///
+    /// # Errors
+    /// Returns an error if a hierarchy lock is poisoned.
+    pub fn instance_layout(&self) -> Result<Cow<'_, InstanceLayout>> {
+        if let Some(layout) = self.field_layout.get() {
+            return Ok(Cow::Borrowed(layout));
+        }
+        // Build unlinked hierarchy from root down so field offsets still preserve superclass prefix.
+        let mut chain = Vec::new();
+        let mut cur = self.parent()?;
+        while let Some(class) = cur {
+            chain.push(class.clone());
+            cur = class.parent()?;
+        }
+        chain.reverse();
+        let mut fields = Vec::new();
+        let mut layout: Option<InstanceLayout> = None;
+        let mut ref_kind = None;
+        let mut ref_fields: Option<Arc<ReferenceSlots>> = None;
+        for ancestor in &chain {
+            let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
+                pack_class_fields(layout.as_ref(), ancestor.object_fields());
+            let inherited = fields.len();
+            fields.extend(ancestor.object_fields().iter().cloned());
+            if let Some(k) = ancestor.declared_reference_kind() {
+                ref_kind = Some(k);
+            }
+            if ancestor.name() == "java/lang/ref/Reference" {
+                use JavaReferenceField::{Discovered, Queue, Referent};
+                let slot = |member: JavaReferenceField| {
+                    member
+                        .declared_index(ancestor.object_fields())
+                        .map(|index| inherited + index)
+                };
+                ref_fields = Some(Arc::new(ReferenceSlots {
+                    referent: slot(Referent),
+                    discovered: slot(Discovered),
+                    queue: slot(Queue),
+                }));
+            }
+            let referent_byte_offset = ref_fields
+                .as_deref()
+                .and_then(|s| s.referent)
+                .and_then(|s| slot_offsets.get(s).copied());
+            layout = Some(InstanceLayout {
+                fields: fields.clone().into_boxed_slice(),
+                slot_offsets: slot_offsets.into_boxed_slice(),
+                slot_kinds: slot_kinds.into_boxed_slice(),
+                ref_offsets: ref_offsets.into_boxed_slice(),
+                raw_instance_end,
+                instance_size,
+                reference_kind: ref_kind,
+                reference_fields: ref_fields.clone(),
+                referent_byte_offset,
+            });
+        }
+        let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
+            pack_class_fields(layout.as_ref(), &self.object_fields);
+        let inherited = fields.len();
+        fields.extend(self.object_fields.iter().cloned());
+        if let Some(k) = self.declared_reference_kind() {
+            ref_kind = Some(k);
+        }
+        if self.name() == "java/lang/ref/Reference"
+            || (ref_fields.is_none() && self.declared_reference_kind().is_some())
+        {
+            use JavaReferenceField::{Discovered, Queue, Referent};
+            let slot = |member: JavaReferenceField| {
+                member
+                    .declared_index(&self.object_fields)
+                    .map(|index| inherited + index)
+            };
+            ref_fields = Some(Arc::new(ReferenceSlots {
+                referent: slot(Referent),
+                discovered: slot(Discovered),
+                queue: slot(Queue),
+            }));
+        }
+        let referent_byte_offset = ref_fields
+            .as_deref()
+            .and_then(|s| s.referent)
+            .and_then(|s| slot_offsets.get(s).copied());
+        Ok(Cow::Owned(InstanceLayout {
+            fields: fields.into_boxed_slice(),
+            slot_offsets: slot_offsets.into_boxed_slice(),
+            slot_kinds: slot_kinds.into_boxed_slice(),
+            ref_offsets: ref_offsets.into_boxed_slice(),
+            raw_instance_end,
+            instance_size,
+            reference_kind: ref_kind,
+            reference_fields: ref_fields,
+            referent_byte_offset,
+        }))
+    }
+
+    /// Returns the total 16-byte-aligned allocation size in bytes for an instance of this class.
+    ///
+    /// # Errors
+    /// Returns an error if a hierarchy lock is poisoned.
+    #[inline]
+    pub fn instance_size(&self) -> Result<usize> {
+        if let Some(layout) = self.field_layout.get() {
+            return Ok(layout.instance_size as usize);
+        }
+        Ok(self.instance_layout()?.instance_size as usize)
+    }
+
+    /// Returns `(byte_offset, field_kind)` for instance field slot `slot`.
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of range or a hierarchy lock is poisoned.
+    #[inline]
+    pub fn field_byte_offset(&self, slot: usize) -> Result<(u32, FlatFieldKind)> {
+        let layout = self.instance_layout()?;
+        let offset = *layout.slot_offsets.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: self.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        let kind = *layout.slot_kinds.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: self.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        Ok((offset, kind))
+    }
+
+    /// Returns true if this class subclasses `java.lang.ref.Reference`.
+    ///
+    /// # Errors
+    /// Returns an error if a hierarchy lock is poisoned.
+    #[inline]
+    pub fn is_reference_class(&self) -> Result<bool> {
+        if let Some(layout) = self.field_layout.get() {
+            return Ok(layout.reference_kind.is_some());
+        }
+        Ok(self.instance_layout()?.reference_kind.is_some())
+    }
+
+    /// Returns the flat byte offset of `java.lang.ref.Reference.referent` if applicable.
+    ///
+    /// # Errors
+    /// Returns an error if a hierarchy lock is poisoned.
+    #[inline]
+    pub fn referent_byte_offset(&self) -> Result<Option<u32>> {
+        if let Some(layout) = self.field_layout.get() {
+            return Ok(layout.referent_byte_offset);
+        }
+        Ok(self.instance_layout()?.referent_byte_offset)
+    }
+
+    /// Returns (and lazily registers) this class's lock-free `TypeTable` ID in `collector`.
+    ///
+    /// Primitive arrays use fixed constants `1..=8`; reference arrays and instance classes
+    /// register once per `(Class, GarbageCollector)` pair with a 2-instruction single-VM cache.
+    ///
+    /// # Errors
+    /// Returns an error if layout inspection fails.
+    #[inline]
+    pub fn gc_type_id(self: &Arc<Self>, collector: &GarbageCollector) -> Result<u32> {
+        if self.is_array() {
+            match self.name() {
+                "[Z" => return Ok(TYPE_ID_BOOLEAN_ARRAY),
+                "[B" => return Ok(TYPE_ID_BYTE_ARRAY),
+                "[C" => return Ok(TYPE_ID_CHAR_ARRAY),
+                "[S" => return Ok(TYPE_ID_SHORT_ARRAY),
+                "[I" => return Ok(TYPE_ID_INT_ARRAY),
+                "[J" => return Ok(TYPE_ID_LONG_ARRAY),
+                "[F" => return Ok(TYPE_ID_FLOAT_ARRAY),
+                "[D" => return Ok(TYPE_ID_DOUBLE_ARRAY),
+                _ => {}
+            }
+        }
+        let gc_addr = std::ptr::from_ref(collector) as usize;
+        if self.cached_collector.load(Ordering::Acquire) == gc_addr {
+            return Ok(self.cached_type_id.load(Ordering::Relaxed));
+        }
+        self.register_gc_type_id_slow(collector, gc_addr)
+    }
+
+    #[cold]
+    fn register_gc_type_id_slow(
+        self: &Arc<Self>,
+        collector: &GarbageCollector,
+        gc_addr: usize,
+    ) -> Result<u32> {
+        let map = self.extra_type_ids.get_or_init(|| Mutex::new(Vec::new()));
+        let mut entries = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(addr, id) in entries.iter() {
+            if addr == gc_addr {
+                return Ok(id);
+            }
+        }
+        let klass_token = Arc::as_ptr(self) as usize;
+        let klass_owner: Arc<dyn std::any::Any + Send + Sync> = self.clone();
+        let descriptor = if self.is_array() {
+            TypeDescriptor {
+                kind: FlatObjectKind::ReferenceArray,
+                instance_size: u32::try_from(HEADER_SIZE).unwrap_or(16),
+                ref_offsets: Box::new([]),
+                reference_kind: None,
+                referent_offset: 0,
+                klass_token,
+                klass_owner: Some(klass_owner),
+            }
+        } else {
+            let layout = self.instance_layout()?;
+            TypeDescriptor {
+                kind: FlatObjectKind::Instance,
+                instance_size: layout.instance_size,
+                ref_offsets: layout.ref_offsets.clone(),
+                reference_kind: layout.referent_byte_offset.and(layout.reference_kind),
+                referent_offset: layout.referent_byte_offset.unwrap_or(0),
+                klass_token,
+                klass_owner: Some(klass_owner),
+            }
+        };
+        let id = collector.register_type(descriptor);
+        entries.push((gc_addr, id));
+        if self.cached_collector.load(Ordering::Relaxed) == 0 {
+            self.cached_type_id.store(id, Ordering::Relaxed);
+            let _ = self.cached_collector.compare_exchange(
+                0,
+                gc_addr,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        Ok(id)
     }
 
     /// Borrow the immutable layout of a linked class. Unlinked standalone classes retain the
@@ -1392,7 +1771,7 @@ impl Class {
     pub fn resolve_field(
         self: &Arc<Self>,
         name: &str,
-        ty: Option<&ristretto_classfile::FieldType>,
+        ty: Option<&FieldType>,
     ) -> Result<Option<(Arc<Self>, Arc<Field>)>> {
         if let Some(field) = self
             .static_fields

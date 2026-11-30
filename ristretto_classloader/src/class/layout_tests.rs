@@ -112,11 +112,10 @@ fn conditional_tracing_and_native_access_share_the_declared_reference_slot() -> 
         assert!(child.java_reference_field_slot(Queue).is_err());
         if declared == descriptor {
             assert_eq!(child.java_reference_field_slot(Referent)?, 1);
-            let gc = ristretto_gc::GarbageCollector::new();
+            let gc = GarbageCollector::new();
             let mut object = Object::new_in(&gc, child)?;
             for (slot, marker) in [(0, 1_i8), (1, 2), (2, 3)] {
-                let value =
-                    Value::new_object(&gc, crate::Reference::ByteArray(vec![marker].into()));
+                let value = Value::new_object(&gc, crate::Reference::ByteArray(vec![marker]));
                 object.set_value_at_slot(slot, value)?;
             }
             let root = Value::new_object(&gc, crate::Reference::Object(object));

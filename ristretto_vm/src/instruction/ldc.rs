@@ -259,7 +259,7 @@ mod test {
             resolve_instruction_result(load_constant(&frame, stack, index), &frame, stack).await?;
         assert_eq!(process_result, Continue);
         let object = stack.pop_object()?.expect("object");
-        let guard = object.read();
+        let guard = object.as_reference()?;
         assert_eq!("String(\"foo\")", format!("{guard}"));
         Ok(())
     }
@@ -275,7 +275,7 @@ mod test {
             resolve_instruction_result(load_constant(&frame, stack, index), &frame, stack).await?;
         assert_eq!(process_result, Continue);
         let object = stack.pop_object()?.expect("object");
-        let guard = object.read();
+        let guard = object.as_reference()?;
         assert_eq!("Class(java.lang.Object)", format!("{guard}"));
         Ok(())
     }

@@ -2,9 +2,7 @@ use crate::bounds;
 use crate::java::lang::class::{get_class, get_class_no_init};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_PREVIEW_MINOR_VERSION, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::RwLock;
+use ristretto_classloader::{Class, ClassLoader, GcObject, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::JavaError::{
@@ -92,7 +90,7 @@ fn set_defining_class_loader(class: &Value, class_loader: &Value) -> Result<()> 
         let existing = class_object.value("module")?;
         let owns_module = existing.as_object_ref().is_ok_and(|module| {
             matches!((module.value("loader"), class_loader),
-                (Ok(Value::Object(Some(owner))), Value::Object(Some(loader))) if Gc::ptr_eq(&owner, loader))
+                (Ok(Value::Object(Some(owner))), Value::Object(Some(loader))) if owner.ptr_eq(loader))
         });
         if !owns_module {
             class_object.set_value_unchecked("module", unnamed_module)?;
@@ -163,7 +161,7 @@ async fn resolve_derivation_class<T: Thread + 'static>(
 async fn class_object_from_bytes<T: Thread + 'static>(
     thread: &Arc<T>,
     expected_name: Option<String>,
-    source_file: Option<Gc<RwLock<Reference>>>,
+    source_file: Option<GcObject>,
     bytes: &[u8],
     offset: i32,
     length: i32,
@@ -237,7 +235,7 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     }
 
     if let Some(source_file) = source_file {
-        let _source_file = source_file.read().as_string()?;
+        let _source_file = source_file.as_reference()?.as_string()?;
         // TODO: implement setting the source file
     }
 
@@ -309,7 +307,7 @@ pub async fn define_class_0_0<T: Thread + 'static>(
     };
     let expected_class_name = parameters
         .pop_reference()?
-        .map(|name| name.read().as_string())
+        .map(|name| name.as_reference()?.as_string())
         .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
@@ -348,7 +346,7 @@ pub async fn define_class_1_0<T: Thread + 'static>(
     };
     let expected_class_name = parameters
         .pop_reference()?
-        .map(|name| name.read().as_string())
+        .map(|name| name.as_reference()?.as_string())
         .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
@@ -395,7 +393,7 @@ pub async fn define_class_2_0<T: Thread + 'static>(
     let bytes: Vec<u8> = buffer.iter().copied().skip(buffer_offset).collect();
     let expected_class_name = parameters
         .pop_reference()?
-        .map(|name| name.read().as_string())
+        .map(|name| name.as_reference()?.as_string())
         .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
@@ -700,7 +698,7 @@ pub fn retrieve_directives<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::ClassLoaderType;
+    use ristretto_classloader::{ClassLoaderType, Reference};
 
     #[tokio::test]
     async fn test_native_definition_preserves_builtin_loader_identity() -> Result<()> {
@@ -739,7 +737,7 @@ mod tests {
         assert!(matches!(
             (&java_loader, &actual),
             (Value::Object(Some(expected)), Value::Object(Some(actual)))
-                if Gc::ptr_eq(expected, actual)
+                if expected.ptr_eq(actual)
         ));
 
         // Another instance of the same built-in loader class is a different loader.

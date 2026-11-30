@@ -47,7 +47,7 @@ pub(super) async fn check(
         return Ok(i64::from(matches));
     }
     if !matches {
-        let source_class_name = owner.read().class_name()?.replace('/', ".");
+        let source_class_name = owner.class_name()?.replace('/', ".");
         let target_class_name = ctx
             .class
             .constant_pool()

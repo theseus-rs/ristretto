@@ -1,8 +1,10 @@
 use crate::Error::InvalidStackValue;
 use crate::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
 use crate::Result;
+use crate::flat_fast;
 use crate::operand_stack::OperandStack;
-use ristretto_classloader::Reference;
+use ristretto_classloader::{FastArrayAccess, GcObject};
+use ristretto_gc::TYPE_ID_SHORT_ARRAY;
 
 /// # References
 ///
@@ -10,32 +12,29 @@ use ristretto_classloader::Reference;
 #[inline]
 pub(crate) fn saload(stack: &mut OperandStack) -> Result<()> {
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let guard = reference.read();
-    let Reference::ShortArray(array) = &*guard else {
-        return Err(InvalidStackValue {
-            expected: "short array".to_string(),
-            actual: guard.to_string(),
-        });
-    };
-
-    let original_index = index;
-    let length = array.len();
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    let Some(value) = array.get(index) else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
+    }
+    match flat_fast::read_prim_elem::<i16>(href, TYPE_ID_SHORT_ARRAY, index) {
+        FastArrayAccess::Ok(value) => {
+            stack.push_int(i32::from(value))?;
+            Ok(())
         }
-        .into());
-    };
-    stack.push_int(i32::from(*value))?;
-    Ok(())
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "short array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 /// # References
@@ -45,43 +44,35 @@ pub(crate) fn saload(stack: &mut OperandStack) -> Result<()> {
 pub(crate) fn sastore(stack: &mut OperandStack) -> Result<()> {
     let value = stack.pop_int()?;
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let mut guard = reference.write();
-    let Reference::ShortArray(array) = &mut *guard else {
-        return Err(InvalidStackValue {
-            expected: "short array".to_string(),
-            actual: guard.to_string(),
-        });
-    };
-
-    let length = array.len();
-    let original_index = index;
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    if let Some(element) = array.get_mut(index) {
-        #[expect(clippy::cast_possible_truncation)]
-        {
-            *element = value as i16;
-        }
-    } else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        }
-        .into());
     }
-    Ok(())
+    #[expect(clippy::cast_possible_truncation)]
+    let short = value as i16;
+    match flat_fast::write_prim_elem::<i16>(href, TYPE_ID_SHORT_ARRAY, index, short) {
+        FastArrayAccess::Ok(()) => Ok(()),
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "short array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::Error::JavaError;
-    use ristretto_classloader::Value;
+    use ristretto_classloader::{Reference, Value};
 
     #[tokio::test]
     async fn test_saload() -> Result<()> {

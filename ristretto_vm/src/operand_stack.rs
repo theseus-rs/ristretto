@@ -1,21 +1,27 @@
 use crate::Error::{InvalidOperand, OperandStackOverflow, OperandStackUnderflow};
 use crate::Result;
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::RwLock;
+use crate::local_variables::FrameValue;
+use ristretto_classloader::{GcObject, Value};
+use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use std::fmt::Display;
+use std::sync::Arc;
 
 /// An unexpected value must be formatted and dropped only on the error path.
 #[cold]
 #[inline(never)]
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "Move the rejected operand's drop into the cold path"
+    reason = "Move the rejected operand's drop into the cold error path"
 )]
-fn invalid_type(expected: &str, value: Value) -> crate::Error {
+fn invalid_type(
+    expected: &str,
+    value: FrameValue,
+    gc: Option<&Arc<GarbageCollector>>,
+    pinned: Option<GcObject>,
+) -> crate::Error {
     InvalidOperand {
         expected: expected.to_owned(),
-        actual: value.to_string(),
+        actual: value.format_for_error(gc, pinned.as_ref()),
     }
 }
 
@@ -25,8 +31,12 @@ fn invalid_type(expected: &str, value: Value) -> crate::Error {
 /// - [JVMS §2.6.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.2)
 #[derive(Debug)]
 pub struct OperandStack {
-    stack: Vec<Value>,
+    stack: Vec<FrameValue>,
     max_size: usize,
+    gc: Option<Arc<GarbageCollector>>,
+    /// Present (`Some`) in standalone tests & leased `ActiveFrame`s (1-to-1 parallel with `stack`).
+    /// Absent (`None`) while inside `JavaStack` on a thread with an active `FrameRootScanner`.
+    pinned: Option<Vec<Option<GcObject>>>,
 }
 
 impl OperandStack {
@@ -35,18 +45,86 @@ impl OperandStack {
         OperandStack {
             stack: Vec::with_capacity(max_size),
             max_size,
+            gc: None,
+            pinned: Some(Vec::with_capacity(max_size)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn collector(&self) -> Option<&Arc<GarbageCollector>> {
+        self.gc.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn is_unpinned_sync(&self) -> bool {
+        self.pinned.is_none()
+    }
+
+    /// Bind to `gc` and switch into zero-refcount sync mode (roots scanned by `FrameRootScanner`).
+    #[inline]
+    pub(crate) fn unpin_for_sync(
+        &mut self,
+        gc: &Arc<GarbageCollector>,
+    ) -> Option<Vec<Option<GcObject>>> {
+        if self.gc.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, gc)) {
+            self.gc = Some(Arc::clone(gc));
+        }
+        self.pinned.take()
+    }
+
+    /// Pin every non-null reference slot into `GlobalRoots` before leasing outside `JavaStack`.
+    #[inline]
+    pub(crate) fn pin(&mut self, gc: &Arc<GarbageCollector>) {
+        if self.gc.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, gc)) {
+            self.gc = Some(Arc::clone(gc));
+        }
+        if self.pinned.is_none() {
+            let mut pinned = Vec::with_capacity(self.stack.len());
+            for &slot in &self.stack {
+                let obj = match slot {
+                    FrameValue::Object(href) if !href.is_null() => {
+                        GcObject::from_heap_ref_rooted(gc, href)
+                    }
+                    _ => None,
+                };
+                pinned.push(obj);
+            }
+            self.pinned = Some(pinned);
+        }
+    }
+
+    /// Detach pinned roots after returning to `JavaStack`, returning them to drop unlocked.
+    #[inline]
+    pub(crate) fn take_pinned(&mut self) -> Option<Vec<Option<GcObject>>> {
+        self.pinned.take()
+    }
+
+    /// Visit every non-null managed reference held on this operand stack (`FrameRootScanner`).
+    #[inline]
+    pub(crate) fn visit_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        for &slot in &self.stack {
+            if let FrameValue::Object(href) = slot
+                && !href.is_null()
+            {
+                visitor(href.0);
+            }
         }
     }
 
     #[inline]
     pub(crate) fn reset(&mut self, max_size: usize) {
         self.stack.clear();
-        // Reusing a large allocation in small recursive frames must not multiply retained
-        // capacity independently of their declared Java stack requirements.
         if self.stack.capacity() > max_size.saturating_mul(4).max(16) {
             self.stack.shrink_to(max_size);
         }
         self.stack.reserve(max_size);
+        if let Some(pinned) = &mut self.pinned {
+            pinned.clear();
+            if pinned.capacity() > max_size.saturating_mul(4).max(16) {
+                pinned.shrink_to(max_size);
+            }
+            pinned.reserve(max_size);
+        }
         self.max_size = max_size;
     }
 
@@ -54,18 +132,36 @@ impl OperandStack {
         self.stack.capacity()
     }
 
-    /// Borrow call arguments without allocating a temporary argument vector.
-    pub(crate) fn last_values(&self, count: usize) -> Result<&[Value]> {
+    #[inline]
+    fn pinned_ref(&self, index: usize) -> Option<&GcObject> {
+        self.pinned
+            .as_ref()
+            .and_then(|p| p.get(index))
+            .and_then(Option::as_ref)
+    }
+
+    /// Materialize the last `count` operands as rooted `Value`s (cold slow-path calls/monitors/JIT).
+    pub(crate) fn last_values(&self, count: usize) -> Result<Vec<Value>> {
         let start = self
             .stack
             .len()
             .checked_sub(count)
             .ok_or(OperandStackUnderflow)?;
-        self.stack.get(start..).ok_or(OperandStackUnderflow)
+        let slice = self.stack.get(start..).ok_or(OperandStackUnderflow)?;
+        let mut values = Vec::with_capacity(slice.len());
+        for (offset, &fv) in slice.iter().enumerate() {
+            values.push(fv.into_value(self.gc.as_ref(), self.pinned_ref(start + offset).cloned()));
+        }
+        Ok(values)
     }
 
-    /// Move call arguments directly into the callee's local slots.
-    pub(crate) fn drain_values(&mut self, count: usize) -> Result<std::vec::Drain<'_, Value>> {
+    /// Drain the last `count` raw `FrameValue`s directly into a sync callee (zero refcounting!).
+    #[inline]
+    pub(crate) fn drain_frame_values(
+        &mut self,
+        count: usize,
+    ) -> Result<std::vec::Drain<'_, FrameValue>> {
+        debug_assert!(self.pinned.is_none());
         let start = self
             .stack
             .len()
@@ -74,26 +170,137 @@ impl OperandStack {
         Ok(self.stack.drain(start..))
     }
 
+    /// Move call arguments into rooted `Value`s.
+    pub(crate) fn drain_values(&mut self, count: usize) -> Result<std::vec::IntoIter<Value>> {
+        let start = self
+            .stack
+            .len()
+            .checked_sub(count)
+            .ok_or(OperandStackUnderflow)?;
+        let mut values = Vec::with_capacity(count);
+        if let Some(pinned) = &mut self.pinned {
+            for (fv, pin) in self.stack.drain(start..).zip(pinned.drain(start..)) {
+                values.push(fv.into_value(self.gc.as_ref(), pin));
+            }
+        } else {
+            for fv in self.stack.drain(start..) {
+                values.push(fv.into_value(self.gc.as_ref(), None));
+            }
+        }
+        Ok(values.into_iter())
+    }
+
     /// Drain the last `n` values from the operand stack.
     ///
     /// If `n` is greater than the stack length, drains all values.
     pub fn drain_last(&mut self, n: usize) -> Vec<Value> {
         let split_idx = self.stack.len().saturating_sub(n);
-        self.stack.split_off(split_idx)
+        let mut values = Vec::with_capacity(self.stack.len() - split_idx);
+        if let Some(pinned) = &mut self.pinned {
+            for (fv, pin) in self.stack.drain(split_idx..).zip(pinned.drain(split_idx..)) {
+                values.push(fv.into_value(self.gc.as_ref(), pin));
+            }
+        } else {
+            for fv in self.stack.drain(split_idx..) {
+                values.push(fv.into_value(self.gc.as_ref(), None));
+            }
+        }
+        values
     }
 
-    /// Borrow an operand by its depth from the top without changing the stack.
-    pub(crate) fn peek_at(&self, depth: usize) -> Result<&Value> {
+    /// Zero-refcount peek at an operand by its depth from the top (0 = top).
+    #[inline]
+    pub(crate) fn peek_frame_at(&self, depth: usize) -> Result<FrameValue> {
         self.stack
             .len()
             .checked_sub(depth + 1)
-            .and_then(|index| self.stack.get(index))
+            .and_then(|index| self.stack.get(index).copied())
             .ok_or(OperandStackUnderflow)
+    }
+
+    /// Discard the top `count` entries after validated peek-based sync fast paths.
+    #[inline]
+    pub(crate) fn discard(&mut self, count: usize) {
+        let new_len = self.stack.len().saturating_sub(count);
+        self.stack.truncate(new_len);
+        if let Some(pinned) = &mut self.pinned {
+            pinned.truncate(new_len);
+        }
     }
 
     /// Clear the operand stack.
     pub fn clear(&mut self) {
         self.stack.clear();
+        if let Some(pinned) = &mut self.pinned {
+            pinned.clear();
+        }
+    }
+
+    /// Zero-refcount push of a raw `FrameValue` onto the operand stack.
+    #[expect(
+        clippy::inline_always,
+        reason = "Hot stack/local opcodes eliminate generic value handling when this is inlined"
+    )]
+    #[inline(always)]
+    pub(crate) fn push_frame_value(&mut self, value: FrameValue) -> Result<()> {
+        if self.stack.len() >= self.max_size {
+            return Err(OperandStackOverflow);
+        }
+        self.stack.push(value);
+        if self.pinned.is_some() {
+            self.push_pinned_for_frame_value(value);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_pinned_for_frame_value(&mut self, value: FrameValue) {
+        let obj = match value {
+            FrameValue::Object(href) if !href.is_null() => self
+                .gc
+                .as_ref()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href)),
+            _ => None,
+        };
+        if let Some(pinned) = &mut self.pinned {
+            pinned.push(obj);
+        }
+    }
+
+    /// Zero-refcount pop of a raw `FrameValue` from the operand stack.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "Hot stack/local opcodes eliminate generic value handling when this is inlined"
+    )]
+    pub(crate) fn pop_frame_value(&mut self) -> Result<FrameValue> {
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
+        };
+        if let Some(pinned) = &mut self.pinned {
+            let _ = pinned.pop();
+        }
+        Ok(value)
+    }
+
+    /// Zero-refcount push of a `HeapRef` onto the operand stack.
+    #[inline]
+    pub(crate) fn push_heap_ref(&mut self, href: HeapRef) -> Result<()> {
+        self.push_frame_value(FrameValue::Object(href))
+    }
+
+    /// Zero-refcount pop of a `HeapRef` from the operand stack.
+    #[inline]
+    pub(crate) fn pop_heap_ref(&mut self) -> Result<HeapRef> {
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
+        };
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        match value {
+            FrameValue::Object(href) => Ok(href),
+            value => Err(invalid_type("object", value, self.gc.as_ref(), pin)),
+        }
     }
 
     /// Push a value onto the operand stack.
@@ -106,37 +313,50 @@ impl OperandStack {
         if self.stack.len() >= self.max_size {
             return Err(OperandStackOverflow);
         }
-        self.stack.push(value);
+        let fv = FrameValue::from_value(&value);
+        self.stack.push(fv);
+        if let Some(pinned) = &mut self.pinned {
+            let obj = match value {
+                Value::Object(Some(o)) => {
+                    if self.gc.is_none() {
+                        self.gc = o.collector().upgrade();
+                    }
+                    Some(o)
+                }
+                _ => None,
+            };
+            pinned.push(obj);
+        }
         Ok(())
     }
 
     /// Push an int value onto the operand stack.
     #[inline]
     pub fn push_int(&mut self, value: i32) -> Result<()> {
-        self.push(Value::Int(value))
+        self.push_frame_value(FrameValue::Int(value))
     }
 
     /// Push a long value onto the operand stack.
     #[inline]
     pub fn push_long(&mut self, value: i64) -> Result<()> {
-        self.push(Value::Long(value))
+        self.push_frame_value(FrameValue::Long(value))
     }
 
     /// Push a float value onto the operand stack.
     #[inline]
     pub fn push_float(&mut self, value: f32) -> Result<()> {
-        self.push(Value::Float(value))
+        self.push_frame_value(FrameValue::Float(value))
     }
 
     /// Push a double value onto the operand stack.
     #[inline]
     pub fn push_double(&mut self, value: f64) -> Result<()> {
-        self.push(Value::Double(value))
+        self.push_frame_value(FrameValue::Double(value))
     }
 
     /// Push a reference onto the operand stack.
     #[inline]
-    pub fn push_object(&mut self, value: Option<Gc<RwLock<Reference>>>) -> Result<()> {
+    pub fn push_object(&mut self, value: Option<GcObject>) -> Result<()> {
         self.push(Value::Object(value))
     }
 
@@ -146,64 +366,94 @@ impl OperandStack {
         let Some(value) = self.stack.pop() else {
             return Err(OperandStackUnderflow);
         };
-        Ok(value)
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        Ok(value.into_value(self.gc.as_ref(), pin))
     }
 
     /// Pop an int from the operand stack.
     #[inline]
     pub fn pop_int(&mut self) -> Result<i32> {
-        match self.pop()? {
-            Value::Int(value) => Ok(value),
-            value => Err(invalid_type("int", value)),
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
+        };
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        match value {
+            FrameValue::Int(value) => Ok(value),
+            value => Err(invalid_type("int", value, self.gc.as_ref(), pin)),
         }
     }
 
     /// Pop a long from the operand stack.
     #[inline]
     pub fn pop_long(&mut self) -> Result<i64> {
-        let value = match self.pop()? {
-            Value::Long(value) => value,
-            value => return Err(invalid_type("long", value)),
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
         };
-        Ok(value)
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        match value {
+            FrameValue::Long(value) => Ok(value),
+            value => Err(invalid_type("long", value, self.gc.as_ref(), pin)),
+        }
     }
 
     /// Pop a float from the operand stack.
     #[inline]
     pub fn pop_float(&mut self) -> Result<f32> {
-        match self.pop()? {
-            Value::Float(value) => Ok(value),
-            value => Err(invalid_type("float", value)),
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
+        };
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        match value {
+            FrameValue::Float(value) => Ok(value),
+            value => Err(invalid_type("float", value, self.gc.as_ref(), pin)),
         }
     }
 
     /// Pop a double from the operand stack.
     #[inline]
     pub fn pop_double(&mut self) -> Result<f64> {
-        let value = match self.pop()? {
-            Value::Double(value) => value,
-            value => return Err(invalid_type("double", value)),
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
         };
-        Ok(value)
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
+        match value {
+            FrameValue::Double(value) => Ok(value),
+            value => Err(invalid_type("double", value, self.gc.as_ref(), pin)),
+        }
     }
 
     /// Pop a null or object from the operand stack.
     #[inline]
-    pub fn pop_object(&mut self) -> Result<Option<Gc<RwLock<Reference>>>> {
-        let value = self.pop()?;
+    pub fn pop_object(&mut self) -> Result<Option<GcObject>> {
+        let Some(value) = self.stack.pop() else {
+            return Err(OperandStackUnderflow);
+        };
+        let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
-            Value::Object(reference) => Ok(reference),
-            value => Err(invalid_type("object", value)),
+            FrameValue::Object(href) => {
+                if href.is_null() {
+                    Ok(None)
+                } else if let Some(obj) = pin {
+                    Ok(Some(obj))
+                } else {
+                    Ok(self
+                        .gc
+                        .as_ref()
+                        .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href)))
+                }
+            }
+            value => Err(invalid_type("object", value, self.gc.as_ref(), pin)),
         }
     }
 
     /// Peek at the top value on the operand stack.
     #[inline]
     pub fn peek(&mut self) -> Result<Value> {
-        let Some(value) = self.stack.iter().last() else {
+        let len = self.stack.len();
+        let Some(&value) = self.stack.last() else {
             return Err(OperandStackUnderflow);
         };
-        Ok(value.clone())
+        Ok(value.into_value(self.gc.as_ref(), self.pinned_ref(len - 1).cloned()))
     }
 
     /// Get the number of values on the operand stack.
@@ -220,9 +470,8 @@ impl OperandStack {
 impl Display for OperandStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut values = Vec::new();
-        let stack = &self.stack;
-        for stack_entry in stack {
-            let value = stack_entry.to_string();
+        for (index, &stack_entry) in self.stack.iter().enumerate() {
+            let value = stack_entry.format_for_error(self.gc.as_ref(), self.pinned_ref(index));
             let chars: Vec<char> = value.chars().collect();
             if chars.len() > 100 {
                 let mut value = chars.iter().take(97).collect::<String>();
@@ -400,11 +649,19 @@ mod tests {
         let mut stack = OperandStack::with_max_size(2);
         let object = Reference::from(vec![42i8]);
         stack.push_object(None)?;
-        let wrapped_object = Gc::new(&collector, RwLock::new(object.clone())).clone_gc();
+        let Value::Object(Some(wrapped_object)) = Value::new_object(&collector, object) else {
+            panic!("expected object");
+        };
         stack.push_object(Some(wrapped_object))?;
         let popped = stack.pop_object()?;
         assert!(popped.is_some());
-        assert_eq!(*popped.expect("popped object").read(), object);
+        assert_eq!(
+            popped
+                .expect("popped object")
+                .as_reference()?
+                .as_byte_vec_ref()?,
+            &[42i8]
+        );
         assert!(stack.pop_object()?.is_none());
         Ok(())
     }

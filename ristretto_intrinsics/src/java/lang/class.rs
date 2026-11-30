@@ -15,9 +15,7 @@ use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, FieldAccessFlags, FieldType,
     JAVA_8, JAVA_11, JAVA_17, JAVA_21, MethodAccessFlags,
 };
-use ristretto_classloader::{Class, Method, Object, Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::RwLock;
+use ristretto_classloader::{Class, FlatObjectView, GcObject, Method, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
 use std::sync::Arc;
@@ -27,7 +25,7 @@ use tracing::debug;
 ///
 /// Only mirror names may translate the hidden `/0x` suffix: an ordinary internal
 /// name can legally end in the same text, while its binary mirror name uses dots.
-pub(crate) fn get_class_name(class: &Object) -> Result<String> {
+pub(crate) fn get_class_name(class: &FlatObjectView<'_>) -> Result<String> {
     let name = class.value("name")?.as_string()?;
     Ok(internal_name_from_mirror(name))
 }
@@ -293,7 +291,7 @@ fn for_name_0_boxed<T: Thread + 'static>(
 /// Resolve without initialization, consulting only this initiating loader's cache.
 async fn load_class_for_name<T: Thread + 'static>(
     thread: &Arc<T>,
-    loader: &Gc<RwLock<Reference>>,
+    loader: &GcObject,
     name: &str,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
@@ -364,13 +362,12 @@ pub async fn for_name_0<T: Thread + 'static>(
     if let Some(class_loader_ref) = class_loader {
         // Capture the classloader's class eagerly (cheap Arc refcount increment) so we can walk the
         // hierarchy lazily only if loadClass fails.
-        let loader_class = {
-            let guard = class_loader_ref.read();
+        let loader_class = class_loader_ref.as_reference().ok().and_then(|guard| {
             guard
                 .as_object_ref()
                 .ok()
                 .map(|obj| Arc::clone(obj.class()))
-        };
+        });
 
         let load_result = load_class_for_name(&thread, &class_loader_ref, &class_name).await;
 
@@ -2395,7 +2392,7 @@ mod tests {
         let (class, values) = value.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/Class;");
         let mut class_names = Vec::new();
-        for value in values.iter() {
+        for value in &values {
             let object = value.as_object_ref()?;
             let class_name = object.value("name")?;
             let class_name = class_name.as_string()?;
@@ -2432,10 +2429,7 @@ mod tests {
         let value = get_declared_fields_0(thread, parameters)
             .await?
             .expect("fields");
-        let (class, values) = {
-            let (class, values_guard) = value.as_class_vec_ref()?;
-            (class.clone(), values_guard.to_vec())
-        };
+        let (class, values) = value.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/reflect/Field;");
         let mut signatures = Vec::new();
         for value in values {
@@ -2475,10 +2469,7 @@ mod tests {
         let value = get_declared_methods_0(thread, parameters)
             .await?
             .expect("methods");
-        let (class, values) = {
-            let (class, values_guard) = value.as_class_vec_ref()?;
-            (class.clone(), values_guard.to_vec())
-        };
+        let (class, values) = value.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/reflect/Method;");
         let mut method_names = Vec::new();
         for value in values {
@@ -2602,7 +2593,7 @@ mod tests {
         let (class, values) = value.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/Class;");
         let mut class_names = Vec::new();
-        for value in values.iter() {
+        for value in &values {
             let object = value.as_object_ref()?;
             let class_name = object.value("name")?;
             let class_name = class_name.as_string()?;
@@ -2669,7 +2660,7 @@ mod tests {
         let (class, values) = members.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/Class;");
         // At least the class itself should be in the nest members
-        assert!(!values.is_empty());
+        assert_ne!(values, [] as [Value; 0]);
         Ok(())
     }
 

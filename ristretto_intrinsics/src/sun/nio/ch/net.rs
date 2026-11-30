@@ -901,10 +901,10 @@ pub async fn accept<T: Thread + 'static>(
         .await?;
     // Store in isas[0]
     let mut guard = isas.as_reference_mut()?;
-    if let Reference::Array(object_array) = &mut *guard
-        && let Some(first) = object_array.elements.first_mut()
+    if let ristretto_classloader::FlatReferenceMut::Array(object_array) = &mut *guard
+        && !object_array.is_empty()
     {
-        *first = isa;
+        object_array.set(0, isa)?;
     }
 
     // The descriptor is returned through new_fd_value. The native status is

@@ -2,9 +2,9 @@
 use super::*;
 use crate::Error::JavaError;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
-use ristretto_classloader::{ClassLoader, ClassPath};
+use ristretto_classloader::{ClassLoader, ClassPath, Object, Reference};
 
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing array-store owner".to_owned())),
@@ -31,8 +31,8 @@ async fn aastore_array_covariance_preserves_component_identity() -> Result<()> {
         .await?;
         let class = thread.class(value_name).await?;
         let reference = match value_name {
-            "[I" => Reference::IntArray(vec![1].into()),
-            "[J" => Reference::LongArray(vec![2].into()),
+            "[I" => Reference::IntArray(vec![1]),
+            "[J" => Reference::LongArray(vec![2]),
             _ => Reference::try_from((class, vec![Value::Object(None)]))?,
         };
         let value = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
@@ -137,14 +137,11 @@ async fn aastore_wait_owns_operands_without_holding_payload_guards() -> Result<(
             Reference::try_from((class, vec![Value::Object(None)]))?,
         )
         .await?;
-        let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
-        let array_weak =
-            ristretto_gc::GcWeak::new(owner(&array)?, ristretto_gc::ReferenceKind::Weak, 0);
-        let value_weak =
-            ristretto_gc::GcWeak::new(owner(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
-        let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-        let garbage_weak =
-            ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+        let value = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
+        let array_weak = owner(&array)?.downgrade();
+        let value_weak = owner(&value)?.downgrade();
+        let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+        let garbage_weak = owner(&garbage)?.downgrade();
         drop(garbage);
         let mut stack = OperandStack::with_max_size(3);
         stack.push(array)?;
@@ -163,7 +160,10 @@ async fn aastore_wait_owns_operands_without_holding_payload_guards() -> Result<(
             let array = array_weak
                 .upgrade()
                 .ok_or_else(|| InternalError("lost pending interpreter array".to_owned()))?;
-            assert!(array.try_write().is_some(), "payload guard spans an await");
+            assert!(
+                array.as_reference_mut().is_ok(),
+                "payload guard spans an await"
+            );
         }
         gc.collect_full()?;
         gc.collect_full()?;

@@ -1,6 +1,6 @@
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
@@ -20,7 +20,7 @@ pub async fn close_0<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let fd = {
         let guard = fd_value.as_reference()?;
-        let Reference::Object(object) = &*guard else {
+        let ristretto_classloader::FlatReference::Object(object) = &*guard else {
             return Ok(None);
         };
         object.value("fd")?.as_i32()?

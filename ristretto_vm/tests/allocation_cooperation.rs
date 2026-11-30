@@ -191,17 +191,17 @@ async fn array_initialization_yields_cancels_and_completes() -> Result<()> {
                     "wide" => {
                         let (_, children) = result.as_class_vec_ref()?;
                         assert_eq!(children.len(), 512);
-                        for child in children.iter() {
+                        for child in &children {
                             assert!(child.as_int_vec_ref()?.is_empty());
                         }
                     }
                     "deep" => {
                         let (_, children) = result.as_class_vec_ref()?;
                         assert_eq!(children.len(), 16);
-                        for child in children.iter() {
+                        for child in &children {
                             let (_, leaves) = child.as_class_vec_ref()?;
                             assert_eq!(leaves.len(), 8);
-                            for leaf in leaves.iter() {
+                            for leaf in &leaves {
                                 assert!(leaf.as_int_vec_ref()?.is_empty());
                             }
                         }

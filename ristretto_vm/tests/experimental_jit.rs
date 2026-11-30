@@ -19,7 +19,8 @@
 
 mod common;
 
-use ristretto_gc::{GarbageCollector, GcWeak, ReferenceKind, RootStorage};
+use ristretto_classloader::GcObjectWeak;
+use ristretto_gc::{GarbageCollector, ReferenceKind, RootStorage};
 use ristretto_vm::{ClassPath, ConfigurationBuilder, Error, Reference, Thread, VM, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -211,15 +212,14 @@ async fn lifetime(vm: &Arc<VM>, cancel: bool) -> TestResult {
     let Value::Object(Some(owner)) = &observed else {
         return Err("missing observed object".into());
     };
-    let weak = GcWeak::new(owner, ReferenceKind::Weak, 0);
+    let weak = GcObjectWeak::new(owner, ReferenceKind::Weak);
     class.set_static_value("observed", Value::Object(None))?;
     drop(observed);
-    let garbage =
-        Value::try_new_object(vm.garbage_collector(), Reference::IntArray(vec![99].into()))?;
+    let garbage = Value::try_new_object(vm.garbage_collector(), Reference::IntArray(vec![99]))?;
     let Value::Object(Some(owner)) = &garbage else {
         return Err("missing garbage object".into());
     };
-    let garbage_weak = GcWeak::new(owner, ReferenceKind::Weak, 0);
+    let garbage_weak = GcObjectWeak::new(owner, ReferenceKind::Weak);
     drop(garbage);
     vm.garbage_collector().collect_full()?;
     vm.garbage_collector().collect_full()?;

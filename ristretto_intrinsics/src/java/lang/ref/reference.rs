@@ -1,8 +1,6 @@
 use ristretto_classfile::VersionSpecification::{GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21};
-use ristretto_classloader::{JavaReferenceField, Value};
-#[cfg(test)]
-use ristretto_gc::Gc;
+use ristretto_classloader::{GcObject, JavaReferenceField, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result};
 use ristretto_types::{Thread, VM};
@@ -50,10 +48,8 @@ pub fn get_and_clear_reference_pending_list<T: Thread + 'static>(
     let vm = thread.vm()?;
     let gc = vm.garbage_collector();
     let mut head = Value::Object(None);
-    while let Some(reference) =
-        gc.take_pending_reference::<ristretto_gc::sync::RwLock<ristretto_classloader::Reference>>()?
-    {
-        let value = Value::Object(Some(reference));
+    while let Some((header, root_slot)) = gc.take_pending_flat_reference() {
+        let value = Value::Object(Some(GcObject::from_owned_root(gc, header, root_slot)));
         {
             let mut object = value.as_object_mut()?;
             let slot = object
@@ -121,12 +117,10 @@ pub async fn try_handle_pending<T: Thread + 'static>(
     if wait {
         gc.wait_for_pending_references().await;
     }
-    let Some(reference) = gc
-        .take_pending_reference::<ristretto_gc::sync::RwLock<ristretto_classloader::Reference>>()?
-    else {
+    let Some((header, root_slot)) = gc.take_pending_flat_reference() else {
         return Ok(Some(Value::from(false)));
     };
-    let reference = Value::Object(Some(reference));
+    let reference = Value::Object(Some(GcObject::from_owned_root(&gc, header, root_slot)));
     let cleaner = reference.as_object_ref()?.class().name() == "sun/misc/Cleaner";
     if cleaner {
         thread
@@ -171,7 +165,7 @@ mod tests {
         assert!(matches!(
             (&result, &value),
             (Some(Value::Object(Some(actual))), Value::Object(Some(expected)))
-                if Gc::ptr_eq(actual, expected)
+                if actual.ptr_eq(expected)
         ));
         clear_0(thread.clone(), Parameters::new(vec![reference.clone()]))?;
         assert_eq!(

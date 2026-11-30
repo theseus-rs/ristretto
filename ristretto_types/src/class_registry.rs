@@ -1,9 +1,9 @@
 use crate::{Result, Thread, VM};
 use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::{JAVA_8, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, Reference, Value};
+use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, GcObject, Value};
+use ristretto_gc::GarbageCollector;
 use ristretto_gc::sync::RwLock;
-use ristretto_gc::{GarbageCollector, Gc, GcRootGuard};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
@@ -36,7 +36,7 @@ impl VmExitState {
     }
 }
 
-type PackageModules = AHashMap<String, Arc<GcRootGuard<RwLock<Reference>>>>;
+type PackageModules = AHashMap<String, Arc<GcObject>>;
 
 /// Native metadata associated with Java class and class-loader mirrors.
 ///
@@ -68,8 +68,8 @@ impl Drop for DerivationGuard {
 #[derive(Debug)]
 struct InitiatingLoaderClasses {
     // Root the loader as well as its mirrors so pointer keys cannot be reused by GC.
-    _loader: GcRootGuard<RwLock<Reference>>,
-    classes: AHashMap<String, GcRootGuard<RwLock<Reference>>>,
+    _loader: GcObject,
+    classes: AHashMap<String, GcObject>,
 }
 
 impl ClassRegistry {
@@ -132,14 +132,14 @@ impl ClassRegistry {
     /// Returns an error if the module has no loader field.
     pub fn register_module_packages<'a>(
         &self,
-        collector: &Arc<GarbageCollector>,
+        _collector: &Arc<GarbageCollector>,
         module: &Value,
         packages: impl Iterator<Item = &'a String>,
     ) -> Result<()> {
         let loader = module.as_object_ref()?.value("loader")?;
         if let (Value::Object(Some(loader)), Value::Object(Some(module))) = (loader, module) {
             // Rooting the module also retains its loader, so identities cannot be recycled.
-            let root = Arc::new(collector.create_root_guard(module.clone()));
+            let root = Arc::new(module.clone());
             let mut all = self.named_packages.write();
             let by_package = all.entry(loader.identity()).or_default();
             for package in packages {
@@ -159,7 +159,7 @@ impl ClassRegistry {
             .read()
             .get(&loader.identity())?
             .get(package)
-            .map(|module| Value::Object(Some(module.clone_gc())))
+            .map(|module| Value::Object(Some(module.rooted_clone())))
     }
 
     /// Find a successful resolution by initiating loader and binary class name.
@@ -180,7 +180,7 @@ impl ClassRegistry {
     /// The initiating loader can differ from the defining loader, including a sibling.
     pub fn register_initiated_class(
         &self,
-        collector: &Arc<GarbageCollector>,
+        _collector: &Arc<GarbageCollector>,
         loader: &Value,
         name: &str,
         class: &Value,
@@ -192,12 +192,12 @@ impl ClassRegistry {
             .write()
             .entry(loader.as_handle_i64())
             .or_insert_with(|| InitiatingLoaderClasses {
-                _loader: collector.create_root_guard(loader.clone()),
+                _loader: loader.clone(),
                 classes: AHashMap::default(),
             })
             .classes
             .entry(name.to_string())
-            .or_insert_with(|| collector.create_root_guard(class.clone()));
+            .or_insert_with(|| class.clone());
     }
 
     /// Find or create the native metadata for a Java defining loader.
@@ -209,7 +209,7 @@ impl ClassRegistry {
         let root = vm.class_loader().read().await.clone();
         if let Value::Object(Some(expected)) = java_loader
             && let Some(Value::Object(Some(actual))) = root.object().await
-            && Gc::ptr_eq(expected, &actual)
+            && expected.ptr_eq(&actual)
         {
             return Ok(root);
         }
@@ -229,7 +229,7 @@ impl ClassRegistry {
             matches!(
                 (java_loader, app_loader),
                 (Value::Object(Some(expected)), Some(Value::Object(Some(actual))))
-                    if Gc::ptr_eq(expected, &actual)
+                    if expected.ptr_eq(&actual)
             )
             .then_some(ClassLoaderType::System)
         };
@@ -243,7 +243,7 @@ impl ClassRegistry {
             }
             if let (Value::Object(Some(expected)), Some(Value::Object(Some(actual)))) =
                 (java_loader, loader.object().await)
-                && Gc::ptr_eq(expected, &actual)
+                && expected.ptr_eq(&actual)
             {
                 return Ok(loader);
             }

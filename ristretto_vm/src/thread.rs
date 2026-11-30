@@ -530,9 +530,9 @@ impl JavaStack {
     fn push_interpreted(
         &mut self,
         thread: &Thread,
+        vm: &VM,
         call: MethodCall,
-        #[cfg(feature = "execution-profile")] vm: &VM,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<Value>>> {
         let MethodCall {
             class,
             method,
@@ -543,11 +543,15 @@ impl JavaStack {
         let slots = Frame::stack_slots_for(&method)?;
         let used_slots = self.checked_used_slots(slots, &class, &method)?;
         let mut state = self.take_state();
+        if thread.gc_context.is_some() {
+            // Fresh or recycled states are always empty, so unpinning drops no live roots.
+            let _ = state.unpin_for_sync(vm.garbage_collector());
+        }
         let caller = self
             .entries
             .last_mut()
             .and_then(|entry| entry.state.as_mut());
-        parameters.initialize(&mut state, &class, &method, caller)?;
+        let deferred = parameters.initialize(&mut state, &class, &method, caller)?;
         let frame = self.take_frame(&thread.thread, &class, &method);
         self.used_slots = used_slots;
         self.entries.push(StackEntry {
@@ -560,7 +564,7 @@ impl JavaStack {
         });
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
-        Ok(())
+        Ok(deferred)
     }
 
     fn frames(&self) -> Vec<Arc<Frame>> {
@@ -733,13 +737,23 @@ struct ActiveFrame<'a> {
 
 impl Drop for ActiveFrame<'_> {
     fn drop(&mut self) {
-        let mut stack = self.thread.stack.write();
-        if let Some(entry) = stack.entries.get_mut(self.depth)
-            && Arc::ptr_eq(&entry.frame, &self.frame)
+        let mut unpinned = (None, None);
         {
-            debug_assert!(entry.state.is_none());
-            entry.state = Some(std::mem::take(&mut self.state));
+            let mut stack = self.thread.stack.write();
+            if let Some(entry) = stack.entries.get_mut(self.depth)
+                && Arc::ptr_eq(&entry.frame, &self.frame)
+            {
+                debug_assert!(entry.state.is_none());
+                let mut state = std::mem::take(&mut self.state);
+                if self.thread.gc_context.is_some() {
+                    unpinned = state.take_pinned();
+                }
+                entry.state = Some(state);
+            }
         }
+        // Release pinned GlobalRoots strictly after `entry.state` is visible to `FrameRootScanner`
+        // and after `self.thread.stack` is unlocked.
+        drop(unpinned);
     }
 }
 
@@ -816,7 +830,7 @@ impl Thread {
         let max_stack_slots = max_stack_size / JAVA_STACK_SLOT_SIZE;
         let name = format!("Thread-{id}");
         let java_object = Value::Object(None);
-        Arc::new_cyclic(|thread| Thread {
+        let thread = Arc::new_cyclic(|thread| Thread {
             id,
             vm: vm_ref,
             thread: thread.clone(),
@@ -830,7 +844,24 @@ impl Thread {
             java_cl_loading: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
-        })
+        });
+        if let Some(context) = &thread.gc_context {
+            let weak_thread = Arc::downgrade(&thread);
+            let scanner: ristretto_gc::handshake::FrameRootScanner = Box::new(move |visitor| {
+                if let Some(thread) = weak_thread.upgrade() {
+                    let stack = thread.stack.read();
+                    for entry in &stack.entries {
+                        if let Some(state) = &entry.state {
+                            state.visit_roots(visitor);
+                        }
+                    }
+                }
+            });
+            if let Ok(mut guard) = context.slot().frame_root_scanner.lock() {
+                *guard = Some(scanner);
+            }
+        }
+        thread
     }
 
     /// Get the identifier of the thread.
@@ -1986,9 +2017,9 @@ impl Thread {
                     "Invalid synchronized class mirror".to_owned(),
                 ));
             };
-            reference.try_rooted_clone()?
+            reference.rooted_clone()
         } else if let Some(Value::Object(Some(reference))) = parameters.first() {
-            reference.try_rooted_clone()?
+            reference.rooted_clone()
         } else {
             return Ok(MonitorGuard::default());
         };
@@ -2132,11 +2163,12 @@ impl Thread {
         crate::native_stack::check_entry()?;
         let vm = self.vm()?;
 
-        let arguments = call.parameters.as_slice(caller.as_deref())?;
-        let scoped_access = Self::begin_scoped_access(&vm, &call.method, arguments);
+        let arguments = call.parameters.as_values(caller.as_deref())?;
+        let scoped_access = Self::begin_scoped_access(&vm, &call.method, &arguments);
         let monitor_guard = self
-            .acquire_sync_monitor(&call.class, &call.method, arguments)
+            .acquire_sync_monitor(&call.class, &call.method, &arguments)
             .await?;
+        drop(arguments);
 
         self.dispatch_ordinary_method(vm, call, caller, monitor_guard, scoped_access)
             .await
@@ -2222,15 +2254,10 @@ impl Thread {
                 let frame = stack.take_frame(&self.thread, &class, &method);
                 stack.push_jit(frame, has_return_type, monitor_guard)?;
             }
-            let result = jit::execute_cooperatively(
-                &jit_method,
-                parameters.as_slice(caller.as_deref())?,
-                gc,
-                &vm,
-                &thread,
-                &class,
-            )
-            .await;
+            let arguments = parameters.as_values(caller.as_deref())?;
+            let result =
+                jit::execute_cooperatively(&jit_method, &arguments, gc, &vm, &thread, &class).await;
+            drop(arguments);
             let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
             if let CallParameters::Stack(count) = parameters {
                 let caller = caller.ok_or_else(|| {
@@ -2252,28 +2279,43 @@ impl Thread {
         }
 
         let frame_slots = Frame::stack_slots_for(&method)?;
-        let mut stack = self.stack.write();
-        stack.check_capacity(frame_slots, &class, &method)?;
-        let mut state = stack.take_state();
-        parameters.initialize(&mut state, &class, &method, caller)?;
-        let frame = stack.take_frame(&self.thread, &class, &method);
-        stack.push(frame, state, has_return_type, monitor_guard, scoped_access)?;
+        let deferred = {
+            let mut stack = self.stack.write();
+            stack.check_capacity(frame_slots, &class, &method)?;
+            let mut state = stack.take_state();
+            if self.gc_context.is_some() {
+                let _ = state.unpin_for_sync(vm.garbage_collector());
+            }
+            let deferred = parameters.initialize(&mut state, &class, &method, caller)?;
+            let frame = stack.take_frame(&self.thread, &class, &method);
+            stack.push(frame, state, has_return_type, monitor_guard, scoped_access)?;
+            deferred
+        };
+        drop(deferred);
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
         Ok(DispatchResult::FramePushed)
     }
 
     fn active_frame(&self) -> Result<ActiveFrame<'_>> {
+        let gc = self.vm().ok().map(|vm| vm.garbage_collector().clone());
         let mut stack = self.stack.write();
         let depth = stack.entries.len().saturating_sub(1);
         let entry = stack
             .entries
             .last_mut()
             .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
-        let state = entry
+        let mut state = entry
             .state
             .take()
             .ok_or_else(|| InternalError("Interpreter frame state is already in use".to_owned()))?;
+        if self.gc_context.is_some()
+            && let Some(gc) = &gc
+        {
+            // Pin every live reference into GlobalRoots before releasing the stack lock so
+            // GC handshakes never lose roots while `entry.state` is leased across `.await`.
+            state.pin(gc);
+        }
         Ok(ActiveFrame {
             thread: self,
             depth,
@@ -2309,6 +2351,10 @@ impl Thread {
     /// Execute ordinary calls and returns within one bounded synchronous stack borrow.
     /// No intrinsic or asynchronous handler runs under this lock. Stack walkers can observe
     /// the complete frame chain and exact bytecode PCs at every batch boundary.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synchronous interpreter loop handles inline calls, zero-refcount returns, and safepoint exits"
+    )]
     fn run_sync_interpreter(&self, vm: &VM, base_depth: usize) -> Result<InterpreterExit> {
         let debug = event_enabled!(Level::DEBUG);
         let mut stack = self.stack.write();
@@ -2335,12 +2381,50 @@ impl Thread {
                             ExecutionResult::Call(call),
                         )));
                     }
-                    if let Err(error) = stack.push_interpreted(
-                        self,
-                        call,
-                        #[cfg(feature = "execution-profile")]
-                        vm,
-                    ) {
+                    match stack.push_interpreted(self, vm, call) {
+                        Ok(deferred) => {
+                            if deferred.is_some() {
+                                // Drop owned values outside stack lock.
+                                drop(stack);
+                                drop(deferred);
+                                return Ok(InterpreterExit::Boundary(BatchExit::Complete(
+                                    ExecutionResult::Continue,
+                                )));
+                            }
+                        }
+                        Err(error) => {
+                            return Ok(InterpreterExit::Boundary(BatchExit::Fault(error)));
+                        }
+                    }
+                }
+                BatchExit::ReturnFrame(ret_val) => {
+                    if debug || entry.monitor.is_held() {
+                        let rooted = ret_val.into_value(Some(vm.garbage_collector()), None);
+                        return Ok(InterpreterExit::Boundary(BatchExit::Complete(
+                            ExecutionResult::Return(Some(rooted)),
+                        )));
+                    }
+                    let entry = stack.pop().ok_or_else(|| {
+                        InternalError("Interpreter stack unexpectedly empty".to_owned())
+                    })?;
+                    let has_return_type = entry.has_return_type;
+                    if stack.entries.len() == base_depth {
+                        let rooted = ret_val.into_value(Some(vm.garbage_collector()), None);
+                        stack.recycle(entry.frame, entry.state);
+                        return Ok(InterpreterExit::Completed(Some(rooted)));
+                    }
+                    stack.recycle(entry.frame, entry.state);
+                    let caller = stack.entries.last_mut().ok_or_else(|| {
+                        InternalError("Interpreter caller unexpectedly missing".to_owned())
+                    })?;
+                    let state = caller.state.as_mut().ok_or_else(|| {
+                        InternalError("Interpreter caller state is already in use".to_owned())
+                    })?;
+                    if let Err(error) =
+                        caller
+                            .frame
+                            .complete_call_frame(state, ret_val, has_return_type)
+                    {
                         return Ok(InterpreterExit::Boundary(BatchExit::Fault(error)));
                     }
                 }
@@ -2371,6 +2455,13 @@ impl Thread {
                 }
                 boundary => return Ok(InterpreterExit::Boundary(boundary)),
             }
+            if self
+                .gc_context
+                .as_ref()
+                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
+            {
+                break;
+            }
         }
         Ok(InterpreterExit::Boundary(BatchExit::Complete(
             ExecutionResult::Continue,
@@ -2383,6 +2474,10 @@ impl Thread {
                 let vm = self.vm()?;
                 self.run_sync_interpreter(&vm, base_depth)
             };
+            // Service any pending zero-STW GC handshake immediately after releasing `self.stack`.
+            if let Some(context) = &self.gc_context {
+                context.poll_safepoint_if_needed();
+            }
             let boundary = match batch {
                 Ok(InterpreterExit::Completed(value)) => return Ok(value),
                 Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Continue))) => {
@@ -3098,12 +3193,7 @@ mod tests {
             parameters: vec![Value::Int(3)].into(),
             has_return_type: false,
         };
-        thread.stack.write().push_interpreted(
-            &thread,
-            call,
-            #[cfg(feature = "execution-profile")]
-            &vm,
-        )?;
+        thread.stack.write().push_interpreted(&thread, &vm, call)?;
         let count = thread.instruction_count();
         assert!(matches!(
             thread.run_sync_interpreter(&vm, 0)?,

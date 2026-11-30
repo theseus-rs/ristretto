@@ -480,7 +480,7 @@ fn interface_v4(interface: &Value) -> Result<Ipv4Addr> {
     }
     let addresses = interface.as_object_ref()?.value("addrs")?;
     let (_, addresses) = addresses.as_class_vec_ref()?;
-    for address in addresses.iter() {
+    for address in &addresses {
         if let InetAddressValue::V4(address) = inet_address_value(address)? {
             return Ok(address);
         }
@@ -529,10 +529,7 @@ mod tests {
     use ristretto_types::Error;
 
     fn byte_array<V: VM + ?Sized>(vm: &V, bytes: &[i8]) -> Value {
-        Value::new_object(
-            vm.garbage_collector(),
-            Reference::ByteArray(bytes.to_vec().into()),
-        )
+        Value::new_object(vm.garbage_collector(), Reference::ByteArray(bytes.to_vec()))
     }
 
     fn is_darwin_invalid_argument(error: &Error) -> bool {

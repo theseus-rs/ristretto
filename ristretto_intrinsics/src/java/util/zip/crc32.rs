@@ -108,7 +108,7 @@ pub fn update_bytes_0<T: Thread + 'static>(
     #[expect(clippy::cast_sign_loss)]
     let len = len as usize;
 
-    let guard = array_ref.read();
+    let guard = array_ref.as_reference()?;
     let bytes = guard.as_byte_vec_ref()?;
 
     let end = off.checked_add(len).ok_or({

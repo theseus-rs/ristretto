@@ -3221,6 +3221,7 @@ dependencies = [
  "indoc",
  "memchr",
  "parking_lot 0.13.0",
+ "portable-atomic",
  "reqwest",
  "ristretto_classfile",
  "ristretto_gc",

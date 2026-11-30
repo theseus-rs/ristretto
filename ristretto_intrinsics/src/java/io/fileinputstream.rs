@@ -423,8 +423,8 @@ pub async fn read_bytes<T: Thread + 'static>(
     let Some(bytes_ref) = bytes else {
         return Err(IoException("Cannot read bytes from reference".to_string()).into());
     };
-    let mut bytes_guard = bytes_ref.write();
-    let Reference::ByteArray(ref mut bytes) = *bytes_guard else {
+    let mut bytes_guard = bytes_ref.as_reference_mut()?;
+    let ristretto_classloader::FlatReferenceMut::ByteArray(ref mut bytes) = bytes_guard else {
         return Err(IoException("Cannot read bytes from reference".to_string()).into());
     };
 

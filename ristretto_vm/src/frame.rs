@@ -1,35 +1,42 @@
 use crate::Error::{InternalError, InvalidProgramCounter};
 
 use crate::field_ref_cache::FieldRefEntry;
+use crate::flat_fast::{self, AllocRefEntry};
 use crate::instruction::{
-    aaload, aastore, aastore_sync, aconst_null, aload, aload_0, aload_1, aload_2, aload_3, aload_w,
-    anewarray, areturn, arraylength, astore, astore_0, astore_1, astore_2, astore_3, astore_w,
-    athrow, baload, bastore, bipush, breakpoint, caload, castore, checkcast,
-    convert_error_to_throwable, d2f, d2i, d2l, dadd, daload, dastore, dcmpg, dcmpl, dconst_0,
-    dconst_1, ddiv, dload, dload_0, dload_1, dload_2, dload_3, dload_w, dmul, dneg, drem, dreturn,
-    dstore, dstore_0, dstore_1, dstore_2, dstore_3, dstore_w, dsub, dup, dup_x1, dup_x2, dup2,
-    dup2_x1, dup2_x2, f2d, f2i, f2l, fadd, faload, fastore, fcmpg, fcmpl, fconst_0, fconst_1,
-    fconst_2, fdiv, fload, fload_0, fload_1, fload_2, fload_3, fload_w, fmul, fneg, frem, freturn,
-    fstore, fstore_0, fstore_1, fstore_2, fstore_3, fstore_w, fsub, getfield, getstatic, goto_w,
-    i2b, i2c, i2d, i2f, i2l, i2s, iadd, iaload, iand, iastore, iconst_0, iconst_1, iconst_2,
-    iconst_3, iconst_4, iconst_5, iconst_m1, idiv, if_acmpeq, if_acmpne, if_icmpeq, if_icmpge,
-    if_icmpgt, if_icmple, if_icmplt, if_icmpne, ifeq, ifge, ifgt, ifle, iflt, ifne, ifnonnull,
-    ifnull, iinc, iinc_w, iload, iload_0, iload_1, iload_2, iload_3, iload_w, impdep1, impdep2,
-    imul, ineg, instanceof, invokedynamic, invokeinterface, invokespecial, invokestatic,
-    invokevirtual, ior, irem, ireturn, ishl, ishr, istore, istore_0, istore_1, istore_2, istore_3,
-    istore_w, isub, iushr, ixor, jsr, jsr_w, l2d, l2f, l2i, ladd, laload, land, lastore, lcmp,
-    lconst_0, lconst_1, ldc, ldc_w, ldc2_w, ldiv, lload, lload_0, lload_1, lload_2, lload_3,
-    lload_w, lmul, lneg, lookupswitch, lor, lrem, lreturn, lshl, lshr, lstore, lstore_0, lstore_1,
-    lstore_2, lstore_3, lstore_w, lsub, lushr, lxor, monitorenter, monitorexit, multianewarray,
-    new, newarray, nop, pop, pop2, process_throwable, putfield, putstatic, ret, ret_w, r#return,
-    saload, sastore, sipush, swap, tableswitch, wide,
+    aaload, aastore, aconst_null, aload, aload_0, aload_1, aload_2, aload_3, aload_w, anewarray,
+    areturn, arraylength, astore, astore_0, astore_1, astore_2, astore_3, astore_w, athrow, baload,
+    bastore, bipush, breakpoint, caload, castore, checkcast, convert_error_to_throwable, d2f, d2i,
+    d2l, dadd, daload, dastore, dcmpg, dcmpl, dconst_0, dconst_1, ddiv, dload, dload_0, dload_1,
+    dload_2, dload_3, dload_w, dmul, dneg, drem, dreturn, dstore, dstore_0, dstore_1, dstore_2,
+    dstore_3, dstore_w, dsub, dup, dup_x1, dup_x2, dup2, dup2_x1, dup2_x2, f2d, f2i, f2l, fadd,
+    faload, fastore, fcmpg, fcmpl, fconst_0, fconst_1, fconst_2, fdiv, fload, fload_0, fload_1,
+    fload_2, fload_3, fload_w, fmul, fneg, frem, freturn, fstore, fstore_0, fstore_1, fstore_2,
+    fstore_3, fstore_w, fsub, getfield, getstatic, goto_w, i2b, i2c, i2d, i2f, i2l, i2s, iadd,
+    iaload, iand, iastore, iconst_0, iconst_1, iconst_2, iconst_3, iconst_4, iconst_5, iconst_m1,
+    idiv, if_acmpeq, if_acmpne, if_icmpeq, if_icmpge, if_icmpgt, if_icmple, if_icmplt, if_icmpne,
+    ifeq, ifge, ifgt, ifle, iflt, ifne, ifnonnull, ifnull, iinc, iinc_w, iload, iload_0, iload_1,
+    iload_2, iload_3, iload_w, impdep1, impdep2, imul, ineg, instanceof, invokedynamic,
+    invokeinterface, invokespecial, invokestatic, invokevirtual, ior, irem, ireturn, ishl, ishr,
+    istore, istore_0, istore_1, istore_2, istore_3, istore_w, isub, iushr, ixor, jsr, jsr_w, l2d,
+    l2f, l2i, ladd, laload, land, lastore, lcmp, lconst_0, lconst_1, ldc, ldc_w, ldc2_w, ldiv,
+    lload, lload_0, lload_1, lload_2, lload_3, lload_w, lmul, lneg, lookupswitch, lor, lrem,
+    lreturn, lshl, lshr, lstore, lstore_0, lstore_1, lstore_2, lstore_3, lstore_w, lsub, lushr,
+    lxor, monitorenter, monitorexit, multianewarray, new, newarray, nop, pop, pop2,
+    process_throwable, putfield, putstatic, ret, ret_w, r#return, saload, sastore, sipush, swap,
+    tableswitch, wide,
 };
+use crate::local_variables::FrameValue;
 use crate::method_ref_cache::MethodRefEntry;
 use crate::reference_cache::ClassReferences;
 use crate::{LocalVariables, OperandStack, Result, Thread};
-use ristretto_classfile::attributes::{Instruction, LookupSwitch, TableSwitch};
-use ristretto_classloader::{Class, Method, Value};
+use ristretto_classfile::BaseType;
+use ristretto_classfile::attributes::{ArrayType, Instruction, LookupSwitch, TableSwitch};
+use ristretto_classloader::{
+    Class, FastRefStore, GcObject, Method, Value, flat_array_alloc_size, primitive_array_type_info,
+};
+use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_types::JavaError::StackOverflowError;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tracing::{Level, debug, event_enabled};
@@ -106,6 +113,8 @@ pub(crate) enum InstructionResult {
 #[derive(Debug)]
 pub(crate) enum BatchExit {
     Complete(ExecutionResult),
+    /// Zero-refcount return from an unpinned sync frame directly to its sync caller.
+    ReturnFrame(FrameValue),
     Async(Instruction),
     Yield,
     Fault(crate::Error),
@@ -146,6 +155,7 @@ pub struct Frame {
     invalid_program_counter: AtomicUsize,
     method_refs: OnceLock<Arc<ClassReferences<MethodRefEntry>>>,
     field_refs: OnceLock<Arc<ClassReferences<FieldRefEntry>>>,
+    alloc_refs: OnceLock<Arc<ClassReferences<AllocRefEntry>>>,
     allocation_class: OnceLock<(u16, Arc<Class>)>,
 }
 
@@ -164,7 +174,34 @@ impl Default for FrameState {
     }
 }
 
+pub(crate) type PinnedFrameRoots = (Option<Vec<Option<GcObject>>>, Option<Vec<Option<GcObject>>>);
+
 impl FrameState {
+    #[inline]
+    pub(crate) fn unpin_for_sync(&mut self, gc: &Arc<GarbageCollector>) -> PinnedFrameRoots {
+        (
+            self.locals.unpin_for_sync(gc),
+            self.stack.unpin_for_sync(gc),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn pin(&mut self, gc: &Arc<GarbageCollector>) {
+        self.locals.pin(gc);
+        self.stack.pin(gc);
+    }
+
+    #[inline]
+    pub(crate) fn take_pinned(&mut self) -> PinnedFrameRoots {
+        (self.locals.take_pinned(), self.stack.take_pinned())
+    }
+
+    #[inline]
+    pub(crate) fn visit_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        self.locals.visit_roots(visitor);
+        self.stack.visit_roots(visitor);
+    }
+
     #[inline]
     pub(crate) fn reset(
         &mut self,
@@ -174,6 +211,29 @@ impl FrameState {
     ) -> Result<()> {
         self.stack.reset(method.max_stack());
         let slots = self.locals.reset(parameters, method.max_locals());
+        if slots > method.max_locals() {
+            return Err(InternalError(format!(
+                "Method parameters require {slots} local-variable slots, but {}.{}{} declares {}",
+                class.name(),
+                method.name(),
+                method.descriptor(),
+                method.max_locals()
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn reset_frame_values(
+        &mut self,
+        class: &Class,
+        method: &Method,
+        parameters: impl IntoIterator<Item = FrameValue>,
+    ) -> Result<()> {
+        self.stack.reset(method.max_stack());
+        let slots = self
+            .locals
+            .reset_frame_values(parameters, method.max_locals());
         if slots > method.max_locals() {
             return Err(InternalError(format!(
                 "Method parameters require {slots} local-variable slots, but {}.{}{} declares {}",
@@ -211,27 +271,18 @@ impl From<Vec<Value>> for CallParameters {
 }
 
 impl CallParameters {
-    pub(crate) fn as_slice<'a>(&'a self, caller: Option<&'a FrameState>) -> Result<&'a [Value]> {
+    pub(crate) fn as_values<'a>(
+        &'a self,
+        caller: Option<&'a FrameState>,
+    ) -> Result<Cow<'a, [Value]>> {
         match self {
-            Self::Owned(values) | Self::Polymorphic(values, _) => Ok(values),
-            Self::Stack(count) => Self::caller(caller)?.stack.last_values(*count),
+            Self::Owned(values) | Self::Polymorphic(values, _) => Ok(Cow::Borrowed(values)),
+            Self::Stack(count) => Ok(Cow::Owned(Self::caller(caller)?.stack.last_values(*count)?)),
         }
     }
 
     fn caller(caller: Option<&FrameState>) -> Result<&FrameState> {
         caller.ok_or_else(|| InternalError("Missing caller for stack arguments".to_owned()))
-    }
-
-    pub(crate) fn into_values(self, caller: Option<&mut FrameState>) -> Result<Vec<Value>> {
-        match self {
-            Self::Owned(values) | Self::Polymorphic(values, _) => Ok(values),
-            Self::Stack(count) => {
-                let caller = caller.ok_or_else(|| {
-                    InternalError("Missing caller for stack arguments".to_owned())
-                })?;
-                Ok(caller.stack.drain_values(count)?.collect())
-            }
-        }
     }
 
     /// Transfer ownership directly into inline intrinsic argument storage.
@@ -262,16 +313,45 @@ impl CallParameters {
         class: &Class,
         method: &Method,
         caller: Option<&mut FrameState>,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<Value>>> {
         match self {
             Self::Owned(values) | Self::Polymorphic(values, _) => {
-                state.reset(class, method, values)
+                if state.stack.is_unpinned_sync() {
+                    state.reset_frame_values(
+                        class,
+                        method,
+                        values.iter().map(FrameValue::from_value),
+                    )?;
+                    // Return owned values so caller drops their GlobalRoots outside stack.write().
+                    Ok(Some(values))
+                } else {
+                    state.reset(class, method, values)?;
+                    Ok(None)
+                }
             }
             Self::Stack(count) => {
                 let caller = caller.ok_or_else(|| {
                     InternalError("Missing caller for stack arguments".to_owned())
                 })?;
-                state.reset(class, method, caller.stack.drain_values(count)?)
+                if state.stack.is_unpinned_sync() && caller.stack.is_unpinned_sync() {
+                    state.reset_frame_values(
+                        class,
+                        method,
+                        caller.stack.drain_frame_values(count)?,
+                    )?;
+                    Ok(None)
+                } else if state.stack.is_unpinned_sync() {
+                    let values: Vec<Value> = caller.stack.drain_values(count)?.collect();
+                    state.reset_frame_values(
+                        class,
+                        method,
+                        values.iter().map(FrameValue::from_value),
+                    )?;
+                    Ok(Some(values))
+                } else {
+                    state.reset(class, method, caller.stack.drain_values(count)?)?;
+                    Ok(None)
+                }
             }
         }
     }
@@ -291,6 +371,7 @@ impl Frame {
             invalid_program_counter: AtomicUsize::new(0),
             method_refs: OnceLock::new(),
             field_refs: OnceLock::new(),
+            alloc_refs: OnceLock::new(),
             allocation_class: OnceLock::new(),
         }
     }
@@ -300,6 +381,7 @@ impl Frame {
         if !Arc::ptr_eq(&self.class, class) {
             self.method_refs.take();
             self.field_refs.take();
+            self.alloc_refs.take();
             self.allocation_class.take();
             self.class = class.clone();
         }
@@ -326,6 +408,7 @@ impl Frame {
     pub fn class_mut(&mut self) -> &mut Arc<Class> {
         self.method_refs.take();
         self.field_refs.take();
+        self.alloc_refs.take();
         self.allocation_class.take();
         &mut self.class
     }
@@ -364,6 +447,24 @@ impl Frame {
             .field_ref_cache()
             .for_class(&self.class);
         Ok(self.field_refs.get_or_init(|| entries))
+    }
+
+    #[inline]
+    pub(crate) fn alloc_refs(&self) -> Result<&ClassReferences<AllocRefEntry>> {
+        match self.alloc_refs.get() {
+            Some(entries) => Ok(entries),
+            None => self.initialize_alloc_refs(),
+        }
+    }
+
+    #[cold]
+    fn initialize_alloc_refs(&self) -> Result<&ClassReferences<AllocRefEntry>> {
+        let entries = self
+            .thread()?
+            .vm()?
+            .alloc_ref_cache()
+            .for_class(&self.class);
+        Ok(self.alloc_refs.get_or_init(|| entries))
     }
 
     /// The constant-pool index belongs to this frame's exact referring class.
@@ -503,6 +604,10 @@ impl Frame {
                 return Ok(ExecutionResult::Continue);
             }
             BatchExit::Complete(result) => return Ok(result),
+            BatchExit::ReturnFrame(fv) => {
+                let value = fv.into_value(state.stack.collector(), None);
+                return Ok(ExecutionResult::Return(Some(value)));
+            }
             BatchExit::Async(instruction) => {
                 // Loading/bootstrap work can re-enter Java execution. Keep the recursive
                 // future boundary here, reached only after a synchronous cache miss.
@@ -963,11 +1068,6 @@ impl Frame {
                     },
                     Instruction::Dastore => match dastore(stack) {
                         Ok(()) => cursor += 1,
-                        Err(error) => break 'batch Ok(BatchExit::Fault(error)),
-                    },
-                    Instruction::Aastore => match aastore_sync(stack) {
-                        Ok(true) => cursor += 1,
-                        Ok(false) => break 'batch Ok(BatchExit::Async(Instruction::Aastore)),
                         Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                     },
                     Instruction::Bastore => match bastore(stack) {
@@ -1500,6 +1600,12 @@ impl Frame {
                         };
                     }
                     Instruction::Areturn => {
+                        if stack.is_unpinned_sync() {
+                            break 'batch match stack.pop_heap_ref() {
+                                Ok(href) => Ok(BatchExit::ReturnFrame(FrameValue::Object(href))),
+                                Err(error) => Ok(BatchExit::Fault(error)),
+                            };
+                        }
                         break 'batch match areturn(stack) {
                             Ok(result) => Ok(BatchExit::Complete(result)),
                             Err(error) => Ok(BatchExit::Fault(error)),
@@ -1544,12 +1650,204 @@ impl Frame {
                         Ok(()) => cursor += 1,
                         Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                     },
+                    Instruction::New(index) => {
+                        if let Some(gc) = stack.collector()
+                            && let Ok(entries) = self.alloc_refs()
+                            && let Some(entry) = entries.get(*index)
+                            && let Some(&(type_id, size, extra_flags, _)) = entry.instance.get()
+                            && extra_flags == 0
+                            && let Some(href) = gc.try_alloc_flat_fast_unrooted(size, type_id, 0, 0)
+                        {
+                            match stack.push_heap_ref(href) {
+                                Ok(()) => cursor += 1,
+                                Err(error) => break 'batch Ok(BatchExit::Fault(error)),
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
+                    Instruction::Newarray(array_type) => {
+                        if let Some(gc) = stack.collector()
+                            && let Ok(FrameValue::Int(count)) = stack.peek_frame_at(0)
+                        {
+                            if count < 0 {
+                                stack.discard(1);
+                                break 'batch Ok(BatchExit::Fault(
+                                    crate::JavaError::NegativeArraySizeException(count.to_string())
+                                        .into(),
+                                ));
+                            }
+                            let base_type = match array_type {
+                                ArrayType::Boolean => BaseType::Boolean,
+                                ArrayType::Byte => BaseType::Byte,
+                                ArrayType::Char => BaseType::Char,
+                                ArrayType::Float => BaseType::Float,
+                                ArrayType::Double => BaseType::Double,
+                                ArrayType::Short => BaseType::Short,
+                                ArrayType::Int => BaseType::Int,
+                                ArrayType::Long => BaseType::Long,
+                            };
+                            let (type_id, elem_size) = primitive_array_type_info(&base_type);
+                            if let Ok(len) = usize::try_from(count)
+                                && let Ok((total_size, aux)) = flat_array_alloc_size(len, elem_size)
+                                && total_size <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE
+                                && let Some(href) =
+                                    gc.try_alloc_flat_fast_unrooted(total_size, type_id, aux, 0)
+                            {
+                                stack.discard(1);
+                                match stack.push_heap_ref(href) {
+                                    Ok(()) => cursor += 1,
+                                    Err(error) => break 'batch Ok(BatchExit::Fault(error)),
+                                }
+                            } else {
+                                break 'batch Ok(BatchExit::Async(instruction.clone()));
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
+                    Instruction::Anewarray(index) => {
+                        if let Some(gc) = stack.collector()
+                            && let Ok(entries) = self.alloc_refs()
+                            && let Some(entry) = entries.get(*index)
+                            && let Some(&(type_id, _)) = entry.ref_array.get()
+                            && let Ok(FrameValue::Int(count)) = stack.peek_frame_at(0)
+                        {
+                            if count < 0 {
+                                stack.discard(1);
+                                break 'batch Ok(BatchExit::Fault(
+                                    crate::JavaError::NegativeArraySizeException(count.to_string())
+                                        .into(),
+                                ));
+                            }
+                            if let Ok(len) = usize::try_from(count)
+                                && let Ok((total_size, aux)) =
+                                    flat_array_alloc_size(len, size_of::<HeapRef>())
+                                && total_size <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE
+                                && let Some(href) =
+                                    gc.try_alloc_flat_fast_unrooted(total_size, type_id, aux, 0)
+                            {
+                                stack.discard(1);
+                                match stack.push_heap_ref(href) {
+                                    Ok(()) => cursor += 1,
+                                    Err(error) => break 'batch Ok(BatchExit::Fault(error)),
+                                }
+                            } else {
+                                break 'batch Ok(BatchExit::Async(instruction.clone()));
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
+                    Instruction::Aastore => {
+                        if let Some(gc) = stack.collector()
+                            && let Ok(FrameValue::Object(val_href)) = stack.peek_frame_at(0)
+                            && let Ok(FrameValue::Int(index)) = stack.peek_frame_at(1)
+                            && let Ok(FrameValue::Object(arr_href)) = stack.peek_frame_at(2)
+                        {
+                            if arr_href.is_null() {
+                                stack.discard(3);
+                                break 'batch Ok(BatchExit::Fault(
+                                    crate::JavaError::NullPointerException(None).into(),
+                                ));
+                            }
+                            match flat_fast::try_write_ref_elem(gc, arr_href, index, val_href) {
+                                FastRefStore::Stored => {
+                                    stack.discard(3);
+                                    cursor += 1;
+                                }
+                                FastRefStore::OutOfBounds { index, length } => {
+                                    stack.discard(3);
+                                    break 'batch Ok(BatchExit::Fault(
+                                        crate::JavaError::ArrayIndexOutOfBoundsException {
+                                            index,
+                                            length,
+                                        }
+                                        .into(),
+                                    ));
+                                }
+                                FastRefStore::SlowPath => {
+                                    break 'batch Ok(BatchExit::Async(instruction.clone()));
+                                }
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
+                    Instruction::Checkcast(index) => {
+                        if let Ok(FrameValue::Object(href)) = stack.peek_frame_at(0) {
+                            if href.is_null() {
+                                cursor += 1;
+                            } else if let Ok(entries) = self.alloc_refs()
+                                && let Some(entry) = entries.get(*index)
+                                && let Some(&check) = entry.type_check.get()
+                            {
+                                let matched = match check {
+                                    flat_fast::CachedTypeCheck::AnyObject => true,
+                                    flat_fast::CachedTypeCheck::PrimitiveArray(tid)
+                                    | flat_fast::CachedTypeCheck::ExactClass {
+                                        type_id: tid, ..
+                                    } => flat_fast::header_type_id(href) == tid,
+                                };
+                                if matched {
+                                    cursor += 1;
+                                } else {
+                                    break 'batch Ok(BatchExit::Async(instruction.clone()));
+                                }
+                            } else {
+                                break 'batch Ok(BatchExit::Async(instruction.clone()));
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
+                    Instruction::Instanceof(index) => {
+                        if let Ok(FrameValue::Object(href)) = stack.peek_frame_at(0) {
+                            if href.is_null() {
+                                stack.discard(1);
+                                match stack.push_int(0) {
+                                    Ok(()) => cursor += 1,
+                                    Err(error) => break 'batch Ok(BatchExit::Fault(error)),
+                                }
+                            } else if let Ok(entries) = self.alloc_refs()
+                                && let Some(entry) = entries.get(*index)
+                                && let Some(&check) = entry.type_check.get()
+                            {
+                                let result = match check {
+                                    flat_fast::CachedTypeCheck::AnyObject => Some(1),
+                                    flat_fast::CachedTypeCheck::PrimitiveArray(tid) => {
+                                        Some(i32::from(flat_fast::header_type_id(href) == tid))
+                                    }
+                                    flat_fast::CachedTypeCheck::ExactClass {
+                                        type_id: tid,
+                                        is_final_non_array,
+                                    } => {
+                                        if flat_fast::header_type_id(href) == tid {
+                                            Some(1)
+                                        } else if is_final_non_array {
+                                            Some(0)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(flag) = result {
+                                    stack.discard(1);
+                                    match stack.push_int(flag) {
+                                        Ok(()) => cursor += 1,
+                                        Err(error) => break 'batch Ok(BatchExit::Fault(error)),
+                                    }
+                                } else {
+                                    break 'batch Ok(BatchExit::Async(instruction.clone()));
+                                }
+                            } else {
+                                break 'batch Ok(BatchExit::Async(instruction.clone()));
+                            }
+                        } else {
+                            break 'batch Ok(BatchExit::Async(instruction.clone()));
+                        }
+                    }
                     Instruction::Invokedynamic(_)
-                    | Instruction::New(_)
-                    | Instruction::Newarray(_)
-                    | Instruction::Anewarray(_)
-                    | Instruction::Checkcast(_)
-                    | Instruction::Instanceof(_)
                     | Instruction::Monitorenter
                     | Instruction::Monitorexit
                     | Instruction::Multianewarray(_, _) => {
@@ -1687,6 +1985,24 @@ impl Frame {
             // An intrinsic returning `None` for a non-void method denotes a null reference (for example, `TimeZone.getSystemGMTOffsetID`, whose native contract already documents null as its "no fixed offset" result); pushing it keeps the caller's operand stack balanced.
             let value = value.unwrap_or(Value::Object(None));
             state.stack.push(value)?;
+        }
+        self.instruction_index.store(
+            self.instruction_index.load(Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Zero-refcount completion of a synchronous interpreted call returning a raw `FrameValue`.
+    #[inline]
+    pub(crate) fn complete_call_frame(
+        &self,
+        state: &mut FrameState,
+        value: FrameValue,
+        has_return_type: bool,
+    ) -> Result<()> {
+        if has_return_type {
+            state.stack.push_frame_value(value)?;
         }
         self.instruction_index.store(
             self.instruction_index.load(Ordering::Relaxed) + 1,

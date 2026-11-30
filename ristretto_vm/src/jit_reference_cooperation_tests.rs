@@ -94,18 +94,16 @@ async fn lifecycle(concurrent: bool, workers: usize, mixed: bool) -> Result<()> 
             "generated allocation was not observed".to_owned(),
         ));
     };
-    let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner.downgrade();
     class.set_static_value("observed", Value::Object(None))?;
     drop(observed);
-    let unrelated = Value::try_new_object_async(
-        gc,
-        ristretto_classloader::Reference::IntArray(vec![99].into()),
-    )
-    .await?;
+    let unrelated =
+        Value::try_new_object_async(gc, ristretto_classloader::Reference::IntArray(vec![99]))
+            .await?;
     let Value::Object(Some(owner)) = &unrelated else {
         return Err(InternalError("missing unrelated owner".to_owned()));
     };
-    let unrelated_weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let unrelated_weak = owner.downgrade();
     drop(unrelated);
     gc.collect_full()?;
     gc.collect_full()?;

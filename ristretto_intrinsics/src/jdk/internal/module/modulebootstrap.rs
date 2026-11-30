@@ -656,7 +656,7 @@ async fn update_loaded_class_modules<T: Thread + 'static>(
         };
         let same = !current_module.is_null()
             && match (&current_module, canonical) {
-                (Value::Object(Some(a)), Value::Object(Some(b))) => ristretto_gc::Gc::ptr_eq(a, b),
+                (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
                 _ => false,
             };
         if same {
@@ -1205,26 +1205,47 @@ async fn populate_hashed_map<T: Thread + 'static>(
         .checked_next_power_of_two()
         .unwrap_or(1 << 30)
         .min(1 << 30);
-    let mut buckets =
-        ristretto_types::array::allocate_array_in_async(gc, capacity, Value::Object(None)).await?;
+    let table_obj = ristretto_classloader::GcObject::try_new_reference_array_async(
+        gc,
+        &node_array_class,
+        capacity,
+    )
+    .await?;
 
     for (hash, key, value) in entries {
         let hash = spread_hash(hash);
         let bucket_index = usize::try_from(hash.cast_unsigned())? & (capacity - 1);
-        let bucket = buckets.get_mut(bucket_index).ok_or_else(|| {
-            ristretto_types::Error::InternalError("invalid hash bucket".to_string())
-        })?;
-        let next = std::mem::replace(bucket, Value::Object(None));
+        let next = match table_obj.as_reference()? {
+            ristretto_classloader::FlatReference::Array(arr) => {
+                arr.get(bucket_index).ok_or_else(|| {
+                    ristretto_types::Error::InternalError("invalid hash bucket".to_string())
+                })?
+            }
+            _ => {
+                return Err(ristretto_types::Error::InternalError(
+                    "invalid hash bucket".to_string(),
+                ));
+            }
+        };
         let mut node = Object::new_in_async(gc, node_class.clone()).await?;
         node.set_value_unchecked("hash", Value::Int(hash))?;
         node.set_value_unchecked("key", key)?;
         node.set_value_unchecked("value", value)?;
         node.set_value_unchecked("next", next)?;
-        *bucket = Value::try_from_object_async(gc, node).await?;
+        let node_val = Value::try_from_object_async(gc, node).await?;
+        match table_obj.as_reference()? {
+            ristretto_classloader::FlatReference::Array(arr) => {
+                arr.set(bucket_index, node_val)?;
+            }
+            _ => {
+                return Err(ristretto_types::Error::InternalError(
+                    "invalid hash bucket".to_string(),
+                ));
+            }
+        }
     }
 
-    let table = Reference::try_from((node_array_class, buckets))?;
-    let table = Value::try_new_object_async(gc, table).await?;
+    let table = Value::Object(Some(table_obj));
     let mut map_object = map.as_object_mut()?;
     map_object.set_value_unchecked("table", table)?;
     map_object.set_value_unchecked("size", Value::Int(i32::try_from(size)?))?;

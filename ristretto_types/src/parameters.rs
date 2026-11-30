@@ -1,8 +1,6 @@
 use crate::Error::{InvalidOperand, ParametersUnderflow};
 use crate::Result;
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::Gc;
-use ristretto_gc::sync::RwLock;
+use ristretto_classloader::{GcObject, Value};
 use smallvec::SmallVec;
 use std::fmt::Display;
 
@@ -56,7 +54,7 @@ impl Parameters {
     }
 
     /// Push a reference onto the parameters.
-    pub fn push_reference(&mut self, value: Option<Gc<RwLock<Reference>>>) {
+    pub fn push_reference(&mut self, value: Option<GcObject>) {
         self.push(Value::Object(value));
     }
 
@@ -141,7 +139,7 @@ impl Parameters {
     ///
     /// # Errors
     /// Returns `InvalidOperand` if the value is not a reference, or `ParametersUnderflow` if empty.
-    pub fn pop_reference(&mut self) -> Result<Option<Gc<RwLock<Reference>>>> {
+    pub fn pop_reference(&mut self) -> Result<Option<GcObject>> {
         let value = self.pop()?;
         match value {
             Value::Object(reference) => Ok(reference),
