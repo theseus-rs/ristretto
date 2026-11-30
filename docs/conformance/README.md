@@ -1,170 +1,60 @@
-# JVM conformance matrix
+# Ristretto Conformance Suite (Java 8, 11, 17, 21, 25)
 
-The chapter catalogs follow the [Java SE 25 JVMS table of contents][jvms]. Each file includes the
-published sections for that chapter, expected behavior, and links to fixtures where available.
+The conformance suite tracks executable, specification-anchored verification of Ristretto against
+the Java Virtual Machine Specification (JVMS), Java Language Specification (JLS), and core Java SE
+APIs across all supported LTS releases (**Java 8, 11, 17, 21, and 25**).
 
-- [1. Introduction and preview features](jvms-1-intro.toml)
-- [2. Structure of the virtual machine](jvms-2-structure.toml)
-- [3. Compiling for the virtual machine](jvms-3-compiling.toml)
-- [4. Class-file format and verification](jvms-4-class-file.toml)
-- [5. Loading, linking, and initialization](jvms-5-linking.toml)
-- [6. Instruction execution and exceptions](jvms-6-instructions.toml)
-- [7. Opcode encodings](jvms-7-opcodes.toml)
+## Layout & 1:1 Convention
 
-For example, `JVMS.4.VERIFY.IADD` describes the verifier's operand types, `JVMS.6.IADD` describes
-the arithmetic result, and `JVMS.7.IADD` identifies the encoded byte. The three cases can have
-different coverage. A `planned` case records an expected result awaiting executable evidence.
-Chapter 3 uses example program behavior as its oracle. Compilers may emit different bytecode for
-the same expression.
+Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/` 1:1:
 
-In these files, `[context]` identifies overviews and informative material. The `[anchors]` lists
-index the specification's named passages under each section. Append a suffix to the section's URL
-fragment to locate a passage. For a chapter URL, start with `jvms-N`, where `N` is the chapter
-number. Chapter 4 also lists the full fragments for named grammar productions in `[productions]`.
-An anchor identifies source material. Executable evidence belongs to individual `[[case]]` entries.
+- `docs/conformance/jvms/ch1_intro.toml` ↔ `tests/conformance/jvms/ch1_intro/`
+- `docs/conformance/jvms/ch2_structure.toml` ↔ `tests/conformance/jvms/ch2_structure/`
+- `docs/conformance/jvms/ch3_compiling.toml` ↔ `tests/conformance/jvms/ch3_compiling/`
+- `docs/conformance/jvms/ch4_class_file.toml` ↔ `tests/conformance/jvms/ch4_class_file/`
+- `docs/conformance/jvms/ch5_linking.toml` ↔ `tests/conformance/jvms/ch5_linking/`
+- `docs/conformance/jvms/ch6_instructions.toml` ↔ `tests/conformance/jvms/ch6_instructions/`
+- `docs/conformance/jvms/ch7_opcodes.toml` ↔ `tests/conformance/jvms/ch7_opcodes/`
+- `docs/conformance/api/invoke/varhandle.toml` ↔ `tests/conformance/api/invoke/varhandle/`
 
-[jvms]: https://docs.oracle.com/javase/specs/jvms/se25/html/index.html
+Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 
-[The VarHandle catalog](varhandle.toml) maps Java SE API contracts, Java Memory Model guarantees,
-and JVMS linkage and instruction rules to executable compatibility fixtures. Each requirement has a
-stable ID, specification links, applicable JDKs, an expected observation, and source method anchors.
-A condition is identified by the requirement ID, JDK, and named axis values. Counts describe the
-catalog's test conditions. They do not measure the fraction of the JVMS implemented.
+1. **Single source of truth**: Every catalog (`version = 2`) declares its `suite`, `id_prefix`,
+   applicable `java` versions (`$all`, `$jdk11_plus`, `$jdk17_plus`, `$jdk21_plus`, `$jdk25`),
+   optional compilation/runtime settings (`release`, `jvm_args`, `system_properties`,
+   `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `timeout_secs`), and scoped
+   `[[case.xfail]]` entries. No per-directory `runtime.properties` files are used.
+2. **Strict 1:1 directory per requirement ID**: Every implemented `[[case]]` maps deterministically
+   from its `id` (stripping `id_prefix`, normalizing `.`/`-` to `_`, lowercasing, prefixing `s` if
+   starting with a digit) to `<suite>/<dir>/Test.java`. Every catalog enforces `inventory = true`.
+3. **Shared Java 8+ bytecode support**: `tests/conformance/support/` provides zero-dependency
+   `support.ClassBuilder`, `support.CodeBuilder`, `support.MemoryLoader`, and `support.Checks`
+   compiled once per JDK so bytecode/class-file/linking tests run uniformly on Java 8–25. Optional
+   suite-local helpers live under `<suite>/_support/`.
+4. **Dual-mode differential oracle**: By default (`oracle = "differential"`), `conformance.rs`
+   compares exit code and stdout against the matching OpenJDK release for both interpreter (`int`)
+   and JIT (`jit`). Cases may opt into `oracle = "exit_code"` (matching non-zero exit codes) or
+   `oracle = "spec"` (self-checking invariants).
+5. **Scoped `xfail` with automatic `xpass` failure**: Known Ristretto VM/JIT gaps are declared with
+   `[[case.xfail]]` scoped by `java` and `engine` (`int`, `jit`, or `all`) plus a `reason`. When a
+   VM fix resolves an `xfail`, the harness fails with `xpass` so stale entries are removed.
 
-## Read and reproduce the matrix
-
-Run these commands from the repository root with Python 3.11 or newer. The first validates every
-catalog. The other two show the conditions and expected results for a selected requirement.
+## Validate & Run
 
 ```sh
+# Validate all v2 catalogs, 1:1 inventory, evidence anchors, and enumerations
 python3 docs/conformance/matrix.py
-python3 docs/conformance/matrix.py --id JVMS.6.IADD --tsv
-python3 docs/conformance/matrix.py --id VH.FINAL.MODES --tsv
+
+# Print per-suite, per-JDK Markdown scorecard (without or with execution results)
+python3 docs/conformance/matrix.py --scorecard
+python3 docs/conformance/matrix.py --scorecard --results target/conformance/results.json
+
+# Run the conformance harness (filterable by suite, JDK, engine, regex, or shard)
+CONFORMANCE_SUITE='jvms/ch5_linking' CONFORMANCE_JAVA='8,11,17,21,25' \
+  cargo test --profile release-tests -p ristretto_vm --test conformance \
+  -- --exact conformance_tests --nocapture
+
+# Export expanded TSV or failures from JSON report(s)
+python3 docs/conformance/matrix.py --tsv --results target/conformance/results.json > target/conformance/matrix.tsv
+python3 docs/conformance/matrix.py --failures --results target/conformance/results.json > target/conformance/failures.tsv
 ```
-
-To capture VarHandle execution evidence, run the compatibility harness and retain its exit status
-and log. For all compatibility fixtures, omit the `TEST_FILTER` assignment in the command below. The
-harness compiles each fixture for its configured releases, obtains output from the matching
-reference JDK, and compares Ristretto interpreter and JIT output independently. The catalog includes
-Java 11, 17, 21, and 25 where the tested API is available.
-
-```sh
-mkdir -p target/conformance
-TEST_FILTER='^method/varhandle/' RUST_LOG=info cargo test --profile release-tests \
-  -p ristretto_vm --test compatibility -- --exact compatibility_tests --nocapture \
-  >target/conformance/varhandle.log 2>&1
-```
-
-The stack-exhaustion case in chapter 2 uses the `resource_errors` integration harness, which starts
-bounded JVM subprocesses. Its results are recorded in `target/resource-errors/results.json`.
-
-The export can also be generated after a failing run. It includes the expected outcome alongside the
-observed result of the enclosing fixture for each engine.
-
-```sh
-python3 docs/conformance/matrix.py --tsv --log target/conformance/varhandle.log \
-  >target/conformance/varhandle.tsv
-python3 docs/conformance/matrix.py --failures --log target/conformance/varhandle.log \
-  >target/conformance/failures.tsv
-```
-
-`fixture_int` and `fixture_jit` are **fixture-level** observations. A pass records agreement with
-the reference run for the cases exercised by that fixture. A failure may stop execution at its first
-failing assertion. The field and array matrix resets writable storage for each call and reports each
-failed storage, carrier, mode, and route on standard error. The failure export preserves those
-diagnostics. Use the fixture/JDK name to find its diagnostic in the log. An engine without a
-matching result is marked `unobserved`, including when reference execution or compilation failed.
-Preserve the catalog, source revision or working-tree diff, platform, JDK builds, and log together
-when comparing runs. Multiple `--log` arguments apply in command-line order for reruns of the same
-sources and environment.
-
-## Extend coverage
-
-Add a TOML catalog in this directory or extend an existing one. A catalog declares its format
-version, a suite path relative to `tests/`, and a `[spec]` table of section URLs. JVMS requirements
-can use a chapter, section, or instruction anchor. API and memory-order rules can cite the Java SE
-API or JLS directly. Use `suite = "."` for requirements that span fixture directories. The optional
-`inventory = true` checks that every fixture in the subtree and every configured JDK is indexed. Use
-it for a catalog that owns that complete inventory.
-
-Each `[[case]]` supplies the following fields.
-
-<table>
-  <thead>
-    <tr>
-      <th>Field</th>
-      <th>Meaning</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>id</code></td>
-      <td>Unique, persistent requirement name across catalogs.</td>
-    </tr>
-    <tr>
-      <td><code>spec</code></td>
-      <td>One or more keys from the catalog's specification table.</td>
-    </tr>
-    <tr>
-      <td><code>java</code></td>
-      <td>
-        JDK versions as strings, or <code>"default"</code> for fixtures that use the harness
-        default.
-      </td>
-    </tr>
-    <tr>
-      <td><code>fixture</code>, <code>evidence</code></td>
-      <td>
-        Fixture directory relative to the suite and executable <code>File.java#method</code> anchors
-        relative to that directory.
-      </td>
-    </tr>
-    <tr>
-      <td><code>axes</code></td>
-      <td>
-        Optional independent dimensions. Each combination runs through the cited fixture. Choose
-        dimensions appropriate to the rule, such as opcode, operand type, class-file version, or
-        resolution state.
-      </td>
-    </tr>
-    <tr>
-      <td><code>expect</code></td>
-      <td>Default observable result, exception, or allowed set of outcomes.</td>
-    </tr>
-    <tr>
-      <td><code>rules</code></td>
-      <td>
-        Optional shared list from <code>[[rules.name]]</code>, applied after case-specific
-        overrides.
-      </td>
-    </tr>
-    <tr>
-      <td><code>override</code></td>
-      <td>
-        Ordered rules with <code>when</code> and <code>expect</code>. The first matching rule
-        supplies the outcome. The validator checks that every override matches at least one
-        combination.
-      </td>
-    </tr>
-    <tr>
-      <td><code>status</code></td>
-      <td>
-        Defaults to <code>"implemented"</code>. Use <code>"planned"</code> with a specification,
-        applicability, and expected outcome to record a gap. Omit fixture and evidence until an
-        executable test exists.
-      </td>
-    </tr>
-  </tbody>
-</table>
-
-Axes and Java versions accept a single string, a list, or a `"$name"` reference to a list in
-`[sets]`. Sets may include other named sets. An optional `[[enumeration]]` cross-checks a set
-against one regular-expression capture group in a suite source file. The VarHandle catalog uses this
-to detect drift between the 31 cataloged modes and the Java calls that exercise them. Split cases
-when an axis applies only to some inputs. Keep unsupported operations as executable exception cases.
-Record release-specific reference behavior explicitly, especially where it differs from the current
-API description.
-
-For example, the version-55 dynamic-constant fixture indexes JVMS §5.4.3.6 and the `ldc` instruction
-under `JVMS.LDC.VARHANDLE`. For concurrency requirements, describe permitted and forbidden
-observations. Passing a finite run provides evidence from the schedules exercised.

@@ -1,4 +1,4 @@
-"""Validate conformance catalogs and expand them to one TSV record per test condition."""
+"""Validate conformance catalogs (v2) and produce TSV, failure, and Markdown scorecard reports."""
 import argparse
 import csv
 import itertools
@@ -10,7 +10,18 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TESTS = HERE.parents[1] / "tests"
+TESTS_ROOT = HERE.parents[1] / "tests" / "conformance"
+
+ALL_LTS = ["8", "11", "17", "21", "25"]
+BUILTIN_SETS = {
+    "all": ALL_LTS,
+    "jdk11_plus": ["11", "17", "21", "25"],
+    "jdk17_plus": ["17", "21", "25"],
+    "jdk21_plus": ["21", "25"],
+    "jdk25": ["25"],
+}
+VALID_ORACLES = {"differential", "spec", "exit_code"}
+VALID_ENGINES = {"int", "jit", "all"}
 
 
 def require(condition, message):
@@ -18,78 +29,149 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def case_dir_name(id_prefix: str, case_id: str) -> str:
+    suffix = case_id[len(id_prefix):] if id_prefix and case_id.startswith(id_prefix) else case_id
+    normalized = suffix.replace(".", "_").replace("-", "_").lower()
+    if normalized and normalized[0].isdigit():
+        return "s" + normalized
+    return normalized
+
+
 def values(selector, sets, parents=()):
     items = [selector] if isinstance(selector, str) else selector
-    require(isinstance(items, list) and items and all(isinstance(s, str) and s for s in items),
-            f"expected nonempty dimension values, got {items!r}")
+    require(
+        isinstance(items, list) and items and all(isinstance(s, str) and s for s in items),
+        f"expected nonempty dimension values, got {items!r}",
+    )
     expanded = []
     for item in items:
         if item.startswith("$"):
             require(item not in parents, f"cyclic dimension set {item}")
-            expanded.extend(values(sets[item[1:]], sets, parents + (item,)))
+            name = item[1:]
+            require(name in sets, f"unknown dimension set {item}")
+            expanded.extend(values(sets[name], sets, parents + (item,)))
         else:
             expanded.append(item)
     require(len(expanded) == len(set(expanded)), f"duplicate dimension values in {selector}")
     return expanded
 
 
-def evidence(fixture, location):
+def evidence(fixture: Path, location: str) -> str:
     filename, symbol = location.split("#")
     path = (fixture / filename).resolve()
     require(path.is_relative_to(fixture), f"evidence outside fixture: {location}")
-    # Anchor on a method declaration, rather than a call or an unstable line number.
-    pattern = rf"(?m)^\s*(?:[\w<>\[\].?,]+\s+)+{re.escape(symbol)}\s*\([^;{{}}]*\)\s*(?:throws [\w.,\s]+)?\{{"
+    require(path.is_file(), f"missing evidence file {path}")
+    # Anchor on a method declaration rather than a call or unstable line number.
+    pattern = rf"(?m)^\s*(?:[\w<>\[\].?,@]+\s+)+{re.escape(symbol)}\s*\([^;{{}}]*\)\s*(?:throws [\w.,\s]+)?\{{"
     require(re.search(pattern, path.read_text()), f"missing method {path}#{symbol}")
-    return f"{path.relative_to(TESTS).as_posix()}#{symbol}"
+    return f"{path.relative_to(TESTS_ROOT).as_posix()}#{symbol}"
 
 
-def catalog(path, data, ids):
-    require(data["version"] == 1, f"unknown format in {path}")
-    sets = data.get("sets", {})
+def parse_xfails(case: dict, sets: dict, versions: list[str], key: str) -> dict[tuple[str, str], str]:
+    mapping = {}
+    for entry in case.get("xfail", []):
+        x_javas = values(entry["java"], sets)
+        require(set(x_javas) <= set(versions), f"{key}: xfail java {x_javas} not subset of case java {versions}")
+        raw_engines = values(entry["engine"], sets)
+        require(set(raw_engines) <= VALID_ENGINES, f"{key}: invalid xfail engine {raw_engines}")
+        engines = ["int", "jit"] if "all" in raw_engines else raw_engines
+        reason = entry.get("reason", "")
+        require(isinstance(reason, str) and reason.strip(), f"{key}: xfail missing reason")
+        for j in x_javas:
+            for e in engines:
+                mapping[(j, e)] = reason
+    return mapping
+
+
+def catalog(path: Path, data: dict, ids: set[str]):
+    require(data["version"] == 2, f"{path}: expected version = 2, got {data.get('version')!r}")
+    expected_suite = path.relative_to(HERE).with_suffix("").as_posix()
+    suite = data["suite"]
+    require(
+        suite == expected_suite,
+        f"{path}: suite {suite!r} must mirror catalog path {expected_suite!r}",
+    )
+    id_prefix = data.get("id_prefix", "")
+    inventory = data.get("inventory", True)
+    require(inventory is True, f"{path}: v2 catalogs must enforce inventory = true")
+
+    sets = {**BUILTIN_SETS, **data.get("sets", {})}
     for name in sets:
         values("$" + name, sets)
-    scope = (TESTS / data["suite"]).resolve()
-    require(scope.is_relative_to(TESTS) and scope.is_dir(), f"invalid suite {scope}")
+
+    scope = (TESTS_ROOT / suite).resolve()
+    require(scope.is_relative_to(TESTS_ROOT), f"invalid suite path {scope}")
+
     for enum in data.get("enumeration", []):
         source = (scope / enum["source"]).resolve()
-        require(source.is_relative_to(scope), f"enumeration outside suite: {source}")
+        require(source.is_relative_to(scope) and source.is_file(), f"enumeration source missing: {source}")
         pattern = re.compile(enum["pattern"])
         require(pattern.groups == 1, f"{source}: enumeration needs one capture group")
         actual = set(pattern.findall(source.read_text()))
         declared = set(values("$" + enum["set"], sets))
         require(actual == declared, f"{source}: enumeration differs by {sorted(actual ^ declared)}")
-    indexed = defaultdict(set)
+
+    indexed_dirs: dict[Path, str] = {}
     for case in data["case"]:
         key = case["id"]
         require(key not in ids, f"duplicate requirement ID {key}")
         ids.add(key)
+
         refs = [data["spec"][s] for s in case["spec"]]
         require(refs and all(s.startswith("https://") for s in refs), f"{key}: missing specification URL")
+
         status = case.get("status", "implemented")
-        require(status in ("implemented", "planned"), f"{key}: unknown coverage status")
+        require(status in ("implemented", "planned"), f"{key}: unknown coverage status {status!r}")
+
+        oracle = case.get("oracle", "differential")
+        require(oracle in VALID_ORACLES, f"{key}: unknown oracle {oracle!r}")
+
         versions = values(case["java"], sets)
+        require(all(v in ALL_LTS for v in versions), f"{key}: unsupported java version in {versions}")
+
+        xfails = parse_xfails(case, sets, versions, key)
+
+        dir_name = case_dir_name(id_prefix, key)
+        fixture_rel = f"{suite}/{dir_name}"
         sources = []
-        fixture_name = ""
+
         if status == "implemented":
-            fixture = (scope / case["fixture"]).resolve()
-            require(fixture.is_relative_to(scope) and (fixture / "Test.java").is_file(), f"{key}: invalid fixture")
-            fixture_name = fixture.relative_to(TESTS).as_posix()
-            sources = [evidence(fixture, entry) for entry in case["evidence"]]
+            require("fixture" not in case, f"{key}: v2 derives fixture path deterministically from id")
+            fixture = (scope / dir_name).resolve()
+            require(
+                fixture.is_relative_to(scope) and (fixture / "Test.java").is_file(),
+                f"{key}: expected 1:1 fixture {fixture / 'Test.java'}",
+            )
+            require(
+                fixture not in indexed_dirs,
+                f"{key}: duplicate 1:1 directory {fixture} (already owned by {indexed_dirs.get(fixture)})",
+            )
+            indexed_dirs[fixture] = key
+            ev_list = case.get("evidence", ["Test.java#main"])
+            sources = [evidence(fixture, entry) for entry in ev_list]
             require(sources, f"{key}: missing executable evidence")
-            indexed[fixture].update(versions)
         else:
-            require("fixture" not in case and "evidence" not in case, f"{key}: planned case has executable evidence")
+            require("fixture" not in case and "evidence" not in case, f"{key}: planned case must not cite fixture/evidence")
+            fixture_rel = ""
+
         axes = {k: values(v, sets) for k, v in case.get("axes", {}).items()}
-        reserved = {"id", "status", "fixture", "java", "expected", "evidence", "spec", "fixture_int", "fixture_jit"}
+        reserved = {
+            "id", "suite", "status", "fixture", "java", "expected",
+            "evidence", "spec", "fixture_int", "fixture_jit",
+        }
         require(not reserved.intersection(axes), f"{key}: axis shadows a catalog column")
         axes = {"java": versions, **axes}
+
         rules = []
         shared = data["rules"][case["rules"]] if "rules" in case else []
         for rule in case.get("override", []) + shared:
             when = {k: values(v, sets) for k, v in rule["when"].items()}
-            require(when and all(k in axes and set(vals) <= set(axes[k]) for k, vals in when.items()),
-                    f"{key}: invalid condition {when}")
+            require(
+                when and all(k in axes and set(vals) <= set(axes[k]) for k, vals in when.items()),
+                f"{key}: invalid condition {when}",
+            )
             rules.append((when, rule["expect"]))
+
         used = set()
         for combination in itertools.product(*axes.values()):
             point = dict(zip(axes, combination))
@@ -100,116 +182,175 @@ def catalog(path, data, ids):
                     used.add(i)
                     break
             require(isinstance(expected, str) and expected.strip(), f"{key}: missing expected outcome")
-            yield {"id": key, "status": status, "fixture": fixture_name, **point, "expected": expected,
-                   "evidence": " ".join(sources), "spec": " ".join(refs)}
+            yield {
+                "id": key,
+                "suite": suite,
+                "status": status,
+                "fixture": fixture_rel,
+                **point,
+                "expected": expected,
+                "evidence": " ".join(sources),
+                "spec": " ".join(refs),
+                "_xfail_int": xfails.get((point["java"], "int"), ""),
+                "_xfail_jit": xfails.get((point["java"], "jit"), ""),
+            }
         require(len(used) == len(rules), f"{key}: unreachable expectation override")
-    if data.get("inventory", False):
-        for main in scope.rglob("Test.java"):
-            require(main.parent in indexed, f"unindexed fixture {main.parent}")
-    for fixture, releases in indexed.items():
-        properties = fixture / "runtime.properties"
-        if properties.exists():
-            match = re.search(r"^java\.versions\s*=\s*(.+)$", properties.read_text(), re.M)
-            require(match and releases <= {v.strip() for v in match[1].split(",")},
-                    f"release coverage differs from {properties}")
-            if data.get("inventory", False):
-                require(releases == {v.strip() for v in match[1].split(",")}, f"incomplete inventory for {fixture}")
-        else:
-            require(releases == {"default"}, f"{fixture}: use default for the harness default JDK")
+
+    # Enforce strict 1:1 inventory on the suite directory.
+    if scope.is_dir():
+        for child in sorted(scope.iterdir()):
+            if child.name == "_support" or child.name.startswith("."):
+                continue
+            require(child.is_dir(), f"unexpected file in suite {scope}: {child}")
+            require(
+                (child / "Test.java").is_file(),
+                f"fixture directory missing Test.java: {child}",
+            )
+            require(
+                child.resolve() in indexed_dirs,
+                f"unindexed conformance fixture {child} (not mapped to any implemented case in {path})",
+            )
+    else:
+        require(not indexed_dirs, f"{path}: suite directory missing {scope}")
 
 
-def diagnostics(message):
-    # Rust prints the captured Java stderr inside a quoted InternalError payload.
-    if message.startswith('InternalError("') and message.endswith('")'):
-        try:
-            payload = json.loads(message[len("InternalError("):-1])
-            stderr = payload.partition("\nstderr: ")[2]
-            if stderr.strip():
-                return stderr.rstrip().splitlines()
-        except ValueError:
-            pass
-    return [message]
-
-
-def outcomes(logs):
+def load_json_results(paths: list[Path]):
     results = {}
-    failures = {}
-    fixture_name = r"([\w./-]+)(?:@java([\w.]+))?"
-    started = re.compile(r"\bRunning test " + fixture_name + r"$")
-    finished = re.compile(r"\b(Passed|Failed) \((int|jit)\) " + fixture_name + r"(?=[ :])")
-    ansi = re.compile(r"\x1b\[[0-9;]*m")
-    for path in logs:
-        with path.open() as log:
-            for raw in log:
-                line = ansi.sub("", raw.rstrip())
-                match = started.search(line)
-                if match:
-                    fixture, java = match.groups()
-                    for engine in ("int", "jit"):
-                        key = (fixture, java or "default", engine)
-                        results.pop(key, None)
-                        failures.pop(key, None)
-                match = finished.search(line)
-                if match:
-                    state, engine, fixture, java = match.groups()
-                    key = (fixture, java or "default", engine)
-                    results[key] = state.lower()
-                    if state == "Failed":
-                        failures[key] = diagnostics(line[match.end():].removeprefix(": "))
-    return results, failures
+    diagnostics = {}
+    for path in paths:
+        payload = json.loads(path.read_text())
+        for rec in payload.get("records", []):
+            key = (rec["id"], rec["java"], rec["engine"])
+            results[key] = rec["outcome"]
+            if rec.get("diagnostic"):
+                diagnostics[key] = rec["diagnostic"].splitlines()
+            else:
+                diagnostics.pop(key, None)
+    return results, diagnostics
+
+
+def discover_catalogs():
+    paths = sorted(HERE.rglob("*.toml"))
+    require(paths, f"no conformance catalogs found under {HERE}")
+    return [(p, tomllib.loads(p.read_text())) for p in paths]
+
+
+def print_scorecard(catalogs, case_meta, results):
+    print("# Ristretto Conformance Scorecard\n")
+    print("| Suite | Implemented | Planned | Anchors | " + " | ".join(f"JDK {v}" for v in ALL_LTS) + " |")
+    print("|---|---:|---:|---:|" + "|".join("---:" for _ in ALL_LTS) + "|")
+
+    totals_impl = 0
+    totals_plan = 0
+    for path, data in catalogs:
+        suite = data["suite"]
+        impl = sum(1 for c in data["case"] if c.get("status", "implemented") == "implemented")
+        plan = len(data["case"]) - impl
+        anchors = sum(len(v) for v in data.get("anchors", {}).values())
+        totals_impl += impl
+        totals_plan += plan
+
+        cols = []
+        for v in ALL_LTS:
+            suite_cases = [cid for (cid, s, j) in case_meta if s == suite and j == v]
+            if not suite_cases:
+                cols.append("—")
+                continue
+            if not results:
+                cols.append(f"{len(suite_cases)} cases")
+                continue
+            counts = Counter(results.get((cid, v, e), "unobserved") for cid in suite_cases for e in ("int", "jit"))
+            p = counts["pass"]
+            xf = counts["xfail"]
+            f = counts["fail"] + counts["xpass"]
+            tot = len(suite_cases) * 2
+            cell = f"{p}/{tot}"
+            if xf:
+                cell += f" ({xf} xf)"
+            if f:
+                cell += f" **{f} FAIL**"
+            cols.append(cell)
+        print(f"| `{suite}` | {impl} | {plan} | {anchors} | " + " | ".join(cols) + " |")
+
+    print(f"| **Total** | **{totals_impl}** | **{totals_plan}** | | " + " | ".join("" for _ in ALL_LTS) + " |")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     output = parser.add_mutually_exclusive_group()
-    output.add_argument("--failures", action="store_true", help="export the selected fixtures' failure diagnostics as TSV")
-    output.add_argument("--tsv", action="store_true", help="write expanded rows to standard output")
+    output.add_argument("--failures", action="store_true", help="export failure/xpass diagnostics as TSV")
+    output.add_argument("--tsv", action="store_true", help="write expanded condition rows as TSV")
+    output.add_argument("--scorecard", action="store_true", help="write per-suite, per-JDK Markdown scorecard")
     parser.add_argument("--id", help="select a single requirement after validating all catalogs")
-    parser.add_argument("--log", type=Path, action="append", default=[], help="compatibility harness log in run order")
+    parser.add_argument("--results", type=Path, action="append", default=[], help="conformance.rs JSON report(s)")
     args = parser.parse_args()
-    catalogs = [(path, tomllib.loads(path.read_text())) for path in sorted(HERE.glob("*.toml"))]
+
+    catalogs = discover_catalogs()
     ids = set()
-    fixtures = set()
+    case_meta = set()
     dimensions = set()
     count = 0
+    impl_ids = set()
+    planned_ids = set()
+
     for path, data in catalogs:
         for row in catalog(path, data, ids):
             if args.id and row["id"] != args.id:
                 continue
             count += 1
-            dimensions.update(row)
-            if row["fixture"]:
-                fixtures.add((row["fixture"], row["java"]))
+            dimensions.update(k for k in row if not k.startswith("_"))
+            if row["status"] == "implemented":
+                impl_ids.add(row["id"])
+                case_meta.add((row["id"], row["suite"], row["java"]))
+            else:
+                planned_ids.add(row["id"])
+
     if args.id:
         require(args.id in ids, f"unknown requirement {args.id}")
     require(count, "no coverage records")
-    results, failures = outcomes(args.log)
-    if args.failures:
-        require(args.log, "--failures needs a compatibility harness --log")
+
+    results, diagnostics = load_json_results(args.results)
+
+    if args.scorecard:
+        print_scorecard(catalogs, case_meta, results)
+    elif args.failures:
+        require(args.results, "--failures requires at least one --results JSON file")
         writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-        writer.writerow(["fixture", "java", "engine", "diagnostic"])
-        for (fixture, java, engine), messages in sorted(failures.items()):
-            if (fixture, java) in fixtures:
-                writer.writerows((fixture, java, engine, message) for message in messages)
+        writer.writerow(["id", "java", "engine", "outcome", "diagnostic"])
+        selected_pairs = {(cid, j) for (cid, _s, j) in case_meta}
+        for (cid, java, engine), outcome in sorted(results.items()):
+            if (cid, java) in selected_pairs and outcome in ("fail", "xpass"):
+                for msg in diagnostics.get((cid, java, engine), [""]):
+                    writer.writerow([cid, java, engine, outcome, msg])
     elif args.tsv:
-        first = ["id", "status", "fixture", "java"]
+        first = ["id", "suite", "status", "fixture", "java"]
         last = ["expected", "evidence", "spec", "fixture_int", "fixture_jit"]
         fields = first + sorted(dimensions.difference(first, last)) + last
         writer = csv.DictWriter(sys.stdout, fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
-        # Validate before emitting any rows, then stream the Cartesian products.
         ids.clear()
         for path, data in catalogs:
             for row in catalog(path, data, ids):
                 if args.id and row["id"] != args.id:
                     continue
+                row.pop("_xfail_int", None)
+                row.pop("_xfail_jit", None)
                 for engine in ("int", "jit"):
-                    row["fixture_" + engine] = results.get((row["fixture"], row["java"], engine), "unobserved")
+                    row["fixture_" + engine] = results.get((row["id"], row["java"], engine), "unobserved")
                 writer.writerow(row)
     else:
-        print(f"{1 if args.id else len(ids)} requirements, {count} conditions, {len(fixtures)} fixture/JDK pairs")
-        if args.log:
-            print(dict(Counter(results.get((f, v, e), "unobserved") for f, v in fixtures for e in ("int", "jit"))))
+        total_reqs = 1 if args.id else len(ids)
+        print(
+            f"{total_reqs} requirements ({len(impl_ids)} implemented, {len(planned_ids)} planned), "
+            f"{count} conditions, {len(case_meta)} case/JDK runs across {len(catalogs)} catalogs"
+        )
+        if args.results:
+            counts = Counter(
+                results.get((cid, j, e), "unobserved")
+                for (cid, _s, j) in case_meta
+                for e in ("int", "jit")
+            )
+            print(dict(counts))
 
 
 if __name__ == "__main__":

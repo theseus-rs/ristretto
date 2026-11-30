@@ -92,17 +92,82 @@ pub async fn invoke_0<T: Thread + 'static>(
         arguments.insert(0, object);
         receiver_class.select_concrete_method(&resolved)?
     };
-    let result = thread
-        .execute(&target.declaring_class, &target.method, &arguments)
-        .await?;
+    let result = execute_and_wrap(thread.as_ref(), &target, &arguments).await?;
 
-    // For void methods, return null (as Object). For other methods, return the result.
-    // This is required because Method.invoke() always returns Object in Java.
+    // For void methods, return null (as Object). For primitive return types, box the result
+    // because Method.invoke() always returns Object in Java.
     if is_void {
         Ok(Some(Value::Object(None)))
+    } else if let Some(value) = result {
+        let boxed = box_return_value(thread.as_ref(), return_type_class.name(), value).await?;
+        Ok(Some(boxed))
     } else {
-        Ok(result)
+        Ok(None)
     }
+}
+
+async fn execute_and_wrap<T: Thread + 'static>(
+    thread: &T,
+    target: &ResolvedMethod,
+    arguments: &[Value],
+) -> Result<Option<Value>> {
+    match thread
+        .execute(&target.declaring_class, &target.method, arguments)
+        .await
+    {
+        Ok(value) => Ok(value),
+        Err(Error::Throwable(cause)) => Err(wrap_invocation_target_exception(thread, cause).await),
+        Err(Error::JavaError(java_error)) => {
+            let class_name = java_error.class_name().replace('.', "/");
+            let message = java_error.message();
+            let cause = if message.is_empty() {
+                thread.object(&class_name, "", &[]).await?
+            } else {
+                let message_value = thread.intern_string(&message).await?;
+                thread
+                    .object(&class_name, "Ljava/lang/String;", &[message_value])
+                    .await?
+            };
+            Err(wrap_invocation_target_exception(thread, cause).await)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn wrap_invocation_target_exception<T: Thread + 'static>(thread: &T, cause: Value) -> Error {
+    match thread
+        .object(
+            "java/lang/reflect/InvocationTargetException",
+            "Ljava/lang/Throwable;",
+            &[cause],
+        )
+        .await
+    {
+        Ok(wrapper) => Error::Throwable(wrapper),
+        Err(error) => error,
+    }
+}
+
+async fn box_return_value<T: Thread + 'static>(
+    thread: &T,
+    return_type: &str,
+    value: Value,
+) -> Result<Value> {
+    let (wrapper_class, descriptor) = match return_type {
+        "boolean" => ("java/lang/Boolean", "(Z)Ljava/lang/Boolean;"),
+        "byte" => ("java/lang/Byte", "(B)Ljava/lang/Byte;"),
+        "char" => ("java/lang/Character", "(C)Ljava/lang/Character;"),
+        "short" => ("java/lang/Short", "(S)Ljava/lang/Short;"),
+        "int" => ("java/lang/Integer", "(I)Ljava/lang/Integer;"),
+        "long" => ("java/lang/Long", "(J)Ljava/lang/Long;"),
+        "float" => ("java/lang/Float", "(F)Ljava/lang/Float;"),
+        "double" => ("java/lang/Double", "(D)Ljava/lang/Double;"),
+        _ => return Ok(value),
+    };
+    let class = thread.class(wrapper_class).await?;
+    let method = class.try_get_method("valueOf", descriptor)?;
+    let boxed = thread.execute(&class, &method, &[value]).await?;
+    Ok(boxed.unwrap_or(Value::Object(None)))
 }
 
 async fn invoke_polymorphic_placeholder<T: Thread + 'static>(

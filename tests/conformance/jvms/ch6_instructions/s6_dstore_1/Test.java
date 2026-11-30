@@ -1,0 +1,12 @@
+import support.*;
+public class Test {
+
+    public static void main(String[] args) throws Throwable {
+        ClassBuilder cb = ClassBuilder.of("OpDSTORE_1");
+        cb.withMethod(9, "run", "()I", 2, 3, c -> c.dconst(24.0d).u1(72).u1(39).d2i().ireturn());
+        Class<?> cls = new MemoryLoader().define("OpDSTORE_1", cb.build());
+        int res = (Integer) cls.getMethod("run").invoke(null);
+        if (res != 24) throw new AssertionError("JVMS.6.DSTORE_1 expected 24, got " + res);
+        System.out.println("JVMS.6.DSTORE_1 passed");
+    }
+}

@@ -40,6 +40,18 @@ jobs:
         run: |
           cargo check --workspace --all-targets --all-features
 
+  conformance-catalogs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Validate conformance catalogs and 1:1 inventory
+        run: python3 docs/conformance/matrix.py
+
   deny:
     runs-on: ubuntu-latest
     steps:
