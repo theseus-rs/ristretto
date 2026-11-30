@@ -45,10 +45,6 @@ spec = ["mhs"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "guardWithTest, catchException, throwException, constant, and identity execute control-flow combinators properly."
-[[case.xfail]]
-java = ["11"]
-engine = ["all"]
-reason = "MethodHandles.guardWithTest/catchException throws InternalError on Java 11"
 
 [[case]]
 id = "API.INVOKE.CALL_SITES"
@@ -70,10 +66,6 @@ spec = ["mh"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "MethodHandleProxies.asInterfaceInstance, asSpreader, and asCollector adapt call shapes accurately."
-[[case.xfail]]
-java = ["8", "11"]
-engine = ["all"]
-reason = "MethodHandleProxies/asSpreader/asCollector throws InternalError on Java 8/11"
 
 [[case]]
 id = "API.INVOKE.UNREFLECT_ACCESS"

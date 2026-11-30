@@ -150,6 +150,12 @@ pub fn get_stack_trace_depth<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let throwable = parameters.pop()?;
     let throwable_ref = throwable.as_object_ref()?;
+    let backtrace = throwable_ref.value("backtrace")?;
+    if !backtrace.is_null() {
+        let (_class, elements) = backtrace.as_class_vec_ref()?;
+        let depth = i32::try_from(elements.len())?;
+        return Ok(Some(Value::Int(depth)));
+    }
     let stack_trace = throwable_ref.value("stackTrace")?;
     if stack_trace.is_null() {
         return Ok(Some(Value::Int(0)));
@@ -163,16 +169,79 @@ pub fn get_stack_trace_depth<T: Thread + 'static>(
     "java/lang/Throwable.getStackTraceElement(I)Ljava/lang/StackTraceElement;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_stack_trace_element<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_stack_trace_element<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let index = parameters.pop_int()?;
     let throwable = parameters.pop()?;
-    let throwable_ref = throwable.as_object_ref()?;
-    let stack_trace = throwable_ref.value("stackTrace")?;
-    let (_class, elements) = stack_trace.as_class_vec_ref()?;
+    let (backtrace, stack_trace) = {
+        let throwable_ref = throwable.as_object_ref()?;
+        (
+            throwable_ref.value("backtrace")?,
+            throwable_ref.value("stackTrace")?,
+        )
+    };
     let index = usize::try_from(index)?;
+    if !backtrace.is_null() {
+        let frame_info = {
+            let (_class, elements) = backtrace.as_class_vec_ref()?;
+            elements
+                .get(index)
+                .ok_or_else(|| {
+                    ristretto_types::Error::from(
+                        ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+                            index: i32::try_from(index).unwrap_or(i32::MAX),
+                            length: elements.len(),
+                        },
+                    )
+                })?
+                .clone()
+        };
+        let (class_mirror, method_name_val, method_desc_val, pc_val) = {
+            let (_class, parts) = frame_info.as_class_vec_ref()?;
+            let class_mirror = parts.first().cloned().unwrap_or(Value::Object(None));
+            let method_name = parts.get(1).cloned().unwrap_or(Value::Object(None));
+            let method_desc = parts.get(2).cloned().unwrap_or(Value::Object(None));
+            let pc = parts.get(3).cloned().unwrap_or(Value::Object(None));
+            (class_mirror, method_name, method_desc, pc)
+        };
+        let class = crate::java::lang::class::get_class(&thread, &class_mirror).await?;
+        let method_name_str = method_name_val.as_string()?;
+        let method_desc_str = method_desc_val.as_string()?;
+        let pc = if pc_val.is_null() {
+            0usize
+        } else {
+            usize::try_from(pc_val.as_object_ref()?.value("value")?.as_i32()?).unwrap_or(0)
+        };
+        let line_number = class
+            .method(&method_name_str, &method_desc_str)
+            .map_or(-1, |method| {
+                if method.is_native() {
+                    -2
+                } else {
+                    i32::try_from(method.line_number(pc)).unwrap_or(-1)
+                }
+            });
+        let stack_element_class = thread.class("java/lang/StackTraceElement").await?;
+        let mut element = Object::new(stack_element_class)?;
+        let declaring_class = thread
+            .intern_string(&class.name().replace('/', "."))
+            .await?;
+        element.set_value("declaringClass", declaring_class)?;
+        element.set_value("methodName", method_name_val)?;
+        if let Some(source_file) = class.source_file() {
+            let file_name = thread.intern_string(source_file).await?;
+            element.set_value("fileName", file_name)?;
+        }
+        element.set_value("lineNumber", Value::Int(line_number))?;
+        let vm = thread.vm()?;
+        return Ok(Some(Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(element),
+        )));
+    }
+    let (_class, elements) = stack_trace.as_class_vec_ref()?;
     let element = elements
         .get(index)
         .ok_or_else(|| {
@@ -297,7 +366,7 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push(throwable);
         parameters.push(Value::Int(0));
-        let result = get_stack_trace_element(thread, parameters)?;
+        let result = get_stack_trace_element(thread, parameters).await?;
         assert!(result.is_some());
         let element = result.expect("element");
         let element_ref = element.as_object_ref()?;
@@ -315,7 +384,7 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push(throwable);
         parameters.push(Value::Int(1));
-        let result = get_stack_trace_element(thread, parameters)?;
+        let result = get_stack_trace_element(thread, parameters).await?;
         assert!(result.is_some());
         let element = result.expect("element");
         let element_ref = element.as_object_ref()?;
@@ -333,7 +402,7 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push(throwable);
         parameters.push(Value::Int(2));
-        let result = get_stack_trace_element(thread, parameters)?;
+        let result = get_stack_trace_element(thread, parameters).await?;
         assert!(result.is_some());
         let element = result.expect("element");
         let element_ref = element.as_object_ref()?;
@@ -353,7 +422,7 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push(throwable);
         parameters.push(Value::Int(5));
-        let result = get_stack_trace_element(thread, parameters);
+        let result = get_stack_trace_element(thread, parameters).await;
         assert!(result.is_err());
     }
 }

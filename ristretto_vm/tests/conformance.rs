@@ -1539,6 +1539,15 @@ async fn run_vm_invocation(
         }
         Err(err) => {
             exit_code = Some(1);
+            if let ristretto_vm::Error::Throwable(ref throwable) = err {
+                let _ = vm
+                    .invoke(
+                        "java.lang.Throwable",
+                        "printStackTrace()V",
+                        std::slice::from_ref(throwable),
+                    )
+                    .await;
+            }
             err_text = Some(err.to_string());
         }
     }

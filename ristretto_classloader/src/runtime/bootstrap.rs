@@ -376,13 +376,27 @@ fn create_primitive_class(class_loader: &Weak<ClassLoader>, primitive: &str) -> 
 /// An error will be returned if the class path cannot be determined.
 fn get_class_path(version: &str, installation_dir: &Path) -> Result<ClassPath> {
     let class_path = if util::parse_major_version(version) <= JAVA_8.java() {
-        let library_path = installation_dir.join("jre").join("lib");
-        let mut class_path = Vec::with_capacity(2);
-        let resources_jar_path = library_path.join("resources.jar");
-        if resources_jar_path.is_file() {
-            class_path.push(resources_jar_path);
+        let jre_path = installation_dir.join("jre");
+        let library_path = jre_path.join("lib");
+        let mut class_path = Vec::with_capacity(8);
+        for jar in [
+            "resources.jar",
+            "rt.jar",
+            "sunrsasign.jar",
+            "jsse.jar",
+            "jce.jar",
+            "charsets.jar",
+            "jfr.jar",
+        ] {
+            let jar_path = library_path.join(jar);
+            if jar == "rt.jar" || jar_path.is_file() {
+                class_path.push(jar_path);
+            }
         }
-        class_path.push(library_path.join("rt.jar"));
+        let classes_path = jre_path.join("classes");
+        if classes_path.is_dir() {
+            class_path.push(classes_path);
+        }
         class_path
     } else {
         let modules_path = installation_dir.join("lib").join("modules");
@@ -697,6 +711,39 @@ mod tests {
             .map(|entry| PathBuf::from(entry.name()))
             .collect::<Vec<_>>();
         assert_eq!(vec![resources_jar_path, rt_jar_path], entries);
+        Ok(())
+    }
+
+    #[test]
+    fn test_java_8_class_path_includes_all_boot_jars() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let jre_path = temp_dir.path().join("jre");
+        let library_path = jre_path.join("lib");
+        let classes_path = jre_path.join("classes");
+        std::fs::create_dir_all(&library_path)?;
+        std::fs::create_dir_all(&classes_path)?;
+        let mut expected = Vec::new();
+        for jar in [
+            "resources.jar",
+            "rt.jar",
+            "sunrsasign.jar",
+            "jsse.jar",
+            "jce.jar",
+            "charsets.jar",
+            "jfr.jar",
+        ] {
+            let path = library_path.join(jar);
+            std::fs::write(&path, [])?;
+            expected.push(path);
+        }
+        expected.push(classes_path);
+
+        let class_path = get_class_path("8u402", temp_dir.path())?;
+        let entries = class_path
+            .iter()
+            .map(|entry| PathBuf::from(entry.name()))
+            .collect::<Vec<_>>();
+        assert_eq!(expected, entries);
         Ok(())
     }
 

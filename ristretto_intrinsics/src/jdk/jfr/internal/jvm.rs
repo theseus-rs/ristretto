@@ -1,5 +1,7 @@
-use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan, GreaterThanOrEqual};
-use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_classfile::VersionSpecification::{
+    Any, Equal, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
+};
+use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError;
@@ -7,10 +9,7 @@ use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.abort(Ljava/lang/String;)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.abort(Ljava/lang/String;)V", Any)]
 pub fn abort<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -18,6 +17,23 @@ pub fn abort<T: Thread + 'static>(
     let _arg0 = parameters.pop_reference()?;
     Err(JavaError::UnsatisfiedLinkError(
         "jdk.jfr.internal.JVM.abort(Ljava/lang/String;)V".to_string(),
+    )
+    .into())
+}
+
+#[intrinsic_method(
+    "jdk/jfr/internal/JVM.addStringConstant(ZJLjava/lang/String;)Z",
+    Equal(JAVA_8)
+)]
+pub fn add_string_constant_java_8<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let _string = parameters.pop_reference()?;
+    let _id = parameters.pop_long()?;
+    let _epoch = parameters.pop_bool()?;
+    Err(JavaError::UnsatisfiedLinkError(
+        "jdk.jfr.internal.JVM.addStringConstant(ZJLjava/lang/String;)Z".to_string(),
     )
     .into())
 }
@@ -38,7 +54,7 @@ pub fn add_string_constant<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.beginRecording()V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.beginRecording()V", Any)]
 pub fn begin_recording<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -58,7 +74,7 @@ pub fn commit<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.commit(J)J".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.counterTime()J", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.counterTime()J", Any)]
 pub fn counter_time<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -66,7 +82,7 @@ pub fn counter_time<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.counterTime()J".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.createJFR(Z)Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.createJFR(Z)Z", Any)]
 pub fn create_jfr<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -75,7 +91,7 @@ pub fn create_jfr<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.createJFR(Z)Z".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.destroyJFR()Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.destroyJFR()Z", Any)]
 pub fn destroy_jfr<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -92,7 +108,7 @@ pub fn emit_data_loss<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.emitDataLoss(J)V".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.emitEvent(JJJ)Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.emitEvent(JJJ)Z", Any)]
 pub fn emit_event<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -103,7 +119,10 @@ pub fn emit_event<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.emitEvent(JJJ)Z".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.emitOldObjectSamples(JZ)V", Equal(JAVA_11))]
+#[intrinsic_method(
+    "jdk/jfr/internal/JVM.emitOldObjectSamples(JZ)V",
+    LessThanOrEqual(JAVA_11)
+)]
 pub fn emit_old_object_samples_0<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -133,7 +152,7 @@ pub fn emit_old_object_samples_1<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.endRecording()V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.endRecording()V", Any)]
 pub fn end_recording<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -166,7 +185,7 @@ pub fn flush_0<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.flush(Ljdk/jfr/internal/EventWriter;II)Z",
-    Between(JAVA_11, JAVA_17)
+    LessThanOrEqual(JAVA_17)
 )]
 pub fn flush_1<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -198,10 +217,7 @@ pub fn flush_2<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getAllEventClasses()Ljava/util/List;",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getAllEventClasses()Ljava/util/List;", Any)]
 pub fn get_all_event_classes<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -212,10 +228,7 @@ pub fn get_all_event_classes<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getAllowedToDoEventRetransforms()Z",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getAllowedToDoEventRetransforms()Z", Any)]
 pub fn get_allowed_to_do_event_retransforms<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -237,10 +250,7 @@ pub fn get_chunk_start_nanos<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getClassId(Ljava/lang/Class;)J",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getClassId(Ljava/lang/Class;)J", Any)]
 pub fn get_class_id<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -254,7 +264,7 @@ pub fn get_class_id<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.getClassIdNonIntrinsic(Ljava/lang/Class;)J",
-    Equal(JAVA_11)
+    LessThanOrEqual(JAVA_11)
 )]
 pub fn get_class_id_non_intrinsic<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -296,9 +306,20 @@ pub fn get_dump_path<T: Thread + 'static>(
     .into())
 }
 
+#[intrinsic_method("jdk/jfr/internal/JVM.getEpochAddress()J", Equal(JAVA_8))]
+pub fn get_epoch_address<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    Err(
+        JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.getEpochAddress()J".to_string())
+            .into(),
+    )
+}
+
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.getEventWriter()Ljava/lang/Object;",
-    Between(JAVA_11, JAVA_17)
+    LessThanOrEqual(JAVA_17)
 )]
 pub fn get_event_writer_0<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -339,10 +360,7 @@ pub fn get_handler<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getPid()Ljava/lang/String;",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getPid()Ljava/lang/String;", Any)]
 pub fn get_pid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -353,7 +371,7 @@ pub fn get_pid<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.getStackTraceId(I)J", Between(JAVA_11, JAVA_21))]
+#[intrinsic_method("jdk/jfr/internal/JVM.getStackTraceId(I)J", LessThanOrEqual(JAVA_21))]
 pub fn get_stack_trace_id_0<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -378,10 +396,7 @@ pub fn get_stack_trace_id_1<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getThreadId(Ljava/lang/Thread;)J",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getThreadId(Ljava/lang/Thread;)J", Any)]
 pub fn get_thread_id<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -393,10 +408,7 @@ pub fn get_thread_id<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getTicksFrequency()J",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getTicksFrequency()J", Any)]
 pub fn get_ticks_frequency<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -407,10 +419,7 @@ pub fn get_ticks_frequency<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getTimeConversionFactor()D",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getTimeConversionFactor()D", Any)]
 pub fn get_time_conversion_factor<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -436,10 +445,7 @@ pub fn get_type_id_0<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getTypeId(Ljava/lang/Class;)J",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getTypeId(Ljava/lang/Class;)J", Any)]
 pub fn get_type_id_1<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -451,10 +457,7 @@ pub fn get_type_id_1<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.getUnloadedEventClassCount()J",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.getUnloadedEventClassCount()J", Any)]
 pub fn get_unloaded_event_class_count<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -505,7 +508,7 @@ pub fn include<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.isAvailable()Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.isAvailable()Z", Any)]
 pub fn is_available<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -577,10 +580,7 @@ pub fn is_recording<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.isRecording()Z".to_string()).into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.log(IILjava/lang/String;)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.log(IILjava/lang/String;)V", Any)]
 pub fn log<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -632,7 +632,7 @@ pub fn nanos_now<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.newEventWriter()Ljdk/jfr/internal/EventWriter;",
-    Between(JAVA_11, JAVA_17)
+    LessThanOrEqual(JAVA_17)
 )]
 pub fn new_event_writer_0<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -658,7 +658,7 @@ pub fn new_event_writer_1<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.registerNatives()V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.registerNatives()V", Any)]
 pub fn register_natives<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -683,10 +683,7 @@ pub fn register_stack_filter<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.retransformClasses([Ljava/lang/Class;)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.retransformClasses([Ljava/lang/Class;)V", Any)]
 pub fn retransform_classes<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -698,10 +695,7 @@ pub fn retransform_classes<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setCompressedIntegers(Z)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setCompressedIntegers(Z)V", Any)]
 pub fn set_compressed_integers<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -726,7 +720,7 @@ pub fn set_configuration<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.setConfiguration(Ljava/lang/Class;Ljdk/jfr/internal/event/EventConfiguration;)Z".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setCutoff(JJ)Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setCutoff(JJ)Z", Any)]
 pub fn set_cutoff<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -751,7 +745,7 @@ pub fn set_dump_path<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setEnabled(JZ)V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setEnabled(JZ)V", Any)]
 pub fn set_enabled<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -761,10 +755,7 @@ pub fn set_enabled<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.setEnabled(JZ)V".to_string()).into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setFileNotification(J)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setFileNotification(J)V", Any)]
 pub fn set_file_notification<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -776,10 +767,7 @@ pub fn set_file_notification<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setForceInstrumentation(Z)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setForceInstrumentation(Z)V", Any)]
 pub fn set_force_instrumentation<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -791,10 +779,7 @@ pub fn set_force_instrumentation<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setGlobalBufferCount(J)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setGlobalBufferCount(J)V", Any)]
 pub fn set_global_buffer_count<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -806,10 +791,7 @@ pub fn set_global_buffer_count<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setGlobalBufferSize(J)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setGlobalBufferSize(J)V", Any)]
 pub fn set_global_buffer_size<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -834,7 +816,7 @@ pub fn set_handler<T: Thread + 'static>(
     Err(JavaError::UnsatisfiedLinkError("jdk.jfr.internal.JVM.setHandler(Ljava/lang/Class;Ljdk/jfr/internal/handlers/EventHandler;)Z".to_string()).into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setMemorySize(J)V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setMemorySize(J)V", Any)]
 pub fn set_memory_size<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -846,7 +828,10 @@ pub fn set_memory_size<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setMethodSamplingInterval(JJ)V", Equal(JAVA_11))]
+#[intrinsic_method(
+    "jdk/jfr/internal/JVM.setMethodSamplingInterval(JJ)V",
+    LessThanOrEqual(JAVA_11)
+)]
 pub fn set_method_sampling_interval<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -891,10 +876,7 @@ pub fn set_miscellaneous<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setOutput(Ljava/lang/String;)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setOutput(Ljava/lang/String;)V", Any)]
 pub fn set_output<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -906,10 +888,7 @@ pub fn set_output<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setRepositoryLocation(Ljava/lang/String;)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setRepositoryLocation(Ljava/lang/String;)V", Any)]
 pub fn set_repository_location<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -921,7 +900,7 @@ pub fn set_repository_location<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setSampleThreads(Z)V", Between(JAVA_11, JAVA_17))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setSampleThreads(Z)V", LessThanOrEqual(JAVA_17))]
 pub fn set_sample_threads<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -933,7 +912,7 @@ pub fn set_sample_threads<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setStackDepth(I)V", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setStackDepth(I)V", Any)]
 pub fn set_stack_depth<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -945,10 +924,7 @@ pub fn set_stack_depth<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setStackTraceEnabled(JZ)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setStackTraceEnabled(JZ)V", Any)]
 pub fn set_stack_trace_enabled<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -961,10 +937,7 @@ pub fn set_stack_trace_enabled<T: Thread + 'static>(
     .into())
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.setThreadBufferSize(J)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.setThreadBufferSize(J)V", Any)]
 pub fn set_thread_buffer_size<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -976,7 +949,7 @@ pub fn set_thread_buffer_size<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method("jdk/jfr/internal/JVM.setThreshold(JJ)Z", GreaterThanOrEqual(JAVA_11))]
+#[intrinsic_method("jdk/jfr/internal/JVM.setThreshold(JJ)Z", Any)]
 pub fn set_threshold<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -1003,10 +976,16 @@ pub fn set_throttle<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.shouldRotateDisk()Z",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.shouldLog(I)Z", Equal(JAVA_8))]
+pub fn should_log<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let _level = parameters.pop_int()?;
+    Ok(Some(Value::from(false)))
+}
+
+#[intrinsic_method("jdk/jfr/internal/JVM.shouldRotateDisk()Z", Any)]
 pub fn should_rotate_disk<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -1017,10 +996,7 @@ pub fn should_rotate_disk<T: Thread + 'static>(
     )
 }
 
-#[intrinsic_method(
-    "jdk/jfr/internal/JVM.storeMetadataDescriptor([B)V",
-    GreaterThanOrEqual(JAVA_11)
-)]
+#[intrinsic_method("jdk/jfr/internal/JVM.storeMetadataDescriptor([B)V", Any)]
 pub fn store_metadata_descriptor<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -1034,7 +1010,7 @@ pub fn store_metadata_descriptor<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.subscribeLogLevel(Ljdk/jfr/internal/LogTag;I)V",
-    GreaterThanOrEqual(JAVA_11)
+    Any
 )]
 pub fn subscribe_log_level<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -1050,7 +1026,7 @@ pub fn subscribe_log_level<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/jfr/internal/JVM.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V",
-    GreaterThanOrEqual(JAVA_11)
+    Any
 )]
 pub fn uncaught_exception<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -1147,6 +1123,31 @@ mod tests {
             "jdk.jfr.internal.JVM.abort(Ljava/lang/String;)V",
             result.unwrap_err().to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn test_java_8_flight_recorder() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = should_log(thread.clone(), Parameters::new(vec![Value::Int(1)]))?;
+        assert_eq!(Some(Value::from(false)), result);
+
+        let result = get_epoch_address(thread.clone(), Parameters::default());
+        assert_eq!(
+            "jdk.jfr.internal.JVM.getEpochAddress()J",
+            result.unwrap_err().to_string()
+        );
+
+        let parameters = Parameters::new(vec![
+            Value::from(false),
+            Value::Long(1),
+            Value::Object(None),
+        ]);
+        let result = add_string_constant_java_8(thread, parameters);
+        assert_eq!(
+            "jdk.jfr.internal.JVM.addStringConstant(ZJLjava/lang/String;)Z",
+            result.unwrap_err().to_string()
+        );
+        Ok(())
     }
 
     #[tokio::test]
