@@ -7,8 +7,10 @@ use ristretto_classloader::{Class, ClassLoader, Reference, Value};
 use ristretto_gc::Gc;
 use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
+use ristretto_types::Assignable;
 use ristretto_types::JavaError::{
-    ClassFormatError, IndexOutOfBoundsException, NoClassDefFoundError,
+    ClassCircularityError, ClassFormatError, IndexOutOfBoundsException, LinkageError,
+    NoClassDefFoundError,
 };
 use ristretto_types::JavaObject;
 use ristretto_types::Thread;
@@ -66,11 +68,59 @@ pub(crate) async fn defining_class_loader<T: Thread + 'static>(
     Ok(Some(Arc::downgrade(&loader)))
 }
 
+/// Resolve a direct superclass or superinterface during JVMS §5.3.5 derivation,
+/// mapping missing-class errors to `NoClassDefFoundError`.
+async fn resolve_derivation_class<T: Thread + 'static>(
+    thread: &Arc<T>,
+    defining_class: &Arc<Class>,
+    name: &JavaStr,
+) -> Result<Arc<Class>> {
+    if defining_class.java_name() == name {
+        return Err(ClassCircularityError(defining_class.name().to_string()).into());
+    }
+    match thread.load_referenced_class(defining_class, name).await {
+        Ok(class) => Ok(class),
+        Err(
+            ristretto_types::Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(
+                message,
+            ))
+            | ristretto_types::Error::JavaError(ristretto_types::JavaError::ClassNotFoundException(
+                message,
+            )),
+        ) => Err(NoClassDefFoundError(message).into()),
+        Err(ristretto_types::Error::Throwable(cause)) => {
+            let cause_class = cause.as_object_ref()?.class().clone();
+            let cnfe = thread.class("java/lang/ClassNotFoundException").await?;
+            if cnfe.is_assignable_from(&**thread, &cause_class).await? {
+                let error = thread
+                    .object(
+                        "java/lang/NoClassDefFoundError",
+                        "Ljava/lang/String;",
+                        &[name.to_object(&**thread).await?],
+                    )
+                    .await?;
+                let error = thread
+                    .try_invoke(
+                        "java/lang/Throwable",
+                        "initCause(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+                        &[error, cause],
+                    )
+                    .await?;
+                return Err(ristretto_types::Error::Throwable(error));
+            }
+            Err(ristretto_types::Error::Throwable(cause))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Create a `java.lang.Class` object from a byte array.
 /// This method is used by the `defineClass0`, `defineClass1`, and `defineClass2` native methods.
 /// The `defineClass0` method is used by Java 8 and earlier versions.
+#[expect(clippy::too_many_arguments)]
 async fn class_object_from_bytes<T: Thread + 'static>(
     thread: &Arc<T>,
+    expected_name: Option<String>,
     source_file: Option<Gc<RwLock<Reference>>>,
     bytes: &[u8],
     offset: i32,
@@ -106,6 +156,22 @@ async fn class_object_from_bytes<T: Thread + 'static>(
         Err(error) => return Err(ClassFormatError(error.to_string()).into()),
     };
 
+    // JVMS §5.3.5 step 1: validate the class file's internal binary name against the
+    // requested name before verification or registration.
+    let actual_name = class_file
+        .class_name()
+        .map_err(|error| ClassFormatError(error.to_string()))?;
+    let actual_name_str = actual_name.to_str_lossy().into_owned();
+    if !is_hidden && let Some(expected) = expected_name {
+        let expected_internal = expected.replace('.', "/");
+        if expected_internal != actual_name_str {
+            return Err(NoClassDefFoundError(format!(
+                "{actual_name_str} (wrong name: {expected_internal})"
+            ))
+            .into());
+        }
+    }
+
     // Verify class file according to the configured verify mode
     // Classes loaded via defineClass are always considered "remote/untrusted"
     let vm = thread.vm()?;
@@ -117,6 +183,18 @@ async fn class_object_from_bytes<T: Thread + 'static>(
 
     if should_verify && let Err(error) = class_file.verify() {
         return Err(ClassFormatError(error.to_string()).into());
+    }
+
+    // JVMS §5.3.5 step 2: reject duplicate definitions in the same defining loader.
+    let upgraded_loader = defining_class_loader.as_ref().and_then(Weak::upgrade);
+    if !is_hidden
+        && let Some(loader) = &upgraded_loader
+        && loader.find_loaded_local(actual_name).await.is_some()
+    {
+        return Err(LinkageError(format!(
+            "loader attempted duplicate class definition for {actual_name_str}"
+        ))
+        .into());
     }
 
     if let Some(source_file) = source_file {
@@ -134,6 +212,37 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     } else {
         Class::from(defining_class_loader, class_file)?
     };
+
+    // JVMS §5.3.5 steps 3-4: derive direct superclass and superinterfaces while detecting
+    // cycles and hierarchy/final-override violations before recording the definition.
+    let loader_id = upgraded_loader
+        .as_ref()
+        .map_or(0, |loader| Arc::as_ptr(loader) as usize);
+    let registry = ClassRegistry::for_vm(&*vm)?;
+    let derivation_guard = registry.begin_derivation(thread.id(), loader_id, class.name())?;
+
+    let super_class_index = class.class_file().super_class;
+    if super_class_index != 0 {
+        let super_class_name = class.constant_pool().try_get_class(super_class_index)?;
+        let super_class = resolve_derivation_class(thread, &class, super_class_name).await?;
+        class.set_parent(Some(super_class))?;
+    } else if class.name() != "java/lang/Object" {
+        return Err(ClassFormatError(format!("Class {} has no superclass", class.name())).into());
+    }
+
+    let interface_indices: Vec<u16> = class.class_file().interfaces.clone();
+    if !interface_indices.is_empty() {
+        let mut interfaces = Vec::with_capacity(interface_indices.len());
+        for interface_index in interface_indices {
+            let interface_name = class.constant_pool().try_get_class(interface_index)?;
+            let interface_class = resolve_derivation_class(thread, &class, interface_name).await?;
+            interfaces.push(interface_class);
+        }
+        class.set_interfaces(interfaces)?;
+    }
+
+    class.validate_hierarchy()?;
+    drop(derivation_guard);
 
     // Register the class with the VM so it can be found later.
     thread.register_class(class.clone()).await?;
@@ -159,11 +268,15 @@ pub async fn define_class_0_0<T: Thread + 'static>(
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
-    let expected_class_name = parameters.pop_reference()?;
+    let expected_class_name = parameters
+        .pop_reference()?
+        .map(|name| name.read().as_string())
+        .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = class_object_from_bytes(
         &thread,
+        expected_class_name,
         None,
         &bytes,
         offset,
@@ -172,14 +285,6 @@ pub async fn define_class_0_0<T: Thread + 'static>(
         false,
     )
     .await?;
-    if let Some(expected_class_name) = expected_class_name {
-        let expected_class_name = expected_class_name.read().as_string()?;
-        let class = class.as_object_ref()?;
-        let class_name = class.class().name();
-        if class_name != expected_class_name {
-            return Err(NoClassDefFoundError(class_name.to_string()).into());
-        }
-    }
     set_defining_class_loader(&class, &class_loader)?;
     Ok(Some(class))
 }
@@ -202,11 +307,15 @@ pub async fn define_class_1_0<T: Thread + 'static>(
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
-    let expected_class_name = parameters.pop_reference()?;
+    let expected_class_name = parameters
+        .pop_reference()?
+        .map(|name| name.read().as_string())
+        .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = class_object_from_bytes(
         &thread,
+        expected_class_name,
         source_file,
         &bytes,
         offset,
@@ -215,14 +324,6 @@ pub async fn define_class_1_0<T: Thread + 'static>(
         false,
     )
     .await?;
-    if let Some(expected_class_name) = expected_class_name {
-        let expected_class_name = expected_class_name.read().as_string()?;
-        let class_object = class.as_object_ref()?;
-        let class_name = class_object.class().name();
-        if class_name != expected_class_name {
-            return Err(NoClassDefFoundError(class_name.to_string()).into());
-        }
-    }
     set_defining_class_loader(&class, &class_loader)?;
     Ok(Some(class))
 }
@@ -253,11 +354,15 @@ pub async fn define_class_2_0<T: Thread + 'static>(
     };
 
     let bytes: Vec<u8> = buffer.iter().copied().skip(buffer_offset).collect();
-    let expected_class_name = parameters.pop_reference()?;
+    let expected_class_name = parameters
+        .pop_reference()?
+        .map(|name| name.read().as_string())
+        .transpose()?;
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = class_object_from_bytes(
         &thread,
+        expected_class_name,
         source_file,
         &bytes,
         offset,
@@ -266,14 +371,6 @@ pub async fn define_class_2_0<T: Thread + 'static>(
         false,
     )
     .await?;
-    if let Some(expected_class_name) = expected_class_name {
-        let expected_class_name = expected_class_name.read().as_string()?;
-        let class_object = class.as_object_ref()?;
-        let class_name = class_object.class().name();
-        if class_name != expected_class_name {
-            return Err(NoClassDefFoundError(class_name.to_string()).into());
-        }
-    }
     set_defining_class_loader(&class, &class_loader)?;
     Ok(Some(class))
 }
@@ -298,19 +395,26 @@ pub async fn define_class_0_1<T: Thread + 'static>(
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
-    let _name = parameters.pop()?.as_string()?;
+    let name_value = parameters.pop()?;
+    let expected_name = if name_value.is_null() {
+        None
+    } else {
+        Some(name_value.as_string()?)
+    };
     let lookup = parameters.pop()?;
     let lookup_class = get_class(&thread, &lookup).await?;
     // Runtime package identity includes the defining loader in the Rust class metadata.
     let defining_class_loader = lookup_class.class_loader()?.as_ref().map(Arc::downgrade);
+    let is_hidden = flags & HIDDEN_CLASS != 0;
     let class = class_object_from_bytes(
         &thread,
+        if is_hidden { None } else { expected_name },
         None,
         &bytes,
         offset,
         length,
         defining_class_loader,
-        flags & HIDDEN_CLASS != 0,
+        is_hidden,
     )
     .await?;
     // JVMS 5.3.5 and MethodHandles.Lookup#defineHiddenClass require a generated
@@ -352,11 +456,17 @@ pub async fn define_class_1_1<T: Thread + 'static>(
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
-    let _name = parameters.pop()?;
+    let name_value = parameters.pop()?;
+    let expected_name = if name_value.is_null() {
+        None
+    } else {
+        Some(name_value.as_string()?)
+    };
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = class_object_from_bytes(
         &thread,
+        expected_name,
         source_file,
         &bytes,
         offset,
@@ -395,11 +505,17 @@ pub async fn define_class_2_1<T: Thread + 'static>(
     };
 
     let bytes: Vec<u8> = buffer.iter().copied().skip(buffer_offset).collect();
-    let _name = parameters.pop()?;
+    let name_value = parameters.pop()?;
+    let expected_name = if name_value.is_null() {
+        None
+    } else {
+        Some(name_value.as_string()?)
+    };
     let class_loader = parameters.pop()?;
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = class_object_from_bytes(
         &thread,
+        expected_name,
         source_file,
         &bytes,
         offset,

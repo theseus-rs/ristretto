@@ -1,8 +1,9 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::VM;
+use ristretto_types::{Error, Parameters, Result, Thread, VmExitState};
 use std::sync::Arc;
 
 #[intrinsic_method("java/lang/Shutdown.beforeHalt()V", Any)]
@@ -14,12 +15,41 @@ pub fn before_halt<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Shutdown.halt0(I)V", Any)]
-pub fn halt_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn halt_0<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let code = parameters.pop_int()?;
-    std::process::exit(code);
+    let vm = thread.vm()?;
+    let exit_code = VmExitState::for_vm(&*vm)?.record_exit(code);
+
+    // Abort all other VM threads immediately so halted code cannot continue running.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let current_id = thread.id();
+        let mut join_handles = Vec::new();
+        {
+            let mut handles = vm.thread_handles().write().await;
+            let ids: Vec<u64> = handles
+                .keys()
+                .copied()
+                .filter(|id| *id != current_id)
+                .collect();
+            for id in ids {
+                if let Some(mut handle) = handles.remove(&id)
+                    && let Some(join_handle) = handle.join_handle.take()
+                {
+                    join_handle.abort();
+                    join_handles.push(join_handle);
+                }
+            }
+        }
+        for join_handle in join_handles {
+            let _ = join_handle.await;
+        }
+    }
+
+    Err(Error::Exit(exit_code))
 }
 
 #[cfg(test)]

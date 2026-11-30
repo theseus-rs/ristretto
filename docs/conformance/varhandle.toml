@@ -391,7 +391,7 @@ expect = "Invalid symbolic results fail linkage, missing types resolve before a 
 id = "JVMS.INVOKEVIRTUAL.SUBWORD"
 spec = ["poly", "invokevirtual"]
 fixture = "constant_linkage"
-evidence = ["Test.java#booleanStores", "SubwordAtomics.java#check"]
+evidence = ["Test.java#booleanStores", "Test.java#staticSubwordMethodHandleStores", "SubwordAtomics.java#check"]
 java = ["25"]
 expect = "Bytecode operands outside Java source ranges produce reference-JDK narrowing, CAS results and witnesses"
 

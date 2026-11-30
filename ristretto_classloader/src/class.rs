@@ -1085,6 +1085,15 @@ impl Class {
             .get_or_init(|| self.class_file.verify().map_err(|error| error.to_string()))
     }
 
+    /// Verify this definition once using the provided verification closure,
+    /// retaining both success and failure.
+    pub fn verify_cached_with<F>(&self, verify: F) -> &std::result::Result<(), String>
+    where
+        F: FnOnce() -> std::result::Result<(), String>,
+    {
+        self.verification.get_or_init(verify)
+    }
+
     /// Whether the superclass, interfaces and field layout have been finalized.
     #[must_use]
     pub fn is_linked(&self) -> bool {
@@ -1342,7 +1351,7 @@ impl Class {
     /// if the field is not found.
     pub fn set_static_value<K: FieldKey>(&self, key: K, value: Value) -> Result<()> {
         let (field, value_lock) = self.static_field_value(key)?;
-        field.check_value(&value)?;
+        let value = field.checked_value(value)?;
         let mut value_guard = value_lock
             .write()
             .map_err(|error| PoisonedLock(error.to_string()))?;
@@ -2750,6 +2759,44 @@ mod tests {
         let action = class.begin_initialization(2)?;
         assert!(matches!(action, InitializationAction::Failed { .. }));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_static_value_narrows_subword_integers() -> Result<()> {
+        let mut pool = ConstantPool::new();
+        let this_class = pool.add_class("SubwordStatics")?;
+        let mut fields = Vec::new();
+        for (name, descriptor) in [("z", "Z"), ("b", "B"), ("c", "C"), ("s", "S")] {
+            let name_index = pool.add_utf8(name)?;
+            let descriptor_index = pool.add_utf8(descriptor)?;
+            fields.push(ristretto_classfile::Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                name_index,
+                descriptor_index,
+                field_type: FieldType::parse(descriptor)?,
+                attributes: Vec::new(),
+            });
+        }
+        let class = Class::from(
+            None,
+            ClassFile {
+                constant_pool: pool,
+                this_class,
+                fields,
+                ..Default::default()
+            },
+        )?;
+        class.set_static_value("z", Value::Int(2))?;
+        assert_eq!(class.static_value("z")?, Value::Int(0));
+        class.set_static_value("z", Value::Int(3))?;
+        assert_eq!(class.static_value("z")?, Value::Int(1));
+        class.set_static_value("b", Value::Int(0x12ff))?;
+        assert_eq!(class.static_value("b")?, Value::Int(-1));
+        class.set_static_value("c", Value::Int(-1))?;
+        assert_eq!(class.static_value("c")?, Value::Int(0xffff));
+        class.set_static_value("s", Value::Int(0x1_8001))?;
+        assert_eq!(class.static_value("s")?, Value::Int(-32767));
         Ok(())
     }
 }

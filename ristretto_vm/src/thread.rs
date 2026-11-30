@@ -12,8 +12,10 @@ use crate::rust_value::process_values;
 use crate::{Frame, Result, VM, jit};
 
 use ristretto_classfile::attributes::Attribute;
+use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
+use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
 use ristretto_classfile::{
-    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JavaStr,
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JavaStr, JavaString,
     MethodAccessFlags,
 };
 use ristretto_classloader::{Class, ClassLoaderType, Method, Object, Reference, Value};
@@ -39,6 +41,70 @@ const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
 /// Number of bytecodes to dispatch before yielding to the Tokio runtime.
 const INSTRUCTION_YIELD_COUNT: u32 = 4096;
+
+struct RuntimeVerificationContext<'a> {
+    class: &'a Arc<Class>,
+}
+
+impl VerificationContext for RuntimeVerificationContext<'_> {
+    fn verify_member_access(
+        &self,
+        _access: &MemberAccess<'_>,
+    ) -> ristretto_classfile::verifiers::error::Result<()> {
+        // Member access and symbolic resolution are enforced lazily per JVMS §5.4.1 / §5.4.3.
+        Ok(())
+    }
+
+    fn is_subclass(
+        &self,
+        subclass: &JavaStr,
+        superclass: &JavaStr,
+    ) -> ristretto_classfile::verifiers::error::Result<bool> {
+        if subclass == superclass || superclass.as_bytes() == b"java/lang/Object" {
+            return Ok(true);
+        }
+        if subclass == self.class.java_name() {
+            let mut current = self.class.parent().ok().flatten();
+            while let Some(parent) = current {
+                if parent.java_name() == superclass {
+                    return Ok(true);
+                }
+                current = parent.parent().ok().flatten();
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn is_assignable(
+        &self,
+        target: &JavaStr,
+        source: &JavaStr,
+    ) -> ristretto_classfile::verifiers::error::Result<bool> {
+        if target == source || target.as_bytes() == b"java/lang/Object" {
+            return Ok(true);
+        }
+        Ok(true)
+    }
+
+    fn common_superclass(
+        &self,
+        class1: &JavaStr,
+        class2: &JavaStr,
+    ) -> ristretto_classfile::verifiers::error::Result<JavaString> {
+        if class1 == class2 {
+            return Ok(class1.to_owned());
+        }
+        Ok(JavaString::from("java/lang/Object"))
+    }
+}
+
+fn verify_class_bytecode(class: &Arc<Class>) -> std::result::Result<(), String> {
+    let context = RuntimeVerificationContext { class };
+    verify_class(class.class_file(), &context, &VerifierConfig::default())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
 
 /// Account locally while synchronous dispatch owns execution. Commit before any suspension,
 /// method call, exception handling or return, so reentrant Java execution sees the current count.
@@ -649,12 +715,22 @@ impl Thread {
 
         // Calculate target time or duration
         if time == 0 {
-            // Infinite park: wait until unparked
+            // Infinite park: register before rechecking permit/interrupt to avoid lost wakeups.
             loop {
-                self.park_state.notify.notified().await;
-                if self.park_state.permit.swap(false, Ordering::Acquire) {
+                if self.is_interrupted(false)
+                    || self.park_state.permit.swap(false, Ordering::Acquire)
+                {
                     break;
                 }
+                let notified = self.park_state.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.is_interrupted(false)
+                    || self.park_state.permit.swap(false, Ordering::Acquire)
+                {
+                    break;
+                }
+                notified.await;
             }
         } else if is_absolute {
             // Absolute timestamp (milliseconds since epoch)
@@ -671,19 +747,27 @@ impl Thread {
             };
             let deadline = Instant::now() + Duration::from_millis(duration);
 
-            // Wait until permit or deadline
             let notified = self.park_state.notify.notified();
-            let _ = timeout_at(deadline, notified).await;
-            // Also check if unpark happened during sleep
-            self.park_state.permit.swap(false, Ordering::Acquire);
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_interrupted(false) && !self.park_state.permit.swap(false, Ordering::Acquire)
+            {
+                let _ = timeout_at(deadline, notified).await;
+                self.park_state.permit.swap(false, Ordering::Acquire);
+            }
         } else {
             // Relative duration in nanoseconds
             let duration = Duration::from_nanos(time);
             let deadline = Instant::now() + duration;
 
             let notified = self.park_state.notify.notified();
-            let _ = timeout_at(deadline, notified).await;
-            self.park_state.permit.swap(false, Ordering::Acquire);
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_interrupted(false) && !self.park_state.permit.swap(false, Ordering::Acquire)
+            {
+                let _ = timeout_at(deadline, notified).await;
+                self.park_state.permit.swap(false, Ordering::Acquire);
+            }
         }
         Ok(())
     }
@@ -855,24 +939,13 @@ impl Thread {
         self.link_class(component).await
     }
 
-    #[async_method]
-    async fn link_class(&self, class: Arc<Class>) -> Result<Arc<Class>> {
-        let vm = self.vm()?;
-        let class_name = class.name();
-        // Check class version compatibility
-        if class.class_file().version > *vm.java_class_file_version() {
-            return Err(UnsupportedClassFileVersion(
-                class.class_file().version.major(),
-            ));
+    fn verify_class_if_needed(vm: &Arc<VM>, class: &Arc<Class>) -> Result<()> {
+        if class.is_array() || class.is_primitive() {
+            return Ok(());
         }
-
-        // Verify class file according to the configured verify mode
-        let verify_mode = vm.configuration().verify_mode();
-        let should_verify = match verify_mode {
+        let should_verify = match vm.configuration().verify_mode() {
             VerifyMode::All => true,
             VerifyMode::Remote => {
-                // Check if the class is from a trusted source (bootstrap class loader)
-                // Classes from bootstrap loader are considered trusted
                 let is_trusted = class
                     .class_loader()
                     .ok()
@@ -884,17 +957,44 @@ impl Thread {
             }
             VerifyMode::None => false,
         };
-
-        if should_verify && let Err(error) = class.verify_cached() {
+        if should_verify
+            && let Err(error) = class.verify_cached_with(|| verify_class_bytecode(class))
+        {
+            let class_name = class.name();
             return Err(VerifyError(format!(
                 "Verification failed for class {class_name}: {error}"
             ))
             .into());
         }
+        Ok(())
+    }
+
+    #[async_method]
+    async fn link_class(&self, class: Arc<Class>) -> Result<Arc<Class>> {
+        let vm = self.vm()?;
+        let class_name = class.name();
+        // Check class version compatibility
+        if class.class_file().version > *vm.java_class_file_version() {
+            return Err(UnsupportedClassFileVersion(
+                class.class_file().version.major(),
+            ));
+        }
 
         if class.is_linked() {
+            Self::verify_class_if_needed(&vm, &class)?;
             return Ok(class);
         }
+
+        let _derivation_guard = if class.is_array() || class.is_primitive() {
+            None
+        } else {
+            let loader_id = class
+                .class_loader()?
+                .as_ref()
+                .map_or(0, |loader| Arc::as_ptr(loader) as usize);
+            let registry = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+            Some(registry.begin_derivation(self.id, loader_id, class_name)?)
+        };
 
         if class.is_array() {
             // The VM synthesizes array hierarchies. Their supertypes always come from the
@@ -913,19 +1013,16 @@ impl Thread {
         }
 
         // Link: resolve interfaces and recursively link them
-        // Only link if:
-        // 1. There are interfaces declared in the class file
-        // 2. The interfaces haven't been linked yet (the interfaces vector is empty)
-        let has_declared_interfaces = !class.class_file().interfaces.is_empty();
-        let interfaces_not_linked = class.interfaces()?.is_empty();
-
-        if has_declared_interfaces && interfaces_not_linked {
-            // Clone the interface indices to avoid holding a borrow across await points
+        if !class.class_file().interfaces.is_empty() && class.interfaces()?.is_empty() {
             let interface_indices: Vec<u16> = class.class_file().interfaces.clone();
             let mut interfaces = Vec::with_capacity(interface_indices.len());
             for interface_index in interface_indices {
                 let interface_name = class.constant_pool().try_get_class(interface_index)?;
-                // Pass &JavaStr directly from constant pool; no String allocation
+                if interface_name == class.java_name() {
+                    return Err(
+                        crate::JavaError::ClassCircularityError(class_name.to_owned()).into(),
+                    );
+                }
                 let interface_class = self.load_referenced_class(&class, interface_name).await?;
                 interfaces.push(interface_class);
             }
@@ -933,20 +1030,18 @@ impl Thread {
         }
 
         // Link: resolve superclass and recursively link the entire superclass chain
-        // This ensures that all parent classes have their own parents resolved
         if class.parent()?.is_none() && class.name() != "java/lang/Object" {
             let super_class_index = class.class_file().super_class;
-            if super_class_index == 0 {
-                // Default to java/lang/Object; zero-copy via try_from_str on static ASCII
-                let object_name = JavaStr::try_from_str("java/lang/Object")?;
-                let super_class = self.load_referenced_class(&class, object_name).await?;
-                class.set_parent(Some(super_class))?;
+            let super_class_name = if super_class_index == 0 {
+                JavaStr::try_from_str("java/lang/Object")?
             } else {
-                let super_class_name = class.constant_pool().try_get_class(super_class_index)?;
-                // Pass &JavaStr directly from constant pool; no String allocation
-                let super_class = self.load_referenced_class(&class, super_class_name).await?;
-                class.set_parent(Some(super_class))?;
+                class.constant_pool().try_get_class(super_class_index)?
+            };
+            if super_class_name == class.java_name() {
+                return Err(crate::JavaError::ClassCircularityError(class_name.to_owned()).into());
             }
+            let super_class = self.load_referenced_class(&class, super_class_name).await?;
+            class.set_parent(Some(super_class))?;
         }
 
         // Native definition paths can install links before the interpreter sees the class.
@@ -960,6 +1055,9 @@ impl Thread {
                 self.link_class(interface).await?;
             }
         }
+
+        class.validate_hierarchy()?;
+        Self::verify_class_if_needed(&vm, &class)?;
         class.finalize_field_layout()?;
         Ok(class)
     }
@@ -1182,14 +1280,57 @@ impl Thread {
         Ok(true)
     }
 
-    /// Initializes the superclass and static fields after claiming initialization.
+    /// Collects superinterfaces that declare at least one non-abstract, non-static method,
+    /// in JVMS §5.5 step 7 recursive depth-first, left-to-right order.
+    fn collect_default_superinterfaces(
+        class: &Arc<Class>,
+        visited: &mut HashSet<usize>,
+        result: &mut Vec<Arc<Class>>,
+    ) -> Result<()> {
+        for interface in class.interfaces()? {
+            let ptr = Arc::as_ptr(&interface) as usize;
+            if !visited.insert(ptr) {
+                continue;
+            }
+            Self::collect_default_superinterfaces(&interface, visited, result)?;
+            if interface
+                .methods()
+                .iter()
+                .any(|method| !method.is_abstract() && !method.is_static())
+            {
+                result.push(interface);
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes the superclass, default-method superinterfaces, and static fields after
+    /// claiming initialization.
     async fn initialize_class_contents(&self, class: &Arc<Class>) -> Result<()> {
-        // Step 6: Initialize the superclass first.
-        if let Some(superclass) = class.parent()?
-            && let Err(error) = self.initialize_class(&superclass).await
-        {
-            class.fail_initialization(error.to_string())?;
-            return Err(error);
+        // Step 7: If C is a class rather than an interface, initialize its superclass first,
+        // then any superinterfaces that declare at least one non-abstract, non-static method.
+        if !class.is_interface() {
+            if let Some(superclass) = class.parent()?
+                && let Err(error) = self.initialize_class(&superclass).await
+            {
+                class.fail_initialization(error.to_string())?;
+                return Err(error);
+            }
+
+            let mut visited = HashSet::new();
+            let mut default_interfaces = Vec::new();
+            if let Err(error) =
+                Self::collect_default_superinterfaces(class, &mut visited, &mut default_interfaces)
+            {
+                class.fail_initialization(error.to_string())?;
+                return Err(error);
+            }
+            for interface in default_interfaces {
+                if let Err(error) = self.initialize_class(&interface).await {
+                    class.fail_initialization(error.to_string())?;
+                    return Err(error);
+                }
+            }
         }
 
         // Prepare String constants before executing <clinit>.
@@ -1198,7 +1339,7 @@ impl Thread {
             return Err(error);
         }
 
-        // Step 7: Execute <clinit>, if present.
+        // Step 8: Execute <clinit>, if present.
         if let Some(class_initializer) = class.class_initializer()
             && let Err(error) = self
                 .execute(class, &class_initializer, &[] as &[Value])
@@ -1215,6 +1356,10 @@ impl Thread {
     /// Marks a failed initializer and preserves Java's throwable wrapping rules.
     async fn fail_class_initializer(&self, class: &Arc<Class>, error: crate::Error) -> Result<()> {
         use crate::JavaError::ExceptionInInitializerError;
+
+        if matches!(error, crate::Error::Exit(_)) {
+            return Err(error);
+        }
 
         // Step 8: <clinit> threw, so mark the class as erroneous.
         let error_msg = format!("{error:#}");

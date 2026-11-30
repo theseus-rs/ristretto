@@ -35,6 +35,9 @@ pub enum Error {
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
+    /// VM halted or exited with the given status code
+    #[error("VM exited with status {0}")]
+    Exit(i32),
     /// Internal error
     #[error("Internal error: {0}")]
     InternalError(String),

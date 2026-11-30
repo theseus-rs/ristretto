@@ -1,11 +1,40 @@
 use crate::{Result, Thread, VM};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::{JAVA_8, JavaStr};
 use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, Reference, Value};
 use ristretto_gc::sync::RwLock;
 use ristretto_gc::{GarbageCollector, Gc, GcRootGuard};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
+
+/// Per-VM exit state recorded by `Shutdown.halt0(I)V` so embedded VMs terminate
+/// cleanly without calling `std::process::exit`.
+#[derive(Debug, Default)]
+pub struct VmExitState {
+    exit_code: OnceLock<i32>,
+}
+
+impl VmExitState {
+    /// Get the exit state resource owned by this VM.
+    ///
+    /// # Errors
+    /// Returns an error if the VM resource cannot be accessed.
+    pub fn for_vm(vm: &impl VM) -> Result<Arc<Self>> {
+        vm.resource_manager().get_or_init(Self::default)
+    }
+
+    /// Record the VM's exit code on first halt, returning the winning exit code.
+    #[must_use]
+    pub fn record_exit(&self, code: i32) -> i32 {
+        *self.exit_code.get_or_init(|| code)
+    }
+
+    /// Return the recorded exit code if the VM has halted.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code.get().copied()
+    }
+}
 
 type PackageModules = AHashMap<String, Arc<GcRootGuard<RwLock<Reference>>>>;
 
@@ -21,6 +50,20 @@ pub struct ClassRegistry {
 
     loaders: Mutex<AHashMap<usize, Arc<ClassLoader>>>,
     initiated_classes: RwLock<AHashMap<i64, InitiatingLoaderClasses>>,
+    deriving: RwLock<AHashSet<(u64, usize, String)>>,
+}
+
+/// RAII guard removing an active class-derivation key when dropped.
+#[derive(Debug)]
+pub struct DerivationGuard {
+    registry: Arc<ClassRegistry>,
+    key: (u64, usize, String),
+}
+
+impl Drop for DerivationGuard {
+    fn drop(&mut self) {
+        self.registry.deriving.write().remove(&self.key);
+    }
 }
 
 #[derive(Debug)]
@@ -37,6 +80,27 @@ impl ClassRegistry {
     /// Returns an error if the VM resource cannot be accessed.
     pub fn for_vm(vm: &impl VM) -> Result<Arc<Self>> {
         vm.resource_manager().get_or_init(Self::default)
+    }
+
+    /// Record that `thread_id` is currently deriving `(loader_id, class_name)`.
+    ///
+    /// # Errors
+    /// Returns `ClassCircularityError` if the same thread is already deriving the same class
+    /// in the same loader (JVMS §5.3.5).
+    pub fn begin_derivation(
+        self: &Arc<Self>,
+        thread_id: u64,
+        loader_id: usize,
+        class_name: &str,
+    ) -> Result<DerivationGuard> {
+        let key = (thread_id, loader_id, class_name.to_owned());
+        if !self.deriving.write().insert(key.clone()) {
+            return Err(crate::JavaError::ClassCircularityError(class_name.to_owned()).into());
+        }
+        Ok(DerivationGuard {
+            registry: self.clone(),
+            key,
+        })
     }
 
     /// Associate a class with its canonical Java mirror.

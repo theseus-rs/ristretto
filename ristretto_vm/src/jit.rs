@@ -417,13 +417,13 @@ pub(crate) fn execute(
         let runtime_context = RuntimeContext::new(gc, vm, thread, class)?;
         let context = runtime_context.as_ptr();
         let result = function.execute(&vec, context)?;
-        return finish_execute(&runtime_context, result);
+        return finish_execute(vm, &runtime_context, result);
     };
 
     let runtime_context = RuntimeContext::new(gc, vm, thread, class)?;
     let context = runtime_context.as_ptr();
     let result = function.execute(arguments, context)?;
-    finish_execute(&runtime_context, result)
+    finish_execute(vm, &runtime_context, result)
 }
 
 /// Converts the raw JIT result to a VM value, surfacing any pending exception
@@ -435,14 +435,21 @@ pub(crate) fn execute(
 /// which time the returned `Err` already owns a `Value::Object(Some(Gc))` referenced by
 /// the surrounding stack frame.
 fn finish_execute(
+    vm: &Arc<VM>,
     runtime_context: &RuntimeContext,
     result: Option<ristretto_jit::Value>,
 ) -> Result<Option<Value>> {
     runtime_context.take_pending_exception_into(|pending| {
         if pending != 0 {
+            if let Some(code) = vm.exit_code() {
+                return Err(crate::Error::Exit(code));
+            }
             let gc_ref: Gc<ristretto_gc::sync::RwLock<ristretto_classloader::Reference>> =
                 Gc::from_raw_i64(pending)?;
             return Err(crate::Error::Throwable(Value::Object(Some(gc_ref))));
+        }
+        if let Some(code) = vm.exit_code() {
+            return Err(crate::Error::Exit(code));
         }
         result.map(|v| convert_to_vm(&v)).transpose()
     })

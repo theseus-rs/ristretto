@@ -56,6 +56,10 @@ pub async fn nest_host<T: Thread + ?Sized>(thread: &T, class: &Arc<Class>) -> Re
     if let Some(host) = class.dynamic_nest_host() {
         return Ok(host.clone());
     }
+    // Hidden classes defined without NESTMATE ignore class-file NestHost attributes (JEP 371).
+    if class.is_hidden() {
+        return Ok(class.clone());
+    }
     for attribute in &class.class_file().attributes {
         if let Attribute::NestHost {
             host_class_index, ..

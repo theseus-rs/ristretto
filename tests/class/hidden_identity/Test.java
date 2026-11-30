@@ -6,6 +6,7 @@ import java.lang.invoke.MethodType;
 
 /** Hidden definitions with the same class-file name must retain distinct methods. */
 public class Test {
+    private static int secret = 99;
     static byte[] bytes(int value) throws Exception {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(buffer);
@@ -65,6 +66,7 @@ public class Test {
         if (first.getNestHost() != first || dynamic.lookupClass().getNestHost() != Test.class
                 || nested.getNestHost() != Test.class || !nested.isNestmateOf(Test.class))
             throw new AssertionError("hidden nest host");
+        checkHiddenNestHostIgnored(lookup);
         String firstName = first.getName();
         String secondName = second.getName();
         boolean hiddenName = firstName.indexOf("/0x") > 0 && firstName.indexOf("/0x") == firstName.lastIndexOf("/0x")
@@ -118,5 +120,67 @@ public class Test {
         check(lookup, normal, 33);
         check(lookup, first, 11);
         check(lookup, second, 22);
+    }
+
+    static byte[] nestedBytes() throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(buffer);
+        out.writeInt(0xcafebabe); out.writeShort(0); out.writeShort(55);
+        out.writeShort(15);
+        out.writeByte(1); out.writeUTF("GeneratedNested"); // 1
+        out.writeByte(7); out.writeShort(1); // 2 Class GeneratedNested
+        out.writeByte(1); out.writeUTF("java/lang/Object"); // 3
+        out.writeByte(7); out.writeShort(3); // 4 Class Object
+        out.writeByte(1); out.writeUTF("Test"); // 5
+        out.writeByte(7); out.writeShort(5); // 6 Class Test
+        out.writeByte(1); out.writeUTF("secret"); // 7
+        out.writeByte(1); out.writeUTF("I"); // 8
+        out.writeByte(12); out.writeShort(7); out.writeShort(8); // 9 NameAndType secret:I
+        out.writeByte(9); out.writeShort(6); out.writeShort(9); // 10 Fieldref Test.secret:I
+        out.writeByte(1); out.writeUTF("readSecret"); // 11
+        out.writeByte(1); out.writeUTF("()I"); // 12
+        out.writeByte(1); out.writeUTF("Code"); // 13
+        out.writeByte(1); out.writeUTF("NestHost"); // 14
+        out.writeShort(0x21); out.writeShort(2); out.writeShort(4);
+        out.writeShort(0); out.writeShort(0); out.writeShort(1);
+        byte[] code = new byte[]{(byte) 0xb2, 0x00, 0x0a, (byte) 0xac};
+        out.writeShort(9); out.writeShort(11); out.writeShort(12);
+        out.writeShort(1); out.writeShort(13); out.writeInt(12 + code.length);
+        out.writeShort(1); out.writeShort(0); out.writeInt(code.length); out.write(code);
+        out.writeShort(0); out.writeShort(0);
+        // NestHost attribute pointing at Test (#6)
+        out.writeShort(1);
+        out.writeShort(14); out.writeInt(2); out.writeShort(6);
+        return buffer.toByteArray();
+    }
+
+    static void checkHiddenNestHostIgnored(MethodHandles.Lookup lookup) throws Throwable {
+        byte[] nestedBytes = nestedBytes();
+        // Without NESTMATE, class-file NestHost is ignored and the hidden class is its own nest host.
+        MethodHandles.Lookup nonNestmateLookup = lookup.defineHiddenClass(nestedBytes, false);
+        Class<?> nonNestmate = nonNestmateLookup.lookupClass();
+        if (nonNestmate.getNestHost() != nonNestmate || nonNestmate.isNestmateOf(Test.class)) {
+            throw new AssertionError("non-nestmate hidden class inherited class-file NestHost");
+        }
+        MethodHandle denied = nonNestmateLookup.findStatic(nonNestmate, "readSecret", MethodType.methodType(int.class));
+        try {
+            int leaked = (int) denied.invokeExact();
+            throw new AssertionError("non-nestmate hidden class accessed private field: " + leaked);
+        } catch (IllegalAccessError expected) {}
+        try {
+            nonNestmateLookup.findStaticGetter(Test.class, "secret", int.class);
+            throw new AssertionError("non-nestmate hidden class lookup accessed private field");
+        } catch (IllegalAccessException expected) {}
+
+        MethodHandles.Lookup nestmateLookup = lookup.defineHiddenClass(
+                nestedBytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
+        Class<?> nestmate = nestmateLookup.lookupClass();
+        if (nestmate.getNestHost() != Test.class || !nestmate.isNestmateOf(Test.class)) {
+            throw new AssertionError("nestmate hidden class did not inherit lookup nest host");
+        }
+        MethodHandle allowed = nestmateLookup.findStatic(nestmate, "readSecret", MethodType.methodType(int.class));
+        if ((int) allowed.invokeExact() != 99) {
+            throw new AssertionError("nestmate hidden class private access failed");
+        }
     }
 }

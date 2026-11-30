@@ -500,6 +500,9 @@ fn test_vm(
     let contended = [
         "method/varhandle/static_field_access",
         "method/varhandle/ordering",
+        "linking/symbolic_resolution",
+        "linking/initialization",
+        "linking/termination",
     ]
     .iter()
     .any(|path| test_case.relative_dir == Path::new(path));
@@ -671,14 +674,19 @@ async fn run_test(
     let vm = VM::new(configuration).await?;
     // A thrown Java object is only rooted by the VM while it is executing. Do not retain or
     // format that unrooted GC reference across the thread-shutdown await.
-    let invocation_error = vm
-        .invoke_main(arguments)
-        .await
-        .err()
-        .map(|error| error.to_string());
+    let mut invocation_error = match vm.invoke_main(arguments).await {
+        Ok(_) | Err(ristretto_vm::Error::Exit(0)) => None,
+        Err(error) => Some(error.to_string()),
+    };
 
     // Wait for all spawned threads to complete before collecting output
     let _ = vm.wait_for_non_daemon_threads().await;
+    if invocation_error.is_none()
+        && let Some(code) = vm.exit_code()
+        && code != 0
+    {
+        invocation_error = Some(ristretto_vm::Error::Exit(code).to_string());
+    }
 
     let stdout_lock = stdout.lock().await;
     let stdout = String::from_utf8_lossy(&stdout_lock).to_string();

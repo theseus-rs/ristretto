@@ -37,10 +37,13 @@
 
 use crate::Result;
 use crate::frame::Frame;
+use crate::java_object::JavaObject;
 use crate::method_ref_cache::{InvokeKind, MethodRefError, MethodRefErrorKind, ResolvedMethodRef};
 use crate::module_system::{ALL_UNNAMED, AccessCheckResult, ModuleSystem};
-use ristretto_classfile::{Constant, JavaStr};
+use crate::thread::Thread;
+use ristretto_classfile::{ClassAccessFlags, Constant, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, ResolvedMethod};
+use ristretto_types::Assignable;
 use std::sync::Arc;
 
 /// Resolves a method reference from the constant pool with JPMS access checking and caching.
@@ -101,19 +104,13 @@ pub async fn resolve_method_ref(
         }
     };
 
-    // Get class name and load the class
+    // Get class name, load and check class accessibility (JVMS §5.4.3.1 / §5.4.4)
     let class_name = constant_pool.try_get_class(class_index)?;
-    let target_class = thread
-        .load_referenced_class(frame.class(), class_name)
-        .await?;
-    thread.initialize_class(&target_class).await?;
+    let target_class = resolve_symbolic_class(&thread, caller_class, class_name).await?;
     let class_name = class_name.to_str_lossy();
 
     // Validate class vs interface for the invoke kind
     validate_class_kind(&target_class, invoke_kind, is_interface_method, &class_name)?;
-
-    // Perform JPMS access check (the key security gate)
-    check_jpms_access(frame, &target_class)?;
 
     // Get method name and descriptor
     let (name_index, descriptor_index) =
@@ -129,6 +126,16 @@ pub async fn resolve_method_ref(
         declaring_class: resolved_class,
         method,
     } = resolve_symbolic_method(&target_class, &method_name, &method_descriptor, registry)?;
+
+    // Check member accessibility (JVMS §5.4.4)
+    check_method_access(
+        &thread,
+        caller_class,
+        &target_class,
+        &resolved_class,
+        &method,
+    )
+    .await?;
 
     // Validate method properties for the invoke kind
     validate_method_for_invoke(&method, &method_name, &method_descriptor, invoke_kind)?;
@@ -272,6 +279,160 @@ fn validate_method_for_invoke(
     Ok(())
 }
 
+/// Resolves a symbolic class or interface reference per JVMS §5.4.3.1 and §5.4.4.
+///
+/// Maps class-loading failures (`ClassNotFoundException` / `ClassNotFound`) to
+/// `NoClassDefFoundError` with the original `ClassNotFoundException` as cause, and
+/// checks class and module accessibility (unwrapping array types to their base element).
+pub(crate) async fn resolve_symbolic_class(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    name: &JavaStr,
+) -> Result<Arc<Class>> {
+    let cause = match thread.load_referenced_class(caller, name).await {
+        Ok(class) => {
+            check_class_access(thread, caller, &class).await?;
+            return Ok(class);
+        }
+        Err(crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(
+            message,
+        ))) => {
+            if matches!(
+                name.as_bytes(),
+                b"java/lang/NoClassDefFoundError" | b"java/lang/ClassNotFoundException"
+            ) {
+                return Err(crate::JavaError::NoClassDefFoundError(message).into());
+            }
+            super::convert_error_to_throwable(
+                thread,
+                crate::JavaError::ClassNotFoundException(message).into(),
+            )
+            .await?
+        }
+        Err(error @ crate::Error::JavaError(crate::JavaError::ClassNotFoundException(_))) => {
+            super::convert_error_to_throwable(thread, error).await?
+        }
+        Err(crate::Error::Throwable(cause)) => {
+            let class = cause.as_object_ref()?.class().clone();
+            if !thread
+                .class("java/lang/ClassNotFoundException")
+                .await?
+                .is_assignable_from(thread, &class)
+                .await?
+            {
+                return Err(crate::Error::Throwable(cause));
+            }
+            cause
+        }
+        Err(error) => return Err(error),
+    };
+    let error = thread
+        .object(
+            "java/lang/NoClassDefFoundError",
+            "Ljava/lang/String;",
+            &[name.to_object(thread).await?],
+        )
+        .await?;
+    let error = thread
+        .try_invoke(
+            "java/lang/Throwable",
+            "initCause(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+            &[error, cause],
+        )
+        .await?;
+    Err(crate::Error::Throwable(error))
+}
+
+/// Checks class and JPMS accessibility from `caller` to `target_class` per JVMS §5.4.4.
+/// Array classes inherit the accessibility of their innermost element type.
+async fn check_class_access(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    target_class: &Arc<Class>,
+) -> Result<()> {
+    let mut element = target_class.clone();
+    while element.is_array() {
+        element = thread.array_component_class(&element).await?;
+    }
+    if element.is_primitive() || Arc::ptr_eq(caller, &element) {
+        return Ok(());
+    }
+    check_jpms_access_for_class(thread, caller, &element)?;
+    if !element
+        .class_file()
+        .access_flags
+        .contains(ClassAccessFlags::PUBLIC)
+        && !caller.same_runtime_package(&element)?
+    {
+        return Err(crate::JavaError::IllegalAccessError(
+            [caller.name(), " cannot access ", element.name()].concat(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_subclass_or_same(class: &Arc<Class>, parent: &Arc<Class>) -> Result<bool> {
+    let mut current = Some(class.clone());
+    while let Some(candidate) = current {
+        if Arc::ptr_eq(&candidate, parent) {
+            return Ok(true);
+        }
+        current = candidate.parent()?;
+    }
+    Ok(false)
+}
+
+/// Checks method member accessibility per JVMS §5.4.4.
+async fn check_method_access(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    target_class: &Arc<Class>,
+    declaring_class: &Arc<Class>,
+    method: &Method,
+) -> Result<()> {
+    let flags = method.access_flags();
+    if Arc::ptr_eq(caller, declaring_class) || flags.contains(MethodAccessFlags::PUBLIC) {
+        return Ok(());
+    }
+    // JLS §10.7 / JVMS §5.4.4: clone() on an array type is public.
+    if target_class.is_array()
+        && declaring_class.name() == "java/lang/Object"
+        && method.name() == "clone"
+        && method.descriptor() == "()Ljava/lang/Object;"
+    {
+        return Ok(());
+    }
+    if flags.contains(MethodAccessFlags::PRIVATE) {
+        if ristretto_types::method_resolution::are_nestmates(thread, caller, declaring_class)
+            .await?
+        {
+            return Ok(());
+        }
+    } else if caller.same_runtime_package(declaring_class)?
+        || (flags.contains(MethodAccessFlags::PROTECTED)
+            && is_subclass_or_same(caller, declaring_class)?
+            && (method.is_static()
+                || caller.same_runtime_package(target_class)?
+                || is_subclass_or_same(target_class, caller)?
+                || is_subclass_or_same(caller, target_class)?))
+    {
+        return Ok(());
+    }
+    Err(crate::JavaError::IllegalAccessError(
+        [
+            caller.name(),
+            " cannot access method ",
+            declaring_class.name(),
+            ".",
+            method.name(),
+            method.descriptor(),
+        ]
+        .concat(),
+    )
+    .into())
+}
+
 /// Checks JPMS access from the caller to the target class.
 ///
 /// This implements the JPMS gate that must be passed before member access checks.
@@ -283,8 +444,16 @@ fn validate_method_for_invoke(
 /// - The caller module does not read the target module
 /// - The target module does not export the package containing the class
 pub fn check_jpms_access(frame: &Frame, target_class: &Arc<Class>) -> Result<()> {
-    let caller_class = frame.class();
+    let thread = frame.thread()?;
+    check_jpms_access_for_class(&thread, frame.class(), target_class)
+}
 
+/// Checks JPMS access from `caller_class` to `target_class`.
+pub(crate) fn check_jpms_access_for_class(
+    thread: &Thread,
+    caller_class: &Arc<Class>,
+    target_class: &Arc<Class>,
+) -> Result<()> {
     // Same class always has access
     if Arc::ptr_eq(caller_class, target_class) {
         return Ok(());
@@ -300,7 +469,6 @@ pub fn check_jpms_access(frame: &Frame, target_class: &Arc<Class>) -> Result<()>
     }
 
     // Get VM for access checking
-    let thread = frame.thread()?;
     let vm = thread.vm()?;
 
     // Perform combined static + dynamic JPMS check

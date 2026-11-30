@@ -53,13 +53,28 @@ fn load_constant(frame: &Frame, stack: &mut OperandStack, index: u16) -> Result<
         }
         Constant::String(_)
         | Constant::Class(_)
-        | Constant::MethodHandle { .. }
-        | Constant::Dynamic { .. } => Ok(InstructionResult::Async(Instruction::Ldc_w(index))),
+        | Constant::MethodType(_)
+        | Constant::MethodHandle { .. } => Ok(InstructionResult::Async(Instruction::Ldc_w(index))),
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } if !is_category2_dynamic(constant_pool, *name_and_type_index)? => {
+            Ok(InstructionResult::Async(Instruction::Ldc_w(index)))
+        }
         constant => Err(InvalidConstant {
-            expected: "integer|float|string|class|method handle|dynamic".to_string(),
+            expected: "integer|float|string|class|method type|method handle|dynamic".to_string(),
             actual: format!("{constant:?}"),
         }),
     }
+}
+
+fn is_category2_dynamic(
+    constant_pool: &ristretto_classfile::ConstantPool<'_>,
+    name_and_type_index: u16,
+) -> Result<bool> {
+    let (_, descriptor_index) = constant_pool.try_get_name_and_type(name_and_type_index)?;
+    let descriptor = constant_pool.try_get_utf8(*descriptor_index)?;
+    Ok(matches!(descriptor.as_bytes(), b"J" | b"D"))
 }
 
 /// Resolve a reference or a dynamically computed constant.
@@ -84,10 +99,14 @@ pub(crate) async fn load_constant_async(
         Constant::Class(class_index) => {
             let class_name = constant_pool.try_get_utf8(*class_index)?;
             let thread = frame.thread()?;
-            let class = thread
-                .load_referenced_class(frame.class(), class_name)
-                .await?;
+            let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
             class.to_object(&thread).await?
+        }
+        Constant::MethodType(descriptor_index) => {
+            let descriptor = constant_pool.try_get_utf8(*descriptor_index)?;
+            let descriptor = descriptor.to_str_lossy();
+            let thread = frame.thread()?;
+            super::get_method_type(&thread, frame.class(), &descriptor).await?
         }
         Constant::MethodHandle { .. } => {
             super::resolve_method_handle(&frame.thread()?, frame.class(), index).await?
@@ -129,7 +148,12 @@ pub(crate) fn ldc2_w(
         .ok_or_else(|| InvalidConstantIndex(index))?;
 
     let value = match constant {
-        Constant::Dynamic { .. } => return Ok(InstructionResult::Async(Instruction::Ldc_w(index))),
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } if is_category2_dynamic(constant_pool, *name_and_type_index)? => {
+            return Ok(InstructionResult::Async(Instruction::Ldc_w(index)));
+        }
         Constant::Long(value) => Value::Long(*value),
         Constant::Double(value) => Value::Double(*value),
         constant => {
@@ -275,7 +299,8 @@ mod test {
             Err(InvalidConstant {
                 expected,
                 actual
-            }) if expected == "integer|float|string|class|method handle|dynamic" && actual == "Long(42)"
+            }) if expected == "integer|float|string|class|method type|method handle|dynamic"
+                && actual == "Long(42)"
         ));
         Ok(())
     }
@@ -330,6 +355,40 @@ mod test {
             }) if expected == "long|double|dynamic" && actual == "Integer(42)"
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_load_constant_rejects_category2_dynamic() -> Result<()> {
+        for descriptor in ["J", "D"] {
+            let (_vm, _thread, mut frame) = crate::test::frame().await?;
+            let stack = &mut OperandStack::with_max_size(1);
+            let class = frame.class_mut();
+            let constant_pool = Arc::get_mut(class).expect("class").constant_pool_mut();
+            let index = constant_pool.add_dynamic(0, "wide", descriptor)?;
+            let result = load_constant(&frame, stack, index);
+            assert!(
+                matches!(result, Err(InvalidConstant { .. })),
+                "ldc accepted category-2 dynamic constant {descriptor}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_ldc2_w_rejects_category1_dynamic() -> Result<()> {
+        for descriptor in ["I", "F", "Ljava/lang/String;"] {
+            let (_vm, _thread, mut frame) = crate::test::frame().await?;
+            let stack = &mut OperandStack::with_max_size(1);
+            let class = frame.class_mut();
+            let constant_pool = Arc::get_mut(class).expect("class").constant_pool_mut();
+            let index = constant_pool.add_dynamic(0, "narrow", descriptor)?;
+            let result = ldc2_w(&frame, stack, index);
+            assert!(
+                matches!(result, Err(InvalidConstant { .. })),
+                "ldc2_w accepted category-1 dynamic constant {descriptor}: {result:?}"
+            );
+        }
         Ok(())
     }
 }

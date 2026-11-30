@@ -18,7 +18,14 @@ public class Test {
         static double doubleValue;
         static { initializations++; }
     }
+    static class UninitializedForNameOffset {
+        int instanceField;
+        static { initializations++; }
+    }
     float floatValue;
+    byte nonZeroByte = 2;
+    byte negativeByte = -1;
+    byte zeroByte = 0;
     static byte[] bytes(String name) throws Exception {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(buffer);
@@ -90,6 +97,32 @@ public class Test {
         Class<?> unsafeClass = Class.forName("jdk.internal.misc.Unsafe");
         Object internalUnsafe = trusted.findStatic(unsafeClass, "getUnsafe",
                 MethodType.methodType(unsafeClass)).invoke();
+        // objectFieldOffset(Class, String) must not initialize its declaring class.
+        MethodHandle objectFieldOffsetByName = trusted.findVirtual(unsafeClass, "objectFieldOffset",
+                MethodType.methodType(long.class, Class.class, String.class)).bindTo(internalUnsafe);
+        int initsBefore = initializations;
+        long preparedInstanceOffset = (long) objectFieldOffsetByName.invokeExact(
+                UninitializedForNameOffset.class, "instanceField");
+        if (initializations != initsBefore || preparedInstanceOffset < 0) {
+            throw new AssertionError("objectFieldOffset(Class, String) initialized class or returned invalid offset");
+        }
+        // Unsafe.getBoolean must normalize non-zero byte fields and array elements to canonical boolean.
+        long nonZeroOff = unsafe.objectFieldOffset(Test.class.getDeclaredField("nonZeroByte"));
+        long negativeOff = unsafe.objectFieldOffset(Test.class.getDeclaredField("negativeByte"));
+        long zeroOff = unsafe.objectFieldOffset(Test.class.getDeclaredField("zeroByte"));
+        if (!unsafe.getBoolean(receiver, nonZeroOff) || !unsafe.getBoolean(receiver, negativeOff)
+                || unsafe.getBoolean(receiver, zeroOff)
+                || Boolean.compare(unsafe.getBoolean(receiver, nonZeroOff), true) != 0
+                || Boolean.compare(unsafe.getBoolean(receiver, negativeOff), true) != 0) {
+            throw new AssertionError("Unsafe.getBoolean on byte field did not normalize to canonical boolean");
+        }
+        byte[] rawBytes = new byte[]{-1, 2, 0};
+        long byteBase = unsafe.arrayBaseOffset(byte[].class);
+        if (!unsafe.getBoolean(rawBytes, byteBase) || !unsafe.getBoolean(rawBytes, byteBase + 1)
+                || unsafe.getBoolean(rawBytes, byteBase + 2)
+                || Boolean.compare(unsafe.getBoolean(rawBytes, byteBase + 1), true) != 0) {
+            throw new AssertionError("Unsafe.getBoolean on byte[] did not normalize to canonical boolean");
+        }
         MethodHandle define = trusted.findVirtual(unsafeClass, "defineClass", MethodType.methodType(
                 Class.class, String.class, byte[].class, int.class, int.class,
                 ClassLoader.class, ProtectionDomain.class)).bindTo(internalUnsafe);

@@ -11,13 +11,14 @@ use ristretto_classfile::{
     JAVA_8, JAVA_11, JAVA_17, JavaStr, MethodAccessFlags, ReferenceKind,
 };
 use ristretto_classloader::{
-    Class, Method, MethodResolutionError, Reference, ResolvedMethod, Value,
+    Class, Method, MethodResolutionError, POLYMORPHIC_METHODS, Reference, ResolvedMethod, Value,
 };
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{
-    IllegalAccessError, IncompatibleClassChangeError, NoSuchFieldError, NoSuchMethodError,
+    IllegalAccessError, IncompatibleClassChangeError, LinkageError, NoSuchFieldError,
+    NoSuchMethodError,
 };
 use ristretto_types::Parameters;
 use ristretto_types::Thread;
@@ -1428,7 +1429,7 @@ async fn resolve_method<T: Thread + 'static>(
         member_self.value("type")?
     };
 
-    let (parameter_descriptors, return_descriptor) = {
+    let (parameter_descriptors, return_descriptor, type_mirrors) = {
         let class_name = {
             let method_type_ref = method_type.as_object_ref()?;
             method_type_ref.class().name().to_string()
@@ -1439,17 +1440,20 @@ async fn resolve_method<T: Thread + 'static>(
             let parameter_types = method_type_ref.value("ptypes")?;
             let parameters: Vec<Value> = parameter_types.try_into()?;
             let mut parameter_descriptors = Vec::with_capacity(parameters.len());
+            let mut mirrors = Vec::with_capacity(parameters.len() + 1);
             for parameter in parameters {
                 let class_object = parameter.as_object_ref()?;
                 let class_name = get_class_name(&class_object)?;
                 let descriptor = Class::convert_to_descriptor(&class_name);
+                drop(class_object);
                 parameter_descriptors.push(descriptor);
+                mirrors.push(parameter);
             }
             let return_type = method_type_ref.value("rtype")?;
-            let return_type = return_type.as_object_ref()?;
-            let return_class_name = get_class_name(&return_type)?;
+            let return_class_name = get_class_name(&*return_type.as_object_ref()?)?;
             let return_descriptor = Class::convert_to_descriptor(&return_class_name);
-            (parameter_descriptors, return_descriptor)
+            mirrors.push(return_type);
+            (parameter_descriptors, return_descriptor, mirrors)
         } else if class_name.starts_with('[') {
             let method_type_ref = method_type.as_reference()?;
             let (_class, elements) = method_type_ref.as_class_vec_ref()?;
@@ -1458,19 +1462,21 @@ async fn resolve_method<T: Thread + 'static>(
             }
             // elements[0] is return type (Class)
             // elements[1..] are parameter types (Class)
-            let return_type =
-                bounds::index(elements, 0, "MethodHandleNatives return type")?.as_object_ref()?;
-            let return_class_name = get_class_name(&return_type)?;
+            let return_type = bounds::index(elements, 0, "MethodHandleNatives return type")?;
+            let return_class_name = get_class_name(&*return_type.as_object_ref()?)?;
             let return_descriptor = Class::convert_to_descriptor(&return_class_name);
 
             let mut parameter_descriptors = Vec::with_capacity(elements.len() - 1);
+            let mut mirrors = Vec::with_capacity(elements.len());
             for parameter in elements.iter().skip(1) {
                 let class_object = parameter.as_object_ref()?;
                 let class_name = get_class_name(&class_object)?;
                 let descriptor = Class::convert_to_descriptor(&class_name);
                 parameter_descriptors.push(descriptor);
+                mirrors.push(parameter.clone());
             }
-            (parameter_descriptors, return_descriptor)
+            mirrors.push(return_type.clone());
+            (parameter_descriptors, return_descriptor, mirrors)
         } else if class_name == "java/lang/String" {
             let descriptor = method_type.as_string()?;
             let descriptor_js = JavaStr::cow_from_str(&descriptor);
@@ -1478,7 +1484,7 @@ async fn resolve_method<T: Thread + 'static>(
             let parameter_descriptors: Vec<String> =
                 params.iter().map(FieldType::descriptor).collect();
             let return_descriptor = ret.map_or_else(|| "V".to_string(), |r| r.descriptor());
-            (parameter_descriptors, return_descriptor)
+            (parameter_descriptors, return_descriptor, Vec::new())
         } else {
             return Err(InternalError(["Unsupported type: ", &class_name].concat()));
         }
@@ -1629,23 +1635,25 @@ async fn resolve_method<T: Thread + 'static>(
         return resolution_failure(speculative_resolve, error.into());
     }
 
-    if let Some(caller) = caller
+    let is_polymorphic = POLYMORPHIC_METHODS
+        .get(&(resolved_class.name(), method.name()))
+        .is_some();
+    if !is_lambda_method
+        && !is_polymorphic
         && !lookup_mode_flags.contains(LookupModeFlags::TRUSTED)
-        && let (Some(source), Some(target)) =
-            (caller.class_loader()?, resolved_class.class_loader()?)
-        && !Arc::ptr_eq(&source, &target)
+        && let Err(error) =
+            check_type_aliases(thread, &resolved_class, &type_mirrors, "method").await
     {
-        for ty in method.parameters().iter().chain(method.return_type()) {
-            let mut component = ty;
-            while let FieldType::Array(inner) = component {
-                component = inner;
-            }
-            if let FieldType::Object(name) = component
-                && let Err(error) = source.constrain(&target, name)
-            {
-                return resolution_failure(speculative_resolve, error.into());
-            }
-        }
+        return resolution_failure(speculative_resolve, error);
+    }
+
+    if let Err(error) = constrain_descriptor_types(
+        caller,
+        &resolved_class,
+        lookup_mode_flags,
+        method.parameters().iter().chain(method.return_type()),
+    ) {
+        return resolution_failure(speculative_resolve, error);
     }
 
     let modifiers = i32::from(method_access_flags.bits());
@@ -1712,7 +1720,7 @@ async fn resolve_field<T: Thread + 'static>(
     let field_access_flags = field.access_flags();
     if !check_field_access(
         thread,
-        caller,
+        caller.clone(),
         &declaring,
         *field_access_flags,
         lookup_mode_flags,
@@ -1740,6 +1748,24 @@ async fn resolve_field<T: Thread + 'static>(
             .into())
         };
     }
+    if !lookup_mode_flags.contains(LookupModeFlags::TRUSTED)
+        && !mirror.is_null()
+        && mirror
+            .as_object_ref()
+            .is_ok_and(|obj| obj.class().name() == "java/lang/Class")
+        && let Err(error) =
+            check_type_aliases(thread, &declaring, std::slice::from_ref(&mirror), "field").await
+    {
+        return resolution_failure(speculative_resolve, error);
+    }
+    if let Err(error) = constrain_descriptor_types(
+        caller.as_ref(),
+        &declaring,
+        lookup_mode_flags,
+        std::iter::once(field.field_type()),
+    ) {
+        return resolution_failure(speculative_resolve, error);
+    }
     // Lookup.checkField checks the requested kind against the resolved modifiers. The JDK
     // also uses getField to discover static fields when constructing a direct handle.
     let is_static = field_access_flags.contains(FieldAccessFlags::STATIC);
@@ -1764,6 +1790,77 @@ async fn resolve_field<T: Thread + 'static>(
         member_self.set_value("vmindex", vmindex)?;
     }
     Ok(Some(member_self))
+}
+
+async fn check_type_aliases<T: Thread + 'static>(
+    thread: &T,
+    defc: &Arc<Class>,
+    mirrors: &[Value],
+    kind: &str,
+) -> Result<()> {
+    let loader = thread.vm()?.class_loader().read().await.clone();
+    let defc_loader = defc.class_loader()?;
+    for mirror in mirrors {
+        if mirror.is_null() {
+            continue;
+        }
+        let mut element = get_class_no_init(thread, mirror).await?;
+        while element.is_array() {
+            if let Some(base) = element.array_base_class() {
+                element = base.clone();
+                break;
+            }
+            let Some(component) = loader.array_component_class(&element).await? else {
+                break;
+            };
+            element = component;
+        }
+        if element.is_primitive() || element.is_hidden() {
+            continue;
+        }
+        if let (Some(elem_loader), Some(target_loader)) = (element.class_loader()?, &defc_loader)
+            && Arc::ptr_eq(&elem_loader, target_loader)
+        {
+            continue;
+        }
+        let visible = thread
+            .load_referenced_class(defc, element.java_name())
+            .await
+            .is_ok_and(|loaded| Arc::ptr_eq(&loaded, &element));
+        if !visible {
+            return Err(LinkageError(format!(
+                "bad {kind} type alias: class {} not visible from class {}",
+                element.name(),
+                defc.name()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn constrain_descriptor_types<'a>(
+    caller: Option<&Arc<Class>>,
+    declaring: &Arc<Class>,
+    lookup_mode_flags: LookupModeFlags,
+    types: impl IntoIterator<Item = &'a FieldType>,
+) -> Result<()> {
+    if let Some(caller) = caller
+        && !lookup_mode_flags.contains(LookupModeFlags::TRUSTED)
+        && let (Some(source), Some(target)) = (caller.class_loader()?, declaring.class_loader()?)
+        && !Arc::ptr_eq(&source, &target)
+    {
+        for ty in types {
+            let mut component = ty;
+            while let FieldType::Array(inner) = component {
+                component = inner;
+            }
+            if let FieldType::Object(name) = component {
+                source.constrain(&target, name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extracts the reference kind from the flags of a member name.
