@@ -38,26 +38,36 @@ s1_6 = ["-100", "-110"]
 id = "JVMS.1.5.1.DISABLED"
 spec = ["s1_5_1"]
 java = "$jdk25"
-status = "planned"
+evidence = ["Test.java#main"]
 expect = "Loading a 69.65535 class with preview disabled throws UnsupportedClassVersionError."
+[[case.xfail]]
+java = "$jdk25"
+engine = ["all"]
+reason = "Ristretto accepts 69.65535 preview class files without --enable-preview"
 
 [[case]]
 id = "JVMS.1.5.1.ENABLED"
 spec = ["s1_5_1"]
 java = "$jdk25"
-status = "planned"
+evidence = ["Test.java#main"]
+jvm_args = ["--enable-preview"]
 expect = "With preview enabled, a structurally valid 69.65535 class can load on Java 25."
 
 [[case]]
 id = "JVMS.1.5.1.FOREIGN_RELEASE"
 spec = ["s1_5_1"]
 java = "$jdk25"
-status = "planned"
+evidence = ["Test.java#main"]
+jvm_args = ["--enable-preview"]
 expect = "Java 25 rejects a 68.65535 class even with preview enabled."
+[[case.xfail]]
+java = "$jdk25"
+engine = ["all"]
+reason = "Ristretto accepts foreign-release preview class files (68.65535) on Java 25"
 
 [[case]]
 id = "JVMS.1.5.1.ORDINARY"
 spec = ["s1_5_1"]
 java = "$jdk25"
-status = "planned"
+evidence = ["Test.java#main"]
 expect = "A valid 69.0 class can load with preview disabled or enabled."

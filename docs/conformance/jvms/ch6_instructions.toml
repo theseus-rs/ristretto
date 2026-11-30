@@ -448,15 +448,15 @@ s6_5_wide = [".desc", ".desc-100", ".desc-110", ".desc-200", ".notes", ".notes-1
 [[case]]
 id = "JVMS.6.2"
 spec = ["s6_2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "The reserved breakpoint, impdep1 and impdep2 bytes cannot appear as instructions in a valid class file."
 
 [[case]]
 id = "JVMS.6.3"
 spec = ["s6_3"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A resource failure during execution may raise the applicable VirtualMachineError even at an instruction with no listed run-time exception."
 
 [[case]]
@@ -469,8 +469,8 @@ expect = "Push the reference stored at the selected array index."
 [[case]]
 id = "JVMS.6.5.AALOAD.RUNTIME-100"
 spec = ["s6_5_aaload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -490,8 +490,8 @@ expect = "Store null or a reference compatible with the run-time component type 
 [[case]]
 id = "JVMS.6.5.AASTORE.RUNTIME-100"
 spec = ["s6_5_aastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -504,22 +504,26 @@ expect = "A non-null array with an index outside [0, length) throws ArrayIndexOu
 [[case]]
 id = "JVMS.6.5.AASTORE.RUNTIME-120"
 spec = ["s6_5_aastore_runtime_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A valid index with a non-null reference incompatible with the run-time component type throws ArrayStoreException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto aastore does not throw ArrayStoreException for incompatible reference element"
 
 [[case]]
 id = "JVMS.6.5.AASTORE.NULL_ELEMENT"
 spec = ["s6_5_aastore"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null reference can be stored in any non-null reference array at a valid index, regardless of its component class."
 
 [[case]]
 id = "JVMS.6.ACONST_NULL"
 spec = ["s6_5_aconst_null"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Push a null reference."
 
 [[case]]
@@ -567,15 +571,15 @@ expect = "Allocate a reference array of the requested length, initially containi
 [[case]]
 id = "JVMS.6.5.ANEWARRAY.LINKING-100"
 spec = ["s6_5_anewarray_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to load the referenced class during type resolution raises NoClassDefFoundError before the operation."
 
 [[case]]
 id = "JVMS.6.5.ANEWARRAY.RUNTIME-100"
 spec = ["s6_5_anewarray_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A negative length in any requested dimension throws NegativeArraySizeException."
 
 [[case]]
@@ -588,15 +592,19 @@ expect = "Complete the invocation and deliver the returned reference to the call
 [[case]]
 id = "JVMS.6.5.ARETURN.RUNTIME-100"
 spec = ["s6_5_areturn_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized areturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.ARETURN.RUNTIME-110"
 spec = ["s6_5_areturn_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -609,8 +617,8 @@ expect = "Push the number of elements in the referenced array as an int."
 [[case]]
 id = "JVMS.6.5.ARRAYLENGTH.RUNTIME-100"
 spec = ["s6_5_arraylength_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -658,22 +666,26 @@ expect = "Transfer the throwable to the first applicable handler, unwinding fram
 [[case]]
 id = "JVMS.6.5.ATHROW.RUNTIME-100"
 spec = ["s6_5_athrow_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Throwing null delivers a NullPointerException to the exception mechanism."
 
 [[case]]
 id = "JVMS.6.5.ATHROW.RUNTIME-110"
 spec = ["s6_5_athrow_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized athrow does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.ATHROW.RUNTIME-120"
 spec = ["s6_5_athrow_runtime_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -686,8 +698,8 @@ expect = "Push a sign-extended byte, or the int value of the selected boolean el
 [[case]]
 id = "JVMS.6.5.BALOAD.RUNTIME-100"
 spec = ["s6_5_baload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -707,8 +719,8 @@ expect = "Store the low eight bits into a byte array or the low bit into a boole
 [[case]]
 id = "JVMS.6.5.BASTORE.RUNTIME-100"
 spec = ["s6_5_bastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -721,9 +733,13 @@ expect = "A non-null array with an index outside [0, length) throws ArrayIndexOu
 [[case]]
 id = "JVMS.6.5.BASTORE.BOOLEAN"
 spec = ["s6_5_bastore"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "For a boolean array, storing the JVM integer 2 writes false and storing 3 writes true."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto bastore on boolean[] does not mask value with 0x01"
 
 [[case]]
 id = "JVMS.6.BIPUSH"
@@ -742,8 +758,8 @@ expect = "Zero-extend the selected char to int."
 [[case]]
 id = "JVMS.6.5.CALOAD.RUNTIME-100"
 spec = ["s6_5_caload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -763,8 +779,8 @@ expect = "Store the low sixteen bits of the int into the char element."
 [[case]]
 id = "JVMS.6.5.CASTORE.RUNTIME-100"
 spec = ["s6_5_castore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -784,15 +800,15 @@ expect = "Preserve the reference when it is null or compatible with the resolved
 [[case]]
 id = "JVMS.6.5.CHECKCAST.LINKING-100"
 spec = ["s6_5_checkcast_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With a non-null operand, failure to load the target class during resolution raises NoClassDefFoundError."
 
 [[case]]
 id = "JVMS.6.5.CHECKCAST.RUNTIME-100"
 spec = ["s6_5_checkcast_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Casting a non-null instance to an incompatible resolved type throws ClassCastException."
 
 [[case]]
@@ -833,8 +849,8 @@ expect = "Push the double at the selected array index."
 [[case]]
 id = "JVMS.6.5.DALOAD.RUNTIME-100"
 spec = ["s6_5_daload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -854,8 +870,8 @@ expect = "Write the double into the selected array element."
 [[case]]
 id = "JVMS.6.5.DASTORE.RUNTIME-100"
 spec = ["s6_5_dastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -931,8 +947,8 @@ expect = "Push the double value from local 2."
 [[case]]
 id = "JVMS.6.DLOAD_3"
 spec = ["s6_5_dload_n"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Push the double value from local 3."
 
 [[case]]
@@ -966,15 +982,19 @@ expect = "Complete the invocation and deliver the returned double to the caller.
 [[case]]
 id = "JVMS.6.5.DRETURN.RUNTIME-100"
 spec = ["s6_5_dreturn_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized dreturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.DRETURN.RUNTIME-110"
 spec = ["s6_5_dreturn_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -1008,8 +1028,8 @@ expect = "Pop the double into local 2."
 [[case]]
 id = "JVMS.6.DSTORE_3"
 spec = ["s6_5_dstore_n"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Pop the double into local 3."
 
 [[case]]
@@ -1029,15 +1049,15 @@ expect = "Transform the top values in bottom-to-top order, using the following s
 [[case]]
 id = "JVMS.6.DUP_X1"
 spec = ["s6_5_dup_x1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). AB (11) to BAB."
 
 [[case]]
 id = "JVMS.6.DUP_X2"
 spec = ["s6_5_dup_x2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). ABC (111) to CABC / AB (21) to BAB."
 
 [[case]]
@@ -1050,15 +1070,15 @@ expect = "Transform the top values in bottom-to-top order, using the following s
 [[case]]
 id = "JVMS.6.DUP2_X1"
 spec = ["s6_5_dup2_x1"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). ABC (111) to BCABC / AB (12) to BAB."
 
 [[case]]
 id = "JVMS.6.DUP2_X2"
 spec = ["s6_5_dup2_x2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). ABCD (1111) to CDABCD / ABC (112) to CABC / ABC (211) to BCABC / AB (22) to BAB."
 
 [[case]]
@@ -1099,8 +1119,8 @@ expect = "Push the float at the selected array index."
 [[case]]
 id = "JVMS.6.5.FALOAD.RUNTIME-100"
 spec = ["s6_5_faload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -1120,8 +1140,8 @@ expect = "Write the float into the selected array element."
 [[case]]
 id = "JVMS.6.5.FASTORE.RUNTIME-100"
 spec = ["s6_5_fastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -1232,22 +1252,26 @@ expect = "Compute the float remainder using a quotient truncated toward zero. A 
 [[case]]
 id = "JVMS.6.FRETURN"
 spec = ["s6_5_freturn"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Complete the invocation and deliver the returned float to the caller."
 
 [[case]]
 id = "JVMS.6.5.FRETURN.RUNTIME-100"
 spec = ["s6_5_freturn_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized freturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.FRETURN.RUNTIME-110"
 spec = ["s6_5_freturn_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -1302,22 +1326,22 @@ expect = "Read the resolved instance field from the receiver and push its value 
 [[case]]
 id = "JVMS.6.5.GETFIELD.LINKING-100"
 spec = ["s6_5_getfield_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An unresolved field name and descriptor raises NoSuchFieldError before the field operation."
 
 [[case]]
 id = "JVMS.6.5.GETFIELD.LINKING-110"
 spec = ["s6_5_getfield_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to a static member for this instance instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.GETFIELD.RUNTIME-100"
 spec = ["s6_5_getfield_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "After required resolution, a null receiver throws NullPointerException."
 
 [[case]]
@@ -1330,22 +1354,22 @@ expect = "Initialize the declaring type if necessary and push the resolved stati
 [[case]]
 id = "JVMS.6.5.GETSTATIC.LINKING-100"
 spec = ["s6_5_getstatic_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An unresolved field name and descriptor raises NoSuchFieldError before the field operation."
 
 [[case]]
 id = "JVMS.6.5.GETSTATIC.LINKING-110"
 spec = ["s6_5_getstatic_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to an instance member for this static instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.GETSTATIC.RUNTIME-100"
 spec = ["s6_5_getstatic_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If active use triggers failing class initialization, propagate the initialization error before performing the operation."
 
 [[case]]
@@ -1358,8 +1382,8 @@ expect = "Transfer control by the signed 16-bit displacement relative to the opc
 [[case]]
 id = "JVMS.6.GOTO_W"
 spec = ["s6_5_goto_w"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transfer control by the signed 32-bit displacement relative to the opcode."
 
 [[case]]
@@ -1421,8 +1445,8 @@ expect = "Push the int at the selected array index."
 [[case]]
 id = "JVMS.6.5.IALOAD.RUNTIME-100"
 spec = ["s6_5_iaload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -1449,8 +1473,8 @@ expect = "Write the int into the selected array element."
 [[case]]
 id = "JVMS.6.5.IASTORE.RUNTIME-100"
 spec = ["s6_5_iastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -1519,15 +1543,15 @@ expect = "For a nonzero divisor, push the signed int quotient truncated toward z
 [[case]]
 id = "JVMS.6.5.IDIV.RUNTIME-100"
 spec = ["s6_5_idiv_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A zero integral divisor throws ArithmeticException."
 
 [[case]]
 id = "JVMS.6.5.IDIV.OVERFLOW"
 spec = ["s6_5_idiv"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Dividing the minimum int by minus one yields the minimum int without throwing."
 
 [[case]]
@@ -1708,8 +1732,8 @@ expect = "Push zero for null or an incompatible reference and one for an instanc
 [[case]]
 id = "JVMS.6.5.INSTANCEOF.LINKING-100"
 spec = ["s6_5_instanceof_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With a non-null operand, failure to load the target class during resolution raises NoClassDefFoundError."
 
 [[case]]
@@ -1736,64 +1760,64 @@ expect = "Invoke the method selected for the interface reference and the run-tim
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.LINKING-100"
 spec = ["s6_5_invokeinterface_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to find the symbolically referenced method produces NoSuchMethodError before dispatch."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.LINKING-110"
 spec = ["s6_5_invokeinterface_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to a static member for this instance instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-100"
 spec = ["s6_5_invokeinterface_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "After required resolution, a null receiver throws NullPointerException."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-110"
 spec = ["s6_5_invokeinterface_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A receiver that does not implement the resolved interface causes IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-200"
 spec = ["s6_5_invokeinterface_runtime_200"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Selecting an interface invocation target with package or protected access throws IllegalAccessError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-210"
 spec = ["s6_5_invokeinterface_runtime_210"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Selecting an abstract target throws AbstractMethodError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-220"
 spec = ["s6_5_invokeinterface_runtime_220"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If the selected native implementation cannot be bound, invocation throws UnsatisfiedLinkError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-300"
 spec = ["s6_5_invokeinterface_runtime_300"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Multiple competing concrete maximally specific defaults with no selected method cause IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEINTERFACE.RUNTIME-310"
 spec = ["s6_5_invokeinterface_runtime_310"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If lookup finds no concrete maximally specific target and selects no method, invocation throws AbstractMethodError."
 
 [[case]]
@@ -1806,57 +1830,57 @@ expect = "Invoke the selected constructor, private method or superclass or super
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.LINKING-100"
 spec = ["s6_5_invokespecial_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to find the symbolically referenced method produces NoSuchMethodError before dispatch."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.LINKING-110"
 spec = ["s6_5_invokespecial_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A constructor resolved in a different class from the symbolic owner causes NoSuchMethodError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.LINKING-120"
 spec = ["s6_5_invokespecial_linking_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to a static member for this instance instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.RUNTIME-100"
 spec = ["s6_5_invokespecial_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "After required resolution, a null receiver throws NullPointerException."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.RUNTIME-200"
 spec = ["s6_5_invokespecial_runtime_200"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Selecting an abstract target throws AbstractMethodError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.RUNTIME-210"
 spec = ["s6_5_invokespecial_runtime_210"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If the selected native implementation cannot be bound, invocation throws UnsatisfiedLinkError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.RUNTIME-300"
 spec = ["s6_5_invokespecial_runtime_300"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Multiple competing concrete maximally specific defaults with no selected method cause IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESPECIAL.RUNTIME-310"
 spec = ["s6_5_invokespecial_runtime_310"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If lookup finds no concrete maximally specific target and selects no method, invocation throws AbstractMethodError."
 
 [[case]]
@@ -1869,22 +1893,22 @@ expect = "Initialize the declaring type if necessary and invoke the resolved sta
 [[case]]
 id = "JVMS.6.5.INVOKESTATIC.LINKING-100"
 spec = ["s6_5_invokestatic_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to find the symbolically referenced method produces NoSuchMethodError before dispatch."
 
 [[case]]
 id = "JVMS.6.5.INVOKESTATIC.LINKING-110"
 spec = ["s6_5_invokestatic_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to an instance member for this static instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKESTATIC.RUNTIME-100"
 spec = ["s6_5_invokestatic_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If active use triggers failing class initialization, propagate the initialization error before performing the operation."
 
 [[case]]
@@ -1904,43 +1928,43 @@ expect = "Select the method for the receiver and invoke it with the arguments fr
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.LINKING-100"
 spec = ["s6_5_invokevirtual_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to find the symbolically referenced method produces NoSuchMethodError before dispatch."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.LINKING-110"
 spec = ["s6_5_invokevirtual_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to a static member for this instance instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.LINKING-120"
 spec = ["s6_5_invokevirtual_linking_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving a signature-polymorphic MethodHandle descriptor with a missing parameter class raises NoClassDefFoundError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.LINKING-130"
 spec = ["s6_5_invokevirtual_linking_130"]
-java = "25"
-status = "planned"
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
 expect = "A VarHandle access propagates the linkage error from its access-mode invoker."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-100"
 spec = ["s6_5_invokevirtual_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "After required resolution, a null receiver throws NullPointerException."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-200-A"
 spec = ["s6_5_invokevirtual_runtime_200_A"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Selecting an abstract target throws AbstractMethodError."
 
 [[case]]
@@ -1953,36 +1977,36 @@ expect = "If the selected native implementation cannot be bound, invocation thro
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-200-C"
 spec = ["s6_5_invokevirtual_runtime_200_C"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Multiple competing concrete maximally specific defaults with no selected method cause IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-200-D"
 spec = ["s6_5_invokevirtual_runtime_200_D"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If lookup finds no concrete maximally specific target and selects no method, invocation throws AbstractMethodError."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-300-A"
 spec = ["s6_5_invokevirtual_runtime_300_A"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An invokeExact descriptor unequal to the handle type throws WrongMethodTypeException."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-300-B"
 spec = ["s6_5_invokevirtual_runtime_300_B"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An invoke descriptor that the handle cannot adapt to with asType throws WrongMethodTypeException."
 
 [[case]]
 id = "JVMS.6.5.INVOKEVIRTUAL.RUNTIME-310"
 spec = ["s6_5_invokevirtual_runtime_310"]
-java = "25"
-status = "planned"
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
 expect = "A VarHandle invocation propagates the run-time exception raised by the selected access-mode invoker."
 
 [[case]]
@@ -2002,8 +2026,8 @@ expect = "For a nonzero divisor, push the signed int remainder. Its sign is that
 [[case]]
 id = "JVMS.6.5.IREM.RUNTIME-100"
 spec = ["s6_5_irem_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A zero integral divisor throws ArithmeticException."
 
 [[case]]
@@ -2016,23 +2040,31 @@ expect = "Complete the method with the returned int, narrowing it for boolean, b
 [[case]]
 id = "JVMS.6.5.IRETURN.RUNTIME-100"
 spec = ["s6_5_ireturn_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized ireturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.IRETURN.RUNTIME-110"
 spec = ["s6_5_ireturn_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
 id = "JVMS.6.5.IRETURN.BOOLEAN"
 spec = ["s6_5_ireturn"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "For a method with boolean return type, the returned JVM int is narrowed to its low bit."
+[[case.xfail]]
+java = "$all"
+engine = ["int"]
+reason = "Ristretto interpreter ireturn does not narrow boolean return values to 0/1"
 
 [[case]]
 id = "JVMS.6.ISHL"
@@ -2107,15 +2139,15 @@ expect = "Push the bitwise exclusive OR of the two int operands."
 [[case]]
 id = "JVMS.6.JSR"
 spec = ["s6_5_jsr"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "In a legacy method push the address following jsr and branch by the signed 16-bit displacement."
 
 [[case]]
 id = "JVMS.6.JSR_W"
 spec = ["s6_5_jsr_w"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "In a legacy method push the address following jsr_w and branch by the signed 32-bit displacement."
 
 [[case]]
@@ -2156,8 +2188,8 @@ expect = "Push the long at the selected array index."
 [[case]]
 id = "JVMS.6.5.LALOAD.RUNTIME-100"
 spec = ["s6_5_laload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -2184,8 +2216,8 @@ expect = "Write the long into the selected array element."
 [[case]]
 id = "JVMS.6.5.LASTORE.RUNTIME-100"
 spec = ["s6_5_lastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -2226,8 +2258,8 @@ expect = "Use the unsigned byte pool index to push a loadable category-1 constan
 [[case]]
 id = "JVMS.6.5.LDC.LINKING-100"
 spec = ["s6_5_ldc_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A failure to resolve the indexed symbolic constant propagates its corresponding linkage error before a value is pushed."
 
 [[case]]
@@ -2240,8 +2272,8 @@ expect = "Use the unsigned 16-bit pool index to push a loadable category-1 const
 [[case]]
 id = "JVMS.6.5.LDC_W.LINKING-100"
 spec = ["s6_5_ldc_w_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A failure to resolve the indexed symbolic constant propagates its corresponding linkage error before a value is pushed."
 
 [[case]]
@@ -2254,8 +2286,8 @@ expect = "Push the long or double denoted by the unsigned 16-bit pool index, res
 [[case]]
 id = "JVMS.6.5.LDC2_W.LINKING-100"
 spec = ["s6_5_ldc2_w_linking_100"]
-java = "25"
-status = "planned"
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
 expect = "A failure to resolve the indexed symbolic constant propagates its corresponding linkage error before a value is pushed."
 
 [[case]]
@@ -2268,15 +2300,15 @@ expect = "For a nonzero divisor, push the signed long quotient truncated toward 
 [[case]]
 id = "JVMS.6.5.LDIV.RUNTIME-100"
 spec = ["s6_5_ldiv_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A zero integral divisor throws ArithmeticException."
 
 [[case]]
 id = "JVMS.6.5.LDIV.OVERFLOW"
 spec = ["s6_5_ldiv"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Dividing the minimum long by minus one yields the minimum long without throwing."
 
 [[case]]
@@ -2338,8 +2370,8 @@ expect = "Jump relative to the opcode using the offset for the matching signed k
 [[case]]
 id = "JVMS.6.5.LOOKUPSWITCH.PADDING"
 spec = ["s6_5_lookupswitch"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Padding depends on the switch opcode's position within its method. Decode signed key and offset pairs after the aligned default and pair count."
 
 [[case]]
@@ -2359,29 +2391,33 @@ expect = "For a nonzero divisor, push the signed long remainder. Its sign is tha
 [[case]]
 id = "JVMS.6.5.LREM.RUNTIME-100"
 spec = ["s6_5_lrem_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A zero integral divisor throws ArithmeticException."
 
 [[case]]
 id = "JVMS.6.LRETURN"
 spec = ["s6_5_lreturn"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Complete the invocation and deliver the returned long to the caller."
 
 [[case]]
 id = "JVMS.6.5.LRETURN.RUNTIME-100"
 spec = ["s6_5_lreturn_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized lreturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.LRETURN.RUNTIME-110"
 spec = ["s6_5_lreturn_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -2464,8 +2500,8 @@ expect = "Acquire the object monitor, waiting for a different owner and incremen
 [[case]]
 id = "JVMS.6.5.MONITORENTER.RUNTIME-100"
 spec = ["s6_5_monitorenter_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null monitor operand throws NullPointerException."
 
 [[case]]
@@ -2478,57 +2514,58 @@ expect = "Decrement the entry count of an owned monitor and release ownership wh
 [[case]]
 id = "JVMS.6.5.MONITOREXIT.RUNTIME-100"
 spec = ["s6_5_monitorexit_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null monitor operand throws NullPointerException."
 
 [[case]]
 id = "JVMS.6.5.MONITOREXIT.RUNTIME-110"
 spec = ["s6_5_monitorexit_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
 expect = "Releasing a monitor owned by a different thread throws IllegalMonitorStateException."
 
 [[case]]
 id = "JVMS.6.5.MONITOREXIT.RUNTIME-120"
 spec = ["s6_5_monitorexit_runtime_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, an exit exceeding the entries for that monitor in this invocation throws IllegalMonitorStateException."
 
 [[case]]
 id = "JVMS.6.MULTIANEWARRAY"
 spec = ["s6_5_multianewarray"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Allocate the requested leading dimensions. Unallocated trailing array dimensions remain null."
 
 [[case]]
 id = "JVMS.6.5.MULTIANEWARRAY.LINKING-100"
 spec = ["s6_5_multianewarray_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to load the referenced class during type resolution raises NoClassDefFoundError before the operation."
 
 [[case]]
 id = "JVMS.6.5.MULTIANEWARRAY.LINKING-110"
 spec = ["s6_5_multianewarray_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An inaccessible element type of the resolved array class causes IllegalAccessError."
 
 [[case]]
 id = "JVMS.6.5.MULTIANEWARRAY.RUNTIME-100"
 spec = ["s6_5_multianewarray_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A negative length in any requested dimension throws NegativeArraySizeException."
 
 [[case]]
 id = "JVMS.6.5.MULTIANEWARRAY.ZERO_LENGTH"
 spec = ["s6_5_multianewarray"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A zero-length allocated dimension has no children. Trailing dimensions beyond the supplied counts are unallocated."
 
 [[case]]
@@ -2541,22 +2578,26 @@ expect = "Initialize the resolved class if required, allocate the object with de
 [[case]]
 id = "JVMS.6.5.NEW.LINKING-100"
 spec = ["s6_5_new_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Failure to load the referenced class during type resolution raises NoClassDefFoundError before the operation."
 
 [[case]]
 id = "JVMS.6.5.NEW.LINKING-110"
 spec = ["s6_5_new_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Trying to instantiate an abstract class or an interface throws InstantiationError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto new instruction does not throw InstantiationError for abstract class"
 
 [[case]]
 id = "JVMS.6.5.NEW.RUNTIME-100"
 spec = ["s6_5_new_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If active use triggers failing class initialization, propagate the initialization error before performing the operation."
 
 [[case]]
@@ -2569,29 +2610,29 @@ expect = "Allocate the selected primitive array of the requested length with eve
 [[case]]
 id = "JVMS.6.5.NEWARRAY.RUNTIME-100"
 spec = ["s6_5_newarray_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A negative length in any requested dimension throws NegativeArraySizeException."
 
 [[case]]
 id = "JVMS.6.NOP"
 spec = ["s6_5_nop"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Advance to the next instruction without changing locals or the operand stack."
 
 [[case]]
 id = "JVMS.6.POP"
 spec = ["s6_5_pop"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). A (1) to empty."
 
 [[case]]
 id = "JVMS.6.POP2"
 spec = ["s6_5_pop2"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). A (2) to empty / AB (11) to empty."
 
 [[case]]
@@ -2604,29 +2645,29 @@ expect = "Store the operand into the resolved instance field of the receiver, na
 [[case]]
 id = "JVMS.6.5.PUTFIELD.LINKING-100"
 spec = ["s6_5_putfield_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An unresolved field name and descriptor raises NoSuchFieldError before the field operation."
 
 [[case]]
 id = "JVMS.6.5.PUTFIELD.LINKING-110"
 spec = ["s6_5_putfield_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to a static member for this instance instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.PUTFIELD.LINKING-120"
 spec = ["s6_5_putfield_linking_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Writing a final field outside an instance initializer of its own declaring class throws IllegalAccessError."
 
 [[case]]
 id = "JVMS.6.5.PUTFIELD.RUNTIME-100"
 spec = ["s6_5_putfield_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "After required resolution, a null receiver throws NullPointerException."
 
 [[case]]
@@ -2639,36 +2680,36 @@ expect = "Initialize the declaring type if necessary and store the supplied valu
 [[case]]
 id = "JVMS.6.5.PUTSTATIC.LINKING-100"
 spec = ["s6_5_putstatic_linking_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "An unresolved field name and descriptor raises NoSuchFieldError before the field operation."
 
 [[case]]
 id = "JVMS.6.5.PUTSTATIC.LINKING-110"
 spec = ["s6_5_putstatic_linking_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Resolving to an instance member for this static instruction throws IncompatibleClassChangeError."
 
 [[case]]
 id = "JVMS.6.5.PUTSTATIC.LINKING-120"
 spec = ["s6_5_putstatic_linking_120"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Writing a final static field outside its declaring type’s class initializer throws IllegalAccessError."
 
 [[case]]
 id = "JVMS.6.5.PUTSTATIC.RUNTIME-100"
 spec = ["s6_5_putstatic_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "If active use triggers failing class initialization, propagate the initialization error before performing the operation."
 
 [[case]]
 id = "JVMS.6.RET"
 spec = ["s6_5_ret"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "In a legacy method resume at the returnAddress stored in the indexed local."
 
 [[case]]
@@ -2681,15 +2722,19 @@ expect = "Complete the void invocation and resume the caller without a return va
 [[case]]
 id = "JVMS.6.5.RETURN.RUNTIME-100"
 spec = ["s6_5_return_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Ristretto synchronized return does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.RETURN.RUNTIME-110"
 spec = ["s6_5_return_runtime_110"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "When structured locking is enforced, leaving an invocation with unmatched entries throws IllegalMonitorStateException."
 
 [[case]]
@@ -2702,8 +2747,8 @@ expect = "Sign-extend the selected short to int."
 [[case]]
 id = "JVMS.6.5.SALOAD.RUNTIME-100"
 spec = ["s6_5_saload_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -2723,8 +2768,8 @@ expect = "Store the low sixteen bits of the int into the short element."
 [[case]]
 id = "JVMS.6.5.SASTORE.RUNTIME-100"
 spec = ["s6_5_sastore_runtime_100"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A null array throws NullPointerException before any bounds check."
 
 [[case]]
@@ -2744,8 +2789,8 @@ expect = "Sign-extend the immediate short to int."
 [[case]]
 id = "JVMS.6.SWAP"
 spec = ["s6_5_swap"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Transform the top values in bottom-to-top order, using the following shapes (parentheses give JVM categories). AB (11) to BA."
 
 [[case]]
@@ -2758,27 +2803,27 @@ expect = "Use the low and high bounds to index offsets relative to the opcode. O
 [[case]]
 id = "JVMS.6.5.TABLESWITCH.PADDING"
 spec = ["s6_5_tableswitch"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Decode zero to three padding bytes so that default begins on a four-byte boundary measured from this method's code start."
 
 [[case]]
 id = "JVMS.6.WIDE"
 spec = ["s6_5_wide"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "Use an unsigned 16-bit local index for the modified instruction. For iinc also use a signed 16-bit increment."
 
 [[case]]
 id = "JVMS.6.5.WIDE.IINC"
 spec = ["s6_5_wide"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "A widened iinc sign-extends its 16-bit increment. Access to a local above index 255 leaves lower-numbered locals intact."
 
 [[case]]
 id = "JVMS.6.5.WIDE.RET"
 spec = ["s6_5_wide"]
-java = "25"
-status = "planned"
+java = "$all"
+evidence = ["Test.java#main"]
 expect = "In a legacy class, wide ret reads the returnAddress from the 16-bit local index and transfers control there."
