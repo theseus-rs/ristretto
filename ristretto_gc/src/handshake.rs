@@ -106,6 +106,14 @@ impl std::fmt::Debug for MutatorSlot {
     }
 }
 
+/// Saved thread-local attach state returned by [`MutatorSlot::attach`] and consumed by
+/// [`MutatorSlot::detach`].
+#[derive(Clone, Copy, Debug)]
+pub struct AttachToken {
+    prev_slot: *const MutatorSlot,
+    saved_prev_depth: u32,
+}
+
 impl MutatorSlot {
     /// Creates a newly registered mutator slot starting in `MUTATOR_DETACHED` state.
     #[must_use]
@@ -127,10 +135,25 @@ impl MutatorSlot {
     }
 
     /// Increments attach depth (yielding briefly if the collector currently holds `MUTATOR_SCANNING`),
-    /// binds this slot into thread-local storage for self-handshake deadlock freedom, and returns
-    /// the previously bound thread-local slot pointer to restore in [`Self::detach`].
+    /// suspends any distinct outer attached slot on this OS thread so at most one slot is ever
+    /// `MUTATOR_ATTACHED` per thread, binds this slot into thread-local storage, and returns an
+    /// [`AttachToken`] to restore in [`Self::detach`].
     #[inline]
-    pub fn attach(&self) -> *const Self {
+    pub fn attach(&self) -> AttachToken {
+        let self_ptr = std::ptr::from_ref(self);
+        let prev_slot = CURRENT_ATTACHED_SLOT
+            .try_with(Cell::get)
+            .unwrap_or(std::ptr::null());
+        // If nesting a different MutatorSlot inside an already-attached outer slot on this same
+        // OS thread (e.g. `context.scope(vm.invoke_main(...))`), temporarily detach the quiescent
+        // outer slot so zero-STW handshakes can scan it directly instead of waiting on a slot
+        // whose safepoint flag is shadowed by the inner context.
+        let saved_prev_depth = if !prev_slot.is_null() && prev_slot != self_ptr {
+            // SAFETY: `prev_slot` is held alive by the outer `AttachGuard` higher on this thread's stack.
+            unsafe { (&*prev_slot).suspend_state_only() }
+        } else {
+            0
+        };
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             if cur == MUTATOR_SCANNING || cur == MUTATOR_SCANNING - 1 {
@@ -146,29 +169,97 @@ impl MutatorSlot {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return CURRENT_ATTACHED_SLOT
-                        .try_with(|c| {
-                            let prev = c.get();
-                            c.set(std::ptr::from_ref(self));
-                            prev
-                        })
-                        .unwrap_or(std::ptr::null());
+                    let _ = CURRENT_ATTACHED_SLOT.try_with(|c| c.set(self_ptr));
+                    return AttachToken {
+                        prev_slot,
+                        saved_prev_depth,
+                    };
                 }
                 Err(observed) => cur = observed,
             }
         }
     }
 
-    /// Decrements attach depth (transitioning back to `MUTATOR_DETACHED` when depth reaches 0)
-    /// and restores the previous thread-local slot binding.
+    /// Decrements attach depth (transitioning back to `MUTATOR_DETACHED` when depth reaches 0),
+    /// resumes any suspended outer slot, and restores the previous thread-local slot binding.
     #[inline]
-    pub fn detach(&self, prev_tls: *const Self) {
-        let _ = CURRENT_ATTACHED_SLOT.try_with(|c| c.set(prev_tls));
+    pub fn detach(&self, token: AttachToken) {
         let _ = self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur != MUTATOR_DETACHED && cur != MUTATOR_SCANNING).then_some(cur - 1)
             });
+        if !token.prev_slot.is_null() && token.saved_prev_depth != 0 {
+            // SAFETY: `token.prev_slot` is held alive by the outer guard higher on this thread's stack.
+            unsafe { (&*token.prev_slot).resume_state_only(token.saved_prev_depth) };
+        }
+        let _ = CURRENT_ATTACHED_SLOT.try_with(|c| c.set(token.prev_slot));
+    }
+
+    #[inline]
+    fn suspend_state_only(&self) -> u32 {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if cur == MUTATOR_DETACHED || cur == MUTATOR_SCANNING {
+                return 0;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                MUTATOR_DETACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return cur,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn resume_state_only(&self, saved: u32) {
+        if saved == 0 {
+            return;
+        }
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if cur == MUTATOR_SCANNING || cur >= MUTATOR_SCANNING - saved {
+                #[cfg(not(target_family = "wasm"))]
+                std::thread::yield_now();
+                cur = self.state.load(Ordering::Acquire);
+                continue;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur + saved,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Temporarily suspends this thread's active attach depth (`state -> MUTATOR_DETACHED`)
+    /// across a nested blocking/async wait so parked mutators never delay zero-STW GC handshakes.
+    #[inline]
+    pub fn suspend_attach(&self) -> (u32, *const Self) {
+        let saved = self.suspend_state_only();
+        let prev_tls = CURRENT_ATTACHED_SLOT
+            .try_with(|c| {
+                let old = c.get();
+                c.set(std::ptr::null());
+                old
+            })
+            .unwrap_or(std::ptr::null());
+        (saved, prev_tls)
+    }
+
+    /// Restores attach depth suspended by [`Self::suspend_attach`].
+    #[inline]
+    pub fn resume_attach(&self, saved: u32, prev_tls: *const Self) {
+        self.resume_state_only(saved);
+        let _ = CURRENT_ATTACHED_SLOT.try_with(|c| c.set(prev_tls));
     }
 
     /// Enqueues a single overwritten reference into this mutator's SATB buffer.

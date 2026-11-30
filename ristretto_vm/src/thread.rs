@@ -815,6 +815,77 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// Returns this thread's registered GC execution context, if enabled.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn gc_context(&self) -> Option<&ristretto_gc::ExecutionContext> {
+        self.gc_context.as_ref()
+    }
+
+    /// Ensures `caller_class` is at the top of this thread's Java call stack across a slow-path
+    /// fallback from fast-JIT code (which may have been entered via a direct `CallIc` or bytecode
+    /// inlining without pushing a VM `Frame`), so `@CallerSensitive` lookups and stack walks
+    /// observe the true immediate caller class.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn push_fast_caller_frame_if_needed(
+        &self,
+        caller_class: &Arc<Class>,
+        bci: usize,
+    ) -> Result<bool> {
+        let mut stack = self.stack.write();
+        if let Some(top) = stack.entries.last()
+            && Arc::ptr_eq(top.frame.class(), caller_class)
+        {
+            top.frame.set_program_counter(bci);
+            return Ok(false);
+        }
+        let method = caller_class
+            .methods()
+            .into_iter()
+            .find(|m| !jit::is_stack_sensitive_method(caller_class, m))
+            .or_else(|| caller_class.methods().into_iter().next());
+        let Some(method) = method else {
+            return Ok(false);
+        };
+        let frame = stack.take_frame(&self.thread, caller_class, &method);
+        frame.set_program_counter(bci);
+        stack.push_jit(frame, false, MonitorGuard(None))?;
+        Ok(true)
+    }
+
+    /// Pops a caller frame pushed by [`Self::push_fast_caller_frame_if_needed`].
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn pop_fast_caller_frame(&self) {
+        let _ = self.pop_frame();
+    }
+
     /// Create a new thread.
     #[must_use]
     pub fn new(vm: &Weak<VM>, id: u64) -> Arc<Self> {
@@ -2174,7 +2245,10 @@ impl Thread {
             .await
     }
 
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Method dispatch handles intrinsic, JIT, native, and interpreted frames uniformly"
+    )]
     async fn dispatch_ordinary_method(
         &self,
         vm: Arc<VM>,
@@ -2200,7 +2274,43 @@ impl Thread {
                 .method(class_name, method_name, method_descriptor)
                 .copied(),
         };
-        let jit_method = if rust_method.is_none() {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        let fast_jit_method = if rust_method.is_none() && self.gc_context.is_some() {
+            if let Some(compiler) = vm.compiler() {
+                let key = jit::cache_key(&method);
+                if compiler.has_legacy_function(key) {
+                    None
+                } else {
+                    compiler.compile_fast(&vm, self, &class, &method).await
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )))]
+        let fast_jit_method: Option<()> = None;
+
+        let jit_method = if rust_method.is_none() && fast_jit_method.is_none() {
             if let Some(compiler) = vm.compiler() {
                 compiler.compile(&class, &method).await?
             } else {
@@ -2217,7 +2327,7 @@ impl Thread {
                 method_descriptor,
                 &method,
                 rust_method.is_some(),
-                jit_method.is_some(),
+                fast_jit_method.is_some() || jit_method.is_some(),
             );
         }
 
@@ -2240,7 +2350,45 @@ impl Thread {
             };
             Self::debug_result(&class, &method, &result);
             return result.map(DispatchResult::Completed);
-        } else if let Some(jit_method) = jit_method {
+        }
+
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if let Some(fast_method) = fast_jit_method {
+            let gc = vm.garbage_collector();
+            let Some(thread) = self.thread.upgrade() else {
+                return Err(InternalError("Call stack is not available".to_string()));
+            };
+            {
+                let mut stack = self.stack.write();
+                stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
+                let frame = stack.take_frame(&self.thread, &class, &method);
+                stack.push_jit(frame, has_return_type, monitor_guard)?;
+            }
+            let arguments = parameters.as_values(caller.as_deref())?;
+            let result =
+                crate::fast_jit::execute_fast(&fast_method, &arguments, gc, &vm, &thread).await;
+            drop(arguments);
+            self.pop_frame()?;
+            if let CallParameters::Stack(count) = parameters {
+                let caller = caller.ok_or_else(|| {
+                    InternalError("Missing caller for stack arguments".to_owned())
+                })?;
+                drop(caller.stack.drain_values(count)?);
+            }
+            Self::debug_result(&class, &method, &result);
+            return result.map(DispatchResult::Completed);
+        }
+
+        if let Some(jit_method) = jit_method {
             let gc = vm.garbage_collector();
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));

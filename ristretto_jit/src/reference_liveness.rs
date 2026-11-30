@@ -12,7 +12,7 @@ const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const BITS_PER_WORD: usize = u64::BITS as usize;
 const MAX_EDGES: usize = 1_000_000;
 
-pub(super) struct ReferenceLiveness {
+pub(crate) struct ReferenceLiveness {
     locals: Vec<usize>,
     addresses: AHashMap<usize, usize>,
     words: usize,
@@ -20,7 +20,7 @@ pub(super) struct ReferenceLiveness {
 }
 
 impl ReferenceLiveness {
-    pub(super) fn new(
+    pub(crate) fn new(
         instructions: &[Instruction],
         exceptions: &[ExceptionTableEntry],
         locals: Vec<usize>,
@@ -52,7 +52,7 @@ impl ReferenceLiveness {
         Ok(analysis)
     }
 
-    pub(super) fn at(&self, address: usize) -> Result<impl Iterator<Item = usize> + '_> {
+    pub(crate) fn at(&self, address: usize) -> Result<impl Iterator<Item = usize> + '_> {
         let row = *self
             .addresses
             .get(&address)

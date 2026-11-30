@@ -12,7 +12,7 @@ use crate::arena::{
 use crate::collector::GarbageCollector;
 use crate::error::{Error, Result};
 use crate::handles::{HandleScope, RootStatistics, ShadowFrame};
-use crate::handshake::{MUTATOR_DETACHED, MutatorSlot};
+use crate::handshake::{AttachToken, MUTATOR_DETACHED, MutatorSlot};
 use crate::header::{HEADER_SIZE, HeapRef, LOS_BIT, ObjectHeader, align_granule};
 use std::cell::Cell;
 use std::future::Future;
@@ -557,7 +557,7 @@ pub struct ExecutionContext {
 
 struct AttachGuard {
     prev_ctx: *const ExecutionContextInner,
-    prev_slot: *const MutatorSlot,
+    prev_slot: AttachToken,
     inner: *const ExecutionContextInner,
 }
 
@@ -679,6 +679,224 @@ impl ExecutionContext {
     #[must_use]
     pub fn slot(&self) -> &Arc<MutatorSlot> {
         &self.inner.slot
+    }
+
+    /// Temporarily detaches this thread's active scope across `operation` (such as a nested
+    /// `block_in_place` waiting on `Thread.sleep` or class loading) so parked threads never
+    /// delay zero-STW GC handshakes.
+    pub fn detach_while<R>(&self, operation: impl FnOnce() -> R) -> R {
+        struct DetachGuard<'a> {
+            slot: &'a MutatorSlot,
+            saved: u32,
+            prev_tls: *const MutatorSlot,
+            prev_ctx: *const ExecutionContextInner,
+        }
+        impl Drop for DetachGuard<'_> {
+            fn drop(&mut self) {
+                self.slot.resume_attach(self.saved, self.prev_tls);
+                let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(self.prev_ctx));
+            }
+        }
+        let prev_ctx = CURRENT_CONTEXT
+            .try_with(|cell| {
+                let old = cell.get();
+                cell.set(std::ptr::null());
+                old
+            })
+            .unwrap_or(std::ptr::null());
+        let (saved, prev_tls) = self.inner.slot.suspend_attach();
+        let _guard = DetachGuard {
+            slot: &self.inner.slot,
+            saved,
+            prev_tls,
+            prev_ctx,
+        };
+        operation()
+    }
+
+    /// Returns a pointer to this context's 1-byte thread-local safepoint handshake flag
+    /// (for 1-instruction JIT backedge polls).
+    #[inline]
+    #[must_use]
+    pub fn safepoint_flag_ptr(&self) -> *const AtomicU8 {
+        std::ptr::from_ref(&self.inner.slot.safepoint_flag)
+    }
+
+    /// Returns the currently installed JIT [`ShadowFrame`] chain head for this context
+    /// so nested `execute_fast` invocations chain onto and restore any outer frames.
+    #[inline]
+    #[must_use]
+    pub fn shadow_frame_top(&self) -> *const ShadowFrame {
+        self.inner
+            .slot
+            .shadow_frame_top
+            .load(Ordering::Acquire)
+            .cast_const()
+    }
+
+    /// Copies the active TLAB bump span `(cursor, limit, alloc_mark_word)` out of `slot.tlab`
+    /// for lock-free inline JIT allocation while this thread stays attached.
+    #[inline]
+    #[must_use]
+    pub fn jit_tlab_sync_in(&self) -> (*mut u8, *mut u8, u64) {
+        let guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map_or_else(
+            || {
+                (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    self.inner.collector.current_alloc_mark_word(),
+                )
+            },
+            |tlab| (tlab.cursor, tlab.limit, tlab.alloc_mark_word),
+        )
+    }
+
+    /// Flushes JIT-bumped TLAB state and active `ShadowFrame` chain back into `slot.tlab`
+    /// before invoking a cold slow-path helper, safepoint poll, or returning to Rust.
+    #[inline]
+    pub fn jit_tlab_sync_out(
+        &self,
+        cursor: *mut u8,
+        span_start: *mut u8,
+        alloc_objects: usize,
+        shadow_frame_top: *const ShadowFrame,
+    ) {
+        self.inner
+            .slot
+            .shadow_frame_top
+            .store(shadow_frame_top.cast_mut(), Ordering::Release);
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            let delta = (cursor as usize).saturating_sub(span_start as usize);
+            tlab.cursor = cursor;
+            tlab.shadow_frame_top = shadow_frame_top;
+            if delta != 0 {
+                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+            }
+            if alloc_objects != 0 {
+                tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
+                tlab.local_hits = tlab
+                    .local_hits
+                    .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+            }
+        }
+    }
+
+    /// Cold JIT safepoint handshake handler: flushes JIT TLAB state and `ShadowFrame` chain,
+    /// acknowledges the handshake (scanning `ShadowFrame`s + `FrameRootScanner`, flushing SATB
+    /// and counters, refreshing `alloc_mark_word`), and returns the refreshed TLAB tuple.
+    #[cold]
+    #[inline(never)]
+    pub fn jit_poll_safepoint(
+        &self,
+        cursor: *mut u8,
+        span_start: *mut u8,
+        alloc_objects: usize,
+        shadow_frame_top: *const ShadowFrame,
+    ) -> (*mut u8, *mut u8, u64) {
+        self.inner
+            .slot
+            .shadow_frame_top
+            .store(shadow_frame_top.cast_mut(), Ordering::Release);
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            let delta = (cursor as usize).saturating_sub(span_start as usize);
+            tlab.cursor = cursor;
+            tlab.shadow_frame_top = shadow_frame_top;
+            if delta != 0 {
+                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+            }
+            if alloc_objects != 0 {
+                tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
+                tlab.local_hits = tlab
+                    .local_hits
+                    .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+            }
+            tlab.poll_safepoint(&self.inner.collector, &self.inner.slot);
+            (tlab.cursor, tlab.limit, tlab.alloc_mark_word)
+        } else {
+            (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.inner.collector.current_alloc_mark_word(),
+            )
+        }
+    }
+
+    /// Cold JIT flat allocation slow path: flushes JIT TLAB state and active `ShadowFrame`
+    /// chain, performs TLAB refill or Arena/External LOS allocation with full zeroing and
+    /// safepoint/recovery handling, and returns `(href, new_cursor, new_limit, new_alloc_mark_word)`.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap budget or arena storage is exhausted.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold JIT slow-path syncs TLAB state and flat header parameters in one call"
+    )]
+    pub fn jit_alloc_flat_slow(
+        &self,
+        cursor: *mut u8,
+        span_start: *mut u8,
+        alloc_objects: usize,
+        shadow_frame_top: *const ShadowFrame,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Result<(HeapRef, *mut u8, *mut u8, u64)> {
+        self.inner
+            .slot
+            .shadow_frame_top
+            .store(shadow_frame_top.cast_mut(), Ordering::Release);
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tlab = guard.as_mut().ok_or(Error::OutOfMemory)?;
+        let delta = (cursor as usize).saturating_sub(span_start as usize);
+        tlab.cursor = cursor;
+        tlab.shadow_frame_top = shadow_frame_top;
+        if delta != 0 {
+            tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+        }
+        if alloc_objects != 0 {
+            tlab.local_alloc_objects = tlab.local_alloc_objects.saturating_add(alloc_objects);
+            tlab.local_hits = tlab
+                .local_hits
+                .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
+        }
+        let href = tlab.alloc_flat_zeroed(
+            &self.inner.collector,
+            &self.inner.slot,
+            total_size,
+            type_id,
+            aux,
+            extra_flags,
+        )?;
+        if (extra_flags & crate::header::IS_REFERENCE_BIT) != 0 {
+            self.inner.collector.register_flat_reference(href.0);
+        }
+        Ok((href, tlab.cursor, tlab.limit, tlab.alloc_mark_word))
     }
 
     /// Fast 1-instruction check for a pending thread-local GC handshake.

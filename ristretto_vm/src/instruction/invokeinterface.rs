@@ -10,6 +10,7 @@ use crate::method_ref_cache::{InvokeKind, ReceiverTarget, ResolvedMethodRef};
 use crate::operand_stack::OperandStack;
 use ristretto_classloader::{ResolvedMethod, Value};
 use ristretto_types::Assignable;
+use std::sync::Arc;
 
 /// Invokeinterface instruction implementation.
 ///
@@ -48,6 +49,14 @@ pub(crate) async fn select_interface_target(
     receiver: &Value,
 ) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
     let thread = frame.thread()?;
+    select_interface_target_for_thread(&thread, resolution, receiver).await
+}
+
+pub(crate) async fn select_interface_target_for_thread(
+    thread: &Arc<crate::Thread>,
+    resolution: &ResolvedMethodRef,
+    receiver: &Value,
+) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
     let object_class = if let Some(class) = receiver_class(receiver)? {
         class
     } else {

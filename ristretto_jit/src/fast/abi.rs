@@ -1,0 +1,493 @@
+//! `#[repr(C)]` ABI contract shared between Cranelift-generated fast flat-heap code
+//! and the Ristretto VM runtime (`ristretto_vm`).
+
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small #[repr(C)] struct field offsets always fit in i32/u32"
+)]
+
+use std::any::Any;
+use std::fmt::{Debug, Formatter};
+use std::mem::offset_of;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
+use std::sync::{Arc, Mutex};
+
+/// Maximum native call depth for fast JIT-to-JIT calls before throwing `StackOverflowError`.
+pub const MAX_FAST_CALL_DEPTH: u32 = 512;
+
+/// Maximum logical parameter count (including receiver) passed directly in CPU registers.
+pub const MAX_REG_ARGS: usize = 4;
+
+/// Discriminant for JVM value representations carried across the fast native ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FastValueKind {
+    Void = 0,
+    Int = 1,
+    Long = 2,
+    Float = 3,
+    Double = 4,
+    Object = 5,
+}
+
+/// Discriminant for packed flat instance field storage widths (matches `FlatFieldKind`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum FastFieldKind {
+    Boolean = 0,
+    Byte = 1,
+    Char = 2,
+    Short = 3,
+    Int = 4,
+    Long = 5,
+    Float = 6,
+    Double = 7,
+    Reference = 8,
+}
+
+/// Compile-time flat Immix heap geometry passed from the VM (`ristretto_gc`) to `FastCompiler`.
+#[derive(Clone, Copy, Debug)]
+pub struct FlatHeapAbi {
+    pub header_size: u32,
+    pub mark_word_offset: u32,
+    pub type_id_offset: u32,
+    pub aux_offset: u32,
+    pub block_mask: u64,
+    pub obj_start_bitmap_offset: u32,
+    pub max_immix_object_size: u32,
+    pub card_shift: u32,
+    pub card_dirty: u8,
+    pub type_id_boolean_array: u32,
+    pub type_id_byte_array: u32,
+    pub type_id_char_array: u32,
+    pub type_id_short_array: u32,
+    pub type_id_int_array: u32,
+    pub type_id_long_array: u32,
+    pub type_id_float_array: u32,
+    pub type_id_double_array: u32,
+}
+
+/// Pinned thread-local execution context passed in register 0 to every fast-compiled function.
+///
+/// While native code runs, this thread is attached (`MUTATOR_ATTACHED`) so no other thread
+/// touches its TLAB span. Before any cold slow-path helper or safepoint poll, the runtime
+/// flushes `tlab_cursor`, `tlab_span_start`, `local_alloc_objects`, and `shadow_frame_top`
+/// back into `ExecutionContext` and reloads them on return.
+#[repr(C)]
+#[derive(Debug)]
+pub struct FastJitContext {
+    pub tlab_cursor: *mut u8,
+    pub tlab_limit: *mut u8,
+    pub tlab_span_start: *mut u8,
+    pub alloc_mark_word: u64,
+    pub local_alloc_objects: usize,
+    pub safepoint_flag: *const u8,
+    pub satb_active: *const u8,
+    pub card_table_bias: *mut u8,
+    pub arena_base: usize,
+    pub arena_len: usize,
+    pub shadow_frame_top: *const u8,
+    pub pending_exception: u64,
+    pub vm_ctx: *mut u8,
+    pub object_array_type_id: u32,
+    pub call_depth: u32,
+}
+
+impl FastJitContext {
+    pub const TLAB_CURSOR_OFFSET: i32 = offset_of!(Self, tlab_cursor) as i32;
+    pub const TLAB_LIMIT_OFFSET: i32 = offset_of!(Self, tlab_limit) as i32;
+    pub const ALLOC_MARK_WORD_OFFSET: i32 = offset_of!(Self, alloc_mark_word) as i32;
+    pub const LOCAL_ALLOC_OBJECTS_OFFSET: i32 = offset_of!(Self, local_alloc_objects) as i32;
+    pub const SAFEPOINT_FLAG_OFFSET: i32 = offset_of!(Self, safepoint_flag) as i32;
+    pub const SATB_ACTIVE_OFFSET: i32 = offset_of!(Self, satb_active) as i32;
+    pub const CARD_TABLE_BIAS_OFFSET: i32 = offset_of!(Self, card_table_bias) as i32;
+    pub const ARENA_BASE_OFFSET: i32 = offset_of!(Self, arena_base) as i32;
+    pub const ARENA_LEN_OFFSET: i32 = offset_of!(Self, arena_len) as i32;
+    pub const SHADOW_FRAME_TOP_OFFSET: i32 = offset_of!(Self, shadow_frame_top) as i32;
+    pub const PENDING_EXCEPTION_OFFSET: i32 = offset_of!(Self, pending_exception) as i32;
+    pub const OBJECT_ARRAY_TYPE_ID_OFFSET: i32 = offset_of!(Self, object_array_type_id) as i32;
+    pub const CALL_DEPTH_OFFSET: i32 = offset_of!(Self, call_depth) as i32;
+}
+
+/// Native stack-allocated shadow frame matching `ristretto_gc::ShadowFrame` byte-for-byte.
+#[repr(C)]
+#[derive(Debug)]
+pub struct FastShadowFrame {
+    pub prev: *const u8,
+    pub count: usize,
+    pub slots: *mut u64,
+}
+
+impl FastShadowFrame {
+    pub const SIZE: u32 = size_of::<Self>() as u32;
+    pub const PREV_OFFSET: i32 = offset_of!(Self, prev) as i32;
+    pub const COUNT_OFFSET: i32 = offset_of!(Self, count) as i32;
+    pub const SLOTS_OFFSET: i32 = offset_of!(Self, slots) as i32;
+}
+
+/// Inline cache slot for `new` and `anewarray`.
+///
+/// `state`: `0` = unresolved, `1` = fast-path ready, `2` = always slow (e.g. `Reference` subclass).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct AllocIc {
+    pub state: AtomicU32,
+    pub type_id: AtomicU32,
+    pub alloc_size: AtomicU32,
+    pub extra_flags: AtomicU32,
+}
+
+impl AllocIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const READY: u32 = 1;
+    pub const ALWAYS_SLOW: u32 = 2;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const TYPE_ID_OFFSET: i32 = offset_of!(Self, type_id) as i32;
+    pub const ALLOC_SIZE_OFFSET: i32 = offset_of!(Self, alloc_size) as i32;
+}
+
+/// Inline cache slot for `getfield` and `putfield`.
+///
+/// `state`: `0` = unresolved, `1` = ready normal, `2` = ready volatile, `3` = always slow (`referent` or protected).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct FieldIc {
+    pub state: AtomicU32,
+    pub byte_offset: AtomicU32,
+    pub field_kind: AtomicU32,
+    pub reserved: AtomicU32,
+}
+
+impl FieldIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const READY: u32 = 1;
+    pub const READY_VOLATILE: u32 = 2;
+    pub const ALWAYS_SLOW: u32 = 3;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const BYTE_OFFSET_OFFSET: i32 = offset_of!(Self, byte_offset) as i32;
+    pub const FIELD_KIND_OFFSET: i32 = offset_of!(Self, field_kind) as i32;
+}
+
+/// Inline cache slot for `getstatic` and `putstatic`.
+///
+/// `state`: `0` = unresolved, `1` = ready (`cell_ptr` points to pinned `StaticFieldStorage::raw`).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct StaticIc {
+    pub state: AtomicU32,
+    pub volatile: AtomicU32,
+    pub cell_ptr: AtomicUsize,
+}
+
+impl StaticIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const READY: u32 = 1;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const VOLATILE_OFFSET: i32 = offset_of!(Self, volatile) as i32;
+    pub const CELL_PTR_OFFSET: i32 = offset_of!(Self, cell_ptr) as i32;
+}
+
+/// Inline cache slot for `checkcast` and `instanceof`.
+///
+/// `state`:
+/// - `0` = unresolved
+/// - `1` = concrete class / reference array (`header.type_id == target_type_id` guarantees match)
+/// - `2` = `java/lang/Object` (matches every non-null reference)
+/// - `3` = primitive array (`header.type_id == target_type_id` is exact iff)
+/// - `4` = final non-array class (`header.type_id == target_type_id` is exact iff)
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct TypeCheckIc {
+    pub state: AtomicU32,
+    pub target_type_id: AtomicU32,
+}
+
+impl TypeCheckIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const EXACT_MATCH_ONLY: u32 = 1;
+    pub const ANY_OBJECT: u32 = 2;
+    pub const EXACT_IFF_PRIM_ARRAY: u32 = 3;
+    pub const EXACT_IFF_FINAL: u32 = 4;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const TARGET_TYPE_ID_OFFSET: i32 = offset_of!(Self, target_type_id) as i32;
+}
+
+/// Inline cache slot for `invokestatic`, `invokespecial`, `invokevirtual`, `invokeinterface`.
+///
+/// `state`:
+/// - `0` = unresolved
+/// - `1` = direct static/special `FastFunction` target (`fn_ptr`)
+/// - `2` = monomorphic virtual/interface `FastFunction` guarded by `expected_type_id`
+/// - `3` = `java/lang/Object.<init>()V` no-op
+/// - `4` = slow VM dispatch fallback
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct CallIc {
+    pub state: AtomicU32,
+    pub expected_type_id: AtomicU32,
+    pub fn_ptr: AtomicUsize,
+}
+
+impl CallIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const DIRECT_FAST: u32 = 1;
+    pub const MONOMORPHIC_FAST: u32 = 2;
+    pub const NOOP_INIT: u32 = 3;
+    pub const SLOW_ONLY: u32 = 4;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const EXPECTED_TYPE_ID_OFFSET: i32 = offset_of!(Self, expected_type_id) as i32;
+    pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
+}
+
+/// Call-kind discriminant passed to `jit_fast_invoke_slow`.
+pub const FAST_INVOKE_STATIC: u32 = 0;
+pub const FAST_INVOKE_SPECIAL: u32 = 1;
+pub const FAST_INVOKE_VIRTUAL: u32 = 2;
+pub const FAST_INVOKE_INTERFACE: u32 = 3;
+
+/// Pinned inline-cache storage owned by a single [`FastFunction`].
+pub struct FastIcTable {
+    pub allocs: Box<[AllocIc]>,
+    pub fields: Box<[FieldIc]>,
+    pub statics: Box<[StaticIc]>,
+    pub type_checks: Box<[TypeCheckIc]>,
+    pub calls: Box<[CallIc]>,
+    owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl Debug for FastIcTable {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastIcTable")
+            .field("allocs", &self.allocs.len())
+            .field("fields", &self.fields.len())
+            .field("statics", &self.statics.len())
+            .field("type_checks", &self.type_checks.len())
+            .field("calls", &self.calls.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: All IC slots use atomics and `owners` is protected by a `Mutex`.
+unsafe impl Send for FastIcTable {}
+// SAFETY: All IC slots use atomics and `owners` is protected by a `Mutex`.
+unsafe impl Sync for FastIcTable {}
+
+impl FastIcTable {
+    /// Creates a new pinned IC table with the given per-kind site counts.
+    #[must_use]
+    pub fn new(
+        alloc_count: usize,
+        field_count: usize,
+        static_count: usize,
+        type_check_count: usize,
+        call_count: usize,
+    ) -> Self {
+        Self {
+            allocs: (0..alloc_count)
+                .map(|_| AllocIc::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            fields: (0..field_count)
+                .map(|_| FieldIc::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            statics: (0..static_count)
+                .map(|_| StaticIc::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            type_checks: (0..type_check_count)
+                .map(|_| TypeCheckIc::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            calls: (0..call_count)
+                .map(|_| CallIc::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            owners: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Retains a strong reference (`Arc<Class>`, `Arc<StaticFieldStorage>`, `Arc<FastFunction>`,
+    /// etc.) so raw pointers cached inside this table stay valid for the table's lifetime.
+    pub fn retain_owner(&self, owner: Arc<dyn Any + Send + Sync>) {
+        let mut guard = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(owner);
+    }
+}
+
+/// Cold `extern "C"` runtime helper symbol names imported by `FastCompiler`.
+pub mod symbols {
+    pub const SAFEPOINT_POLL: &str = "jit_fast_safepoint_poll";
+    pub const SATB_BARRIER: &str = "jit_fast_satb_barrier";
+    pub const CARD_MARK_SLOW: &str = "jit_fast_card_mark_slow";
+    pub const ALLOC_OBJECT_SLOW: &str = "jit_fast_alloc_object_slow";
+    pub const NEWARRAY_SLOW: &str = "jit_fast_newarray_slow";
+    pub const ANEWARRAY_SLOW: &str = "jit_fast_anewarray_slow";
+    pub const MULTIANEWARRAY_SLOW: &str = "jit_fast_multianewarray_slow";
+    pub const GETFIELD_SLOW: &str = "jit_fast_getfield_slow";
+    pub const PUTFIELD_SLOW: &str = "jit_fast_putfield_slow";
+    pub const GETSTATIC_SLOW: &str = "jit_fast_getstatic_slow";
+    pub const PUTSTATIC_SLOW: &str = "jit_fast_putstatic_slow";
+    pub const AASTORE_SLOW: &str = "jit_fast_aastore_slow";
+    pub const CHECKCAST_SLOW: &str = "jit_fast_checkcast_slow";
+    pub const INSTANCEOF_SLOW: &str = "jit_fast_instanceof_slow";
+    pub const LDC_SLOW: &str = "jit_fast_ldc_slow";
+    pub const INVOKE_SLOW: &str = "jit_fast_invoke_slow";
+    pub const THROW_NPE: &str = "jit_fast_throw_npe";
+    pub const THROW_AIOOBE: &str = "jit_fast_throw_aioobe";
+    pub const THROW_ARITH: &str = "jit_fast_throw_arith";
+    pub const THROW_STACK_OVERFLOW: &str = "jit_fast_throw_stack_overflow";
+    pub const ATHROW: &str = "jit_fast_athrow";
+    pub const EXCEPTION_MATCHES: &str = "jit_fast_exception_matches";
+    pub const TAKE_EXCEPTION: &str = "jit_fast_take_exception";
+    pub const NANO_TIME: &str = "jit_fast_nano_time";
+}
+
+/// Owning handle to a compiled flat-heap fast native function.
+#[derive(Clone)]
+pub struct FastFunction {
+    entry_point: usize,
+    arg_kinds: Arc<[FastValueKind]>,
+    return_kind: FastValueKind,
+    ic_table: Arc<FastIcTable>,
+    module: Arc<FastModuleOwner>,
+}
+
+struct FastModuleOwner {
+    module: Mutex<Option<cranelift::jit::JITModule>>,
+}
+
+impl Drop for FastModuleOwner {
+    fn drop(&mut self) {
+        let module = match self.module.get_mut() {
+            Ok(m) => m,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(module) = module.take() {
+            // SAFETY: this `Arc` is the final owner of the JIT code memory.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+impl Debug for FastFunction {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastFunction")
+            .field("entry_point", &(self.entry_point as *const ()))
+            .field("arg_kinds", &self.arg_kinds)
+            .field("return_kind", &self.return_kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FastFunction {
+    /// Creates a finalized [`FastFunction`] owning its `JITModule` and pinned [`FastIcTable`].
+    #[must_use]
+    pub(crate) fn new(
+        entry_point: *const u8,
+        arg_kinds: Vec<FastValueKind>,
+        return_kind: FastValueKind,
+        ic_table: Arc<FastIcTable>,
+        module: cranelift::jit::JITModule,
+    ) -> Self {
+        Self {
+            entry_point: entry_point as usize,
+            arg_kinds: Arc::from(arg_kinds),
+            return_kind,
+            ic_table,
+            module: Arc::new(FastModuleOwner {
+                module: Mutex::new(Some(module)),
+            }),
+        }
+    }
+
+    /// Raw native function pointer for direct JIT-to-JIT `call_indirect`.
+    #[inline]
+    #[must_use]
+    pub fn entry_point_addr(&self) -> usize {
+        self.entry_point
+    }
+
+    /// Parameter kinds in Java logical order (including receiver for instance methods).
+    #[inline]
+    #[must_use]
+    pub fn arg_kinds(&self) -> &[FastValueKind] {
+        &self.arg_kinds
+    }
+
+    /// Return value kind.
+    #[inline]
+    #[must_use]
+    pub const fn return_kind(&self) -> FastValueKind {
+        self.return_kind
+    }
+
+    /// Pinned inline-cache table backing this function's call/field/alloc/cast sites.
+    #[inline]
+    #[must_use]
+    pub fn ic_table(&self) -> &Arc<FastIcTable> {
+        &self.ic_table
+    }
+
+    /// Invokes this compiled function synchronously with raw 64-bit JVM argument cells.
+    ///
+    /// # Safety
+    /// `ctx` must be a properly initialized, attached [`FastJitContext`] and `args` must match
+    /// `self.arg_kinds()` with valid live flat `HeapRef`s for object arguments.
+    #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "arity dispatch matches exact argument count against slice length"
+    )]
+    pub unsafe fn call_raw(&self, ctx: *mut FastJitContext, args: &[u64]) -> u64 {
+        debug_assert_eq!(args.len(), self.arg_kinds.len());
+        let addr = self.entry_point;
+        match args.len() {
+            0 => {
+                // SAFETY: compiled with 0-arg register signature `(ctx) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx) }
+            }
+            1 => {
+                // SAFETY: compiled with 1-arg register signature `(ctx, a0) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx, args[0]) }
+            }
+            2 => {
+                // SAFETY: compiled with 2-arg register signature `(ctx, a0, a1) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx, args[0], args[1]) }
+            }
+            3 => {
+                // SAFETY: compiled with 3-arg register signature `(ctx, a0, a1, a2) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx, args[0], args[1], args[2]) }
+            }
+            4 => {
+                // SAFETY: compiled with 4-arg register signature `(ctx, a0, a1, a2, a3) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx, args[0], args[1], args[2], args[3]) }
+            }
+            _ => {
+                // SAFETY: compiled with wide pointer signature `(ctx, args_ptr) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, *const u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                unsafe { f(ctx, args.as_ptr()) }
+            }
+        }
+    }
+}

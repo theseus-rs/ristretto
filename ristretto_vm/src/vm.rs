@@ -109,6 +109,8 @@ pub struct VM {
     field_ref_cache: FieldRefCache,
     /// Allocation target cache for `new` and `anewarray` fast paths.
     alloc_ref_cache: AllocRefCache,
+    /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
+    object_array_type_id: std::sync::atomic::AtomicU32,
     /// The monitor registry for object monitors.
     monitor_registry: MonitorRegistry,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
@@ -237,6 +239,7 @@ impl VM {
                     method_ref_cache: MethodRefCache::new(),
                     field_ref_cache: FieldRefCache::new(),
                     alloc_ref_cache: AllocRefCache::new(),
+                    object_array_type_id: std::sync::atomic::AtomicU32::new(0),
                     monitor_registry: MonitorRegistry::new(),
                     module_system,
                 });
@@ -642,6 +645,36 @@ impl VM {
     /// Get the per-class constant-pool tables for resolved allocation targets.
     pub(crate) fn alloc_ref_cache(&self) -> &AllocRefCache {
         &self.alloc_ref_cache
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn cached_object_array_type_id(&self) -> u32 {
+        self.object_array_type_id.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn set_cached_object_array_type_id(&self, tid: u32) {
+        self.object_array_type_id.store(tid, Ordering::Release);
     }
 
     /// Get the method reference cache for caching resolved method refs.

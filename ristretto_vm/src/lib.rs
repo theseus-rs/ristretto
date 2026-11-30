@@ -72,6 +72,17 @@ mod configuration;
 pub mod execution_measurement;
 #[cfg(feature = "execution-profile")]
 pub mod execution_profile;
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+mod fast_jit;
 mod field_ref_cache;
 mod flat_fast;
 mod frame;

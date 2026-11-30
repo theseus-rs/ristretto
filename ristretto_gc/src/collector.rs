@@ -3748,6 +3748,51 @@ impl GarbageCollector {
         self.record_owner_mutation_with_barrier(target.header_ptr(), true);
     }
 
+    /// Cold SATB pre-write barrier helper for JIT-compiled reference stores.
+    #[cold]
+    #[inline(never)]
+    pub fn record_satb_old_ref(&self, old_ref: *mut ObjectHeader) {
+        if !old_ref.is_null() {
+            self.satb_record_if_active(old_ref);
+        }
+    }
+
+    /// Cold card-table write-barrier fallback for JIT-compiled reference stores targeting
+    /// non-contiguous slab blocks (Windows/Miri) or External LOS objects.
+    ///
+    /// # Safety
+    /// If non-null, `owner` must point to a live managed [`ObjectHeader`] belonging to this collector.
+    #[cold]
+    #[inline(never)]
+    pub unsafe fn mark_slot_card_dirty(&self, owner: *mut ObjectHeader, slot_addr: usize) {
+        if !owner.is_null() {
+            // SAFETY: caller guarantees `owner` is a live managed object header in this collector.
+            unsafe { self.arena.mark_card_for_addr(owner, slot_addr) };
+        }
+    }
+
+    /// Returns `(arena_base, arena_end)` for 2-instruction JIT card-table range checks
+    /// (`(0, 0)` on non-contiguous slab targets).
+    #[inline]
+    #[must_use]
+    pub const fn arena_address_range(&self) -> (usize, usize) {
+        self.arena.address_range()
+    }
+
+    /// Returns the biased card-table base pointer for 2-instruction JIT card marks.
+    #[inline]
+    #[must_use]
+    pub fn arena_card_table_bias(&self) -> *mut u8 {
+        self.arena.card_table_bias()
+    }
+
+    /// Returns the pointer to the 1-byte global SATB active flag for JIT write barriers.
+    #[inline]
+    #[must_use]
+    pub fn satb_active_flag_ptr(&self) -> *const AtomicU8 {
+        self.satb_active_ptr()
+    }
+
     /// Returns `true` if any flat slot in this collector currently holds a foreign-collector reference.
     #[inline]
     #[must_use]
@@ -3991,7 +4036,7 @@ impl Drop for GarbageCollector {
     }
 }
 
-struct DetachFallback(Option<(Arc<MutatorSlot>, *const MutatorSlot)>);
+struct DetachFallback(Option<(Arc<MutatorSlot>, crate::handshake::AttachToken)>);
 
 impl Drop for DetachFallback {
     fn drop(&mut self) {
@@ -4001,7 +4046,7 @@ impl Drop for DetachFallback {
     }
 }
 
-struct DetachSlot<'a>(&'a MutatorSlot, *const MutatorSlot);
+struct DetachSlot<'a>(&'a MutatorSlot, crate::handshake::AttachToken);
 
 impl Drop for DetachSlot<'_> {
     fn drop(&mut self) {

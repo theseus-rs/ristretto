@@ -8,6 +8,7 @@ use crate::method_ref_cache::{InvokeKind, ReceiverTarget, ResolvedMethodRef};
 use crate::operand_stack::OperandStack;
 use ristretto_classloader::{ResolvedMethod, Value};
 use ristretto_types::JavaError;
+use std::sync::Arc;
 
 /// Invokevirtual instruction implementation.
 ///
@@ -52,6 +53,14 @@ pub(crate) async fn select_virtual_target(
     receiver: &Value,
 ) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
     let thread = frame.thread()?;
+    select_virtual_target_for_thread(&thread, resolution, receiver).await
+}
+
+pub(crate) async fn select_virtual_target_for_thread(
+    thread: &Arc<crate::Thread>,
+    resolution: &ResolvedMethodRef,
+    receiver: &Value,
+) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
     let reference = match receiver {
         Value::Object(Some(reference)) => reference,
         Value::Object(None) => {
