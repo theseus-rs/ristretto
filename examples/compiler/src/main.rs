@@ -21,7 +21,7 @@ async fn main() -> Result<()> {
 }
 
 async fn common_main() -> Result<()> {
-    let _result = compile_and_run(ConfigurationBuilder::new()).await?;
+    let _result = Box::pin(compile_and_run(ConfigurationBuilder::new())).await?;
     Ok(())
 }
 
@@ -60,7 +60,7 @@ mod test {
         let stdout = Arc::new(Mutex::new(Cursor::new(Vec::<u8>::new())));
         let configuration_builder = ConfigurationBuilder::new().stdout(stdout.clone());
 
-        let result = match compile_and_run(configuration_builder).await {
+        let result = match Box::pin(compile_and_run(configuration_builder)).await {
             Ok(result) => result,
             Err(error) => panic!("failed to compile and run example: {error}"),
         };

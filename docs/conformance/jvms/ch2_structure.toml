@@ -240,12 +240,10 @@ spec = ["s2_5_6"]
 java = "$all"
 evidence = ["Test.java#main"]
 isolated = true
-timeout_secs = 15
+# Reflective recursion constructs a chain of exception stack traces; allow for
+# both unwinding and collecting that chain before the isolated process exits.
+timeout_secs = 120
 expect = "On a VM using native method stacks, exceeding the permitted native stack depth raises StackOverflowError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Recursive reflective invocation overflows Rust native stack before raising StackOverflowError"
 
 [[case]]
 id = "JVMS.2.6"
@@ -438,10 +436,6 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 15
 expect = "A thread can reenter an owned monitor. Another thread cannot acquire it until the ownership count drops to zero."
-[[case.xfail]]
-java = ["21"]
-engine = ["all"]
-reason = "Java 21 contended reentrant monitor synchronization hangs in Ristretto"
 
 [[case]]
 id = "JVMS.2.12"

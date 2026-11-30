@@ -592,7 +592,7 @@ mod tests {
         let value = list(thread, parameters).await?.expect("paths");
         let class_name = value.as_reference()?.class_name()?;
         let elements: Vec<Value> = value.try_into()?;
-        assert_eq!(class_name, "java/lang/String");
+        assert_eq!(class_name, "[Ljava/lang/String;");
         assert!(!elements.is_empty());
         Ok(())
     }

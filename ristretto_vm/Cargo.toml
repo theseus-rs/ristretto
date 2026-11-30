@@ -43,6 +43,9 @@ rayon = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true, features = ["fs", "time"] }
 
+[target.'cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))'.dependencies]
+stacker = { workspace = true }
+
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

@@ -15,14 +15,14 @@
 
 use crate::Error::{InternalError, JavaError};
 use crate::JavaError::{
-    ArrayIndexOutOfBoundsException, ArrayStoreException, ClassCastException,
+    ArrayIndexOutOfBoundsException, ArrayStoreException, ClassCastException, InstantiationError,
     NegativeArraySizeException, NullPointerException,
 };
 use crate::instruction::convert_error_to_throwable;
 use crate::reference_cache::{ClassReferences, ReferenceCache};
 use crate::{Result, Thread, VM};
 use portable_atomic::AtomicI64;
-use ristretto_classfile::BaseType;
+use ristretto_classfile::{BaseType, ClassAccessFlags};
 use ristretto_classloader::{Class, Object, Reference, Value};
 use ristretto_gc::sync::{Mutex, RwLock};
 use ristretto_gc::{GarbageCollector, Gc, GcRootGuard};
@@ -653,7 +653,12 @@ fn jit_bastore_inner(context: *const u8, bci: i32, array_ptr: i64, index: i32, v
     };
     let mut reference = gc_ref.write();
     match &mut *reference {
-        Reference::ByteArray(a) | Reference::BooleanArray(a) => {
+        Reference::BooleanArray(a) => {
+            if let Some(element) = array_element_mut_or_pending(ctx, a, index) {
+                *element = (value & 1) as i8;
+            }
+        }
+        Reference::ByteArray(a) => {
             if let Some(element) = array_element_mut_or_pending(ctx, a, index) {
                 *element = value as i8;
             }
@@ -1156,53 +1161,56 @@ fn jit_aastore_inner(context: *const u8, bci: i32, array_ptr: i64, index: i32, v
         return Default::default();
     };
 
-    if value != 0 {
-        let component_name = {
-            let reference = gc_ref.read();
-            match &*reference {
-                Reference::Array(obj_array) => obj_array.class.array_component_type().to_string(),
-                _ => String::new(),
+    // Per JVMS §6.5.aastore: validate array reference & bounds before assignability check.
+    let array_class = {
+        let reference = gc_ref.read();
+        if let Reference::Array(obj_array) = &*reference {
+            let len = obj_array.elements.len();
+            if !usize::try_from(index).is_ok_and(|idx| idx < len) {
+                store_pending_error(
+                    ctx,
+                    JavaError(ArrayIndexOutOfBoundsException { index, length: len }),
+                );
+                return;
+            }
+            obj_array.class.clone()
+        } else {
+            store_pending_error(
+                ctx,
+                JavaError(ArrayStoreException(
+                    "aastore target is not a reference array".to_string(),
+                )),
+            );
+            return;
+        }
+    };
+
+    if value != 0 && array_class.name() != "[Ljava/lang/Object;" {
+        let Some(value_gc) = gc_ref_from_ptr_or_pending(ctx, value) else {
+            return;
+        };
+        let thread = Arc::clone(&ctx.thread);
+        let component_class = run_async(async { thread.array_component_class(&array_class).await });
+        let component_class = match component_class {
+            Ok(class) => class,
+            Err(error) => {
+                store_pending_error(ctx, error);
+                return;
             }
         };
-        // Only object/array component types require runtime assignability checks; primitive
-        // arrays use specialized helpers (`bastore`, `iastore`, etc.) and never reach here,
-        // so any non-empty `component_name` indicates a reference-typed slot. NOTE:
-        // `Class::array_component_type` strips the `L…;` wrapper for 1D object arrays
-        // (e.g. `[Ljava/lang/String;` → `java/lang/String`) but leaves array descriptors
-        // intact (e.g. `[[Ljava/lang/Object;` → `[Ljava/lang/Object;`). The earlier
-        // `starts_with('L') || starts_with('[')` heuristic silently skipped 1D Object/String
-        // arrays;letting `Object` instances be stored into `String[]` without raising
-        // `ArrayStoreException`. Checking non-emptiness covers both shapes.
-        let needs_check = !component_name.is_empty();
-        if needs_check {
-            let Some(value_gc) = gc_ref_from_ptr_or_pending(ctx, value) else {
+        match is_instance_of(&thread, &value_gc, &component_class) {
+            Ok(true) => {}
+            Ok(false) => {
+                let value_class_name = value_gc
+                    .read()
+                    .class_name()
+                    .map_or_else(|_| "java.lang.Object".to_string(), |s| s.replace('/', "."));
+                store_pending_error(ctx, JavaError(ArrayStoreException(value_class_name)));
                 return;
-            };
-            let value_class_name = {
-                let val_ref = value_gc.read();
-                val_ref.class_name().ok()
-            };
-            if let Some(value_class_name) = value_class_name {
-                let thread = Arc::clone(&ctx.thread);
-                let target_name = strip_object_descriptor(&component_name);
-                let assignable = run_async(async {
-                    let component_class = thread.class(&target_name).await?;
-                    let value_class = thread.class(&value_class_name).await?;
-                    component_class
-                        .is_assignable_from(thread.as_ref(), &value_class)
-                        .await
-                });
-                match assignable {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        store_pending_error(ctx, JavaError(ArrayStoreException(value_class_name)));
-                        return;
-                    }
-                    Err(error) => {
-                        store_pending_error(ctx, error);
-                        return;
-                    }
-                }
+            }
+            Err(error) => {
+                store_pending_error(ctx, error);
+                return;
             }
         }
     }
@@ -1230,17 +1238,6 @@ fn jit_aastore_inner(context: *const u8, bci: i32, array_ptr: i64, index: i32, v
             )),
         ),
     }
-}
-
-/// Strips a JVM field/internal descriptor (`Lpkg/Cls;`) into its internal name
-/// (`pkg/Cls`), leaving array descriptors (`[...`) and primitive markers untouched.
-fn strip_object_descriptor(name: &str) -> String {
-    if let Some(stripped) = name.strip_prefix('L')
-        && let Some(stripped) = stripped.strip_suffix(';')
-    {
-        return stripped.to_string();
-    }
-    name.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,7 +1607,19 @@ extern "C" fn jit_new(context: *const u8, bci: i32, cp_class_index: i32) -> i64 
 }
 
 fn jit_new_impl(ctx: &RuntimeContext, cp_class_index: u16) -> Result<i64> {
-    let class = resolve_class_ref(ctx, cp_class_index)?;
+    let class = resolve_class_ref_no_init(ctx, cp_class_index)?;
+    if class.is_interface()
+        || class
+            .class_file()
+            .access_flags
+            .contains(ClassAccessFlags::ABSTRACT)
+    {
+        return Err(JavaError(InstantiationError(
+            class.name().replace('/', "."),
+        )));
+    }
+    let thread = thread_from_ctx(ctx);
+    run_async(async { thread.initialize_class(&class).await })?;
     let object = Object::new(class)?;
     Ok(alloc_reference(ctx, Reference::Object(object)))
 }
@@ -2629,6 +2638,84 @@ mod context_tests;
 mod tests {
     use super::*;
     use crate::test;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_bastore_boolean_uses_low_bit() -> Result<()> {
+        let (vm, thread, class) = test::class().await?;
+        let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
+        let array = alloc_reference(&ctx, Reference::BooleanArray(vec![0; 3].into_boxed_slice()));
+        for (index, value) in [(0, 2), (1, 3), (2, -1)] {
+            jit_bastore_inner(ctx.as_ptr(), 0, array, index, value);
+            assert_eq!(ctx.pending_exception(), 0);
+        }
+        let reference = gc_ref_from_ptr(array)?;
+        let guard = reference.read();
+        let Reference::BooleanArray(values) = &*guard else {
+            panic!("expected boolean array");
+        };
+        assert_eq!(&**values, &[0, 1, 1]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_aastore_checks_bounds_before_assignability() -> Result<()> {
+        let (vm, thread, class) = test::class().await?;
+        let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
+        let strings = thread.class("[Ljava/lang/String;").await?;
+        let array = alloc_reference(
+            &ctx,
+            Reference::try_from((strings, vec![Value::Object(None)]))?,
+        );
+        let object = alloc_reference(
+            &ctx,
+            Reference::Object(Object::new(thread.class("java/lang/Object").await?)?),
+        );
+        for index in [-1, 1] {
+            jit_aastore_inner(ctx.as_ptr(), 0, array, index, object);
+            let exception_class = ctx.take_pending_exception_into(|ptr| -> Result<_> {
+                Ok(gc_ref_from_ptr(ptr)?.read().class_name()?)
+            })?;
+            assert_eq!(exception_class, "java/lang/ArrayIndexOutOfBoundsException");
+        }
+        jit_aastore_inner(ctx.as_ptr(), 0, array, 0, 0);
+        assert_eq!(ctx.pending_exception(), 0);
+        let primitive = alloc_reference(&ctx, Reference::IntArray(vec![42].into_boxed_slice()));
+        jit_aastore_inner(ctx.as_ptr(), 0, primitive, 0, object);
+        let exception_class = ctx.take_pending_exception_into(|ptr| -> Result<_> {
+            Ok(gc_ref_from_ptr(ptr)?.read().class_name()?)
+        })?;
+        assert_eq!(exception_class, "java/lang/ArrayStoreException");
+        let reference = gc_ref_from_ptr(array)?;
+        let guard = reference.read();
+        let Reference::Array(array) = &*guard else {
+            panic!("expected reference array");
+        };
+        assert_eq!(&*array.elements, &[Value::Object(None)]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_new_rejects_interfaces_and_abstract_classes() -> Result<()> {
+        let (vm, thread, mut class) = test::class().await?;
+        let constants = Arc::get_mut(&mut class)
+            .expect("unique class")
+            .constant_pool_mut();
+        let interface_index = constants.add_class("java/lang/Runnable")?;
+        let abstract_index = constants.add_class("java/util/AbstractList")?;
+        let concrete_index = constants.add_class("java/lang/String")?;
+        let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
+        for (index, expected) in [
+            (interface_index, "java.lang.Runnable"),
+            (abstract_index, "java.util.AbstractList"),
+        ] {
+            assert!(
+                matches!(jit_new_impl(&ctx, index), Err(JavaError(InstantiationError(name))) if name == expected)
+            );
+        }
+        let object = gc_ref_from_ptr(jit_new_impl(&ctx, concrete_index)?)?;
+        assert_eq!(object.read().class_name()?, "java/lang/String");
+        Ok(())
+    }
 
     #[test]
     fn test_cp_index_from_i32_in_range() {

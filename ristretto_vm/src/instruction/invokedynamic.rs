@@ -784,8 +784,14 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
         Err(error) => {
             let cause = super::convert_error_to_throwable(&thread, error).await?;
             let class = cause.as_object_ref()?.class().clone();
+            let pass_through_class =
+                if thread.vm()?.java_class_file_version() <= &ristretto_classfile::JAVA_8 {
+                    "java/lang/BootstrapMethodError"
+                } else {
+                    "java/lang/Error"
+                };
             if thread
-                .class("java/lang/Error")
+                .class(pass_through_class)
                 .await?
                 .is_assignable_from(thread.as_ref(), &class)
                 .await?

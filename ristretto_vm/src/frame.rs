@@ -2,27 +2,27 @@ use crate::Error::{InternalError, InvalidProgramCounter};
 
 use crate::field_ref_cache::FieldRefEntry;
 use crate::instruction::{
-    aaload, aastore, aconst_null, aload, aload_0, aload_1, aload_2, aload_3, aload_w, anewarray,
-    areturn, arraylength, astore, astore_0, astore_1, astore_2, astore_3, astore_w, athrow, baload,
-    bastore, bipush, breakpoint, caload, castore, checkcast, convert_error_to_throwable, d2f, d2i,
-    d2l, dadd, daload, dastore, dcmpg, dcmpl, dconst_0, dconst_1, ddiv, dload, dload_0, dload_1,
-    dload_2, dload_3, dload_w, dmul, dneg, drem, dreturn, dstore, dstore_0, dstore_1, dstore_2,
-    dstore_3, dstore_w, dsub, dup, dup_x1, dup_x2, dup2, dup2_x1, dup2_x2, f2d, f2i, f2l, fadd,
-    faload, fastore, fcmpg, fcmpl, fconst_0, fconst_1, fconst_2, fdiv, fload, fload_0, fload_1,
-    fload_2, fload_3, fload_w, fmul, fneg, frem, freturn, fstore, fstore_0, fstore_1, fstore_2,
-    fstore_3, fstore_w, fsub, getfield, getstatic, goto_w, i2b, i2c, i2d, i2f, i2l, i2s, iadd,
-    iaload, iand, iastore, iconst_0, iconst_1, iconst_2, iconst_3, iconst_4, iconst_5, iconst_m1,
-    idiv, if_acmpeq, if_acmpne, if_icmpeq, if_icmpge, if_icmpgt, if_icmple, if_icmplt, if_icmpne,
-    ifeq, ifge, ifgt, ifle, iflt, ifne, ifnonnull, ifnull, iinc, iinc_w, iload, iload_0, iload_1,
-    iload_2, iload_3, iload_w, impdep1, impdep2, imul, ineg, instanceof, invokedynamic,
-    invokeinterface, invokespecial, invokestatic, invokevirtual, ior, irem, ireturn, ishl, ishr,
-    istore, istore_0, istore_1, istore_2, istore_3, istore_w, isub, iushr, ixor, jsr, jsr_w, l2d,
-    l2f, l2i, ladd, laload, land, lastore, lcmp, lconst_0, lconst_1, ldc, ldc_w, ldc2_w, ldiv,
-    lload, lload_0, lload_1, lload_2, lload_3, lload_w, lmul, lneg, lookupswitch, lor, lrem,
-    lreturn, lshl, lshr, lstore, lstore_0, lstore_1, lstore_2, lstore_3, lstore_w, lsub, lushr,
-    lxor, monitorenter, monitorexit, multianewarray, new, newarray, nop, pop, pop2,
-    process_throwable, putfield, putstatic, ret, ret_w, r#return, saload, sastore, sipush, swap,
-    tableswitch, wide,
+    aaload, aastore, aastore_sync, aconst_null, aload, aload_0, aload_1, aload_2, aload_3, aload_w,
+    anewarray, areturn, arraylength, astore, astore_0, astore_1, astore_2, astore_3, astore_w,
+    athrow, baload, bastore, bipush, breakpoint, caload, castore, checkcast,
+    convert_error_to_throwable, d2f, d2i, d2l, dadd, daload, dastore, dcmpg, dcmpl, dconst_0,
+    dconst_1, ddiv, dload, dload_0, dload_1, dload_2, dload_3, dload_w, dmul, dneg, drem, dreturn,
+    dstore, dstore_0, dstore_1, dstore_2, dstore_3, dstore_w, dsub, dup, dup_x1, dup_x2, dup2,
+    dup2_x1, dup2_x2, f2d, f2i, f2l, fadd, faload, fastore, fcmpg, fcmpl, fconst_0, fconst_1,
+    fconst_2, fdiv, fload, fload_0, fload_1, fload_2, fload_3, fload_w, fmul, fneg, frem, freturn,
+    fstore, fstore_0, fstore_1, fstore_2, fstore_3, fstore_w, fsub, getfield, getstatic, goto_w,
+    i2b, i2c, i2d, i2f, i2l, i2s, iadd, iaload, iand, iastore, iconst_0, iconst_1, iconst_2,
+    iconst_3, iconst_4, iconst_5, iconst_m1, idiv, if_acmpeq, if_acmpne, if_icmpeq, if_icmpge,
+    if_icmpgt, if_icmple, if_icmplt, if_icmpne, ifeq, ifge, ifgt, ifle, iflt, ifne, ifnonnull,
+    ifnull, iinc, iinc_w, iload, iload_0, iload_1, iload_2, iload_3, iload_w, impdep1, impdep2,
+    imul, ineg, instanceof, invokedynamic, invokeinterface, invokespecial, invokestatic,
+    invokevirtual, ior, irem, ireturn, ishl, ishr, istore, istore_0, istore_1, istore_2, istore_3,
+    istore_w, isub, iushr, ixor, jsr, jsr_w, l2d, l2f, l2i, ladd, laload, land, lastore, lcmp,
+    lconst_0, lconst_1, ldc, ldc_w, ldc2_w, ldiv, lload, lload_0, lload_1, lload_2, lload_3,
+    lload_w, lmul, lneg, lookupswitch, lor, lrem, lreturn, lshl, lshr, lstore, lstore_0, lstore_1,
+    lstore_2, lstore_3, lstore_w, lsub, lushr, lxor, monitorenter, monitorexit, multianewarray,
+    new, newarray, nop, pop, pop2, process_throwable, putfield, putstatic, ret, ret_w, r#return,
+    saload, sastore, sipush, swap, tableswitch, wide,
 };
 use crate::method_ref_cache::MethodRefEntry;
 use crate::reference_cache::ClassReferences;
@@ -936,8 +936,9 @@ impl Frame {
                         Ok(()) => cursor += 1,
                         Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                     },
-                    Instruction::Aastore => match aastore(stack) {
-                        Ok(()) => cursor += 1,
+                    Instruction::Aastore => match aastore_sync(stack) {
+                        Ok(true) => cursor += 1,
+                        Ok(false) => break 'batch Ok(BatchExit::Async(Instruction::Aastore)),
                         Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                     },
                     Instruction::Bastore => match bastore(stack) {
@@ -1777,6 +1778,7 @@ impl Frame {
                 invokeinterface(self, stack, *index, *count).await
             }
             Instruction::Invokedynamic(index) => invokedynamic(self, stack, *index).await,
+            Instruction::Aastore => Box::pin(aastore(self, stack)).await,
             Instruction::New(index) => new(self, stack, *index).await,
             Instruction::Anewarray(index) => anewarray(self, stack, *index).await,
             Instruction::Athrow => athrow(stack).map(|()| ExecutionResult::Continue),

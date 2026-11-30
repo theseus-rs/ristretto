@@ -1,11 +1,15 @@
 use crate::Error::{InternalError, InvalidStackValue};
-use crate::JavaError::{ArrayIndexOutOfBoundsException, ClassCastException, NullPointerException};
+use crate::JavaError::{
+    ArrayIndexOutOfBoundsException, ArrayStoreException, ClassCastException, InstantiationError,
+    NullPointerException,
+};
 use crate::frame::ExecutionResult::Return;
 use crate::frame::{ExecutionResult, ExecutionResult::Continue, Frame};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use crate::{Result, Value};
+use ristretto_classfile::ClassAccessFlags;
 use ristretto_classloader::{Class, Object, Reference};
 use ristretto_gc::Gc;
 use ristretto_gc::sync::RwLock;
@@ -200,16 +204,109 @@ pub(crate) fn aaload(stack: &mut OperandStack) -> Result<()> {
     Ok(())
 }
 
+/// Synchronous fast path for `aastore`.
+///
+/// Stores `null` or elements into `[Ljava/lang/Object;` directly without async class loading.
+/// Returns `Ok(true)` if the store completed synchronously, or `Ok(false)` (leaving the stack
+/// untouched) if a runtime component-type assignability check is required.
+///
 /// # References
 ///
 /// - [JVMS §6.5.aastore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.aastore)
 #[inline]
-pub(crate) fn aastore(stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn aastore_sync(stack: &mut OperandStack) -> Result<bool> {
     let value = stack.pop_object()?;
     let index = stack.pop_int()?;
     let Some(reference) = stack.pop_object()? else {
         return Err(NullPointerException(None).into());
     };
+    let mut deferred_value = Some(value);
+    let can_fast_store = {
+        let mut guard = reference.write();
+        let Reference::Array(object_array) = &mut *guard else {
+            return Err(InvalidStackValue {
+                expected: "reference array".to_string(),
+                actual: guard.to_string(),
+            });
+        };
+        let length = object_array.elements.len();
+        let original_index = index;
+        let idx = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
+            index: original_index,
+            length,
+        })?;
+        if idx >= length {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: original_index,
+                length,
+            }
+            .into());
+        }
+        let is_null = deferred_value.as_ref().is_some_and(Option::is_none);
+        if is_null || object_array.class.name() == "[Ljava/lang/Object;" {
+            if let Some(element) = object_array.elements.get_mut(idx)
+                && let Some(val) = deferred_value.take()
+            {
+                *element = Value::Object(val);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if let Some(val) = deferred_value {
+        // Restore operand stack so the async handler performs the full assignability check.
+        stack.push_object(Some(reference))?;
+        stack.push_int(index)?;
+        stack.push_object(val)?;
+    }
+    Ok(can_fast_store)
+}
+
+/// # References
+///
+/// - [JVMS §6.5.aastore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.aastore)
+#[inline]
+pub(crate) async fn aastore(frame: &Frame, stack: &mut OperandStack) -> Result<ExecutionResult> {
+    let value = stack.pop_object()?;
+    let index = stack.pop_int()?;
+    let Some(reference) = stack.pop_object()? else {
+        return Err(NullPointerException(None).into());
+    };
+
+    let (array_class, idx) = {
+        let guard = reference.read();
+        let Reference::Array(object_array) = &*guard else {
+            return Err(InvalidStackValue {
+                expected: "reference array".to_string(),
+                actual: guard.to_string(),
+            });
+        };
+        let length = object_array.elements.len();
+        let original_index = index;
+        let idx = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
+            index: original_index,
+            length,
+        })?;
+        if idx >= length {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: original_index,
+                length,
+            }
+            .into());
+        }
+        (object_array.class.clone(), idx)
+    };
+
+    if let Some(ref val_ref) = value {
+        let thread = frame.thread()?;
+        let component_class = thread.array_component_class(&array_class).await?;
+        if !is_instance_of(&thread, val_ref, &component_class).await? {
+            let value_class_name = val_ref.read().class_name()?.replace('/', ".");
+            return Err(ArrayStoreException(value_class_name).into());
+        }
+    }
+
     let mut guard = reference.write();
     let Reference::Array(object_array) = &mut *guard else {
         return Err(InvalidStackValue {
@@ -217,26 +314,13 @@ pub(crate) fn aastore(stack: &mut OperandStack) -> Result<()> {
             actual: guard.to_string(),
         });
     };
-
-    let array = &mut object_array.elements;
-    let length = array.len();
-    let original_index = index;
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    // TODO: validate object type is compatible with array type
-    // See: https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.aastore
-    if let Some(element) = array.get_mut(index) {
+    let length = object_array.elements.len();
+    if let Some(element) = object_array.elements.get_mut(idx) {
         *element = Value::Object(value);
     } else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        }
-        .into());
+        return Err(ArrayIndexOutOfBoundsException { index, length }.into());
     }
-    Ok(())
+    Ok(Continue)
 }
 
 /// # References
@@ -288,8 +372,17 @@ pub(crate) async fn new(
     let thread = frame.thread()?;
     let constant_pool = frame.class().constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
-    // Resolve and initialize the class (triggers <clinit> for static fields if not already done)
+    // Resolve and validate that the class is concrete (not interface or abstract) before
+    // initializing it per JVMS §6.5.new.
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
+    if class.is_interface()
+        || class
+            .class_file()
+            .access_flags
+            .contains(ClassAccessFlags::ABSTRACT)
+    {
+        return Err(InstantiationError(class.name().replace('/', ".")).into());
+    }
     thread.initialize_class(&class).await?;
     // Allocate object with all instance fields zeroed (does NOT call constructor)
     let object = Object::new(class)?;
@@ -622,9 +715,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_aastore() -> Result<()> {
-        let (_vm, thread, _frame) = crate::test::frame().await?;
+        let (_vm, thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
-        let class = thread.class("java/lang/Object").await?;
+        let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
             Reference::ByteArray(vec![3i8].into_boxed_slice()),
@@ -634,20 +727,82 @@ mod tests {
         stack.push(array)?;
         stack.push_int(0)?;
         stack.push(object)?;
-        aastore(stack)?;
+        aastore(&frame, stack).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aastore_sync_validates_bounds_and_array_kind() -> Result<()> {
+        let (vm, thread, _frame) = crate::test::frame().await?;
+        let class = thread.class("[Ljava/lang/String;").await?;
+        let array = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((class, vec![Value::Object(None)]))?,
+        );
+        let incompatible = Value::new_object(vm.garbage_collector(), Reference::from(vec![42_i32]));
+        for index in [-1, 1] {
+            let mut stack = OperandStack::with_max_size(3);
+            stack.push(array.clone())?;
+            stack.push_int(index)?;
+            stack.push(incompatible.clone())?;
+            assert!(
+                matches!(aastore_sync(&mut stack), Err(JavaError(ArrayIndexOutOfBoundsException { index: actual, length: 1 })) if actual == index)
+            );
+        }
+        let mut stack = OperandStack::with_max_size(3);
+        stack.push(incompatible)?;
+        stack.push_int(0)?;
+        stack.push(Value::Object(None))?;
+        assert!(
+            matches!(aastore_sync(&mut stack), Err(InvalidStackValue { expected, .. }) if expected == "reference array")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aastore_sync_defers_typed_store_and_accepts_null() -> Result<()> {
+        let (vm, thread, frame) = crate::test::frame().await?;
+        let class = thread.class("[Ljava/lang/String;").await?;
+        let array = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((class, vec![Value::Object(None)]))?,
+        );
+        let string = "stored".to_object(&thread).await?;
+        let mut stack = OperandStack::with_max_size(3);
+        stack.push(array.clone())?;
+        stack.push_int(0)?;
+        stack.push(string.clone())?;
+        assert!(!aastore_sync(&mut stack)?);
+        assert_eq!(aastore(&frame, &mut stack).await?, Continue);
+        {
+            let (_, values) = array.as_class_vec_ref()?;
+            assert_eq!(&*values, &[string]);
+        }
+        for synchronous in [true, false] {
+            stack.push(array.clone())?;
+            stack.push_int(0)?;
+            stack.push(Value::Object(None))?;
+            if synchronous {
+                assert!(aastore_sync(&mut stack)?);
+            } else {
+                assert_eq!(aastore(&frame, &mut stack).await?, Continue);
+            }
+            let (_, values) = array.as_class_vec_ref()?;
+            assert_eq!(&*values, &[Value::Object(None)]);
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn test_aastore_invalid_value() -> Result<()> {
-        let (_vm, thread, _frame) = crate::test::frame().await?;
+        let (_vm, thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
         let reference = Reference::from(vec![42i32]);
         let object = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push(object.clone())?;
         stack.push_int(0)?;
         stack.push(object)?;
-        let result = aastore(stack);
+        let result = aastore(&frame, stack).await;
         assert!(matches!(
             result,
             Err(InvalidStackValue {
@@ -660,9 +815,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_aastore_invalid_index_negative() -> Result<()> {
-        let (_vm, thread, _frame) = crate::test::frame().await?;
+        let (_vm, thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
-        let class = thread.class("java/lang/Object").await?;
+        let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
             Reference::ByteArray(vec![3i8].into_boxed_slice()),
@@ -672,7 +827,7 @@ mod tests {
         stack.push(array)?;
         stack.push_int(-1)?;
         stack.push(object)?;
-        let result = aastore(stack);
+        let result = aastore(&frame, stack).await;
         assert!(matches!(
             result,
             Err(JavaError(ArrayIndexOutOfBoundsException { index, length }))
@@ -683,9 +838,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_aastore_invalid_index() -> Result<()> {
-        let (_vm, thread, _frame) = crate::test::frame().await?;
+        let (_vm, thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
-        let class = thread.class("java/lang/Object").await?;
+        let class = thread.class("[Ljava/lang/Object;").await?;
         let object = Value::new_object(
             thread.vm()?.garbage_collector(),
             Reference::ByteArray(vec![3i8].into_boxed_slice()),
@@ -695,7 +850,7 @@ mod tests {
         stack.push(array)?;
         stack.push_int(2)?;
         stack.push(object)?;
-        let result = aastore(stack);
+        let result = aastore(&frame, stack).await;
         assert!(matches!(
             result,
             Err(JavaError(ArrayIndexOutOfBoundsException { index, length }))
@@ -706,13 +861,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_aastore_null_pointer() -> Result<()> {
-        let (_vm, _thread, _frame) = crate::test::frame().await?;
+        let (_vm, _thread, frame) = crate::test::frame().await?;
         let stack = &mut OperandStack::with_max_size(3);
         let object = Value::Object(None);
         stack.push_object(None)?;
         stack.push_int(0)?;
         stack.push(object)?;
-        let result = aastore(stack);
+        let result = aastore(&frame, stack).await;
         assert!(matches!(result, Err(JavaError(NullPointerException(None)))));
         Ok(())
     }

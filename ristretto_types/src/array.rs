@@ -4,6 +4,12 @@ use crate::{JavaError, Result};
 use ristretto_classfile::BaseType;
 use ristretto_classloader::Reference;
 
+/// Maximum array length matching `HotSpot`'s `MAX_ARRAY_LENGTH` (`Integer.MAX_VALUE - 2`).
+///
+/// Requests above this limit fail immediately with `OutOfMemoryError` without attempting a
+/// multi-gigabyte host allocation.
+const MAX_ARRAY_LENGTH: usize = (i32::MAX - 2) as usize;
+
 /// Allocates and initializes Java array elements without aborting on allocation failure.
 ///
 /// Reserve before initializing so neither capacity overflow nor allocator failure reaches
@@ -14,6 +20,12 @@ use ristretto_classloader::Reference;
 ///
 /// Returns `OutOfMemoryError` if the backing storage cannot be allocated.
 pub fn allocate_array<T: Clone>(length: usize, value: T) -> Result<Vec<T>> {
+    if length > MAX_ARRAY_LENGTH {
+        return Err(JavaError::OutOfMemoryError(
+            "Requested array size exceeds VM limit".to_string(),
+        )
+        .into());
+    }
     let mut elements = Vec::new();
     elements
         .try_reserve_exact(length)

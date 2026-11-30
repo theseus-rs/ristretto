@@ -1,4 +1,4 @@
-use crate::java::lang::thread::{ThreadState, set_thread_status};
+use crate::java::lang::thread::{ThreadState, clear_thread_interrupted_flag, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
 use ristretto_classloader::{ObjectArray, Reference, Value};
@@ -239,6 +239,7 @@ pub async fn wait_0<T: Thread + 'static>(
         if interrupted {
             // Clear the interrupt flag (consumed by InterruptedException)
             thread.is_interrupted(true);
+            clear_thread_interrupted_flag(&thread_object);
             return Err(InterruptedException("Thread interrupted while waiting".into()).into());
         }
     }
