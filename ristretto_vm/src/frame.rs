@@ -1446,7 +1446,7 @@ impl Frame {
                         cursor = target;
                     }
                     Instruction::Ireturn => {
-                        break 'batch match ireturn(stack) {
+                        break 'batch match ireturn(stack, self.method.return_type()) {
                             Ok(result) => Ok(BatchExit::Complete(result)),
                             Err(error) => Ok(BatchExit::Fault(error)),
                         };

@@ -416,10 +416,6 @@ spec = ["s4_1"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "Java 25 rejects a class whose major version is greater than 69 with UnsupportedClassVersionError."
-[[case.xfail]]
-java = "$jdk25"
-engine = ["all"]
-reason = "Ristretto accepts major version 70 on Java 25 instead of throwing UnsupportedClassVersionError"
 
 [[case]]
 id = "JVMS.4.1.SUPER"
@@ -448,10 +444,6 @@ spec = ["s4_1"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "For major versions 56 through 69, reject a minor version other than zero or 65535."
-[[case.xfail]]
-java = "$jdk25"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of UnsupportedClassVersionError for invalid minor version 69.1"
 
 [[case]]
 id = "JVMS.4.1.INTERFACE"
@@ -473,10 +465,6 @@ spec = ["s4_2_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A class constant for a non-array type uses slash-separated internal names. Reject a dotted binary name in its place."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws NoClassDefFoundError instead of ClassFormatError for dotted internal class name"
 
 [[case]]
 id = "JVMS.4.2.2"
@@ -687,10 +675,6 @@ spec = ["s4_7_3"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A nonzero catch_type names a Throwable subtype. A zero catch_type catches every exception in the range."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not reject non-Throwable catch_type in exception table"
 
 [[case]]
 id = "JVMS.4.7.4"
@@ -740,10 +724,6 @@ spec = ["s4_7_8"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A zero-length Synthetic attribute marks a compiler-generated member. Its payload cannot contain extra bytes."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto does not reject non-zero-length Synthetic attribute"
 
 [[case]]
 id = "JVMS.4.7.9"
@@ -997,10 +977,6 @@ spec = ["s4_7_31"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "A class outside the permitted subclass list cannot directly extend the sealed class."
-[[case.xfail]]
-java = "$jdk17_plus"
-engine = ["all"]
-reason = "Ristretto does not enforce sealed class PermittedSubclasses on defineClass"
 
 [[case]]
 id = "JVMS.4.7.31.ACCESS"
@@ -1008,10 +984,6 @@ spec = ["s4_7_31"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "A permitted direct subclass must share the run-time module of its sealed parent. A non-public subclass must also share its run-time package."
-[[case.xfail]]
-java = "$jdk17_plus"
-engine = ["all"]
-reason = "Ristretto does not enforce cross-package sealed subclass accessibility on defineClass"
 
 [[case]]
 id = "JVMS.4.8"
@@ -1033,10 +1005,6 @@ spec = ["s4_9"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A malformed method whose branch targets the middle of an operand is rejected before it can execute."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for mid-instruction branch target"
 
 [[case]]
 id = "JVMS.4.9.1"
@@ -1044,10 +1012,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Every branch and switch offset must identify the beginning of an instruction in the same method."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for out-of-range branch target"
 
 [[case]]
 id = "JVMS.4.9.1.WIDE"
@@ -1055,10 +1019,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A branch cannot target the embedded opcode modified by a wide prefix."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for branch into wide prefix"
 
 [[case]]
 id = "JVMS.4.9.1.LEGACY"
@@ -1066,10 +1026,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Code in class-file versions 51.0 and later cannot contain jsr, jsr_w or ret."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for jsr/ret in classfile v52"
 
 [[case]]
 id = "JVMS.4.9.1.SWITCH_RANGE"
@@ -1077,10 +1033,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reject a tableswitch with high below low or a payload inconsistent with its entry count."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for invalid tableswitch range"
 
 [[case]]
 id = "JVMS.4.9.1.SWITCH_KEYS"
@@ -1088,10 +1040,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reject a lookupswitch with a negative pair count or match keys that do not increase strictly."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for unsorted lookupswitch keys"
 
 [[case]]
 id = "JVMS.4.9.1.INVOKEINTERFACE"
@@ -1099,10 +1047,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reject invokeinterface when its count disagrees with descriptor slot usage including the receiver, or when its trailing byte is nonzero."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for non-zero invokeinterface 4th byte"
 
 [[case]]
 id = "JVMS.4.9.1.INVOKEDYNAMIC"
@@ -1110,10 +1054,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reject invokedynamic when either of the two operand bytes following the pool index is nonzero."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for non-zero invokedynamic operand bytes"
 
 [[case]]
 id = "JVMS.4.9.1.CONSTRUCTORS"
@@ -1128,10 +1068,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Only the defined primitive atype codes can be operands of newarray."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for invalid newarray atype"
 
 [[case]]
 id = "JVMS.4.9.1.LOCAL_LIMIT"
@@ -1139,10 +1075,6 @@ spec = ["s4_9_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "The largest legal local index for a two-slot load or store is max_locals minus two, including wide forms."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for wide local index exceeding max_locals-2"
 
 [[case]]
 id = "JVMS.4.9.2"
@@ -1185,10 +1117,6 @@ spec = ["s4_10_1"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "For class-file version 51.0 or later, an inconsistent stack-map frame causes verification to fail."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for missing StackMapTable in v52"
 
 [[case]]
 id = "JVMS.4.10.1.1"
@@ -1217,10 +1145,6 @@ spec = ["s4_10_1_3"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Instruction boundaries and absolute target positions in the verifier's instruction stream agree with the encoded offsets."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for misaligned branch target"
 
 [[case]]
 id = "JVMS.4.10.1.4"
@@ -1249,10 +1173,6 @@ spec = ["s4_10_1_6"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "An exception handler starts with the caught exception as its single stack item and compatible locals."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not reject exception handler frame narrower than catch_type"
 
 [[case]]
 id = "JVMS.4.10.1.7"
@@ -1267,10 +1187,6 @@ spec = ["s4_10_1_8"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "For a cross-package protected instance member accessed from a subclass, the verifier constrains the receiver to that subclass or a subtype."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not enforce cross-package protected receiver subtype constraint"
 
 [[case]]
 id = "JVMS.4.10.1.9"
@@ -1404,10 +1320,6 @@ spec = ["s4_10_1_9_athrow"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Require an operand assignable to Throwable. This instruction has no normal successor."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not reject non-Throwable operand on athrow"
 
 [[case]]
 id = "JVMS.4.VERIFY.BALOAD"
@@ -1870,10 +1782,6 @@ spec = ["s4_10_1_9_getfield"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Check the receiver against the field owner and protected access constraints, then push the field’s stack type."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not reject incompatible receiver type on getfield"
 
 [[case]]
 id = "JVMS.4.VERIFY.GETSTATIC"
@@ -2231,10 +2139,6 @@ spec = ["s4_10_1_9_invokevirtual"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Check the receiver and descriptor arguments, consuming them and pushing the declared result if non-void."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto verifier does not reject incompatible receiver type on invokevirtual"
 
 [[case]]
 id = "JVMS.4.VERIFY.IREM"
@@ -2403,10 +2307,6 @@ spec = ["s4_10_1_9_ldc"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Push the type of the indexed constant and reject an operand designating a category-2 constant."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for ldc targeting category-2 constant"
 
 [[case]]
 id = "JVMS.4.VERIFY.LDC_W"
@@ -2414,10 +2314,6 @@ spec = ["s4_10_1_9_ldc"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Push the type of the indexed constant and reject an operand designating a category-2 constant."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for ldc_w targeting category-2 constant"
 
 [[case]]
 id = "JVMS.4.VERIFY.LDC2_W"
@@ -2425,10 +2321,6 @@ spec = ["s4_10_1_9_ldc"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Push long or double as specified by the constant, rejecting category-1 entries."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for ldc2_w targeting category-1 constant"
 
 [[case]]
 id = "JVMS.4.VERIFY.LDIV"
@@ -2660,10 +2552,6 @@ spec = ["s4_10_1_9_return"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Require a void return descriptor and check initialization of this in a constructor. There is no normal successor in this frame."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for void return in non-void method"
 
 [[case]]
 id = "JVMS.4.VERIFY.SALOAD"
@@ -2706,10 +2594,6 @@ spec = ["s4_10_1_9_wide"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Apply the type rule of the modified instruction with the expanded index and validate both slots for long or double."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto throws ClassFormatError instead of VerifyError for wide lstore exceeding max_locals-2"
 
 [[case]]
 id = "JVMS.4.10.2"

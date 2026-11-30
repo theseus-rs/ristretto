@@ -5,10 +5,48 @@ mod jar;
 
 use reqwest::Client;
 use std::error::Error;
+use std::time::Duration;
+
+async fn download_jar(url: &str) -> Result<Vec<u8>, reqwest::Error> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let mut retries = 0;
+    loop {
+        let result = async {
+            client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await
+        }
+        .await;
+        match result {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(error) => {
+                let transient = error.is_connect()
+                    || error.is_timeout()
+                    || error.is_body()
+                    || error.status().is_some_and(|status| {
+                        status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    });
+                if !transient || retries == 2 {
+                    return Err(error);
+                }
+                // CI runners can briefly lose DNS or connections to Maven Central.
+                // Retry only the download; malformed class files must still fail immediately.
+                retries += 1;
+                tokio::time::sleep(Duration::from_secs(retries)).await;
+            }
+        }
+    }
+}
 
 async fn verify_jar(url: &str) -> Result<(), Box<dyn Error>> {
-    let client = Client::new();
-    let jar_bytes = client.get(url).send().await?.bytes().await?.to_vec();
+    let jar_bytes = download_jar(url).await?;
     jar::verify(jar_bytes)?;
     Ok(())
 }
@@ -96,13 +134,10 @@ async fn test_jtds_rejects_invalid_anonymous_inner_metadata() -> Result<(), Box<
         "net/sourceforge/jtds/jdbc/SharedSocket$VirtualSocket.class",
         "net/sourceforge/jtds/jdbc/SharedSocket.class",
     ];
-    let bytes = Client::new()
-        .get("https://repo1.maven.org/maven2/net/sourceforge/jtds/jtds/1.3.1/jtds-1.3.1.jar")
-        .send()
-        .await?
-        .bytes()
-        .await?
-        .to_vec();
+    let bytes = download_jar(
+        "https://repo1.maven.org/maven2/net/sourceforge/jtds/jtds/1.3.1/jtds-1.3.1.jar",
+    )
+    .await?;
     let mut rejected = 0;
     jar::verify_with(bytes, |name, class_file| {
         let result = class_file.verify();

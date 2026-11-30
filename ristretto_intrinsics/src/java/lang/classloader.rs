@@ -1,8 +1,7 @@
 use crate::bounds;
 use crate::java::lang::class::{get_class, get_class_no_init};
-use ristretto_classfile::VerifyMode;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
-use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JavaStr};
+use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_PREVIEW_MINOR_VERSION, JavaStr};
 use ristretto_classloader::{Class, ClassLoader, Reference, Value};
 use ristretto_gc::Gc;
 use ristretto_gc::sync::RwLock;
@@ -10,7 +9,7 @@ use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::JavaError::{
     ClassCircularityError, ClassFormatError, IndexOutOfBoundsException, LinkageError,
-    NoClassDefFoundError,
+    NoClassDefFoundError, UnsupportedClassVersionError, VerifyError,
 };
 use ristretto_types::JavaObject;
 use ristretto_types::Thread;
@@ -18,6 +17,49 @@ use ristretto_types::VM;
 use ristretto_types::{ClassRegistry, Parameters, Result};
 use std::sync::{Arc, Weak};
 use zerocopy::transmute_ref;
+
+/// Map a `ClassFile` parse or format-check error to the JVMS-mandated Java error class.
+fn map_class_file_parse_error(error: &ristretto_classfile::Error) -> ristretto_types::Error {
+    match error {
+        ristretto_classfile::Error::InvalidVersion { .. }
+        | ristretto_classfile::Error::VerificationError(
+            ristretto_classfile::verifiers::VerifyError::UnsupportedClassVersionError(_),
+        ) => UnsupportedClassVersionError(error.to_string()).into(),
+        ristretto_classfile::Error::InvalidArrayTypeCode(_)
+        | ristretto_classfile::Error::InvalidInstruction(170 | 171 | 185 | 186) => {
+            VerifyError(error.to_string()).into()
+        }
+        _ => ClassFormatError(error.to_string()).into(),
+    }
+}
+
+/// Validate a class file's major and preview minor version against the running JVM release.
+fn validate_class_file_version<V: VM>(vm: &V, class_file: &ClassFile<'_>) -> Result<()> {
+    let vm_major = vm.java_class_file_version().major();
+    let cf_major = class_file.version.major();
+    let cf_minor = class_file.version.minor();
+    if cf_major > vm_major {
+        return Err(UnsupportedClassVersionError(format!(
+            "class file version {cf_major}.{cf_minor} is not supported by this JVM (max {vm_major}.0)"
+        ))
+        .into());
+    }
+    if cf_minor == JAVA_PREVIEW_MINOR_VERSION {
+        if !vm.preview_features() {
+            return Err(UnsupportedClassVersionError(format!(
+                "preview features are not enabled for class file version {cf_major}.{cf_minor}"
+            ))
+            .into());
+        }
+        if cf_major != vm_major {
+            return Err(UnsupportedClassVersionError(format!(
+                "preview class file version {cf_major}.{cf_minor} does not match JVM version {vm_major}"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
 
 /// Class-definition flag from `OpenJDK`'s `MethodHandleNatives.Constants`.
 const NESTMATE_CLASS: i32 = 0x0000_0001;
@@ -153,11 +195,21 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     let bytes = bounds::range(bytes, offset..end, "ClassLoader.defineClass bytes")?;
     let class_file = match ClassFile::from_bytes(bytes) {
         Ok(class_file) => class_file,
-        Err(error) => return Err(ClassFormatError(error.to_string()).into()),
+        Err(error) => return Err(map_class_file_parse_error(&error)),
     };
 
+    // JVMS §4.1 / §5.3.5: validate major version and preview minor version against this JVM.
+    let vm = thread.vm()?;
+    validate_class_file_version(&*vm, &class_file)?;
+
+    // JVMS §4.8: validate structural class-file format before comparing names so malformed
+    // internal names (e.g., dotted binary names) report ClassFormatError.
+    if let Err(error) = class_file.verify_format() {
+        return Err(map_class_file_parse_error(&error));
+    }
+
     // JVMS §5.3.5 step 1: validate the class file's internal binary name against the
-    // requested name before verification or registration.
+    // requested name before registration.
     let actual_name = class_file
         .class_name()
         .map_err(|error| ClassFormatError(error.to_string()))?;
@@ -170,19 +222,6 @@ async fn class_object_from_bytes<T: Thread + 'static>(
             ))
             .into());
         }
-    }
-
-    // Verify class file according to the configured verify mode
-    // Classes loaded via defineClass are always considered "remote/untrusted"
-    let vm = thread.vm()?;
-    let verify_mode = vm.verify_mode();
-    let should_verify = match verify_mode {
-        VerifyMode::All | VerifyMode::Remote => true,
-        VerifyMode::None => false,
-    };
-
-    if should_verify && let Err(error) = class_file.verify() {
-        return Err(ClassFormatError(error.to_string()).into());
     }
 
     // JVMS §5.3.5 step 2: reject duplicate definitions in the same defining loader.

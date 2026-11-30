@@ -1,12 +1,13 @@
 use crate::Error::InvalidStackValue;
 use crate::JavaError::ArithmeticException;
 use crate::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
+use crate::Result;
 use crate::frame::ExecutionResult;
 use crate::frame::ExecutionResult::Return;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use crate::{Result, Value};
-use ristretto_classloader::Reference;
+use ristretto_classfile::{BaseType, FieldType};
+use ristretto_classloader::{Reference, Value};
 
 /// # References
 ///
@@ -445,8 +446,15 @@ pub(crate) fn iinc_w(locals: &mut LocalVariables, index: u16, constant: i16) -> 
 ///
 /// - [JVMS §6.5.ireturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ireturn)
 #[inline]
-pub(crate) fn ireturn(stack: &mut OperandStack) -> Result<ExecutionResult> {
+pub(crate) fn ireturn(
+    stack: &mut OperandStack,
+    return_type: Option<&FieldType>,
+) -> Result<ExecutionResult> {
     let value = stack.pop_int()?;
+    let value = match return_type {
+        Some(FieldType::Base(BaseType::Boolean)) => value & 1,
+        _ => value,
+    };
     Ok(Return(Some(Value::Int(value))))
 }
 
@@ -1001,8 +1009,14 @@ mod tests {
     fn test_ireturn() -> Result<()> {
         let stack = &mut OperandStack::with_max_size(1);
         stack.push_int(42)?;
-        let result = ireturn(stack)?;
+        let result = ireturn(stack, None)?;
         assert!(matches!(result, Return(Some(Value::Int(42)))));
+        stack.push_int(2)?;
+        let result = ireturn(stack, Some(&FieldType::Base(BaseType::Boolean)))?;
+        assert!(matches!(result, Return(Some(Value::Int(0)))));
+        stack.push_int(3)?;
+        let result = ireturn(stack, Some(&FieldType::Base(BaseType::Boolean)))?;
+        assert!(matches!(result, Return(Some(Value::Int(1)))));
         Ok(())
     }
 
@@ -1010,7 +1024,7 @@ mod tests {
     fn test_ireturn_invalid_type() -> Result<()> {
         let stack = &mut OperandStack::with_max_size(1);
         stack.push_object(None)?;
-        let result = ireturn(stack);
+        let result = ireturn(stack, None);
         assert!(matches!(
             result,
             Err(InvalidOperand {

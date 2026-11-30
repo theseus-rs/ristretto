@@ -49,11 +49,15 @@ pub(crate) fn bastore(stack: &mut OperandStack) -> Result<()> {
         return Err(NullPointerException(None).into());
     };
     let mut guard = reference.write();
-    let (Reference::BooleanArray(array) | Reference::ByteArray(array)) = &mut *guard else {
-        return Err(InvalidStackValue {
-            expected: "byte or boolean array".to_string(),
-            actual: guard.to_string(),
-        });
+    let (array, is_boolean) = match &mut *guard {
+        Reference::BooleanArray(array) => (array, true),
+        Reference::ByteArray(array) => (array, false),
+        _ => {
+            return Err(InvalidStackValue {
+                expected: "byte or boolean array".to_string(),
+                actual: guard.to_string(),
+            });
+        }
     };
 
     let length = array.len();
@@ -65,7 +69,11 @@ pub(crate) fn bastore(stack: &mut OperandStack) -> Result<()> {
     if let Some(element) = array.get_mut(index) {
         #[expect(clippy::cast_possible_truncation)]
         {
-            *element = value as i8;
+            *element = if is_boolean {
+                (value & 1) as i8
+            } else {
+                value as i8
+            };
         }
     } else {
         return Err(ArrayIndexOutOfBoundsException {

@@ -416,6 +416,7 @@ impl Class {
                         .concat(),
                     ));
                 }
+                validate_sealed_supertype(self, &parent)?;
             }
         }
         for interface in self.interfaces()? {
@@ -430,50 +431,114 @@ impl Class {
                     .concat(),
                 ));
             }
+            validate_sealed_supertype(self, &interface)?;
         }
         if !self.is_interface() {
-            let mut ancestors = Vec::new();
-            let mut current = self.parent()?;
-            while let Some(ancestor) = current {
-                current = ancestor.parent()?;
-                ancestors.push(ancestor);
-            }
-            for method in self.methods() {
-                if method.is_static()
-                    || method.is_private()
-                    || method.name() == CONSTRUCTOR_NAME
-                    || method.name() == CLASS_INITIALIZER_NAME
-                {
-                    continue;
-                }
-                for ancestor in &ancestors {
-                    if let Some(ancestor_method) =
-                        ancestor.method(method.name(), method.descriptor())
-                        && !ancestor_method.is_static()
-                        && !ancestor_method.is_private()
-                        && ancestor_method
-                            .access_flags()
-                            .contains(MethodAccessFlags::FINAL)
-                        && can_override(self, ancestor, &ancestor_method)?
-                    {
-                        return Err(MethodResolutionError::IncompatibleClassChange(
-                            [
-                                "class ",
-                                self.name(),
-                                " overrides final method ",
-                                ancestor.name(),
-                                ".",
-                                method.name(),
-                                method.descriptor(),
-                            ]
-                            .concat(),
-                        ));
-                    }
-                }
-            }
+            validate_final_method_overrides(self)?;
         }
         Ok(())
     }
+}
+
+fn validate_final_method_overrides(class: &Arc<Class>) -> Result<(), MethodResolutionError> {
+    let mut ancestors = Vec::new();
+    let mut current = class.parent()?;
+    while let Some(ancestor) = current {
+        current = ancestor.parent()?;
+        ancestors.push(ancestor);
+    }
+    for method in class.methods() {
+        if method.is_static()
+            || method.is_private()
+            || method.name() == CONSTRUCTOR_NAME
+            || method.name() == CLASS_INITIALIZER_NAME
+        {
+            continue;
+        }
+        for ancestor in &ancestors {
+            if let Some(ancestor_method) = ancestor.method(method.name(), method.descriptor())
+                && !ancestor_method.is_static()
+                && !ancestor_method.is_private()
+                && ancestor_method
+                    .access_flags()
+                    .contains(MethodAccessFlags::FINAL)
+                && can_override(class, ancestor, &ancestor_method)?
+            {
+                return Err(MethodResolutionError::IncompatibleClassChange(
+                    [
+                        "class ",
+                        class.name(),
+                        " overrides final method ",
+                        ancestor.name(),
+                        ".",
+                        method.name(),
+                        method.descriptor(),
+                    ]
+                    .concat(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_sealed_supertype(
+    subclass: &Class,
+    supertype: &Class,
+) -> Result<(), MethodResolutionError> {
+    let super_cf = supertype.class_file();
+    let Some(permitted_indexes) = super_cf.attributes.iter().find_map(|attr| match attr {
+        ristretto_classfile::attributes::Attribute::PermittedSubclasses {
+            class_indexes, ..
+        } => Some(class_indexes),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let sub_name = subclass.java_name();
+    let permitted = permitted_indexes.iter().any(|&index| {
+        super_cf
+            .constant_pool
+            .try_get_class(index)
+            .is_ok_and(|name| name == sub_name)
+    });
+    if !permitted {
+        return Err(MethodResolutionError::IncompatibleClassChange(
+            [
+                "class ",
+                subclass.name(),
+                " cannot inherit from sealed class ",
+                supertype.name(),
+            ]
+            .concat(),
+        ));
+    }
+    let sub_module = subclass.module_name()?;
+    let super_module = supertype.module_name()?;
+    if sub_module != super_module {
+        return Err(MethodResolutionError::IncompatibleClassChange(
+            [
+                "class ",
+                subclass.name(),
+                " cannot inherit from sealed class ",
+                supertype.name(),
+                " in a different module",
+            ]
+            .concat(),
+        ));
+    }
+    if sub_module.is_none() && !subclass.same_runtime_package(supertype)? {
+        return Err(MethodResolutionError::IncompatibleClassChange(
+            [
+                "class ",
+                subclass.name(),
+                " in unnamed module must share run-time package with sealed class ",
+                supertype.name(),
+            ]
+            .concat(),
+        ));
+    }
+    Ok(())
 }
 
 fn concrete_method(target: ResolvedMethod) -> Result<ResolvedMethod, MethodResolutionError> {

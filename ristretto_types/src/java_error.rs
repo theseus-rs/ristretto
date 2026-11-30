@@ -253,6 +253,12 @@ pub enum JavaError {
     /// - [UnsatisfiedLinkError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/UnsatisfiedLinkError.html)
     #[error("{0}")]
     UnsatisfiedLinkError(String),
+    /// `UnsupportedClassVersionError`
+    ///
+    /// # References
+    /// - [UnsupportedClassVersionError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/UnsupportedClassVersionError.html)
+    #[error("{0}")]
+    UnsupportedClassVersionError(String),
     /// `UnsupportedOperationException`
     ///
     /// # References
@@ -321,6 +327,7 @@ impl JavaError {
             JavaError::SocketTimeoutException(_) => "java.net.SocketTimeoutException",
             JavaError::StackOverflowError(_) => "java.lang.StackOverflowError",
             JavaError::UnsatisfiedLinkError(_) => "java.lang.UnsatisfiedLinkError",
+            JavaError::UnsupportedClassVersionError(_) => "java.lang.UnsupportedClassVersionError",
             JavaError::UnsupportedOperationException(_) => {
                 "java.lang.UnsupportedOperationException"
             }

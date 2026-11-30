@@ -56,10 +56,6 @@ spec = ["jls8_1"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "Sealed classes expose isSealed() and getPermittedSubclasses() matching permitted final/non-sealed subtypes."
-[[case.xfail]]
-java = "$jdk17_plus"
-engine = ["all"]
-reason = "Class.isSealed()/getPermittedSubclasses() does not reflect PermittedSubclasses attribute in Ristretto"
 
 [[case]]
 id = "JLS.14.30.PATTERN_INSTANCEOF"

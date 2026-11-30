@@ -210,7 +210,11 @@ pub fn get_name_max_0<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    filesystem::get_name_max(thread, parameters)
+    let value = filesystem::get_name_max(thread, parameters)?;
+    match value {
+        Some(Value::Long(max)) => Ok(Some(Value::Int(i32::try_from(max)?))),
+        other => Ok(other),
+    }
 }
 
 #[intrinsic_method("java/io/WinNTFileSystem.getSpace0(Ljava/io/File;I)J", Any)]
@@ -543,7 +547,7 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push(path);
         let value = get_name_max_0(thread, parameters)?.expect("name max");
-        let length = value.as_i64()?;
+        let length = value.as_i32()?;
         assert_eq!(255, length);
         Ok(())
     }

@@ -736,10 +736,6 @@ spec = ["s6_5_bastore"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "For a boolean array, storing the JVM integer 2 writes false and storing 3 writes true."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto bastore on boolean[] does not mask value with 0x01"
 
 [[case]]
 id = "JVMS.6.BIPUSH"
@@ -2061,10 +2057,6 @@ spec = ["s6_5_ireturn"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "For a method with boolean return type, the returned JVM int is narrowed to its low bit."
-[[case.xfail]]
-java = "$all"
-engine = ["int"]
-reason = "Ristretto interpreter ireturn does not narrow boolean return values to 0/1"
 
 [[case]]
 id = "JVMS.6.ISHL"
