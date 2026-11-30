@@ -1,0 +1,91 @@
+# Java SE 8-25 JLS Lambdas, Method References & Interfaces conformance catalog (jls/lambdas_methods).
+version = 2
+suite = "jls/lambdas_methods"
+id_prefix = "JLS."
+inventory = true
+
+[spec]
+jls8_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.8"
+jls9_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.4"
+jls15_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.9"
+jls15_12 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12"
+jls15_13 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.13"
+jls15_27 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.27"
+
+[[case]]
+id = "JLS.15.27.LAMBDA_CAPTURE"
+spec = ["jls15_27"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Stateless and capturing lambdas capture effectively final locals and enclosing this correctly."
+[[case.xfail]]
+java = ["8", "11"]
+engine = ["all"]
+reason = "Ristretto verifier rejects synthetic lambda metafactory class on Java 8/11"
+
+[[case]]
+id = "JLS.15.27.INTERSECTION_SERIALIZABLE"
+spec = ["jls15_27"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A lambda cast to an intersection type including Serializable round-trips through Java serialization."
+[[case.xfail]]
+java = ["8", "11", "17", "21"]
+engine = ["all"]
+reason = "Ristretto verifier rejects generated serializable lambda/serialization class on Java 8-21"
+
+[[case]]
+id = "JLS.15.13.METHOD_REFS"
+spec = ["jls15_13"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Static, bound instance, unbound instance, constructor, and array constructor method references execute per JLS 15.13."
+
+[[case]]
+id = "JLS.9.4.DEFAULT_STATIC_INTERFACE"
+spec = ["jls9_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Default method dispatch honors class-wins, most-specific superinterface, static interface methods, and Interface.super calls."
+
+[[case]]
+id = "JLS.9.4.PRIVATE_INTERFACE_METHODS"
+spec = ["jls9_4"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Private instance and private static interface methods can be invoked from default and static interface methods."
+
+[[case]]
+id = "JLS.15.12.VARARGS_OVERLOAD"
+spec = ["jls15_12"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Overload resolution prefers fixed-arity over boxing over varargs, and passes empty/null varargs arrays properly."
+
+[[case]]
+id = "JLS.15.12.OVERLOAD_MOST_SPECIFIC"
+spec = ["jls15_12"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Overload selection chooses the most specific applicable method by static parameter types."
+
+[[case]]
+id = "JLS.8.4.8.OVERRIDE_HIDING"
+spec = ["jls8_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Instance methods dispatch dynamically while static methods and fields resolve statically by reference type."
+
+[[case]]
+id = "JLS.15.9.ANONYMOUS_INNER_CAPTURE"
+spec = ["jls15_9"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Anonymous and local inner classes access enclosing instance state and captured locals."
+
+[[case]]
+id = "JLS.15.27.SAM_EXCEPTION_TRANSPARENCY"
+spec = ["jls15_27"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Functional interfaces declaring checked exceptions propagate both checked and unchecked exceptions cleanly."

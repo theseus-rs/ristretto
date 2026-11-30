@@ -1,0 +1,84 @@
+# Java SE 8-25 Java SE java.util.concurrent conformance catalog (api/concurrent/concurrency).
+version = 2
+suite = "api/concurrent/concurrency"
+id_prefix = "API.CONCURRENT."
+inventory = true
+
+[spec]
+juc = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html"
+atomic = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html"
+locks = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/package-summary.html"
+
+[[case]]
+id = "API.CONCURRENT.ATOMICS_PRIMITIVE"
+spec = ["atomic"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "AtomicInteger, AtomicLong, and AtomicBoolean perform CAS and atomic read-modify-write operations accurately."
+
+[[case]]
+id = "API.CONCURRENT.ATOMICS_REFERENCE_ARRAY"
+spec = ["atomic"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "AtomicReference, AtomicStampedReference, AtomicIntegerArray, and AtomicReferenceArray obey CAS contracts."
+
+[[case]]
+id = "API.CONCURRENT.FIELD_UPDATERS"
+spec = ["atomic"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "AtomicIntegerFieldUpdater, AtomicLongFieldUpdater, and AtomicReferenceFieldUpdater update volatile fields atomically."
+
+[[case]]
+id = "API.CONCURRENT.LOCKS_CONDITION"
+spec = ["locks"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ReentrantLock, Condition, and ReentrantReadWriteLock provide reentrant locking, signaling, and read/write exclusion."
+
+[[case]]
+id = "API.CONCURRENT.SYNCHRONIZERS"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "CountDownLatch, CyclicBarrier, and Semaphore coordinate multi-thread arrival and permit acquisition."
+
+[[case]]
+id = "API.CONCURRENT.CONCURRENT_HASH_MAP"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ConcurrentHashMap maintains atomic compute/merge updates across concurrent worker threads."
+
+[[case]]
+id = "API.CONCURRENT.COMPLETABLE_FUTURE"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "CompletableFuture chains async stages, combines results, and recovers via exceptionally."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 CompletableFuture/ForkJoinPool triggers missing sun.misc.Unsafe intrinsic"
+
+[[case]]
+id = "API.CONCURRENT.EXECUTORS_FORK_JOIN"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 10
+expect = "ExecutorService and ForkJoinPool RecursiveTask execute submitted tasks and return exact results."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Java 8 ThreadPoolExecutor/ForkJoinPool throws UnsatisfiedLinkError for sun.misc.Unsafe.putOrderedInt"

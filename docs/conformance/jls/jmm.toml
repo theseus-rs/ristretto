@@ -1,0 +1,105 @@
+# Java SE 8-25 JLS Ch 17 Memory Model & Synchronization conformance catalog (jls/jmm).
+version = 2
+suite = "jls/jmm"
+id_prefix = "JLS.17."
+inventory = true
+
+[spec]
+jls17_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2"
+jls17_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4"
+jls17_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5"
+
+[[case]]
+id = "JLS.17.4.VOLATILE_ORDERING"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "A write to a volatile variable happens-before every subsequent read of that same variable, publishing prior plain writes."
+
+[[case]]
+id = "JLS.17.4.HAPPENS_BEFORE_START_JOIN"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Thread.start() happens-before actions in the started thread, and thread termination happens-before Thread.join() returns."
+
+[[case]]
+id = "JLS.17.4.SYNCHRONIZED_MUTEX"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Monitor unlock happens-before every subsequent lock of the same monitor and guarantees mutual exclusion."
+
+[[case]]
+id = "JLS.17.4.FINAL_FIELD_FREEZE"
+spec = ["jls17_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Final fields frozen at constructor exit are visible to other threads without additional synchronization."
+
+[[case]]
+id = "JLS.17.4.SAFE_PUBLICATION"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Class initialization safely publishes static fields to all threads accessing the class."
+
+[[case]]
+id = "JLS.17.2.WAIT_NOTIFY"
+spec = ["jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 10
+expect = "Object.wait() releases the monitor until another thread invokes notify(), then reacquires the monitor."
+[[case.xfail]]
+java = ["21"]
+engine = ["all"]
+reason = "Java 21 Object.wait/notify monitor synchronization hangs in Ristretto"
+
+[[case]]
+id = "JLS.17.2.WAIT_NOTIFY_ALL"
+spec = ["jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Object.notifyAll() wakes all threads waiting on the monitor."
+
+[[case]]
+id = "JLS.17.2.WAIT_TIMEOUT"
+spec = ["jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+timeout_secs = 30
+expect = "Timed Object.wait(long) returns after the timeout elapses even without notification."
+
+[[case]]
+id = "JLS.17.2.WAIT_INTERRUPT"
+spec = ["jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 15
+expect = "Interrupting a thread blocked in Object.wait() throws InterruptedException and clears interrupt status."
+[[case.xfail]]
+java = ["17", "21", "25"]
+engine = ["all"]
+reason = "Interrupting a thread in Object.wait() does not clear/deliver InterruptedException cleanly on Java 17/21/25"
+
+[[case]]
+id = "JLS.17.2.ILLEGAL_MONITOR_STATE"
+spec = ["jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Calling wait(), notify(), or notifyAll() without owning the object's monitor throws IllegalMonitorStateException."

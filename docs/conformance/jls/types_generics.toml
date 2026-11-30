@@ -1,0 +1,101 @@
+# Java SE 8-25 JLS Types, Generics, Enums, Annotations & Initialization conformance catalog (jls/types_generics).
+version = 2
+suite = "jls/types_generics"
+id_prefix = "JLS."
+inventory = true
+
+[spec]
+jls4_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.6"
+jls5_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-5.html#jls-5.1"
+jls8_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9"
+jls9_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.6"
+jls12_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4"
+jls14_20 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.20"
+jls15_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.7"
+jls15_12 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12"
+jls15_18 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.18"
+jls15_20 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20"
+
+[[case]]
+id = "JLS.8.9.ENUM_CONTRACTS"
+spec = ["jls8_9"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Enum values(), valueOf(), ordinal(), constant-specific bodies, and EnumSet/EnumMap obey JLS 8.9."
+
+[[case]]
+id = "JLS.9.6.ANNOTATIONS_DEFAULT_REPEATABLE"
+spec = ["jls9_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Runtime annotations preserve default values, array elements, and @Repeatable containers."
+
+[[case]]
+id = "JLS.15.12.BRIDGE_COVARIANT"
+spec = ["jls15_12"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Covariant overrides and generic bridge methods dispatch polymorphically and report Method.isBridge()."
+
+[[case]]
+id = "JLS.4.6.TYPE_ERASURE_CASTS"
+spec = ["jls4_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Type erasure enforces casts at generic read boundaries, throwing ClassCastException on heap pollution."
+
+[[case]]
+id = "JLS.14.20.3.TRY_WITH_RESOURCES"
+spec = ["jls14_20"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "try-with-resources closes resources in LIFO order and records close exceptions as suppressed."
+
+[[case]]
+id = "JLS.14.20.2.MULTI_CATCH_FINALLY"
+spec = ["jls14_20"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Multi-catch catches any listed exception type and finally executes on both normal and exceptional exits."
+
+[[case]]
+id = "JLS.12.4.INIT_ORDER"
+spec = ["jls12_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Static and instance initializers execute in superclass-before-subclass declaration order."
+
+[[case]]
+id = "JLS.5.1.BOXING_CACHE"
+spec = ["jls5_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Autoboxing preserves reference identity for Boolean, Byte, Character(0..127), Short(-128..127), and Integer(-128..127)."
+
+[[case]]
+id = "JLS.5.1.NARROWING_WIDENING"
+spec = ["jls5_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Floating-point narrowing to int/long saturates on overflow and maps NaN to 0; char widens unsigned."
+
+[[case]]
+id = "JLS.15.18.STRING_CONCAT"
+spec = ["jls15_18"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "String concatenation evaluates left-to-right, formats null as 'null', and handles primitives consistently across Java 8-25."
+
+[[case]]
+id = "JLS.15.7.EVAL_ORDER"
+spec = ["jls15_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Operands and method arguments are evaluated strictly left-to-right before any operation executes."
+
+[[case]]
+id = "JLS.15.20.INSTANCEOF_ARRAY_SUBTYPING"
+spec = ["jls15_20"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reference arrays are covariant and all arrays implement Cloneable and Serializable; primitive arrays are not Object[]."

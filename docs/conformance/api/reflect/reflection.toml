@@ -1,0 +1,65 @@
+# Java SE 8-25 Java SE java.lang.reflect conformance catalog (api/reflect/reflection).
+version = 2
+suite = "api/reflect/reflection"
+id_prefix = "API.REFLECT."
+inventory = true
+
+[spec]
+cls = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html"
+reflect = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/package-summary.html"
+
+[[case]]
+id = "API.REFLECT.CLASS_INTROSPECTION"
+spec = ["cls"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.forName, isAssignableFrom, isInstance, cast, asSubclass, and array/primitive reflection agree with spec."
+
+[[case]]
+id = "API.REFLECT.FIELD_ACCESS"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reflective Field typed get/set supports widening, static/instance access, setAccessible, and rejects incompatible types."
+
+[[case]]
+id = "API.REFLECT.METHOD_CONSTRUCTOR_INVOKE"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Method.invoke and Constructor.newInstance unbox/box primitives, wrap target exceptions in InvocationTargetException, and reject abstract classes."
+
+[[case]]
+id = "API.REFLECT.ARRAY_API"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "java.lang.reflect.Array creates 1D/multi-D arrays, performs typed get/set, and checks bounds."
+
+[[case]]
+id = "API.REFLECT.DYNAMIC_PROXY"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Proxy.newProxyInstance dispatches interface and Object methods through InvocationHandler and wraps undeclared checked exceptions."
+
+[[case]]
+id = "API.REFLECT.GENERICS_METADATA"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reflection exposes ParameterizedType, TypeVariable, WildcardType, and GenericArrayType accurately."
+
+[[case]]
+id = "API.REFLECT.ANNOTATIONS_INHERITANCE"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "@Inherited annotations appear in subclass getAnnotations() but not getDeclaredAnnotations()."
+
+[[case]]
+id = "API.REFLECT.MODULE_ACCESSIBILITY"
+spec = ["reflect"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "AccessibleObject.trySetAccessible() and canAccess() enforce JPMS module accessibility on non-opened java.base members."

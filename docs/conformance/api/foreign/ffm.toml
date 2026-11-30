@@ -1,0 +1,43 @@
+# Java SE 8-25 Java SE java.lang.foreign (FFM API) conformance catalog (api/foreign/ffm).
+version = 2
+suite = "api/foreign/ffm"
+id_prefix = "API.FOREIGN."
+inventory = true
+
+[spec]
+foreign = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/package-summary.html"
+
+[[case]]
+id = "API.FOREIGN.ARENA_LIFECYCLE"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Confined, shared, and auto Arenas manage MemorySegment scope liveness and reject post-close access with IllegalStateException."
+
+[[case]]
+id = "API.FOREIGN.MEMORY_SEGMENT_ACCESS"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "MemorySegment reads/writes primitive ValueLayouts with endianness, fill, copy, and mismatch."
+
+[[case]]
+id = "API.FOREIGN.SLICES_BOUNDS_ALIGNMENT"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "asSlice, asReadOnly, bounds checks, and alignment checks enforce MemorySegment safety invariants."
+
+[[case]]
+id = "API.FOREIGN.STRUCT_SEQUENCE_LAYOUT"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "StructLayout and SequenceLayout compute offsets and generate VarHandles for structured memory access."
+
+[[case]]
+id = "API.FOREIGN.HEAP_SEGMENTS_STRINGS"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "MemorySegment.ofArray wraps heap arrays and setString/getString round-trips NUL-terminated UTF-8 strings."
