@@ -58,6 +58,7 @@ pub struct FlatHeapAbi {
     pub max_immix_object_size: u32,
     pub card_shift: u32,
     pub card_dirty: u8,
+    pub arena_always_contiguous: bool,
     pub type_id_boolean_array: u32,
     pub type_id_byte_array: u32,
     pub type_id_char_array: u32,

@@ -11,4 +11,6 @@ pub use abi::{
     FastValueKind, FieldIc, FlatHeapAbi, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, StaticIc, TypeCheckIc,
     symbols,
 };
-pub use compiler::{FastCompiler, InlineCalleeCallback, InlineProvider};
+pub use compiler::{
+    FastCompiler, InlineCalleeCallback, InlineProvider, ResolvedInstanceField, ResolvedStaticField,
+};

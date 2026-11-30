@@ -441,3 +441,95 @@ fn tlab_bump_allocation_burst_and_reclamation() -> Result<()> {
     assert_eq!(gc.managed_bytes(), 0);
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "verifies card-tracked selective re-zeroing leaves every recycled LOS ref-array slot null"
+)]
+fn selective_los_reference_array_rezeroing_preserves_zero_invariant() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .max_heap_bytes(16 * 1024 * 1024)
+            .allocation_threshold(usize::MAX)
+            .promotion_age(2)
+            .full_collection_interval(usize::MAX)
+            .build(),
+    );
+    let node_ty = register_node_type(&gc);
+    let ref_arr_ty = register_ref_array_type(&gc);
+    let byte_arr_ty = register_byte_array_type(&gc);
+    let ctx = gc.register_context();
+
+    let arr_len: u32 = 4097;
+    let arr_size = HEADER_SIZE + (arr_len as usize) * size_of::<HeapRef>();
+    let byte_len: u32 = 40_000;
+    let byte_size = HEADER_SIZE + (byte_len as usize);
+
+    // 1. Allocate & fill a 1-block primitive byte[] with non-zero bytes, then reclaim into `free_singles_zeroed`.
+    ctx.with_handle_scope(|_scope| -> Result<()> {
+        let bytes = gc.alloc_flat_zeroed(byte_size, byte_arr_ty, byte_len, 0)?;
+        // SAFETY: `bytes` is a freshly allocated `byte_len`-byte primitive array.
+        unsafe {
+            std::ptr::write_bytes(bytes.payload_ptr(), 0xAA, byte_len as usize);
+        }
+        Ok(())
+    })?;
+    ctx.flush();
+    gc.collect_young();
+    while !gc.step() {}
+
+    // 2. Repeatedly allocate 1-block ReferenceArrays from `free_singles_zeroed`, verify ALL 4097
+    //    slots start null, then dirty sparse, boundary, and dense slots (with write barriers),
+    //    reclaim via Young GC, and re-verify on the recycled block!
+    for round in 0..4_usize {
+        ctx.with_handle_scope(|scope| -> Result<()> {
+            let marker = scope.root(gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?);
+            let arr = scope.root(gc.alloc_flat_zeroed(arr_size, ref_arr_ty, arr_len, 0)?);
+            let base = arr.as_ref().payload_ptr().cast::<AtomicPtr<ObjectHeader>>();
+            for i in 0..(arr_len as usize) {
+                // SAFETY: `i < arr_len`.
+                let v = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
+                assert!(
+                    v.is_null(),
+                    "round {round}: recycled ReferenceArray slot {i} was non-null ({v:p})"
+                );
+            }
+            let write_indices: Vec<usize> = match round {
+                0 => vec![0, 63, 64, 2048, 4095, 4096],
+                1 => (0..(arr_len as usize)).step_by(17).collect(),
+                2 => (0..(arr_len as usize)).collect(),
+                _ => vec![4096],
+            };
+            for idx in write_indices {
+                // SAFETY: `idx < arr_len`, `marker` is rooted and live.
+                unsafe {
+                    let slot = base.add(idx);
+                    let old = HeapRef((*slot).swap(marker.as_ref().0, Ordering::AcqRel));
+                    gc.write_barrier_ref(arr.as_ref(), slot as usize, old);
+                }
+            }
+            Ok(())
+        })?;
+        ctx.flush();
+        gc.collect_young();
+        while !gc.step() {}
+    }
+
+    // 3. Final recycled allocation must still observe 100% zeroed slots.
+    ctx.with_handle_scope(|scope| -> Result<()> {
+        let arr = scope.root(gc.alloc_flat_zeroed(arr_size, ref_arr_ty, arr_len, 0)?);
+        let base = arr.as_ref().payload_ptr().cast::<AtomicPtr<ObjectHeader>>();
+        for i in 0..(arr_len as usize) {
+            // SAFETY: `i < arr_len`.
+            let v = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
+            assert!(v.is_null(), "final check: slot {i} was non-null ({v:p})");
+        }
+        Ok(())
+    })?;
+    ctx.flush();
+    gc.collect_full()?;
+    assert_eq!(gc.statistics()?.live_objects, 0);
+    assert_eq!(gc.managed_bytes(), 0);
+    Ok(())
+}

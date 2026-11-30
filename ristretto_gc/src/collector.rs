@@ -322,6 +322,7 @@ enum CycleStage {
     Remark,
     RefProcess,
     Sweeping,
+    Finishing,
 }
 
 /// Active state of the currently executing (or idle) GC cycle.
@@ -334,6 +335,10 @@ struct CycleState {
     sweep_blocks: Vec<*mut BlockHeader>,
     sweep_cursor: usize,
     empty_blocks: Vec<*mut BlockHeader>,
+    /// Active parallel workers currently tracing batches during `Marking`.
+    active_markers: usize,
+    /// Active parallel workers currently sweeping block slices during `Sweeping`.
+    active_sweepers: usize,
     /// Pending requests when a cycle is already running.
     pending_young: bool,
     pending_full: bool,
@@ -371,6 +376,8 @@ impl Default for CycleState {
             sweep_blocks: Vec::new(),
             sweep_cursor: 0,
             empty_blocks: Vec::new(),
+            active_markers: 0,
+            active_sweepers: 0,
             pending_young: false,
             pending_full: false,
             young_since_full: 0,
@@ -512,8 +519,13 @@ pub struct GarbageCollector {
     alloc_mark_word: AtomicU64,
     /// Active collection kind (`0` = Young, `1` = Full).
     active_kind: AtomicU8,
+    /// `true` while a collection cycle is currently in progress (lock-free pacing check).
+    cycle_active: AtomicBool,
     /// Monotonic GC cycle ID (`0` initially, incremented at start of each cycle for per-block/LOS marking & G1-TAMS).
     active_cycle_id: AtomicU32,
+    /// Post-`RootScan` G1-TAMS cycle ID (`0` during `Idle`/`RootScan`; set to `cycle_id` immediately
+    /// after `RootScan` handshake completes so blocks/LOS allocated thereafter are implicitly black).
+    tams_cycle_id: AtomicU32,
     /// Cumulative marked objects count (diagnostics/statistics).
     objects_marked_total: AtomicUsize,
     /// Current live managed byte charge (exact across allocation and sweep).
@@ -629,7 +641,9 @@ impl GarbageCollector {
             active_mark_barriers: AtomicUsize::new(0),
             alloc_mark_word: AtomicU64::new(0),
             active_kind: AtomicU8::new(0),
+            cycle_active: AtomicBool::new(false),
             active_cycle_id: AtomicU32::new(0),
+            tams_cycle_id: AtomicU32::new(0),
             objects_marked_total: AtomicUsize::new(0),
             managed_bytes: AtomicUsize::new(0),
             allocation_debt: AtomicUsize::new(0),
@@ -735,6 +749,14 @@ impl GarbageCollector {
     #[must_use]
     pub fn current_cycle_id(&self) -> u32 {
         self.active_cycle_id.load(Ordering::Acquire)
+    }
+
+    /// Post-`RootScan` G1-TAMS cycle ID (`0` during `Idle`/`RootScan`, `cycle_id` once `RootScan`
+    /// handshake has completed).
+    #[inline]
+    #[must_use]
+    pub fn current_tams_cycle_id(&self) -> u32 {
+        self.tams_cycle_id.load(Ordering::Acquire)
     }
 
     /// Returns the compatibility `RegionHeap` if `compact_heap` was enabled.
@@ -1096,6 +1118,13 @@ impl GarbageCollector {
                 );
             }
         }
+        if has_refs && payload_len > 0 {
+            // SAFETY: `dst` is a rooted live flat allocation of `total_size` bytes.
+            unsafe {
+                self.arena
+                    .mark_card_range_for_addr(dst, HEADER_SIZE, total_size);
+            }
+        }
         if has_refs && self.satb_active.load(Ordering::Acquire) != 0 {
             self.enqueue_mark_root(dst);
         }
@@ -1122,40 +1151,41 @@ impl GarbageCollector {
             self.try_reserve_managed_bytes_once(aligned)?;
         }
 
-        let publish_flat = |header: *mut ObjectHeader, is_los: bool, is_ext: bool| {
-            let los_flag = if is_los { LOS_BIT } else { 0 };
-            let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
-            let mark_word = self.current_alloc_mark_word() | extra_flags | los_flag | ext_flag;
-            // SAFETY: `header` is a freshly allocated `aligned`-byte region.
-            unsafe {
-                if aligned > HEADER_SIZE {
-                    std::ptr::write_bytes(
-                        header.cast::<u8>().add(HEADER_SIZE),
-                        0,
-                        aligned - HEADER_SIZE,
-                    );
+        let publish_flat =
+            |header: *mut ObjectHeader, is_los: bool, is_ext: bool, already_zeroed: bool| {
+                let los_flag = if is_los { LOS_BIT } else { 0 };
+                let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
+                let mark_word = self.current_alloc_mark_word() | extra_flags | los_flag | ext_flag;
+                // SAFETY: `header` is a freshly allocated `aligned`-byte region.
+                unsafe {
+                    if !already_zeroed && aligned > HEADER_SIZE {
+                        std::ptr::write_bytes(
+                            header.cast::<u8>().add(HEADER_SIZE),
+                            0,
+                            aligned - HEADER_SIZE,
+                        );
+                    }
+                    (*header).init(mark_word, type_id, aux);
                 }
-                (*header).init(mark_word, type_id, aux);
-            }
-            if !is_los {
-                // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
-                let blk = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
-                let offset = (header as usize) & BLOCK_MASK;
-                blk.set_object_start(offset);
-                blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
-                blk.object_count.fetch_add(1, Ordering::Relaxed);
-            }
-            if (extra_flags & IS_REFERENCE_BIT) != 0 {
-                self.register_flat_reference(header);
-            }
-            let root_slot = if register_root {
-                self.insert_global_root(header)
-            } else {
-                GlobalRootSlot::from_usize(0)
+                if !is_los {
+                    // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
+                    let blk = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+                    let offset = (header as usize) & BLOCK_MASK;
+                    blk.set_object_start(offset);
+                    blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
+                    blk.object_count.fetch_add(1, Ordering::Relaxed);
+                }
+                if (extra_flags & IS_REFERENCE_BIT) != 0 {
+                    self.register_flat_reference(header);
+                }
+                let root_slot = if register_root {
+                    self.insert_global_root(header)
+                } else {
+                    GlobalRootSlot::from_usize(0)
+                };
+                self.live_objects.fetch_add(1, Ordering::Relaxed);
+                (header, root_slot)
             };
-            self.live_objects.fetch_add(1, Ordering::Relaxed);
-            (header, root_slot)
-        };
 
         if aligned <= MAX_IMMIX_OBJECT_SIZE {
             let run_tlab = |tlab: &mut Tlab,
@@ -1167,7 +1197,9 @@ impl GarbageCollector {
                         tlab.refill(self, slot, aligned, false)?;
                     } else {
                         tlab.retire_block(self, slot);
-                        let blk = self.arena.acquire_empty_block()?;
+                        let blk = self
+                            .arena
+                            .acquire_empty_block(self.current_tams_cycle_id())?;
                         tlab.block = blk;
                         tlab.recycling = false;
                         tlab.cursor = BlockHeader::payload_start(blk);
@@ -1182,7 +1214,12 @@ impl GarbageCollector {
                 let raw = tlab
                     .alloc_fast_uncounted(aligned)
                     .ok_or(Error::OutOfMemory)?;
-                Ok(publish_flat(raw.cast::<ObjectHeader>(), false, false))
+                Ok(publish_flat(
+                    raw.cast::<ObjectHeader>(),
+                    false,
+                    false,
+                    false,
+                ))
             };
 
             let res = if let Some(res) =
@@ -1215,18 +1252,21 @@ impl GarbageCollector {
             };
             let _detach_guard = DetachFallback(fallback_attach);
             let born_cycle = self.current_cycle_id();
-            let (header, is_ext) =
-                match self
-                    .arena
-                    .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle)
-                {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        self.release_managed_bytes(aligned);
-                        return Err(err);
-                    }
-                };
-            Ok(publish_flat(header, true, is_ext))
+            let tams_cycle = self.current_tams_cycle_id();
+            let (header, is_ext, already_zeroed) = match self.arena.allocate_large(
+                aligned,
+                HEADER_SIZE,
+                aligned,
+                born_cycle,
+                tams_cycle,
+            ) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    self.release_managed_bytes(aligned);
+                    return Err(err);
+                }
+            };
+            Ok(publish_flat(header, true, is_ext, already_zeroed))
         }
     }
 
@@ -1542,7 +1582,9 @@ impl GarbageCollector {
                         tlab.refill(self, slot, total_size, false)?;
                     } else {
                         tlab.retire_block(self, slot);
-                        let blk = self.arena.acquire_empty_block()?;
+                        let blk = self
+                            .arena
+                            .acquire_empty_block(self.current_tams_cycle_id())?;
                         tlab.block = blk;
                         tlab.recycling = false;
                         tlab.cursor = BlockHeader::payload_start(blk);
@@ -1610,11 +1652,12 @@ impl GarbageCollector {
             let _detach_guard = DetachFallback(fallback_attach);
             // Large Object Space path (`born_cycle_id` read while attached so G1-TAMS protects it).
             let born_cycle = self.current_cycle_id();
-            let (header, is_ext) = match self
+            let tams_cycle = self.current_tams_cycle_id();
+            let (header, is_ext, _) = match self
                 .arena
-                .allocate_large(total_size, align, charged, born_cycle)
+                .allocate_large(total_size, align, charged, born_cycle, tams_cycle)
             {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(err) => {
                     self.release_managed_bytes(charged);
                     return Err((err, data));
@@ -1654,7 +1697,7 @@ impl GarbageCollector {
         self.check_pacing_trigger(debt);
     }
 
-    fn try_reserve_managed_bytes_once(&self, size: usize) -> Result<()> {
+    pub(crate) fn try_reserve_managed_bytes_once(&self, size: usize) -> Result<()> {
         let limit = self.config.max_heap_bytes;
         if limit == usize::MAX {
             self.managed_bytes.fetch_add(size, Ordering::Relaxed);
@@ -1717,10 +1760,12 @@ impl GarbageCollector {
             self.make_room(min_bytes)?;
             return Ok(());
         }
-        // Trigger background cycle proactively at 70% occupancy or adaptive trigger.
-        let trigger = (limit * 7) / 10;
+        // Trigger background cycle proactively at 55% occupancy (only locking if idle).
+        let trigger = (limit * 55) / 100;
         if live.saturating_add(min_bytes) > trigger {
-            self.request_collection(CollectionKind::Young);
+            if !self.cycle_active.load(Ordering::Relaxed) {
+                self.request_collection(CollectionKind::Young);
+            }
             // If headroom is critically low (< 10%), perform a bounded assist step right here
             // instead of risking OOM under a burst of allocations, unless a managed cell guard
             // is held on this thread (to preserve lock ordering with `RwLock::trace`).
@@ -1732,28 +1777,49 @@ impl GarbageCollector {
     }
 
     pub(crate) fn acquire_empty_block_with_recovery(&self) -> Result<*mut BlockHeader> {
-        if let Ok(blk) = self.arena.acquire_empty_block() {
+        let tams = self.current_tams_cycle_id();
+        if let Ok(blk) = self.arena.acquire_empty_block(tams) {
             return Ok(blk);
         }
         if crate::cell::has_guards() {
             self.request_collection(CollectionKind::Full);
-            return self.arena.acquire_empty_block();
+            return self.arena.acquire_empty_block(self.current_tams_cycle_id());
         }
         // Arena out of free blocks -> run a full collection and retry once.
         self.collect_full()?;
-        self.arena.acquire_empty_block()
+        self.arena.acquire_empty_block(self.current_tams_cycle_id())
     }
 
     fn check_pacing_trigger(&self, debt: usize) {
+        if self.config.allocation_threshold == usize::MAX {
+            return;
+        }
         let limit = self.config.max_heap_bytes;
         let threshold = if limit == usize::MAX {
             self.config.allocation_threshold
+        } else if self.config.allocation_threshold
+            == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
+        {
+            // Scale default young pacing trigger to ~45% of bounded heap (up to 32 MiB) so
+            // 64 MiB+ heaps avoid 1,000+ GCs/sec churn while leaving >50% concurrent headroom.
+            ((limit * 45) / 100).clamp(256 * 1024, 32 * 1024 * 1024)
         } else {
             self.config
                 .allocation_threshold
-                .min((limit / 4).max(256 * 1024))
+                .min((limit / 2).max(256 * 1024))
         };
         if debt >= threshold {
+            self.allocation_debt.store(0, Ordering::Relaxed);
+            if !self.cycle_active.load(Ordering::Relaxed) {
+                self.request_collection(CollectionKind::Young);
+            }
+        } else if limit != usize::MAX
+            && !self.cycle_active.load(Ordering::Relaxed)
+            && (self.managed_bytes.load(Ordering::Relaxed) >= (limit * 55) / 100
+                || (limit >= BLOCK_SIZE * 4
+                    && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
+                        >= (limit * 45) / 100))
+        {
             self.allocation_debt.store(0, Ordering::Relaxed);
             self.request_collection(CollectionKind::Young);
         }
@@ -2007,9 +2073,25 @@ impl GarbageCollector {
     /// Executes one bounded incremental collection step (used by Wasm cooperative callers,
     /// native background workers, and mutator assist).
     ///
+    /// Marking and sweeping execute concurrently across all background workers without holding
+    /// `step_lock`; phase transitions (`Idle -> RootScan`, `RootScan`, `Remark`, `RefProcess`)
+    /// serialize under `step_lock`.
+    ///
     /// Returns `true` when no cycle is currently active (`CycleStage::Idle`) and no pending
     /// request remains.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel mark/sweep dispatch alongside serialized phase transitions"
+    )]
     pub fn step(&self) -> bool {
+        enum ParallelWork {
+            Mark(CollectionKind, u32, Vec<MarkWork>),
+            Sweep(CollectionKind, u32, Vec<*mut BlockHeader>),
+            FinishSweep(CollectionKind, u32),
+            WaitPeers,
+            Serialized,
+        }
+
         let _measure = self
             .diagnostics
             .caller_steps
@@ -2022,53 +2104,127 @@ impl GarbageCollector {
             .diagnostics
             .then(crate::diagnostics::now)
             .flatten();
-        let _step_guard = self.acquire_step_lock();
 
-        // Phase transition or bounded work unit under `cycle` lock (never holds lock across
-        // user Drop/Finalize callbacks, handshakes, or TLAB retirement!).
-        let action = {
+        // Fast parallel path for `Marking` and `Sweeping` (zero `step_lock` serialization!).
+
+        let work = {
             let mut cycle = lock(&self.cycle);
             match cycle.stage {
-                CycleStage::Idle => {
-                    let next_kind = if cycle.pending_full {
-                        cycle.pending_full = false;
-                        cycle.pending_young = false;
-                        Some(CollectionKind::Full)
-                    } else if cycle.pending_young {
-                        cycle.pending_young = false;
-                        if self.config.full_collection_interval > 0
-                            && cycle.young_since_full >= self.config.full_collection_interval
-                        {
-                            Some(CollectionKind::Full)
-                        } else {
-                            Some(CollectionKind::Young)
-                        }
+                CycleStage::Marking => {
+                    let mut queue = lock(&self.mark_queue);
+                    if !queue.is_empty() {
+                        let take = queue.len().min(256);
+                        let split = queue.len() - take;
+                        let batch: Vec<MarkWork> = queue.drain(split..).collect();
+                        drop(queue);
+                        cycle.active_markers += 1;
+                        ParallelWork::Mark(cycle.kind, cycle.cycle_id, batch)
+                    } else if cycle.active_markers == 0 {
+                        drop(queue);
+                        cycle.stage = CycleStage::Remark;
+                        self.cycle_cv.notify_all();
+                        ParallelWork::Serialized
                     } else {
-                        None
-                    };
-                    let Some(kind) = next_kind else {
-                        return true;
-                    };
-                    drop(cycle);
-                    self.retire_idle_and_self_tlabs();
-                    let mut cycle = lock(&self.cycle);
-                    self.begin_cycle_locked(&mut cycle, kind);
-                    StepAction::RootScan(kind, cycle.cycle_id)
+                        ParallelWork::WaitPeers
+                    }
                 }
-                CycleStage::RootScan => StepAction::RootScan(cycle.kind, cycle.cycle_id),
-                CycleStage::Marking => StepAction::MarkBatch(cycle.kind, cycle.cycle_id),
-                CycleStage::Remark => StepAction::Remark(cycle.kind, cycle.cycle_id),
-                CycleStage::RefProcess => StepAction::RefProcess(cycle.kind, cycle.cycle_id),
-                CycleStage::Sweeping => StepAction::SweepBatch(cycle.kind, cycle.cycle_id),
+                CycleStage::Sweeping => {
+                    let total = cycle.sweep_blocks.len();
+                    let start = cycle.sweep_cursor;
+                    let end = start.saturating_add(32).min(total);
+                    if start < end {
+                        cycle.sweep_cursor = end;
+                        cycle.active_sweepers += 1;
+                        let batch = cycle
+                            .sweep_blocks
+                            .get(start..end)
+                            .map_or_else(Vec::new, <[_]>::to_vec);
+                        ParallelWork::Sweep(cycle.kind, cycle.cycle_id, batch)
+                    } else if cycle.active_sweepers == 0 {
+                        cycle.stage = CycleStage::Finishing;
+                        ParallelWork::FinishSweep(cycle.kind, cycle.cycle_id)
+                    } else {
+                        ParallelWork::WaitPeers
+                    }
+                }
+                CycleStage::Finishing => ParallelWork::WaitPeers,
+                CycleStage::Idle
+                | CycleStage::RootScan
+                | CycleStage::Remark
+                | CycleStage::RefProcess => ParallelWork::Serialized,
             }
         };
 
-        match action {
-            StepAction::RootScan(kind, cycle_id) => self.execute_root_scan(kind, cycle_id),
-            StepAction::MarkBatch(kind, cycle_id) => self.execute_mark_batch(kind, cycle_id),
-            StepAction::Remark(kind, cycle_id) => self.execute_remark(kind, cycle_id),
-            StepAction::RefProcess(kind, cycle_id) => self.execute_ref_process(kind, cycle_id),
-            StepAction::SweepBatch(kind, cycle_id) => self.execute_sweep_batch(kind, cycle_id),
+        match work {
+            ParallelWork::Mark(kind, cycle_id, batch) => {
+                self.execute_mark_batch_parallel(batch, kind, cycle_id);
+            }
+            ParallelWork::Sweep(kind, cycle_id, batch) => {
+                self.execute_sweep_batch_parallel(batch, kind, cycle_id);
+            }
+            ParallelWork::FinishSweep(kind, cycle_id) => {
+                self.finish_sweep_and_close_cycle(kind, cycle_id);
+            }
+            ParallelWork::WaitPeers => {
+                self.poll_current_thread_safepoint();
+                #[cfg(not(target_family = "wasm"))]
+                thread::yield_now();
+                return false;
+            }
+            ParallelWork::Serialized => {
+                let _step_guard = self.acquire_step_lock();
+                let action = {
+                    let mut cycle = lock(&self.cycle);
+                    match cycle.stage {
+                        CycleStage::Idle => {
+                            let next_kind = if cycle.pending_full {
+                                cycle.pending_full = false;
+                                cycle.pending_young = false;
+                                Some(CollectionKind::Full)
+                            } else if cycle.pending_young {
+                                cycle.pending_young = false;
+                                if self.config.full_collection_interval > 0
+                                    && cycle.young_since_full
+                                        >= self.config.full_collection_interval
+                                {
+                                    Some(CollectionKind::Full)
+                                } else {
+                                    Some(CollectionKind::Young)
+                                }
+                            } else {
+                                None
+                            };
+                            let Some(kind) = next_kind else {
+                                return true;
+                            };
+                            drop(cycle);
+                            self.retire_idle_and_self_tlabs();
+                            let mut cycle = lock(&self.cycle);
+                            if cycle.stage != CycleStage::Idle {
+                                return false;
+                            }
+                            self.begin_cycle_locked(&mut cycle, kind);
+                            StepAction::RootScan(kind, cycle.cycle_id)
+                        }
+                        CycleStage::RootScan => StepAction::RootScan(cycle.kind, cycle.cycle_id),
+                        CycleStage::Remark => StepAction::Remark(cycle.kind, cycle.cycle_id),
+                        CycleStage::RefProcess => {
+                            StepAction::RefProcess(cycle.kind, cycle.cycle_id)
+                        }
+                        CycleStage::Marking | CycleStage::Sweeping | CycleStage::Finishing => {
+                            return false;
+                        }
+                    }
+                };
+
+                match action {
+                    StepAction::RootScan(kind, cycle_id) => self.execute_root_scan(kind, cycle_id),
+                    StepAction::Remark(kind, cycle_id) => self.execute_remark(kind, cycle_id),
+                    StepAction::RefProcess(kind, cycle_id) => {
+                        self.execute_ref_process(kind, cycle_id);
+                    }
+                }
+            }
         }
 
         {
@@ -2111,13 +2267,18 @@ impl GarbageCollector {
         cycle.sweep_blocks.clear();
         cycle.sweep_cursor = 0;
         cycle.empty_blocks.clear();
+        cycle.active_markers = 0;
+        cycle.active_sweepers = 0;
         cycle.cycle_freed_bytes = 0;
         cycle.stage = CycleStage::RootScan;
 
+        self.cycle_active.store(true, Ordering::Release);
         self.active_kind
             .store(u8::from(kind == CollectionKind::Full), Ordering::Release);
         self.active_cycle_id
             .store(cycle.cycle_id, Ordering::Release);
+        // Keep post-RootScan TAMS disabled until RootScan handshake finishes.
+        self.tams_cycle_id.store(0, Ordering::Release);
         lock(&self.mark_queue).clear();
         self.allocation_debt.store(0, Ordering::Relaxed);
 
@@ -2144,7 +2305,7 @@ impl GarbageCollector {
                 hdr.prepare_for_cycle(cycle.cycle_id);
                 sweepable.push(blk);
             } else {
-                hdr.clear_mark_bitmap();
+                // GEN_OLD blocks are never marked during Young GC; skip 64-word bitmap clear!
                 hdr.sweep_cycle_id.store(0, Ordering::Release);
             }
         }
@@ -2203,15 +2364,21 @@ impl GarbageCollector {
                 discovered_roots.push(hdr);
             },
         );
+        // Every mutator has now synchronized after `satb_active = 1` and had its stack roots
+        // scanned. Publish post-RootScan G1-TAMS so all Immix blocks & LOS spans acquired
+        // from this point onward are implicitly live (black) and skipped by marking & SATB!
+        self.tams_cycle_id.store(cycle_id, Ordering::Release);
 
         // 2. Scan all 16 sharded GlobalRoots (owning Gc<T>, Java statics, class mirrors, pending refs).
         self.global_roots.visit_all(|hdr| {
             discovered_roots.push(hdr);
         });
 
-        // 3. Mark all discovered roots.
+        // 3. Mark all discovered roots into a local mark buffer and flush once.
+        let mut local_stack = Vec::with_capacity(256);
+        let mut local_marked = 0_usize;
         for hdr in discovered_roots {
-            self.mark_header(hdr, kind, cycle_id);
+            self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
         }
 
         // 4. For Young collections, scan dirty cards in OLD blocks and OLD external LOS!
@@ -2219,9 +2386,19 @@ impl GarbageCollector {
             self.scan_old_dirty_cards(cycle_id);
         }
 
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if !local_stack.is_empty() {
+            let mut queue = lock(&self.mark_queue);
+            queue.extend(local_stack.into_iter().map(MarkWork::plain));
+        }
+
         let mut cycle = lock(&self.cycle);
         if cycle.stage == CycleStage::RootScan {
             cycle.stage = CycleStage::Marking;
+            self.cycle_cv.notify_all();
         }
     }
 
@@ -2406,39 +2583,69 @@ impl GarbageCollector {
         progress
     }
 
-    fn execute_mark_batch(&self, kind: CollectionKind, cycle_id: u32) {
-        let mut remaining = self.config.incremental_step_size.max(1);
-        let mut busy_items: Vec<MarkWork> = Vec::new();
+    fn execute_mark_batch_parallel(
+        &self,
+        mut local_stack: Vec<MarkWork>,
+        kind: CollectionKind,
+        cycle_id: u32,
+    ) {
+        let mut remaining = self.config.incremental_step_size.max(8);
+        let mut deferred = Vec::new();
+        let mut children = Vec::new();
+        let mut local_marked = 0_usize;
         while remaining > 0 {
-            let Some(mut item) = lock(&self.mark_queue).pop() else {
+            let Some(mut item) = local_stack.pop() else {
                 break;
             };
             let prev_offset = item.offset;
-            match self.trace_work_step(&mut item, remaining, kind, cycle_id) {
+            // SAFETY: mark work retains a live header until the cycle finishes.
+            let progress = if unsafe { (&*item.header).is_rust_gc() } {
+                self.trace_work_step(&mut item, remaining, kind, cycle_id)
+            } else {
+                self.trace_object_for_cycle_into(
+                    item.header,
+                    kind,
+                    cycle_id,
+                    &mut children,
+                    &mut local_marked,
+                );
+                local_stack.extend(children.drain(..).map(MarkWork::plain));
+                TraceProgress::Complete
+            };
+            match progress {
                 TraceProgress::Complete => {
                     self.retain_old_card_if_needed(&item);
                     remaining = remaining.saturating_sub(1);
                 }
-                TraceProgress::Continue(next_offset) => {
-                    let consumed = next_offset.saturating_sub(prev_offset).max(1);
-                    item.offset = next_offset;
-                    lock(&self.mark_queue).push(item);
+                TraceProgress::Continue(offset) => {
+                    let consumed = offset.saturating_sub(prev_offset).max(1);
+                    item.offset = offset;
+                    local_stack.push(item);
                     remaining = remaining.saturating_sub(consumed);
                 }
                 TraceProgress::Busy => {
-                    busy_items.push(item);
+                    deferred.push(item);
                     remaining = remaining.saturating_sub(1);
                 }
             }
         }
-        if !busy_items.is_empty() {
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if !local_stack.is_empty() || !deferred.is_empty() {
             let mut queue = lock(&self.mark_queue);
-            queue.splice(0..0, busy_items);
-            return;
+            queue.splice(0..0, deferred);
+            queue.extend(local_stack);
         }
         let mut cycle = lock(&self.cycle);
-        if cycle.stage == CycleStage::Marking && lock(&self.mark_queue).is_empty() {
+        cycle.active_markers = cycle.active_markers.saturating_sub(1);
+        if cycle.stage == CycleStage::Marking
+            && cycle.active_markers == 0
+            && lock(&self.mark_queue).is_empty()
+        {
             cycle.stage = CycleStage::Remark;
+            self.cycle_cv.notify_all();
         }
     }
 
@@ -2464,8 +2671,17 @@ impl GarbageCollector {
         self.global_roots.visit_all(|hdr| {
             satb_roots.push(hdr);
         });
+        let mut local_stack = Vec::with_capacity(satb_roots.len().max(64));
+        let mut local_marked = 0_usize;
         for hdr in satb_roots {
-            self.mark_header(hdr, kind, cycle_id);
+            self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
+        }
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if !local_stack.is_empty() {
+            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
         }
         // For Young collections, re-scan any old cards dirtied concurrently during marking.
         if kind == CollectionKind::Young {
@@ -2555,10 +2771,11 @@ impl GarbageCollector {
         if obj.is_external_los() {
             return self.arena.is_external_los_live(hdr, cycle_id);
         }
-        // Arena LOS span head block.
+        // Arena LOS span head block (`sweep_cycle_id` holds `born_cycle_id`).
         // SAFETY: Arena LOS header lives at `BLOCK_HEADER_SIZE` inside its head block.
         let blk = unsafe { &*BlockHeader::from_interior_ptr(hdr.cast::<u8>()) };
-        blk.los_born_cycle_id.load(Ordering::Acquire) >= cycle_id
+        blk.sweep_cycle_id.load(Ordering::Acquire) >= cycle_id
+            || blk.tams_cycle_id.load(Ordering::Acquire) >= cycle_id
             || blk.los_marked_cycle_id.load(Ordering::Acquire) == cycle_id
     }
 
@@ -2887,25 +3104,16 @@ impl GarbageCollector {
         let mut cycle = lock(&self.cycle);
         if cycle.stage == CycleStage::RefProcess {
             cycle.stage = CycleStage::Sweeping;
+            self.cycle_cv.notify_all();
         }
     }
 
-    fn execute_sweep_batch(&self, kind: CollectionKind, cycle_id: u32) {
-        let batch_blocks: Vec<*mut BlockHeader> = {
-            let mut cycle = lock(&self.cycle);
-            if cycle.stage != CycleStage::Sweeping {
-                return;
-            }
-            let total = cycle.sweep_blocks.len();
-            let start = cycle.sweep_cursor;
-            let end = start.saturating_add(32).min(total);
-            cycle.sweep_cursor = end;
-            cycle
-                .sweep_blocks
-                .get(start..end)
-                .map_or_else(Vec::new, <[_]>::to_vec)
-        };
-
+    fn execute_sweep_batch_parallel(
+        &self,
+        batch_blocks: Vec<*mut BlockHeader>,
+        kind: CollectionKind,
+        cycle_id: u32,
+    ) {
         let mut local_empty = Vec::new();
         let mut swept_objects = 0_usize;
         let mut swept_bytes = 0_usize;
@@ -2951,16 +3159,22 @@ impl GarbageCollector {
             if live_objs == 0 {
                 local_empty.push(blk);
             } else {
-                // Promote surviving young blocks in-place once age reaches promotion_age,
-                // and always clear `obj_start_bitmap` bits for swept dead objects in surviving blocks!
+                // Only promote young blocks to GEN_OLD when they are dense (>= 50% live lines)
+                // OR 100% survived (`dead_objs == 0`, e.g. boot/static blocks). Sparse young
+                // blocks with dead objects keep recycling their empty lines in GEN_YOUNG instead
+                // of bloating OLD and forcing Full GCs!
+                let live_lines = hdr.count_live_lines();
                 let mut current_gen = generation;
                 let mut promoted = false;
                 if generation == GEN_YOUNG {
                     let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                    if usize::from(next_age) >= self.config.promotion_age {
+                    let eligible_to_promote = dead_objs == 0 || live_lines >= 128;
+                    if usize::from(next_age) >= self.config.promotion_age && eligible_to_promote {
                         current_gen = GEN_OLD;
                         promoted = true;
                         promoted_objects = promoted_objects.saturating_add(live_objs);
+                    } else if !eligible_to_promote {
+                        hdr.age.store(0, Ordering::Relaxed);
                     }
                 }
                 if promoted || dead_objs > 0 {
@@ -2970,7 +3184,7 @@ impl GarbageCollector {
                     hdr.generation.store(GEN_OLD, Ordering::Release);
                 }
                 hdr.publish_swept_lines();
-                if current_gen == GEN_YOUNG && hdr.count_live_lines() <= RECYCLE_LINE_LIMIT {
+                if current_gen == GEN_YOUNG && live_lines <= RECYCLE_LINE_LIMIT {
                     self.arena.push_recyclable_block(blk);
                 } else {
                     hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
@@ -2990,13 +3204,6 @@ impl GarbageCollector {
             self.release_managed_bytes(swept_bytes);
         }
 
-        let finished_blocks = {
-            let mut cycle = lock(&self.cycle);
-            cycle.empty_blocks.extend(local_empty);
-            cycle.cycle_freed_bytes = cycle.cycle_freed_bytes.saturating_add(swept_bytes);
-            cycle.sweep_cursor >= cycle.sweep_blocks.len()
-        };
-
         if swept_objects > 0 || swept_bytes > 0 || promoted_objects > 0 {
             let mut stats = lock(&self.stats);
             stats.objects_swept = stats.objects_swept.saturating_add(swept_objects);
@@ -3005,7 +3212,23 @@ impl GarbageCollector {
             stats.objects_promoted = stats.objects_promoted.saturating_add(promoted_objects);
         }
 
-        if finished_blocks {
+        let should_finish = {
+            let mut cycle = lock(&self.cycle);
+            cycle.empty_blocks.extend(local_empty);
+            cycle.cycle_freed_bytes = cycle.cycle_freed_bytes.saturating_add(swept_bytes);
+            cycle.active_sweepers = cycle.active_sweepers.saturating_sub(1);
+            if cycle.stage == CycleStage::Sweeping
+                && cycle.sweep_cursor >= cycle.sweep_blocks.len()
+                && cycle.active_sweepers == 0
+            {
+                cycle.stage = CycleStage::Finishing;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_finish {
             self.finish_sweep_and_close_cycle(kind, cycle_id);
         }
     }
@@ -3039,32 +3262,40 @@ impl GarbageCollector {
         dead
     }
 
+    /// O(1) word-wise bitmap sweep: clears all dead bits in `obj_start_bitmap` in 64 plain stores
+    /// (`starts & marks`, zero per-object atomic RMWs!), optionally promoting marked survivors.
     fn sweep_and_optionally_promote_block_objects(&self, blk: *mut BlockHeader, promote: bool) {
-        // SAFETY: `blk` is a valid Immix block owned by sweep.
+        // SAFETY: `blk` is a valid Immix block exclusively owned by sweep.
         let hdr = unsafe { &*blk };
         let base = blk.cast::<u8>();
-        for (word_idx, atomic_word) in hdr.obj_start_bitmap.iter().enumerate() {
-            let mut mask = atomic_word.load(Ordering::Acquire);
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let offset = (word_idx * 64 + bit) << crate::header::GRANULE_SHIFT;
-                if (BLOCK_HEADER_SIZE..BLOCK_SIZE).contains(&offset) {
-                    if hdr.is_granule_marked(offset) {
-                        if promote {
-                            // SAFETY: `offset` came from `obj_start_bitmap` inside `blk`.
-                            let obj_hdr = unsafe { base.add(offset).cast::<ObjectHeader>() };
-                            // SAFETY: `obj_hdr` is a live object inside `blk`.
-                            unsafe {
-                                (&*obj_hdr).set_old();
-                                // Mark promoted object's card dirty so the next young collection
-                                // checks for any outgoing references to still-young objects.
-                                self.arena.mark_card_for_addr(obj_hdr, 0);
-                            }
+        for (word_idx, (start_word, mark_word)) in hdr
+            .obj_start_bitmap
+            .iter()
+            .zip(hdr.mark_bitmap.iter())
+            .enumerate()
+        {
+            let starts = start_word.load(Ordering::Acquire);
+            if starts == 0 {
+                continue;
+            }
+            let marks = mark_word.load(Ordering::Acquire);
+            let live = starts & marks;
+            if live != starts {
+                start_word.store(live, Ordering::Release);
+            }
+            if promote {
+                let mut mask = live;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let offset = (word_idx * 64 + bit) << crate::header::GRANULE_SHIFT;
+                    if (BLOCK_HEADER_SIZE..BLOCK_SIZE).contains(&offset) {
+                        // SAFETY: `offset` came from `obj_start_bitmap` inside `blk`.
+                        unsafe {
+                            let obj_hdr = base.add(offset).cast::<ObjectHeader>();
+                            (&*obj_hdr).set_old();
+                            self.arena.mark_card_for_addr(obj_hdr, 0);
                         }
-                    } else {
-                        // Clear stale dead object start bit so card scanning & stale-edge checks ignore it!
-                        hdr.clear_object_start(offset);
                     }
                 }
             }
@@ -3084,51 +3315,27 @@ impl GarbageCollector {
         let decommit = kind == CollectionKind::Full && empty.len() > 32;
         self.arena.reclaim_empty_blocks(&empty, decommit);
 
-        // 2. Sweep Arena LOS spans (Native Unix), honoring G1-TAMS (`born_cycle_id < cur_cycle`).
-        let mut los_swept_objs = 0_usize;
-        let mut los_swept_bytes = 0_usize;
-        let mut los_promoted = 0_usize;
+        // 2. Single-pass O(N) Arena LOS sweep (Native Unix), honoring G1-TAMS (`born_cycle_id < cur_cycle`).
         #[cfg(all(unix, not(miri)))]
-        {
-            let spans = self.arena.snapshot_arena_los_spans();
-            let mut dead_spans = Vec::new();
-            for (span, obj_hdr) in spans {
-                if span.born_cycle_id >= cur_cycle {
-                    continue;
-                }
-                // SAFETY: `obj_hdr` is valid inside `span`.
-                let blk = unsafe { BlockHeader::from_interior_ptr(obj_hdr.cast::<u8>()) };
-                // SAFETY: `blk` is the head block of `span`.
-                let blk_ref = unsafe { &*blk };
-                let generation = blk_ref.generation.load(Ordering::Acquire);
-                if kind == CollectionKind::Young && generation == GEN_OLD {
-                    continue;
-                }
-                let marked = blk_ref.los_marked_cycle_id.load(Ordering::Acquire) == cur_cycle;
-                if !marked {
+        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) = {
+            let (swept_o, swept_b, prom, deferred) = self.arena.sweep_arena_los_spans(
+                kind == CollectionKind::Full,
+                cur_cycle,
+                self.config.promotion_age,
+                &self.types,
+            );
+            if !deferred.is_empty() {
+                for &(_, obj_hdr) in &deferred {
                     self.destroy_dead_header(obj_hdr);
-                    los_swept_objs += 1;
-                    los_swept_bytes = los_swept_bytes.saturating_add(span.charged_bytes);
-                    dead_spans.push(span);
-                } else if generation == GEN_YOUNG {
-                    let next_age = blk_ref
-                        .age
-                        .fetch_add(1, Ordering::Relaxed)
-                        .saturating_add(1);
-                    if usize::from(next_age) >= self.config.promotion_age {
-                        // SAFETY: `obj_hdr` is live and `blk` is the head block of `span`.
-                        unsafe {
-                            (&*obj_hdr).set_old();
-                            self.arena.mark_span_cards_dirty(blk, span.span_blocks);
-                        }
-                        blk_ref.generation.store(GEN_OLD, Ordering::Release);
-                        los_promoted += 1;
-                    }
                 }
+                self.arena
+                    .reclaim_deferred_los_spans(&deferred, kind == CollectionKind::Full);
             }
-            self.arena
-                .reclaim_arena_los_spans(&dead_spans, kind == CollectionKind::Full);
-        }
+            (swept_o, swept_b, prom)
+        };
+        #[cfg(not(all(unix, not(miri))))]
+        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) =
+            (0_usize, 0_usize, 0_usize);
 
         // 3. Sweep External LOS entries, honoring G1-TAMS (`born_cycle_id < cur_cycle`).
         let dead_external = {
@@ -3208,9 +3415,14 @@ impl GarbageCollector {
         self.diagnostics
             .pending_barrier_records
             .store(0, Ordering::Relaxed);
+        self.tams_cycle_id.store(0, Ordering::Release);
+        let post_live = self.managed_bytes.load(Ordering::Relaxed);
+        let post_committed_bytes = self.arena.committed_blocks().saturating_mul(BLOCK_SIZE);
+        let limit = self.config.max_heap_bytes;
         let duration = {
             let mut cycle = lock(&self.cycle);
             cycle.stage = CycleStage::Idle;
+            self.cycle_active.store(false, Ordering::Release);
             cycle.total_generation += 1;
             match kind {
                 CollectionKind::Full => {
@@ -3219,8 +3431,13 @@ impl GarbageCollector {
                 }
                 CollectionKind::Young => {
                     cycle.young_since_full += 1;
-                    if self.config.full_collection_interval > 0
-                        && cycle.young_since_full >= self.config.full_collection_interval
+                    if (self.config.full_collection_interval > 0
+                        && cycle.young_since_full >= self.config.full_collection_interval)
+                        || (self.config.allocation_threshold != usize::MAX
+                            && limit != usize::MAX
+                            && (post_live > (limit * 55) / 100
+                                || (limit >= BLOCK_SIZE * 4
+                                    && post_committed_bytes >= (limit * 70) / 100)))
                     {
                         cycle.pending_full = true;
                     }
@@ -3231,6 +3448,14 @@ impl GarbageCollector {
             elapsed
         };
 
+        #[cfg(all(
+            feature = "experimental-pause-recorder",
+            target_os = "linux",
+            target_has_atomic = "64"
+        ))]
+        if let Some(recorder) = &self.pause_recorder {
+            recorder.collection_completed();
+        }
         let mut stats = lock(&self.stats);
         stats.collections_completed = stats.collections_completed.saturating_add(1);
         match kind {
@@ -3342,14 +3567,36 @@ impl GarbageCollector {
     }
 
     fn mark_header(&self, header: *mut ObjectHeader, kind: CollectionKind, cycle_id: u32) {
+        let mut local_stack = Vec::new();
+        let mut local_marked = 0_usize;
+        self.mark_header_into(header, kind, cycle_id, &mut local_stack, &mut local_marked);
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if !local_stack.is_empty() {
+            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
+        }
+    }
+
+    /// Marks a single header for `cycle_id`, returning `true` iff it was newly marked and may
+    /// contain outgoing references that must be traced.
+    #[inline]
+    fn mark_header_one(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u32,
+        local_marked: &mut usize,
+    ) -> bool {
         if header.is_null() {
-            return;
+            return false;
         }
         // SAFETY: `header` is a reachable managed object pointer.
         let hdr = unsafe { &*header };
         if kind == CollectionKind::Young {
             if hdr.is_old() {
-                return;
+                return false;
             }
             let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(true));
         }
@@ -3358,15 +3605,21 @@ impl GarbageCollector {
         let immix_blk_and_off: Option<(*mut BlockHeader, usize)> = if !is_los {
             // SAFETY: non-LOS object sits in a 64 KiB-aligned Immix block.
             let blk = unsafe { BlockHeader::from_interior_ptr(header.cast::<u8>()) };
-            let offset = (header as usize) & BLOCK_MASK;
             // SAFETY: `blk` is valid while `header` is reachable.
-            if !unsafe { (&*blk).try_mark_granule(offset) } {
-                return;
+            let blk_ref = unsafe { &*blk };
+            // G1-TAMS: blocks acquired strictly after RootScan completed for `cycle_id` are
+            // implicitly live (black) and cannot hold the sole reference to an unmarked object.
+            if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id {
+                return false;
+            }
+            let offset = (header as usize) & BLOCK_MASK;
+            if !blk_ref.try_mark_granule(offset) {
+                return false;
             }
             Some((blk, offset))
         } else if hdr.is_external_los() {
             if !self.arena.try_mark_external_los(header, cycle_id) {
-                return;
+                return false;
             }
             None
         } else {
@@ -3374,13 +3627,19 @@ impl GarbageCollector {
             // SAFETY: Arena LOS header lives at `BLOCK_HEADER_SIZE` inside its head block.
             let blk = unsafe { BlockHeader::from_interior_ptr(header.cast::<u8>()) };
             // SAFETY: `blk` is the valid head block of this LOS span.
-            if unsafe { (&*blk).los_marked_cycle_id.swap(cycle_id, Ordering::AcqRel) } == cycle_id {
-                return;
+            let blk_ref = unsafe { &*blk };
+            // G1-TAMS: LOS objects born after RootScan completed for `cycle_id` are implicitly
+            // live (black) and need neither marking nor tracing.
+            if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id {
+                return false;
+            }
+            if blk_ref.los_marked_cycle_id.swap(cycle_id, Ordering::AcqRel) == cycle_id {
+                return false;
             }
             None
         };
 
-        self.objects_marked_total.fetch_add(1, Ordering::Relaxed);
+        *local_marked += 1;
 
         // Compute object size & charged bytes + whether it may have outgoing edges (100% lock-free!).
         let (total_size, charged_bytes, may_have_refs) = if hdr.is_rust_gc() {
@@ -3418,8 +3677,20 @@ impl GarbageCollector {
             }
         }
 
-        if may_have_refs {
-            lock(&self.mark_queue).push(MarkWork::plain(header));
+        may_have_refs
+    }
+
+    #[inline]
+    fn mark_header_into(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u32,
+        local_stack: &mut Vec<*mut ObjectHeader>,
+        local_marked: &mut usize,
+    ) {
+        if self.mark_header_one(header, kind, cycle_id, local_marked) {
+            local_stack.push(header);
         }
     }
 
@@ -3428,6 +3699,33 @@ impl GarbageCollector {
         header: *mut ObjectHeader,
         kind: CollectionKind,
         cycle_id: u32,
+    ) {
+        let mut local_stack = Vec::new();
+        let mut local_marked = 0;
+        self.trace_object_for_cycle_into(
+            header,
+            kind,
+            cycle_id,
+            &mut local_stack,
+            &mut local_marked,
+        );
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if !local_stack.is_empty() {
+            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
+        }
+    }
+
+    #[inline]
+    fn trace_object_for_cycle_into(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u32,
+        local_stack: &mut Vec<*mut ObjectHeader>,
+        local_marked: &mut usize,
     ) {
         if header.is_null() {
             return;
@@ -3462,19 +3760,47 @@ impl GarbageCollector {
                         unsafe { &*base.add(off as usize).cast::<AtomicPtr<ObjectHeader>>() };
                     let child = slot.load(Ordering::Acquire);
                     if !child.is_null() {
-                        self.mark_header(child, kind, cycle_id);
+                        self.mark_header_into(child, kind, cycle_id, local_stack, local_marked);
                     }
                 }
             }
             FlatObjectKind::ReferenceArray => {
                 let len = hdr.aux as usize;
                 let base = ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();
-                for idx in 0..len {
+                let mut idx = 0_usize;
+                while idx + 4 <= len {
+                    // SAFETY: `idx + 4 <= len` within the inline reference array.
+                    let (c0, c1, c2, c3) = unsafe {
+                        (
+                            (&*base.add(idx)).load(Ordering::Relaxed),
+                            (&*base.add(idx + 1)).load(Ordering::Relaxed),
+                            (&*base.add(idx + 2)).load(Ordering::Relaxed),
+                            (&*base.add(idx + 3)).load(Ordering::Relaxed),
+                        )
+                    };
+                    if ((c0 as usize) | (c1 as usize) | (c2 as usize) | (c3 as usize)) != 0 {
+                        std::sync::atomic::fence(Ordering::Acquire);
+                        for child in [c0, c1, c2, c3] {
+                            if !child.is_null() {
+                                self.mark_header_into(
+                                    child,
+                                    kind,
+                                    cycle_id,
+                                    local_stack,
+                                    local_marked,
+                                );
+                            }
+                        }
+                    }
+                    idx += 4;
+                }
+                while idx < len {
                     // SAFETY: `idx < len` within the inline reference array.
                     let child = unsafe { (&*base.add(idx)).load(Ordering::Acquire) };
                     if !child.is_null() {
-                        self.mark_header(child, kind, cycle_id);
+                        self.mark_header_into(child, kind, cycle_id, local_stack, local_marked);
                     }
+                    idx += 1;
                 }
             }
             FlatObjectKind::PrimitiveArray { .. } => {}
@@ -3535,6 +3861,41 @@ impl GarbageCollector {
 
     #[cold]
     fn satb_record_slow(&self, header: *mut ObjectHeader) {
+        let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
+        if cycle_id == 0 {
+            return;
+        }
+        let is_full = self.active_kind.load(Ordering::Acquire) != 0;
+        // Fast lock-free G1-TAMS & already-marked pre-filter: skips 99%+ of overwritten
+        // newborn Immix/LOS objects and old-gen objects during Young GC without touching
+        // `satb_buf` or `mark_queue`!
+        // SAFETY: `header` is non-null and currently referenced from the overwritten slot.
+        let hdr = unsafe { &*header };
+        if !is_full && hdr.is_old() {
+            return;
+        }
+        if !hdr.is_los() {
+            // SAFETY: non-LOS object lives in a 64 KiB-aligned Immix block.
+            let blk = unsafe { BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+            // SAFETY: `blk` is valid while `header` is live.
+            let blk_ref = unsafe { &*blk };
+            if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id
+                || blk_ref.is_granule_marked((header as usize) & BLOCK_MASK)
+            {
+                return;
+            }
+        } else if !hdr.is_external_los() {
+            // SAFETY: Arena LOS header lives inside its 64 KiB-aligned head block.
+            let blk = unsafe { BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+            // SAFETY: `blk` is valid while `header` is live.
+            let blk_ref = unsafe { &*blk };
+            if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id
+                || blk_ref.los_marked_cycle_id.load(Ordering::Acquire) == cycle_id
+            {
+                return;
+            }
+        }
+
         // Do NOT call `slot.acknowledge_self()` here: `satb_record_slow` runs from `Drop`
         // (e.g. `GcObject::drop`) and heap write barriers, which may execute while the mutator
         // holds VM locks (such as `Thread::stack.write()` during `run_sync_interpreter`). Invoking
@@ -4057,10 +4418,8 @@ impl Drop for DetachSlot<'_> {
 #[derive(Clone, Copy)]
 enum StepAction {
     RootScan(CollectionKind, u32),
-    MarkBatch(CollectionKind, u32),
     Remark(CollectionKind, u32),
     RefProcess(CollectionKind, u32),
-    SweepBatch(CollectionKind, u32),
 }
 
 #[cfg(all(not(target_family = "wasm"), not(miri)))]
@@ -4079,10 +4438,8 @@ fn worker_loop(weak_gc: &Weak<GarbageCollector>) {
                 return;
             }
             if guard.stage == CycleStage::Idle && !guard.pending_full && !guard.pending_young {
-                let wait_us = gc.config.worker_yield_time_us.max(50);
-                let _ = gc
-                    .cycle_cv
-                    .wait_timeout(guard, Duration::from_micros(wait_us.min(5_000)));
+                // Sleep long when genuinely idle; `request_collection` and `stop` notify_all immediately!
+                let _ = gc.cycle_cv.wait_timeout(guard, Duration::from_millis(50));
             }
         }
     }

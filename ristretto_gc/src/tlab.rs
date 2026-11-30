@@ -229,17 +229,20 @@ impl Tlab {
             // Large Object Space path.
             collector.reserve_managed_bytes(aligned)?;
             let born_cycle = collector.current_cycle_id();
-            let (header, is_ext) =
-                match collector
-                    .arena()
-                    .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle)
-                {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        collector.release_managed_bytes(aligned);
-                        return Err(err);
-                    }
-                };
+            let tams_cycle = collector.current_tams_cycle_id();
+            let (header, is_ext, already_zeroed) = match collector.arena().allocate_large(
+                aligned,
+                HEADER_SIZE,
+                aligned,
+                born_cycle,
+                tams_cycle,
+            ) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    collector.release_managed_bytes(aligned);
+                    return Err(err);
+                }
+            };
             let ext_bit = if is_ext {
                 crate::header::EXTERNAL_LOS_BIT
             } else {
@@ -248,7 +251,7 @@ impl Tlab {
             let mark_word = collector.current_alloc_mark_word() | LOS_BIT | ext_bit | extra_flags;
             // SAFETY: `header` points to freshly allocated `aligned` bytes.
             unsafe {
-                if aligned > HEADER_SIZE {
+                if !already_zeroed && aligned > HEADER_SIZE {
                     std::ptr::write_bytes(
                         header.cast::<u8>().add(HEADER_SIZE),
                         0,
@@ -897,6 +900,67 @@ impl ExecutionContext {
             self.inner.collector.register_flat_reference(href.0);
         }
         Ok((href, tlab.cursor, tlab.limit, tlab.alloc_mark_word))
+    }
+
+    /// Lock-free LOS fast path for JIT large allocations (`total_size > MAX_IMMIX_OBJECT_SIZE`).
+    ///
+    /// Returns `Some(Ok((href, alloc_mark_word)))` without touching `slot.tlab` whenever heap
+    /// headroom is available and no safepoint is pending. Returns `None` to fall back to
+    /// [`Self::jit_alloc_flat_slow`] (which syncs TLAB state before `make_room` / safepoint poll).
+    #[inline]
+    #[must_use]
+    pub fn jit_try_alloc_los_flat(
+        &self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Option<Result<(HeapRef, u64)>> {
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        if aligned <= MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        if self.inner.slot.safepoint_flag.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let collector = &self.inner.collector;
+        if collector.try_reserve_managed_bytes_once(aligned).is_err() {
+            return None;
+        }
+        let born_cycle = collector.current_cycle_id();
+        let tams_cycle = collector.current_tams_cycle_id();
+        let Ok((header, is_ext, already_zeroed)) =
+            collector
+                .arena()
+                .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle, tams_cycle)
+        else {
+            collector.release_managed_bytes(aligned);
+            return None;
+        };
+        let ext_bit = if is_ext {
+            crate::header::EXTERNAL_LOS_BIT
+        } else {
+            0
+        };
+        let mw = collector.current_alloc_mark_word();
+        let mark_word = mw | LOS_BIT | ext_bit | extra_flags;
+        // SAFETY: `header` points to freshly allocated `aligned` bytes.
+        unsafe {
+            if !already_zeroed && aligned > HEADER_SIZE {
+                std::ptr::write_bytes(
+                    header.cast::<u8>().add(HEADER_SIZE),
+                    0,
+                    aligned - HEADER_SIZE,
+                );
+            }
+            (*header).init(mark_word, type_id, aux);
+        }
+        collector.record_object_allocated(1);
+        let href = HeapRef(header);
+        if (extra_flags & crate::header::IS_REFERENCE_BIT) != 0 {
+            collector.register_flat_reference(href.0);
+        }
+        Some(Ok((href, mw)))
     }
 
     /// Fast 1-instruction check for a pending thread-local GC handshake.

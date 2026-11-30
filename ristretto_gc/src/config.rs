@@ -1,7 +1,7 @@
 //! Configuration and statistics for garbage collection.
 
 pub(crate) const AUTO_THREADS: usize = 0;
-const DEFAULT_ALLOCATION_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_ALLOCATION_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_PAUSE_TIME_US: u64 = 100;
 const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 1_000;
 const DEFAULT_PARALLEL_THRESHOLD: usize = 1_000_000;

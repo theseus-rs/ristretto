@@ -312,3 +312,37 @@ JVM object instances, primitive arrays, and reference arrays allocate directly i
 - **Loop-backedge safepoint polls**: Every backward branch checks `*safepoint_flag` (1 byte) and branches cold to spill live references into `FastShadowFrame` and call `jit_fast_safepoint_poll`.
 - **Bytecode inlining & intrinsics**: `InlineProvider` inlines small callees (`<= 260` instructions, up to `MAX_INLINE_DEPTH = 2`) and lowers hot intrinsics (`System.nanoTime`, `Long/Integer.numberOfLeadingZeros`, `Math.min/max`, no-op `Object.<init>`) directly into Cranelift IR.
 - **GC-safe async FFI slow paths (`ristretto_vm/src/fast_jit.rs`)**: Slow paths (`run_async_gc_safe`) flush the JIT TLAB and `ShadowFrame` (`jit_tlab_sync_out`), detach the `ExecutionContext` (`gc_ctx.detach_while`) before running `block_in_place` / `block_on` for async VM operations (class loading, monitors, OOM recovery), and re-sync the TLAB on return (`jit_tlab_sync_in`) so blocking slow paths never delay zero-STW GC handshakes.
+
+---
+
+## Parallel Mark/Sweep, G1-TAMS, Selective LOS Re-Zeroing & Fast JIT Optimizations
+
+### Parallel Concurrent Marking & Sweeping (`ristretto_gc/src/collector.rs`)
+
+- **Lock-free parallel marking**: `CycleStage::Marking` dispatches across all GC workers without holding `step_lock` (`active_markers` counter). Each worker claims batches of up to 256 roots into a thread-local DFS stack, traces `ReferenceArray`s 4 elements per iteration with a single `Acquire` fence on non-null quads, and flushes remaining work; the last active marker transitions to `Remark`.
+- **Lock-free parallel sweeping & O(1) bitwise bitmap cleanup**: `CycleStage::Sweeping` claims 32-block batches in parallel (`active_sweepers`). Dead `obj_start_bitmap` entries are cleared in 64 word-wise `starts & marks` stores (`sweep_and_optionally_promote_block_objects`) with zero per-object atomic RMWs.
+- **Smart young block promotion**: A surviving young block promotes to `GEN_OLD` only when `age >= promotion_age` **and** (`dead_objs == 0 || live_lines >= 128`). Sparse young blocks reset `age = 0` and remain in the young generation so their holes continue to be recycled instead of inflating the old generation.
+- **64-bit chunked dirty-card scans (`arena.rs`, `collector.rs`)**: `scan_and_clear_dirty_cards` loads 8 card bytes at a time into a `u64`, skipping clean 4 KiB chunks in a single comparison against `CLEAN_WORD`. For old Arena LOS `ReferenceArray`s, `trace_los_card_for_young` slices directly to the 512 B element subrange covered by each dirty card.
+
+### Post-`RootScan` G1-TAMS & Lock-Free SATB Pre-Filtering
+
+- Immediately after the `RootScan` handshake completes, the collector publishes `tams_cycle_id = cycle_id` (`Release`). Every Immix block, Arena LOS span, and External LOS entry acquired thereafter is stamped with `tams_cycle_id` and treated as implicitly black for the remainder of the cycle.
+- `mark_header_one` and `satb_record_slow` filter out `tams_cycle_id >= cycle_id`, already-marked granules/LOS spans, and `GEN_OLD` objects during Young cycles completely lock-free before touching `satb_buffer` or `mark_queue`. Full `satb_buffer` flushes drain into a stack-allocated `[MarkPtr; 256]` array with zero heap allocation.
+
+### Physical Occupancy Pacing & Selective LOS Re-Zeroing (`arena.rs`, `tlab.rs`)
+
+- **Adaptive threshold & physical block-occupancy pacing**: When left at its 8 MiB default on bounded heaps, `allocation_threshold` scales to `clamp(45% * max_heap_bytes, 256 KiB, 32 MiB)`. Young GC also triggers proactively when physical committed blocks reach 45% of `max_heap_bytes`, and post-Young GC schedules a Full GC if live bytes exceed 55% or committed bytes exceed 70%.
+- **Lock-free JIT LOS fast path**: `ExecutionContext::jit_try_alloc_los_flat` bypasses the `slot.tlab` mutex and TLAB sync when heap headroom exists and `safepoint_flag == 0`.
+- **L3-hot concurrent pre-zeroing & selective card-tracked re-zeroing**: Reclaimed 1-block Arena LOS spans are pre-zeroed outside the `arena.contiguous` lock in 32-block L3-hot chunks and pushed to `free_singles_zeroed`. Dead `GEN_YOUNG` 1-block `ReferenceArray` spans that began fully zeroed with clean cards (`DIRTY_WAS_FULLY_ZEROED`) re-zero only the 16-byte `ObjectHeader` plus dirty 512 B payload cards (scanned 8 cards per `u64` word) — sound because every non-null reference store dirties its card and young-generation cards are never cleared before reclamation.
+
+### Fast JIT Compile-Time Constant Folding & Branchless Card Marks
+
+- `VmInlineProvider` (`ristretto_vm/src/jit.rs`) resolves instance field offsets/volatility (`ResolvedInstanceField`), initialized static field `StaticFieldStorage::raw` pointers (`ResolvedStaticField`), and constant instance allocation sizes at compile time, eliminating `FieldIc`/`StaticIc` loads and branches while preserving JVMS `final`-field write checks.
+- Small constant payloads (`<= 64 B`) unroll inline zeroing into straight-line 8-byte stores, and `obj_start_bitmap` bit indexing lowers to compact shifts.
+- On Unix contiguous arenas (`FlatHeapAbi::arena_always_contiguous`), reference stores into final in-arena classes emit a 2-instruction unconditional branchless card mark (`ushr_imm 9; iadd card_table_bias; store 0`).
+
+---
+
+## Performance Benchmarks
+
+See [benchmarks/gc/PERFORMANCE.md](../benchmarks/gc/PERFORMANCE.md) for measured saturation throughput, scheduled-arrival tail latency (p99.9 / p99.99), peak RSS, zero-STW pause audits, and SVG comparison graphs against all six OpenJDK 25 GC implementations (`Serial`, `Parallel`, `G1`, `ZGC`, `Shenandoah`, `Generational Shenandoah`) as well as `wasm32-wasip2` / Wasmtime cooperative GC measurements.

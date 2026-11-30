@@ -66,6 +66,48 @@ const MAX_INLINE_INSTRUCTIONS: usize = 260;
 pub type InlineCalleeCallback<'a> =
     dyn FnMut(&ClassFile<'_>, &Method, usize, Option<Arc<dyn Any + Send + Sync>>) + 'a;
 
+/// Compile-time resolved instance field metadata supplied by [`InlineProvider`].
+pub struct ResolvedInstanceField {
+    pub byte_offset: u32,
+    pub is_volatile: bool,
+    pub is_final: bool,
+    pub in_arena: bool,
+    pub declaring_class_ptr: usize,
+    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ResolvedInstanceField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedInstanceField")
+            .field("byte_offset", &self.byte_offset)
+            .field("is_volatile", &self.is_volatile)
+            .field("is_final", &self.is_final)
+            .field("in_arena", &self.in_arena)
+            .field("declaring_class_ptr", &self.declaring_class_ptr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compile-time resolved static field cell supplied by [`InlineProvider`] for initialized classes.
+pub struct ResolvedStaticField {
+    pub cell_ptr: usize,
+    pub is_volatile: bool,
+    pub is_final: bool,
+    pub declaring_class_ptr: usize,
+    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ResolvedStaticField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedStaticField")
+            .field("cell_ptr", &self.cell_ptr)
+            .field("is_volatile", &self.is_volatile)
+            .field("is_final", &self.is_final)
+            .field("declaring_class_ptr", &self.declaring_class_ptr)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Callback trait implemented by the VM to supply already-resolved, JVMS-legal inlinable callees
 /// to [`FastCompiler::compile_with_inliner`] without coupling `ristretto_jit` to the classloader.
 pub trait InlineProvider {
@@ -86,6 +128,32 @@ pub trait InlineProvider {
     /// `final` and inherits `java/lang/Object.finalize()`).
     fn is_object_init_noop(&self, _caller_class_ptr: usize) -> bool {
         false
+    }
+
+    /// Resolves a linked, accessible, non-referent instance field at `(caller_class_ptr, cp_index)`
+    /// so `getfield`/`putfield` can fold byte offset and volatility at compile time.
+    fn resolve_instance_field(
+        &self,
+        _caller_class_ptr: usize,
+        _cp_index: u16,
+    ) -> Option<ResolvedInstanceField> {
+        None
+    }
+
+    /// Resolves an accessible static field on an already-initialized class so `getstatic`/
+    /// primitive `putstatic` can fold the pinned cell pointer at compile time.
+    fn resolve_static_field(
+        &self,
+        _caller_class_ptr: usize,
+        _cp_index: u16,
+    ) -> Option<ResolvedStaticField> {
+        None
+    }
+
+    /// Resolves the granule-aligned flat instance size of a linked, concrete, non-`Reference`
+    /// Immix class at `(caller_class_ptr, cp_index)` for straight-line TLAB payload zeroing.
+    fn resolve_alloc_size(&self, _caller_class_ptr: usize, _cp_index: u16) -> Option<u32> {
+        None
     }
 }
 
@@ -837,6 +905,7 @@ impl EmitCtx<'_> {
         new_val: Value,
         bci: usize,
         volatile: bool,
+        slot_in_arena: bool,
     ) -> Result<()> {
         // 1. SATB pre-write check (1-byte Acquire load, predicted-not-taken when marking is inactive).
         let satb_flag =
@@ -880,49 +949,64 @@ impl EmitCtx<'_> {
                 .store(MemFlagsData::trusted(), new_val, slot_addr, 0);
         }
 
-        // 3. Flat card mark guarded by non-null `new_val` and arena bounds (with slow fallback
-        // for Windows/Miri slab blocks and External LOS objects).
-        let card_check = builder.create_block();
-        let after_card = builder.create_block();
-        builder
-            .ins()
-            .brif(new_val, card_check, &[], after_card, &[]);
+        // 3. Flat card mark.
+        //    When `slot_addr` is guaranteed to lie inside the contiguous Unix `mmap` arena
+        //    (e.g. a final non-LOS class), emit an unconditional branchless atomic card mark
+        //    (dirtying a card on a null write is a harmless conservative false positive).
+        if slot_in_arena && self.heap.arena_always_contiguous {
+            let shifted = builder
+                .ins()
+                .ushr_imm_s(slot_addr, i64::from(self.heap.card_shift));
+            let card_addr = builder.ins().iadd(self.card_table_bias, shifted);
+            let dirty = builder
+                .ins()
+                .iconst(types::I8, i64::from(self.heap.card_dirty));
+            // Atomic store orders the prior reference write before card publication on weak
+            // architectures (AArch64 `stlrb`) and against concurrent card clearing.
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
+        } else {
+            let card_check = builder.create_block();
+            let after_card = builder.create_block();
+            builder
+                .ins()
+                .brif(new_val, card_check, &[], after_card, &[]);
 
-        builder.switch_to_block(card_check);
-        let rel = builder.ins().isub(slot_addr, self.arena_base);
-        let in_arena = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, rel, self.arena_len);
-        let mark_block = builder.create_block();
-        let card_slow_block = builder.create_block();
-        builder.set_cold_block(card_slow_block);
-        builder
-            .ins()
-            .brif(in_arena, mark_block, &[], card_slow_block, &[]);
+            builder.switch_to_block(card_check);
+            let rel = builder.ins().isub(slot_addr, self.arena_base);
+            let in_arena = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, rel, self.arena_len);
+            let mark_block = builder.create_block();
+            let card_slow_block = builder.create_block();
+            builder.set_cold_block(card_slow_block);
+            builder
+                .ins()
+                .brif(in_arena, mark_block, &[], card_slow_block, &[]);
 
-        builder.switch_to_block(mark_block);
-        let shifted = builder
-            .ins()
-            .ushr_imm_s(slot_addr, i64::from(self.heap.card_shift));
-        let card_addr = builder.ins().iadd(self.card_table_bias, shifted);
-        let dirty = builder
-            .ins()
-            .iconst(types::I8, i64::from(self.heap.card_dirty));
-        // Atomic store orders the prior reference write before card publication on weak
-        // architectures (AArch64 `stlrb`) and against concurrent card clearing.
-        builder
-            .ins()
-            .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
-        builder.ins().jump(after_card, &[]);
+            builder.switch_to_block(mark_block);
+            let shifted = builder
+                .ins()
+                .ushr_imm_s(slot_addr, i64::from(self.heap.card_shift));
+            let card_addr = builder.ins().iadd(self.card_table_bias, shifted);
+            let dirty = builder
+                .ins()
+                .iconst(types::I8, i64::from(self.heap.card_dirty));
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
+            builder.ins().jump(after_card, &[]);
 
-        builder.switch_to_block(card_slow_block);
-        builder.ins().call(
-            self.helpers.card_mark_slow,
-            &[self.ctx_ptr, owner_obj, slot_addr],
-        );
-        builder.ins().jump(after_card, &[]);
+            builder.switch_to_block(card_slow_block);
+            builder.ins().call(
+                self.helpers.card_mark_slow,
+                &[self.ctx_ptr, owner_obj, slot_addr],
+            );
+            builder.ins().jump(after_card, &[]);
 
-        builder.switch_to_block(after_card);
+            builder.switch_to_block(after_card);
+        }
         Ok(())
     }
 
@@ -932,28 +1016,32 @@ impl EmitCtx<'_> {
         &self,
         builder: &mut FunctionBuilder,
         total_size: Value,
+        const_size: Option<usize>,
         type_id: Value,
         aux: Value,
         slow_block: Block,
         done_block: Block,
     ) {
+        // When TLAB is empty, `cur == 0 && lim == 0`. Since `16 <= total_size <= 8192`,
+        // `next = cur + total_size` is always `> 0 = lim`, so a single unsigned compare catches
+        // BOTH empty TLAB and overflow without an extra `cur != 0` branch.
         let cur = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
             self.ctx_ptr,
             FastJitContext::TLAB_CURSOR_OFFSET,
         );
-        let have_cur = builder.create_block();
-        builder.ins().brif(cur, have_cur, &[], slow_block, &[]);
-
-        builder.switch_to_block(have_cur);
         let lim = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
             self.ctx_ptr,
             FastJitContext::TLAB_LIMIT_OFFSET,
         );
-        let next = builder.ins().iadd(cur, total_size);
+        let next = if let Some(sz) = const_size {
+            builder.ins().iadd_imm_s(cur, sz as i64)
+        } else {
+            builder.ins().iadd(cur, total_size)
+        };
         let fits = builder
             .ins()
             .icmp(IntCC::UnsignedLessThanOrEqual, next, lim);
@@ -985,53 +1073,71 @@ impl EmitCtx<'_> {
         // Zero inline payload bytes `[cur + header_size .. next)` BEFORE publishing the header
         // and `obj_start_bitmap` bit, matching `Tlab::try_alloc_flat_fast_zeroed` so concurrent
         // card scanners in recyclable blocks can never observe unzeroed payload bytes.
-        let payload_start = builder
-            .ins()
-            .iadd_imm_s(cur, i64::from(self.heap.header_size));
         let zero = builder.ins().iconst(types::I64, 0);
-        let loop32_check = builder.create_block();
-        let loop32_body = builder.create_block();
-        let tail16_check = builder.create_block();
-        let tail16_body = builder.create_block();
+        let hdr_size = usize::try_from(self.heap.header_size).unwrap_or(16);
         let publish_block = builder.create_block();
-        builder.append_block_param(loop32_check, types::I64);
-        builder.append_block_param(tail16_check, types::I64);
-        builder
-            .ins()
-            .jump(loop32_check, &[BlockArg::Value(payload_start)]);
+        if let Some(sz) = const_size
+            && sz >= hdr_size
+            && (sz - hdr_size).is_multiple_of(8)
+            && sz - hdr_size <= 64
+        {
+            // Small compile-time constant payload (`<= 64` bytes): straight-line 8-byte stores.
+            let mut off = hdr_size;
+            while off < sz {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), zero, cur, off as i32);
+                off += 8;
+            }
+            builder.ins().jump(publish_block, &[]);
+        } else {
+            // Dynamic/large inline payload: 32-byte unrolled loop + 16-byte tail.
+            let payload_start = builder
+                .ins()
+                .iadd_imm_s(cur, i64::from(self.heap.header_size));
+            let loop32_check = builder.create_block();
+            let loop32_body = builder.create_block();
+            let tail16_check = builder.create_block();
+            let tail16_body = builder.create_block();
+            builder.append_block_param(loop32_check, types::I64);
+            builder.append_block_param(tail16_check, types::I64);
+            builder
+                .ins()
+                .jump(loop32_check, &[BlockArg::Value(payload_start)]);
 
-        builder.switch_to_block(loop32_check);
-        let ptr = builder.block_params(loop32_check)[0];
-        let ptr32 = builder.ins().iadd_imm_s(ptr, 32);
-        let can32 = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, ptr32, next);
-        builder.ins().brif(
-            can32,
-            loop32_body,
-            &[],
-            tail16_check,
-            &[BlockArg::Value(ptr)],
-        );
+            builder.switch_to_block(loop32_check);
+            let ptr = builder.block_params(loop32_check)[0];
+            let ptr32 = builder.ins().iadd_imm_s(ptr, 32);
+            let can32 = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, ptr32, next);
+            builder.ins().brif(
+                can32,
+                loop32_body,
+                &[],
+                tail16_check,
+                &[BlockArg::Value(ptr)],
+            );
 
-        builder.switch_to_block(loop32_body);
-        builder.ins().store(MemFlagsData::trusted(), zero, ptr, 0);
-        builder.ins().store(MemFlagsData::trusted(), zero, ptr, 8);
-        builder.ins().store(MemFlagsData::trusted(), zero, ptr, 16);
-        builder.ins().store(MemFlagsData::trusted(), zero, ptr, 24);
-        builder.ins().jump(loop32_check, &[BlockArg::Value(ptr32)]);
+            builder.switch_to_block(loop32_body);
+            builder.ins().store(MemFlagsData::trusted(), zero, ptr, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, ptr, 8);
+            builder.ins().store(MemFlagsData::trusted(), zero, ptr, 16);
+            builder.ins().store(MemFlagsData::trusted(), zero, ptr, 24);
+            builder.ins().jump(loop32_check, &[BlockArg::Value(ptr32)]);
 
-        builder.switch_to_block(tail16_check);
-        let tptr = builder.block_params(tail16_check)[0];
-        let has_tail = builder.ins().icmp(IntCC::UnsignedLessThan, tptr, next);
-        builder
-            .ins()
-            .brif(has_tail, tail16_body, &[], publish_block, &[]);
+            builder.switch_to_block(tail16_check);
+            let tptr = builder.block_params(tail16_check)[0];
+            let has_tail = builder.ins().icmp(IntCC::UnsignedLessThan, tptr, next);
+            builder
+                .ins()
+                .brif(has_tail, tail16_body, &[], publish_block, &[]);
 
-        builder.switch_to_block(tail16_body);
-        builder.ins().store(MemFlagsData::trusted(), zero, tptr, 0);
-        builder.ins().store(MemFlagsData::trusted(), zero, tptr, 8);
-        builder.ins().jump(publish_block, &[]);
+            builder.switch_to_block(tail16_body);
+            builder.ins().store(MemFlagsData::trusted(), zero, tptr, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, tptr, 8);
+            builder.ins().jump(publish_block, &[]);
+        }
 
         builder.switch_to_block(publish_block);
         // Initialize 16-byte ObjectHeader: mark_word (0), type_id (8), aux (12).
@@ -1063,18 +1169,20 @@ impl EmitCtx<'_> {
         // Publish valid object start in `BlockHeader::obj_start_bitmap` atomically with
         // release semantics (matching `BlockHeader::set_object_start`), ordering zeroed payload
         // and header initialization before visibility to concurrent card scanners and mutators.
+        // `word_byte_off = ((cur & BLOCK_MASK) >> 10) << 3 = (cur & (BLOCK_MASK & !0x3FF)) >> 7`.
+        // Cranelift `ishl` on I64 masks the shift amount mod 64, so `cur >> 4` yields `granule & 63`.
         let blk = builder
             .ins()
             .band_imm_s(cur, !(self.heap.block_mask as i64));
-        let offset_in_blk = builder.ins().band_imm_s(cur, self.heap.block_mask as i64);
-        let granule = builder.ins().ushr_imm_s(offset_in_blk, 4);
-        let word_idx = builder.ins().ushr_imm_s(granule, 6);
-        let word_byte_off = builder.ins().ishl_imm_s(word_idx, 3);
-        let bitmap_base = builder
+        let word_bits = builder
             .ins()
-            .iadd_imm_s(blk, i64::from(self.heap.obj_start_bitmap_offset));
-        let word_addr = builder.ins().iadd(bitmap_base, word_byte_off);
-        let bit_idx = builder.ins().band_imm_s(granule, 63);
+            .band_imm_s(cur, (self.heap.block_mask & !0x3FF) as i64);
+        let word_byte_off = builder.ins().ushr_imm_s(word_bits, 7);
+        let word_base = builder.ins().iadd(blk, word_byte_off);
+        let word_addr = builder
+            .ins()
+            .iadd_imm_s(word_base, i64::from(self.heap.obj_start_bitmap_offset));
+        let bit_idx = builder.ins().ushr_imm_s(cur, 4);
         let one = builder.ins().iconst(types::I64, 1);
         let bit_mask = builder.ins().ishl(one, bit_idx);
         builder.ins().atomic_rmw(
@@ -2523,6 +2631,7 @@ fn emit_aastore(
         val,
         bci,
         false,
+        false,
     )?;
     builder.ins().jump(done_block, &[]);
 
@@ -2571,15 +2680,25 @@ fn emit_new(
         ic_ptr,
         AllocIc::TYPE_ID_OFFSET,
     );
-    let size32 = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ic_ptr,
-        AllocIc::ALLOC_SIZE_OFFSET,
-    );
-    let size64 = builder.ins().uextend(types::I64, size32);
+    let const_size = emit
+        .inliner
+        .resolve_alloc_size(emit.declaring_class_ptr, cp_idx)
+        .map(|sz| sz as usize);
+    let size64 = if let Some(sz) = const_size {
+        builder.ins().iconst(types::I64, sz as i64)
+    } else {
+        let size32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            AllocIc::ALLOC_SIZE_OFFSET,
+        );
+        builder.ins().uextend(types::I64, size32)
+    };
     let aux_zero = builder.ins().iconst(types::I32, 0);
-    emit.emit_inline_tlab_alloc(builder, size64, type_id, aux_zero, slow_block, done_block);
+    emit.emit_inline_tlab_alloc(
+        builder, size64, const_size, type_id, aux_zero, slow_block, done_block,
+    );
 
     builder.switch_to_block(slow_block);
     emit.shadow.spill(builder, locals, &refs, &[], bci)?;
@@ -2655,7 +2774,9 @@ fn emit_newarray(
         .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
     let total_size = builder.ins().band_imm_s(unaligned, !15_i64);
     let tid = builder.ins().iconst(types::I32, i64::from(type_id_const));
-    emit.emit_inline_tlab_alloc(builder, total_size, tid, count, slow_block, done_block);
+    emit.emit_inline_tlab_alloc(
+        builder, total_size, None, tid, count, slow_block, done_block,
+    );
 
     builder.switch_to_block(slow_block);
     emit.shadow.spill(builder, locals, &refs, &[], bci)?;
@@ -2721,7 +2842,9 @@ fn emit_anewarray(
         ic_ptr,
         AllocIc::TYPE_ID_OFFSET,
     );
-    emit.emit_inline_tlab_alloc(builder, total_size, tid, count, slow_block, done_block);
+    emit.emit_inline_tlab_alloc(
+        builder, total_size, None, tid, count, slow_block, done_block,
+    );
 
     builder.switch_to_block(slow_block);
     emit.shadow.spill(builder, locals, &refs, &[], bci)?;
@@ -2793,6 +2916,192 @@ fn emit_multianewarray(
     stack.push_object(builder, obj)
 }
 
+fn emit_plain_field_load(
+    builder: &mut FunctionBuilder,
+    base: Value,
+    offset: i32,
+    field_byte: u8,
+) -> Value {
+    match field_byte {
+        b'Z' | b'B' => {
+            let v = builder
+                .ins()
+                .sload8(types::I32, MemFlagsData::trusted(), base, offset);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'C' => {
+            let v = builder
+                .ins()
+                .uload16(types::I32, MemFlagsData::trusted(), base, offset);
+            builder.ins().uextend(types::I64, v)
+        }
+        b'S' => {
+            let v = builder
+                .ins()
+                .sload16(types::I32, MemFlagsData::trusted(), base, offset);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'I' => {
+            let v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), base, offset);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'F' => {
+            let v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), base, offset);
+            builder.ins().uextend(types::I64, v)
+        }
+        _ => builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), base, offset),
+    }
+}
+
+fn emit_volatile_field_load(builder: &mut FunctionBuilder, addr: Value, field_byte: u8) -> Value {
+    match field_byte {
+        b'Z' | b'B' => {
+            let v = builder
+                .ins()
+                .atomic_load(types::I8, MemFlagsData::trusted(), addr);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'C' => {
+            let v = builder
+                .ins()
+                .atomic_load(types::I16, MemFlagsData::trusted(), addr);
+            builder.ins().uextend(types::I64, v)
+        }
+        b'S' => {
+            let v = builder
+                .ins()
+                .atomic_load(types::I16, MemFlagsData::trusted(), addr);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'I' => {
+            let v = builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), addr);
+            builder.ins().sextend(types::I64, v)
+        }
+        b'F' => {
+            let v = builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), addr);
+            builder.ins().uextend(types::I64, v)
+        }
+        _ => builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), addr),
+    }
+}
+
+fn emit_plain_field_store(
+    builder: &mut FunctionBuilder,
+    base: Value,
+    offset: i32,
+    val: Value,
+    field_byte: u8,
+) {
+    match field_byte {
+        b'Z' => {
+            let b = builder.ins().band_imm_s(val, 1);
+            builder
+                .ins()
+                .istore8(MemFlagsData::trusted(), b, base, offset);
+        }
+        b'B' => {
+            builder
+                .ins()
+                .istore8(MemFlagsData::trusted(), val, base, offset);
+        }
+        b'C' | b'S' => {
+            builder
+                .ins()
+                .istore16(MemFlagsData::trusted(), val, base, offset);
+        }
+        _ => {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val, base, offset);
+        }
+    }
+}
+
+fn emit_volatile_field_store(
+    builder: &mut FunctionBuilder,
+    addr: Value,
+    val: Value,
+    field_byte: u8,
+) {
+    match field_byte {
+        b'Z' => {
+            let b = builder.ins().band_imm_s(val, 1);
+            let b8 = builder.ins().ireduce(types::I8, b);
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), b8, addr);
+        }
+        b'B' => {
+            let b8 = builder.ins().ireduce(types::I8, val);
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), b8, addr);
+        }
+        b'C' | b'S' => {
+            let s16 = builder.ins().ireduce(types::I16, val);
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), s16, addr);
+        }
+        b'F' => {
+            let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), val);
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), bits, addr);
+        }
+        b'D' => {
+            let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), val);
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), bits, addr);
+        }
+        _ => {
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), val, addr);
+        }
+    }
+}
+
+fn emit_normalize_static_primitive(
+    builder: &mut FunctionBuilder,
+    field_byte: u8,
+    kind: FieldKind,
+    val: Value,
+) -> Value {
+    match field_byte {
+        b'Z' => {
+            let b = builder.ins().band_imm_s(val, 1);
+            builder.ins().sextend(types::I64, b)
+        }
+        b'B' => {
+            let b = builder.ins().ireduce(types::I8, val);
+            builder.ins().sextend(types::I64, b)
+        }
+        b'C' => {
+            let c = builder.ins().band_imm_s(val, 0xFFFF);
+            builder.ins().uextend(types::I64, c)
+        }
+        b'S' => {
+            let s = builder.ins().ireduce(types::I16, val);
+            builder.ins().sextend(types::I64, s)
+        }
+        _ => kind.bits(builder, val),
+    }
+}
+
 fn emit_getfield(
     emit: &mut EmitCtx<'_>,
     builder: &mut FunctionBuilder,
@@ -2806,6 +3115,27 @@ fn emit_getfield(
     let field_byte = descriptor.as_bytes().first().copied().unwrap_or(b'I');
     let obj = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
+
+    // Compile-time constant field folding (eliminates FieldIc loads, branches, and slow path).
+    if let Some(resolved) = emit
+        .inliner
+        .resolve_instance_field(emit.declaring_class_ptr, cp_idx)
+    {
+        if let Some(owner) = resolved.owner {
+            emit.ic_table.retain_owner(owner);
+        }
+        emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+        let bits = if resolved.is_volatile {
+            let addr = builder
+                .ins()
+                .iadd_imm_s(obj, i64::from(resolved.byte_offset));
+            emit_volatile_field_load(builder, addr, field_byte)
+        } else {
+            emit_plain_field_load(builder, obj, resolved.byte_offset as i32, field_byte)
+        };
+        return push_field_bits(builder, stack, kind, bits);
+    }
+
     let ic_ptr = emit.next_field_ic(builder)?;
 
     let state = builder
@@ -2845,81 +3175,13 @@ fn emit_getfield(
         .brif(is_vol, vol_load_block, &[], plain_load_block, &[]);
 
     builder.switch_to_block(plain_load_block);
-    let plain_bits = match field_byte {
-        b'Z' | b'B' => {
-            let v = builder
-                .ins()
-                .sload8(types::I32, MemFlagsData::trusted(), addr, 0);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'C' => {
-            let v = builder
-                .ins()
-                .uload16(types::I32, MemFlagsData::trusted(), addr, 0);
-            builder.ins().uextend(types::I64, v)
-        }
-        b'S' => {
-            let v = builder
-                .ins()
-                .sload16(types::I32, MemFlagsData::trusted(), addr, 0);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'I' => {
-            let v = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), addr, 0);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'F' => {
-            let v = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), addr, 0);
-            builder.ins().uextend(types::I64, v)
-        }
-        _ => builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), addr, 0),
-    };
+    let plain_bits = emit_plain_field_load(builder, addr, 0, field_byte);
     builder
         .ins()
         .jump(done_block, &[BlockArg::Value(plain_bits)]);
 
     builder.switch_to_block(vol_load_block);
-    let vol_bits = match field_byte {
-        b'Z' | b'B' => {
-            let v = builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), addr);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'C' => {
-            let v = builder
-                .ins()
-                .atomic_load(types::I16, MemFlagsData::trusted(), addr);
-            builder.ins().uextend(types::I64, v)
-        }
-        b'S' => {
-            let v = builder
-                .ins()
-                .atomic_load(types::I16, MemFlagsData::trusted(), addr);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'I' => {
-            let v = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), addr);
-            builder.ins().sextend(types::I64, v)
-        }
-        b'F' => {
-            let v = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), addr);
-            builder.ins().uextend(types::I64, v)
-        }
-        _ => builder
-            .ins()
-            .atomic_load(types::I64, MemFlagsData::trusted(), addr),
-    };
+    let vol_bits = emit_volatile_field_load(builder, addr, field_byte);
     builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
 
     builder.switch_to_block(slow_block);
@@ -2963,6 +3225,53 @@ fn emit_putfield(
     let val = pop_field_value(builder, stack, kind)?;
     let obj = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
+
+    // Compile-time constant field folding (preserves JVMS final-field write checks).
+    if let Some(resolved) = emit
+        .inliner
+        .resolve_instance_field(emit.declaring_class_ptr, cp_idx)
+        && (!resolved.is_final
+            || (emit.method_kind_flags == (1 << 30)
+                && emit.declaring_class_ptr == resolved.declaring_class_ptr))
+    {
+        if let Some(owner) = resolved.owner {
+            emit.ic_table.retain_owner(owner);
+        }
+        let extra_for_npe: &[Value] = if matches!(kind, FieldKind::Object) {
+            &[val]
+        } else {
+            &[]
+        };
+        let mut npe_refs = refs.clone();
+        npe_refs.extend_from_slice(extra_for_npe);
+        emit.emit_null_check(builder, locals, &npe_refs, obj, bci)?;
+        if matches!(kind, FieldKind::Object) {
+            let addr = builder
+                .ins()
+                .iadd_imm_s(obj, i64::from(resolved.byte_offset));
+            emit.emit_ref_store_with_barrier(
+                builder,
+                locals,
+                &refs,
+                &[obj, val],
+                obj,
+                addr,
+                val,
+                bci,
+                resolved.is_volatile,
+                resolved.in_arena,
+            )?;
+        } else if resolved.is_volatile {
+            let addr = builder
+                .ins()
+                .iadd_imm_s(obj, i64::from(resolved.byte_offset));
+            emit_volatile_field_store(builder, addr, val, field_byte);
+        } else {
+            emit_plain_field_store(builder, obj, resolved.byte_offset as i32, val, field_byte);
+        }
+        return Ok(());
+    }
+
     let ic_ptr = emit.next_field_ic(builder)?;
 
     let state = builder
@@ -3017,6 +3326,7 @@ fn emit_putfield(
             val,
             bci,
             false,
+            false,
         )?;
         builder.ins().jump(done_block, &[]);
 
@@ -3031,6 +3341,7 @@ fn emit_putfield(
             val,
             bci,
             true,
+            false,
         )?;
         builder.ins().jump(done_block, &[]);
     } else {
@@ -3041,64 +3352,11 @@ fn emit_putfield(
             .brif(is_vol, vol_store_block, &[], plain_store_block, &[]);
 
         builder.switch_to_block(plain_store_block);
-        match field_byte {
-            b'Z' => {
-                let b = builder.ins().band_imm_s(val, 1);
-                builder.ins().istore8(MemFlagsData::trusted(), b, addr, 0);
-            }
-            b'B' => {
-                builder.ins().istore8(MemFlagsData::trusted(), val, addr, 0);
-            }
-            b'C' | b'S' => {
-                builder
-                    .ins()
-                    .istore16(MemFlagsData::trusted(), val, addr, 0);
-            }
-            _ => {
-                builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
-            }
-        }
+        emit_plain_field_store(builder, addr, 0, val, field_byte);
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(vol_store_block);
-        match field_byte {
-            b'Z' => {
-                let b = builder.ins().band_imm_s(val, 1);
-                let b8 = builder.ins().ireduce(types::I8, b);
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), b8, addr);
-            }
-            b'B' => {
-                let b8 = builder.ins().ireduce(types::I8, val);
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), b8, addr);
-            }
-            b'C' | b'S' => {
-                let s16 = builder.ins().ireduce(types::I16, val);
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), s16, addr);
-            }
-            b'F' => {
-                let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), val);
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), bits, addr);
-            }
-            b'D' => {
-                let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), val);
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), bits, addr);
-            }
-            _ => {
-                builder
-                    .ins()
-                    .atomic_store(MemFlagsData::trusted(), val, addr);
-            }
-        }
+        emit_volatile_field_store(builder, addr, val, field_byte);
         builder.ins().jump(done_block, &[]);
     }
 
@@ -3145,6 +3403,27 @@ fn emit_getstatic(
     let descriptor = resolve_field_descriptor(emit.constant_pool, cp_idx)?;
     let kind = FieldKind::from_descriptor(descriptor)?;
     let refs = stack_live_refs(stack);
+
+    if let Some(resolved) = emit
+        .inliner
+        .resolve_static_field(emit.declaring_class_ptr, cp_idx)
+    {
+        if let Some(owner) = resolved.owner {
+            emit.ic_table.retain_owner(owner);
+        }
+        let cell_ptr = builder.ins().iconst(types::I64, resolved.cell_ptr as i64);
+        let bits = if resolved.is_volatile {
+            builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr)
+        } else {
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), cell_ptr, 0)
+        };
+        return push_field_bits(builder, stack, kind, bits);
+    }
+
     let ic_ptr = emit.next_static_ic(builder)?;
 
     let state = builder
@@ -3228,6 +3507,32 @@ fn emit_putstatic(
     let field_byte = descriptor.as_bytes().first().copied().unwrap_or(b'I');
     let val = pop_field_value(builder, stack, kind)?;
     let refs = stack_live_refs(stack);
+
+    if !matches!(kind, FieldKind::Object)
+        && let Some(resolved) = emit
+            .inliner
+            .resolve_static_field(emit.declaring_class_ptr, cp_idx)
+        && (!resolved.is_final
+            || (emit.method_kind_flags == (1 << 29)
+                && emit.declaring_class_ptr == resolved.declaring_class_ptr))
+    {
+        if let Some(owner) = resolved.owner {
+            emit.ic_table.retain_owner(owner);
+        }
+        let normalized = emit_normalize_static_primitive(builder, field_byte, kind, val);
+        let cell_ptr = builder.ins().iconst(types::I64, resolved.cell_ptr as i64);
+        if resolved.is_volatile {
+            builder
+                .ins()
+                .atomic_store(MemFlagsData::trusted(), normalized, cell_ptr);
+        } else {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), normalized, cell_ptr, 0);
+        }
+        return Ok(());
+    }
+
     let ic_ptr = emit.next_static_ic(builder)?;
 
     if matches!(kind, FieldKind::Object) {
@@ -3266,25 +3571,7 @@ fn emit_putstatic(
     builder.ins().brif(ready, fast_block, &[], slow_block, &[]);
 
     builder.switch_to_block(fast_block);
-    let normalized = match field_byte {
-        b'Z' => {
-            let b = builder.ins().band_imm_s(val, 1);
-            builder.ins().sextend(types::I64, b)
-        }
-        b'B' => {
-            let b = builder.ins().ireduce(types::I8, val);
-            builder.ins().sextend(types::I64, b)
-        }
-        b'C' => {
-            let c = builder.ins().band_imm_s(val, 0xFFFF);
-            builder.ins().uextend(types::I64, c)
-        }
-        b'S' => {
-            let s = builder.ins().ireduce(types::I16, val);
-            builder.ins().sextend(types::I64, s)
-        }
-        _ => kind.bits(builder, val),
-    };
+    let normalized = emit_normalize_static_primitive(builder, field_byte, kind, val);
     let cell_ptr = builder.ins().load(
         types::I64,
         MemFlagsData::trusted(),

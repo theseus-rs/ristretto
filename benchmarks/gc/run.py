@@ -23,7 +23,21 @@ from pauses import observation as pause_observation, validate_trace, workload_di
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+HOTSPOT_COLLECTORS = {
+    "serial": ["-XX:+UseSerialGC"],
+    "parallel": ["-XX:+UseParallelGC"],
+    "g1": ["-XX:+UseG1GC"],
+    "zgc": ["-XX:+UseZGC"],
+    "shenandoah": ["-XX:+UseShenandoahGC"],
+    "shenandoah-gen": ["-XX:+UseShenandoahGC", "-XX:ShenandoahGCMode=generational"],
+}
 RUNTIMES = ["ristretto-baseline", "ristretto-candidate", "g1", "zgc", "g1-int", "zgc-int", "wasm-baseline", "wasm-candidate", "ristretto-baseline-jit", "ristretto-candidate-jit"]
+RUNTIMES += [
+    "serial", "serial-int",
+    "parallel", "parallel-int",
+    "shenandoah", "shenandoah-int",
+    "shenandoah-gen", "shenandoah-gen-int",
+]
 RUNTIMES += [
     "ristretto-baseline-before", "ristretto-candidate-before",
     "ristretto-baseline-jit-before", "ristretto-candidate-jit-before",
@@ -77,8 +91,10 @@ def command_for(runtime, options, classes, run_dir, binary, wasm, binary_before=
         return [str(options.wasmtime), "run", "-W", "max-wasm-stack=8388608", "-S", "http",
                 "--dir", f"{options.jdk}::/jdk", "--dir", f"{classes}::/classes",
                 str(wasm), "/jdk", "/classes", str(options.heap_mib), "0", runtime.removeprefix("wasm-"), *workload]
-    collector = "-XX:+UseZGC" if runtime.startswith("zgc") else "-XX:+UseG1GC"
-    return [str(options.jdk / "bin/java"), collector,
+    base_runtime = runtime.removesuffix("-int")
+    if base_runtime not in HOTSPOT_COLLECTORS:
+        raise ValueError(f"unknown runtime: {runtime}")
+    return [str(options.jdk / "bin/java"), *HOTSPOT_COLLECTORS[base_runtime],
             f"-Xms{options.heap_mib}m", f"-Xmx{options.heap_mib}m",
             f"-XX:ActiveProcessorCount={len(options.cpus)}",
             f"-Xlog:gc*,safepoint:file={run_dir / 'gc.log'}:uptime,level,tags",
