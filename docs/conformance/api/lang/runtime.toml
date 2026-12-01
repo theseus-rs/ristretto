@@ -80,10 +80,6 @@ spec = ["lang"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "System.arraycopy handles overlapping regions safely and throws ArrayStoreException on incompatible elements."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "System.arraycopy does not preserve copied prefix before throwing ArrayStoreException"
 
 [[case]]
 id = "API.LANG.MODULE_LAYER"

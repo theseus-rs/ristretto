@@ -151,6 +151,12 @@ pub enum JavaError {
     /// - [IndexOutOfBoundsException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/IndexOutOfBoundsException.html)
     #[error("Index: {index}, Size {size}")]
     IndexOutOfBoundsException { index: i32, size: i32 },
+    /// `InstantiationError`
+    ///
+    /// # References
+    /// - [InstantiationError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/InstantiationError.html)
+    #[error("{0}")]
+    InstantiationError(String),
     /// `InterruptedException`
     ///
     /// Thrown when a thread is waiting, sleeping, or otherwise occupied, and the thread is
@@ -309,6 +315,7 @@ impl JavaError {
             JavaError::LinkageError(_) => "java.lang.LinkageError",
             JavaError::IncompatibleClassChangeError(_) => "java.lang.IncompatibleClassChangeError",
             JavaError::IndexOutOfBoundsException { .. } => "java.lang.IndexOutOfBoundsException",
+            JavaError::InstantiationError(_) => "java.lang.InstantiationError",
             JavaError::InterruptedException(_) => "java.lang.InterruptedException",
             JavaError::InterruptedIoException(_) => "java.io.InterruptedIOException",
             JavaError::IoException(_) => "java.io.IOException",

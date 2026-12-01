@@ -612,7 +612,7 @@ mod tests {
         parameters.push(file_object);
         let value = list(thread, parameters).await?.expect("paths");
         let (class, values) = value.as_class_vec_ref()?;
-        assert_eq!(class.name(), "java/lang/String");
+        assert_eq!(class.name(), "[Ljava/lang/String;");
         assert!(!values.is_empty());
         Ok(())
     }
@@ -629,7 +629,7 @@ mod tests {
         let value = list_0(thread, parameters).await?.expect("paths");
         let class_name = value.as_reference()?.class_name()?;
         let elements: Vec<Value> = value.try_into()?;
-        assert_eq!(class_name, "java/lang/String");
+        assert_eq!(class_name, "[Ljava/lang/String;");
         assert_ne!(elements, [] as [Value; 0]);
         Ok(())
     }

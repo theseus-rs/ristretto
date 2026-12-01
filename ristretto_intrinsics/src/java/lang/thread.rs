@@ -35,6 +35,16 @@ bitflags! {
     }
 }
 
+/// Clear the Java-side `interrupted` field on a `java.lang.Thread` object (Java 14+).
+///
+/// Older JDKs track interrupt state purely in native code via `isInterrupted(Z)Z`, so a missing
+/// field is ignored.
+pub(crate) fn clear_thread_interrupted_flag(thread_object: &Value) {
+    if let Ok(mut obj) = thread_object.as_object_mut() {
+        let _ = obj.set_value("interrupted", Value::from(false));
+    }
+}
+
 /// Set the thread status in the thread object, handling both old and new (Java 19+) layouts.
 ///
 /// # Errors
@@ -452,6 +462,8 @@ pub async fn sleep<T: Thread + 'static>(
         let interrupted = thread.sleep(duration).await;
         let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
         if interrupted {
+            let _ = thread.is_interrupted(true);
+            clear_thread_interrupted_flag(&thread_object);
             return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
         }
     }
@@ -464,7 +476,8 @@ pub async fn sleep_0<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    sleep(thread, parameters).await
+    // Java 21's Thread.sleep(long) converts milliseconds to nanoseconds before calling sleep0(long).
+    sleep_nanos_0(thread, parameters).await
 }
 
 #[intrinsic_method("java/lang/Thread.sleepNanos0(J)V", GreaterThanOrEqual(JAVA_25))]
@@ -491,6 +504,8 @@ pub async fn sleep_nanos_0<T: Thread + 'static>(
         let interrupted = thread.sleep(duration).await;
         let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
         if interrupted {
+            let _ = thread.is_interrupted(true);
+            clear_thread_interrupted_flag(&thread_object);
             return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
         }
     }
@@ -1024,12 +1039,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_interrupted_sleep_clears_native_and_java_flags() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let thread_object = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        thread.set_java_object(thread_object.clone()).await;
+        thread_object
+            .as_object_mut()?
+            .set_value("interrupted", Value::from(true))?;
+        thread.interrupt();
+        let result = sleep(thread.clone(), Parameters::new(vec![Value::Long(1)])).await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                JavaError::InterruptedException(_)
+            ))
+        ));
+        assert!(!thread.is_interrupted(false));
+        assert!(
+            !thread_object
+                .as_object_ref()?
+                .value("interrupted")?
+                .as_bool()?
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_sleep_0() -> Result<()> {
         let (_vm, thread) = crate::test::java21_thread().await?;
-        let millis = Value::Long(250);
+        let nanos = Value::Long(250_000_000);
         let start = std::time::Instant::now();
-        let result = sleep_0(thread, Parameters::new(vec![millis])).await?;
+        let result = sleep_0(thread, Parameters::new(vec![nanos])).await?;
         let elapsed = start.elapsed();
         assert_eq!(result, None);
         assert!(elapsed.as_millis() > 200);

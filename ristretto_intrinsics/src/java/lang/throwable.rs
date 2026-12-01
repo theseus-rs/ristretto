@@ -8,7 +8,12 @@ use ristretto_types::{Frame, Thread};
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
+/// Maximum number of stack frames recorded per `Throwable` (matches `HotSpot`'s default
+/// `-XX:MaxJavaStackTraceDepth=1024`).
+const MAX_STACK_TRACE_DEPTH: usize = 1024;
+
 #[intrinsic_method("java/lang/Throwable.fillInStackTrace(I)Ljava/lang/Throwable;", Any)]
+#[expect(clippy::too_many_lines)]
 pub async fn fill_in_stack_trace<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -16,42 +21,53 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
     let _dummy = usize::try_from(parameters.pop_int()?)?;
     let throwable = parameters.pop()?;
     let vm = thread.vm()?;
-    let stack_element_class = thread.class("java/lang/StackTraceElement").await?;
-    let mut stack_elements = Vec::new();
-    for frame in thread.frames().await?.iter().rev() {
-        let class = frame.class();
-        let class_name = class.name();
-        if class_name == "java/lang/Throwable" {
-            continue;
+    let frames = thread.frames().await?;
+    let is_java_11_plus = vm.java_major_version() >= JAVA_11.java();
+
+    let stack_trace = if is_java_11_plus {
+        None
+    } else {
+        let stack_element_class = thread.class("java/lang/StackTraceElement").await?;
+        let mut stack_elements = Vec::new();
+        for frame in frames.iter().rev() {
+            if stack_elements.len() >= MAX_STACK_TRACE_DEPTH {
+                break;
+            }
+            let class = frame.class();
+            let class_name = class.name();
+            if class_name == "java/lang/Throwable" {
+                continue;
+            }
+            let class_name = thread.intern_string(class_name).await?;
+            let mut stack_element_object = Object::new(stack_element_class.clone())?;
+            stack_element_object.set_value("declaringClass", class_name)?;
+
+            if let Some(source_file) = class.source_file() {
+                let source_file = thread.intern_string(source_file).await?;
+                stack_element_object.set_value("fileName", source_file)?;
+            }
+
+            let method = frame.method();
+            let method_name = thread.intern_string(method.name()).await?;
+            stack_element_object.set_value("methodName", method_name)?;
+
+            let program_counter = frame.program_counter();
+            let line_number = method.line_number(program_counter);
+            stack_element_object
+                .set_value("lineNumber", Value::Int(i32::try_from(line_number)?))?;
+
+            stack_elements.push(Value::new_object(
+                vm.garbage_collector(),
+                Reference::Object(stack_element_object),
+            ));
         }
-        let class_name = class_name.to_object(&thread).await?;
-        let mut stack_element_object = Object::new(stack_element_class.clone())?;
-        stack_element_object.set_value("declaringClass", class_name)?;
 
-        if let Some(source_file) = class.source_file() {
-            let source_file = source_file.to_object(&thread).await?;
-            stack_element_object.set_value("fileName", source_file)?;
-        }
-
-        let method = frame.method();
-        let method_name = method.name().to_object(&thread).await?;
-        stack_element_object.set_value("methodName", method_name)?;
-
-        let program_counter = frame.program_counter();
-        let line_number = method.line_number(program_counter);
-        stack_element_object.set_value("lineNumber", Value::Int(i32::try_from(line_number)?))?;
-
-        stack_elements.push(Value::new_object(
-            vm.garbage_collector(),
-            Reference::Object(stack_element_object),
-        ));
-    }
-
-    let stack_element_array_class = thread
-        .class(["[L", stack_element_class.name(), ";"].concat().as_str())
-        .await?;
-    let reference = Reference::try_from((stack_element_array_class, stack_elements))?;
-    let stack_trace = Value::new_object(vm.garbage_collector(), reference);
+        let stack_element_array_class = thread
+            .class(["[L", stack_element_class.name(), ";"].concat().as_str())
+            .await?;
+        let reference = Reference::try_from((stack_element_array_class, stack_elements))?;
+        Some(Value::new_object(vm.garbage_collector(), reference))
+    };
 
     // Create the backtrace
     let _object_class = thread.class("java/lang/Object").await?;
@@ -65,7 +81,10 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
     };
     let mut skipping = true;
 
-    for frame in thread.frames().await?.iter().rev() {
+    for frame in frames.iter().rev() {
+        if backtrace_elements.len() >= MAX_STACK_TRACE_DEPTH {
+            break;
+        }
         let class = frame.class();
         let method = frame.method();
         let method_name_str = method.name();
@@ -86,8 +105,8 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
             skipping = false;
         }
 
-        let method_name = method_name_str.to_object(&thread).await?;
-        let method_descriptor = method.descriptor().to_object(&thread).await?;
+        let method_name = thread.intern_string(method_name_str).await?;
+        let method_descriptor = thread.intern_string(method.descriptor()).await?;
         let program_counter = frame.program_counter();
         let mut program_counter_value = Object::new(integer_class.clone())?;
         program_counter_value.set_value("value", Value::Int(i32::try_from(program_counter)?))?;
@@ -105,18 +124,18 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
         let frame_info_array = Value::new_object(vm.garbage_collector(), reference);
         backtrace_elements.push(frame_info_array);
     }
-    let reference = Reference::try_from((object_array_class, backtrace_elements.clone()))?;
-    let backtrace = Value::new_object(vm.garbage_collector(), reference);
     let backtrace_depth = i32::try_from(backtrace_elements.len())?;
+    let reference = Reference::try_from((object_array_class, backtrace_elements))?;
+    let backtrace = Value::new_object(vm.garbage_collector(), reference);
 
     {
         let mut throwable = throwable.as_object_mut()?;
-        // Store standard stack trace in the public field if possible (standard JDK). Ignoring error
-        // if field doesn't exist to maintain compatibility with varying JDKs
-        let _ = throwable.set_value("stackTrace", stack_trace.clone());
+        if let Some(stack_trace) = stack_trace {
+            let _ = throwable.set_value("stackTrace", stack_trace);
+        }
         throwable.set_value("backtrace", backtrace)?;
 
-        if vm.java_major_version() >= JAVA_11.java() {
+        if is_java_11_plus {
             throwable.set_value("depth", Value::Int(backtrace_depth))?;
         }
     }

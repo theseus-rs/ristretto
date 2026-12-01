@@ -110,6 +110,12 @@ public class Test {
         String[] list = testDir.list();
         System.out.println("testDir list length: " + (list != null ? list.length : 0));
         if (list != null) {
+            // Exercise typed stores regardless of the filesystem's directory entry order.
+            if (list.length > 1) {
+                String first = list[0];
+                list[0] = list[1];
+                list[1] = first;
+            }
             Arrays.sort(list);
             for (String name : list) {
                 System.out.println("  " + name);

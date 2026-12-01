@@ -475,7 +475,7 @@ pub async fn list<T: Thread + 'static>(
         }
     }
 
-    let class = thread.class("java.lang.String").await?;
+    let class = thread.class("[Ljava/lang/String;").await?;
     let reference = Reference::try_from((class, entries))?;
     let paths = Value::new_object(thread.vm()?.garbage_collector(), reference);
     Ok(Some(paths))

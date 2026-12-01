@@ -1416,7 +1416,8 @@ fn run_isolated(
 #[cfg(not(target_family = "wasm"))]
 fn strip_cargo_test_wrapper(raw: &str) -> String {
     // Strip the libtest harness header/footer around `--nocapture` output.
-    let mut lines: Vec<&str> = raw.lines().collect();
+    // Keep the program's line endings intact, including CRLF on Windows.
+    let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
     if let Some(pos) = lines.iter().position(|l| l.starts_with("running 1 test")) {
         lines.drain(..=pos);
     }
@@ -1426,12 +1427,17 @@ fn strip_cargo_test_wrapper(raw: &str) -> String {
     {
         lines.truncate(pos);
     }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
+    lines.concat()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn isolated_output_preserves_program_line_endings() {
+    for output in ["passed\n", "passed\r\n", "first\r\n\r\nlast\n", ""] {
+        let wrapped = format!(
+            "\nrunning 1 test\n{output}test conformance_isolated_worker ... ok\n\ntest result: ok\n"
+        );
+        assert_eq!(strip_cargo_test_wrapper(&wrapped), output);
     }
 }
 

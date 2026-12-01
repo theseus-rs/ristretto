@@ -125,10 +125,6 @@ spec = ["s5_3_4"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A conflicting descriptor type causes a LinkageError and the earlier compatible lookup remains usable."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto bytecode invokestatic loader constraint enforcement pending"
 
 [[case]]
 id = "JVMS.5.3.5"
@@ -321,10 +317,6 @@ expect = "An ordinary exception thrown by the bootstrap is wrapped in BootstrapM
 [[case.override]]
 when = { java = "8" }
 expect = "On Java 8, CallSite.makeSite wraps Error subclasses thrown by bootstrap methods in BootstrapMethodError."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Ristretto propagates Error directly from invokedynamic bootstrap even on Java 8"
 
 [[case]]
 id = "JVMS.5.4.3.6.ARGUMENTS"
@@ -440,10 +432,6 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 15
 expect = "A second thread requesting initialization waits for the initializing thread and observes its completed state."
-[[case.xfail]]
-java = ["21"]
-engine = ["all"]
-reason = "Java 21 contended class initialization wait hangs in Ristretto"
 
 [[case]]
 id = "JVMS.5.5.WRAP"
@@ -504,7 +492,3 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 15
 expect = "A requested orderly exit waits for the shutdown hooks it started to terminate before VM termination."
-[[case.xfail]]
-java = ["21"]
-engine = ["all"]
-reason = "Java 21 System.exit shutdown hook completion hangs in Ristretto"

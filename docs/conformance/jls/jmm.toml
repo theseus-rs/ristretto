@@ -62,10 +62,6 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 10
 expect = "Object.wait() releases the monitor until another thread invokes notify(), then reacquires the monitor."
-[[case.xfail]]
-java = ["21"]
-engine = ["all"]
-reason = "Java 21 Object.wait/notify monitor synchronization hangs in Ristretto"
 
 [[case]]
 id = "JLS.17.2.WAIT_NOTIFY_ALL"
@@ -92,10 +88,6 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 15
 expect = "Interrupting a thread blocked in Object.wait() throws InterruptedException and clears interrupt status."
-[[case.xfail]]
-java = ["17", "21", "25"]
-engine = ["all"]
-reason = "Interrupting a thread in Object.wait() does not clear/deliver InterruptedException cleanly on Java 17/21/25"
 
 [[case]]
 id = "JLS.17.2.ILLEGAL_MONITOR_STATE"

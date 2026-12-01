@@ -41,7 +41,7 @@ use crate::java_object::JavaObject;
 use crate::method_ref_cache::{InvokeKind, MethodRefError, MethodRefErrorKind, ResolvedMethodRef};
 use crate::module_system::{ALL_UNNAMED, AccessCheckResult, ModuleSystem};
 use crate::thread::Thread;
-use ristretto_classfile::{ClassAccessFlags, Constant, JavaStr, MethodAccessFlags};
+use ristretto_classfile::{ClassAccessFlags, Constant, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, ResolvedMethod};
 use ristretto_types::Assignable;
 use std::sync::Arc;
@@ -139,6 +139,10 @@ pub async fn resolve_method_ref(
 
     // Validate method properties for the invoke kind
     validate_method_for_invoke(&method, &method_name, &method_descriptor, invoke_kind)?;
+
+    // Enforce JVMS §5.4.3.3 / §5.3.4 loading constraints between caller and declaring loaders
+    // for all reference types in the method descriptor.
+    enforce_method_loading_constraints(caller_class, &resolved_class, &method)?;
 
     // Cache the successful resolution
     // For polymorphic methods, we must use the call site descriptor from the constant pool, not the
@@ -245,6 +249,32 @@ fn validate_class_kind(
         }
     }
 
+    Ok(())
+}
+
+/// Enforces JVMS §5.3.4 / §5.4.3.3 loading constraints between `caller` and `declaring`
+/// class loaders for every reference type appearing in `method`'s descriptor.
+fn enforce_method_loading_constraints(
+    caller: &Arc<Class>,
+    declaring: &Arc<Class>,
+    method: &Method,
+) -> Result<()> {
+    let (Some(source), Some(target)) = (caller.class_loader()?, declaring.class_loader()?) else {
+        return Ok(());
+    };
+    if Arc::ptr_eq(&source, &target) {
+        return Ok(());
+    }
+    let types = method.parameters().iter().chain(method.return_type());
+    for ty in types {
+        let mut component = ty;
+        while let FieldType::Array(inner) = component {
+            component = inner;
+        }
+        if let FieldType::Object(name) = component {
+            source.constrain(&target, name)?;
+        }
+    }
     Ok(())
 }
 
@@ -606,8 +636,7 @@ fn create_synthetic_intrinsic_method(
 
     // Parse the method descriptor
     let method_descriptor = JavaStr::cow_from_str(method_descriptor);
-    let (parameters, return_type) =
-        ristretto_classfile::FieldType::parse_method_descriptor(&method_descriptor)?;
+    let (parameters, return_type) = FieldType::parse_method_descriptor(&method_descriptor)?;
 
     // Create the method directly
     let method = Method::new_synthetic(

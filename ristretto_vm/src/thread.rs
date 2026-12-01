@@ -37,9 +37,13 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{Level, debug, event_enabled};
 
 #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
-// Leave room for another interpreter transition without rejecting legitimate bootstrap work on
-// Tokio's smaller worker-thread stacks.
-const NATIVE_STACK_RED_ZONE: usize = 128 * 1024;
+// Leave headroom for Java StackOverflowError construction and unwinding before hitting the
+// Rust native stack guard page.
+const NATIVE_STACK_RED_ZONE: usize = 512 * 1024;
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+// Tighter native stack red zone allowed while constructing/unwinding a StackOverflowError.
+const NATIVE_STACK_RESERVE_RED_ZONE: usize = 128 * 1024;
 
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
@@ -337,6 +341,13 @@ struct MonitorGuard {
 impl MonitorGuard {
     fn new(monitor: Option<Arc<ristretto_types::monitor::Monitor>>, thread_id: u64) -> Self {
         Self { monitor, thread_id }
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if let Some(monitor) = self.monitor.take() {
+            monitor.release(self.thread_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -1895,6 +1906,22 @@ impl Thread {
         }
     }
 
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+    fn check_native_stack(&self, class: &Class, method: &Method) -> Result<()> {
+        let red_zone = if self.stack.read().overflow_reserve_depth > 0 {
+            NATIVE_STACK_RESERVE_RED_ZONE
+        } else {
+            NATIVE_STACK_RED_ZONE
+        };
+        if stacker::remaining_stack().is_some_and(|remaining| remaining < red_zone) {
+            return Err(StackOverflowError(
+                [class.name(), ".", method.name(), method.descriptor()].concat(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Add a new frame to the thread and invoke the method. To invoke a method on an object
     /// reference, the object reference must be the first parameter in the parameters vector.
     ///
@@ -1907,6 +1934,8 @@ impl Thread {
         method: &Arc<Method>,
         parameters: &[impl RustValue],
     ) -> Result<Option<Value>> {
+        #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+        self.check_native_stack(class, method)?;
         let parameters = process_values(self, parameters).await?;
         let base_depth = self.stack.read().entries.len();
         let _boundary = ExecutionBoundary {
@@ -1956,6 +1985,7 @@ impl Thread {
         vm.native_memory().begin_scoped_access(sessions)
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn dispatch_method(
         &self,
         call: MethodCall,
@@ -1978,7 +2008,7 @@ impl Thread {
         let sync_monitor = self
             .acquire_sync_monitor(&class, &method, arguments)
             .await?;
-        let monitor_guard = MonitorGuard::new(sync_monitor, self.id);
+        let mut monitor_guard = MonitorGuard::new(sync_monitor, self.id);
 
         let method_registry = vm.method_registry();
         let rust_method = match intrinsic {
@@ -2017,7 +2047,11 @@ impl Thread {
                 IntrinsicMethod::Sync(function) => function(thread, parameters),
                 IntrinsicMethod::Async(function) => function(thread, parameters).await,
             };
-            drop(monitor_guard);
+            let monitor_result = monitor_guard.release();
+            let result = match monitor_result {
+                Ok(()) => result,
+                Err(error) => Err(error),
+            };
             Self::debug_result(&class, &method, &result);
             return result.map(DispatchResult::Completed);
         } else if let Some(jit_method) = jit_method {
@@ -2038,13 +2072,17 @@ impl Thread {
                 &thread,
                 &class,
             );
-            self.pop_frame()?;
+            let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
             if let CallParameters::Stack(count) = parameters {
                 let caller = caller.ok_or_else(|| {
                     InternalError("Missing caller for stack arguments".to_owned())
                 })?;
                 drop(caller.stack.drain_values(count)?);
             }
+            let result = match monitor_result {
+                Ok(()) => result,
+                Err(error) => Err(error),
+            };
             Self::debug_result(&class, &method, &result);
             return result.map(DispatchResult::Completed);
         } else if method.is_native() {
@@ -2084,21 +2122,27 @@ impl Thread {
     }
 
     fn pop_frame(&self) -> Result<bool> {
+        let (has_return_type, _) = self.pop_frame_releasing_monitor()?;
+        Ok(has_return_type)
+    }
+
+    fn pop_frame_releasing_monitor(&self) -> Result<(bool, Result<()>)> {
         let mut stack = self.stack.write();
         let StackEntry {
             frame,
             state,
             has_return_type,
-            monitor,
+            mut monitor,
             ..
         } = stack
             .pop()
             .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
         stack.recycle(frame, state);
         drop(stack);
-        // Monitor release may wake another Java thread; do it outside the stack lock.
-        drop(monitor);
-        Ok(has_return_type)
+        // Monitor release may wake another Java thread or raise IllegalMonitorStateException;
+        // do it outside the stack lock.
+        let monitor_result = monitor.release();
+        Ok((has_return_type, monitor_result))
     }
 
     /// Execute ordinary calls and returns within one bounded synchronous stack borrow.
@@ -2177,7 +2221,7 @@ impl Thread {
                 }
                 Ok(InterpreterExit::Boundary(boundary)) => boundary,
                 Err(error) => {
-                    self.propagate_error(base_depth, error, true).await?;
+                    Box::pin(self.propagate_error(base_depth, error, true)).await?;
                     continue;
                 }
             };
@@ -2218,7 +2262,11 @@ impl Thread {
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => {
-                    let has_return_type = self.pop_frame()?;
+                    let (has_return_type, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    if let Err(error) = monitor_result {
+                        Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                        continue;
+                    }
                     if self.stack.read().entries.len() == base_depth {
                         return Ok(value);
                     }
@@ -2229,12 +2277,11 @@ impl Thread {
                             .complete_call(&mut caller.state, value, has_return_type);
                     drop(caller);
                     if let Err(error) = result {
-                        self.propagate_error(base_depth, error, false).await?;
+                        Box::pin(self.propagate_error(base_depth, error, false)).await?;
                     }
                 }
                 Err((error, skip_current)) => {
-                    self.propagate_error(base_depth, error, skip_current)
-                        .await?;
+                    Box::pin(self.propagate_error(base_depth, error, skip_current)).await?;
                 }
             }
         }
@@ -2247,7 +2294,10 @@ impl Thread {
         skip_current: bool,
     ) -> Result<()> {
         if skip_current {
-            self.pop_frame()?;
+            let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+            if let Err(monitor_error) = monitor_result {
+                error = monitor_error;
+            }
         }
         loop {
             if self.stack.read().entries.len() == base_depth {
@@ -2262,8 +2312,11 @@ impl Thread {
             match result {
                 Ok(()) => return Ok(()),
                 Err(next_error) => {
-                    self.pop_frame()?;
-                    error = next_error;
+                    let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    error = match monitor_result {
+                        Ok(()) => next_error,
+                        Err(monitor_error) => monitor_error,
+                    };
                 }
             }
         }

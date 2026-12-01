@@ -507,10 +507,6 @@ spec = ["s6_5_aastore_runtime_120"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A valid index with a non-null reference incompatible with the run-time component type throws ArrayStoreException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto aastore does not throw ArrayStoreException for incompatible reference element"
 
 [[case]]
 id = "JVMS.6.5.AASTORE.NULL_ELEMENT"
@@ -595,10 +591,6 @@ spec = ["s6_5_areturn_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized areturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.ARETURN.RUNTIME-110"
@@ -676,10 +668,6 @@ spec = ["s6_5_athrow_runtime_110"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized athrow does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.ATHROW.RUNTIME-120"
@@ -981,10 +969,6 @@ spec = ["s6_5_dreturn_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized dreturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.DRETURN.RUNTIME-110"
@@ -1258,10 +1242,6 @@ spec = ["s6_5_freturn_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized freturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.FRETURN.RUNTIME-110"
@@ -2039,10 +2019,6 @@ spec = ["s6_5_ireturn_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized ireturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.IRETURN.RUNTIME-110"
@@ -2400,10 +2376,6 @@ spec = ["s6_5_lreturn_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized lreturn does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.LRETURN.RUNTIME-110"
@@ -2580,10 +2552,6 @@ spec = ["s6_5_new_linking_110"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Trying to instantiate an abstract class or an interface throws InstantiationError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto new instruction does not throw InstantiationError for abstract class"
 
 [[case]]
 id = "JVMS.6.5.NEW.RUNTIME-100"
@@ -2717,10 +2685,6 @@ spec = ["s6_5_return_runtime_100"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "With optional structured-locking checks disabled, exiting a synchronized method after losing monitor ownership throws IllegalMonitorStateException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto synchronized return does not throw IllegalMonitorStateException when monitor was exited early"
 
 [[case]]
 id = "JVMS.6.5.RETURN.RUNTIME-110"
