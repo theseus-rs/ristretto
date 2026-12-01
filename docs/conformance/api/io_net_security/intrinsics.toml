@@ -89,6 +89,6 @@ java = "$all"
 evidence = ["Test.java#main"]
 expect = "ObjectOutputStream/ObjectInputStream round-trip cyclic object graphs while skipping transient fields."
 [[case.xfail]]
-java = ["8", "11", "17", "21"]
+java = ["8"]
 engine = ["all"]
-reason = "Ristretto verifier rejects generated ObjectStreamClass reflection accessor on Java 8-21"
+reason = "Java 8 ObjectStreamClass serialization triggers missing sun.misc.Unsafe intrinsic"

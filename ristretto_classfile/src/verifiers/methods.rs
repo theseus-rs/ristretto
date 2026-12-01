@@ -18,6 +18,45 @@ pub(crate) struct VerifiedMethod {
     pub(crate) code_info: Option<CodeInfo>,
 }
 
+/// Verify method format constraints (JVMS §4.8) without bytecode static/stack-map checks.
+///
+/// # Errors
+/// Returns `VerificationError` if a method declaration or non-code attribute is malformed.
+pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
+    let mut methods = AHashSet::new();
+    for method in &class_file.methods {
+        super::method_access_flags::verify(class_file, method)?;
+        let pool = &class_file.constant_pool;
+        if !methods.insert((
+            pool.try_get_utf8(method.name_index)?,
+            pool.try_get_utf8(method.descriptor_index)?,
+        )) {
+            return Err(crate::verifiers::VerifyError::ClassFormatError(
+                "Duplicate method name and descriptor".to_string(),
+            ));
+        }
+        for (index, attribute) in method.attributes.iter().enumerate() {
+            let previous = method.attributes.get(..index).unwrap_or_default();
+            if matches!(attribute, Attribute::Code { .. }) {
+                super::format::verify_attribute(
+                    class_file,
+                    attribute,
+                    previous,
+                    crate::attributes::attribute::AttributeLocation::Method,
+                )?;
+            } else {
+                attributes::verify(
+                    class_file,
+                    std::slice::from_ref(attribute),
+                    AttributeContext::Method(method),
+                )?;
+            }
+        }
+        super::format::verify_method_format(class_file, method)?;
+    }
+    Ok(())
+}
+
 /// Verify the `ClassFile` methods.
 ///
 /// # Errors

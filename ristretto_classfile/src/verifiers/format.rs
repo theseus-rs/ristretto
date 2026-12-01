@@ -141,6 +141,12 @@ pub(super) fn verify_method(class: &ClassFile<'_>, method: &Method) -> Result<()
 }
 
 pub(super) fn verify_method_contents(class: &ClassFile<'_>, method: &Method) -> Result<()> {
+    verify_method_format(class, method)?;
+    super::bytecode::constraints::verify_static(class, method)?;
+    Ok(())
+}
+
+pub(super) fn verify_method_format(class: &ClassFile<'_>, method: &Method) -> Result<()> {
     let name = class.constant_pool.try_get_utf8(method.name_index)?;
     let descriptor = class.constant_pool.try_get_utf8(method.descriptor_index)?;
     let descriptor_info = FieldType::method_descriptor_info(descriptor)?;
@@ -208,7 +214,6 @@ pub(super) fn verify_method_contents(class: &ClassFile<'_>, method: &Method) -> 
     {
         return Err(invalid("Invalid number of Code attributes"));
     }
-    super::bytecode::constraints::verify_static(class, method)?;
     Ok(())
 }
 

@@ -735,42 +735,33 @@ pub async fn put_object_volatile<T: Thread + 'static>(
     "sun/misc/Unsafe.putOrderedInt(Ljava/lang/Object;JI)V",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn put_ordered_int<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn put_ordered_int<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.putOrderedInt(Ljava/lang/Object;JI)V".to_string(),
-    )
-    .into())
+    jdk::internal::misc::r#unsafe::put_int_volatile(thread, parameters).await
 }
 
 #[intrinsic_method(
     "sun/misc/Unsafe.putOrderedLong(Ljava/lang/Object;JJ)V",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn put_ordered_long<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn put_ordered_long<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.putOrderedLong(Ljava/lang/Object;JJ)V".to_string(),
-    )
-    .into())
+    jdk::internal::misc::r#unsafe::put_long_volatile(thread, parameters).await
 }
 
 #[intrinsic_method(
     "sun/misc/Unsafe.putOrderedObject(Ljava/lang/Object;JLjava/lang/Object;)V",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn put_ordered_object<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn put_ordered_object<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.putOrderedObject(Ljava/lang/Object;JLjava/lang/Object;)V".to_string(),
-    )
-    .into())
+    jdk::internal::misc::r#unsafe::put_reference_volatile(thread, parameters).await
 }
 
 #[intrinsic_method("sun/misc/Unsafe.putShort(JS)V", LessThanOrEqual(JAVA_8))]
@@ -1269,21 +1260,21 @@ mod tests {
     #[tokio::test]
     async fn test_put_ordered_int() {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = put_ordered_int(thread, Parameters::default());
+        let result = put_ordered_int(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_put_ordered_long() {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = put_ordered_long(thread, Parameters::default());
+        let result = put_ordered_long(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_put_ordered_object() {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = put_ordered_object(thread, Parameters::default());
+        let result = put_ordered_object(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
 

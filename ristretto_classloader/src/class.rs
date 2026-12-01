@@ -1094,6 +1094,12 @@ impl Class {
         self.verification.get_or_init(verify)
     }
 
+    /// Whether bytecode verification has already been executed for this class.
+    #[must_use]
+    pub fn is_verified(&self) -> bool {
+        self.verification.get().is_some()
+    }
+
     /// Whether the superclass, interfaces and field layout have been finalized.
     #[must_use]
     pub fn is_linked(&self) -> bool {

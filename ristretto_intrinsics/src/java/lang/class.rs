@@ -1168,9 +1168,15 @@ pub async fn get_modifiers<T: Thread + 'static>(
     }
 
     // Fall back to class-level access flags
-    let access_flags = &class_file.access_flags.bits();
-    let excluded_flags =
-        (ClassAccessFlags::MODULE | ClassAccessFlags::SUPER | ClassAccessFlags::SYNTHETIC).bits();
+    let mut access_flags = class_file.access_flags.bits();
+    if class_file
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, Attribute::Synthetic { .. }))
+    {
+        access_flags |= ClassAccessFlags::SYNTHETIC.bits();
+    }
+    let excluded_flags = (ClassAccessFlags::MODULE | ClassAccessFlags::SUPER).bits();
     let excluded_flags_mask = !excluded_flags;
     let modifiers = i32::from(access_flags & excluded_flags_mask);
 
@@ -1264,9 +1270,27 @@ pub async fn get_permitted_subclasses_0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
-    let _class = get_class_no_init(&thread, &object).await?;
-    // TODO: add support for sealed classes
-    Ok(Some(Value::Object(None)))
+    let class = get_class_no_init(&thread, &object).await?;
+    let class_file = class.class_file();
+    let Some(class_indexes) = class_file.attributes.iter().find_map(|attr| match attr {
+        Attribute::PermittedSubclasses { class_indexes, .. } => Some(class_indexes),
+        _ => None,
+    }) else {
+        return Ok(Some(Value::Object(None)));
+    };
+
+    let mut permitted = Vec::with_capacity(class_indexes.len());
+    for &index in class_indexes {
+        if let Ok(name) = class_file.constant_pool.try_get_class(index)
+            && let Ok(sub_class) = thread.class_java_str(name).await
+        {
+            permitted.push(sub_class.to_object(&thread).await?);
+        }
+    }
+    let class_array_class = thread.class("[Ljava/lang/Class;").await?;
+    let reference = Reference::try_from((class_array_class, permitted))?;
+    let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
+    Ok(Some(array))
 }
 
 #[intrinsic_method(
@@ -3177,8 +3201,8 @@ mod tests {
     async fn test_is_hidden_true() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
 
-        // Load a class file and create a hidden class from it
-        let class = thread.class("java.lang.String").await?;
+        // Load a class file and create a hidden class from it (ArrayList has no sealed supertypes)
+        let class = thread.class("java.util.ArrayList").await?;
         let class_file = class.class_file().clone();
 
         // Create a hidden class

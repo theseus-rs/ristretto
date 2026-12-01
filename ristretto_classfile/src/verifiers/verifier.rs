@@ -19,6 +19,23 @@ pub(crate) fn verify(class_file: &ClassFile<'_>) -> Result<()> {
     verify_impl(class_file, drop)
 }
 
+/// Verify class-file format constraints (JVMS §4.8) without running bytecode static/dataflow checks.
+///
+/// # Errors
+/// Returns `VerificationError` if the class file format is invalid.
+pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
+    constant_pool::verify(class_file)?;
+    class_access_flags::verify(class_file)?;
+    verify_this_class(class_file)?;
+    verify_super_class(class_file)?;
+    interfaces::verify(class_file)?;
+    super::format::verify_class_header(class_file)?;
+    fields::verify(class_file)?;
+    methods::verify_format(class_file)?;
+    attributes::verify(class_file, &class_file.attributes, AttributeContext::Class)?;
+    Ok(())
+}
+
 /// Structural verification returns method boundaries for the bytecode verifier to consume.
 pub(crate) fn verify_with_code_info(class_file: &ClassFile<'_>) -> Result<Vec<VerifiedMethod>> {
     let mut verified = Vec::with_capacity(class_file.methods.len());

@@ -65,10 +65,6 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "CompletableFuture chains async stages, combines results, and recovers via exceptionally."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Java 8 CompletableFuture/ForkJoinPool triggers missing sun.misc.Unsafe intrinsic"
 
 [[case]]
 id = "API.CONCURRENT.EXECUTORS_FORK_JOIN"
@@ -78,7 +74,3 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 10
 expect = "ExecutorService and ForkJoinPool RecursiveTask execute submitted tasks and return exact results."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Java 8 ThreadPoolExecutor/ForkJoinPool throws UnsatisfiedLinkError for sun.misc.Unsafe.putOrderedInt"

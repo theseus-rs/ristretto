@@ -133,6 +133,14 @@ impl<'a> ClassFile<'a> {
         verifier::verify(self).map_err(crate::Error::from)
     }
 
+    /// Verify class-file format constraints (JVMS §4.8) without running bytecode verification.
+    ///
+    /// # Errors
+    /// Returns a `VerificationError` if the class file format is invalid.
+    pub fn verify_format(&self) -> Result<()> {
+        verifier::verify_format(self).map_err(crate::Error::from)
+    }
+
     /// Deserialize the `ClassFile` from bytes.
     ///
     /// This function reads a binary class file format and constructs a `ClassFile` instance. It

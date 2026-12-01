@@ -56,10 +56,6 @@ spec = ["cs"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ConstantCallSite rejects setTarget; MutableCallSite and VolatileCallSite update targets dynamically."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "MutableCallSite.syncAll triggers missing Java 8 Unsafe/MethodHandleNatives intrinsic"
 
 [[case]]
 id = "API.INVOKE.ARRAY_HANDLES"

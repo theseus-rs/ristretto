@@ -343,6 +343,20 @@ pub(crate) async fn resolve_symbolic_class(
     Err(crate::Error::Throwable(error))
 }
 
+fn is_magic_accessor(class: &Arc<Class>) -> bool {
+    let mut current = class.parent().ok().flatten();
+    while let Some(parent) = current {
+        if matches!(
+            parent.name(),
+            "sun/reflect/MagicAccessorImpl" | "jdk/internal/reflect/MagicAccessorImpl"
+        ) {
+            return true;
+        }
+        current = parent.parent().ok().flatten();
+    }
+    false
+}
+
 /// Checks class and JPMS accessibility from `caller` to `target_class` per JVMS §5.4.4.
 /// Array classes inherit the accessibility of their innermost element type.
 async fn check_class_access(
@@ -350,6 +364,9 @@ async fn check_class_access(
     caller: &Arc<Class>,
     target_class: &Arc<Class>,
 ) -> Result<()> {
+    if is_magic_accessor(caller) {
+        return Ok(());
+    }
     let mut element = target_class.clone();
     while element.is_array() {
         element = thread.array_component_class(&element).await?;
@@ -391,6 +408,9 @@ async fn check_method_access(
     declaring_class: &Arc<Class>,
     method: &Method,
 ) -> Result<()> {
+    if is_magic_accessor(caller) {
+        return Ok(());
+    }
     let flags = method.access_flags();
     if Arc::ptr_eq(caller, declaring_class) || flags.contains(MethodAccessFlags::PUBLIC) {
         return Ok(());
