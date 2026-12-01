@@ -752,10 +752,6 @@ spec = ["s4_7_10"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "The fixture's stack trace identifies the source file recorded for the executing class."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Java 8 Throwable.getStackTrace() returns empty stack trace in Ristretto"
 
 [[case]]
 id = "JVMS.4.7.11"
@@ -770,10 +766,6 @@ spec = ["s4_7_12"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Bytecode locations with line information report the associated source line in the fixture's stack trace."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Java 8 Throwable.getStackTrace() returns empty stack trace in Ristretto"
 
 [[case]]
 id = "JVMS.4.7.13"

@@ -420,6 +420,17 @@ async fn read_internal<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(socket_fd) = i32::try_from(fd)
+        && vm.socket_handles().get(&socket_fd).await.is_some()
+    {
+        return super::socketdispatcher::read_0(
+            thread,
+            Parameters::new(vec![fd_value, Value::Long(address), Value::Int(count)]),
+        )
+        .await;
+    }
+
     let count = usize::try_from(count)?;
     let mut buf = vec![0u8; count];
 
@@ -475,6 +486,17 @@ async fn readv_internal<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
+
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(socket_fd) = i32::try_from(fd)
+        && vm.socket_handles().get(&socket_fd).await.is_some()
+    {
+        return super::socketdispatcher::readv_0(
+            thread,
+            Parameters::new(vec![fd_value, Value::Long(address), Value::Int(count)]),
+        )
+        .await;
+    }
 
     let native_memory = vm.native_memory();
     let file_handles = vm.file_handles();
@@ -770,6 +792,16 @@ pub async fn write_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
+    if let Ok(socket_fd) = i32::try_from(fd)
+        && vm.socket_handles().get(&socket_fd).await.is_some()
+    {
+        return super::socketdispatcher::write_0(
+            thread,
+            Parameters::new(vec![fd_value, Value::Long(address), Value::Int(count)]),
+        )
+        .await;
+    }
+
     let count = usize::try_from(count)?;
     let data = vm.native_memory().read_bytes(address, count);
 
@@ -796,6 +828,16 @@ pub async fn writev_0<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
+
+    if let Ok(socket_fd) = i32::try_from(fd)
+        && vm.socket_handles().get(&socket_fd).await.is_some()
+    {
+        return super::socketdispatcher::writev_0(
+            thread,
+            Parameters::new(vec![fd_value, Value::Long(address), Value::Int(count)]),
+        )
+        .await;
+    }
 
     let native_memory = vm.native_memory();
     let file_handles = vm.file_handles();

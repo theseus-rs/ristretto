@@ -1,8 +1,8 @@
+use crate::jdk;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -20,13 +20,10 @@ pub fn initialize<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn latest_user_defined_loader_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.misc.VM.latestUserDefinedLoader0()Ljava/lang/ClassLoader;".to_string(),
-    )
-    .into())
+    jdk::internal::misc::vm::latest_user_defined_loader_0(thread, parameters)
 }
 
 #[cfg(test)]
@@ -42,12 +39,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_latest_user_defined_loader_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = latest_user_defined_loader_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.misc.VM.latestUserDefinedLoader0()Ljava/lang/ClassLoader;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_latest_user_defined_loader_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = latest_user_defined_loader_0(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::Object(None)));
+        Ok(())
     }
 }

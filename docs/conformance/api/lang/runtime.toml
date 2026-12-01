@@ -48,10 +48,6 @@ spec = ["lang"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "StackWalker walks frames in top-down order and identifies getCallerClass() with RETAIN_CLASS_REFERENCE."
-[[case.xfail]]
-java = ["11", "17", "21"]
-engine = ["all"]
-reason = "StackWalker throws NullPointerException on Java 11/17/21 in Ristretto"
 
 [[case]]
 id = "API.LANG.REFERENCES"

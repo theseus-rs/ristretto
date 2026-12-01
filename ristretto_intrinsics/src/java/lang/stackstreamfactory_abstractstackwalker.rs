@@ -75,19 +75,25 @@ fn populate_frames(
     start: usize,
     modern_layout: bool,
 ) -> Result<i32> {
-    let frames_guard = frames_value.as_reference()?;
-    let elements = match &*frames_guard {
-        Reference::Array(arr) => &arr.elements,
-        _ => return Err(InternalError("frames is not an array".to_string())),
+    let Value::Object(Some(frames_gc)) = frames_value else {
+        return Err(InternalError("frames is not an array".to_string()));
     };
+    let mut frames_guard = frames_gc.write();
+    let Reference::Array(arr) = &mut *frames_guard else {
+        return Err(InternalError("frames is not an array".to_string()));
+    };
+    let is_class_array = arr.class.name() == "[Ljava/lang/Class;";
+    let elements = &mut arr.elements;
 
     let mut end = start;
     for (i, frame) in frame_data.into_iter().enumerate() {
         let array_idx = start + i;
-        if array_idx >= elements.len() {
+        let Some(slot) = elements.get_mut(array_idx) else {
             break;
-        }
-        if let Some(Value::Object(Some(sfi_gc))) = elements.get(array_idx) {
+        };
+        if is_class_array || matches!(slot, Value::Object(None)) {
+            *slot = frame.class_mirror;
+        } else if let Value::Object(Some(sfi_gc)) = slot {
             let mut sfi = sfi_gc.write();
             if let Reference::Object(ref mut obj) = *sfi {
                 let obj_class_name = obj.class().name().to_string();

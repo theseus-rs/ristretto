@@ -151,10 +151,14 @@ pub fn full_fence<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getAddress(J)J", LessThanOrEqual(JAVA_8))]
 pub fn get_address<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(
+        vm.native_memory().read_i64(address).unwrap_or_default(),
+    )))
 }
 
 #[intrinsic_method(
@@ -215,10 +219,13 @@ pub async fn get_byte_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getChar(J)C", LessThanOrEqual(JAVA_8))]
 pub fn get_char_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(0 as char)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    let value = vm.native_memory().read_i16(address).unwrap_or_default();
+    Ok(Some(Value::Int(i32::from(value.cast_unsigned()))))
 }
 
 #[intrinsic_method(
@@ -245,10 +252,14 @@ pub async fn get_char_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getDouble(J)D", LessThanOrEqual(JAVA_8))]
 pub fn get_double_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(0.0f64)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Double(
+        vm.native_memory().read_f64(address).unwrap_or_default(),
+    )))
 }
 
 #[intrinsic_method(
@@ -275,10 +286,14 @@ pub async fn get_double_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getFloat(J)F", LessThanOrEqual(JAVA_8))]
 pub fn get_float_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(0.0f32)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Float(
+        vm.native_memory().read_f32(address).unwrap_or_default(),
+    )))
 }
 
 #[intrinsic_method(
@@ -347,10 +362,14 @@ pub fn get_load_average<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getLong(J)J", LessThanOrEqual(JAVA_8))]
 pub fn get_long_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(0i64)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(
+        vm.native_memory().read_i64(address).unwrap_or_default(),
+    )))
 }
 
 #[intrinsic_method(
@@ -399,10 +418,14 @@ pub async fn get_object_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.getShort(J)S", LessThanOrEqual(JAVA_8))]
 pub fn get_short_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(0i16)))
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Int(i32::from(
+        vm.native_memory().read_i16(address).unwrap_or_default(),
+    ))))
 }
 
 #[intrinsic_method(
@@ -439,14 +462,20 @@ pub fn load_fence<T: Thread + 'static>(
     "sun/misc/Unsafe.monitorEnter(Ljava/lang/Object;)V",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn monitor_enter<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn monitor_enter<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.monitorEnter(Ljava/lang/Object;)V".to_string(),
-    )
-    .into())
+    let Some(reference) = parameters.pop_reference()? else {
+        return Err(ristretto_types::JavaError::NullPointerException(None).into());
+    };
+    let monitor_id = crate::get_monitor_id(&reference.read());
+    if let Some(id) = monitor_id {
+        let vm = thread.vm()?;
+        let monitor = vm.monitor_registry().monitor(id);
+        monitor.acquire(thread.id()).await?;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -454,13 +483,19 @@ pub fn monitor_enter<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn monitor_exit<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.monitorExit(Ljava/lang/Object;)V".to_string(),
-    )
-    .into())
+    let Some(reference) = parameters.pop_reference()? else {
+        return Err(ristretto_types::JavaError::NullPointerException(None).into());
+    };
+    let monitor_id = crate::get_monitor_id(&reference.read());
+    if let Some(id) = monitor_id {
+        let vm = thread.vm()?;
+        let monitor = vm.monitor_registry().monitor(id);
+        monitor.release(thread.id())?;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -492,9 +527,13 @@ pub async fn park<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putAddress(JJ)V", LessThanOrEqual(JAVA_8))]
 pub fn put_address<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    vm.native_memory().write_i64(address, value);
     Ok(None)
 }
 
@@ -557,9 +596,14 @@ pub async fn put_byte_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putChar(JC)V", LessThanOrEqual(JAVA_8))]
 pub fn put_char_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_int()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    #[expect(clippy::cast_possible_truncation)]
+    vm.native_memory().write_i16(address, value as i16);
     Ok(None)
 }
 
@@ -587,9 +631,13 @@ pub async fn put_char_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putDouble(JD)V", LessThanOrEqual(JAVA_8))]
 pub fn put_double_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_double()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    vm.native_memory().write_f64(address, value);
     Ok(None)
 }
 
@@ -617,9 +665,13 @@ pub async fn put_double_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putFloat(JF)V", LessThanOrEqual(JAVA_8))]
 pub fn put_float_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_float()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    vm.native_memory().write_f32(address, value);
     Ok(None)
 }
 
@@ -647,9 +699,13 @@ pub async fn put_float_volatile<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putInt(JI)V", LessThanOrEqual(JAVA_8))]
 pub fn put_int_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_int()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    vm.native_memory().write_i32(address, value);
     Ok(None)
 }
 
@@ -766,9 +822,14 @@ pub async fn put_ordered_object<T: Thread + 'static>(
 
 #[intrinsic_method("sun/misc/Unsafe.putShort(JS)V", LessThanOrEqual(JAVA_8))]
 pub fn put_short_1<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let value = parameters.pop_int()?;
+    let address = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    #[expect(clippy::cast_possible_truncation)]
+    vm.native_memory().write_i16(address, value as i16);
     Ok(None)
 }
 
@@ -1050,7 +1111,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_address() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_address(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_address(thread, parameters)?;
         assert_eq!(result, Some(Value::Long(0)));
         Ok(())
     }
@@ -1073,7 +1136,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_char_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_char_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_char_1(thread, parameters)?;
         assert_eq!(result, Some(Value::from(0 as char)));
         Ok(())
     }
@@ -1081,7 +1146,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_double_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_double_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_double_1(thread, parameters)?;
         assert_eq!(result, Some(Value::from(0.0f64)));
         Ok(())
     }
@@ -1089,7 +1156,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_float_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_float_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_float_1(thread, parameters)?;
         assert_eq!(result, Some(Value::from(0.0f32)));
         Ok(())
     }
@@ -1112,7 +1181,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_long_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_long_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_long_1(thread, parameters)?;
         assert_eq!(result, Some(Value::Long(0)));
         Ok(())
     }
@@ -1120,7 +1191,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_short_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_short_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        let result = get_short_1(thread, parameters)?;
         assert_eq!(result, Some(Value::from(0i16)));
         Ok(())
     }
@@ -1136,7 +1209,7 @@ mod tests {
     #[tokio::test]
     async fn test_monitor_enter() {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = monitor_enter(thread, Parameters::default());
+        let result = monitor_enter(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
 
@@ -1185,7 +1258,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_address() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_address(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_long(0);
+        let result = put_address(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -1209,7 +1285,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_char_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_char_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_int(0);
+        let result = put_char_1(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -1217,7 +1296,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_double_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_double_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_double(0.0);
+        let result = put_double_1(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -1225,7 +1307,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_float_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_float_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_float(0.0);
+        let result = put_float_1(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -1233,7 +1318,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_int_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_int_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_int(0);
+        let result = put_int_1(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -1281,7 +1369,10 @@ mod tests {
     #[tokio::test]
     async fn test_put_short_1() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = put_short_1(thread, Parameters::default())?;
+        let mut parameters = Parameters::default();
+        parameters.push_long(0);
+        parameters.push_int(0);
+        let result = put_short_1(thread, parameters)?;
         assert_eq!(result, None);
         Ok(())
     }

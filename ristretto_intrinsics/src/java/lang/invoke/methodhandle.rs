@@ -175,38 +175,38 @@ async fn interpret_name<T: Thread + 'static>(
     }
 
     // Extract function information
-    let (intrinsic_ordinal, member) = {
+    let (intrinsic_name, member, resolved_handle) = {
         let function_ref = function.as_object_ref()?;
 
-        // Check for intrinsic operations first
-        let intrinsic_ordinal = if let Ok(intrinsic_name_val) = function_ref.value("intrinsicName")
+        // Check for intrinsic operations first by enum name (ordinals differ across JDKs;
+        // e.g. on Java 11, ordinal 1 is GUARD_WITH_CATCH while IDENTITY is ordinal 8).
+        let intrinsic_name = if let Ok(intrinsic_name_val) = function_ref.value("intrinsicName")
             && !intrinsic_name_val.is_null()
         {
             intrinsic_name_val
                 .as_object_ref()
-                .and_then(|obj| obj.value("ordinal"))
-                .and_then(|v| v.as_i32())
+                .and_then(|obj| obj.value("name"))
+                .and_then(|v| v.as_string())
                 .ok()
         } else {
             None
         };
 
         let member = function_ref.value("member")?;
-        (intrinsic_ordinal, member)
+        let resolved_handle = function_ref.value("resolvedHandle").ok();
+        (intrinsic_name, member, resolved_handle)
     };
 
     // Handle intrinsic operations
-    if let Some(ordinal) = intrinsic_ordinal {
-        match ordinal {
-            1 => {
-                // IDENTITY; just return the first argument
+    if let Some(ref intrinsic) = intrinsic_name {
+        match intrinsic.as_str() {
+            "IDENTITY" => {
                 if let Some(arg) = resolved_args.first() {
                     return Ok(arg.clone());
                 }
                 return Ok(Value::Object(None));
             }
-            2 => {
-                // ZERO; return zero/null value
+            "ZERO" => {
                 if let Some(ref type_val) = type_val_opt
                     && !type_val.is_null()
                 {
@@ -214,20 +214,27 @@ async fn interpret_name<T: Thread + 'static>(
                 }
                 return Ok(Value::Object(None));
             }
-            // NONE (0) and other intrinsics; fall through to regular dispatch
+            // NONE and other intrinsics; fall through to regular dispatch
             _ => {}
         }
     }
 
-    // If member is null, this is an error; we can't invoke without a target
-    if member.is_null() {
+    // Invoke via `member` if present; otherwise fall back to `resolvedHandle` (used by
+    // NamedFunction(MethodHandle) constructors on Java 8/11 such as asCollector/spreadInvoker).
+    let result = if !member.is_null() {
+        call_method_handle_target(thread.clone(), &member, resolved_args).await?
+    } else if let Some(handle) = resolved_handle.filter(|v| !v.is_null()) {
+        let mut call_args = Vec::with_capacity(resolved_args.len() + 1);
+        call_args.push(handle);
+        call_args.extend(resolved_args);
+        invoke_handle(thread.clone(), Parameters::new(call_args), "invokeBasic")
+            .await?
+            .unwrap_or(Value::Object(None))
+    } else {
         return Err(InternalError(
-            "NamedFunction.member is null - cannot invoke".to_string(),
+            "NamedFunction has neither member nor resolvedHandle - cannot invoke".to_string(),
         ));
-    }
-
-    // Call the method with resolved arguments
-    let result = call_method_handle_target(thread.clone(), &member, resolved_args).await?;
+    };
 
     // Check if we need to box the result based on the Name's expected type
     if let Some(ref type_val) = type_val_opt {

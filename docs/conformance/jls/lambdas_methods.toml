@@ -25,10 +25,6 @@ spec = ["jls15_27"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A lambda cast to an intersection type including Serializable round-trips through Java serialization."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Java 8 serializable lambda deserialization throws SecurityException in Ristretto"
 
 [[case]]
 id = "JLS.15.13.METHOD_REFS"
