@@ -1,4 +1,4 @@
-//! Raw request cells; the canonical consumer owns array validation and storage semantics.
+//! Raw request cells; the VM consumer owns array validation and storage semantics.
 use ristretto_classfile::attributes::{ArrayType, Instruction};
 use ristretto_jit::{
     AllocationKind, AllocationRequest, ArrayAccessKind, ArrayAccessRequest, Compiler,

@@ -1,0 +1,653 @@
+//! Thread-Local Allocation Buffer ([`Tlab`]), mutator fast-path runtime state,
+//! and async/sync [`ExecutionContext`] lifecycle guard.
+//!
+//! `Tlab` has a fixed `#[repr(C)]` layout so the Cranelift JIT (Milestone 3) can emit
+//! 4-instruction inline bump-pointer allocation, 2-instruction flat card marks, and
+//! 1-instruction safepoint polls directly from a single pinned `*mut Tlab` register.
+
+use crate::arena::{
+    BLOCK_STATE_FULL, BlockHeader, FIRST_USABLE_LINE, LINE_SIZE, LINES_PER_BLOCK,
+    MAX_IMMIX_OBJECT_SIZE,
+};
+use crate::collector::GarbageCollector;
+use crate::error::{Error, Result};
+use crate::handles::{HandleScope, RootStatistics, ShadowFrame};
+use crate::handshake::{MUTATOR_DETACHED, MutatorSlot};
+use crate::header::{HEADER_SIZE, HeapRef, LOS_BIT, ObjectHeader, align_granule};
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll};
+
+/// JIT-accessible Thread-Local Allocation Buffer and barrier/safepoint state.
+///
+/// Field offsets are part of the internal JIT ABI contract.
+#[repr(C)]
+pub struct Tlab {
+    /// Next 16-byte-aligned free address in the current Immix block/hole.
+    pub cursor: *mut u8,
+    /// Exclusive upper bound of the current contiguous bump span (`cursor <= limit`).
+    pub limit: *mut u8,
+    /// Enclosing 64 KiB Immix block header (null when no block is held).
+    pub block: *mut BlockHeader,
+    /// Cached `mark_word` base written into freshly allocated headers (includes current mark color
+    /// when concurrent marking is active so new objects are allocated black at zero extra cost).
+    pub alloc_mark_word: u64,
+    /// Biased flat card-table pointer (`card_table - (arena_base >> 9)` on Native Unix,
+    /// null on Wasm32/Miri).
+    pub card_table_bias: *mut u8,
+    /// Pointer to collector's `satb_active: AtomicU8` (1-byte check in JIT write barrier).
+    pub satb_active_ptr: *const AtomicU8,
+    /// Pointer to this mutator's `safepoint_flag: AtomicU8` (1-byte check in JIT loops).
+    pub safepoint_flag_ptr: *const AtomicU8,
+    /// Head of this thread's JIT linked [`ShadowFrame`] chain.
+    pub shadow_frame_top: *const ShadowFrame,
+    /// Next line index to probe when carving holes from a recyclable block.
+    pub next_hole_line: usize,
+    /// Cached live-line epoch byte for the current recyclable block.
+    pub recycle_epoch: u8,
+    /// True if `block` is a recyclable block (must scan for free-line holes).
+    pub recycling: bool,
+    /// Non-atomic byte counter flushed to collector on refill/handshake.
+    pub local_alloc_bytes: usize,
+    /// Non-atomic object counter flushed to collector on refill/handshake.
+    pub local_alloc_objects: usize,
+    /// Local fast-path hit counter (diagnostics).
+    pub local_hits: u64,
+    /// Local slow-path refill counter (diagnostics).
+    pub local_refills: u64,
+}
+
+// SAFETY: `Tlab` is owned exclusively by one mutator (protected by `Mutex` inside `ExecutionContext`
+// or thread-confined while attached).
+unsafe impl Send for Tlab {}
+
+impl std::fmt::Debug for Tlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tlab")
+            .field("cursor", &self.cursor)
+            .field("limit", &self.limit)
+            .field("block", &self.block)
+            .field("alloc_mark_word", &self.alloc_mark_word)
+            .field("recycling", &self.recycling)
+            .field("local_alloc_bytes", &self.local_alloc_bytes)
+            .field("local_hits", &self.local_hits)
+            .field("local_refills", &self.local_refills)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tlab {
+    /// Creates an empty TLAB bound to `collector` and `slot`.
+    #[must_use]
+    pub fn new(collector: &GarbageCollector, slot: &MutatorSlot) -> Self {
+        Self {
+            cursor: std::ptr::null_mut(),
+            limit: std::ptr::null_mut(),
+            block: std::ptr::null_mut(),
+            alloc_mark_word: collector.current_alloc_mark_word(),
+            card_table_bias: collector.arena().card_table_bias(),
+            satb_active_ptr: collector.satb_active_ptr(),
+            safepoint_flag_ptr: std::ptr::from_ref(&slot.safepoint_flag),
+            shadow_frame_top: std::ptr::null(),
+            next_hole_line: FIRST_USABLE_LINE,
+            recycle_epoch: 0,
+            recycling: false,
+            local_alloc_bytes: 0,
+            local_alloc_objects: 0,
+            local_hits: 0,
+            local_refills: 0,
+        }
+    }
+
+    /// Remaining bytes available in the current contiguous bump span.
+    #[inline]
+    #[must_use]
+    pub fn remaining_bytes(&self) -> usize {
+        if self.cursor.is_null() {
+            0
+        } else {
+            (self.limit as usize).saturating_sub(self.cursor as usize)
+        }
+    }
+
+    /// Ultra-fast 4-instruction bump-pointer allocation inside the current TLAB span
+    /// without touching `local_alloc_bytes`/`local_alloc_objects` (used by callers that
+    /// manage exact block & global accounting themselves, such as `Gc<T>` with external bytes).
+    #[inline]
+    pub(crate) fn alloc_fast_uncounted(&mut self, size: usize) -> Option<*mut u8> {
+        let aligned = align_granule(size);
+        let cur = self.cursor;
+        let lim = self.limit;
+        if cur.is_null() {
+            return None;
+        }
+        let remaining = (lim as usize).saturating_sub(cur as usize);
+        if aligned <= remaining {
+            // SAFETY: `aligned <= remaining` guarantees `cur.add(aligned) <= lim` within the same block.
+            self.cursor = unsafe { cur.add(aligned) };
+            self.local_hits = self.local_hits.saturating_add(1);
+            Some(cur)
+        } else {
+            None
+        }
+    }
+
+    /// Ultra-fast 4-instruction bump-pointer allocation inside the current TLAB span.
+    ///
+    /// Returns `Some(raw_ptr)` pointing to `aligned_size` bytes inside the active block,
+    /// or `None` if a refill or LOS allocation is needed.
+    #[inline]
+    pub fn alloc_fast(&mut self, size: usize) -> Option<*mut u8> {
+        let aligned = align_granule(size);
+        let ptr = self.alloc_fast_uncounted(aligned)?;
+        self.local_alloc_bytes = self.local_alloc_bytes.saturating_add(aligned);
+        self.local_alloc_objects = self.local_alloc_objects.saturating_add(1);
+        Some(ptr)
+    }
+
+    /// Allocates a flat JVM object (header + zeroed inline payload) using TLAB fast path,
+    /// falling back to TLAB refill / LOS on slow path.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if heap budget or arena storage is exhausted.
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "TLAB cursor is always 16-byte aligned for ObjectHeader"
+    )]
+    pub fn alloc_flat_zeroed(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Result<HeapRef> {
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        if aligned <= MAX_IMMIX_OBJECT_SIZE
+            && let Some(raw) = self.alloc_fast(aligned)
+        {
+            // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes.
+            unsafe {
+                if aligned > HEADER_SIZE {
+                    std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
+                }
+                let header = raw.cast::<ObjectHeader>();
+                (*header).init(self.alloc_mark_word | extra_flags, type_id, aux);
+            }
+            return Ok(HeapRef(raw.cast::<ObjectHeader>()));
+        }
+        self.alloc_flat_slow(collector, slot, aligned, type_id, aux, extra_flags)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "TLAB cursor is always 16-byte aligned for ObjectHeader"
+    )]
+    fn alloc_flat_slow(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+        aligned: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Result<HeapRef> {
+        // Flush local accounting & check safepoint handshake before slow allocation.
+        self.flush_counters(collector, slot);
+        if slot.safepoint_flag.load(Ordering::Acquire) != 0 {
+            self.poll_safepoint(collector, slot);
+        }
+        if aligned > MAX_IMMIX_OBJECT_SIZE {
+            // Large Object Space path.
+            collector.reserve_managed_bytes(aligned)?;
+            let born_cycle = collector.current_cycle_id();
+            let (header, is_ext) =
+                match collector
+                    .arena()
+                    .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        collector.release_managed_bytes(aligned);
+                        return Err(err);
+                    }
+                };
+            let ext_bit = if is_ext {
+                crate::header::EXTERNAL_LOS_BIT
+            } else {
+                0
+            };
+            let mark_word = collector.current_alloc_mark_word() | LOS_BIT | ext_bit | extra_flags;
+            // SAFETY: `header` points to freshly allocated `aligned` bytes.
+            unsafe {
+                if aligned > HEADER_SIZE {
+                    std::ptr::write_bytes(
+                        header.cast::<u8>().add(HEADER_SIZE),
+                        0,
+                        aligned - HEADER_SIZE,
+                    );
+                }
+                (*header).init(mark_word, type_id, aux);
+            }
+            collector.record_object_allocated(1);
+            return Ok(HeapRef(header));
+        }
+
+        // Refill TLAB (try next hole in recyclable block, else acquire new recyclable/empty block).
+        self.refill(collector, slot, aligned, true)?;
+        let raw = self.alloc_fast(aligned).ok_or(Error::OutOfMemory)?;
+        // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes.
+        unsafe {
+            if aligned > HEADER_SIZE {
+                std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
+            }
+            let header = raw.cast::<ObjectHeader>();
+            (*header).init(self.alloc_mark_word | extra_flags, type_id, aux);
+        }
+        Ok(HeapRef(raw.cast::<ObjectHeader>()))
+    }
+
+    /// Flushes local byte/object counters to the active block and collector pacing/stats.
+    #[inline]
+    pub fn flush_counters(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
+        let bytes = self.local_alloc_bytes;
+        let objs = self.local_alloc_objects;
+        if bytes != 0 {
+            self.local_alloc_bytes = 0;
+            if !self.block.is_null() {
+                // SAFETY: `self.block` is exclusively held by this TLAB.
+                unsafe {
+                    (&*self.block)
+                        .charged_bytes
+                        .fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+            collector.record_tlab_managed_bytes(bytes);
+        }
+        if objs != 0 {
+            self.local_alloc_objects = 0;
+            if !self.block.is_null() {
+                // SAFETY: `self.block` is exclusively held by this TLAB.
+                unsafe {
+                    (&*self.block)
+                        .object_count
+                        .fetch_add(u32::try_from(objs).unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
+            }
+            collector.record_object_allocated(objs);
+        }
+        let _ = slot;
+    }
+
+    /// Retires the currently held Immix block (marking it `BLOCK_STATE_FULL` so sweep may visit it).
+    pub fn retire_block(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
+        self.flush_counters(collector, slot);
+        if !self.block.is_null() {
+            // SAFETY: this TLAB exclusively owns `self.block`.
+            unsafe {
+                (&*self.block)
+                    .state
+                    .store(BLOCK_STATE_FULL, Ordering::Release);
+            }
+            self.block = std::ptr::null_mut();
+            slot.active_tlab_block
+                .store(std::ptr::null_mut(), Ordering::Release);
+        }
+        self.cursor = std::ptr::null_mut();
+        self.limit = std::ptr::null_mut();
+        self.recycling = false;
+        self.next_hole_line = FIRST_USABLE_LINE;
+    }
+
+    /// Refills this TLAB to satisfy an allocation of at least `min_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if budget and recovery are exhausted.
+    pub fn refill(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+        min_bytes: usize,
+        check_budget: bool,
+    ) -> Result<()> {
+        self.local_refills = self.local_refills.saturating_add(1);
+        self.flush_counters(collector, slot);
+        if slot.safepoint_flag.load(Ordering::Acquire) != 0 {
+            self.poll_safepoint(collector, slot);
+        }
+        self.alloc_mark_word = collector.current_alloc_mark_word();
+
+        // 1. If we currently hold a recyclable block, try advancing to its next free-line hole!
+        if self.recycling && !self.block.is_null() {
+            while let Some((start_line, end_line)) =
+                // SAFETY: `self.block` is exclusively owned by this TLAB.
+                unsafe { (&*self.block).next_free_hole(self.next_hole_line) }
+            {
+                self.next_hole_line = end_line;
+                let hole_bytes = (end_line - start_line) * LINE_SIZE;
+                if hole_bytes >= min_bytes {
+                    let base = self.block.cast::<u8>();
+                    // SAFETY: lines lie inside `[FIRST_USABLE_LINE..LINES_PER_BLOCK)`.
+                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                    // SAFETY: `end_line <= LINES_PER_BLOCK`.
+                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                    return Ok(());
+                }
+            }
+        }
+
+        // 2. Retire current block and ensure heap headroom (pacing + bounded assist + budget).
+        self.retire_block(collector, slot);
+        collector.prepare_tlab_refill(min_bytes, check_budget)?;
+        self.alloc_mark_word = collector.current_alloc_mark_word();
+
+        // 3. Prefer a recyclable block first (Immix space reuse), else claim a fresh empty block.
+        while let Some(blk) = collector.arena().acquire_recyclable_block() {
+            // SAFETY: exclusively claimed recyclable block.
+            let hole = unsafe { (&*blk).next_free_hole(FIRST_USABLE_LINE) };
+            if let Some((start_line, end_line)) = hole {
+                let hole_bytes = (end_line - start_line) * LINE_SIZE;
+                if hole_bytes >= min_bytes {
+                    self.block = blk;
+                    self.recycling = true;
+                    self.next_hole_line = end_line;
+                    let base = blk.cast::<u8>();
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                    // SAFETY: valid line bounds inside the 64 KiB block.
+                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                    slot.active_tlab_block.store(blk, Ordering::Release);
+                    return Ok(());
+                }
+            }
+            // No hole big enough right now; mark full so next sweep can reconsider it.
+            // SAFETY: exclusively claimed block.
+            unsafe { (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release) };
+        }
+
+        // 4. Acquire a fresh empty 64 KiB Immix block (64,512 bytes straight bump span!).
+        let blk = collector.acquire_empty_block_with_recovery()?;
+        self.block = blk;
+        self.recycling = false;
+        self.next_hole_line = LINES_PER_BLOCK;
+        // SAFETY: `blk` is a valid 64 KiB Immix block.
+        self.cursor = BlockHeader::payload_start(blk);
+        self.limit = BlockHeader::payload_end(blk);
+        slot.active_tlab_block.store(blk, Ordering::Release);
+        Ok(())
+    }
+
+    /// Cold safepoint poll handler invoked when `safepoint_flag != 0`.
+    #[cold]
+    #[inline(never)]
+    pub fn poll_safepoint(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
+        self.flush_counters(collector, slot);
+        // Retire active block before a root handshake if collector needs sweepable blocks,
+        // and always refresh `alloc_mark_word` so allocate-black matches the new phase!
+        self.alloc_mark_word = collector.current_alloc_mark_word();
+        slot.shadow_frame_top
+            .store(self.shadow_frame_top.cast_mut(), Ordering::Release);
+        let target_epoch = collector.handshake().current_epoch();
+        slot.acknowledge_self(target_epoch, |ptr| {
+            collector.enqueue_mark_root(ptr);
+        });
+        // Re-read after handshake in case mark color flipped.
+        self.alloc_mark_word = collector.current_alloc_mark_word();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local active ExecutionContext binding (for GC-safe detach & self-handshake)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static CURRENT_CONTEXT: Cell<*const ExecutionContextInner> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Returns the currently attached `MutatorSlot` on this OS thread, if any.
+#[inline]
+pub(crate) fn current_thread_slot() -> Option<*const MutatorSlot> {
+    CURRENT_CONTEXT
+        .try_with(|cell| {
+            let ptr = cell.get();
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: `CURRENT_CONTEXT` is maintained by RAII `AttachGuard` while inner is live.
+                let inner = unsafe { &*ptr };
+                Some(Arc::as_ptr(&inner.slot))
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Attempts fast-path TLAB allocation on the current thread's active `ExecutionContext`
+/// if it belongs to `collector`.
+#[inline]
+pub(crate) fn with_current_tlab<R>(
+    collector: &GarbageCollector,
+    f: impl FnOnce(&mut Tlab, &MutatorSlot) -> R,
+) -> Option<R> {
+    CURRENT_CONTEXT
+        .try_with(|cell| {
+            let ptr = cell.get();
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `CURRENT_CONTEXT` is only non-null while `AttachGuard` keeps `inner` alive.
+            let inner = unsafe { &*ptr };
+            if !std::ptr::eq(Arc::as_ptr(&inner.collector), collector) {
+                return None;
+            }
+            let mut guard = inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tlab = guard.as_mut()?;
+            Some(f(tlab, &inner.slot))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Shared inner state of an [`ExecutionContext`].
+pub(crate) struct ExecutionContextInner {
+    pub(crate) collector: Arc<GarbageCollector>,
+    pub(crate) slot: Arc<MutatorSlot>,
+}
+
+impl Drop for ExecutionContextInner {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            tlab.retire_block(&self.collector, &self.slot);
+        }
+        drop(guard);
+        self.slot
+            .drain_satb(|ptr| self.collector.enqueue_mark_root(ptr));
+        self.slot.state.store(MUTATOR_DETACHED, Ordering::Release);
+        self.slot.retired.store(true, Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for ExecutionContextInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionContextInner")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Registered mutator context owning a [`Tlab`], [`HandleScope`] storage, SATB buffer,
+/// and zero-STW handshake registration.
+///
+/// Use [`ExecutionContext::with`] for synchronous regions and [`ExecutionContext::scope`]
+/// for Tokio `async` futures (automatically detaching across `.await` suspension points so
+/// parked async tasks never block GC!).
+#[derive(Clone, Debug)]
+pub struct ExecutionContext {
+    inner: Arc<ExecutionContextInner>,
+}
+
+struct AttachGuard {
+    prev_ctx: *const ExecutionContextInner,
+    prev_slot: *const MutatorSlot,
+    inner: *const ExecutionContextInner,
+}
+
+impl AttachGuard {
+    #[inline]
+    fn enter(inner: &Arc<ExecutionContextInner>) -> Self {
+        let ptr = Arc::as_ptr(inner);
+        let prev_slot = inner.slot.attach();
+        let prev_ctx = CURRENT_CONTEXT
+            .try_with(|cell| {
+                let old = cell.get();
+                cell.set(ptr);
+                old
+            })
+            .unwrap_or(std::ptr::null());
+        Self {
+            prev_ctx,
+            prev_slot,
+            inner: ptr,
+        }
+    }
+}
+
+impl Drop for AttachGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(self.prev_ctx));
+        // SAFETY: `inner` outlives `AttachGuard` (held by caller's `ExecutionContext`).
+        let inner = unsafe { &*self.inner };
+        // Flush local counters on outer-most leave before decrementing attach depth.
+        if self.prev_ctx != self.inner
+            && let Ok(mut guard) = inner.slot.tlab.try_lock()
+            && let Some(tlab) = guard.as_mut()
+        {
+            tlab.flush_counters(&inner.collector, &inner.slot);
+            inner
+                .slot
+                .shadow_frame_top
+                .store(tlab.shadow_frame_top.cast_mut(), Ordering::Release);
+        }
+        inner.slot.detach(self.prev_slot);
+    }
+}
+
+impl ExecutionContext {
+    /// Creates and registers a new execution context on `collector`.
+    pub(crate) fn new(collector: Arc<GarbageCollector>) -> Self {
+        let slot = collector.handshake().register();
+        let tlab = Tlab::new(&collector, &slot);
+        *slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tlab);
+        Self {
+            inner: Arc::new(ExecutionContextInner { collector, slot }),
+        }
+    }
+
+    /// Executes `operation` while this mutator context is attached to the current thread.
+    /// Automatically detaches on return or unwind.
+    pub fn with<T>(&self, operation: impl FnOnce() -> T) -> T {
+        let _guard = AttachGuard::enter(&self.inner);
+        operation()
+    }
+
+    /// Polls `future` with this mutator attached during each synchronous `poll` slice,
+    /// automatically detaching across every `.await` suspension point so parked tasks
+    /// never block zero-STW GC handshakes.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        struct ScopedFuture<'a, F> {
+            context: &'a ExecutionContext,
+            future: F,
+        }
+        impl<F: Future> Future for ScopedFuture<'_, F> {
+            type Output = F::Output;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                // SAFETY: structural pin projection to `self.future`.
+                let this = unsafe { self.get_unchecked_mut() };
+                let _guard = AttachGuard::enter(&this.context.inner);
+                // SAFETY: `this.future` is pinned as part of `self`.
+                unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx)
+            }
+        }
+        ScopedFuture {
+            context: self,
+            future,
+        }
+        .await
+    }
+
+    /// Runs `operation` with exclusive mutable access to this context's [`Tlab`] and [`MutatorSlot`].
+    ///
+    /// # Panics
+    /// Panics if the context's TLAB was uninitialized (never occurs on constructed contexts).
+    #[expect(
+        clippy::expect_used,
+        reason = "ExecutionContext::new always initializes slot.tlab"
+    )]
+    pub fn with_tlab<R>(&self, operation: impl FnOnce(&mut Tlab, &MutatorSlot) -> R) -> R {
+        let _guard = AttachGuard::enter(&self.inner);
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tlab = guard.as_mut().expect("execution context TLAB initialized");
+        operation(tlab, &self.inner.slot)
+    }
+
+    /// Enters a bump-allocated [`HandleScope`] on this mutator's lock-free handle storage.
+    pub fn with_handle_scope<R>(&self, operation: impl FnOnce(&mut HandleScope<'_>) -> R) -> R {
+        let _guard = AttachGuard::enter(&self.inner);
+        let mut scope = HandleScope::enter(&self.inner.slot.handles);
+        operation(&mut scope)
+    }
+
+    /// Returns a reference to the underlying [`MutatorSlot`] (for JIT/VM frame scanner registration).
+    #[must_use]
+    pub fn slot(&self) -> &Arc<MutatorSlot> {
+        &self.inner.slot
+    }
+
+    /// Returns root occupancy statistics for this collector.
+    #[must_use]
+    pub fn root_statistics(&self) -> RootStatistics {
+        self.inner.collector.root_statistics()
+    }
+
+    /// Flushes this context's local TLAB counters, retires its active block, and drains
+    /// its local SATB buffer to the collector.
+    pub fn flush(&self) {
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            tlab.retire_block(&self.inner.collector, &self.inner.slot);
+        }
+        self.inner
+            .slot
+            .drain_satb(|ptr| self.inner.collector.enqueue_mark_root(ptr));
+    }
+}

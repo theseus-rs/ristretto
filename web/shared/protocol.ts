@@ -30,6 +30,7 @@ export type Request = {
   source: string;
   operation?: 'input' | 'complete' | 'cancel';
   cursor?: number;
+  measureCollections?: boolean;
 };
 export type Event =
   | {
@@ -41,7 +42,18 @@ export type Event =
   | { id: number; type: 'compiled'; classes: number }
   | { id: number; type: 'checked' }
   | { id: number; type: 'output'; stream: 'stdout' | 'stderr'; text: string }
-  | { id: number; type: 'done'; exitCode?: number }
+  | {
+      id: number;
+      type: 'done';
+      exitCode?: number;
+      gc?: {
+        completed: number;
+        objectsSwept: number;
+        bytesFreed: number;
+        liveBytesBefore: number;
+        liveBytesAfter: number;
+      };
+    }
   | {
       id: number;
       type: 'ready';
@@ -58,6 +70,9 @@ export type Event =
 
 export const LOAD_TIMEOUT = 120_000;
 export const COMPILE_TIMEOUT = 600_000;
+// Script execution includes booting the language compiler inside the interpreted JVM.
+// Scala 3 can exceed ten minutes on Firefox's WebAssembly engine.
+export const SCRIPT_TIMEOUT = 900_000;
 export const RUN_TIMEOUT = 30_000;
 export const OUTPUT_LIMIT = 1024 * 1024;
 

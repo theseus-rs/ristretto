@@ -12,7 +12,7 @@ const playgroundHelp = `
   <section class="help-section">
     <h3>Runtime &amp; limits</h3>
     <p>Java and the selected language’s standard libraries are included. Standard input is closed and arguments are empty. External dependencies, GUI, networking, and subprocesses are unavailable. Some Java APIs may be unsupported.</p>
-    <p>Compilation, script checking, and script execution have a 10-minute limit; Java execution has a 30-second limit. Output is limited to 1 MiB. Compilation may take several minutes in Firefox. Stop interrupts either phase.</p>
+    <p>Java compilation has a 10-minute limit; script checking and execution have a 15-minute limit. Java execution has a 30-second limit. Output is limited to 1 MiB. Compilation may take several minutes in Firefox. Stop interrupts either phase.</p>
   </section>`;
 
 const jshellHelp = `

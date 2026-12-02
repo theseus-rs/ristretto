@@ -469,7 +469,7 @@ pub async fn monitor_enter<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(ristretto_types::JavaError::NullPointerException(None).into());
     };
-    let monitor_id = crate::get_monitor_id(&reference.read());
+    let monitor_id = crate::get_monitor_id(&reference);
     if let Some(id) = monitor_id {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
@@ -489,7 +489,7 @@ pub fn monitor_exit<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(ristretto_types::JavaError::NullPointerException(None).into());
     };
-    let monitor_id = crate::get_monitor_id(&reference.read());
+    let monitor_id = crate::get_monitor_id(&reference);
     if let Some(id) = monitor_id {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);

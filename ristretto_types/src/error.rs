@@ -28,7 +28,7 @@ pub enum Error {
     ClassLoaderError(ristretto_classloader::Error),
     /// An error occurred in garbage collection
     #[error(transparent)]
-    GcError(#[from] ristretto_gc::Error),
+    GcError(ristretto_gc::Error),
     /// An error occurred while compiling
     #[error(transparent)]
     JitError(#[from] ristretto_jit::Error),
@@ -91,19 +91,33 @@ pub enum Error {
     UnsupportedClassFileVersion(u16),
 }
 
-/// Convert [`std::io::Error` errors](std::io::Error) to [`InternalError`](Error::InternalError)
-impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Error::InternalError(error.to_string())
+impl From<ristretto_gc::Error> for Error {
+    fn from(error: ristretto_gc::Error) -> Self {
+        match error {
+            ristretto_gc::Error::OutOfMemory => {
+                JavaError::OutOfMemoryError("Java heap space".into()).into()
+            }
+            error => Self::GcError(error),
+        }
     }
 }
 
 impl From<ristretto_classloader::Error> for Error {
     fn from(error: ristretto_classloader::Error) -> Self {
-        if matches!(error, ristretto_classloader::Error::LoadingConstraint(_)) {
-            return JavaError::LinkageError(error.to_string()).into();
+        match error {
+            ristretto_classloader::Error::GcError(error) => error.into(),
+            error @ ristretto_classloader::Error::LoadingConstraint(_) => {
+                JavaError::LinkageError(error.to_string()).into()
+            }
+            error => Self::ClassLoaderError(error),
         }
-        Self::ClassLoaderError(error)
+    }
+}
+
+/// Convert [`std::io::Error` errors](std::io::Error) to [`InternalError`](Error::InternalError)
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Error::InternalError(error.to_string())
     }
 }
 

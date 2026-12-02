@@ -1,0 +1,266 @@
+# Ristretto GC Architecture
+
+`ristretto_gc` is a unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region garbage collector shared across every Ristretto target: the native JVM (interpreter and JIT), `wasm32-wasip2`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground.
+
+## Design Goals
+
+- **Zero global stop-the-world pauses**: Mutators never halt simultaneously for a global rendezvous. Root scanning and SATB buffer draining use asynchronous thread-local handshakes (`HandshakeCoordinator`) that scan detached mutators immediately and service attached mutators individually at their next safepoint poll.
+- **Immix mark-region allocation**: 64 KiB blocks subdivided into 256-byte lines combine bump-pointer allocation speed with opportunistic line-hole recycling, avoiding object relocation while keeping memory fragmentation bounded.
+- **Zero read barriers & low-overhead write barriers**: Reads are plain loads. Reference stores use a 512-byte card-table write barrier (flat dense card table on native Unix; inline per-block cards on Wasm/Windows/Miri) paired with a 1-byte guarded Snapshot-At-The-Beginning (SATB) pre-write barrier active only during concurrent marking.
+- **Uniform object representation**: A single 16-byte `ObjectHeader` serves both flat JVM objects/arrays (`TypeTable`) and Rust host objects allocated through `Gc<T>` (`GlobalRustTypes`).
+- **Exact Java reference semantics**: Full 5-step `java.lang.ref` processing (`Soft` / `Weak` -> `Final` resurrection -> `Enqueue` -> `Phantom` / `PhantomRetained` -> prune & wake) governed by JVMS 2.5.3 and JLS 12.6.
+- **Single codebase for Native & WebAssembly**: Native hosts drive collection concurrently on background worker threads; Wasm targets advance the identical state machine cooperatively via `step()` without requiring OS threads or shared Wasm memory.
+
+---
+
+## High-Level Component Map
+
+```mermaid
+flowchart TB
+    subgraph Mutators["Mutator Threads / Tasks"]
+        EC["ExecutionContext"]
+        TLAB["#[repr(C)] Tlab<br/>(bump cursor / limit)"]
+        SF["ShadowFrame chain"]
+        HS["HandleStorage<br/>(lock-free chunks)"]
+        SATB["Local SATB Buffer<br/>(256 entries)"]
+    end
+
+    subgraph Roots["Root & Handshake Layer"]
+        HC["HandshakeCoordinator<br/>(per-mutator MutatorSlot)"]
+        GR["GlobalRoots<br/>(16-way sharded)"]
+        TT["TypeTable / GlobalRustTypes<br/>(lock-free paged descriptors)"]
+    end
+
+    subgraph Heap["Immix Arena & Large Object Space"]
+        BLK["64 KiB Immix Blocks<br/>(256 B lines, mark_bitmap,<br/>obj_start_bitmap, DropList)"]
+        CT["512 B Card Table<br/>(flat dense on Unix;<br/>inline on Wasm/Win/Miri)"]
+        LOS["Large Object Space (LOS)<br/>(Arena coalescing spans +<br/>External LOS fallback)"]
+    end
+
+    subgraph Collector["GarbageCollector State Machine"]
+        CYC["Idle -> RootScan -> Marking -> Remark -> RefProcess -> Sweeping -> Finishing"]
+        RP["5-Step Java Reference Processor<br/>(Soft/Weak, Final, Enqueue, Phantom)"]
+        WRK["Native Worker Pool (1..=8)<br/>or Cooperative Wasm step()"]
+    end
+
+    EC --> TLAB
+    EC --> SF
+    EC --> HS
+    EC --> SATB
+    TLAB -->|"bump alloc / hole scan"| BLK
+    TLAB -->|"size > 16 KiB"| LOS
+    HC -->|"async per-thread scan"| SF
+    HC -->|"async per-thread scan"| HS
+    HC -->|"drain"| SATB
+    CYC --> HC
+    CYC --> GR
+    CYC --> CT
+    CYC --> BLK
+    CYC --> LOS
+    CYC --> RP
+    BLK --> TT
+    WRK --> CYC
+```
+
+### Source Module Inventory (`ristretto_gc/src/`)
+
+| Module | Responsibility |
+|---|---|
+| `header.rs` | 16-byte `ObjectHeader`, `HeapRef`, `FlatObjectKind`, lock-free paged `TypeTable`, and process-global `GlobalRustTypes` / `RustTypeDescriptor`. |
+| `arena.rs` | 64 KiB Immix `BlockHeader`, double-buffered 256 B line bitmaps, 512 B card table, `obj_start_bitmap`, `mark_bitmap`, lazy `DropList`, coalescing Arena LOS, External LOS, and Native `mmap` / Wasm slab backends. |
+| `tlab.rs` | `#[repr(C)] Tlab` bump-pointer allocator, `ExecutionContext` lifecycle (`with`, `scope`, `detach_while`), and JIT/interpreter TLAB sync and slow-path allocation bridges. |
+| `handshake.rs` | Zero-STW `HandshakeCoordinator`, `MutatorSlot` state machine (`DETACHED` / `ATTACHED` / `SCANNING`), nested `AttachToken`, `FrameRootScanner`, and per-mutator SATB buffers. |
+| `handles.rs` | `ShadowFrame` (`#[repr(C)]`), lock-free bump-allocated `HandleStorage` / `HandleScope` / `ScopedHandle`, and 16-way sharded `GlobalRoots` (`GlobalRootSlot`). |
+| `collector.rs` | `GarbageCollector`, `CycleStage` state machine, marking, sweeping, 5-step Java reference processor, SATB + card-table write barriers, pacing/assist, and OOM recovery. |
+| `gc.rs`, `root_guard.rs` | Rust `Gc<T>` smart pointer (`Owner::Root` via `triomphe::Arc` vs `Owner::Edge` with SATB deletion barrier) and RAII `GcRootGuard<T>`. |
+| `cell.rs` | Managed `cell::RwLock<T>` guards with thread-local `GUARD_DEPTH` tracking and automatic mutation barrier publication on write-guard drop. |
+| `weak.rs`, `finalizer.rs` | `ReferenceKind` (`Soft`, `Weak`, `Final`, `Phantom`, `PhantomRetained`), `GcWeak<T>`, `FlatWeak`, and `Finalize` trait. |
+| `config.rs`, `diagnostics.rs`, `clock.rs`, `pause_recorder.rs` | `Configuration` / `ConfigurationBuilder`, `Statistics`, allocation-free `Diagnostics`, monotonic clock abstraction, and feature-gated Linux `PauseRecorder`. |
+| `identity.rs`, `sync.rs`, `trace_owner.rs`, `trace_impls.rs` | Monotonic non-reused 64-bit `ObjectId` (TLS batch of 64), cross-target locks, `TraceOwner`, and standard `Trace` implementations. |
+
+---
+
+## Object Header & Type Metadata
+
+Every heap object — whether a flat JVM instance/array or a Rust `Gc<T>` payload — begins with a 16-byte `#[repr(C, align(16))]` `ObjectHeader` (`HEADER_SIZE = 16`, `GRANULE_SIZE = 16`). Payloads start immediately at `header + 16`, guaranteeing 16-byte alignment for all objects.
+
+```
+Byte:   0                   8          12         16
+       +-------------------+----------+----------+---------------------+
+       | mark_word (u64)   | type_id  | aux      | payload (16B align) |
+       | AtomicU64         | (u32)    | (u32)    | ...                 |
+       +-------------------+----------+----------+---------------------+
+```
+
+### `mark_word` Bit Layout
+
+Immix is non-moving, so no relocation forwarding or pinning bits are required. Object liveness marks live in the enclosing block's dedicated `mark_bitmap` rather than dirtying object headers during concurrent marking.
+
+| Bits | Constant | Meaning |
+|---|---|---|
+| `0..2` | `FULL_MARK_MASK` | Compatibility mark color field (`MARK_COLOR_A` / `MARK_COLOR_B`). |
+| `2` | `OLD_BIT` | Object has been promoted to the old generation (`GEN_OLD`). |
+| `3` | `LOS_BIT` | Object resides in the Large Object Space (Arena LOS or External LOS). |
+| `4` | `RUST_KIND_BIT` | `0` = flat JVM object/array (`TypeTable`); `1` = Rust `Gc<T>` (`GlobalRustTypes`). |
+| `5` | `HAS_DROP_BIT` | Requires `Finalize` / `Drop` / `HeapOwner` teardown when swept. |
+| `6` | `IS_REFERENCE_BIT` | Instance of a `java.lang.ref.Reference` subclass. |
+| `7` | `HANDLE_REGISTERED_BIT` | Registered in the cold handle index (must be unlinked on sweep). |
+| `8` | `REF_ENQUEUED_BIT` | Flat `Reference` instance has been enqueued to `pending_refs`. |
+| `9` | `REF_CLEARED_BIT` | Flat `Reference` referent has been cleared by the collector. |
+| `10..12` | `AGE_MASK` | 2-bit survival age (`0..=3`). |
+| `12..14` | `LOCK_MASK` | Monitor state (`00` unlocked, `01` thin lock, `10` inflated, `11` reserved). |
+| `14` | `HASH_BIT` | Bits `16..64` hold an initialized identity hash / `ObjectId`. |
+| `15` | `EXTERNAL_LOS_BIT` | Allocated via `std::alloc` outside the contiguous `mmap` arena. |
+| `16..64` | `ID_HASH_MASK` | 48-bit identity hash, `ObjectId`, or lock/monitor payload. |
+
+### Type Descriptors
+
+- **`TypeTable`** (per collector): Lock-free two-level paged array (256 pages × 256 `AtomicPtr<TypeDescriptor>` = up to 65,536 types) read with two `Acquire` loads. Primitive arrays reserve fixed IDs `1..=8` (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`); dynamic classes start at `FIRST_DYNAMIC_TYPE_ID = 9`. Each `TypeDescriptor` stores `FlatObjectKind` (`Instance`, `PrimitiveArray { element_size }`, `ReferenceArray`), `instance_size`, `ref_offsets: Box<[u32]>`, optional `ReferenceKind` and `referent_offset`, and an opaque `klass_token`.
+- **`GlobalRustTypes`** (process-global `OnceLock`, 64 pages × 256 slots): Keyed by `(std::any::TypeId, has_finalizer)`, storing payload layout, `needs_drop`, `may_contain_refs`, and function pointers for `trace_fn`, `drop_fn`, `finalize_fn`, `heap_owner_fn`, and `external_size_fn`.
+
+---
+
+## Immix Arena, Blocks, Bitmaps & Large Object Space
+
+### 64 KiB Block Geometry
+
+| Parameter | Value | Notes |
+|---|---|---|
+| `BLOCK_SIZE` | 65,536 B (64 KiB) | 64 KiB aligned (`BLOCK_MASK = 0xFFFF`); block header found in 1 bitmask (`addr & !0xFFFF`). |
+| `LINE_SIZE` | 256 B | 256 lines per block (`LINES_PER_BLOCK = 256`). |
+| `BLOCK_HEADER_SIZE` | 1,536 B | Occupies lines `0..6` (cards `0..3`); `USABLE_BLOCK_BYTES = 64,000` (97.66% payload utilization). |
+| `CARD_SIZE` | 512 B | 128 cards per block (`CARD_DIRTY = 0`, `CARD_CLEAN = 1`). |
+| `MAX_IMMIX_OBJECT_SIZE` | 16,384 B (16 KiB) | Objects `> 16 KiB` or with alignment `> 16 B` allocate in LOS. |
+| `RECYCLE_LINE_LIMIT` | 234 lines | Blocks with `<= 234` live lines (of 250 usable) are eligible for line-hole recycling. |
+
+```
+64 KiB Immix Block (aligned to 0x10000):
++------------------------------------+------------------------------------------+
+| BlockHeader (Lines 0..6 = 1,536 B) | Payload Lines 6..256 (64,000 B usable)   |
+|  - state, generation, age, stats   |  - 16 B granule-aligned objects          |
+|  - prev_line_bitmap [4 x u64]      |  - bump allocated into contiguous holes  |
+|  - curr_line_bitmap [4 x u64]      |  - zero relocation required              |
+|  - cards [128 x u8] (Wasm/Win)     |                                          |
+|  - obj_start_bitmap [64 x u64]     |                                          |
+|  - mark_bitmap      [64 x u64]     |                                          |
+|  - drop_list: AtomicPtr<DropList>  |                                          |
++------------------------------------+------------------------------------------+
+```
+
+### Key Per-Block Bitmaps
+
+1. **Double-buffered line bitmaps (`prev_line_bitmap`, `curr_line_bitmap`, 32 B each)**:
+   - `prev_line_bitmap` is read exclusively by TLABs scanning for free line holes; bits `0..6` are permanently set to protect the block header.
+   - `curr_line_bitmap` is populated atomically during marking. At sweep time, `publish_swept_lines()` copies `curr_line_bitmap` into `prev_line_bitmap`, eliminating any race between concurrent TLAB hole scanning and concurrent marking.
+2. **`mark_bitmap` (512 B = 4,096 bits, 1 bit per 16 B granule)**:
+   - Cleared on sweepable blocks at cycle start and set atomically via `fetch_or` (`try_mark_granule`) during marking. Because marks live outside `ObjectHeader`, concurrent marking never dirties object cache lines and 2-bit color wraparound bugs are structurally impossible.
+3. **`obj_start_bitmap` (512 B = 4,096 bits, 1 bit per 16 B granule)**:
+   - Set on every allocation. Enables O(1) dirty-card object discovery (`visit_objects_in_card` inspects the 32 granules covering a 512 B card plus a bounded backward scan for a spanning prior object) and O(1) interior-pointer validation.
+4. **Lazy `DropList`**:
+   - Heap-allocated only when a block receives an object with `HAS_DROP_BIT` or `HANDLE_REGISTERED_BIT`. Blocks holding pure flat Java objects never allocate a `DropList`.
+
+### Platform Memory Backends & Large Object Space (LOS)
+
+- **Native Unix (non-Miri)**: Reserves a single 64 KiB-aligned contiguous virtual address region via `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)` (sized to `clamp(2 * max_heap_bytes + 4 MiB, 8 MiB, 8 GiB)` or `2 GiB` when unbounded) paired with a flat dense `card_table` (`card_table_bias = card_table_ptr - (arena_base >> 9)`). Free single blocks sit in hot LIFO stacks; multi-block spans coalesce in a `BTreeMap<usize, usize>`. On Full GC, excess empty blocks release physical pages via `madvise(MADV_DONTNEED)` past the 4 KiB header page.
+  - **Arena LOS**: Large objects (`> 16 KiB`, `align <= 16`) allocate `span_blocks = (BLOCK_HEADER_SIZE + aligned_size).div_ceil(BLOCK_SIZE)` contiguous blocks directly from the arena (`BLOCK_STATE_LARGE` + `BLOCK_STATE_LARGE_CONT`), with zero OS syscalls in steady state.
+- **WebAssembly (`wasm32`/`wasm64`), Windows & Miri**: Allocates 64 KiB-aligned slabs via `std::alloc::alloc_zeroed` with strict-provenance address masking and uses the inline `BlockHeader::cards` array.
+- **External LOS**: Fallback via `std::alloc::alloc_zeroed` (`EXTERNAL_LOS_BIT`) for Wasm/Windows/Miri large objects, over-aligned Rust types (`align > 16`), or contiguous VA exhaustion.
+
+---
+
+## Thread-Local Allocation Buffers (TLABs) & Root Structures
+
+### `#[repr(C)] Tlab`
+
+Each registered `ExecutionContext` owns a `Tlab` holding `(cursor, limit, block, alloc_mark_word, card_table_bias, satb_active_ptr, safepoint_flag_ptr, shadow_frame_top)` plus local statistics:
+
+1. **Fast bump-pointer path**: Verifies `aligned_size <= limit - cursor`, advances `cursor`, zeroes the payload, writes the 16-byte `ObjectHeader`, and sets the granule bit in `obj_start_bitmap`.
+2. **Hole & block refill**: When the current hole is exhausted, the TLAB scans `prev_line_bitmap` for the next contiguous free-line hole in the same recyclable block; if none remains, it retires the block (`BLOCK_STATE_FULL`), checks pacing/assist thresholds (`prepare_tlab_refill`), and acquires either a recycled block from `arena.recyclable_blocks` or a fresh 64,000-byte empty block.
+
+### Precise Root Discovery
+
+- **`ShadowFrame` (`#[repr(C)]`)**: Native-stack intrusive linked list (`prev`, `count`, `slots: *mut HeapRef`) used for spilled compiled-frame references.
+- **`HandleStorage` / `HandleScope`**: Per-mutator lock-free bump allocator of up to 64 lazily allocated `HandleChunk`s × 512 atomic slots (32,768 scoped handles/thread) with O(1) push and O(1) scope rewind on drop.
+- **`FrameRootScanner`**: Thread-registered callback allowing the interpreter stack to expose live frame roots directly during a handshake without maintaining per-slot reference counts.
+- **`GlobalRoots`**: 16-way sharded registry (`GLOBAL_SHARDS = 16`, thread-local round-robin shard hint) storing long-lived VM roots, statics, and Rust `GcRootGuard` / `Gc` handles (`GlobalRootSlot` encodes `((index + 1) << 4) | shard`).
+
+---
+
+## Zero-STW Asynchronous Handshake Protocol
+
+`HandshakeCoordinator` manages a list of `MutatorSlot`s. Each slot's atomic `state` tracks whether the mutator is:
+
+- `MUTATOR_DETACHED (0)`: Outside managed execution (idle, blocked on I/O, suspended across `.await`, or running a native slow path inside `detach_while`).
+- `1..u32::MAX - 1`: Actively attached (nesting depth). Nested distinct `ExecutionContext`s on the same OS thread automatically suspend the outer slot via an `AttachToken` so at most one slot is attached per OS thread.
+- `MUTATOR_SCANNING (u32::MAX)`: Temporarily claimed by the collector to scan the detached slot's roots and SATB buffer.
+
+```mermaid
+sequenceDiagram
+    participant GC as GC Coordinator
+    participant D as Detached Mutator
+    participant A as Attached Mutator
+
+    GC->>GC: Increment global handshake epoch
+    GC->>D: Set safepoint_flag = 1
+    GC->>A: Set safepoint_flag = 1
+    Note over GC,D: Detached mutator needs no wakeup
+    GC->>D: CAS state DETACHED -> SCANNING
+    GC->>D: Scan ShadowFrames, FrameRootScanner, HandleStorage, SATB buffer
+    GC->>D: Store state = DETACHED, ack_epoch = epoch
+    Note over A: Attached mutator reaches next poll
+    A->>A: Observe safepoint_flag != 0 -> acknowledge_self()
+    A->>GC: Scan own roots + drain SATB buffer, store ack_epoch = epoch
+    GC->>GC: All slots acked -> proceed to next GC phase
+```
+
+On single-threaded WebAssembly, `execute_handshake` scans all cooperative slots directly without spin-waiting.
+
+---
+
+## Collection Cycle, Write Barriers & Reference Processing
+
+### Cycle State Machine (`CycleStage`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> RootScan: Pacing trigger / explicit collect / OOM recovery
+    RootScan --> Marking: Handshake #1 + GlobalRoots + Young dirty-card scan
+    Marking --> Remark: Mark queue empty
+    Remark --> RefProcess: Handshake #2 + SATB drain + transitive closure
+    RefProcess --> Sweeping: 5-step Java Reference Processor + satb_active = 0
+    Sweeping --> Finishing: All sweepable blocks processed
+    Finishing --> Idle: Reclaim empty blocks & LOS, update stats, schedule follow-up if needed
+```
+
+1. **`Idle -> RootScan`**: Retires fallback and detached TLABs, increments `active_cycle_id`, snapshots non-`ALLOCATING` blocks into `sweep_blocks` (Young GC skips `GEN_OLD` blocks entirely), clears per-block `mark_bitmap` and `curr_line_bitmap` on sweepable blocks, and enables the SATB barrier (`satb_active = 1`).
+2. **`RootScan`**: Executes handshake round 1, scans all 16 `GlobalRoots` shards, and — for Young cycles — scans dirty cards in `GEN_OLD` Immix blocks and `GEN_OLD` LOS objects to find old-to-young references.
+3. **`Marking`**: Traces reachable objects from `mark_queue` (instance `ref_offsets` skipping `referent_offset`, reference arrays, and Rust `Trace` callbacks), setting bits in per-block `mark_bitmap` and `curr_line_bitmap`.
+4. **`Remark`**: Executes handshake round 2 to drain remaining thread-local SATB buffers and stack roots, re-scans `GlobalRoots`, and drains transitive closure.
+5. **`RefProcess` (5-Step Java Reference Processor)**: Processes both Rust `GcWeak` / `FlatWeak` slots and flat `java.lang.ref.Reference` objects while releasing `reference_lock` before transitive mark drains to prevent lock-order inversion with `cell::RwLock`:
+   - **Step 1**: Clear unreachable `Soft` and `Weak` referents; record tentative owner enqueues.
+   - **Step 2**: Discover unreachable `Final` referents, mark them alive (resurrection closure), and record tentative owner enqueues.
+   - **Step 3**: Enqueue reachable `Soft` / `Weak` / `Final` owners onto `pending_refs` (strongly rooted via `GlobalRootSlot`).
+   - **Step 4**: Process `Phantom` (clear referent) and Java 8 `PhantomRetained` (retain referent + closure) and enqueue reachable owners.
+   - **Step 5**: Prune dead reference entries, wake `pending_wakers`, disable SATB (`satb_active = 0`), and enter `Sweeping`.
+6. **`Sweeping` & `Finishing`**: Destroys dead `DropList` entries outside arena locks, updates exact live byte/object counts, promotes surviving young blocks once `age >= promotion_age`, clears dead `obj_start_bitmap` bits, publishes `curr_line_bitmap -> prev_line_bitmap`, returns recyclable blocks (`live_lines <= 234`) and empty blocks to the arena, sweeps Arena LOS and External LOS, and schedules a follow-up Full GC when old-generation occupancy or `full_collection_interval` warrants it.
+
+### Write Barriers
+
+- **Card-table write barrier (generational)**: Every store of a non-null reference into a heap object writes `CARD_DIRTY (0)` to the 512 B card covering the slot address (`card_table[(addr - arena_base) >> 9]` on Unix, `BlockHeader::cards` on Wasm/Windows/Miri, or `ExternalLosEntry::dirty_card`).
+- **SATB pre-write barrier (concurrent marking)**: Guarded by a 1-byte load of `satb_active`. When active, the overwritten reference is recorded into the mutator's 256-entry thread-local `satb_buffer` (flushing to `mark_queue` when full), guaranteeing snapshot completeness without stopping mutators.
+
+### Pacing, Mutator Assist & OOM Recovery
+
+- **Proactive pacing**: Triggers Young GC before heap exhaustion based on allocation debt (`allocation_threshold`) and heap utilization.
+- **Bounded assist & `make_room`**: When heap utilization exceeds 90% during TLAB refill, mutators not holding managed `cell::RwLock` guards (`!cell::has_guards()`) execute bounded cooperative `step()` work; at 100%, `make_room` runs Young -> Full -> Full recovery before returning `Error::OutOfMemory` (allowing the VM to throw a preallocated Java `OutOfMemoryError`).
+
+### Execution Modes: Native vs. WebAssembly
+
+| Aspect | Native (`unix` / `windows`) | WebAssembly (`wasm32-wasip2`, `wasm32`/`wasm64`) |
+|---|---|---|
+| Collector threads | 1..=8 background workers (`threads(0)` selects 1) | 0 background threads; cooperative `step()` at allocation/yield points |
+| Heap backing | Contiguous 64 KiB-aligned `mmap` arena + `madvise` trim | 64 KiB-aligned slab pool (`alloc_zeroed`) |
+| Card table | Flat dense byte array (`card_table_bias`) | Inline 128 B `BlockHeader::cards` |
+| Handshake | Asynchronous per-slot CAS + safepoint poll | Direct cooperative scan of all slots (zero spin-wait) |
+| Clocks | `CLOCK_MONOTONIC` / `Instant` | Host clock (WASIp2) or work-budget-only clockless mode (bare `wasm32`) |

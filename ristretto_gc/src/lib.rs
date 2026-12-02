@@ -1,49 +1,59 @@
 //! # Ristretto GC
 //!
-//! [![Code Coverage](https://codecov.io/gh/theseus-rs/ristretto/branch/main/graph/badge.svg)](https://codecov.io/gh/theseus-rs/ristretto)
-//! [![Benchmarks](https://img.shields.io/badge/%F0%9F%90%B0_bencher-enabled-6ec241)](https://bencher.dev/perf/theseus-rs-ristretto)
-//! [![License](https://img.shields.io/crates/l/ristretto_gc)](https://github.com/theseus-rs/ristretto#license)
-//! [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
+//! Generational Immix concurrent mark-region garbage collector for the Ristretto JVM.
 //!
-//! A low-pause, concurrent and parallel mark and sweep garbage collector implementation for the
-//! Ristretto VM. This crate provides `Gc<T>` types for garbage collected references, using a pure
-//! reachability analysis algorithm with automatic cycle detection and collection.
+//! Features:
+//! - Zero global stop-the-world (STW) pauses via asynchronous thread-local handshakes
+//! - 4-instruction TLAB bump-pointer allocation into 64 KiB Immix blocks & 256-byte lines
+//! - Flat 16-byte [`ObjectHeader`] shared by flat JVM objects/arrays and the Rust [`Gc<T>`] facade
+//! - Zero read barrier, 2-instruction flat card-table write barrier (Native) / inline block cards (Wasm32 & Miri),
+//!   and guarded SATB pre-write barrier
+//! - Same single collector across Native JVM (background workers), `WASIp2`, and Browser Wasm (cooperative `step`)
 
 #![allow(unsafe_code)]
-#![cfg_attr(
-    test,
-    expect(
-        clippy::indexing_slicing,
-        reason = "unit tests assert fixture contents by index"
-    )
-)]
 
-#[cfg(feature = "experimental-canonical-runtime")]
-mod canonical_adapter;
-#[cfg(feature = "experimental-canonical-runtime")]
-pub(crate) mod canonical_catalog;
-#[cfg(feature = "experimental-canonical-runtime")]
-pub(crate) mod canonical_pool;
-
-mod allocation_budget;
-mod canonical_payload;
+pub mod arena;
+mod buffer;
+pub mod cell;
+pub mod clock;
 mod collector;
 mod config;
+mod diagnostics;
 mod error;
 mod finalizer;
 mod gc;
-mod metadata;
-mod pointers;
-mod private_allocation;
+pub mod handles;
+pub mod handshake;
+pub mod header;
+mod identity;
+#[cfg(all(
+    feature = "experimental-pause-recorder",
+    target_os = "linux",
+    target_has_atomic = "64"
+))]
+pub mod pause_recorder;
+pub mod region;
 mod root_guard;
 pub mod sync;
+pub mod tlab;
+mod trace_owner;
+mod weak;
 
-#[cfg(feature = "experimental-canonical-runtime")]
-pub use canonical_adapter::api as canonical;
-pub use canonical_payload::CanonicalPayload;
-pub use collector::{GarbageCollector, HeapOwner, Trace};
-pub use config::{Configuration, ConfigurationBuilder, Statistics};
+pub use buffer::HeapBuffer;
+pub use collector::{
+    CollectionKind, GarbageCollector, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
+};
+pub use config::{Configuration, ConfigurationBuilder, RootStorage, Statistics};
+pub use diagnostics::{Diagnostics, TimingStatistics};
 pub use error::{Error, Result};
 pub use finalizer::Finalize;
 pub use gc::Gc;
+pub use handles::{
+    GlobalRootSlot, HandleScope, HandleStorage, RootStatistics, ScopedHandle, ShadowFrame,
+};
+pub use header::{FlatObjectKind, HEADER_SIZE, HeapRef, ObjectHeader, TypeDescriptor, TypeTable};
+pub use identity::ObjectId;
 pub use root_guard::GcRootGuard;
+pub use tlab::{ExecutionContext, Tlab};
+pub use trace_owner::TraceOwner;
+pub use weak::{GcWeak, ReferenceKind};

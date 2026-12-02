@@ -112,6 +112,7 @@ thread-priority = "3.1.1"
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+triomphe = { version = "0.1.17", default-features = false, features = ["std"] }
 url = "2.5.9"
 walkdir = "2.5.1"
 wasm-bindgen-futures = "0.4.80"

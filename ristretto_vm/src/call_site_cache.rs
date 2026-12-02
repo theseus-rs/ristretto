@@ -88,10 +88,11 @@ impl LinkageFailure {
         let constructor = class.method(CONSTRUCTOR_NAME, descriptor).ok_or_else(|| {
             JavaError::NoSuchMethodError(format!("{}.<init>{descriptor}", class.name()))
         })?;
-        let throwable = Value::from_object(
-            thread.vm()?.garbage_collector(),
-            Object::new(class.clone())?,
-        );
+        let vm = thread.vm()?;
+        let gc = vm.garbage_collector();
+        let throwable =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, class.clone()).await?)
+                .await?;
         arguments.insert(0, throwable.clone());
         Box::pin(thread.execute(&class, &constructor, &arguments)).await?;
         Err(Error::Throwable(throwable))
