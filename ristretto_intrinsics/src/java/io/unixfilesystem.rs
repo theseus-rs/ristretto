@@ -613,7 +613,7 @@ mod tests {
         let value = list(thread, parameters).await?.expect("paths");
         let (class, values) = value.as_class_vec_ref()?;
         assert_eq!(class.name(), "[Ljava/lang/String;");
-        assert!(!values.is_empty());
+        assert_ne!(values, [] as [Value; 0]);
         Ok(())
     }
 

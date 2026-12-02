@@ -22,7 +22,7 @@ fn switch_cases(keys: &[(i32, i32)]) -> Vec<(Vec<Value>, i32)> {
 }
 
 async fn reference_fixtures(gc: &Arc<GarbageCollector>, thread: &Thread) -> Result<Vec<Fixture>> {
-    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![1].into())).await?;
+    let array = Value::try_new_object_async(gc, Reference::IntArray(vec![1])).await?;
     let throwable =
         Object::new_in_async(gc, thread.class("java/lang/RuntimeException").await?).await?;
     let throwable = Value::try_new_object_async(gc, Reference::Object(throwable)).await?;
@@ -498,9 +498,8 @@ async fn compiled_reference_returns_transfer_existing_owners() -> Result<()> {
         let (vm, thread) = transfer_vm(concurrent).await?;
         let gc = vm.garbage_collector();
         let context = gc.register_context();
-        let argument = || async {
-            Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await
-        };
+        let argument =
+            || async { Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await };
         for (descriptor, code, parameters, registrations, expected) in [
             (
                 "()[I",
@@ -578,7 +577,7 @@ async fn compiled_reference_returns_transfer_existing_owners() -> Result<()> {
                 let Value::Object(Some(owner)) = &value else {
                     return Err(InternalError("missing returned owner".to_owned()));
                 };
-                let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+                let weak = owner.downgrade();
                 gc.collect_full()?;
                 gc.collect_full()?;
                 assert_eq!(&[expected], &*value.as_int_vec_ref()?);
@@ -650,7 +649,7 @@ async fn compiled_exception_transfers_reuse_owners_and_survive_context_exit() ->
             let Value::Object(Some(owner)) = &value else {
                 return Err(InternalError("missing exception owner".to_owned()));
             };
-            let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+            let weak = owner.downgrade();
             gc.collect_full()?;
             gc.collect_full()?;
             assert_eq!(
@@ -698,11 +697,11 @@ async fn argument_rejection_preserves_vm_roots_and_wide_argument_conversion() ->
         .expect("qualified primitive method");
     // Keep the normal cached emergency throwable outside the per-call root delta.
     drop(RuntimeContext::new(gc, &vm, &thread, &class)?);
-    let object = Value::try_new_object_async(gc, Reference::IntArray(vec![42].into())).await?;
+    let object = Value::try_new_object_async(gc, Reference::IntArray(vec![42])).await?;
     let Value::Object(Some(owner)) = &object else {
         panic!("reference argument")
     };
-    let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner.downgrade();
     let roots = || {
         let stats = gc.root_statistics();
         stats.slot_roots + stats.compatibility_roots

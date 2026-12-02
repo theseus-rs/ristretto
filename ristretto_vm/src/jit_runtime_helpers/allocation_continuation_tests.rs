@@ -5,6 +5,8 @@ use ristretto_classfile::attributes::{
     ArrayType, Attribute, ExceptionTableEntry, Instruction, MaxStack,
 };
 use ristretto_classfile::{ConstantPool, FieldAccessFlags, FieldType};
+use ristretto_classloader::Reference;
+use ristretto_gc::Gc;
 use ristretto_jit::{AllocationKind, ExecutionStep};
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -40,7 +42,7 @@ async fn vm(concurrent: bool, compact: bool, workers: usize) -> Result<(Arc<VM>,
     Ok((vm, thread))
 }
 
-fn reference(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn reference(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing reference".to_owned())),
@@ -237,10 +239,9 @@ async fn basic(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Result
             "floats" => "[F",
             _ => "[D",
         };
-        assert_eq!(reference(&value)?.read().class_name()?, expected);
+        assert_eq!(reference(&value)?.class_name()?, expected);
         assert!(value.as_bytes()?.iter().all(|byte| *byte == 0));
-        let weak =
-            ristretto_gc::GcWeak::new(reference(&value)?, ristretto_gc::ReferenceKind::Weak, 0);
+        let weak = reference(&value)?.downgrade();
         collect(gc)?;
         assert!(weak.upgrade().is_some());
         drop(value);
@@ -294,7 +295,7 @@ async fn basic(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Result
             "multi" => {
                 let (_, values) = result.as_class_vec_ref()?;
                 assert_eq!(values.len(), 3);
-                for child in values.iter() {
+                for child in &values {
                     assert_eq!(&*child.as_int_vec_ref()?, &[0, 0]);
                 }
             }
@@ -317,8 +318,7 @@ async fn ready_requests_yield(
     class: &Arc<Class>,
 ) -> Result<()> {
     let lock =
-        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0].into()))
-            .await?;
+        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0])).await?;
     let monitor = vm.monitor_registry().monitor(
         ristretto_intrinsics::get_monitor_id(reference(&lock)?)
             .ok_or_else(|| InternalError("missing monitor".to_owned()))?,
@@ -449,9 +449,8 @@ async fn recovery(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Res
     let gc = vm.garbage_collector();
     let function = install_experimental(vm, class, "retain", "([II)[I")?;
     let context = RuntimeContext::new(gc, vm, thread, class)?;
-    let protected = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
-    let weak =
-        ristretto_gc::GcWeak::new(reference(&protected)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let protected = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
+    let weak = reference(&protected)?.downgrade();
     let handle = reference(&protected)?.as_handle_i64();
     collect(gc)?;
     let overhead = Gc::allocation_size(&LiveBytes(Vec::new()))?;
@@ -503,7 +502,7 @@ async fn recovery(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Res
     collect(gc)?;
 
     let context = RuntimeContext::new(gc, vm, thread, class)?;
-    let protected = Value::try_new_object_async(gc, Reference::IntArray(vec![88].into())).await?;
+    let protected = Value::try_new_object_async(gc, Reference::IntArray(vec![88])).await?;
     let handle = reference(&protected)?.as_handle_i64();
     collect(gc)?;
     let length = LIMIT - gc.managed_bytes() - overhead;

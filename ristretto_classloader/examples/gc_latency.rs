@@ -1,7 +1,7 @@
 //! Measures actual Java array mutation and cooperative collection, including large-array disposal.
 #![expect(clippy::print_stdout, clippy::panic_in_result_fn)]
 use ristretto_classfile::ClassFile;
-use ristretto_classloader::{Class, ObjectArray, Reference, Value};
+use ristretto_classloader::{Class, FlatReferenceMut, ObjectArray, Reference, Value};
 use ristretto_gc::{Configuration, GarbageCollector};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &gc,
         Reference::Array(ObjectArray {
             class,
-            elements: vec![Value::Object(None); 1_000_000].into(),
+            elements: vec![Value::Object(None); 1_000_000],
         }),
     )?;
     gc.collect_full()?;
@@ -50,10 +50,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stores = Vec::new();
     let mut minor = Vec::new();
     for i in 0..10_000 {
-        let child = Value::try_new_object(&gc, Reference::ByteArray(vec![42; 128].into()))?;
+        let child = Value::try_new_object(&gc, Reference::ByteArray(vec![42; 128]))?;
         let start = Instant::now();
-        if let Reference::Array(data) = &mut *array.as_reference_mut()? {
-            *data.elements.get_mut(i % 1_000_000).ok_or("array index")? = child;
+        if let FlatReferenceMut::Array(data) = &mut *array.as_reference_mut()? {
+            data.set(i % 1_000_000, child)?;
         }
         stores.push(start.elapsed());
         if i % 100 == 0 {

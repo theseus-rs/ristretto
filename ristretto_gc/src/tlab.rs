@@ -148,16 +148,47 @@ impl Tlab {
         Some(ptr)
     }
 
+    /// Fast-path-only flat JVM allocation (header + zeroed inline payload) that never
+    /// triggers refill, safepoints, or blocking recovery. Returns `None` if a refill or
+    /// LOS allocation is needed.
+    #[inline]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "TLAB cursor is always 16-byte aligned for ObjectHeader"
+    )]
+    pub fn try_alloc_flat_fast_zeroed(
+        &mut self,
+        total_size: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+    ) -> Option<HeapRef> {
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
+        if aligned > MAX_IMMIX_OBJECT_SIZE {
+            return None;
+        }
+        let raw = self.alloc_fast(aligned)?;
+        // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes inside `self.block`.
+        unsafe {
+            if aligned > HEADER_SIZE {
+                std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
+            }
+            let header = raw.cast::<ObjectHeader>();
+            (*header).init(self.alloc_mark_word | extra_flags, type_id, aux);
+            if !self.block.is_null() {
+                let offset = (raw as usize) & crate::arena::BLOCK_MASK;
+                (&*self.block).set_object_start(offset);
+            }
+        }
+        Some(HeapRef(raw.cast::<ObjectHeader>()))
+    }
+
     /// Allocates a flat JVM object (header + zeroed inline payload) using TLAB fast path,
     /// falling back to TLAB refill / LOS on slow path.
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if heap budget or arena storage is exhausted.
     #[inline]
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "TLAB cursor is always 16-byte aligned for ObjectHeader"
-    )]
     pub fn alloc_flat_zeroed(
         &mut self,
         collector: &GarbageCollector,
@@ -167,20 +198,10 @@ impl Tlab {
         aux: u32,
         extra_flags: u64,
     ) -> Result<HeapRef> {
-        let aligned = align_granule(total_size.max(HEADER_SIZE));
-        if aligned <= MAX_IMMIX_OBJECT_SIZE
-            && let Some(raw) = self.alloc_fast(aligned)
-        {
-            // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes.
-            unsafe {
-                if aligned > HEADER_SIZE {
-                    std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
-                }
-                let header = raw.cast::<ObjectHeader>();
-                (*header).init(self.alloc_mark_word | extra_flags, type_id, aux);
-            }
-            return Ok(HeapRef(raw.cast::<ObjectHeader>()));
+        if let Some(href) = self.try_alloc_flat_fast_zeroed(total_size, type_id, aux, extra_flags) {
+            return Ok(href);
         }
+        let aligned = align_granule(total_size.max(HEADER_SIZE));
         self.alloc_flat_slow(collector, slot, aligned, type_id, aux, extra_flags)
     }
 
@@ -243,13 +264,17 @@ impl Tlab {
         // Refill TLAB (try next hole in recyclable block, else acquire new recyclable/empty block).
         self.refill(collector, slot, aligned, true)?;
         let raw = self.alloc_fast(aligned).ok_or(Error::OutOfMemory)?;
-        // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes.
+        // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes inside `self.block`.
         unsafe {
             if aligned > HEADER_SIZE {
                 std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
             }
             let header = raw.cast::<ObjectHeader>();
             (*header).init(self.alloc_mark_word | extra_flags, type_id, aux);
+            if !self.block.is_null() {
+                let offset = (raw as usize) & crate::arena::BLOCK_MASK;
+                (&*self.block).set_object_start(offset);
+            }
         }
         Ok(HeapRef(raw.cast::<ObjectHeader>()))
     }
@@ -459,6 +484,34 @@ pub(crate) fn with_current_tlab<R>(
         .flatten()
 }
 
+/// Non-blocking variant of [`with_current_tlab`] using `try_lock()`, safe to invoke while
+/// holding interpreter stack locks without risk of lock-order inversion.
+#[inline]
+pub(crate) fn try_with_current_tlab<R>(
+    collector: &GarbageCollector,
+    f: impl FnOnce(&mut Tlab, &MutatorSlot) -> R,
+) -> Option<R> {
+    CURRENT_CONTEXT
+        .try_with(|cell| {
+            let ptr = cell.get();
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `CURRENT_CONTEXT` is only non-null while `AttachGuard` keeps `inner` alive.
+            let inner = unsafe { &*ptr };
+            if !std::ptr::eq(Arc::as_ptr(&inner.collector), collector) {
+                return None;
+            }
+            let Ok(mut guard) = inner.slot.tlab.try_lock() else {
+                return None;
+            };
+            let tlab = guard.as_mut()?;
+            Some(f(tlab, &inner.slot))
+        })
+        .ok()
+        .flatten()
+}
+
 /// Shared inner state of an [`ExecutionContext`].
 pub(crate) struct ExecutionContextInner {
     pub(crate) collector: Arc<GarbageCollector>,
@@ -626,6 +679,37 @@ impl ExecutionContext {
     #[must_use]
     pub fn slot(&self) -> &Arc<MutatorSlot> {
         &self.inner.slot
+    }
+
+    /// Fast 1-instruction check for a pending thread-local GC handshake.
+    #[inline]
+    #[must_use]
+    pub fn safepoint_requested(&self) -> bool {
+        self.inner.slot.safepoint_flag.load(Ordering::Relaxed) != 0
+    }
+
+    /// Acknowledges any pending thread-local GC handshake (scans roots, flushes SATB/counters,
+    /// refreshes `alloc_mark_word`). Must NOT be called while holding locks that the registered
+    /// `FrameRootScanner` acquires.
+    #[inline]
+    pub fn poll_safepoint_if_needed(&self) {
+        if self.inner.slot.safepoint_flag.load(Ordering::Relaxed) != 0 {
+            self.poll_safepoint_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_safepoint_slow(&self) {
+        let mut guard = self
+            .inner
+            .slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            tlab.poll_safepoint(&self.inner.collector, &self.inner.slot);
+        }
     }
 
     /// Returns root occupancy statistics for this collector.

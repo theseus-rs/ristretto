@@ -168,7 +168,10 @@ pub async fn getmntent_0<T: Thread + 'static>(
     };
 
     let gc = vm.garbage_collector();
-    if !matches!(&*entry_value.as_reference()?, Reference::Object(_)) {
+    if !matches!(
+        &*entry_value.as_reference()?,
+        ristretto_classloader::FlatReference::Object(_)
+    ) {
         return Ok(Some(Value::Int(-1)));
     }
     let values = [
@@ -190,7 +193,7 @@ pub async fn getmntent_0<T: Thread + 'static>(
         ),
     ];
     let mut guard = entry_value.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Ok(Some(Value::Int(-1)));
     };
     for (name, value) in values {
@@ -462,6 +465,7 @@ pub async fn getlinelen<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::FlatReference;
     use ristretto_types::Error;
 
     #[tokio::test]
@@ -617,14 +621,14 @@ mod tests {
         }
         let directory = {
             let entry_reference = entry.as_reference().expect("entry reference");
-            let Reference::Object(entry_object) = &*entry_reference else {
+            let FlatReference::Object(entry_object) = &*entry_reference else {
                 panic!("expected mount entry object");
             };
             entry_object.value("dir").expect("dir field")
         };
         let directory = {
             let directory_reference = directory.as_reference().expect("dir reference");
-            let Reference::ByteArray(directory) = &*directory_reference else {
+            let FlatReference::ByteArray(directory) = &*directory_reference else {
                 panic!("expected byte array mount directory");
             };
             directory

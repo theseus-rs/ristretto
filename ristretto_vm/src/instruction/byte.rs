@@ -1,8 +1,9 @@
 use crate::Error::InvalidStackValue;
 use crate::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
 use crate::Result;
+use crate::flat_fast;
 use crate::operand_stack::OperandStack;
-use ristretto_classloader::Reference;
+use ristretto_classloader::{FastArrayAccess, GcObject};
 
 /// # References
 ///
@@ -10,32 +11,29 @@ use ristretto_classloader::Reference;
 #[inline]
 pub(crate) fn baload(stack: &mut OperandStack) -> Result<()> {
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let guard = reference.read();
-    let (Reference::BooleanArray(array) | Reference::ByteArray(array)) = &*guard else {
-        return Err(InvalidStackValue {
-            expected: "byte or boolean array".to_string(),
-            actual: guard.to_string(),
-        });
-    };
-
-    let original_index = index;
-    let length = array.len();
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    let Some(value) = array.get(index) else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
+    }
+    match flat_fast::read_byte_elem(href, index) {
+        FastArrayAccess::Ok(value) => {
+            stack.push_int(i32::from(value))?;
+            Ok(())
         }
-        .into());
-    };
-    stack.push_int(i32::from(*value))?;
-    Ok(())
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "byte or boolean array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 /// # References
@@ -45,59 +43,38 @@ pub(crate) fn baload(stack: &mut OperandStack) -> Result<()> {
 pub(crate) fn bastore(stack: &mut OperandStack) -> Result<()> {
     let value = stack.pop_int()?;
     let index = stack.pop_int()?;
-    let Some(reference) = stack.pop_object()? else {
+    let href = stack.pop_heap_ref()?;
+    if href.is_null() {
         return Err(NullPointerException(None).into());
-    };
-    let mut guard = reference.write();
-    let (array, is_boolean) = match &mut *guard {
-        Reference::BooleanArray(array) => (array, true),
-        Reference::ByteArray(array) => (array, false),
-        _ => {
-            return Err(InvalidStackValue {
-                expected: "byte or boolean array".to_string(),
-                actual: guard.to_string(),
-            });
-        }
-    };
-
-    let length = array.len();
-    let original_index = index;
-    let index = usize::try_from(index).map_err(|_| ArrayIndexOutOfBoundsException {
-        index: original_index,
-        length,
-    })?;
-    if let Some(element) = array.get_mut(index) {
-        #[expect(clippy::cast_possible_truncation)]
-        {
-            *element = if is_boolean {
-                (value & 1) as i8
-            } else {
-                value as i8
-            };
-        }
-    } else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: original_index,
-            length,
-        }
-        .into());
     }
-    Ok(())
+    match flat_fast::write_byte_elem(href, index, value) {
+        FastArrayAccess::Ok(()) => Ok(()),
+        FastArrayAccess::OutOfBounds { index, length } => {
+            Err(ArrayIndexOutOfBoundsException { index, length }.into())
+        }
+        FastArrayAccess::WrongType => {
+            let actual = stack
+                .collector()
+                .and_then(|gc| GcObject::from_heap_ref_rooted(gc, href))
+                .map_or_else(|| "<managed>".to_owned(), |o| o.to_string());
+            Err(InvalidStackValue {
+                expected: "byte or boolean array".to_string(),
+                actual,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::Error::JavaError;
-    use ristretto_classloader::Value;
+    use ristretto_classloader::{Reference, Value};
 
     #[tokio::test]
     async fn bastore_boolean_uses_low_bit() -> Result<()> {
         let (vm, _thread) = crate::test::thread().await?;
-        let array = Value::new_object(
-            vm.garbage_collector(),
-            Reference::BooleanArray(vec![0].into()),
-        );
+        let array = Value::new_object(vm.garbage_collector(), Reference::BooleanArray(vec![0]));
         for value in [2, 3, -1, -2, 128, 255, i32::MIN, i32::MAX] {
             let mut stack = OperandStack::with_max_size(3);
             stack.push(array.clone())?;

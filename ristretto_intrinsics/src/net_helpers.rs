@@ -189,7 +189,7 @@ pub(crate) fn set_inet_address_value(inet_addr: &Value, address: InetAddressValu
             for (target, source) in bytes.iter_mut().zip(address.octets()) {
                 *target = source as i8;
             }
-            drop(bytes);
+            let _ = bytes;
             let mut holder = holder_value.as_object_mut()?;
             holder.set_value(
                 "scope_id",

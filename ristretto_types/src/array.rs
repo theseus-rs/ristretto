@@ -2,7 +2,7 @@
 
 use crate::{JavaError, Result};
 use ristretto_classfile::BaseType;
-use ristretto_classloader::{ArrayElements, Class, ObjectArray, Reference, Value};
+use ristretto_classloader::{Class, GcObject, Reference, flat_array_alloc_size};
 use std::sync::Arc;
 
 /// Shares the cooperative work allowance across every level of a Java
@@ -97,10 +97,9 @@ pub async fn allocate_null_reference_array_in_async(
     class: Arc<Class>,
     length: usize,
 ) -> Result<Reference> {
-    gc.make_room_async(array_allocation_size(length, size_of::<Value>())?)
-        .await?;
-    let elements = ArrayElements::try_null_in_async(gc, length).await?;
-    Ok(Reference::Array(ObjectArray { class, elements }))
+    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let array = GcObject::try_new_reference_array_async(&collector, &class, length).await?;
+    Ok(Reference::Flat(array))
 }
 
 /// Allocates a zero-initialized primitive array using its Java storage representation.
@@ -113,14 +112,14 @@ pub async fn allocate_null_reference_array_in_async(
 /// Returns `OutOfMemoryError` if the backing storage cannot be allocated.
 pub fn allocate_primitive_array(base_type: &BaseType, length: usize) -> Result<Reference> {
     Ok(match base_type {
-        BaseType::Boolean => Reference::BooleanArray(allocate_array(length, 0)?.into()),
-        BaseType::Byte => Reference::ByteArray(allocate_array(length, 0)?.into()),
-        BaseType::Char => Reference::CharArray(allocate_array(length, 0)?.into()),
-        BaseType::Short => Reference::ShortArray(allocate_array(length, 0)?.into()),
-        BaseType::Int => Reference::IntArray(allocate_array(length, 0)?.into()),
-        BaseType::Long => Reference::LongArray(allocate_array(length, 0)?.into()),
-        BaseType::Float => Reference::FloatArray(allocate_array(length, 0.0)?.into()),
-        BaseType::Double => Reference::DoubleArray(allocate_array(length, 0.0)?.into()),
+        BaseType::Boolean => Reference::BooleanArray(allocate_array(length, 0)?),
+        BaseType::Byte => Reference::ByteArray(allocate_array(length, 0)?),
+        BaseType::Char => Reference::CharArray(allocate_array(length, 0)?),
+        BaseType::Short => Reference::ShortArray(allocate_array(length, 0)?),
+        BaseType::Int => Reference::IntArray(allocate_array(length, 0)?),
+        BaseType::Long => Reference::LongArray(allocate_array(length, 0)?),
+        BaseType::Float => Reference::FloatArray(allocate_array(length, 0.0)?),
+        BaseType::Double => Reference::DoubleArray(allocate_array(length, 0.0)?),
     })
 }
 
@@ -137,17 +136,10 @@ pub fn check_array_allocation(
 }
 
 fn array_allocation_size(length: usize, element_size: usize) -> Result<usize> {
-    let bytes = length
-        .checked_mul(element_size)
-        .ok_or(ristretto_gc::Error::OutOfMemory)?;
-    Ok(
-        ristretto_gc::Gc::<ristretto_gc::sync::RwLock<Reference>>::allocation_size_with_external(
-            bytes,
-        )?,
-    )
+    Ok(flat_array_alloc_size(length, element_size)?.0)
 }
 
-/// Allocates primitive storage after checking the managed heap budget.
+/// Allocates primitive storage directly inside the collector's flat Immix heap.
 /// # Errors
 /// Returns `OutOfMemoryError` if either the budget or backing allocator is exhausted.
 pub fn allocate_primitive_array_in(
@@ -155,16 +147,9 @@ pub fn allocate_primitive_array_in(
     base_type: &BaseType,
     length: usize,
 ) -> Result<Reference> {
-    Ok(match base_type {
-        BaseType::Boolean => Reference::BooleanArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Byte => Reference::ByteArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Char => Reference::CharArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Short => Reference::ShortArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Int => Reference::IntArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Long => Reference::LongArray(allocate_array_in(gc, length, 0)?),
-        BaseType::Float => Reference::FloatArray(allocate_array_in(gc, length, 0.0)?),
-        BaseType::Double => Reference::DoubleArray(allocate_array_in(gc, length, 0.0)?),
-    })
+    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let array = GcObject::try_new_primitive_array(&collector, base_type, length)?;
+    Ok(Reference::Flat(array))
 }
 
 /// Allocates zeroed primitive storage without completing full GC cycles inline.
@@ -175,22 +160,16 @@ pub async fn allocate_primitive_array_in_async(
     base_type: &BaseType,
     length: usize,
 ) -> Result<Reference> {
-    Ok(match base_type {
-        BaseType::Boolean => Reference::BooleanArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Byte => Reference::ByteArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Char => Reference::CharArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Short => Reference::ShortArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Int => Reference::IntArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Long => Reference::LongArray(allocate_array_in_async(gc, length, 0).await?),
-        BaseType::Float => Reference::FloatArray(allocate_array_in_async(gc, length, 0.0).await?),
-        BaseType::Double => Reference::DoubleArray(allocate_array_in_async(gc, length, 0.0).await?),
-    })
+    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let array = GcObject::try_new_primitive_array_async(&collector, base_type, length).await?;
+    Ok(Reference::Flat(array))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
+    use ristretto_classloader::Value;
 
     #[tokio::test]
     async fn reference_array_preflight_matches_the_published_charge() -> Result<()> {
@@ -313,12 +292,10 @@ mod tests {
             let expected = allocate_primitive_array(&base_type, 17)?;
             assert_eq!(array, expected);
             let value = Value::try_new_object(&gc, array)?;
-            let heap = gc.region_heap().expect("region heap");
-            assert!(heap.statistics().occupied_bytes > 0);
-            assert_eq!(heap.statistics().bytes_staged, 0);
+            assert!(gc.managed_bytes() > 0);
             drop(value);
             gc.collect_full()?;
-            assert_eq!(heap.statistics().occupied_bytes, 0);
+            assert_eq!(gc.managed_bytes(), 0);
         }
         Ok(())
     }

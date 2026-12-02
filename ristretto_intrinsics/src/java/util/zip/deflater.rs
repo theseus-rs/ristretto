@@ -225,7 +225,7 @@ pub fn deflate_bytes<T: Thread + 'static>(
 
     // Copy output to array
     if bytes_written > 0 {
-        let mut guard = output_ref.write();
+        let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
         copy_output_bytes(output_bytes, out_off, &output_buffer, bytes_written)?;
     }
@@ -359,7 +359,7 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
 
     // Get input bytes
     let input_bytes: Vec<u8> = {
-        let guard = input_ref.read();
+        let guard = input_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         if in_len == 0 {
             Vec::new()
@@ -442,7 +442,7 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
 
     // Copy output to array
     if bytes_written > 0 {
-        let mut guard = output_ref.write();
+        let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let bytes_written = bytes_written as usize;
@@ -597,7 +597,7 @@ pub fn set_dictionary<T: Thread + 'static>(
 
     // Get dictionary bytes
     let dict_bytes: Vec<u8> = {
-        let guard = dict_ref.read();
+        let guard = dict_ref.as_reference()?;
         let bytes = guard.as_byte_vec_ref()?;
         let end = checked_array_end(off, len, bytes.len())?;
         bounds::range(bytes, off..end, "Deflater dictionary")?

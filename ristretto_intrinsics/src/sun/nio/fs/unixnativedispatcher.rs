@@ -60,7 +60,7 @@ bitflags! {
 #[cfg(target_family = "unix")]
 #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn set_unix_metadata_fields(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     metadata: &std::fs::Metadata,
 ) -> Result<()> {
     object.set_value("st_mode", Value::Int(metadata.mode() as i32))?;
@@ -82,7 +82,10 @@ fn set_unix_metadata_fields(
 
 #[cfg(target_family = "unix")]
 #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_wrap))]
-fn set_stat_fields(object: &mut ristretto_classloader::Object, stat: &libc::stat) -> Result<()> {
+fn set_stat_fields(
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
+    stat: &libc::stat,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     let (mode, inode, device, raw_device, link_count, user_id, group_id) = (
         i32::from(stat.st_mode),
@@ -176,7 +179,7 @@ const fn wrapping_i64_from_u64(value: u64) -> i64 {
 }
 
 fn set_optional_field(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     name: &str,
     value: Value,
 ) -> Result<()> {
@@ -188,7 +191,7 @@ fn set_optional_field(
 }
 
 fn set_birthtime_fields(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     seconds: i64,
     nanoseconds: i64,
     available: bool,
@@ -227,7 +230,7 @@ const fn linux_statx_supported() -> bool {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn set_linux_birthtime_fields(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     directory_fd: i32,
     path: &std::ffi::CStr,
     flags: i32,
@@ -263,7 +266,7 @@ fn set_linux_birthtime_fields(
 
 #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
 fn set_linux_birthtime_fields(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     _directory_fd: i32,
     _path: &std::ffi::CStr,
     _flags: i32,
@@ -296,7 +299,7 @@ fn system_time_parts(time: std::io::Result<std::time::SystemTime>) -> (i64, i64)
 #[cfg(not(target_family = "unix"))]
 #[expect(clippy::cast_possible_wrap)]
 fn set_unix_metadata_fields(
-    object: &mut ristretto_classloader::Object,
+    object: &mut ristretto_classloader::FlatObjectView<'_>,
     metadata: &std::fs::Metadata,
 ) -> Result<()> {
     let mode = portable_file_mode(metadata);
@@ -1445,7 +1448,7 @@ pub async fn fstat_0<T: Thread + 'static>(
     };
 
     let mut guard = attributes.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError(
             "fstat0: attributes is not an object".to_string(),
         ));
@@ -1507,7 +1510,7 @@ pub async fn fstatat_0<T: Thread + 'static>(
     }
 
     let mut guard = attributes.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError(
             "fstatat0: attributes is not an object".to_string(),
         ));
@@ -1978,7 +1981,7 @@ pub async fn lstat_0<T: Thread + 'static>(
     };
 
     let mut guard = attributes.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError(
             "lstat0: attributes is not an object".to_string(),
         ));
@@ -2715,7 +2718,7 @@ pub fn stat_0_1<T: Thread + 'static>(
     };
 
     let mut guard = attributes.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError(
             "stat0: attributes is not an object".to_string(),
         ));
@@ -2812,7 +2815,7 @@ pub async fn statvfs_0<T: Thread + 'static>(
         }
 
         let mut guard = attributes.as_reference_mut()?;
-        let Reference::Object(object) = &mut *guard else {
+        let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
             return Err(InternalError(
                 "statvfs0: attributes is not an object".to_string(),
             ));
@@ -3091,6 +3094,7 @@ pub async fn write_0<T: Thread + 'static>(
 #[cfg(all(test, target_family = "unix", not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use ristretto_classloader::FlatReference;
     use zerocopy::transmute_ref;
 
     /// Write a null-terminated C string into native memory and return its address.
@@ -4356,8 +4360,8 @@ mod tests {
             params.push_long(directory_handle);
             match readdir(thread.clone(), params).await? {
                 Some(Value::Object(Some(reference))) => {
-                    let reference = reference.read();
-                    let Reference::ByteArray(name) = &*reference else {
+                    let reference = reference.as_reference()?;
+                    let FlatReference::ByteArray(name) = reference else {
                         panic!("expected byte array")
                     };
                     let name: Vec<u8> = name.iter().map(|byte| byte.cast_unsigned()).collect();

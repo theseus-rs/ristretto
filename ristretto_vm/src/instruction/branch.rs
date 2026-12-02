@@ -129,14 +129,9 @@ pub(crate) fn if_icmple(stack: &mut OperandStack) -> Result<bool> {
 /// - [JVMS §6.5.if_acmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_acmp_cond)
 #[inline]
 pub(crate) fn if_acmpeq(stack: &mut OperandStack) -> Result<bool> {
-    let value2 = stack.pop_object()?;
-    let value1 = stack.pop_object()?;
-
-    match (value1, value2) {
-        (None, None) => Ok(true),
-        (Some(_), None) | (None, Some(_)) => Ok(false),
-        (Some(value1), Some(value2)) => Ok(value1.ptr_eq(&value2)),
-    }
+    let value2 = stack.pop_heap_ref()?;
+    let value1 = stack.pop_heap_ref()?;
+    Ok(value1 == value2)
 }
 
 /// # References
@@ -144,14 +139,9 @@ pub(crate) fn if_acmpeq(stack: &mut OperandStack) -> Result<bool> {
 /// - [JVMS §6.5.if_acmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_acmp_cond)
 #[inline]
 pub(crate) fn if_acmpne(stack: &mut OperandStack) -> Result<bool> {
-    let value2 = stack.pop_object()?;
-    let value1 = stack.pop_object()?;
-
-    match (value1, value2) {
-        (None, None) => Ok(false),
-        (Some(_), None) | (None, Some(_)) => Ok(true),
-        (Some(value1), Some(value2)) => Ok(!value1.ptr_eq(&value2)),
-    }
+    let value2 = stack.pop_heap_ref()?;
+    let value1 = stack.pop_heap_ref()?;
+    Ok(value1 != value2)
 }
 
 /// # References
@@ -279,7 +269,7 @@ pub(crate) fn r#return() -> Result<ExecutionResult> {
 /// - [JVMS §6.5.ifnull](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ifnull)
 #[inline]
 pub(crate) fn ifnull(stack: &mut OperandStack) -> Result<bool> {
-    Ok(stack.pop_object()?.is_none())
+    Ok(stack.pop_heap_ref()?.is_null())
 }
 
 /// # References
@@ -287,7 +277,7 @@ pub(crate) fn ifnull(stack: &mut OperandStack) -> Result<bool> {
 /// - [JVMS §6.5.ifnonnull](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ifnonnull)
 #[inline]
 pub(crate) fn ifnonnull(stack: &mut OperandStack) -> Result<bool> {
-    Ok(stack.pop_object()?.is_some())
+    Ok(!stack.pop_heap_ref()?.is_null())
 }
 
 #[cfg(test)]
@@ -295,8 +285,6 @@ mod test {
     use super::*;
     use crate::java_object::JavaObject;
     use ristretto_classloader::Value;
-    use ristretto_gc::Gc;
-    use ristretto_gc::sync::RwLock;
 
     #[test]
     fn test_ifeq_equal() -> Result<()> {
@@ -716,14 +704,8 @@ mod test {
         let class2 = class2.to_object(&thread).await?;
 
         let stack = &mut OperandStack::with_max_size(2);
-        let class1 = class1.as_reference()?.clone();
-        stack.push_object(Some(
-            Gc::new(thread.vm()?.garbage_collector(), RwLock::new(class1)).clone_gc(),
-        ))?;
-        let class2 = class2.as_reference()?.clone();
-        stack.push_object(Some(
-            Gc::new(thread.vm()?.garbage_collector(), RwLock::new(class2)).clone_gc(),
-        ))?;
+        stack.push(class1)?;
+        stack.push(class2)?;
         let result = if_acmpne(stack)?;
         assert!(result);
         Ok(())

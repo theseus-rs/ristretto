@@ -6,6 +6,7 @@ use crate::field_ref_cache::{ResolvedFieldRef, resolve_field_ref};
 use crate::frame::{ExecutionResult, Frame};
 use crate::operand_stack::OperandStack;
 use ristretto_classfile::attributes::Instruction;
+use ristretto_classloader::GcObject;
 use std::sync::OnceLock;
 
 impl ResolvedFieldRef {
@@ -25,21 +26,41 @@ impl ResolvedFieldRef {
             Instruction::Getstatic(_) => stack.push(self.get_static()?)?,
             Instruction::Putstatic(_) => self.put_static(stack.pop()?)?,
             Instruction::Getfield(_) => {
-                let object = stack.pop()?;
-                if object.is_null() {
+                let href = stack.pop_heap_ref()?;
+                if href.is_null() {
                     return Err(NullPointerException(None).into());
                 }
-                let object = object.as_object_ref()?;
-                stack.push(self.get(&object)?)?;
+                if let Some(gc) = stack.collector() {
+                    if let Some(value) = self.try_get_raw(gc, href) {
+                        stack.push_frame_value(value)?;
+                        return Ok(ExecutionResult::Continue);
+                    }
+                    let obj = GcObject::from_heap_ref_rooted(gc, href)
+                        .ok_or(NullPointerException(None))?;
+                    let object = obj.as_object_view()?;
+                    stack.push(self.get(&object)?)?;
+                } else {
+                    return Err(NullPointerException(None).into());
+                }
             }
             Instruction::Putfield(_) => {
-                let value = stack.pop()?;
-                let object = stack.pop()?;
-                if object.is_null() {
+                let value = stack.pop_frame_value()?;
+                let href = stack.pop_heap_ref()?;
+                if href.is_null() {
                     return Err(NullPointerException(None).into());
                 }
-                let mut object = object.as_reference_mut()?;
-                self.put(&mut object, value)?;
+                if let Some(gc) = stack.collector() {
+                    if self.try_put_raw(gc, href, value)? {
+                        return Ok(ExecutionResult::Continue);
+                    }
+                    let obj = GcObject::from_heap_ref_rooted(gc, href)
+                        .ok_or(NullPointerException(None))?;
+                    let rooted_val = value.into_value(Some(gc), None);
+                    let mut object = obj.as_reference_mut()?;
+                    self.put(&mut object, rooted_val)?;
+                } else {
+                    return Err(NullPointerException(None).into());
+                }
             }
             _ => {
                 return Err(crate::Error::InternalError(format!(

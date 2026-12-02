@@ -1,11 +1,10 @@
 //! A held object-array slice preserves roots while collection finishes independently.
 #![expect(clippy::panic_in_result_fn)]
 use ristretto_classfile::{ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType};
-use ristretto_classloader::{Class, Object, ObjectArray, Reference, Result, Value};
-use ristretto_gc::sync::{MappedRwLockWriteGuard, RwLock};
-use ristretto_gc::{
-    Configuration, GarbageCollector, GcWeak, ReferenceKind, RootStorage, Trace, TraceProgress,
+use ristretto_classloader::{
+    Class, GcObject, GcObjectWeak, Object, ObjectArray, Reference, Result, Value,
 };
+use ristretto_gc::{Configuration, GarbageCollector, RootStorage};
 use std::sync::Arc;
 
 fn collectors() -> impl Iterator<Item = Arc<GarbageCollector>> {
@@ -68,14 +67,14 @@ fn array(gc: &Arc<GarbageCollector>, values: Vec<Value>) -> Result<Value> {
         gc,
         Reference::Array(ObjectArray {
             class,
-            elements: values.into(),
+            elements: values,
         }),
     ))
 }
 
-fn weak(value: &Value) -> Result<GcWeak<RwLock<Reference>>> {
+fn weak(value: &Value) -> Result<GcObjectWeak> {
     match value {
-        Value::Object(Some(handle)) => Ok(GcWeak::new(handle, ReferenceKind::Weak, 0)),
+        Value::Object(Some(handle)) => Ok(handle.downgrade()),
         _ => Err(ristretto_classloader::Error::InternalError(
             "expected object".into(),
         )),
@@ -85,15 +84,12 @@ fn weak(value: &Value) -> Result<GcWeak<RwLock<Reference>>> {
 #[test]
 fn held_array_projection_allows_collection() -> Result<()> {
     for gc in collectors() {
-        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8].into()));
+        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
         let child_weak = weak(&child)?;
         let source = array(&gc, vec![child])?;
         let (_, guard) = source.as_class_vec_mut()?;
         for _ in 0..3 {
-            drop(Value::new_object(
-                &gc,
-                Reference::ByteArray(vec![7_i8].into()),
-            ));
+            drop(Value::new_object(&gc, Reference::ByteArray(vec![7_i8])));
             gc.collect();
             finish(&gc)?;
             assert!(
@@ -103,7 +99,7 @@ fn held_array_projection_allows_collection() -> Result<()> {
             assert_eq!(gc.statistics()?.live_objects, 2);
             assert_eq!(guard.len(), 1);
         }
-        gc.collect_old();
+        gc.collect();
         finish(&gc)?;
         gc.collect_young();
         finish(&gc)?;
@@ -120,24 +116,20 @@ fn held_array_projection_allows_collection() -> Result<()> {
 #[test]
 fn array_replacements_and_nested_escapes_release_obsolete_roots() -> Result<()> {
     for gc in collectors() {
-        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8].into()));
+        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
         let child_weak = weak(&child)?;
         let source = array(&gc, vec![child])?;
-        let (_, guard) = source.as_class_vec_mut()?;
-        let guard = MappedRwLockWriteGuard::try_map(guard, |_| None::<&mut Value>)
-            .expect_err("failed nested map retains certification");
-        let mut guard =
-            MappedRwLockWriteGuard::map(guard, |values| values.first_mut().expect("element"));
-        let pointer = std::ptr::from_ref(&*guard);
-        let replacement = Value::new_object(&gc, Reference::IntArray(vec![17].into()));
+        let (_, mut guard) = source.as_class_vec_mut()?;
+        let replacement = Value::new_object(&gc, Reference::IntArray(vec![17]));
         let replacement_weak = weak(&replacement)?;
-        let escaped = std::mem::replace(&mut *guard, replacement);
+        let escaped = std::mem::replace(guard.first_mut().expect("element"), replacement);
         gc.collect();
         finish(&gc)?;
         assert!(child_weak.upgrade().is_some());
         assert!(replacement_weak.upgrade().is_some());
         assert_eq!(&*escaped.as_byte_vec_ref()?, &[42]);
         drop(escaped);
+        drop(guard);
         for _ in 0..3 {
             gc.collect();
             finish(&gc)?;
@@ -147,26 +139,17 @@ fn array_replacements_and_nested_escapes_release_obsolete_roots() -> Result<()> 
             "replaced Value retained its old root"
         );
         assert!(replacement_weak.upgrade().is_some());
-        assert_eq!(&*guard.as_int_vec_ref()?, &[17]);
-        assert_eq!(std::ptr::from_ref(&*guard), pointer);
+        let (_, mut guard) = source.as_class_vec_mut()?;
+        assert_eq!(&*guard.first().expect("element").as_int_vec_ref()?, &[17]);
         assert_eq!(gc.statistics()?.live_objects, 2);
-        *guard = Value::Object(None);
+        *guard.first_mut().expect("element") = Value::Object(None);
+        drop(guard);
         for _ in 0..3 {
             gc.collect();
             finish(&gc)?;
         }
         assert!(replacement_weak.upgrade().is_none());
         assert_eq!(gc.statistics()?.live_objects, 1);
-        drop(guard);
-        // A later unrestricted writer is not covered by the old certificate.
-        let ordinary = source.as_reference_mut()?;
-        if let Value::Object(Some(owner)) = &source {
-            assert!(matches!(
-                (**owner).trace_step(&gc, 0, 8),
-                TraceProgress::Busy
-            ));
-        }
-        drop(ordinary);
         drop(source);
         gc.stop()?;
         assert_eq!(gc.managed_bytes(), 0);
@@ -202,7 +185,7 @@ fn conditional_instance(gc: &Arc<GarbageCollector>, target: Value) -> Result<Val
 #[test]
 fn rooted_array_targets_still_process_conditional_references() -> Result<()> {
     for gc in collectors() {
-        let target = Value::new_object(&gc, Reference::ByteArray(vec![42_i8].into()));
+        let target = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
         let target_weak = weak(&target)?;
         let reference = conditional_instance(&gc, target)?;
         let reference_weak = weak(&reference)?;
@@ -225,16 +208,17 @@ fn rooted_array_targets_still_process_conditional_references() -> Result<()> {
             target_weak.upgrade().is_none(),
             "conditional target was strengthened"
         );
-        let pending = gc
-            .take_pending_reference::<RwLock<Reference>>()?
+        let (header, root_slot) = gc
+            .take_pending_flat_reference()
             .expect("conditional owner enqueued");
+        let pending = GcObject::from_owned_root(&gc, header, root_slot);
         assert_eq!(pending.identity(), expected);
         assert!(
             !gc.has_pending_references(),
             "duplicate conditional delivery"
         );
         assert!(matches!(
-            pending.read().as_object_ref()?.value_at_slot(0)?,
+            pending.as_object_view()?.value_at_slot(0)?,
             Value::Object(None)
         ));
         drop(pending);
@@ -251,7 +235,7 @@ fn rooted_array_targets_still_process_conditional_references() -> Result<()> {
 fn rooted_array_foreign_fields_keep_source_heap_protection() -> Result<()> {
     for gc in collectors() {
         let source_gc = GarbageCollector::new();
-        let child = Value::new_object(&source_gc, Reference::ByteArray(vec![42_i8].into()));
+        let child = Value::new_object(&source_gc, Reference::ByteArray(vec![42_i8]));
         let child_weak = weak(&child)?;
         let owner = array(&gc, vec![child])?;
         let (_, mut guard) = owner.as_class_vec_mut()?;
@@ -262,13 +246,13 @@ fn rooted_array_foreign_fields_keep_source_heap_protection() -> Result<()> {
             assert!(child_weak.upgrade().is_some());
         }
         *guard.first_mut().expect("foreign child") = Value::Object(None);
+        drop(guard);
         for _ in 0..3 {
             source_gc.collect_full()?;
             gc.collect();
             finish(&gc)?;
         }
         assert!(child_weak.upgrade().is_none());
-        drop(guard);
         drop(owner);
         gc.stop()?;
         source_gc.stop()?;

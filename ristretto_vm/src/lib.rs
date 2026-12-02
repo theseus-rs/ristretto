@@ -73,6 +73,7 @@ pub mod execution_measurement;
 #[cfg(feature = "execution-profile")]
 pub mod execution_profile;
 mod field_ref_cache;
+mod flat_fast;
 mod frame;
 mod instruction;
 mod intrinsic_methods;

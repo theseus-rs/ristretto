@@ -9,8 +9,8 @@ mod gc_support;
 mod region_stats;
 
 use gc_support::Histogram;
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::{Configuration, GarbageCollector, HeapBuffer, TimingStatistics};
+use ristretto_classloader::{GcObject, Value};
+use ristretto_gc::{Configuration, GarbageCollector, TYPE_ID_BYTE_ARRAY, TimingStatistics};
 use std::cell::Cell;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -115,13 +115,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 while started.elapsed() < Duration::from_secs(seconds) {
                     let begin = Instant::now();
                     let value = if mode == "async" {
-                        let data =
-                            HeapBuffer::try_with_fn_in_async(&gc, payload_bytes, |_| Ok(7_i8))
-                                .await?;
-                        Value::try_new_object_async(&gc, Reference::ByteArray(data)).await?
+                        Value::Object(Some(
+                            GcObject::try_from_primitive_iter_async(
+                                &gc,
+                                TYPE_ID_BYTE_ARRAY,
+                                payload_bytes,
+                                |_| Ok(7_i8),
+                            )
+                            .await?,
+                        ))
                     } else {
-                        let data = HeapBuffer::try_with_fn_in(&gc, payload_bytes, |_| Ok(7_i8))?;
-                        Value::try_new_object(&gc, Reference::ByteArray(data))?
+                        let data = vec![7_i8; payload_bytes];
+                        Value::Object(Some(GcObject::try_from_primitive_slice(
+                            &gc,
+                            TYPE_ID_BYTE_ARRAY,
+                            &data,
+                        )?))
                     };
                     let slot = usize::try_from(count % 512)?;
                     if let Some(root) = roots.get_mut(slot) {
@@ -179,7 +188,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let statistics = gc.statistics()?;
     let regions = gc.region_heap().map_or_default(|heap| heap.statistics());
     assert_eq!(statistics.live_objects, 0);
-    assert_eq!(regions.shared_committed_bytes, 0);
+    assert_eq!(regions.committed_bytes, 0);
     let final_roots = gc.root_statistics();
     assert_eq!(final_roots.slot_roots, 0);
     assert_eq!(final_roots.compatibility_roots, 0);

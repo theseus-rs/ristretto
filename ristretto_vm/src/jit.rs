@@ -7,7 +7,7 @@ use rayon::ThreadPoolBuilder;
 #[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
 use ristretto_classloader::{Class, Method, Value};
-use ristretto_gc::{GarbageCollector, Gc};
+use ristretto_gc::GarbageCollector;
 use ristretto_jit::Function;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
@@ -800,7 +800,8 @@ fn convert_to_vm(
         ristretto_jit::Value::F64(value) => Value::from(*value),
         ristretto_jit::Value::Ptr(0) => Value::Object(None),
         ristretto_jit::Value::Ptr(ptr) => {
-            let gc_ref = Gc::from_handle_rooted(collector, *ptr)?;
+            let gc_ref = ristretto_classloader::GcObject::from_handle_rooted(collector, *ptr)
+                .ok_or_else(|| InternalError(format!("invalid GC handle {ptr}")))?;
             Value::Object(Some(gc_ref))
         }
     };
@@ -1048,9 +1049,10 @@ mod tests {
     #[test]
     fn reference_results_hold_an_owner_and_reject_foreign_or_retired_handles() -> Result<()> {
         let heap = GarbageCollector::new();
-        let root = Gc::try_new(
+        let root = ristretto_classloader::GcObject::try_from_primitive_slice(
             &heap,
-            ristretto_gc::sync::RwLock::new(ristretto_classloader::Reference::from(vec![42_i8])),
+            ristretto_gc::TYPE_ID_BYTE_ARRAY,
+            &[42_i8],
         )?;
         let encoded = ristretto_jit::Value::Ptr(root.as_handle_i64());
         assert!(convert_to_vm(&GarbageCollector::new(), &encoded).is_err());

@@ -650,8 +650,17 @@ unsafe impl Sync for ContiguousState {}
 impl Drop for ContiguousState {
     fn drop(&mut self) {
         // Free any lazy `DropList`s attached to initialized blocks before unmapping.
+        // Skip continuation blocks of currently active multi-block LOS spans because their
+        // bytes hold live LOS payload data rather than a `BlockHeader`.
         for idx in 0..self.initialized_blocks {
-            // SAFETY: `idx < num_blocks` within our `mmap` reservation.
+            let is_los_cont = self
+                .active_los_spans
+                .iter()
+                .any(|span| idx > span.start_block && idx < span.start_block + span.span_blocks);
+            if is_los_cont {
+                continue;
+            }
+            // SAFETY: `idx < num_blocks` within our `mmap` reservation and holds a valid BlockHeader.
             let blk = unsafe {
                 self.base
                     .as_ptr()
@@ -989,6 +998,58 @@ impl Arena {
         }
     }
 
+    /// Marks every 512-byte card overlapping `[header_ptr + start_offset .. header_ptr + end_offset)` dirty.
+    ///
+    /// # Safety
+    /// `header_ptr` must point to a valid live object allocated in this arena.
+    #[inline]
+    pub unsafe fn mark_card_range_for_addr(
+        &self,
+        header_ptr: *mut ObjectHeader,
+        start_offset: usize,
+        end_offset: usize,
+    ) {
+        if header_ptr.is_null() || start_offset >= end_offset {
+            return;
+        }
+        let start_addr = (header_ptr as usize).saturating_add(start_offset);
+        let last_addr = (header_ptr as usize).saturating_add(end_offset - 1);
+        #[cfg(all(unix, not(miri)))]
+        {
+            if start_addr >= self.arena_base && last_addr < self.arena_end {
+                let first_idx = (start_addr - self.arena_base) >> CARD_SHIFT;
+                let last_idx = ((last_addr - self.arena_base) >> CARD_SHIFT)
+                    .min(self.card_table_len.saturating_sub(1));
+                for idx in first_idx..=last_idx {
+                    // SAFETY: `idx < self.card_table_len`.
+                    let card = unsafe { &*self.card_table_ptr.add(idx) };
+                    if card.load(Ordering::Relaxed) != CARD_DIRTY {
+                        card.store(CARD_DIRTY, Ordering::Release);
+                    }
+                }
+                return;
+            }
+            self.mark_external_los_card(header_ptr);
+        }
+        #[cfg(not(all(unix, not(miri))))]
+        {
+            // SAFETY: caller guarantees `header_ptr` is a valid live `ObjectHeader`.
+            let hdr = unsafe { &*header_ptr };
+            if hdr.is_external_los() {
+                self.mark_external_los_card(header_ptr);
+                return;
+            }
+            // SAFETY: non-external object lives inside a 64 KiB-aligned Immix block.
+            let block = unsafe { BlockHeader::from_interior_ptr(header_ptr.cast::<u8>()) };
+            let first_card = (start_addr & BLOCK_MASK) >> CARD_SHIFT;
+            let last_card = (last_addr & BLOCK_MASK) >> CARD_SHIFT;
+            for card_idx in first_card..=last_card {
+                // SAFETY: `block` is a valid aligned `BlockHeader`.
+                unsafe { (&*block).mark_inline_card(card_idx << CARD_SHIFT) };
+            }
+        }
+    }
+
     pub(crate) fn mark_external_los_card(&self, header_ptr: *mut ObjectHeader) {
         let guard = self
             .external_los
@@ -1319,9 +1380,10 @@ impl Arena {
             s
         };
 
+        let prev_initialized = state.initialized_blocks;
         let end = start + span_blocks;
-        if end > state.initialized_blocks {
-            for idx in state.initialized_blocks..end {
+        if end > prev_initialized {
+            for idx in prev_initialized..end {
                 // SAFETY: `idx < state.num_blocks`.
                 let p = unsafe {
                     state
@@ -1352,7 +1414,8 @@ impl Arena {
             self.initialized_blocks
                 .store(state.initialized_blocks, Ordering::Release);
         }
-        // Reset start block header & mark continuation blocks.
+        // Reset start block header & release any lazy DropList on previously initialized
+        // continuation blocks before the LOS payload overwrites their bytes.
         // SAFETY: `start < state.num_blocks`.
         let head_ptr = unsafe {
             state
@@ -1385,6 +1448,11 @@ impl Arena {
                     .add(idx * BLOCK_SIZE)
                     .cast::<BlockHeader>()
             };
+            if idx < prev_initialized {
+                // SAFETY: previously free Immix block whose DropList must be freed before
+                // the contiguous LOS payload overwrites offset 0 of this block.
+                unsafe { (&*cont_ptr).free_drop_list() };
+            }
             // SAFETY: continuation block exclusively owned.
             unsafe {
                 (&*cont_ptr)
@@ -1577,7 +1645,9 @@ impl Arena {
             // SAFETY: exclusively owned dead block header.
             unsafe { (&*head).reset_for_reuse(BLOCK_STATE_FREE, 1) };
             for idx in (span.start_block + 1)..(span.start_block + span.span_blocks) {
-                // SAFETY: continuation block within arena.
+                // SAFETY: continuation block within arena. Its header bytes were overwritten
+                // by LOS payload data, so re-initialize the entire `BlockHeader` cleanly
+                // (resetting `drop_list = null`, `block_index`, `span_blocks`, and bitmaps).
                 let cont = unsafe {
                     state
                         .base
@@ -1585,8 +1655,10 @@ impl Arena {
                         .add(idx * BLOCK_SIZE)
                         .cast::<BlockHeader>()
                 };
-                // SAFETY: exclusively owned dead continuation block.
-                unsafe { (&*cont).state.store(BLOCK_STATE_FREE, Ordering::Release) };
+                // SAFETY: exclusively owned dead continuation block with no active DropList.
+                unsafe {
+                    (&mut *cont).init(u32::try_from(idx).unwrap_or(u32::MAX), 1, BLOCK_STATE_FREE);
+                }
             }
             self.clear_span_cards(span.start_block, span.span_blocks);
             if decommit && span.span_blocks >= 4 {

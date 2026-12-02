@@ -184,10 +184,10 @@ pub(crate) mod tests {
         let integer_class = thread.class("java/lang/Integer").await?;
         let integer_class_object = integer_class.to_object(&thread).await?;
 
-        let class = thread.class("java/lang/Class").await?;
+        let class_array = thread.class("[Ljava/lang/Class;").await?;
         let string_class = thread.class("java/lang/String").await?;
         let string_class_object = string_class.to_object(&thread).await?;
-        let reference = Reference::try_from((class.clone(), vec![string_class_object]))?;
+        let reference = Reference::try_from((class_array, vec![string_class_object]))?;
         let arguments = Value::new_object(vm.garbage_collector(), reference);
 
         let constructor = vm
@@ -199,8 +199,9 @@ pub(crate) mod tests {
             .await?
             .expect("constructor");
 
+        let object_array = thread.class("[Ljava/lang/Object;").await?;
         let string_parameter = "42".to_object(&thread).await?;
-        let reference = Reference::try_from((class, vec![string_parameter]))?;
+        let reference = Reference::try_from((object_array, vec![string_parameter]))?;
         let parameters = Value::new_object(vm.garbage_collector(), reference);
         let parameters = Parameters::new(vec![constructor, parameters]);
         let result = new_instance(thread, parameters).await?.expect("integer");

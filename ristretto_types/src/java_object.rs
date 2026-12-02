@@ -4,7 +4,7 @@ use crate::Thread;
 use crate::VM;
 use crate::module_access::{DefinedModule, ModuleAccess};
 use ristretto_classfile::{JAVA_8, JAVA_25, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, Object, Reference, Value};
+use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, GcObject, Object, Value};
 use std::ffi::OsStr;
 use std::sync::Arc;
 
@@ -211,15 +211,10 @@ where
 
             let class = thread.class("[Ljava/lang/String;").await?;
             let vm = thread.vm()?;
-            let mut values = values.into_iter();
-            let elements = ristretto_gc::HeapBuffer::try_with_fn_in_async(
-                vm.garbage_collector(),
-                values.len(),
-                |_| values.next().ok_or(ristretto_gc::Error::OutOfMemory),
-            )
-            .await?;
-            let reference = Reference::try_from((class, elements))?;
-            Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?)
+            let array =
+                GcObject::try_from_reference_values_async(vm.garbage_collector(), &class, &values)
+                    .await?;
+            Ok(Value::Object(Some(array)))
         })
     }
 }

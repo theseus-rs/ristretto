@@ -3,7 +3,7 @@ use crate::jdk::internal::reflect::nativeconstructoraccessorimpl::unbox_primitiv
 use ristretto_classfile::MethodAccessFlags;
 use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::{JAVA_11, JAVA_21};
-use ristretto_classloader::{Class, POLYMORPHIC_METHODS, Reference, ResolvedMethod, Value};
+use ristretto_classloader::{Class, POLYMORPHIC_METHODS, ResolvedMethod, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{
     Assignable, Error, JavaError, Parameters, Result, Thread, VM, method_resolution,
@@ -187,7 +187,12 @@ async fn invoke_polymorphic_placeholder<T: Thread + 'static>(
             JavaError::IllegalArgumentException("wrong number of arguments".to_string()).into(),
         );
     };
-    if !argument.is_null() && !matches!(&*argument.as_reference()?, Reference::Array(_)) {
+    if !argument.is_null()
+        && !matches!(
+            &*argument.as_reference()?,
+            ristretto_classloader::FlatReference::Array(_)
+        )
+    {
         return Err(
             JavaError::IllegalArgumentException("argument type mismatch".to_string()).into(),
         );
@@ -238,10 +243,10 @@ pub(crate) mod tests {
         let integer_class_object = integer_class.to_object(&thread).await?;
 
         let method_name = "valueOf".to_object(&thread).await?;
-        let class = thread.class("java/lang/Class").await?;
+        let class_array = thread.class("[Ljava/lang/Class;").await?;
         let string_class = thread.class("java/lang/String").await?;
         let string_class_object = string_class.to_object(&thread).await?;
-        let reference = Reference::try_from((class.clone(), vec![string_class_object]))?;
+        let reference = Reference::try_from((class_array, vec![string_class_object]))?;
         let arguments = Value::new_object(vm.garbage_collector(), reference);
 
         let method = vm
@@ -253,8 +258,9 @@ pub(crate) mod tests {
             .await?
             .expect("method");
 
+        let object_array = thread.class("[Ljava/lang/Object;").await?;
         let string_parameter = "42".to_object(&thread).await?;
-        let reference = Reference::try_from((class, vec![string_parameter]))?;
+        let reference = Reference::try_from((object_array, vec![string_parameter]))?;
         let parameters = Value::new_object(vm.garbage_collector(), reference);
         // Method.invoke ignores its receiver for static methods, even when non-null.
         for receiver in [Value::Object(None), integer_class_object] {

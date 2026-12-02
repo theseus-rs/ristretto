@@ -2,7 +2,7 @@ use crate::bounds;
 use crate::net_helpers::socket_io_error;
 use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
@@ -38,7 +38,7 @@ pub async fn socket_write_0<T: Thread + 'static>(
 
     let data = {
         let arr_guard = buf.as_reference()?;
-        if let Reference::ByteArray(byte_array) = &*arr_guard {
+        if let ristretto_classloader::FlatReference::ByteArray(byte_array) = &*arr_guard {
             let off = usize::try_from(off).map_err(|e| InternalError(e.to_string()))?;
             let len = usize::try_from(len).map_err(|e| InternalError(e.to_string()))?;
             let end = off

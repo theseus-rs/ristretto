@@ -4,6 +4,7 @@ use crate::jit::static_call_tests::install_experimental;
 use crate::jit::static_call_tests::{class_from_methods, method, register, vm_with_workers};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
+use ristretto_classloader::Reference;
 use ristretto_jit::ExecutionStep;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -86,7 +87,7 @@ async fn typed_exception_matching_returns_an_owning_request() -> Result<()> {
 
 const DESCRIPTOR: &str = "(Ljava/lang/Throwable;Ljava/lang/Object;)Ljava/lang/Object;";
 
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing fixture owner".to_owned())),
@@ -192,14 +193,11 @@ async fn suspended_match(vm: &Arc<VM>, thread: &Arc<Thread>, cancel: bool) -> Re
     let throwable = thread
         .object("java/lang/NullPointerException", "", &[] as &[Value])
         .await?;
-    let local = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
-    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?;
-    let weak_throwable =
-        ristretto_gc::GcWeak::new(owner(&throwable)?, ristretto_gc::ReferenceKind::Weak, 0);
-    let weak_local =
-        ristretto_gc::GcWeak::new(owner(&local)?, ristretto_gc::ReferenceKind::Weak, 0);
-    let weak_garbage =
-        ristretto_gc::GcWeak::new(owner(&garbage)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let local = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
+    let garbage = Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?;
+    let weak_throwable = owner(&throwable)?.downgrade();
+    let weak_local = owner(&local)?.downgrade();
+    let weak_garbage = owner(&garbage)?.downgrade();
     let local_handle = owner(&local)?.as_handle_i64();
     let mut activation = function.activation(&[
         ristretto_jit::Value::Ptr(owner(&throwable)?.as_handle_i64()),
@@ -355,7 +353,7 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
         )
         .await?;
         let body = class.try_get_method("run", DESCRIPTOR)?;
-        let local = Value::try_new_object_async(gc, Reference::IntArray(vec![99].into())).await?;
+        let local = Value::try_new_object_async(gc, Reference::IntArray(vec![99])).await?;
         for compiled in [false, true] {
             let function = compiled
                 .then(|| install_experimental(vm, &class, "run", DESCRIPTOR))
@@ -440,7 +438,7 @@ async fn payload_wait(vm: &Arc<VM>, thread: &Arc<Thread>, cancel: bool) -> Resul
     let throwable = thread
         .object("java/lang/NullPointerException", "", &[] as &[Value])
         .await?;
-    let weak = ristretto_gc::GcWeak::new(owner(&throwable)?, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner(&throwable)?.downgrade();
     let mut activation = function.activation(&[ristretto_jit::Value::Ptr(
         owner(&throwable)?.as_handle_i64(),
     )])?;
@@ -450,25 +448,17 @@ async fn payload_wait(vm: &Arc<VM>, thread: &Arc<Thread>, cancel: bool) -> Resul
         return Err(InternalError("missing payload match request".to_owned()));
     };
     resolve_class_ref_no_init_async(&context, request.index).await?;
-    let guard = owner(&throwable)?.write();
-    let mut operation =
-        Box::pin(context.invoke_exception_match(request, activation.call_arguments()?));
-    assert!(
-        operation
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    // This verifies local request yielding only. Full collection through a held
-    // Reference writer still needs the collector's separate stage-E protocol.
+    // Flat Immix objects are lock-free: an active object view never blocks exception matching.
+    let view = owner(&throwable)?.as_object_view()?;
+    let operation = Box::pin(context.invoke_exception_match(request, activation.call_arguments()?));
     if cancel {
         drop(operation);
         drop(activation);
         drop(context);
-        drop(guard);
+        drop(view);
     } else {
-        drop(guard);
         let bits = operation.await?;
+        drop(view);
         assert_eq!(bits, 1);
         activation.complete_call(bits)?;
         assert_eq!(
@@ -508,8 +498,7 @@ async fn catch_resolution_does_not_initialize(vm: &Arc<VM>, thread: &Arc<Thread>
         .object("java/lang/NullPointerException", "", &[] as &[Value])
         .await?;
     let local =
-        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![55].into()))
-            .await?;
+        Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![55])).await?;
     for compiled in [false, true] {
         if compiled {
             install_experimental(vm, &class, "run", DESCRIPTOR)?;

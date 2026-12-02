@@ -25,12 +25,9 @@ use crate::reference_cache::{ClassReferences, ReferenceCache};
 use crate::{Result, Thread, VM};
 use portable_atomic::AtomicI64;
 use ristretto_classfile::BaseType;
-use ristretto_classloader::{Class, Object, Reference, Value};
+use ristretto_classloader::{Class, FlatReference, FlatReferenceMut, GcObject, Value};
+use ristretto_gc::GarbageCollector;
 use ristretto_gc::sync::{Mutex, MutexGuard, RwLock};
-use ristretto_gc::{GarbageCollector, Gc, GcRootGuard};
-use ristretto_types::array::{
-    allocate_null_reference_array_in_async, allocate_primitive_array_in_async,
-};
 use smallvec::SmallVec;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,7 +95,7 @@ impl SharedRuntime {
 /// Nested calls take distinct sentinels; escaped throwables are never returned here.
 #[derive(Debug, Default)]
 pub(crate) struct ThreadRuntime {
-    sentinels: Mutex<Vec<GcRootGuard<RwLock<Reference>>>>,
+    sentinels: Mutex<Vec<GcObject>>,
 }
 
 /// Invocation-local failures. Preserve Java linkage errors on repeated accesses;
@@ -179,7 +176,7 @@ pub(crate) struct RuntimeContext {
     /// construction fails;converts an unrecoverable VM-internal error into a Java-level
     /// throwable instead of killing the host process.
     sentinel_throwable: i64,
-    sentinel: Option<GcRootGuard<RwLock<Reference>>>,
+    sentinel: Option<GcObject>,
     sentinel_used: AtomicBool,
     /// Look up the VM-owned constant-pool table only if a helper needs resolution.
     references: OnceLock<Arc<ClassReferences<ResolvedReferences>>>,
@@ -191,11 +188,11 @@ pub(crate) struct RuntimeContext {
     pending_exception: AtomicI64,
     /// Owns the pending throwable. This lock pairs pointer replacement/extraction
     /// with ownership; the extracted handle also releases its root on unwind.
-    pending_exception_owner: Mutex<Option<Gc<RwLock<Reference>>>>,
+    pending_exception_owner: Mutex<Option<GcObject>>,
     /// Owning handles for published frame identities and newly returned helper results.
     /// Frame publication replaces this set after preparing every replacement owner.
     /// Helpers without frame publication retain their results until invocation return.
-    reference_roots: Mutex<ahash::AHashMap<i64, Gc<RwLock<Reference>>>>,
+    reference_roots: Mutex<ahash::AHashMap<i64, GcObject>>,
     /// BCI of the bytecode instruction currently invoking a runtime helper. Set by every
     /// throwing helper on entry so [`store_pending_error`] can stamp the JIT frame's
     /// program counter, producing accurate Java stack traces (BCI != 0 in
@@ -224,9 +221,8 @@ impl RuntimeContext {
         let sentinel = match pooled {
             Some(sentinel) => sentinel,
             None => run_async(async {
-                let object = Object::new_in_async(gc, exception_classes.sentinel.clone()).await?;
                 Ok::<_, crate::Error>(
-                    Gc::try_new_async(gc, RwLock::new(Reference::Object(object))).await?,
+                    GcObject::try_new_instance_async(gc, &exception_classes.sentinel).await?,
                 )
             })?,
         };
@@ -296,14 +292,12 @@ impl RuntimeContext {
             if let Some(owner) = published {
                 Some(owner)
             } else {
-                match Gc::<RwLock<Reference>>::from_handle_rooted(self.garbage_collector(), gc_ptr)
-                {
-                    Ok(gc_ref) => Some(gc_ref),
-                    Err(error) => {
-                        tracing::error!("invalid pending exception pointer: {error}");
-                        return;
-                    }
-                }
+                let Some(gc_ref) = GcObject::from_handle_rooted(self.garbage_collector(), gc_ptr)
+                else {
+                    tracing::error!("invalid pending exception pointer: {gc_ptr}");
+                    return;
+                };
+                Some(gc_ref)
             }
         } else {
             None
@@ -318,19 +312,56 @@ impl RuntimeContext {
         drop(prior_owner);
     }
 
-    fn take_exception_owner(&self) -> (i64, Option<Gc<RwLock<Reference>>>) {
+    /// Installs an already-owned pending exception handle without adding a second root
+    /// registration. Releases any prior owner outside the slot lock.
+    fn set_pending_exception_owner(&self, gc_ptr: i64, new_owner: GcObject) {
+        if gc_ptr == self.sentinel_throwable {
+            self.sentinel_used.store(true, Ordering::Release);
+        }
+        let prior_owner = {
+            let mut owner = self.pending_exception_owner.lock();
+            let prior = owner.replace(new_owner);
+            self.pending_exception.store(gc_ptr, Ordering::Release);
+            prior
+        };
+        drop(prior_owner);
+    }
+
+    fn take_exception_owner(&self) -> (i64, Option<GcObject>) {
         let mut owner = self.pending_exception_owner.lock();
         let value = self.pending_exception.swap(0, Ordering::AcqRel);
         (value, owner.take())
     }
 
     /// Transfers the pending exception's owning handle without re-registering it.
-    pub fn take_pending_exception_owner(&self) -> Option<Gc<RwLock<Reference>>> {
+    pub fn take_pending_exception_owner(&self) -> Option<GcObject> {
         self.take_exception_owner().1
     }
 
+    /// Keeps an already-owned helper result alive until frame publication discards it or this
+    /// invocation exits, transferring its existing root without re-registering it.
+    fn retain_owned_helper_result(&self, reference: GcObject) -> Result<i64> {
+        if !reference.belongs_to(self.garbage_collector()) {
+            return Err(InternalError(
+                "compiled reference result belongs to another heap".to_owned(),
+            ));
+        }
+        let handle = reference.as_handle_i64();
+        let discarded = {
+            let mut roots = self.reference_roots.lock();
+            if roots.contains_key(&handle) {
+                Some(reference)
+            } else {
+                roots.insert(handle, reference)
+            }
+        };
+        // Root deletion can run collection barriers; drop outside the frame lock.
+        drop(discarded);
+        Ok(handle)
+    }
+
     /// Keeps a helper result owned until a frame publication discards it or this invocation exits.
-    fn retain_helper_result(&self, reference: &Gc<RwLock<Reference>>) -> Result<i64> {
+    fn retain_helper_result(&self, reference: &GcObject) -> Result<i64> {
         if !reference.belongs_to(self.garbage_collector()) {
             return Err(InternalError(
                 "compiled reference result belongs to another heap".to_owned(),
@@ -340,7 +371,7 @@ impl RuntimeContext {
         if !self.reference_roots.lock().contains_key(&handle) {
             // Acquiring an edge's root or releasing a replaced owner may run
             // collection barriers. Both operations belong outside the frame lock.
-            let owner = reference.try_rooted_clone()?;
+            let owner = reference.rooted_clone();
             let previous = self.reference_roots.lock().insert(handle, owner);
             drop(previous);
         }
@@ -377,8 +408,7 @@ impl RuntimeContext {
                 if roots.keys().all(|handle| handles.contains(handle)) {
                     return Ok(());
                 }
-                let mut retired: [Option<Gc<RwLock<Reference>>>; INLINE_ROOTS] =
-                    std::array::from_fn(|_| None);
+                let mut retired: [Option<GcObject>; INLINE_ROOTS] = std::array::from_fn(|_| None);
                 // roots.len() <= INLINE_ROOTS, so every removed owner fits. The
                 // remaining HashMap entries keep their storage and registrations.
                 for (slot, (_, owner)) in retired
@@ -410,8 +440,7 @@ impl RuntimeContext {
                 owner
             } else {
                 drop(roots);
-                let owner =
-                    Gc::<RwLock<Reference>>::from_handle_rooted(self.garbage_collector(), handle)?;
+                let owner = gc_ref_from_ptr(self, handle)?;
                 roots = self.reference_roots.lock();
                 owner
             };
@@ -428,7 +457,7 @@ impl RuntimeContext {
     /// Avoid batch preparation/retirement buffers for this common case.
     #[inline(never)]
     fn replace_single_frame_root(&self, handle: i64) -> Result<()> {
-        let owner = Gc::<RwLock<Reference>>::from_handle_rooted(self.garbage_collector(), handle)?;
+        let owner = gc_ref_from_ptr(self, handle)?;
         let mut roots = self.reference_roots.lock();
         roots.try_reserve(1).map_err(|error| {
             JavaError(crate::JavaError::OutOfMemoryError(format!(
@@ -453,7 +482,7 @@ impl RuntimeContext {
         &self,
         handles: &[i64],
         first_missing: i64,
-        roots: MutexGuard<'_, ahash::AHashMap<i64, Gc<RwLock<Reference>>>>,
+        roots: MutexGuard<'_, ahash::AHashMap<i64, GcObject>>,
     ) -> Result<()> {
         let mut missing = SmallVec::<[i64; 32]>::new();
         missing.push(first_missing);
@@ -472,12 +501,9 @@ impl RuntimeContext {
         // Validation and registration may enter collector publication. Keep
         // them outside the frame mutex, with all previous owners still installed.
         // Both vectors stay inline: missing <= handles.len() <= 32.
-        let mut prepared = SmallVec::<[(i64, Gc<RwLock<Reference>>); 32]>::new();
+        let mut prepared = SmallVec::<[(i64, GcObject); 32]>::new();
         for &handle in &missing {
-            prepared.push((
-                handle,
-                Gc::<RwLock<Reference>>::from_handle_rooted(self.garbage_collector(), handle)?,
-            ));
+            prepared.push((handle, gc_ref_from_ptr(self, handle)?));
         }
         let mut roots = self.reference_roots.lock();
         // Reserve for every insertion before removing anything. Deleted hash
@@ -488,7 +514,7 @@ impl RuntimeContext {
                 "frame roots: {error}"
             )))
         })?;
-        let mut retired = SmallVec::<[(i64, Gc<RwLock<Reference>>); 32]>::new();
+        let mut retired = SmallVec::<[(i64, GcObject); 32]>::new();
         if retains_existing {
             retired.extend(roots.extract_if(|handle, _| !handles.contains(handle)));
         } else {
@@ -519,7 +545,7 @@ impl RuntimeContext {
         let owner = self.reference_roots.get_mut().remove(&handle);
         let owner = match owner {
             Some(owner) => owner,
-            None => Gc::<RwLock<Reference>>::from_handle_rooted(self.garbage_collector(), handle)?,
+            None => gc_ref_from_ptr(&self, handle)?,
         };
         Ok(Value::Object(Some(owner)))
     }
@@ -628,12 +654,12 @@ pub(crate) fn symbols() -> [(&'static str, *const u8); 63] {
 /// or invocation cleanup releases it. Reference returns can transfer that owner
 /// directly into the caller's VM value.
 #[cfg(test)]
-fn alloc_reference(ctx: &RuntimeContext, reference: Reference) -> i64 {
+fn alloc_reference(ctx: &RuntimeContext, reference: ristretto_classloader::Reference) -> i64 {
     match run_async(Value::try_new_object_async(
         ctx.garbage_collector(),
         reference,
     )) {
-        Ok(Value::Object(Some(gc_ref))) => match ctx.retain_helper_result(&gc_ref) {
+        Ok(Value::Object(Some(gc_ref))) => match ctx.retain_owned_helper_result(gc_ref) {
             Ok(handle) => handle,
             Err(error) => {
                 store_pending_error(ctx, error);
@@ -648,12 +674,13 @@ fn alloc_reference(ctx: &RuntimeContext, reference: Reference) -> i64 {
     }
 }
 
-/// Reconstructs a `Gc<RwLock<Reference>>` from a raw i64 pointer.
-fn gc_ref_from_ptr(ctx: &RuntimeContext, ptr: i64) -> Result<Gc<RwLock<Reference>>> {
-    Ok(Gc::from_handle_rooted(ctx.garbage_collector(), ptr)?)
+/// Reconstructs a `GcObject` from a raw i64 handle.
+fn gc_ref_from_ptr(ctx: &RuntimeContext, ptr: i64) -> Result<GcObject> {
+    GcObject::from_handle_rooted(ctx.garbage_collector(), ptr)
+        .ok_or_else(|| InternalError(format!("invalid GC handle {ptr}")))
 }
 
-fn gc_ref_from_ptr_or_pending(ctx: &RuntimeContext, ptr: i64) -> Option<Gc<RwLock<Reference>>> {
+fn gc_ref_from_ptr_or_pending(ctx: &RuntimeContext, ptr: i64) -> Option<GcObject> {
     match gc_ref_from_ptr(ctx, ptr) {
         Ok(gc_ref) => Some(gc_ref),
         Err(error) => {
@@ -1168,7 +1195,8 @@ async fn store_pending_error_async(ctx: &RuntimeContext, error: crate::Error) {
     };
     match throwable {
         Ok(Value::Object(Some(gc_ref))) => {
-            ctx.set_pending_exception(gc_ref.as_handle_i64());
+            let handle = gc_ref.as_handle_i64();
+            ctx.set_pending_exception_owner(handle, gc_ref);
         }
         Ok(other) => {
             tracing::error!(
@@ -1996,11 +2024,7 @@ extern "C" fn jit_putfield_object(
 // Type checks
 // ---------------------------------------------------------------------------
 
-fn is_instance_of(
-    thread: &Thread,
-    gc_ref: &Gc<RwLock<Reference>>,
-    class: &Arc<Class>,
-) -> Result<bool> {
+fn is_instance_of(thread: &Thread, gc_ref: &GcObject, class: &Arc<Class>) -> Result<bool> {
     run_async(crate::instruction::is_instance_of(thread, gc_ref, class))
 }
 
@@ -2113,9 +2137,9 @@ extern "C" fn jit_athrow(context: *const u8, bci: i32, exception_ptr: i64) {
         // this for legal class files, but a misuse (verifier bug or future helper that
         // mis-types its return) would otherwise propagate a non-Throwable through
         // exception transfer and panic in stack-trace construction.
-        match is_athrow_operand_throwable(ctx, exception_ptr) {
-            Ok(true) => ctx.set_pending_exception(exception_ptr),
-            Ok(false) => store_pending_error(
+        match validate_athrow_throwable(ctx, exception_ptr) {
+            Ok(Some(gc_ref)) => ctx.set_pending_exception_owner(exception_ptr, gc_ref),
+            Ok(None) => store_pending_error(
                 ctx,
                 InternalError(
                     "athrow: operand is not an instance of java/lang/Throwable".to_string(),
@@ -2126,10 +2150,19 @@ extern "C" fn jit_athrow(context: *const u8, bci: i32, exception_ptr: i64) {
     });
 }
 
-fn is_athrow_operand_throwable(ctx: &RuntimeContext, exception_ptr: i64) -> Result<bool> {
+fn validate_athrow_throwable(ctx: &RuntimeContext, exception_ptr: i64) -> Result<Option<GcObject>> {
     let thread = thread_from_ctx(ctx);
-    let gc_ref: Gc<RwLock<Reference>> = gc_ref_from_ptr(ctx, exception_ptr)?;
-    is_instance_of(thread, &gc_ref, &ctx.exception_classes.throwable)
+    let gc_ref: GcObject = gc_ref_from_ptr(ctx, exception_ptr)?;
+    if is_instance_of(thread, &gc_ref, &ctx.exception_classes.throwable)? {
+        Ok(Some(gc_ref))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+fn is_athrow_operand_throwable(ctx: &RuntimeContext, exception_ptr: i64) -> Result<bool> {
+    Ok(validate_athrow_throwable(ctx, exception_ptr)?.is_some())
 }
 
 extern "C" fn jit_pending_exception(context: *const u8) -> i64 {
@@ -2186,7 +2219,7 @@ extern "C" fn jit_take_pending_exception(context: *const u8) -> i64 {
         let Some(owner) = ctx.take_pending_exception_owner() else {
             return 0;
         };
-        match ctx.retain_helper_result(&owner) {
+        match ctx.retain_owned_helper_result(owner) {
             Ok(handle) => handle,
             Err(error) => {
                 store_pending_error(ctx, error);
@@ -2333,22 +2366,24 @@ mod publication_bench;
 mod tests {
     use super::*;
     use crate::test;
+    use ristretto_classloader::{Object, Reference};
+    use ristretto_gc::Gc;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_bastore_boolean_uses_low_bit() -> Result<()> {
         let (vm, thread, class) = test::class().await?;
         let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
-        let array = alloc_reference(&ctx, Reference::BooleanArray(vec![0; 3].into()));
+        let array = alloc_reference(&ctx, Reference::BooleanArray(vec![0; 3]));
         for (index, value) in [(0, 2), (1, 3), (2, -1)] {
             jit_bastore_inner(ctx.as_ptr(), 0, array, index, value);
             assert_eq!(ctx.pending_exception(), 0);
         }
         let reference = gc_ref_from_ptr(&ctx, array)?;
-        let guard = reference.read();
-        let Reference::BooleanArray(values) = &*guard else {
+        let guard = reference.as_reference()?;
+        let FlatReference::BooleanArray(values) = guard else {
             panic!("expected boolean array");
         };
-        assert_eq!(&**values, &[0, 1, 1]);
+        assert_eq!(values, &[0, 1, 1]);
         Ok(())
     }
 
@@ -2372,7 +2407,7 @@ mod tests {
             ));
         }
         let object = gc_ref_from_ptr(&ctx, jit_new_impl(&ctx, concrete_index)?)?;
-        assert_eq!(object.read().class_name()?, "java/lang/String");
+        assert_eq!(object.class_name()?, "java/lang/String");
         Ok(())
     }
 
@@ -2501,7 +2536,7 @@ mod tests {
         );
         drop(array);
         collector.collect_full()?;
-        assert!(Gc::<RwLock<Reference>>::from_handle_rooted(collector, array_handle).is_err());
+        assert!(GcObject::from_handle_rooted(collector, array_handle).is_none());
         Ok(())
     }
 
@@ -2531,12 +2566,15 @@ mod tests {
             ctx.pending_exception_owner
                 .lock()
                 .as_ref()
-                .map(Gc::as_handle_i64),
+                .map(GcObject::as_handle_i64),
             Some(throwable_ptr)
         );
 
         let taken = ctx.take_pending_exception_owner();
-        assert_eq!(taken.as_ref().map(Gc::as_handle_i64), Some(throwable_ptr));
+        assert_eq!(
+            taken.as_ref().map(GcObject::as_handle_i64),
+            Some(throwable_ptr)
+        );
         assert_eq!(ctx.pending_exception(), 0);
         assert!(
             ctx.pending_exception_owner.lock().is_none(),
@@ -2580,7 +2618,7 @@ mod tests {
             ctx.pending_exception_owner
                 .lock()
                 .as_ref()
-                .map(Gc::as_handle_i64),
+                .map(GcObject::as_handle_i64),
             Some(ptr_a)
         );
 
@@ -2589,7 +2627,7 @@ mod tests {
             ctx.pending_exception_owner
                 .lock()
                 .as_ref()
-                .map(Gc::as_handle_i64),
+                .map(GcObject::as_handle_i64),
             Some(ptr_b)
         );
         assert_eq!(ctx.pending_exception(), ptr_b);
@@ -2612,33 +2650,24 @@ mod tests {
         let (vm, thread, class) = test::class().await?;
         let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
         let helpers: [(Allocate, Reference); 8] = [
-            (
-                jit_new_bool_array,
-                Reference::BooleanArray(vec![0; 3].into()),
-            ),
-            (jit_new_byte_array, Reference::ByteArray(vec![0; 3].into())),
-            (jit_new_char_array, Reference::CharArray(vec![0; 3].into())),
-            (
-                jit_new_short_array,
-                Reference::ShortArray(vec![0; 3].into()),
-            ),
-            (jit_new_int_array, Reference::IntArray(vec![0; 3].into())),
-            (jit_new_long_array, Reference::LongArray(vec![0; 3].into())),
-            (
-                jit_new_float_array,
-                Reference::FloatArray(vec![0.0; 3].into()),
-            ),
-            (
-                jit_new_double_array,
-                Reference::DoubleArray(vec![0.0; 3].into()),
-            ),
+            (jit_new_bool_array, Reference::BooleanArray(vec![0; 3])),
+            (jit_new_byte_array, Reference::ByteArray(vec![0; 3])),
+            (jit_new_char_array, Reference::CharArray(vec![0; 3])),
+            (jit_new_short_array, Reference::ShortArray(vec![0; 3])),
+            (jit_new_int_array, Reference::IntArray(vec![0; 3])),
+            (jit_new_long_array, Reference::LongArray(vec![0; 3])),
+            (jit_new_float_array, Reference::FloatArray(vec![0.0; 3])),
+            (jit_new_double_array, Reference::DoubleArray(vec![0.0; 3])),
         ];
         for (allocate, expected) in helpers {
             let pointer = allocate(ctx.as_ptr(), 17, 3);
             assert_ne!(pointer, 0);
             assert_eq!(ctx.pending_exception(), 0);
             assert_eq!(ctx.current_bci.load(Ordering::Relaxed), 17);
-            assert_eq!(*gc_ref_from_ptr(&ctx, pointer)?.read(), expected);
+            assert_eq!(
+                Value::Object(Some(gc_ref_from_ptr(&ctx, pointer)?)),
+                Value::new_object(vm.garbage_collector(), expected)
+            );
 
             assert_eq!(allocate(ctx.as_ptr(), 23, -1), 0);
             assert_eq!(ctx.current_bci.load(Ordering::Relaxed), 23);
@@ -2646,7 +2675,7 @@ mod tests {
                 .take_pending_exception_owner()
                 .expect("pending exception");
             assert_eq!(
-                exception.read().class_name()?,
+                exception.class_name()?,
                 "java/lang/NegativeArraySizeException"
             );
             assert_eq!(ctx.pending_exception(), 0);
@@ -2678,19 +2707,20 @@ mod tests {
         let Value::Object(Some(outer_gc)) = value else {
             panic!("expected outer object array")
         };
-        let outer = outer_gc.read();
-        let outer_array = match &*outer {
-            Reference::Array(a) => a,
+        let outer = outer_gc.as_reference()?;
+        let outer_array = match &outer {
+            FlatReference::Array(a) => a,
             other => panic!("expected outer Array, got {other:?}"),
         };
-        assert_eq!(outer_array.elements.len(), 2);
-        for element in &outer_array.elements {
+        let outer_elements = outer_array.to_vec();
+        assert_eq!(outer_elements.len(), 2);
+        for element in &outer_elements {
             let Value::Object(Some(leaf_gc)) = element else {
                 panic!("expected non-null leaf")
             };
-            let leaf = leaf_gc.read();
-            match &*leaf {
-                Reference::BooleanArray(a) => assert_eq!(a.len(), 3),
+            let leaf = leaf_gc.as_reference()?;
+            match &leaf {
+                FlatReference::BooleanArray(a) => assert_eq!(a.len(), 3),
                 other => panic!("expected BooleanArray leaf, got {other:?}"),
             }
         }
@@ -2705,17 +2735,18 @@ mod tests {
         let Value::Object(Some(outer_gc)) = value else {
             panic!("expected outer object array")
         };
-        let outer = outer_gc.read();
-        let outer_array = match &*outer {
-            Reference::Array(a) => a,
+        let outer = outer_gc.as_reference()?;
+        let outer_array = match &outer {
+            FlatReference::Array(a) => a,
             other => panic!("expected outer Array, got {other:?}"),
         };
-        let Some(Value::Object(Some(leaf_gc))) = outer_array.elements.first() else {
+        let outer_elements = outer_array.to_vec();
+        let Some(Value::Object(Some(leaf_gc))) = outer_elements.first() else {
             panic!("expected non-null leaf")
         };
-        let leaf = leaf_gc.read();
-        match &*leaf {
-            Reference::ByteArray(a) => assert_eq!(a.len(), 4),
+        let leaf = leaf_gc.as_reference()?;
+        match &leaf {
+            FlatReference::ByteArray(a) => assert_eq!(a.len(), 4),
             other => panic!("expected ByteArray leaf, got {other:?}"),
         }
         Ok(())
@@ -2765,27 +2796,29 @@ mod tests {
         let Value::Object(Some(outer_gc)) = value else {
             panic!("expected outer object array")
         };
-        let outer = outer_gc.read();
-        let outer_array = match &*outer {
-            Reference::Array(a) => a,
+        let outer = outer_gc.as_reference()?;
+        let outer_array = match &outer {
+            FlatReference::Array(a) => a,
             other => panic!("expected outer Array, got {other:?}"),
         };
         // Outer rank: dims still [[[L (3 dimensions).
         assert_eq!(outer_array.class.name(), "[[[Ljava/lang/String;");
-        assert_eq!(outer_array.elements.len(), 2);
-        for element in &outer_array.elements {
+        let outer_elements = outer_array.to_vec();
+        assert_eq!(outer_elements.len(), 2);
+        for element in &outer_elements {
             let Value::Object(Some(middle_gc)) = element else {
                 panic!("expected non-null middle layer")
             };
-            let middle = middle_gc.read();
-            let middle_array = match &*middle {
-                Reference::Array(a) => a,
+            let middle = middle_gc.as_reference()?;
+            let middle_array = match &middle {
+                FlatReference::Array(a) => a,
                 other => panic!("expected middle Array, got {other:?}"),
             };
             // Middle rank: [[L (2 dimensions).
             assert_eq!(middle_array.class.name(), "[[Ljava/lang/String;");
-            assert_eq!(middle_array.elements.len(), 3);
-            for inner in &middle_array.elements {
+            let middle_elements = middle_array.to_vec();
+            assert_eq!(middle_elements.len(), 3);
+            for inner in &middle_elements {
                 // Inner dimension was not allocated; must be null (rank: [Ljava/lang/String;).
                 assert!(
                     matches!(inner, Value::Object(None)),
@@ -2909,7 +2942,7 @@ mod tests {
     async fn bastore_boolean_uses_low_bit() -> Result<()> {
         let (vm, thread, class) = test::class().await?;
         let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
-        let array = alloc_reference(&ctx, Reference::BooleanArray(vec![0].into()));
+        let array = alloc_reference(&ctx, Reference::BooleanArray(vec![0]));
         for value in [2, 3, -1, -2, 128, 255, i32::MIN, i32::MAX] {
             jit_bastore_inner(ctx.as_ptr(), 0, array, 0, value);
             assert_eq!(ctx.pending_exception(), 0);
@@ -2959,7 +2992,7 @@ mod tests {
         let array_ptr = alloc_reference(&ctx, object_array);
 
         // Allocate an int[3];this is a `java/lang/Object` (every array is).
-        let int_array = Reference::IntArray(vec![1, 2, 3].into());
+        let int_array = Reference::IntArray(vec![1, 2, 3]);
         let value_ptr = alloc_reference(&ctx, int_array);
 
         jit_aastore_inner(ctx.as_ptr(), 0, array_ptr, 0, value_ptr);

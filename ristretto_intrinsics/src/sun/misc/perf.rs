@@ -56,8 +56,8 @@ pub async fn create_byte_array<T: Thread + 'static>(
     let _name = parameters.pop()?;
     let _this = parameters.pop()?;
     let bytes = value.map_or_else(Vec::new, |reference| {
-        let guard = reference.read();
-        if let Reference::ByteArray(bytes) = &*guard {
+        if let Ok(ristretto_classloader::FlatReference::ByteArray(bytes)) = reference.as_reference()
+        {
             bytes.to_vec()
         } else {
             Vec::new()

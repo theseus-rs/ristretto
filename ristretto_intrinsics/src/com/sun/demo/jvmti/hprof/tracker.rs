@@ -34,11 +34,7 @@ fn tracker_state<T: Thread + 'static>(thread: &T) -> Result<Arc<HprofTrackerStat
         .get_or_init(HprofTrackerState::default)
 }
 
-fn reference_identity(
-    reference: Option<
-        ristretto_gc::Gc<ristretto_gc::sync::RwLock<ristretto_classloader::Reference>>,
-    >,
-) -> i64 {
+fn reference_identity(reference: Option<ristretto_classloader::GcObject>) -> i64 {
     reference.map_or(0, |reference| reference.as_handle_i64())
 }
 

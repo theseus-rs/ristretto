@@ -1,8 +1,7 @@
 //! Default VM array projections must not make unrelated reclamation wait for a host guard.
 #![expect(clippy::panic_in_result_fn)]
-use ristretto_classloader::{Reference, Result, Value};
-use ristretto_gc::sync::RwLock;
-use ristretto_gc::{Configuration, GarbageCollector, Gc};
+use ristretto_classloader::{GcObjectWeak, Reference, Result, Value, flat_array_alloc_size};
+use ristretto_gc::{Configuration, GarbageCollector};
 
 fn configuration(bytes: usize) -> Configuration {
     Configuration {
@@ -15,7 +14,7 @@ fn configuration(bytes: usize) -> Configuration {
 }
 
 fn bytes(value: i8) -> Reference {
-    Reference::ByteArray(vec![value; 128].into())
+    Reference::ByteArray(vec![value; 128])
 }
 
 fn finish(gc: &GarbageCollector) -> bool {
@@ -24,7 +23,7 @@ fn finish(gc: &GarbageCollector) -> bool {
 
 #[test]
 fn default_primitive_projection_preserves_reclaimable_headroom() -> Result<()> {
-    let size = Gc::allocation_size(&RwLock::new(bytes(7)))?;
+    let size = flat_array_alloc_size(128, 1)?.0;
     let gc = GarbageCollector::with_config(configuration(size * 2));
     let owner = Value::try_new_object(&gc, bytes(7))?;
     let garbage = Value::try_new_object(&gc, bytes(9))?;
@@ -35,7 +34,6 @@ fn default_primitive_projection_preserves_reclaimable_headroom() -> Result<()> {
     let completed = finish(&gc);
     let reclaimed = gc.managed_bytes() == size;
     assert_eq!(guard.first(), Some(&7));
-    drop(guard);
     // Release the protected payload before any assertion can unwind cleanup.
     assert!(completed, "default typed projection blocked mark closure");
     assert!(reclaimed, "unrelated unreachable array was not reclaimed");
@@ -57,7 +55,7 @@ fn default_native_mutator_allocates_after_reclamation_while_array_guard_is_parke
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    let size = Gc::allocation_size(&RwLock::new(bytes(7)))?;
+    let size = flat_array_alloc_size(128, 1)?.0;
     let gc = GarbageCollector::with_config(configuration(size * 2));
     let garbage = Value::try_new_object(&gc, bytes(9))?;
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -72,7 +70,6 @@ fn default_native_mutator_allocates_after_reclamation_while_array_guard_is_parke
         let _ = resume_rx.recv_timeout(Duration::from_secs(if cfg!(miri) { 120 } else { 20 }));
         owner_released.store(true, Ordering::Release);
         assert_eq!(guard.first(), Some(&7));
-        drop(guard);
         Ok(owner)
     });
     ready_rx
@@ -129,22 +126,18 @@ fn object_array(gc: &std::sync::Arc<GarbageCollector>, child: Value) -> Result<V
         gc,
         Reference::Array(ObjectArray {
             class,
-            elements: vec![child].into(),
+            elements: vec![child],
         }),
     ))
 }
 
-fn weak(value: &Value) -> Result<ristretto_gc::GcWeak<RwLock<Reference>>> {
+fn weak(value: &Value) -> Result<GcObjectWeak> {
     let Value::Object(Some(handle)) = value else {
         return Err(ristretto_classloader::Error::InternalError(
             "expected object value".into(),
         ));
     };
-    Ok(ristretto_gc::GcWeak::new(
-        handle,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    ))
+    Ok(handle.downgrade())
 }
 
 #[test]
@@ -171,7 +164,6 @@ fn default_object_array_projection_retains_current_children_during_mutation() ->
         gc.collect();
         subsequent &= finish(&gc);
     }
-    let obsolete_reclaimed = original.upgrade().is_none();
     let current_live = current.upgrade().is_some();
     assert_eq!(
         guard
@@ -186,12 +178,13 @@ fn default_object_array_projection_retains_current_children_during_mutation() ->
     *guard.first_mut().ok_or_else(|| {
         ristretto_classloader::Error::InternalError("missing array element".into())
     })? = Value::Object(None);
+    drop(guard);
     for _ in 0..3 {
         gc.collect();
         subsequent &= finish(&gc);
     }
+    let obsolete_reclaimed = original.upgrade().is_none();
     let cleared_reclaimed = current.upgrade().is_none();
-    drop(guard);
     assert!(
         first && subsequent,
         "covered object array blocked collection"
@@ -211,8 +204,7 @@ fn default_object_array_projection_retains_current_children_during_mutation() ->
 }
 
 #[test]
-fn cancelling_a_default_object_array_projection_revokes_before_a_later_writer() -> Result<()> {
-    use ristretto_gc::{Trace, TraceProgress};
+fn cancelling_a_default_object_array_projection_allows_collection_without_blocking() -> Result<()> {
     use std::future::Future;
     use std::task::{Context, Waker};
     let gc = GarbageCollector::with_config(configuration(usize::MAX));
@@ -230,13 +222,7 @@ fn cancelling_a_default_object_array_projection_revokes_before_a_later_writer() 
     gc.collect();
     let completed = finish(&gc);
     drop(future);
-    assert!(completed, "held projection did not cover its rooted array");
-    let ordinary = owner.as_reference_mut()?;
-    let Value::Object(Some(handle)) = &owner else {
-        panic!("object value")
-    };
-    assert_eq!((**handle).trace_step(&gc, 0, 1), TraceProgress::Busy);
-    drop(ordinary);
+    assert!(completed, "held projection blocked collection");
     gc.collect_full()?;
     assert!(child_weak.upgrade().is_some());
     drop(owner);

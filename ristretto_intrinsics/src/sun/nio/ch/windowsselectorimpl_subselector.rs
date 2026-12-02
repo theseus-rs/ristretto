@@ -293,12 +293,8 @@ mod tests {
     #[tokio::test]
     async fn test_poll0() {
         let (vm, thread) = crate::test::thread().await.expect("thread");
-        let new_array = || {
-            Value::new_object(
-                vm.garbage_collector(),
-                Reference::IntArray(vec![99; 1].into()),
-            )
-        };
+        let new_array =
+            || Value::new_object(vm.garbage_collector(), Reference::IntArray(vec![99; 1]));
         let read = new_array();
         let write = new_array();
         let except = new_array();
@@ -346,12 +342,8 @@ mod tests {
         vm.native_memory().write_i32(poll_address, fd);
         vm.native_memory()
             .write_i16(poll_address + POLLFD_EVENTS_OFFSET, JAVA_POLLIN);
-        let new_array = || {
-            Value::new_object(
-                vm.garbage_collector(),
-                Reference::IntArray(vec![0; 2].into()),
-            )
-        };
+        let new_array =
+            || Value::new_object(vm.garbage_collector(), Reference::IntArray(vec![0; 2]));
         let read = new_array();
         let write = new_array();
         let except = new_array();

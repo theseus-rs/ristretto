@@ -1,7 +1,7 @@
 use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::BaseType;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Class, Reference, ReferenceWriteGuardExt, Value};
+use ristretto_classloader::{Class, FlatReference, FlatReferenceMut, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, InvalidOperand};
@@ -50,7 +50,7 @@ fn unbox_value(value: &Value) -> Result<PrimitiveValue> {
         Value::Float(v) => Ok(PrimitiveValue::Float(*v)),
         Value::Double(v) => Ok(PrimitiveValue::Double(*v)),
         Value::Object(Some(reference)) => {
-            let guard = reference.read();
+            let guard = reference.as_reference()?;
             let object = guard.as_object_ref()?;
             let class_name = object.class().name();
             match class_name {
@@ -72,36 +72,36 @@ fn unbox_value(value: &Value) -> Result<PrimitiveValue> {
 /// Set an unboxed primitive value into a primitive array, applying JLS §5.1.2 widening
 /// conversions as needed.
 fn set_primitive_to_array(
-    array_ref: &mut Reference,
+    array_ref: &mut FlatReferenceMut<'_>,
     index: i32,
     pv: &PrimitiveValue,
 ) -> Result<()> {
     match array_ref {
-        Reference::BooleanArray(array) => match pv {
+        FlatReferenceMut::BooleanArray(array) => match pv {
             PrimitiveValue::Boolean(v) => set_array_element(array, index, i8::from(*v)),
             _ => Err(illegal_argument("boolean")),
         },
-        Reference::ByteArray(array) => match pv {
+        FlatReferenceMut::ByteArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, *v),
             _ => Err(illegal_argument("byte")),
         },
-        Reference::CharArray(array) => match pv {
+        FlatReferenceMut::CharArray(array) => match pv {
             PrimitiveValue::Char(v) => set_array_element(array, index, *v as u16),
             _ => Err(illegal_argument("char")),
         },
-        Reference::ShortArray(array) => match pv {
+        FlatReferenceMut::ShortArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, i16::from(*v)),
             PrimitiveValue::Short(v) => set_array_element(array, index, *v),
             _ => Err(illegal_argument("short")),
         },
-        Reference::IntArray(array) => match pv {
+        FlatReferenceMut::IntArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, i32::from(*v)),
             PrimitiveValue::Char(v) => set_array_element(array, index, i32::from(*v as u16)),
             PrimitiveValue::Short(v) => set_array_element(array, index, i32::from(*v)),
             PrimitiveValue::Int(v) => set_array_element(array, index, *v),
             _ => Err(illegal_argument("int")),
         },
-        Reference::LongArray(array) => match pv {
+        FlatReferenceMut::LongArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, i64::from(*v)),
             PrimitiveValue::Char(v) => set_array_element(array, index, i64::from(*v as u16)),
             PrimitiveValue::Short(v) => set_array_element(array, index, i64::from(*v)),
@@ -110,7 +110,7 @@ fn set_primitive_to_array(
             _ => Err(illegal_argument("long")),
         },
         #[expect(clippy::cast_precision_loss)]
-        Reference::FloatArray(array) => match pv {
+        FlatReferenceMut::FloatArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, f32::from(*v)),
             PrimitiveValue::Char(v) => set_array_element(array, index, f32::from(*v as u16)),
             PrimitiveValue::Short(v) => set_array_element(array, index, f32::from(*v)),
@@ -120,7 +120,7 @@ fn set_primitive_to_array(
             _ => Err(illegal_argument("float")),
         },
         #[expect(clippy::cast_precision_loss)]
-        Reference::DoubleArray(array) => match pv {
+        FlatReferenceMut::DoubleArray(array) => match pv {
             PrimitiveValue::Byte(v) => set_array_element(array, index, f64::from(*v)),
             PrimitiveValue::Char(v) => set_array_element(array, index, f64::from(*v as u16)),
             PrimitiveValue::Short(v) => set_array_element(array, index, f64::from(*v)),
@@ -173,78 +173,78 @@ fn get_array_element<T: Copy>(array: &[T], index: i32) -> Result<T> {
 /// an optional `(class, method)` pair describing the boxing wrapper to invoke. When boxing
 /// is `None`, the value is already an object reference and can be returned directly.
 fn extract_array_element(
-    reference: &Reference,
+    reference: &FlatReference<'_>,
     index: i32,
 ) -> Result<(Value, Option<(&'static str, &'static str)>)> {
     match reference {
-        Reference::BooleanArray(array) => {
+        FlatReference::BooleanArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::from(v != 0),
                 Some(("java.lang.Boolean", "valueOf(Z)Ljava/lang/Boolean;")),
             ))
         }
-        Reference::ByteArray(array) => {
+        FlatReference::ByteArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Int(i32::from(v)),
                 Some(("java.lang.Byte", "valueOf(B)Ljava/lang/Byte;")),
             ))
         }
-        Reference::CharArray(array) => {
+        FlatReference::CharArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Int(i32::from(v)),
                 Some(("java.lang.Character", "valueOf(C)Ljava/lang/Character;")),
             ))
         }
-        Reference::FloatArray(array) => {
+        FlatReference::FloatArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Float(v),
                 Some(("java.lang.Float", "valueOf(F)Ljava/lang/Float;")),
             ))
         }
-        Reference::DoubleArray(array) => {
+        FlatReference::DoubleArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Double(v),
                 Some(("java.lang.Double", "valueOf(D)Ljava/lang/Double;")),
             ))
         }
-        Reference::ShortArray(array) => {
+        FlatReference::ShortArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Int(i32::from(v)),
                 Some(("java.lang.Short", "valueOf(S)Ljava/lang/Short;")),
             ))
         }
-        Reference::IntArray(array) => {
+        FlatReference::IntArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Int(v),
                 Some(("java.lang.Integer", "valueOf(I)Ljava/lang/Integer;")),
             ))
         }
-        Reference::LongArray(array) => {
+        FlatReference::LongArray(array) => {
             let v = get_array_element(array, index)?;
             Ok((
                 Value::Long(v),
                 Some(("java.lang.Long", "valueOf(J)Ljava/lang/Long;")),
             ))
         }
-        Reference::Array(object_array) => {
-            let array = &object_array.elements;
-            let idx = to_array_index(index, array.len())?;
-            let v = array.get(idx).ok_or(ristretto_types::Error::from(
-                ArrayIndexOutOfBoundsException {
+        FlatReference::Array(object_array) => {
+            let idx = to_array_index(index, object_array.len())?;
+            let Some(val) = object_array.get(idx) else {
+                return Err(ArrayIndexOutOfBoundsException {
                     index,
-                    length: array.len(),
-                },
-            ))?;
-            Ok((v.clone(), None))
+                    length: object_array.len(),
+                }
+                .into());
+            };
+            Ok((val, None))
         }
-        Reference::Object(_) => Err(not_an_array()),
+        FlatReference::Object(_) => Err(not_an_array()),
     }
 }
 
@@ -262,14 +262,12 @@ pub async fn get<T: Thread + 'static>(
     };
 
     // Per JVM spec, Array.get returns Object; primitive values must be boxed.
-    // Extract the raw value under the lock; the guard is dropped at the end of
-    // the block before any async boxing call.
     let (raw, boxing) = {
-        let guard = reference.read();
+        let guard = reference.as_reference()?;
         extract_array_element(&guard, index)?
     };
 
-    // Box primitive values (lock is released); object values pass through directly
+    // Box primitive values; object values pass through directly
     let value = if let Some((class, method)) = boxing {
         thread.try_invoke(class, method, &[raw]).await?
     } else {
@@ -287,21 +285,21 @@ pub fn get_boolean<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::BooleanArray(array) => {
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::BooleanArray(array) => {
             let v = get_array_element(array, index)?;
             Value::from(v)
         }
-        Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("boolean")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReference::ByteArray(_)
+        | FlatReference::CharArray(_)
+        | FlatReference::ShortArray(_)
+        | FlatReference::IntArray(_)
+        | FlatReference::LongArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("boolean")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -315,21 +313,21 @@ pub fn get_byte<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::ByteArray(array) => {
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::ByteArray(array) => {
             let v = get_array_element(array, index)?;
             Value::Int(i32::from(v))
         }
-        Reference::BooleanArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("byte")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReference::BooleanArray(_)
+        | FlatReference::CharArray(_)
+        | FlatReference::ShortArray(_)
+        | FlatReference::IntArray(_)
+        | FlatReference::LongArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("byte")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -343,21 +341,21 @@ pub fn get_char<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::CharArray(array) => {
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::CharArray(array) => {
             let v = get_array_element(array, index)?;
             Value::Int(i32::from(v))
         }
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("char")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReference::BooleanArray(_)
+        | FlatReference::ByteArray(_)
+        | FlatReference::ShortArray(_)
+        | FlatReference::IntArray(_)
+        | FlatReference::LongArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("char")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -371,21 +369,33 @@ pub fn get_double<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::DoubleArray(array) => Value::Double(get_array_element(array, index)?),
-        Reference::FloatArray(array) => Value::Double(f64::from(get_array_element(array, index)?)),
-        Reference::LongArray(array) => {
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::DoubleArray(array) => Value::Double(get_array_element(array, index)?),
+        FlatReference::FloatArray(array) => {
+            Value::Double(f64::from(get_array_element(array, index)?))
+        }
+        FlatReference::LongArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = get_array_element(array, index)? as f64;
             Value::Double(v)
         }
-        Reference::IntArray(array) => Value::Double(f64::from(get_array_element(array, index)?)),
-        Reference::ShortArray(array) => Value::Double(f64::from(get_array_element(array, index)?)),
-        Reference::CharArray(array) => Value::Double(f64::from(get_array_element(array, index)?)),
-        Reference::ByteArray(array) => Value::Double(f64::from(get_array_element(array, index)?)),
-        Reference::BooleanArray(_) | Reference::Array(_) => return Err(illegal_argument("double")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReference::IntArray(array) => {
+            Value::Double(f64::from(get_array_element(array, index)?))
+        }
+        FlatReference::ShortArray(array) => {
+            Value::Double(f64::from(get_array_element(array, index)?))
+        }
+        FlatReference::CharArray(array) => {
+            Value::Double(f64::from(get_array_element(array, index)?))
+        }
+        FlatReference::ByteArray(array) => {
+            Value::Double(f64::from(get_array_element(array, index)?))
+        }
+        FlatReference::BooleanArray(_) | FlatReference::Array(_) => {
+            return Err(illegal_argument("double"));
+        }
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -399,26 +409,34 @@ pub fn get_float<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::FloatArray(array) => Value::Float(get_array_element(array, index)?),
-        Reference::LongArray(array) => {
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::FloatArray(array) => Value::Float(get_array_element(array, index)?),
+        FlatReference::LongArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = get_array_element(array, index)? as f32;
             Value::Float(v)
         }
-        Reference::IntArray(array) => {
+        FlatReference::IntArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = get_array_element(array, index)? as f32;
             Value::Float(v)
         }
-        Reference::ShortArray(array) => Value::Float(f32::from(get_array_element(array, index)?)),
-        Reference::CharArray(array) => Value::Float(f32::from(get_array_element(array, index)?)),
-        Reference::ByteArray(array) => Value::Float(f32::from(get_array_element(array, index)?)),
-        Reference::BooleanArray(_) | Reference::DoubleArray(_) | Reference::Array(_) => {
+        FlatReference::ShortArray(array) => {
+            Value::Float(f32::from(get_array_element(array, index)?))
+        }
+        FlatReference::CharArray(array) => {
+            Value::Float(f32::from(get_array_element(array, index)?))
+        }
+        FlatReference::ByteArray(array) => {
+            Value::Float(f32::from(get_array_element(array, index)?))
+        }
+        FlatReference::BooleanArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => {
             return Err(illegal_argument("float"));
         }
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -432,18 +450,18 @@ pub fn get_int<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::IntArray(array) => Value::Int(get_array_element(array, index)?),
-        Reference::ShortArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
-        Reference::CharArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
-        Reference::ByteArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
-        Reference::BooleanArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("int")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::IntArray(array) => Value::Int(get_array_element(array, index)?),
+        FlatReference::ShortArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
+        FlatReference::CharArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
+        FlatReference::ByteArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
+        FlatReference::BooleanArray(_)
+        | FlatReference::LongArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("int")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -456,17 +474,17 @@ pub fn get_length<T: Thread + 'static>(
     let Some(array) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = array.read();
-    let length = match &*guard {
-        Reference::BooleanArray(array) | Reference::ByteArray(array) => array.len(),
-        Reference::CharArray(array) => array.len(),
-        Reference::FloatArray(array) => array.len(),
-        Reference::DoubleArray(array) => array.len(),
-        Reference::ShortArray(array) => array.len(),
-        Reference::IntArray(array) => array.len(),
-        Reference::LongArray(array) => array.len(),
-        Reference::Array(object_array) => object_array.elements.len(),
-        Reference::Object(_) => {
+    let guard = array.as_reference()?;
+    let length = match &guard {
+        FlatReference::BooleanArray(array) | FlatReference::ByteArray(array) => array.len(),
+        FlatReference::CharArray(array) => array.len(),
+        FlatReference::FloatArray(array) => array.len(),
+        FlatReference::DoubleArray(array) => array.len(),
+        FlatReference::ShortArray(array) => array.len(),
+        FlatReference::IntArray(array) => array.len(),
+        FlatReference::LongArray(array) => array.len(),
+        FlatReference::Array(object_array) => object_array.len(),
+        FlatReference::Object(_) => {
             return Err(not_an_array());
         }
     };
@@ -483,18 +501,20 @@ pub fn get_long<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::LongArray(array) => Value::Long(get_array_element(array, index)?),
-        Reference::IntArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
-        Reference::ShortArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
-        Reference::CharArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
-        Reference::ByteArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
-        Reference::BooleanArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("long")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::LongArray(array) => Value::Long(get_array_element(array, index)?),
+        FlatReference::IntArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
+        FlatReference::ShortArray(array) => {
+            Value::Long(i64::from(get_array_element(array, index)?))
+        }
+        FlatReference::CharArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
+        FlatReference::ByteArray(array) => Value::Long(i64::from(get_array_element(array, index)?)),
+        FlatReference::BooleanArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("long")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -508,18 +528,18 @@ pub fn get_short<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let guard = reference.read();
-    let value = match &*guard {
-        Reference::ShortArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
-        Reference::ByteArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
-        Reference::BooleanArray(_)
-        | Reference::CharArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("short")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let guard = reference.as_reference()?;
+    let value = match &guard {
+        FlatReference::ShortArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
+        FlatReference::ByteArray(array) => Value::Int(i32::from(get_array_element(array, index)?)),
+        FlatReference::BooleanArray(_)
+        | FlatReference::CharArray(_)
+        | FlatReference::IntArray(_)
+        | FlatReference::LongArray(_)
+        | FlatReference::FloatArray(_)
+        | FlatReference::DoubleArray(_)
+        | FlatReference::Array(_) => return Err(illegal_argument("short")),
+        FlatReference::Object(_) => return Err(not_an_array()),
     };
     Ok(Some(value))
 }
@@ -790,19 +810,26 @@ pub fn set<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::Array(object_array) => {
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::Array(object_array) => {
             let Value::Object(value) = value else {
                 return Err(InvalidOperand {
                     expected: "reference".to_string(),
                     actual: format!("{value:?}"),
                 });
             };
-            let array = &mut object_array.elements;
-            set_array_element(array, index, Value::Object(value))?;
+            let idx = to_array_index(index, object_array.len())?;
+            if idx >= object_array.len() {
+                return Err(ArrayIndexOutOfBoundsException {
+                    index,
+                    length: object_array.len(),
+                }
+                .into());
+            }
+            object_array.set(idx, Value::Object(value))?;
         }
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
         array_ref => {
             let pv = unbox_value(&value)?;
             set_primitive_to_array(array_ref, index, &pv)?;
@@ -821,20 +848,20 @@ pub fn set_boolean<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::BooleanArray(array) => {
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::BooleanArray(array) => {
             set_array_element(array, index, value)?;
         }
-        Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::DoubleArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("boolean")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::IntArray(_)
+        | FlatReferenceMut::LongArray(_)
+        | FlatReferenceMut::FloatArray(_)
+        | FlatReferenceMut::DoubleArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("boolean")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -849,18 +876,20 @@ pub fn set_byte<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::ByteArray(array) => set_array_element(array, index, value)?,
-        Reference::ShortArray(array) => set_array_element(array, index, i16::from(value))?,
-        Reference::IntArray(array) => set_array_element(array, index, i32::from(value))?,
-        Reference::LongArray(array) => set_array_element(array, index, i64::from(value))?,
-        Reference::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
-        Reference::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
-        Reference::BooleanArray(_) | Reference::CharArray(_) | Reference::Array(_) => {
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::ByteArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::ShortArray(array) => set_array_element(array, index, i16::from(value))?,
+        FlatReferenceMut::IntArray(array) => set_array_element(array, index, i32::from(value))?,
+        FlatReferenceMut::LongArray(array) => set_array_element(array, index, i64::from(value))?,
+        FlatReferenceMut::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::Array(_) => {
             return Err(illegal_argument("byte"));
         }
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -875,18 +904,18 @@ pub fn set_char<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::CharArray(array) => set_array_element(array, index, value)?,
-        Reference::IntArray(array) => set_array_element(array, index, i32::from(value))?,
-        Reference::LongArray(array) => set_array_element(array, index, i64::from(value))?,
-        Reference::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
-        Reference::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::ShortArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("char")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::CharArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::IntArray(array) => set_array_element(array, index, i32::from(value))?,
+        FlatReferenceMut::LongArray(array) => set_array_element(array, index, i64::from(value))?,
+        FlatReferenceMut::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("char")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -901,18 +930,18 @@ pub fn set_double<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::DoubleArray(array) => set_array_element(array, index, value)?,
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::FloatArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("double")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::IntArray(_)
+        | FlatReferenceMut::LongArray(_)
+        | FlatReferenceMut::FloatArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("double")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -927,18 +956,18 @@ pub fn set_float<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::FloatArray(array) => set_array_element(array, index, value)?,
-        Reference::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::LongArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("float")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::FloatArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::IntArray(_)
+        | FlatReferenceMut::LongArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("float")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -953,22 +982,22 @@ pub fn set_int<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::IntArray(array) => set_array_element(array, index, value)?,
-        Reference::LongArray(array) => set_array_element(array, index, i64::from(value))?,
-        Reference::FloatArray(array) => {
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::IntArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::LongArray(array) => set_array_element(array, index, i64::from(value))?,
+        FlatReferenceMut::FloatArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = value as f32;
             set_array_element(array, index, v)?;
         }
-        Reference::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("int")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("int")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -983,26 +1012,26 @@ pub fn set_long<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::LongArray(array) => set_array_element(array, index, value)?,
-        Reference::FloatArray(array) => {
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::LongArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::FloatArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = value as f32;
             set_array_element(array, index, v)?;
         }
-        Reference::DoubleArray(array) => {
+        FlatReferenceMut::DoubleArray(array) => {
             #[expect(clippy::cast_precision_loss)]
             let v = value as f64;
             set_array_element(array, index, v)?;
         }
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::ShortArray(_)
-        | Reference::IntArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("long")),
-        Reference::Object(_) => return Err(not_an_array()),
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::ShortArray(_)
+        | FlatReferenceMut::IntArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("long")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -1017,18 +1046,18 @@ pub fn set_short<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(NullPointerException(Some("array cannot be null".to_string())).into());
     };
-    let mut guard = reference.write();
-    match &mut *guard {
-        Reference::ShortArray(array) => set_array_element(array, index, value)?,
-        Reference::IntArray(array) => set_array_element(array, index, i32::from(value))?,
-        Reference::LongArray(array) => set_array_element(array, index, i64::from(value))?,
-        Reference::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
-        Reference::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
-        Reference::BooleanArray(_)
-        | Reference::ByteArray(_)
-        | Reference::CharArray(_)
-        | Reference::Array(_) => return Err(illegal_argument("short")),
-        Reference::Object(_) => return Err(not_an_array()),
+    let mut guard = reference.as_reference_mut()?;
+    match &mut guard {
+        FlatReferenceMut::ShortArray(array) => set_array_element(array, index, value)?,
+        FlatReferenceMut::IntArray(array) => set_array_element(array, index, i32::from(value))?,
+        FlatReferenceMut::LongArray(array) => set_array_element(array, index, i64::from(value))?,
+        FlatReferenceMut::FloatArray(array) => set_array_element(array, index, f32::from(value))?,
+        FlatReferenceMut::DoubleArray(array) => set_array_element(array, index, f64::from(value))?,
+        FlatReferenceMut::BooleanArray(_)
+        | FlatReferenceMut::ByteArray(_)
+        | FlatReferenceMut::CharArray(_)
+        | FlatReferenceMut::Array(_) => return Err(illegal_argument("short")),
+        FlatReferenceMut::Object(_) => return Err(not_an_array()),
     }
     Ok(None)
 }
@@ -1036,6 +1065,7 @@ pub fn set_short<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
     use ristretto_types::JavaObject;
 
     #[tokio::test]
@@ -1049,14 +1079,14 @@ mod tests {
             let reference =
                 create_multi_dimensional_array(&*thread, &component, &dimensions).await?;
             let guard = reference.as_reference()?;
-            let Reference::Array(array) = &*guard else {
+            let FlatReference::Array(array) = &*guard else {
                 panic!("expected reference array");
             };
             assert_eq!(array.class.name(), descriptor);
-            assert_eq!(array.elements.len(), length);
+            assert_eq!(array.len(), length);
             assert!(
                 array
-                    .elements
+                    .to_vec()
                     .iter()
                     .all(|value| matches!(value, Value::Object(None)))
             );
@@ -1066,7 +1096,6 @@ mod tests {
 
     #[tokio::test]
     async fn reflective_empty_children_yield_and_remain_reachable_from_parent() -> Result<()> {
-        use ristretto_gc::{GcWeak, ReferenceKind};
         use std::future::Future;
         let (vm, thread) = crate::test::thread().await?;
         let class = thread.class("[[I").await?;
@@ -1091,7 +1120,7 @@ mod tests {
             let Some(Value::Object(Some(last))) = values.last() else {
                 return Err(InternalError("missing final child".to_owned()));
             };
-            GcWeak::new(last, ReferenceKind::Weak, 0)
+            last.downgrade()
         };
         gc.collect_full()?;
         assert!(witness.upgrade().is_some());

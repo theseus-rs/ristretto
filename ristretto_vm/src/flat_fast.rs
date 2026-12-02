@@ -1,0 +1,190 @@
+//! Audited zero-refcount flat Immix `HeapRef` fast-path accessors and allocation caches.
+//!
+//! All `HeapRef`s passed into these helpers are live managed objects owned by the current
+//! thread's `JavaStack` (protected by `FrameRootScanner`) or pinned `ActiveFrame`.
+
+#![expect(
+    unsafe_code,
+    reason = "audited zero-refcount flat Immix HeapRef fast-path accessors for sync interpreter"
+)]
+
+use crate::Result;
+use crate::local_variables::FrameValue;
+use crate::reference_cache::ReferenceCache;
+use ristretto_classloader::{
+    Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue, flat_array_length_raw,
+    flat_header_class_ref, flat_read_byte_elem_raw, flat_read_field_raw, flat_read_prim_elem_raw,
+    flat_read_ref_elem_checked, flat_try_write_ref_elem_fast, flat_write_byte_elem_raw,
+    flat_write_field_raw, flat_write_prim_elem_raw,
+};
+use ristretto_gc::{GarbageCollector, HeapRef};
+use std::sync::{Arc, OnceLock};
+
+/// Cached resolved target for fast synchronous `checkcast` and `instanceof` execution.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CachedTypeCheck {
+    /// Primitive array target (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`).
+    /// Matches iff `header.type_id == target`.
+    PrimitiveArray(u32),
+    /// `java/lang/Object`; matches every non-null object or array.
+    AnyObject,
+    /// Concrete non-interface class or reference array `type_id`.
+    /// Exact match guarantees `true`; mismatch guarantees `false` when `is_final_non_array` is set.
+    ExactClass {
+        type_id: u32,
+        is_final_non_array: bool,
+    },
+}
+
+/// Cached allocation and type-check metadata for a class constant-pool entry.
+#[derive(Debug, Default)]
+pub(crate) struct AllocRefEntry {
+    /// `(type_id, instance_size, extra_flags, class)` published only after class initialization.
+    pub(crate) instance: OnceLock<(u32, usize, u64, Arc<Class>)>,
+    /// `(array_type_id, array_class)` for 1D reference array allocation via `anewarray`.
+    pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
+    /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
+    pub(crate) type_check: OnceLock<CachedTypeCheck>,
+}
+
+/// Per-class constant-pool cache of resolved flat allocation and type-check targets.
+pub(crate) type AllocRefCache = ReferenceCache<AllocRefEntry>;
+
+/// Reads the raw `ObjectHeader::type_id` of a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn header_type_id(href: HeapRef) -> u32 {
+    // SAFETY: `href` is a live non-null flat object owned by the active interpreter stack.
+    unsafe { (*href.0).type_id }
+}
+
+/// Borrows the pinned [`Class`] for a live non-null flat [`HeapRef`] with zero atomic ops.
+#[inline]
+#[must_use]
+pub(crate) fn header_class_ref(gc: &GarbageCollector, href: HeapRef) -> Option<&Class> {
+    // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
+    unsafe { flat_header_class_ref(gc, href.0) }
+}
+
+/// Reads an instance field directly at `byte_offset` into a `Copy` [`FrameValue`].
+#[inline]
+#[must_use]
+pub(crate) fn read_field(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    volatile: bool,
+    is_referent: bool,
+) -> FrameValue {
+    // SAFETY: `href` is a live instance validated against the field's declaring class.
+    let raw = unsafe { flat_read_field_raw(gc, href.0, byte_offset, kind, volatile, is_referent) };
+    match raw {
+        RawFieldValue::Int(v) => FrameValue::Int(v),
+        RawFieldValue::Long(v) => FrameValue::Long(v),
+        RawFieldValue::Float(v) => FrameValue::Float(v),
+        RawFieldValue::Double(v) => FrameValue::Double(v),
+        RawFieldValue::Object(r) => FrameValue::Object(r),
+    }
+}
+
+/// Writes an instance field directly at `byte_offset` from a `Copy` [`FrameValue`].
+#[inline]
+pub(crate) fn write_field(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    value: FrameValue,
+    volatile: bool,
+    is_referent: bool,
+) -> Result<()> {
+    let raw = match value {
+        FrameValue::Int(v) => RawFieldValue::Int(v),
+        FrameValue::Long(v) => RawFieldValue::Long(v),
+        FrameValue::Float(v) => RawFieldValue::Float(v),
+        FrameValue::Double(v) => RawFieldValue::Double(v),
+        FrameValue::Object(r) => RawFieldValue::Object(r),
+        FrameValue::Unused => {
+            return Err(crate::Error::InternalError(
+                "Cannot write Unused value to instance field".to_owned(),
+            ));
+        }
+    };
+    // SAFETY: `href` is a live instance validated against the field's declaring class.
+    Ok(unsafe { flat_write_field_raw(gc, href.0, byte_offset, kind, raw, volatile, is_referent) }?)
+}
+
+/// Returns the length of any flat array `HeapRef`, or `None` for non-array instances.
+#[inline]
+#[must_use]
+pub(crate) fn array_length(gc: &GarbageCollector, href: HeapRef) -> Option<usize> {
+    // SAFETY: `href` is a live non-null flat object in `gc`.
+    unsafe { flat_array_length_raw(gc, href) }
+}
+
+/// Lock-free `baload` on a live flat `HeapRef`.
+#[inline]
+#[must_use]
+pub(crate) fn read_byte_elem(href: HeapRef, index: i32) -> FastArrayAccess<i8> {
+    // SAFETY: `href` is a live non-null flat object.
+    unsafe { flat_read_byte_elem_raw(href, index) }
+}
+
+/// Lock-free `bastore` on a live flat `HeapRef`.
+#[inline]
+#[must_use]
+pub(crate) fn write_byte_elem(href: HeapRef, index: i32, value: i32) -> FastArrayAccess<()> {
+    // SAFETY: `href` is a live non-null flat object.
+    unsafe { flat_write_byte_elem_raw(href, index, value) }
+}
+
+/// Lock-free typed primitive array load (`caload`, `saload`, `iaload`, `laload`, `faload`, `daload`).
+#[inline]
+#[must_use]
+pub(crate) fn read_prim_elem<T: Copy>(
+    href: HeapRef,
+    expected_type_id: u32,
+    index: i32,
+) -> FastArrayAccess<T> {
+    // SAFETY: `href` is a live non-null flat object.
+    unsafe { flat_read_prim_elem_raw(href, expected_type_id, index) }
+}
+
+/// Lock-free typed primitive array store (`castore`, `sastore`, `iastore`, `lastore`, `fastore`, `dastore`).
+#[inline]
+#[must_use]
+pub(crate) fn write_prim_elem<T: Copy>(
+    href: HeapRef,
+    expected_type_id: u32,
+    index: i32,
+    value: T,
+) -> FastArrayAccess<()> {
+    // SAFETY: `href` is a live non-null flat object.
+    unsafe { flat_write_prim_elem_raw(href, expected_type_id, index, value) }
+}
+
+/// Lock-free `aaload` on a live flat reference array `HeapRef`.
+#[inline]
+#[must_use]
+pub(crate) fn read_ref_elem(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    index: i32,
+) -> FastArrayAccess<HeapRef> {
+    // SAFETY: `href` is a live non-null flat object in `gc`.
+    unsafe { flat_read_ref_elem_checked(gc, href, index) }
+}
+
+/// Lock-free fast-path `aastore` on live flat `HeapRef`s.
+#[inline]
+#[must_use]
+pub(crate) fn try_write_ref_elem(
+    gc: &GarbageCollector,
+    arr: HeapRef,
+    index: i32,
+    val: HeapRef,
+) -> FastRefStore {
+    // SAFETY: `arr` is non-null and live in `gc`; `val` is null or live in `gc`.
+    unsafe { flat_try_write_ref_elem_fast(gc, arr, index, val) }
+}

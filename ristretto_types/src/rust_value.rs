@@ -1,5 +1,9 @@
-use ristretto_classloader::{Reference, Value};
-use ristretto_gc::GarbageCollector;
+use ristretto_classloader::{GcObject, Reference, Value};
+use ristretto_gc::{
+    GarbageCollector, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY,
+    TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY,
+    TYPE_ID_SHORT_ARRAY,
+};
 use std::fmt::Debug;
 use std::future::{Future, Ready};
 use std::pin::Pin;
@@ -40,19 +44,19 @@ impl Future for ValueConversion<'_> {
     clippy::indexing_slicing,
     reason = "initializer indices are bounded by the input length"
 )]
-fn array_conversion<'a, T: Copy + Sync, U: Send + Sync + 'static>(
+fn array_conversion<'a, T: Copy + Sync, U: Copy + Send + 'static>(
     values: &'a [T],
     collector: &'a Arc<GarbageCollector>,
     convert: fn(T) -> U,
-    reference: fn(ristretto_gc::HeapBuffer<U>) -> Reference,
+    type_id: u32,
 ) -> ValueConversion<'a> {
     ValueConversion::Async(Box::pin(async move {
-        let buffer =
-            ristretto_gc::HeapBuffer::try_with_fn_in_async(collector, values.len(), |index| {
+        let array =
+            GcObject::try_from_primitive_iter_async(collector, type_id, values.len(), |index| {
                 Ok(convert(values[index]))
             })
             .await?;
-        Ok(Value::try_new_object_async(collector, reference(buffer)).await?)
+        Ok(Value::Object(Some(array)))
     }))
 }
 
@@ -227,7 +231,7 @@ impl RustValue for Vec<bool> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, i8::from, Reference::BooleanArray)
+        array_conversion(self, collector, i8::from, TYPE_ID_BOOLEAN_ARRAY)
     }
 }
 
@@ -246,7 +250,7 @@ impl RustValue for Vec<char> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value as u16, Reference::CharArray)
+        array_conversion(self, collector, |value| value as u16, TYPE_ID_CHAR_ARRAY)
     }
 }
 
@@ -265,7 +269,7 @@ impl RustValue for Vec<i8> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::ByteArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_BYTE_ARRAY)
     }
 }
 
@@ -286,7 +290,7 @@ impl RustValue for Vec<u8> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, u8::cast_signed, Reference::ByteArray)
+        array_conversion(self, collector, u8::cast_signed, TYPE_ID_BYTE_ARRAY)
     }
 }
 
@@ -305,7 +309,7 @@ impl RustValue for Vec<i16> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::ShortArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_SHORT_ARRAY)
     }
 }
 
@@ -325,7 +329,7 @@ impl RustValue for Vec<u16> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, i64::from, Reference::LongArray)
+        array_conversion(self, collector, i64::from, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -344,7 +348,7 @@ impl RustValue for Vec<i32> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::IntArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_INT_ARRAY)
     }
 }
 
@@ -362,7 +366,7 @@ impl RustValue for Vec<u32> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, i64::from, Reference::LongArray)
+        array_conversion(self, collector, i64::from, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -381,7 +385,7 @@ impl RustValue for Vec<i64> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::LongArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -402,7 +406,7 @@ impl RustValue for Vec<u64> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, u64::cast_signed, Reference::LongArray)
+        array_conversion(self, collector, u64::cast_signed, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -420,7 +424,7 @@ impl RustValue for Vec<isize> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value as i64, Reference::LongArray)
+        array_conversion(self, collector, |value| value as i64, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -444,7 +448,7 @@ impl RustValue for Vec<usize> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value as i64, Reference::LongArray)
+        array_conversion(self, collector, |value| value as i64, TYPE_ID_LONG_ARRAY)
     }
 }
 
@@ -463,7 +467,7 @@ impl RustValue for Vec<f32> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::FloatArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_FLOAT_ARRAY)
     }
 }
 
@@ -482,14 +486,14 @@ impl RustValue for Vec<f64> {
         &'a self,
         collector: &'a Arc<GarbageCollector>,
     ) -> ValueConversion<'a> {
-        array_conversion(self, collector, |value| value, Reference::DoubleArray)
+        array_conversion(self, collector, |value| value, TYPE_ID_DOUBLE_ARRAY)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Reference;
+    use ristretto_classloader::FlatReference;
 
     #[tokio::test]
     async fn asynchronous_vectors_preserve_embedding_conversion_semantics() -> crate::Result<()> {
@@ -517,15 +521,7 @@ mod tests {
                     .build(),
             );
             for input in &inputs {
-                let staged = gc
-                    .region_heap()
-                    .map_or(0, |heap| heap.statistics().bytes_staged);
                 let value = input.try_to_value_async(&gc).await?;
-                assert_eq!(
-                    gc.region_heap()
-                        .map_or(0, |heap| heap.statistics().bytes_staged),
-                    staged
-                );
                 let legacy = input.try_to_value(&gc)?;
                 assert_eq!(value, legacy, "conversion changed for {input:?}");
             }
@@ -601,13 +597,16 @@ mod tests {
             drop(live);
             gc.collect_full_async().await?;
             gc.collect_full_async().await?;
-            // The first pending poll owns initialized but unpublished storage.
+            // The first pending poll owns partially initialized flat Immix storage that is
+            // unrooted on drop and reclaimed by collection.
             let mut future = Box::pin(input.try_to_value_async(&gc));
             let waker = std::task::Waker::noop();
             let mut context = Context::from_waker(waker);
             assert!(future.as_mut().poll(&mut context).is_pending());
-            assert_eq!(gc.managed_bytes(), 0);
             drop(future);
+            gc.collect_full_async().await?;
+            gc.collect_full_async().await?;
+            assert_eq!(gc.managed_bytes(), 0);
             assert!(input.iter().all(|&byte| byte == 9));
             if let Some(heap) = gc.region_heap() {
                 assert_eq!(heap.statistics().occupied_bytes, 0);
@@ -768,7 +767,7 @@ mod tests {
         let collector = GarbageCollector::new();
         let value = vec![42i16, 43i16].to_value(&collector);
         let reference = value.as_reference().expect("reference");
-        assert!(matches!(&*reference, Reference::ShortArray(_)));
+        assert!(matches!(&*reference, FlatReference::ShortArray(_)));
     }
 
     #[test]
@@ -777,7 +776,7 @@ mod tests {
         let value = vec![42u16, 43u16].to_value(&collector);
         // mapped to long array
         let reference = value.as_reference().expect("reference");
-        assert!(matches!(&*reference, Reference::LongArray(_)));
+        assert!(matches!(&*reference, FlatReference::LongArray(_)));
     }
 
     #[test]

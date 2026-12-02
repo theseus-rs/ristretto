@@ -1,7 +1,7 @@
 use portable_atomic::{AtomicI64, AtomicU64};
 use ristretto_classfile::JAVA_14;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError;
@@ -517,8 +517,8 @@ pub async fn get_queued_completion_status<T: Thread + 'static>(
         .await
         .ok_or_else(|| windows_error(ERROR_INVALID_HANDLE))?;
 
-    let mut guard = status.write();
-    let Reference::Object(object) = &mut *guard else {
+    let mut guard = status.as_reference_mut()?;
+    let FlatReferenceMut::Object(object) = &mut guard else {
         return Err(InternalError(
             "Iocp.getQueuedCompletionStatus: status is not an object".to_string(),
         ));
@@ -562,7 +562,7 @@ pub fn post_queued_completion_status<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    use ristretto_classloader::{Object, Reference};
 
     async fn new_completion_status(thread: &Arc<ristretto_vm::Thread>) -> Result<Value> {
         let vm = thread.vm()?;

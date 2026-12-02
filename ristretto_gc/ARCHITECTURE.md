@@ -264,3 +264,27 @@ stateDiagram-v2
 | Card table | Flat dense byte array (`card_table_bias`) | Inline 128 B `BlockHeader::cards` |
 | Handshake | Asynchronous per-slot CAS + safepoint poll | Direct cooperative scan of all slots (zero spin-wait) |
 | Clocks | `CLOCK_MONOTONIC` / `Instant` | Host clock (WASIp2) or work-budget-only clockless mode (bare `wasm32`) |
+
+---
+
+## Flat Packed JVM Objects, Arrays & Zero-Refcount Interpreter
+
+JVM object instances, primitive arrays, and reference arrays allocate directly into Immix blocks and Arena/External LOS with zero per-object Rust heap wrappers (`RwLock`, `Vec`, or `Arc`).
+
+### Class Field Packing & `TypeDescriptor` (`ristretto_classloader/src/class.rs`)
+
+- **`InstanceLayout`**: Computed once per `Class`, starting after `HEADER_SIZE` (16 B) or the superclass's `raw_instance_end` (preserving superclass field offsets verbatim for polymorphic field loads). Within each class level, declared instance fields are packed by `FlatFieldKind` alignment order (`Reference` -> `Long`/`Double` -> `Int`/`Float` -> `Char`/`Short` -> `Boolean`/`Byte`), naturally aligned, and padded to a 16-byte granule multiple (`instance_size`).
+- **Enum-free tracing**: `InstanceLayout` extracts `ref_offsets: Box<[u32]>` (plus `reference_kind` and `referent_byte_offset` for `java.lang.ref.Reference` subclasses) into the collector's `TypeDescriptor`. During marking, the collector walks `ref_offsets` directly without branching on field types or touching class metadata locks.
+- **Per-class `type_id` cache**: Primitive arrays use fixed IDs `1..=8`. Reference arrays and instance classes cache `(cached_collector, cached_type_id)` atomically on `Class` for a 2-instruction lookup on the hot path.
+- **Lock-free `StaticFieldStorage`**: Static fields mirror their raw 64-bit payload (`raw: AtomicU64`) alongside rooted `Value` storage so primitive `getstatic`/`putstatic` and reference `getstatic` read without locks.
+
+### Flat Heap Handles & Zero-Lock Access (`ristretto_classloader/src/gc_object.rs`)
+
+- **`GcObject`**: Rooted Rust handle (`header: *mut ObjectHeader`, `collector: Weak<GarbageCollector>`, `root_slot: GlobalRootSlot`) used in `Value::Object(Option<GcObject>)`, statics, and values held across `.await`.
+- **Zero-lock views & direct JMM accessors**: `FlatObjectView`, `FlatObjectArray`, `FlatReference`, `FlatSliceRef`/`FlatSliceMut`, and `GcObjectWeak` (wrapping `FlatWeak`) access fields and array elements directly at header-relative offsets, enforcing JMM `volatile` ordering (`Acquire`/`SeqCst`), `Reference.referent` read/write barriers, and SATB + card-table write barriers on reference stores.
+
+### Zero-Refcount Interpreter (`ristretto_vm/src/`)
+
+- **`FrameValue`**: Unrooted 16-byte `Copy` enum (`Unused | Int | Long | Float | Double | Object(HeapRef)`) backing `LocalVariables` and `OperandStack`.
+- **Unpinned synchronous execution**: While executing synchronously inside `JavaStack`, `LocalVariables` and `OperandStack` leave `pinned = None` and expose raw `HeapRef`s directly to the collector via `Thread`'s registered `FrameRootScanner`. Stack manipulation (`aload`, `astore`, `dup`, `pop`, `swap`), field/array operations (`flat_fast.rs`), and synchronous calls/returns perform **zero** atomic root-table operations; slots are pinned only when leasing frames outside `JavaStack` or crossing `.await` boundaries.
+- **Per-class fast caches (`AllocRefCache`)**: Caches `(type_id, instance_size, extra_flags, class)` for synchronous `new`/`newarray`/`anewarray` and `CachedTypeCheck` entries for synchronous `checkcast`/`instanceof`.

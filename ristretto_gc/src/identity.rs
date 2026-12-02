@@ -68,7 +68,10 @@ impl ObjectId {
         i64::from_ne_bytes(self.0.to_ne_bytes())
     }
 
-    pub(crate) fn from_i64(value: i64) -> Self {
+    /// Reconstructs an [`ObjectId`] from its raw `i64` representation.
+    #[inline]
+    #[must_use]
+    pub const fn from_i64(value: i64) -> Self {
         Self(u64::from_ne_bytes(value.to_ne_bytes()))
     }
 }

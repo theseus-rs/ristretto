@@ -1,6 +1,8 @@
 use super::*;
 use crate::JavaError::NoClassDefFoundError;
 use ristretto_classfile::{ClassFile, ConstantPool, FieldAccessFlags, FieldType, JavaStr};
+use ristretto_classloader::{GcObjectWeak, Reference};
+use ristretto_gc::{Gc, TYPE_ID_INT_ARRAY};
 use std::time::Duration;
 
 fn caller(target: &str) -> Result<(Arc<Class>, u16, u16)> {
@@ -178,13 +180,15 @@ async fn nested_contexts_and_java_threads_keep_invocation_state_separate() -> Re
         assert_eq!(ctx.current_bci.load(Ordering::Relaxed), -1);
     }
     assert_ne!(inner.sentinel_throwable, other.sentinel_throwable);
-    let array = alloc_reference(&inner, Reference::IntArray(vec![1].into()));
+    let array = alloc_reference(&inner, Reference::IntArray(vec![1]));
     assert!(!inner.reference_roots.lock().is_empty());
     assert!(outer.reference_roots.lock().is_empty());
     collect(gc).await?;
     assert!(matches!(
-        &*Gc::<RwLock<Reference>>::from_handle_rooted(gc, array)?.read(),
-        Reference::IntArray(_)
+        GcObject::from_handle_rooted(gc, array)
+            .ok_or_else(|| InternalError("missing rooted array".to_owned()))?
+            .as_reference()?,
+        FlatReference::IntArray(_)
     ));
     drop(inner);
     assert_eq!(outer.pending_exception(), outer.sentinel_throwable);
@@ -218,14 +222,14 @@ async fn a_panicking_exception_consumer_releases_the_transferred_root() -> Resul
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let target = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![7].into())))?.into_rooted();
-    let weak = ristretto_gc::GcWeak::new(&target, ristretto_gc::ReferenceKind::Weak, 0);
+    let target = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[7])?;
+    let weak = target.downgrade();
     let handle = target.as_handle_i64();
     ctx.set_pending_exception(handle);
     drop(target);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let owner = ctx.take_pending_exception_owner();
-        assert_eq!(owner.as_ref().map(Gc::as_handle_i64), Some(handle));
+        assert_eq!(owner.as_ref().map(GcObject::as_handle_i64), Some(handle));
         panic!("exception consumer unwind");
     }));
     assert!(result.is_err());
@@ -245,20 +249,15 @@ async fn repeated_helper_results_share_one_owner_and_release_it_on_return() -> R
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let target = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![7].into())))?.into_rooted();
-    let weak = ristretto_gc::GcWeak::new(&target, ristretto_gc::ReferenceKind::Weak, 0);
-    let mut edge = target.clone();
-    // SAFETY: The target owns the edge throughout its uses and helper-result registration.
-    #[expect(unsafe_code, reason = "explicit non-owning edge fixture")]
-    unsafe {
-        edge.unroot();
-    };
+    let target = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[7])?;
+    let weak = target.downgrade();
+    let clone = target.clone();
     for _ in 0..1_000 {
-        ctx.retain_helper_result(&edge)?;
+        ctx.retain_helper_result(&clone)?;
         ctx.retain_helper_result(&target)?;
     }
     assert_eq!(ctx.reference_roots.lock().len(), 1);
-    drop((target, edge));
+    drop((target, clone));
     collect(gc).await?;
     collect(gc).await?;
     assert!(weak.upgrade().is_some(), "helper result lost its root");
@@ -278,15 +277,9 @@ async fn concurrent_helper_result_ownership_keeps_distinct_identities() -> Resul
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
     let targets = (0..3)
-        .map(|value| {
-            Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![value].into())))
-                .map(GcRootGuard::into_rooted)
-        })
-        .collect::<ristretto_gc::Result<Vec<_>>>()?;
-    let weak = targets
-        .iter()
-        .map(|target| ristretto_gc::GcWeak::new(target, ristretto_gc::ReferenceKind::Weak, 0))
-        .collect::<Vec<_>>();
+        .map(|value| GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[value]))
+        .collect::<ristretto_classloader::Result<Vec<_>>>()?;
+    let weak = targets.iter().map(GcObject::downgrade).collect::<Vec<_>>();
     let start = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {
         let workers = (0..4)
@@ -324,21 +317,18 @@ async fn frame_root_replacement_is_transactional_and_independent_of_a_stalled_fr
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let first = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
-    let second = alloc_reference(&ctx, Reference::IntArray(vec![2].into()));
+    let first = alloc_reference(&ctx, Reference::IntArray(vec![1]));
+    let second = alloc_reference(&ctx, Reference::IntArray(vec![2]));
     let weak = |handle| -> Result<_> {
-        let owner = Gc::<RwLock<Reference>>::from_handle_rooted(gc, handle)?;
-        Ok(ristretto_gc::GcWeak::new(
-            &owner,
-            ristretto_gc::ReferenceKind::Weak,
-            0,
-        ))
+        let owner = GcObject::from_handle_rooted(gc, handle)
+            .ok_or_else(|| InternalError("missing rooted owner".to_owned()))?;
+        Ok(owner.downgrade())
     };
     let first_weak = weak(first)?;
     let second_weak = weak(second)?;
     let wrong_type = Gc::new(gc, 42_u64);
-    let prepared = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![3].into())))?.into_rooted();
-    let prepared_weak = ristretto_gc::GcWeak::new(&prepared, ristretto_gc::ReferenceKind::Weak, 0);
+    let prepared = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[3])?;
+    let prepared_weak = prepared.downgrade();
     // SAFETY: this test is the sole activation; a failed transfer must not release
     // either prior root. A new valid identity precedes the invalid one so failure
     // must also release the owner prepared through the cached-miss path.
@@ -384,16 +374,13 @@ async fn existing_frame_roots_reuse_storage_and_release_only_omitted_owners() ->
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let first = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
-    let second = alloc_reference(&ctx, Reference::IntArray(vec![2].into()));
-    let third = alloc_reference(&ctx, Reference::IntArray(vec![3].into()));
+    let first = alloc_reference(&ctx, Reference::IntArray(vec![1]));
+    let second = alloc_reference(&ctx, Reference::IntArray(vec![2]));
+    let third = alloc_reference(&ctx, Reference::IntArray(vec![3]));
     let weak = [first, second, third].map(|handle| -> Result<_> {
-        let owner = Gc::<RwLock<Reference>>::from_handle_rooted(gc, handle)?;
-        Ok(ristretto_gc::GcWeak::new(
-            &owner,
-            ristretto_gc::ReferenceKind::Weak,
-            0,
-        ))
+        let owner = GcObject::from_handle_rooted(gc, handle)
+            .ok_or_else(|| InternalError("missing rooted owner".to_owned()))?;
+        Ok(owner.downgrade())
     });
     let [first_weak, second_weak, third_weak] = weak;
     let (first_weak, second_weak, third_weak) = (first_weak?, second_weak?, third_weak?);
@@ -445,18 +432,17 @@ async fn changing_small_frame_roots_reuse_storage_without_retaining_discarded_ow
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let retained = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
-    let discarded = alloc_reference(&ctx, Reference::IntArray(vec![2].into()));
-    let discarded_owner = Gc::<RwLock<Reference>>::from_handle_rooted(gc, discarded)?;
-    let discarded_weak =
-        ristretto_gc::GcWeak::new(&discarded_owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let retained = alloc_reference(&ctx, Reference::IntArray(vec![1]));
+    let discarded = alloc_reference(&ctx, Reference::IntArray(vec![2]));
+    let discarded_owner = GcObject::from_handle_rooted(gc, discarded)
+        .ok_or_else(|| InternalError("missing discarded owner".to_owned()))?;
+    let discarded_weak = discarded_owner.downgrade();
     drop(discarded_owner);
     let new_owners =
-        [3, 4].map(|value| Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![value].into()))));
+        [3, 4].map(|value| GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[value]));
     let [first, second] = new_owners;
-    let (first, second) = (first?.into_rooted(), second?.into_rooted());
-    let weak = [&first, &second]
-        .map(|owner| ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0));
+    let (first, second) = (first?, second?);
+    let weak = [&first, &second].map(GcObject::downgrade);
     ctx.reference_roots.lock().reserve(8);
     let location = || -> Result<_> {
         let roots = ctx.reference_roots.lock();
@@ -504,19 +490,16 @@ async fn changing_frame_roots_release_owners_across_the_inline_limit() -> Result
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
     let wrong_type = Gc::new(gc, 42_u64);
-    let mut prior = Vec::<ristretto_gc::GcWeak<RwLock<Reference>>>::new();
+    let mut prior = Vec::<GcObjectWeak>::new();
     for count in [1, 1, 8, 32, 31, 33, 32, 32, 1, 0] {
         let owners = (0..count)
-            .map(|value| {
-                Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![value].into())))
-                    .map(GcRootGuard::into_rooted)
-            })
-            .collect::<ristretto_gc::Result<Vec<_>>>()?;
-        let handles = owners.iter().map(Gc::as_handle_i64).collect::<Vec<_>>();
-        let weak = owners
+            .map(|value| GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[value]))
+            .collect::<ristretto_classloader::Result<Vec<_>>>()?;
+        let handles = owners
             .iter()
-            .map(|owner| ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0))
+            .map(GcObject::as_handle_i64)
             .collect::<Vec<_>>();
+        let weak = owners.iter().map(GcObject::downgrade).collect::<Vec<_>>();
         // SAFETY: only this activation publishes; the complete successor state
         // uses only these newly created references, still owned during handoff.
         unsafe { ctx.publish_frame_roots(&handles) }?;
@@ -525,10 +508,8 @@ async fn changing_frame_roots_release_owners_across_the_inline_limit() -> Result
         // A failed complete replacement must preserve the sole/batched/fallback
         // owner set even after all external argument owners have gone away.
         assert!(unsafe { ctx.publish_frame_roots(&[wrong_type.as_handle_i64()]) }.is_err());
-        let temporary =
-            Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![99].into())))?.into_rooted();
-        let temporary_weak =
-            ristretto_gc::GcWeak::new(&temporary, ristretto_gc::ReferenceKind::Weak, 0);
+        let temporary = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[99])?;
+        let temporary_weak = temporary.downgrade();
         // Include an existing owner before a new valid owner and an invalid one.
         // The large fallback must release its lock before validation/rollback.
         assert!(
@@ -557,7 +538,7 @@ async fn changing_frame_roots_release_owners_across_the_inline_limit() -> Result
 async fn invalid_frame_root_buffers_set_an_exception_without_discarding_roots() -> Result<()> {
     let (vm, thread, class) = crate::test::class().await?;
     let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
-    let handle = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
+    let handle = alloc_reference(&ctx, Reference::IntArray(vec![1]));
     for count in [
         -1,
         1,
@@ -577,7 +558,7 @@ async fn invalid_frame_root_buffers_set_an_exception_without_discarding_roots() 
 async fn invalid_call_buffers_throw_before_reading_arguments() -> Result<()> {
     let (vm, thread, class) = crate::test::class().await?;
     let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
-    let handle = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
+    let handle = alloc_reference(&ctx, Reference::IntArray(vec![1]));
     let storage = [0_i64; 2];
     let helpers: [extern "C" fn(*const u8, i32, i32, *const i64, i32) -> i64; 4] = [
         calls::jit_invokestatic,
@@ -610,8 +591,8 @@ async fn concurrent_exception_replacement_and_transfer_keep_pointer_and_owner_pa
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let first = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![1].into())))?.into_rooted();
-    let second = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![2].into())))?.into_rooted();
+    let first = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[1])?;
+    let second = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[2])?;
     std::thread::scope(|scope| {
         for handle in [first.as_handle_i64(), second.as_handle_i64()] {
             let ctx = &ctx;
@@ -624,12 +605,12 @@ async fn concurrent_exception_replacement_and_transfer_keep_pointer_and_owner_pa
         }
         for _ in 0..2_000 {
             let (value, owner) = ctx.take_exception_owner();
-            assert_eq!(owner.as_ref().map_or(0, Gc::as_handle_i64), value);
+            assert_eq!(owner.as_ref().map_or(0, GcObject::as_handle_i64), value);
             std::thread::yield_now();
         }
     });
     let (value, owner) = ctx.take_exception_owner();
-    assert_eq!(owner.as_ref().map_or(0, Gc::as_handle_i64), value);
+    assert_eq!(owner.as_ref().map_or(0, GcObject::as_handle_i64), value);
     Ok(())
 }
 
@@ -746,9 +727,9 @@ async fn handler_entry_moves_the_pending_owner_without_a_second_registration() -
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let target = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![17].into())))?.into_rooted();
+    let target = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[17])?;
     let handle = target.as_handle_i64();
-    let weak = ristretto_gc::GcWeak::new(&target, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = target.downgrade();
     ctx.set_pending_exception(handle);
     drop(target);
     // Hold a clone of the original registration so replacing it with a new one
@@ -790,20 +771,19 @@ async fn completed_reference_context_validates_fallbacks_and_releases_unused_roo
     let gc = vm.garbage_collector();
     let wrong_type = Gc::new(gc, 42_u64);
     for case in 0..3 {
-        let external =
-            Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![23].into())))?.into_rooted();
+        let external = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[23])?;
         let external_handle = external.as_handle_i64();
-        let external_weak =
-            ristretto_gc::GcWeak::new(&external, ristretto_gc::ReferenceKind::Weak, 0);
+        let external_weak = external.downgrade();
         let handle = match case {
             0 => 0,
             1 => external_handle,
             _ => wrong_type.as_handle_i64(),
         };
         let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-        let garbage = alloc_reference(&ctx, Reference::IntArray(vec![1].into()));
-        let temporary = Gc::<RwLock<Reference>>::from_handle_rooted(gc, garbage)?;
-        let weak = ristretto_gc::GcWeak::new(&temporary, ristretto_gc::ReferenceKind::Weak, 0);
+        let garbage = alloc_reference(&ctx, Reference::IntArray(vec![1]));
+        let temporary = GcObject::from_handle_rooted(gc, garbage)
+            .ok_or_else(|| InternalError("missing temporary handle".to_owned()))?;
+        let weak = temporary.downgrade();
         drop(temporary);
         let result = ctx.into_reference_result(handle);
         drop(external);
@@ -837,20 +817,21 @@ async fn retired_same_heap_helper_result_returns_an_error_before_cache_admission
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let owner = Gc::try_new(gc, RwLock::new(Reference::IntArray(vec![7].into())))?.into_rooted();
-    let weak = ristretto_gc::GcWeak::new(&owner, ristretto_gc::ReferenceKind::Weak, 0);
-    let mut edge = owner.clone();
-    // SAFETY: the test uses only the identity of this edge after retirement.
-    // It never dereferences the expired allocation.
-    #[expect(unsafe_code, reason = "non-owning identity validation fixture")]
-    unsafe {
-        edge.unroot();
-    }
+    let foreign_gc = GarbageCollector::new();
+    let foreign = GcObject::try_from_primitive_slice(&foreign_gc, TYPE_ID_INT_ARRAY, &[7])?;
+    assert!(ctx.retain_helper_result(&foreign).is_err());
+    assert!(ctx.reference_roots.lock().is_empty());
+
+    let owner = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[7])?;
+    let handle = owner.as_handle_i64();
+    let weak = owner.downgrade();
     drop(owner);
     collect(gc).await?;
     collect(gc).await?;
     assert!(weak.upgrade().is_none());
-    assert!(ctx.retain_helper_result(&edge).is_err());
+    assert!(gc_ref_from_ptr(&ctx, handle).is_err());
+    // SAFETY: sole activation verifying retired handle rejection leaves roots untouched.
+    assert!(unsafe { ctx.publish_frame_roots(&[handle]) }.is_err());
     assert!(ctx.reference_roots.lock().is_empty());
     Ok(())
 }

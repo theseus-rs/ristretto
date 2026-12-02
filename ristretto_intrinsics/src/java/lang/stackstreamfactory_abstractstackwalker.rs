@@ -1,7 +1,7 @@
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan};
 use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
-use ristretto_classloader::{Object, Reference, Value};
+use ristretto_classloader::{FlatReference, FlatReferenceMut, Object, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
@@ -53,7 +53,7 @@ async fn build_frame_data<T: Thread + 'static>(
             let flags = i32::from(method.access_flags().bits()) | member_kind.bits();
             member.set_value("flags", Value::Int(flags))?;
         }
-        let member = Value::try_new_object_async(gc, Reference::Object(member)).await?;
+        let member = Value::try_from_object_async(gc, member).await?;
 
         let bytecode_index = i32::try_from(pc).unwrap_or(0);
         frame_data.push(FrameData {
@@ -76,27 +76,23 @@ fn populate_frames(
     start: usize,
     modern_layout: bool,
 ) -> Result<i32> {
-    let Value::Object(Some(frames_gc)) = frames_value else {
+    let frames_guard = frames_value.as_reference()?;
+    let FlatReference::Array(elements) = &*frames_guard else {
         return Err(InternalError("frames is not an array".to_string()));
     };
-    let mut frames_guard = frames_gc.write();
-    let Reference::Array(arr) = &mut *frames_guard else {
-        return Err(InternalError("frames is not an array".to_string()));
-    };
-    let is_class_array = arr.class.name() == "[Ljava/lang/Class;";
-    let elements = &mut arr.elements;
+    let is_class_array = elements.class.name() == "[Ljava/lang/Class;";
 
     let mut end = start;
     for (i, frame) in frame_data.into_iter().enumerate() {
         let array_idx = start + i;
-        let Some(slot) = elements.get_mut(array_idx) else {
+        let Some(slot) = elements.get(array_idx) else {
             break;
         };
         if is_class_array || matches!(slot, Value::Object(None)) {
-            *slot = frame.class_mirror;
+            elements.set(array_idx, frame.class_mirror)?;
         } else if let Value::Object(Some(sfi_gc)) = slot {
-            let mut sfi = sfi_gc.write();
-            if let Reference::Object(ref mut obj) = *sfi {
+            let mut sfi = sfi_gc.as_reference_mut()?;
+            if let FlatReferenceMut::Object(ref mut obj) = sfi {
                 let obj_class_name = obj.class().name().to_string();
                 if obj_class_name == "java/lang/ClassFrameInfo" {
                     obj.set_value("classOrMemberName", frame.class_mirror)?;

@@ -22,8 +22,6 @@ use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::VersionSpecification::Equal;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-#[cfg(target_family = "unix")]
-use ristretto_classloader::Reference;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
@@ -151,7 +149,7 @@ pub async fn dup_0<T: Thread + 'static>(
     let new_fd_int = i32::try_from(new_fd)
         .map_err(|_| InternalError("dup0: new fd out of i32 range".to_string()))?;
     let mut guard = dst_fd_value.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError(
             "dup0: destination is not an object".to_string(),
         ));

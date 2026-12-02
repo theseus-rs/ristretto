@@ -2,7 +2,7 @@
 use crate::net_helpers::socket_from_type;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_21};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
@@ -18,7 +18,7 @@ pub async fn configure_blocking<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let fd = {
         let guard = fd_value.as_reference()?;
-        let Reference::Object(object) = &*guard else {
+        let ristretto_classloader::FlatReference::Object(object) = &*guard else {
             return Err(InternalError(
                 "configureBlocking: not an object".to_string(),
             ));
@@ -237,7 +237,7 @@ pub fn fd_val<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let fd = {
         let guard = fd_value.as_reference()?;
-        let Reference::Object(object) = &*guard else {
+        let ristretto_classloader::FlatReference::Object(object) = &*guard else {
             return Err(InternalError("fdVal: not an object".to_string()));
         };
         object.value("fd")?.as_i32()?
@@ -403,7 +403,7 @@ pub fn random_bytes<T: Thread + 'static>(
         let Some(buf) = buf else {
             return Err(InternalError("randomBytes: null array".to_string()));
         };
-        let mut guard = buf.write();
+        let mut guard = buf.as_reference_mut()?;
         let bytes = guard.as_byte_vec_mut()?;
         let mut random = vec![0_u8; bytes.len()];
         if getrandom::fill(&mut random).is_err() {
@@ -424,7 +424,7 @@ pub fn setfd_val<T: Thread + 'static>(
     let fd_int = parameters.pop_int()?;
     let fd_value = parameters.pop()?;
     let mut guard = fd_value.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError("setfdVal: not an object".to_string()));
     };
     object.set_value("fd", Value::Int(fd_int))?;

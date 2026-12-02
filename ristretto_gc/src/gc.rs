@@ -338,8 +338,8 @@ impl<T> Gc<T> {
             Error::InvalidPointer(format!("unknown or reclaimed handle {handle}"))
         })?;
         // SAFETY: `lookup_handle` verified the object is still live while checking.
-        let type_id = unsafe { (&*header).type_id };
-        if !rust_type_matches::<T>(type_id) {
+        let hdr = unsafe { &*header };
+        if !hdr.is_rust_gc() || !rust_type_matches::<T>(hdr.type_id) {
             return Err(Error::InvalidPointer(format!(
                 "handle {handle} type mismatch"
             )));

@@ -54,7 +54,7 @@ pub(crate) async fn select_interface_target(
         let Value::Object(Some(reference)) = receiver else {
             return Err(NullPointerException(None).into());
         };
-        let class_name = reference.read().class_name()?;
+        let class_name = reference.class_name()?;
         thread.class(&class_name).await?
     };
     if let Some(target) = resolution.dispatch.get(&object_class) {

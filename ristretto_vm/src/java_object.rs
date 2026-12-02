@@ -414,9 +414,7 @@ async fn update_cached_class_module(
             };
             if let Some(canonical) = canonical {
                 let same_identity = match (&canonical, &current_module) {
-                    (Value::Object(Some(a)), Value::Object(Some(b))) => {
-                        ristretto_gc::Gc::ptr_eq(a, b)
-                    }
+                    (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
                     (Value::Object(None), Value::Object(None)) => true,
                     _ => false,
                 };
@@ -1000,7 +998,7 @@ mod tests {
         assert!(!system.is_null());
         let same_reference = |left: &Value, right: &Value| {
             matches!((left, right), (Value::Object(Some(left)), Value::Object(Some(right)))
-                if ristretto_gc::Gc::ptr_eq(left, right))
+                if left.ptr_eq(right))
         };
 
         // Use fresh Rust loaders to exercise both conversion paths before caching.

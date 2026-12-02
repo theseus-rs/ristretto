@@ -3,6 +3,7 @@ use super::*;
 use crate::jit::static_call_tests::{class_from_methods, install_experimental, method, register};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction as I};
+use ristretto_classloader::{GcObjectWeak, Reference};
 use ristretto_jit::{ArrayAccessKind as A, ExecutionStep};
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -168,14 +169,14 @@ async fn fixture(thread: &Thread) -> Result<Arc<Class>> {
 
 async fn array(vm: &VM, thread: &Thread, kind: char) -> Result<Value> {
     let reference = match kind {
-        'Z' => Reference::BooleanArray(vec![0].into()),
-        'B' => Reference::ByteArray(vec![0].into()),
-        'C' => Reference::CharArray(vec![0].into()),
-        'S' => Reference::ShortArray(vec![0].into()),
-        'I' => Reference::IntArray(vec![11].into()),
-        'J' => Reference::LongArray(vec![0].into()),
-        'F' => Reference::FloatArray(vec![0.0].into()),
-        'D' => Reference::DoubleArray(vec![0.0].into()),
+        'Z' => Reference::BooleanArray(vec![0]),
+        'B' => Reference::ByteArray(vec![0]),
+        'C' => Reference::CharArray(vec![0]),
+        'S' => Reference::ShortArray(vec![0]),
+        'I' => Reference::IntArray(vec![11]),
+        'J' => Reference::LongArray(vec![0]),
+        'F' => Reference::FloatArray(vec![0.0]),
+        'D' => Reference::DoubleArray(vec![0.0]),
         _ => Reference::try_from((
             thread.class("[Ljava/lang/Object;").await?,
             vec![Value::Object(None)],
@@ -183,7 +184,7 @@ async fn array(vm: &VM, thread: &Thread, kind: char) -> Result<Value> {
     };
     Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?)
 }
-fn owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("missing array owner".to_owned())),
@@ -207,12 +208,8 @@ fn collect(gc: &GarbageCollector) -> Result<()> {
     }
     Ok(())
 }
-fn weak(value: &Value) -> Result<ristretto_gc::GcWeak<RwLock<Reference>>> {
-    Ok(ristretto_gc::GcWeak::new(
-        owner(value)?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    ))
+fn weak(value: &Value) -> Result<GcObjectWeak> {
+    Ok(owner(value)?.downgrade())
 }
 fn same(actual: Option<Value>, expected: &Value) {
     match (actual, expected) {
@@ -534,25 +531,46 @@ async fn suspended(
     assert_eq!(request.kind, kind);
     assert_eq!(request.bci, kind.argument_count());
     assert_eq!(activation.remaining_budget()?, None);
-    let held_owner = if payload {
-        Some(owner(&array)?.clone())
-    } else {
-        None
-    };
-    let guard = held_owner
-        .as_ref()
-        .filter(|_| kind != A::IntStore)
-        .map(|owner| owner.write());
-    let read_guard = held_owner
-        .as_ref()
-        .filter(|_| kind == A::IntStore)
-        .map(|owner| owner.read());
+    if payload {
+        // Flat Immix arrays are lock-free: valid accesses never block on a payload lock.
+        let held_owner = owner(&array)?.clone();
+        drop(array);
+        let future = Box::pin(context.invoke_array_access(request, activation.call_arguments()?));
+        collect(gc)?;
+        assert!(garbage_weak.upgrade().is_none());
+        assert!(array_weak.upgrade().is_some());
+        if cancel {
+            drop(future);
+            drop(activation);
+            drop(context);
+            drop(held_owner);
+        } else {
+            activation.complete_call(future.await?)?;
+            assert_eq!(context.pending_exception(), 0);
+            let result = activation.resume_with_context(NonZeroU32::MIN, context.as_ptr())?;
+            assert_eq!(
+                result,
+                ExecutionStep::Returned(match kind {
+                    A::Length => Some(ristretto_jit::Value::I32(1)),
+                    A::IntLoad => Some(ristretto_jit::Value::I32(11)),
+                    _ => None,
+                })
+            );
+            if kind == A::IntStore {
+                let value = Value::Object(Some(held_owner.clone()));
+                assert_eq!(&*value.as_int_vec_ref()?, &[77]);
+            }
+            drop(context);
+            drop(activation);
+            drop(held_owner);
+        }
+        collect(gc)?;
+        assert!(array_weak.upgrade().is_none());
+        assert!(garbage_weak.upgrade().is_none());
+        return Ok(());
+    }
     let loader = vm.class_loader();
-    let gate = if payload {
-        None
-    } else {
-        Some(loader.write().await)
-    };
+    let gate = loader.write().await;
     drop(array);
     let mut future = Box::pin(context.invoke_array_access(request, activation.call_arguments()?));
     assert!(
@@ -562,27 +580,18 @@ async fn suspended(
             .is_pending(),
         "{kind:?} payload={payload}"
     );
-    if !payload && kind != A::Length {
+    if kind != A::Length {
         let owner = array_weak
             .upgrade()
             .ok_or_else(|| InternalError("lost pending array".to_owned()))?;
         assert!(
-            owner.try_write().is_some(),
+            owner.as_reference_mut().is_ok(),
             "throwable construction retained array guard"
         );
     }
-    if guard.is_some() {
-        // Reference is an enum that may contain edges. Its held writer still
-        // excludes tracing, even for a primitive-array variant. Record bounded
-        // collector probes; this is an open D/E limitation, not a passing GC gate.
-        gc.collect();
-        let completed = (0..20_000).any(|_| gc.step());
-        println!("held Reference writer full-cycle completed={completed}");
-    } else {
-        collect(gc)?;
-        assert!(garbage_weak.upgrade().is_none());
-    }
-    if kind != A::Length || payload {
+    collect(gc)?;
+    assert!(garbage_weak.upgrade().is_none());
+    if kind != A::Length {
         assert!(array_weak.upgrade().is_some());
     }
     let runtime = Handle::current();
@@ -605,44 +614,17 @@ async fn suspended(
         drop(activation);
         drop(context);
         // Cancellation itself completes while the contended resource remains held.
-        if !payload {
-            collect(gc)?;
-            assert!(array_weak.upgrade().is_none());
-        }
-        drop(guard);
-        drop(read_guard);
-        drop(held_owner);
+        collect(gc)?;
+        assert!(array_weak.upgrade().is_none());
         drop(gate);
     } else {
-        drop(guard);
-        drop(read_guard);
         drop(gate);
         activation.complete_call(future.await?)?;
-        if payload {
-            assert_eq!(context.pending_exception(), 0);
-        } else {
-            assert_ne!(context.pending_exception(), 0);
-        }
+        assert_ne!(context.pending_exception(), 0);
         let result = activation.resume_with_context(NonZeroU32::MIN, context.as_ptr())?;
-        assert_eq!(
-            result,
-            ExecutionStep::Returned(if payload {
-                match kind {
-                    A::Length => Some(ristretto_jit::Value::I32(1)),
-                    A::IntLoad => Some(ristretto_jit::Value::I32(11)),
-                    _ => None,
-                }
-            } else {
-                None
-            })
-        );
-        if payload && kind == A::IntStore {
-            let value = Value::Object(held_owner.clone());
-            assert_eq!(&*value.as_int_vec_ref()?, &[77]);
-        }
+        assert_eq!(result, ExecutionStep::Returned(None));
         drop(context);
         drop(activation);
-        drop(held_owner);
     }
     collect(gc)?;
     assert!(array_weak.upgrade().is_none());
@@ -651,7 +633,7 @@ async fn suspended(
 }
 
 async fn garbage(gc: &Arc<GarbageCollector>) -> Result<Value> {
-    Ok(Value::try_new_object_async(gc, Reference::IntArray(vec![13].into())).await?)
+    Ok(Value::try_new_object_async(gc, Reference::IntArray(vec![13])).await?)
 }
 
 async fn reference_result(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Result<()> {

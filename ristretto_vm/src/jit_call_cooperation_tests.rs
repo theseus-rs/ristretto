@@ -214,11 +214,7 @@ async fn cancel_call(
     });
     suspend_at(execution.as_mut(), &thread, &class, "caller", 1, 8).await?;
     let observed = class.static_value("observed")?;
-    let weak = ristretto_gc::GcWeak::new(
-        reference_owner(&observed)?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    );
+    let weak = reference_owner(&observed)?.downgrade();
     class.set_static_value("observed", Value::Object(None))?;
     drop(observed);
     gc.collect_full()?;
@@ -252,12 +248,8 @@ async fn cancel_call(
         gc.collect_full()?;
         assert!(weak.upgrade().is_some());
     }
-    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99].into())).await?;
-    let unrelated_weak = ristretto_gc::GcWeak::new(
-        reference_owner(&unrelated)?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    );
+    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99])).await?;
+    let unrelated_weak = reference_owner(&unrelated)?.downgrade();
     drop(unrelated);
     gc.collect_full()?;
     gc.collect_full()?;

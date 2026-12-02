@@ -166,7 +166,7 @@ fn extract_packages(packages_value: &Value) -> Result<AHashSet<String>> {
 
     let (_class, elements) = packages_value.as_class_vec_ref()?;
 
-    for element in elements.iter() {
+    for element in &elements {
         if !element.is_null() {
             let pkg_name = element.as_string()?;
             packages.insert(pkg_name);

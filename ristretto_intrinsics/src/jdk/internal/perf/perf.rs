@@ -73,9 +73,9 @@ pub async fn create_byte_array<T: Thread + 'static>(
 
     let bytes = match value {
         Some(reference) => {
-            let guard = reference.read();
-            match &*guard {
-                Reference::ByteArray(array) => array.to_vec(),
+            let guard = reference.as_reference()?;
+            match guard {
+                ristretto_classloader::FlatReference::ByteArray(array) => array.to_vec(),
                 _ => Vec::new(),
             }
         }

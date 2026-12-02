@@ -1,5 +1,5 @@
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
@@ -16,8 +16,8 @@ pub fn native_generate_seed<T: Thread + 'static>(
     let Some(rand_array) = parameters.pop_reference()? else {
         return Ok(Some(Value::Int(0)));
     };
-    let mut guard = rand_array.write();
-    let Reference::ByteArray(ref mut bytes) = *guard else {
+    let mut guard = rand_array.as_reference_mut()?;
+    let FlatReferenceMut::ByteArray(bytes) = &mut guard else {
         return Ok(Some(Value::Int(0)));
     };
     let mut buf = vec![0u8; bytes.len()];
@@ -33,6 +33,7 @@ pub fn native_generate_seed<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
 
     #[tokio::test]
     async fn test_native_generate_seed() {

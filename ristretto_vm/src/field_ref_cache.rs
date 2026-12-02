@@ -3,14 +3,16 @@
 use crate::Error::{InternalError, PoisonedLock};
 use crate::JavaError::{IllegalAccessError, IncompatibleClassChangeError, NoSuchFieldError};
 use crate::Result;
+use crate::flat_fast;
 use crate::frame::Frame;
+use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
 use dashmap::DashMap;
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
 };
-use ristretto_classloader::{Class, Field, Object, Reference, ReferenceWriteGuardExt, Value};
-use ristretto_gc::sync::RwLockWriteGuard;
+use ristretto_classloader::{Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, Value};
+use ristretto_gc::{GarbageCollector, HeapRef};
 use std::sync::{Arc, OnceLock, RwLock};
 
 pub(crate) type FieldRefEntry = OnceLock<Arc<ResolvedFieldRef>>;
@@ -18,7 +20,12 @@ pub(crate) type FieldRefCache = ReferenceCache<FieldRefEntry>;
 
 #[derive(Debug)]
 enum FieldStorage {
-    Instance(usize),
+    Instance {
+        byte_offset: u32,
+        kind: FlatFieldKind,
+        is_volatile: bool,
+        is_referent: bool,
+    },
     Static(Arc<RwLock<Value>>),
 }
 
@@ -32,13 +39,19 @@ struct ReceiverChecks {
 
 impl ReceiverChecks {
     fn contains(&self, class: &Arc<Class>) -> bool {
+        self.contains_ref(class.as_ref())
+    }
+
+    #[inline]
+    fn contains_ref(&self, class: &Class) -> bool {
+        let ptr = std::ptr::from_ref(class);
         self.first
             .get()
-            .is_some_and(|first| Arc::ptr_eq(first, class))
+            .is_some_and(|first| std::ptr::eq(Arc::as_ptr(first), ptr))
             || self
                 .others
                 .get()
-                .is_some_and(|others| others.contains_key(&(Arc::as_ptr(class) as usize)))
+                .is_some_and(|others| others.contains_key(&(ptr as usize)))
     }
 
     fn insert(&self, class: &Arc<Class>) {
@@ -125,14 +138,23 @@ impl ResolvedFieldRef {
         Ok(())
     }
 
-    fn instance_slot(&self, object: &Object) -> Result<usize> {
+    fn instance_layout_info(
+        &self,
+        object: &FlatObjectView<'_>,
+    ) -> Result<(u32, FlatFieldKind, bool, bool)> {
         self.check_kind(false)?;
-        let FieldStorage::Instance(slot) = self.storage else {
+        let FieldStorage::Instance {
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        } = self.storage
+        else {
             return Err(InternalError("Expected instance field storage".to_owned()));
         };
         let receiver = object.class();
         if self.receivers.contains(receiver) {
-            return Ok(slot);
+            return Ok((byte_offset, kind, is_volatile, is_referent));
         }
         if !is_subclass_or_same(receiver, &self.declaring_class)? {
             return Err(IncompatibleClassChangeError(
@@ -174,21 +196,93 @@ impl ResolvedFieldRef {
         {
             self.receivers.insert(receiver);
         }
-        Ok(slot)
+        Ok((byte_offset, kind, is_volatile, is_referent))
     }
 
-    pub(crate) fn get(&self, object: &Object) -> Result<Value> {
-        Ok(object.value_at_slot(self.instance_slot(object)?)?)
+    /// Zero-refcount fast path for `getfield` when the receiver class is already validated.
+    /// Returns `None` on first-seen receiver subclass so caller runs full validation once.
+    #[inline]
+    pub(crate) fn try_get_raw(&self, gc: &GarbageCollector, href: HeapRef) -> Option<FrameValue> {
+        let FieldStorage::Instance {
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        } = self.storage
+        else {
+            return None;
+        };
+        let receiver = flat_fast::header_class_ref(gc, href)?;
+        if !self.receivers.contains_ref(receiver) {
+            return None;
+        }
+        Some(flat_fast::read_field(
+            gc,
+            href,
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        ))
     }
 
-    pub(crate) fn put(
+    /// Zero-refcount fast path for `putfield` when the receiver class is already validated.
+    /// Returns `Ok(false)` on first-seen receiver subclass or type mismatch so caller runs full validation.
+    #[inline]
+    pub(crate) fn try_put_raw(
         &self,
-        object: &mut RwLockWriteGuard<'_, Reference>,
-        value: Value,
-    ) -> Result<()> {
-        let slot = self.instance_slot(object.as_object_ref()?)?;
+        gc: &GarbageCollector,
+        href: HeapRef,
+        value: FrameValue,
+    ) -> Result<bool> {
+        let FieldStorage::Instance {
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        } = self.storage
+        else {
+            return Ok(false);
+        };
+        let Some(receiver) = flat_fast::header_class_ref(gc, href) else {
+            return Ok(false);
+        };
+        if !self.receivers.contains_ref(receiver) {
+            return Ok(false);
+        }
+        // Validate FrameValue variant matches FlatFieldKind (identical to Field::checked_value,
+        // without allocating or rooting Value).
+        let compatible = matches!(
+            (kind, value),
+            (
+                FlatFieldKind::Boolean
+                    | FlatFieldKind::Byte
+                    | FlatFieldKind::Char
+                    | FlatFieldKind::Short
+                    | FlatFieldKind::Int,
+                FrameValue::Int(_)
+            ) | (FlatFieldKind::Long, FrameValue::Long(_))
+                | (FlatFieldKind::Float, FrameValue::Float(_))
+                | (FlatFieldKind::Double, FrameValue::Double(_))
+                | (FlatFieldKind::Reference, FrameValue::Object(_))
+        );
+        if !compatible {
+            return Ok(false);
+        }
+        flat_fast::write_field(gc, href, byte_offset, kind, value, is_volatile, is_referent)?;
+        Ok(true)
+    }
+
+    pub(crate) fn get(&self, object: &FlatObjectView<'_>) -> Result<Value> {
+        let (byte_offset, kind, is_volatile, is_referent) = self.instance_layout_info(object)?;
+        Ok(object.value_at_offset(byte_offset, kind, is_volatile, is_referent))
+    }
+
+    pub(crate) fn put(&self, object: &mut FlatReferenceMut<'_>, value: Value) -> Result<()> {
+        let object = object.as_object_mut()?;
+        let (byte_offset, kind, is_volatile, is_referent) = self.instance_layout_info(object)?;
         let value = self.field.checked_value(value)?;
-        Ok(object.set_value_at_slot(slot, value)?)
+        Ok(object.set_value_at_offset(byte_offset, kind, is_volatile, is_referent, value)?)
     }
 
     pub(crate) fn get_static(&self) -> Result<Value> {
@@ -260,7 +354,16 @@ pub(crate) async fn resolve_field_reference(
     let storage = if field.access_flags().contains(FieldAccessFlags::STATIC) {
         FieldStorage::Static(declaring_class.static_storage(slot)?)
     } else {
-        FieldStorage::Instance(slot)
+        let layout = declaring_class.instance_layout()?;
+        let (byte_offset, kind) = declaring_class.field_byte_offset(slot)?;
+        let is_volatile = field.access_flags().contains(FieldAccessFlags::VOLATILE);
+        let is_referent = layout.referent_byte_offset == Some(byte_offset);
+        FieldStorage::Instance {
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        }
     };
     let resolved = Arc::new(ResolvedFieldRef {
         declaring_class,

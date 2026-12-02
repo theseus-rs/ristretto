@@ -121,8 +121,9 @@ async fn dispatch(
     }
     assert!(stack.is_empty());
     assert!(call.has_return_type);
+    let parameters = call.parameters.as_values(None)?;
     assert_eq!(
-        call.parameters.as_slice(None)?[call.parameters.as_slice(None)?.len() - 2..],
+        parameters[parameters.len() - 2..],
         [Value::Long(17), Value::Double(2.0)]
     );
     Ok(call)
@@ -156,7 +157,7 @@ async fn caller_identity_shared_records_and_invocation_kind() -> Result<()> {
             )
             .await?;
             assert!(Arc::ptr_eq(&call.class, expected));
-            assert_eq!(call.parameters.as_slice(None)?.len(), 2);
+            assert_eq!(call.parameters.as_values(None)?.len(), 2);
         }
         // Static resolution cannot validate the same CP index for non-static bytecodes.
         for kind in [
@@ -416,7 +417,7 @@ async fn interface_default_override_and_rejected_targets() -> Result<()> {
             )
             .await?;
             assert!(Arc::ptr_eq(&call.class, expected));
-            assert_eq!(call.parameters.as_slice(None)?.len(), 3);
+            assert_eq!(call.parameters.as_values(None)?.len(), 3);
         }
     }
     let parent_only = target("ParentOnly", None, false)?;
@@ -569,18 +570,14 @@ async fn fields_have_sync_hits_and_check_static_kind() -> Result<()> {
                     access_flags: FieldAccessFlags::PUBLIC,
                     name_index,
                     descriptor_index,
-                    field_type: ristretto_classfile::FieldType::Base(
-                        ristretto_classfile::BaseType::Int,
-                    ),
+                    field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
                     attributes: Vec::new(),
                 },
                 ristretto_classfile::Field {
                     access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
                     name_index: static_name_index,
                     descriptor_index,
-                    field_type: ristretto_classfile::FieldType::Base(
-                        ristretto_classfile::BaseType::Int,
-                    ),
+                    field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
                     attributes: Vec::new(),
                 },
             ],

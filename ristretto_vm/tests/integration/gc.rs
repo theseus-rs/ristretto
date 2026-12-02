@@ -56,7 +56,7 @@ async fn weak_referents_are_cleared_without_retaining_the_heap() -> Result<()> {
     let vm = VM::default().await?;
     let target = Value::new_object(
         vm.garbage_collector(),
-        Reference::ByteArray(vec![0; 1024 * 1024].into()),
+        Reference::ByteArray(vec![0; 1024 * 1024]),
     );
     let weak = vm
         .object(
@@ -86,8 +86,7 @@ async fn shutdown_releases_daemons_and_preserves_escaped_values() -> Result<()> 
     let vm = VM::default().await?;
     let weak_vm = std::sync::Arc::downgrade(&vm);
     let weak_gc = std::sync::Arc::downgrade(vm.garbage_collector());
-    let escaped =
-        Value::try_new_object(vm.garbage_collector(), Reference::IntArray(vec![42].into()))?;
+    let escaped = Value::try_new_object(vm.garbage_collector(), Reference::IntArray(vec![42]))?;
     drop(vm);
     assert!(weak_vm.upgrade().is_none());
     assert_eq!(escaped.as_reference()?.as_int_vec_ref()?, &[42]);

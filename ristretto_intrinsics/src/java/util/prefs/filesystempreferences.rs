@@ -236,6 +236,7 @@ mod platform {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use ristretto_classloader::FlatReference;
     use ristretto_types::JavaObject;
 
     #[cfg(target_family = "unix")]
@@ -288,11 +289,11 @@ mod tests {
             .expect("value");
         let (fd, err) = {
             let lock_result = result.as_reference()?;
-            if let Reference::IntArray(arr) = &*lock_result {
-                let [fd, err] = arr.as_ref() else {
+            if let FlatReference::IntArray(arr) = &*lock_result {
+                let &[fd, err] = *arr else {
                     panic!("Expected two-element IntArray result");
                 };
-                (*fd, *err)
+                (fd, err)
             } else {
                 panic!("Expected IntArray result");
             }
@@ -330,11 +331,11 @@ mod tests {
             .expect("value");
         let (fd, err) = {
             let lock_result = result.as_reference()?;
-            if let Reference::IntArray(arr) = &*lock_result {
-                let [fd, err] = arr.as_ref() else {
+            if let FlatReference::IntArray(arr) = &*lock_result {
+                let &[fd, err] = *arr else {
                     panic!("Expected two-element IntArray result");
                 };
-                (*fd, *err)
+                (fd, err)
             } else {
                 panic!("Expected IntArray result");
             }
@@ -368,12 +369,12 @@ mod tests {
         parameters.push_bool(true); // shared lock on nonexistent file
         let result = lock_file_0(thread, parameters).await?.expect("value");
         let lock_result = result.as_reference()?;
-        if let Reference::IntArray(arr) = &*lock_result {
-            let [fd, errno] = arr.as_ref() else {
+        if let FlatReference::IntArray(arr) = &*lock_result {
+            let &[fd, errno] = *arr else {
                 panic!("Expected two-element IntArray result");
             };
-            assert_eq!(0, *fd, "fd should be 0 for nonexistent file");
-            assert_ne!(0, *errno, "errno should be non-zero");
+            assert_eq!(0, fd, "fd should be 0 for nonexistent file");
+            assert_ne!(0, errno, "errno should be non-zero");
         } else {
             panic!("Expected IntArray result");
         }

@@ -5,7 +5,7 @@ use crate::instruction::{execute_field, try_field};
 use crate::{OperandStack, Thread};
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_8, MethodAccessFlags};
-use ristretto_classloader::{ClassLoader, ClassPath};
+use ristretto_classloader::{ClassLoader, ClassPath, GcObject};
 
 fn definition(
     name: &str,
@@ -104,7 +104,7 @@ async fn instance_slots_distinguish_descriptors_and_hidden_fields() -> Result<()
     thread
         .load_referenced_class(&child, child.java_name())
         .await?;
-    let object = ristretto_gc::sync::RwLock::new(Reference::Object(Object::new(child.clone())?));
+    let object = GcObject::try_new_instance(vm.garbage_collector(), &child)?;
     for (descriptor, value) in [("I", Value::Int(42)), ("J", Value::Long(99))] {
         let (caller, index) = reference(
             &thread,
@@ -115,8 +115,8 @@ async fn instance_slots_distinguish_descriptors_and_hidden_fields() -> Result<()
         )
         .await?;
         let resolved = resolve_field_ref(&caller, index).await?;
-        resolved.put(&mut object.write(), value.clone())?;
-        assert_eq!(resolved.get(object.read().as_object_ref()?)?, value);
+        resolved.put(&mut object.as_reference_mut()?, value.clone())?;
+        assert_eq!(resolved.get(&object.as_object_view()?)?, value);
         let second_frame = frame(&thread, caller.class(), "test")?;
         assert!(Arc::ptr_eq(
             &resolved,
@@ -127,14 +127,8 @@ async fn instance_slots_distinguish_descriptors_and_hidden_fields() -> Result<()
             if descriptor == "I" { &base } else { &child }
         ));
     }
-    assert_eq!(
-        object.read().as_object_ref()?.value_at_slot(0)?,
-        Value::Int(42)
-    );
-    assert_eq!(
-        object.read().as_object_ref()?.value_at_slot(1)?,
-        Value::Long(99)
-    );
+    assert_eq!(object.as_object_view()?.value_at_slot(0)?, Value::Int(42));
+    assert_eq!(object.as_object_view()?.value_at_slot(1)?, Value::Long(99));
     assert!(!base.is_initialized()?);
     assert!(!child.is_initialized()?);
     assert_eq!(vm.field_ref_cache().len(), initial_cache_size + 2);
@@ -279,7 +273,7 @@ async fn final_writes_are_checked_in_each_frame_on_cache_hits() -> Result<()> {
 
 #[tokio::test]
 async fn protected_receiver_is_checked_on_every_access() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let base = Class::from(
         None,
         definition(
@@ -298,13 +292,12 @@ async fn protected_receiver_is_checked_on_every_access() -> Result<()> {
     )
     .await?;
     let resolved = resolve_field_ref(&caller, index).await?;
-    let valid =
-        ristretto_gc::sync::RwLock::new(Reference::Object(Object::new(caller.class().clone())?));
-    resolved.put(&mut valid.write(), Value::Int(42))?;
-    assert_eq!(resolved.get(valid.read().as_object_ref()?)?, Value::Int(42));
-    let invalid = Object::new(base)?;
+    let valid = GcObject::try_new_instance(vm.garbage_collector(), caller.class())?;
+    resolved.put(&mut valid.as_reference_mut()?, Value::Int(42))?;
+    assert_eq!(resolved.get(&valid.as_object_view()?)?, Value::Int(42));
+    let invalid = GcObject::try_new_instance(vm.garbage_collector(), &base)?;
     assert!(matches!(
-        resolved.get(&invalid),
+        resolved.get(&invalid.as_object_view()?),
         Err(JavaError(IllegalAccessError(_)))
     ));
     Ok(())
@@ -356,7 +349,7 @@ async fn private_fields_and_packages_respect_class_loader_identity() -> Result<(
 
 #[tokio::test]
 async fn null_receivers_and_invalid_values_fail_on_cached_access() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let (caller, index) = reference(
         &thread,
         definition("Target", &[("value", "I", FieldAccessFlags::PUBLIC)], None)?,
@@ -372,10 +365,13 @@ async fn null_receivers_and_invalid_values_fail_on_cached_access() -> Result<()>
         try_field(&caller, &mut stack, index, &Instruction::Getfield(index)),
         Err(JavaError(NullPointerException(_)))
     ));
-    let object =
-        ristretto_gc::sync::RwLock::new(Reference::Object(Object::new(caller.class().clone())?));
-    assert!(resolved.put(&mut object.write(), Value::Long(42)).is_err());
-    assert_eq!(resolved.get(object.read().as_object_ref()?)?, Value::Int(0));
+    let object = GcObject::try_new_instance(vm.garbage_collector(), caller.class())?;
+    assert!(
+        resolved
+            .put(&mut object.as_reference_mut()?, Value::Long(42))
+            .is_err()
+    );
+    assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(0));
     assert!(matches!(
         resolved.check_kind(true),
         Err(JavaError(IncompatibleClassChangeError(_)))
@@ -454,7 +450,7 @@ async fn private_access_requires_reciprocal_nest_membership() -> Result<()> {
 
 #[tokio::test]
 async fn stores_narrow_integer_values() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     for (descriptor, input, expected) in [
         ("Z", 2, 0),
         ("B", 255, -1),
@@ -479,12 +475,10 @@ async fn stores_narrow_integer_values() -> Result<()> {
                 resolved.put_static(Value::Int(input))?;
                 assert_eq!(resolved.get_static()?, Value::Int(expected));
             } else {
-                let object = ristretto_gc::sync::RwLock::new(Reference::Object(Object::new(
-                    caller.class().clone(),
-                )?));
-                resolved.put(&mut object.write(), Value::Int(input))?;
+                let object = GcObject::try_new_instance(vm.garbage_collector(), caller.class())?;
+                resolved.put(&mut object.as_reference_mut()?, Value::Int(input))?;
                 assert_eq!(
-                    resolved.get(object.read().as_object_ref()?)?,
+                    resolved.get(&object.as_object_view()?)?,
                     Value::Int(expected)
                 );
             }
@@ -495,7 +489,7 @@ async fn stores_narrow_integer_values() -> Result<()> {
 
 #[tokio::test]
 async fn receiver_cache_preserves_protected_checks_across_receiver_types() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let base = Class::from(
         None,
         definition(
@@ -521,7 +515,7 @@ async fn receiver_cache_preserves_protected_checks_across_receiver_types() -> Re
     )?;
     impostor.set_parent(Some(base.clone()))?;
     impostor.finalize_field_layout()?;
-    let invalid = Object::new(impostor.clone())?;
+    let invalid = GcObject::try_new_instance(vm.garbage_collector(), &impostor)?;
     // Exercise both the first-receiver fast path and additional polymorphic entries.
     for i in 0..6 {
         let child = Class::from(
@@ -530,15 +524,18 @@ async fn receiver_cache_preserves_protected_checks_across_receiver_types() -> Re
         )?;
         child.set_parent(Some(caller.class().clone()))?;
         child.finalize_field_layout()?;
-        let object =
-            ristretto_gc::sync::RwLock::new(Reference::Object(Object::new(child.clone())?));
-        resolved.put(&mut object.write(), Value::Int(i))?;
+        let object = GcObject::try_new_instance(vm.garbage_collector(), &child)?;
+        resolved.put(&mut object.as_reference_mut()?, Value::Int(i))?;
         assert!(resolved.receivers.contains(&child));
-        assert_eq!(resolved.get(object.read().as_object_ref()?)?, Value::Int(i));
-        assert!(resolved.put(&mut object.write(), Value::Long(0)).is_err());
-        assert_eq!(resolved.get(object.read().as_object_ref()?)?, Value::Int(i));
+        assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(i));
+        assert!(
+            resolved
+                .put(&mut object.as_reference_mut()?, Value::Long(0))
+                .is_err()
+        );
+        assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(i));
         assert!(matches!(
-            resolved.get(&invalid),
+            resolved.get(&invalid.as_object_view()?),
             Err(JavaError(IllegalAccessError(_)))
         ));
         assert!(!resolved.receivers.contains(&impostor));
@@ -553,8 +550,9 @@ async fn receiver_cache_preserves_protected_checks_across_receiver_types() -> Re
         )?,
     )?;
     unrelated.finalize_field_layout()?;
+    let unrelated_object = GcObject::try_new_instance(vm.garbage_collector(), &unrelated)?;
     assert!(matches!(
-        resolved.get(&Object::new(unrelated.clone())?),
+        resolved.get(&unrelated_object.as_object_view()?),
         Err(JavaError(IncompatibleClassChangeError(_)))
     ));
     assert!(!resolved.receivers.contains(&unrelated));
@@ -563,7 +561,7 @@ async fn receiver_cache_preserves_protected_checks_across_receiver_types() -> Re
 
 #[tokio::test]
 async fn mutable_unlinked_receivers_are_rechecked() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let (caller, index) = reference(
         &thread,
         definition("Base", &[("value", "I", FieldAccessFlags::PUBLIC)], None)?,
@@ -575,17 +573,17 @@ async fn mutable_unlinked_receivers_are_rechecked() -> Result<()> {
     let resolved = resolve_field_ref(&caller, index).await?;
     let receiver = Class::from(None, definition("Child", &[], Some(caller.class()))?)?;
     receiver.set_parent(Some(caller.class().clone()))?;
-    let object = Object::new(receiver.clone())?;
-    assert_eq!(resolved.get(&object)?, Value::Int(0));
+    let object = GcObject::try_new_instance(vm.garbage_collector(), &receiver)?;
+    assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(0));
     assert!(!resolved.receivers.contains(&receiver));
     receiver.set_parent(None)?;
     assert!(matches!(
-        resolved.get(&object),
+        resolved.get(&object.as_object_view()?),
         Err(JavaError(IncompatibleClassChangeError(_)))
     ));
     receiver.set_parent(Some(caller.class().clone()))?;
     receiver.finalize_field_layout()?;
-    assert_eq!(resolved.get(&object)?, Value::Int(0));
+    assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(0));
     assert!(resolved.receivers.contains(&receiver));
     assert!(receiver.set_parent(None).is_err());
     Ok(())
@@ -594,7 +592,7 @@ async fn mutable_unlinked_receivers_are_rechecked() -> Result<()> {
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]
 async fn receiver_cache_supports_concurrent_publication() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let (caller, index) = reference(
         &thread,
         definition("Base", &[("value", "I", FieldAccessFlags::PUBLIC)], None)?,
@@ -614,6 +612,7 @@ async fn receiver_cache_supports_concurrent_publication() -> Result<()> {
         class.finalize_field_layout()?;
         classes.push(class);
     }
+    let gc = vm.garbage_collector();
     std::thread::scope(|scope| -> Result<()> {
         let handles = (0..8)
             .map(|_| {
@@ -621,15 +620,10 @@ async fn receiver_cache_supports_concurrent_publication() -> Result<()> {
                 let resolved = &resolved;
                 scope.spawn(move || -> Result<()> {
                     for class in classes {
-                        let object = ristretto_gc::sync::RwLock::new(Reference::Object(
-                            Object::new(class.clone())?,
-                        ));
+                        let object = GcObject::try_new_instance(gc, class)?;
                         for value in 0..10 {
-                            resolved.put(&mut object.write(), Value::Int(value))?;
-                            assert_eq!(
-                                resolved.get(object.read().as_object_ref()?)?,
-                                Value::Int(value)
-                            );
+                            resolved.put(&mut object.as_reference_mut()?, Value::Int(value))?;
+                            assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(value));
                         }
                     }
                     Ok(())

@@ -71,11 +71,11 @@ async fn lifecycle(concurrent: bool, workers: usize, mixed: bool) -> Result<()> 
     } else {
         method
     };
-    let argument = Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?;
+    let argument = Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?;
     let Value::Object(Some(owner)) = &argument else {
         return Err(InternalError("missing argument owner".to_owned()));
     };
-    let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner.downgrade();
     let call_thread = thread.clone();
     let call_class = class.clone();
     let mut execution = Box::pin(async move {
@@ -97,11 +97,11 @@ async fn lifecycle(concurrent: bool, workers: usize, mixed: bool) -> Result<()> 
         assert_eq!(function.resume_count(), 0);
     }
     // A paused frame owns its unused reference argument, but does not pin unrelated garbage.
-    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99].into())).await?;
+    let unrelated = Value::try_new_object_async(gc, Reference::IntArray(vec![99])).await?;
     let Value::Object(Some(owner)) = &unrelated else {
         return Err(InternalError("missing unrelated owner".to_owned()));
     };
-    let unrelated_weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let unrelated_weak = owner.downgrade();
     drop(unrelated);
     gc.collect_full()?;
     gc.collect_full()?;

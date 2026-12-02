@@ -10,8 +10,10 @@ mod capacity;
 mod region_stats;
 
 use ristretto_classfile::ClassFile;
-use ristretto_classloader::{Class, ObjectArray, Reference, ReferenceWriteGuardExt, Value};
-use ristretto_gc::{Configuration, GarbageCollector};
+use ristretto_classloader::{
+    Class, FlatReference, FlatReferenceMut, GcObject, ObjectArray, Reference, Value,
+};
+use ristretto_gc::{Configuration, GarbageCollector, TYPE_ID_BYTE_ARRAY};
 #[path = "gc_support/histogram.rs"]
 mod gc_support;
 use gc_support::Histogram;
@@ -113,7 +115,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &gc,
         Reference::Array(ObjectArray {
             class,
-            elements: vec![Value::Object(None); 2048].into(),
+            elements: vec![Value::Object(None); 2048],
         }),
     )?;
     gc.collect_full()?;
@@ -148,19 +150,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mark = i8::from_ne_bytes([u8::try_from(iterations % 256)?]);
             let operation = Instant::now();
             let child = if mode == "async" {
-                let data =
-                    ristretto_gc::HeapBuffer::try_with_fn_in_async(&gc, length, |_| Ok(mark))
-                        .await?;
-                Value::try_new_object_async(&gc, Reference::ByteArray(data)).await?
-            } else {
-                Value::try_new_object(
-                    &gc,
-                    Reference::ByteArray(ristretto_gc::HeapBuffer::try_with_fn_in(
+                Value::Object(Some(
+                    GcObject::try_from_primitive_iter_async(
                         &gc,
+                        TYPE_ID_BYTE_ARRAY,
                         length,
                         |_| Ok(mark),
-                    )?),
-                )?
+                    )
+                    .await?,
+                ))
+            } else {
+                let data = vec![mark; length];
+                Value::Object(Some(GcObject::try_from_primitive_slice(
+                    &gc,
+                    TYPE_ID_BYTE_ARRAY,
+                    &data,
+                )?))
             };
             let identity = match &child {
                 Value::Object(Some(reference)) => reference.identity(),
@@ -170,8 +175,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut owner = old.as_reference_mut()?;
                 if element_write {
                     owner.set_array_element(slot, child).map_err(|_| "slot")?;
-                } else if let Reference::Array(array) = &mut *owner {
-                    *array.elements.get_mut(slot).ok_or("slot")? = child;
+                } else if let FlatReferenceMut::Array(array) = &mut *owner {
+                    array.set(slot, child).map_err(|_| "slot")?;
                 }
             }
             // Pins intentionally span a cooperative step. Relocation must skip this owner.
@@ -180,12 +185,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let step = Instant::now();
                 gc.step();
                 steps.record(step.elapsed());
-                if let Reference::Array(array) = &*guard {
-                    let witness = array.elements.get(slot).ok_or("slot")?;
+                if let FlatReference::Array(array) = &*guard {
+                    let witness = array.get(slot).ok_or("slot")?;
                     if let Value::Object(Some(reference)) = witness {
                         assert_eq!(reference.identity(), identity);
-                        let data = reference.read();
-                        if let Reference::ByteArray(bytes) = &*data {
+                        let data = reference.as_reference()?;
+                        if let FlatReference::ByteArray(bytes) = &data {
                             assert!(bytes.iter().all(|value| *value == mark));
                         }
                     }
@@ -248,7 +253,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "endurance run retained unreachable Java objects"
     );
     assert_eq!(regions.occupied_bytes, 0, "region ranges leaked");
-    assert_eq!(regions.shared_committed_bytes, 0);
+    assert_eq!(regions.committed_bytes, 0);
     let final_roots = gc.root_statistics();
     assert_eq!(final_roots.slot_roots, 0);
     assert_eq!(final_roots.compatibility_roots, 0);
@@ -376,9 +381,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "young_cycles": stats.young_collections, "full_cycles": stats.full_collections, "old_cycles": stats.old_collections,
             "collection_wall_time_ns": stats.total_collection_time.as_nanos(),
             "caller_assistance_us": stats.total_pause_time_us,
-            "bytes_copied": regions.bytes_copied, "bytes_staged": regions.bytes_staged,
-            "bytes_recopied": regions.bytes_recopied, "destination_failures": regions.destination_failures,
-            "relocations": regions.relocations, "regions_released": regions.regions_released,
+            "bytes_copied": 0_usize, "bytes_staged": 0_usize,
+            "bytes_recopied": 0_usize, "destination_failures": 0_usize,
+            "relocations": regions.relocations, "regions_released": regions.regions_reclaimed,
             "final_live_objects": stats.live_objects, "final_occupied_bytes": regions.occupied_bytes,
             "regions": region_stats::snapshot(regions),
             "diagnostics": {

@@ -351,6 +351,7 @@ impl HandshakeCoordinator {
     pub fn execute_handshake(
         &self,
         self_slot: Option<&MutatorSlot>,
+        alloc_mark_word: u64,
         diagnostics_enabled: bool,
         mut root_sink: impl FnMut(*mut ObjectHeader),
     ) -> u64 {
@@ -376,6 +377,11 @@ impl HandshakeCoordinator {
 
         // Service the caller's own slot immediately if it is attached on this thread.
         if let Some(current) = self_slot {
+            if let Ok(mut guard) = current.tlab.try_lock()
+                && let Some(tlab) = guard.as_mut()
+            {
+                tlab.alloc_mark_word = alloc_mark_word;
+            }
             current.acknowledge_self(target_epoch, &mut root_sink);
         }
 
@@ -401,6 +407,11 @@ impl HandshakeCoordinator {
                     )
                     .is_ok()
                 {
+                    if let Ok(mut guard) = slot.tlab.try_lock()
+                        && let Some(tlab) = guard.as_mut()
+                    {
+                        tlab.alloc_mark_word = alloc_mark_word;
+                    }
                     if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
                         // SAFETY: we exclusively hold `MUTATOR_SCANNING` on a detached slot.
                         unsafe { slot.scan_roots_and_satb(&mut root_sink) };
@@ -423,6 +434,11 @@ impl HandshakeCoordinator {
                         if !slot.retired.load(Ordering::Acquire)
                             && slot.acked_epoch.load(Ordering::Acquire) < target_epoch
                         {
+                            if let Ok(mut guard) = slot.tlab.try_lock()
+                                && let Some(tlab) = guard.as_mut()
+                            {
+                                tlab.alloc_mark_word = alloc_mark_word;
+                            }
                             // SAFETY: single-threaded Wasm cooperative execution.
                             unsafe { slot.scan_roots_and_satb(&mut root_sink) };
                             slot.acked_epoch.store(target_epoch, Ordering::Release);

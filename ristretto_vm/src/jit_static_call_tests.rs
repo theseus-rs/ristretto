@@ -9,8 +9,7 @@ use ristretto_classfile::attributes::{
     ArrayType, Attribute, ExceptionTableEntry, Instruction, MaxLocals, MaxStack,
 };
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JavaStr, MethodAccessFlags};
-use ristretto_classloader::{Object, Reference};
-use ristretto_gc::sync::RwLock;
+use ristretto_classloader::{GcObject, Object, Reference};
 
 #[path = "jit_call_cooperation_tests.rs"]
 mod cooperation;
@@ -24,7 +23,7 @@ mod virtual_call_tests;
 #[path = "jit_interface_call_tests.rs"]
 mod interface_call_tests;
 
-fn reference_owner(value: &Value) -> Result<&Gc<RwLock<Reference>>> {
+fn reference_owner(value: &Value) -> Result<&GcObject> {
     match value {
         Value::Object(Some(owner)) => Ok(owner),
         _ => Err(InternalError("expected owned reference".to_owned())),
@@ -268,7 +267,7 @@ async fn static_calls_cross_real_frames_and_transfer_reference_results() -> Resu
             Value::Long(i64::MIN),
             Value::Float(-0.0),
             Value::Double(f64::INFINITY),
-            Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?,
+            Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?,
         ];
         let value = thread
             .execute(
@@ -282,7 +281,7 @@ async fn static_calls_cross_real_frames_and_transfer_reference_results() -> Resu
         let Value::Object(Some(owner)) = &value else {
             return Err(InternalError("missing returned owner".to_owned()));
         };
-        let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+        let weak = owner.downgrade();
         gc.collect_full()?;
         gc.collect_full()?;
         assert_eq!(&[77], &*value.as_int_vec_ref()?);
@@ -547,7 +546,7 @@ async fn static_call_exceptions_keep_owners_across_interpreted_and_compiled_call
                 );
                 drop(parameters);
                 let owner = reference_owner(&value)?;
-                let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+                let weak = owner.downgrade();
                 gc.collect_full()?;
                 gc.collect_full()?;
                 assert_eq!(
@@ -662,7 +661,7 @@ async fn pressure_call(concurrent: bool, workers: usize, compiled: bool) -> Resu
         );
     }
     let owner = reference_owner(&value)?;
-    let weak = ristretto_gc::GcWeak::new(owner, ristretto_gc::ReferenceKind::Weak, 0);
+    let weak = owner.downgrade();
     gc.collect_full()?;
     gc.collect_full()?;
     assert_eq!(&[77], &*value.as_int_vec_ref()?);
@@ -707,12 +706,8 @@ async fn static_calls_dispatch_native_intrinsics_with_owned_arguments() -> Resul
     .await?;
     thread.initialize_class(&class).await?;
     let function = install_caller(&vm, &class, "([I)I")?;
-    let parameters = [Value::try_new_object_async(gc, Reference::IntArray(vec![77].into())).await?];
-    let weak = ristretto_gc::GcWeak::new(
-        reference_owner(&parameters[0])?,
-        ristretto_gc::ReferenceKind::Weak,
-        0,
-    );
+    let parameters = [Value::try_new_object_async(gc, Reference::IntArray(vec![77])).await?];
+    let weak = reference_owner(&parameters[0])?.downgrade();
     let system = thread.class("java/lang/System").await?;
     let native = system.try_get_method("identityHashCode", "(Ljava/lang/Object;)I")?;
     assert!(native.is_native());

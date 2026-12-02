@@ -1,10 +1,10 @@
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_types::Error::InternalError;
 
 /// Reads the integer `fd` field from a `FileDescriptor` Java object.
 pub(crate) fn get_fd(fd_value: &Value) -> ristretto_types::Result<i32> {
     let guard = fd_value.as_reference()?;
-    let Reference::Object(object) = &*guard else {
+    let ristretto_classloader::FlatReference::Object(object) = &*guard else {
         return Err(InternalError("not a FileDescriptor object".to_string()));
     };
     Ok(object.value("fd")?.as_i32()?)
@@ -13,7 +13,7 @@ pub(crate) fn get_fd(fd_value: &Value) -> ristretto_types::Result<i32> {
 /// Writes the integer `fd` field on a `FileDescriptor` Java object.
 pub(crate) fn set_fd(fd_value: &Value, fd: i32) -> ristretto_types::Result<()> {
     let mut guard = fd_value.as_reference_mut()?;
-    let Reference::Object(object) = &mut *guard else {
+    let ristretto_classloader::FlatReferenceMut::Object(object) = &mut *guard else {
         return Err(InternalError("not a FileDescriptor object".to_string()));
     };
     object.set_value("fd", Value::Int(fd))?;
@@ -44,7 +44,7 @@ pub(crate) fn set_impl_fd(this: &Value, fd: i32) -> ristretto_types::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Object;
+    use ristretto_classloader::{Object, Reference};
     use ristretto_types::VM;
 
     /// Helper: create a `FileDescriptor` object with the given `fd` value.

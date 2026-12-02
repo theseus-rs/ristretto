@@ -244,7 +244,7 @@ fn process_error(error: Error) -> Result<()> {
             let Value::Object(Some(reference)) = stack_trace_element else {
                 continue;
             };
-            let guard = reference.read();
+            let guard = reference.as_reference()?;
             let stack_trace_element = guard.as_object_ref()?;
             let class = stack_trace_element.value("declaringClass")?.as_string()?;
             let method = stack_trace_element.value("methodName")?.as_string()?;
@@ -279,7 +279,7 @@ fn process_error(error: Error) -> Result<()> {
         let Value::Object(Some(cause_gc)) = &cause else {
             break;
         };
-        if std::ptr::eq(cause_gc.as_ptr(), current_gc.as_ptr()) {
+        if cause_gc.ptr_eq(current_gc) {
             break;
         }
         current_throwable = cause;

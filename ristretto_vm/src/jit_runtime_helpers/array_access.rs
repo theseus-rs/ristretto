@@ -1,8 +1,8 @@
 //! Array guards never span runtime waits or throwable construction.
 use super::{
-    ArrayIndexOutOfBoundsException, Gc, InternalError, NullPointerException, Ordering, Reference,
-    Result, RuntimeContext, RwLock, Value, gc_ref_from_ptr, run_async, set_top_frame_pc,
-    store_pending_error, store_pending_error_async,
+    ArrayIndexOutOfBoundsException, FlatReference, FlatReferenceMut, GcObject, InternalError,
+    NullPointerException, Ordering, Result, RuntimeContext, Value, gc_ref_from_ptr,
+    set_top_frame_pc, store_pending_error, store_pending_error_async,
 };
 use ristretto_jit::{ArrayAccessKind, ArrayAccessRequest};
 
@@ -15,10 +15,8 @@ impl RuntimeContext {
         let bci = i32::try_from(request.bci)?;
         self.current_bci.store(bci, Ordering::Relaxed);
         set_top_frame_pc(self, bci);
-        let result = match Operation::new(self, request.kind, arguments) {
-            Ok(operation) => operation.complete().await,
-            Err(error) => Err(error),
-        };
+        let result =
+            Operation::new(self, request.kind, arguments).and_then(|operation| operation.execute());
         match result.and_then(|value| result_bits(self, value)) {
             Ok(bits) => Ok(bits),
             Err(error) => {
@@ -29,14 +27,9 @@ impl RuntimeContext {
     }
 }
 
-/// Synchronous embedding preserves its completion contract. Uncontended successful
-/// accesses do not enter the executor bridge; contention and errors do so without guards.
+/// Synchronous embedding preserves its completion contract. Flat arrays need no lock.
 pub(super) fn synchronous(ctx: &RuntimeContext, kind: ArrayAccessKind, arguments: &[i64]) -> i64 {
-    let result = Operation::new(ctx, kind, arguments).and_then(|operation| {
-        operation
-            .try_complete()
-            .unwrap_or_else(|| run_async(operation.complete()))
-    });
+    let result = Operation::new(ctx, kind, arguments).and_then(|operation| operation.execute());
     match result.and_then(|value| result_bits(ctx, value)) {
         Ok(bits) => bits,
         Err(error) => {
@@ -52,14 +45,14 @@ fn result_bits(ctx: &RuntimeContext, value: Value) -> Result<i64> {
         Value::Long(value) => value,
         Value::Float(value) => i64::from(value.to_bits()),
         Value::Double(value) => i64::from_ne_bytes(value.to_bits().to_ne_bytes()),
-        Value::Object(Some(owner)) => ctx.retain_helper_result(&owner)?,
+        Value::Object(Some(owner)) => ctx.retain_owned_helper_result(owner)?,
         _ => 0,
     })
 }
 
 struct Operation {
     kind: ArrayAccessKind,
-    array: Gc<RwLock<Reference>>,
+    array: GcObject,
     index: i32,
     value: i64,
 }
@@ -91,103 +84,105 @@ impl Operation {
         })
     }
 
-    async fn complete(&self) -> Result<Value> {
-        loop {
-            if let Some(result) = self.try_complete() {
-                return result;
-            }
-            // A held array blocks only this operation. No borrowed guard or native
-            // generated frame survives the yield; cancellation releases this owner.
-            tokio::task::yield_now().await;
-        }
-    }
-
-    fn try_complete(&self) -> Option<Result<Value>> {
+    fn execute(&self) -> Result<Value> {
         if self.kind.argument_count() == 3 {
-            let mut guard = self.array.try_write()?;
-            Some(self.store(&mut guard))
+            let mut guard = self.array.as_reference_mut()?;
+            self.store(&mut guard)
         } else {
-            let guard = self.array.try_read()?;
-            Some(self.load(&guard))
+            let guard = self.array.as_reference()?;
+            self.load(&guard)
         }
     }
 
-    fn load(&self, array: &Reference) -> Result<Value> {
+    fn load(&self, array: &FlatReference<'_>) -> Result<Value> {
         use ArrayAccessKind as A;
         Ok(match (self.kind, array) {
             (A::Length, array) => {
                 let length = match array {
-                    Reference::BooleanArray(a) | Reference::ByteArray(a) => a.len(),
-                    Reference::CharArray(a) => a.len(),
-                    Reference::ShortArray(a) => a.len(),
-                    Reference::IntArray(a) => a.len(),
-                    Reference::LongArray(a) => a.len(),
-                    Reference::FloatArray(a) => a.len(),
-                    Reference::DoubleArray(a) => a.len(),
-                    Reference::Array(a) => a.elements.len(),
-                    Reference::Object(_) => return Err(self.wrong_type(array)),
+                    FlatReference::BooleanArray(a) | FlatReference::ByteArray(a) => a.len(),
+                    FlatReference::CharArray(a) => a.len(),
+                    FlatReference::ShortArray(a) => a.len(),
+                    FlatReference::IntArray(a) => a.len(),
+                    FlatReference::LongArray(a) => a.len(),
+                    FlatReference::FloatArray(a) => a.len(),
+                    FlatReference::DoubleArray(a) => a.len(),
+                    FlatReference::Array(a) => a.len(),
+                    FlatReference::Object(_) => return Err(self.wrong_type(array)),
                 };
                 Value::Int(i32::try_from(length)?)
             }
-            (A::ByteLoad, Reference::ByteArray(a) | Reference::BooleanArray(a)) => {
+            (A::ByteLoad, FlatReference::ByteArray(a) | FlatReference::BooleanArray(a)) => {
                 Value::Int(i32::from(*element(a, self.index)?))
             }
-            (A::CharLoad, Reference::CharArray(a)) => {
+            (A::CharLoad, FlatReference::CharArray(a)) => {
                 Value::Int(i32::from(*element(a, self.index)?))
             }
-            (A::ShortLoad, Reference::ShortArray(a)) => {
+            (A::ShortLoad, FlatReference::ShortArray(a)) => {
                 Value::Int(i32::from(*element(a, self.index)?))
             }
-            (A::IntLoad, Reference::IntArray(a)) => Value::Int(*element(a, self.index)?),
-            (A::LongLoad, Reference::LongArray(a)) => Value::Long(*element(a, self.index)?),
-            (A::FloatLoad, Reference::FloatArray(a)) => Value::Float(*element(a, self.index)?),
-            (A::DoubleLoad, Reference::DoubleArray(a)) => Value::Double(*element(a, self.index)?),
-            (A::ReferenceLoad, Reference::Array(a)) => {
-                let value = element(&a.elements, self.index)?;
+            (A::IntLoad, FlatReference::IntArray(a)) => Value::Int(*element(a, self.index)?),
+            (A::LongLoad, FlatReference::LongArray(a)) => Value::Long(*element(a, self.index)?),
+            (A::FloatLoad, FlatReference::FloatArray(a)) => Value::Float(*element(a, self.index)?),
+            (A::DoubleLoad, FlatReference::DoubleArray(a)) => {
+                Value::Double(*element(a, self.index)?)
+            }
+            (A::ReferenceLoad, FlatReference::Array(a)) => {
+                let offset = index(self.index, a.len())?;
+                let value = a
+                    .get(offset)
+                    .ok_or_else(|| InternalError("validated array index missing".to_owned()))?;
                 if !matches!(value, Value::Object(_)) {
                     return Err(InternalError(
                         "aaload: element is not an object reference".to_owned(),
                     ));
                 }
-                // Create the owning result before releasing the array guard. Its
-                // helper registration is installed afterward, outside that guard.
-                value.clone()
+                value
             }
             _ => return Err(self.wrong_type(array)),
         })
     }
 
-    fn store(&self, array: &mut Reference) -> Result<Value> {
+    fn store(&self, array: &mut FlatReferenceMut<'_>) -> Result<Value> {
         use ArrayAccessKind as A;
         match (self.kind, &mut *array) {
-            (A::ByteStore, Reference::BooleanArray(a)) => {
+            (A::ByteStore, FlatReferenceMut::BooleanArray(a)) => {
                 *element_mut(a, self.index)? = (self.value & 1) as i8;
             }
-            (A::ByteStore, Reference::ByteArray(a)) => {
+            (A::ByteStore, FlatReferenceMut::ByteArray(a)) => {
                 *element_mut(a, self.index)? = self.value as i8;
             }
-            (A::CharStore, Reference::CharArray(a)) => {
+            (A::CharStore, FlatReferenceMut::CharArray(a)) => {
                 *element_mut(a, self.index)? = self.value as u16;
             }
-            (A::ShortStore, Reference::ShortArray(a)) => {
+            (A::ShortStore, FlatReferenceMut::ShortArray(a)) => {
                 *element_mut(a, self.index)? = self.value as i16;
             }
-            (A::IntStore, Reference::IntArray(a)) => {
+            (A::IntStore, FlatReferenceMut::IntArray(a)) => {
                 *element_mut(a, self.index)? = self.value as i32;
             }
-            (A::LongStore, Reference::LongArray(a)) => *element_mut(a, self.index)? = self.value,
-            (A::FloatStore, Reference::FloatArray(a)) => {
+            (A::LongStore, FlatReferenceMut::LongArray(a)) => {
+                *element_mut(a, self.index)? = self.value;
+            }
+            (A::FloatStore, FlatReferenceMut::FloatArray(a)) => {
                 *element_mut(a, self.index)? = f32::from_bits(self.value as u32);
             }
-            (A::DoubleStore, Reference::DoubleArray(a)) => {
+            (A::DoubleStore, FlatReferenceMut::DoubleArray(a)) => {
                 *element_mut(a, self.index)? = f64::from_bits(self.value as u64);
             }
-            _ => return Err(self.wrong_type(array)),
+            _ => return Err(self.wrong_type_mut(array)),
         }
         Ok(Value::Int(0))
     }
 
-    fn wrong_type(&self, array: &Reference) -> crate::Error {
+    fn wrong_type(&self, array: &FlatReference<'_>) -> crate::Error {
+        InternalError(format!(
+            "{:?}: invalid array variant {:?}",
+            self.kind,
+            std::mem::discriminant(array)
+        ))
+    }
+
+    fn wrong_type_mut(&self, array: &FlatReferenceMut<'_>) -> crate::Error {
         InternalError(format!(
             "{:?}: invalid array variant {:?}",
             self.kind,

@@ -14,7 +14,7 @@ use portable_atomic::AtomicI64;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaObject;
@@ -567,8 +567,8 @@ pub async fn find_first_file_0<T: Thread + 'static>(
     }
     let name_value = thread.intern_string(&wide_string(&data.cFileName)).await?;
 
-    let mut guard = first_file_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = first_file_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError("FindFirstFile0: not an object".to_string()));
     };
     obj.set_value("handle", Value::Long(handle as i64))?;
@@ -904,8 +904,8 @@ pub async fn backup_read0<T: Thread + 'static>(
             new_handle
         }
     };
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "BackupRead0: result is not an object".to_string(),
         ));
@@ -1490,8 +1490,8 @@ pub async fn find_first_stream0<T: Thread + 'static>(
             .intern_string(&wide_string(&data.cStreamName))
             .await?
     };
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut object) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(object) = &mut guard else {
         return Err(InternalError("FindFirstStream0: not an object".to_string()));
     };
     object.set_value("handle", Value::Long(handle as i64))?;
@@ -1710,8 +1710,8 @@ pub async fn get_acl_information0<T: Thread + 'static>(
     if ok == 0 {
         return Err(throw_windows_exception(&thread, last_windows_error()).await);
     }
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "GetAclInformation0: not an object".to_string(),
         ));
@@ -1762,8 +1762,8 @@ pub async fn get_disk_free_space0<T: Thread + 'static>(
         Ok(info) => info,
         Err(error) => return Err(throw_windows_exception(&thread, error).await),
     };
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "GetDiskFreeSpace0: not an object".to_string(),
         ));
@@ -1792,8 +1792,8 @@ pub async fn get_disk_free_space_ex0<T: Thread + 'static>(
         Ok(info) => info,
         Err(error) => return Err(throw_windows_exception(&thread, error).await),
     };
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "GetDiskFreeSpaceEx0: not an object".to_string(),
         ));
@@ -2224,8 +2224,8 @@ pub async fn get_queued_completion_status0<T: Thread + 'static>(
     let completion_port = parameters.pop_long()?;
     let vm = thread.vm()?;
     let completion = iocp::receive(&*vm, completion_port).await?;
-    let mut guard = status_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = status_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "GetQueuedCompletionStatus0: not an object".to_string(),
         ));
@@ -2410,8 +2410,8 @@ pub async fn get_volume_information0<T: Thread + 'static>(
     };
     let fs_name = info.0.to_object(thread.as_ref()).await?;
     let vol_name = info.1.to_object(thread.as_ref()).await?;
-    let mut guard = obj_gc.write();
-    let Reference::Object(ref mut obj) = *guard else {
+    let mut guard = obj_gc.as_reference_mut()?;
+    let FlatReferenceMut::Object(obj) = &mut guard else {
         return Err(InternalError(
             "GetVolumeInformation0: not an object".to_string(),
         ));
@@ -2718,8 +2718,8 @@ pub async fn lookup_account_sid0<T: Thread + 'static>(
     let domain = String::from_utf16_lossy(&domain)
         .to_object(thread.as_ref())
         .await?;
-    let mut guard = obj_gc.write();
-    if let Reference::Object(ref mut obj) = *guard {
+    let mut guard = obj_gc.as_reference_mut()?;
+    if let FlatReferenceMut::Object(obj) = &mut guard {
         obj.set_value("domain", domain)?;
         obj.set_value("name", name)?;
         obj.set_value("use", Value::Int(sid_use))?;
