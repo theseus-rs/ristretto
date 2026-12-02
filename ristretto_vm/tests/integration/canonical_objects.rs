@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "test assertions report mismatches"
@@ -10,7 +9,7 @@ use ristretto_vm::canonical::{Error, Limits, Program};
 #[tokio::test]
 async fn construct_read_fault_and_refund() -> Result<(), Box<dyn std::error::Error>> {
     let file = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalIntObject.class"
+        "../fixtures/canonical/CanonicalIntObject.class"
     ))?;
     let program = Program::from_classfiles([file])?;
     let config = Configuration {
@@ -58,7 +57,7 @@ async fn construct_read_fault_and_refund() -> Result<(), Box<dyn std::error::Err
 #[tokio::test]
 async fn field_load_keeps_child_alive_across_unlink() -> Result<(), Box<dyn std::error::Error>> {
     let file = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalObjectLink.class"
+        "../fixtures/canonical/CanonicalObjectLink.class"
     ))?;
     let program = Program::from_classfiles([file])?;
     let config = Configuration {

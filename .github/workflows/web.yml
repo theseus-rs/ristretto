@@ -27,12 +27,55 @@ jobs:
   web:
     name: Build site and docs
     runs-on: ubuntu-latest
+    outputs:
+      browser_matrix: ${{ steps.scope.outputs.browser_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Determine browser test scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
+          kgc_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin|Groovy|Clojure'"
+          scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
+          chromium=$(jq -nc \
+            --arg core "$core_specs" \
+            --arg kgc "$kgc_args" \
+            --arg scala "$scala_args" '[
+              {"browser":"chromium","bucket":"core","workers":"1","args":$core},
+              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"chromium","bucket":"scala","workers":"1","args":$scala}
+            ]')
+          all=$(jq -nc \
+            --arg core "$core_specs" \
+            --arg kgc "$kgc_args" \
+            --arg scala "$scala_args" '[
+              {"browser":"chromium","bucket":"core","workers":"1","args":$core},
+              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"chromium","bucket":"scala","workers":"1","args":$scala},
+              {"browser":"firefox","bucket":"all","workers":"2","args":""},
+              {"browser":"webkit","bucket":"core","workers":"1","args":$core},
+              {"browser":"webkit","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"webkit","bucket":"scala","workers":"1","args":$scala}
+            ]')
+          if [[ -n "$RELEASE_TAG" || "$EVENT_NAME" != "pull_request" ]]; then
+            echo "browser_matrix=${all}" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "origin/${BASE_REF}...HEAD" -- web/ | grep -q .; then
+            echo "browser_matrix=${all}" >> "$GITHUB_OUTPUT"
+          else
+            echo "browser_matrix=${chromium}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify release source
         if: ${{ inputs.release_tag != '' }}
         shell: bash
@@ -47,27 +90,34 @@ jobs:
           gh release view --repo "$GITHUB_REPOSITORY" \
             --json isDraft,isPrerelease -- "$RELEASE_TAG" \
             | jq -e '.isDraft == false and .isPrerelease == false'
+
       - name: Install Rust and WASI target
         run: |
           rustup toolchain install --no-self-update
           rustup target add wasm32-wasip2
+
       - uses: swatinem/rust-cache@v2
+
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
+
       - uses: actions/cache@v4
         with:
           path: ~/.ristretto/linux-x64
           key: playground-corretto-${{ hashFiles('web/jdks.json') }}
+
       - name: Install pinned Java runtimes
         working-directory: web
         run: npm run install:jdks
+
       - uses: actions/cache@v4
         with:
           path: ~/.ristretto/languages
           key: playground-languages-${{ hashFiles('web/languages.json') }}
+
       - name: Build web applications
         working-directory: web
         run: |
@@ -76,21 +126,16 @@ jobs:
           npm run test:unit
           npm run build:runtime
           npm run build
-      - name: Check JShell runtimes
-        working-directory: web
-        timeout-minutes: 30
-        run: npm run test:shell
-      - name: Check script runtimes
-        working-directory: web
-        timeout-minutes: 65
-        run: npm run test:languages
+
       - name: Build documentation
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/download/v0.6.1/oranda-installer.sh | sh
           oranda build
           cp -R web/dist/. public/
           touch public/.nojekyll
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload built site
+        uses: actions/upload-artifact@v4
         with:
           name: playground-site
           path: public
@@ -98,47 +143,129 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  browsers:
-    name: Browser (${{ matrix.browser }})
+      - name: Upload runtime assets for smoke checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: playground-runtime
+          path: |
+            web/generated
+            web/public/runtime
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    name: Smoke runtimes (JShell and languages)
     needs: web
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        browser: [chromium, firefox, webkit]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
+
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: playground-runtime
+          path: web
+
+      - name: Install Node dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Check JShell runtimes
+        working-directory: web
+        timeout-minutes: 15
+        run: npm run test:shell
+
+      - name: Check script runtimes
+        working-directory: web
+        timeout-minutes: 15
+        run: npm run test:languages
+
+  browsers:
+    name: Browser (${{ matrix.browser }} ${{ matrix.bucket }})
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.web.outputs.browser_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
       - uses: actions/download-artifact@v4
         with:
           name: playground-site
           path: public
+
       - name: Test playgrounds in browser
         working-directory: web
+        env:
+          PLAYWRIGHT_WORKERS: ${{ matrix.workers }}
+          PLAYWRIGHT_ARGS: ${{ matrix.args }}
+        shell: bash
         run: |
+          set -euo pipefail
           npm ci
           cp -R ../public dist
           npx playwright install --with-deps ${{ matrix.browser }}
-          npm test -- --project=${{ matrix.browser }}
+          eval "npm test -- --project=${{ matrix.browser }} ${PLAYWRIGHT_ARGS}"
+
       - name: Upload browser failure evidence
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playground-browser-${{ matrix.browser }}
+          name: playground-browser-${{ matrix.browser }}-${{ matrix.bucket }}
           path: web/test-results
           retention-days: 7
 
+  web-gate:
+    name: Web
+    if: always()
+    needs: [web, smoke, browsers]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify web jobs succeeded
+        shell: bash
+        env:
+          RES_WEB: ${{ needs.web.result }}
+          RES_SMOKE: ${{ needs.smoke.result }}
+          RES_BROWSERS: ${{ needs.browsers.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "web=$RES_WEB" \
+            "smoke=$RES_SMOKE" \
+            "browsers=$RES_BROWSERS"; do
+            name="${pair%%=*}"
+            res="${pair#*=}"
+            if [[ "$res" != "success" ]]; then
+              echo "Web job '$name' ended with status: $res" >&2
+              exit 1
+            fi
+          done
+          echo "All required web jobs passed."
+
   archive:
     name: Archive tested playground on the release
-    needs: [web, browsers]
+    needs: [web, smoke, browsers]
     if: ${{ inputs.release_tag != '' }}
     runs-on: ubuntu-latest
     permissions:

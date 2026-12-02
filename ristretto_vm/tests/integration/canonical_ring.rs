@@ -1,5 +1,4 @@
 //! Shared cyclic retained-ring fixture: checks correctness, never timing.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -8,10 +7,10 @@ use ristretto_vm::canonical::{Limits, Program, Report};
 fn program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalRingWorkload.class"
+            "../fixtures/canonical/CanonicalRingWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalRingWorkload$Node.class"
+            "../fixtures/canonical/CanonicalRingWorkload$Node.class"
         ))?,
     ])?)
 }
@@ -42,7 +41,7 @@ struct OracleCase {
 }
 
 fn oracle() -> Result<Vec<OracleCase>, Box<dyn std::error::Error>> {
-    include_str!("fixtures/canonical/ring-oracle.tsv")
+    include_str!("../fixtures/canonical/ring-oracle.tsv")
         .lines()
         .map(|line| {
             let mut columns = line.split('\t');

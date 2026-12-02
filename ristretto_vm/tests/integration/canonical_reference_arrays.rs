@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -6,10 +5,10 @@ use ristretto_vm::canonical::{Error, Limits, Program};
 
 fn program() -> Result<Program, Box<dyn std::error::Error>> {
     let classes: [&[u8]; 4] = [
-        include_bytes!("fixtures/canonical/CanonicalReferenceArrayWorkload.class"),
-        include_bytes!("fixtures/canonical/CanonicalReferenceArrayWorkload$Node.class"),
-        include_bytes!("fixtures/canonical/CanonicalReferenceArrayWorkload$Other.class"),
-        include_bytes!("fixtures/canonical/CanonicalReferenceArrayWorkload$Holder.class"),
+        include_bytes!("../fixtures/canonical/CanonicalReferenceArrayWorkload.class"),
+        include_bytes!("../fixtures/canonical/CanonicalReferenceArrayWorkload$Node.class"),
+        include_bytes!("../fixtures/canonical/CanonicalReferenceArrayWorkload$Other.class"),
+        include_bytes!("../fixtures/canonical/CanonicalReferenceArrayWorkload$Holder.class"),
     ];
     Ok(Program::from_classfiles(
         classes
@@ -39,7 +38,7 @@ async fn interpreted_reference_arrays_match_hotspot_including_2048()
 -> Result<(), Box<dyn std::error::Error>> {
     let program = program()?;
     let mut rows = 0;
-    for line in include_str!("fixtures/canonical/reference-array-oracle.tsv").lines() {
+    for line in include_str!("../fixtures/canonical/reference-array-oracle.tsv").lines() {
         let mut fields = line.split('\t');
         let method = fields.next().ok_or("method")?;
         let argument = fields.next().ok_or("argument")?.parse::<i32>()?;
@@ -120,9 +119,9 @@ async fn reference_array_resource_rejections_are_explicit() -> Result<(), Box<dy
 fn multidimensional_reference_layouts_still_reject_before_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     for bytes in [
-        include_bytes!("fixtures/canonical_rejected/CanonicalRejectedReferenceComponent.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalRejectedReferenceComponent.class")
             .as_slice(),
-        include_bytes!("fixtures/canonical_rejected/CanonicalRejectedReferenceDimensions.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalRejectedReferenceDimensions.class")
             .as_slice(),
     ] {
         assert!(matches!(
@@ -140,7 +139,7 @@ async fn native_reference_arrays_match_hotspot_including_2048()
     let program = program()?;
     let compiled = program.compile()?;
     let mut rows = 0;
-    for line in include_str!("fixtures/canonical/reference-array-oracle.tsv").lines() {
+    for line in include_str!("../fixtures/canonical/reference-array-oracle.tsv").lines() {
         let mut fields = line.split('\t');
         let method = fields.next().ok_or("method")?;
         let argument = fields.next().ok_or("argument")?.parse::<i32>()?;

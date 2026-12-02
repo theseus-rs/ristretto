@@ -1,5 +1,4 @@
 //! Real javac bytecode through the opt-in canonical Java tier, on native and WASI.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "test assertions")]
 
 use ristretto_classfile::attributes::{Attribute, Instruction};
@@ -10,10 +9,10 @@ use ristretto_vm::canonical::{Error, Limits, Program};
 fn classes() -> Result<Vec<ClassFile<'static>>, Box<dyn std::error::Error>> {
     Ok(vec![
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload.class"
+            "../fixtures/canonical/CanonicalGraphWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload$Node.class"
+            "../fixtures/canonical/CanonicalGraphWorkload$Node.class"
         ))?,
     ])
 }
@@ -32,10 +31,10 @@ fn configuration() -> Configuration {
 async fn reference_return_remains_rooted_after_unlink() -> Result<(), Box<dyn std::error::Error>> {
     let program = Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalReturnWorkload.class"
+            "../fixtures/canonical/CanonicalReturnWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalReturnWorkload$Node.class"
+            "../fixtures/canonical/CanonicalReturnWorkload$Node.class"
         ))?,
     ])?;
     for value in [7, -13] {
@@ -303,7 +302,7 @@ fn invalid_stack_type_rejects_during_verification() -> Result<(), Box<dyn std::e
 async fn recursive_java_calls_obey_the_frame_limit_on_the_executor_stack()
 -> Result<(), Box<dyn std::error::Error>> {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalCompiledCalls.class"
+        "../fixtures/canonical/CanonicalCompiledCalls.class"
     ))?])?;
     for depth in [0, 1, 63, 64, 1_024] {
         let limits = Limits {

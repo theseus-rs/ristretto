@@ -1,22 +1,88 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-// Exercise the browser's in-memory WASI adapters even when running this check in Node.
-registerHooks({
-  resolve(specifier, context, next) {
-    return next(
-      specifier,
-      specifier.startsWith('@bytecodealliance/preview2-shim')
-        ? { ...context, conditions: context.conditions.filter((condition) => condition !== 'node') }
-        : context,
-    );
-  },
-});
-const { createEngine } = await import('../shared/engine.ts');
-import manifest from '../generated/runtime-manifest.json' with { type: 'json' };
+import { availableParallelism } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
-const selected = process.argv.slice(2).map(Number);
-for (const javaVersion of selected.length ? selected : [11, 17, 21, 25]) {
+const CHILD_TIMEOUT_MS = 600_000;
+
+if (!process.argv.includes('--child')) {
+  const selected = process.argv.slice(2).map(Number);
+  const versions = selected.length ? selected : [11, 17, 21, 25];
+  const configuredConcurrency = Number(process.env.SMOKE_CONCURRENCY);
+  const concurrency = Math.min(
+    versions.length,
+    Number.isInteger(configuredConcurrency) && configuredConcurrency > 0
+      ? configuredConcurrency
+      : Math.min(4, Math.max(1, availableParallelism())),
+  );
+
+  function runVersion(javaVersion) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', fileURLToPath(import.meta.url), String(javaVersion), '--child'],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on('data', (chunk) => {
+        output += chunk;
+      });
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`Java ${javaVersion} JShell smoke timed out\n${output}`));
+      }, CHILD_TIMEOUT_MS);
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        process.stdout.write(output);
+        if (code === 0) resolve();
+        else
+          reject(
+            new Error(
+              `Java ${javaVersion} JShell smoke failed (code=${code}, signal=${signal ?? 'none'})`,
+            ),
+          );
+      });
+    });
+  }
+
+  const queue = [...versions];
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (queue.length > 0) {
+      const version = queue.shift();
+      await runVersion(version);
+    }
+  });
+  await Promise.all(workers);
+} else {
+  // Exercise the browser's in-memory WASI adapters even when running this check in Node.
+  registerHooks({
+    resolve(specifier, context, next) {
+      return next(
+        specifier,
+        specifier.startsWith('@bytecodealliance/preview2-shim')
+          ? {
+              ...context,
+              conditions: context.conditions.filter((condition) => condition !== 'node'),
+            }
+          : context,
+      );
+    },
+  });
+  const { createEngine } = await import('../shared/engine.ts');
+  const { default: manifest } = await import('../generated/runtime-manifest.json', {
+    with: { type: 'json' },
+  });
+
+  const javaVersion = Number(process.argv[2]);
   const entries = { ...manifest.files, 'jdk.zip': manifest.jdks[javaVersion] };
   const assets = Object.entries(entries).map(([name, asset]) => [
     name,

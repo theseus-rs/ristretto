@@ -1,13 +1,12 @@
 //! Persistent statics on the shared canonical heap, compared with real Java.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::{ClassFile, FieldAccessFlags};
 use ristretto_gc::canonical::Configuration;
 use ristretto_vm::canonical::{Error, Limits, Program};
 
 const CLASS: &str = "CanonicalStaticFields";
-const FILE: &[u8] = include_bytes!("fixtures/canonical/CanonicalStaticFields.class");
-const NODE: &[u8] = include_bytes!("fixtures/canonical/CanonicalStaticFields$Node.class");
+const FILE: &[u8] = include_bytes!("../fixtures/canonical/CanonicalStaticFields.class");
+const NODE: &[u8] = include_bytes!("../fixtures/canonical/CanonicalStaticFields$Node.class");
 fn program() -> Result<Program, Error> {
     Program::from_classfiles([ClassFile::from_bytes(FILE)?, ClassFile::from_bytes(NODE)?])
 }
@@ -29,7 +28,7 @@ async fn persistent_static_entries_match_the_hotspot_sequence()
             let mut thread = heap.attach(Limits::default())?;
             let mut allocated = 0;
             let mut released = 0;
-            for row in include_str!("fixtures/canonical/static-fields-oracle.txt").lines() {
+            for row in include_str!("../fixtures/canonical/static-fields-oracle.txt").lines() {
                 let columns: Vec<_> = row.split_whitespace().collect();
                 let [method, argument, expected] = columns.as_slice() else {
                     return Err(Error::Boundary("oracle row"));
@@ -162,7 +161,7 @@ fn volatile_fields_and_final_writes_outside_initializer_reject() -> Result<(), E
 #[tokio::test]
 async fn static_arrays_retain_their_actual_element_type_across_entries() -> Result<(), Error> {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalStaticArrays.class"
+        "../fixtures/canonical/CanonicalStaticArrays.class"
     ))?])?;
     let configuration = Configuration {
         objects: 16,
@@ -209,7 +208,7 @@ async fn native_persistent_static_entries_match_the_hotspot_sequence()
                 compiled.attach(heap, ristretto_vm::canonical::CompiledLimits::default())?;
             let mut allocated = 0;
             let mut released = 0;
-            for row in include_str!("fixtures/canonical/static-fields-oracle.txt").lines() {
+            for row in include_str!("../fixtures/canonical/static-fields-oracle.txt").lines() {
                 let columns: Vec<_> = row.split_whitespace().collect();
                 let [method, argument, expected] = columns.as_slice() else {
                     return Err(Error::Boundary("oracle row"));
@@ -239,7 +238,7 @@ async fn native_persistent_static_entries_match_the_hotspot_sequence()
 async fn native_static_arrays_retain_their_actual_element_type_across_entries() -> Result<(), Error>
 {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalStaticArrays.class"
+        "../fixtures/canonical/CanonicalStaticArrays.class"
     ))?])?;
     let configuration = Configuration {
         objects: 16,

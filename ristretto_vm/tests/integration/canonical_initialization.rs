@@ -1,5 +1,4 @@
 //! Class initialization through real javac methods and shared owning contexts.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -15,15 +14,15 @@ const CLASS: &str = "CanonicalClassInitialization";
 const ENTRY: &str = "CanonicalEntryInitialization";
 fn program() -> Result<Program, Error> {
     let bytes: &[&[u8]] = &[
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$Node.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$Slow.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$Bad.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$Nested.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$NestedBad.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$CycleA.class"),
-        include_bytes!("fixtures/canonical/CanonicalClassInitialization$CycleB.class"),
-        include_bytes!("fixtures/canonical/CanonicalEntryInitialization.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$Node.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$Slow.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$Bad.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$Nested.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$NestedBad.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$CycleA.class"),
+        include_bytes!("../fixtures/canonical/CanonicalClassInitialization$CycleB.class"),
+        include_bytes!("../fixtures/canonical/CanonicalEntryInitialization.class"),
     ];
     Program::from_classfiles(
         bytes
@@ -46,7 +45,7 @@ fn config() -> Configuration {
 async fn initialization_recursion_and_java_errors_match_hotspot() -> Result<(), Error> {
     program()?.with_heap(config(), 1024 * 1024, 1_000_000, async |heap| {
         let mut thread = heap.attach(Limits::default())?;
-        for row in include_str!("fixtures/canonical/initialization-oracle.txt").lines() {
+        for row in include_str!("../fixtures/canonical/initialization-oracle.txt").lines() {
             let columns: Vec<_> = row.split_whitespace().collect();
             let [method, argument, expected] = columns.as_slice() else { return Err(Error::Boundary("oracle row")); };
             let argument = argument.parse().map_err(|_| Error::Boundary("oracle argument"))?;
@@ -359,7 +358,7 @@ async fn native_initialization_recursion_and_java_errors_match_hotspot() -> Resu
     let compiled = program.compile()?;
     program.with_heap(config(), 1024 * 1024, 1_000_000, async |heap| {
         let mut thread = compiled.attach(heap, ristretto_vm::canonical::CompiledLimits::default())?;
-        for row in include_str!("fixtures/canonical/initialization-oracle.txt").lines() {
+        for row in include_str!("../fixtures/canonical/initialization-oracle.txt").lines() {
             let columns: Vec<_> = row.split_whitespace().collect();
             let [method, argument, expected] = columns.as_slice() else { return Err(Error::Boundary("oracle row")); };
             let argument = argument.parse().map_err(|_| Error::Boundary("oracle argument"))?;

@@ -1,5 +1,4 @@
 //! Real Java entries sharing one private canonical catalog.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -14,10 +13,10 @@ const DRAIN_LIMIT: usize = 1_000_000;
 fn program() -> Result<Program, Error> {
     Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload.class"
+            "../fixtures/canonical/CanonicalGraphWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload$Node.class"
+            "../fixtures/canonical/CanonicalGraphWorkload$Node.class"
         ))?,
     ])
 }
@@ -210,7 +209,7 @@ async fn independent_os_threads_execute_on_the_same_heap() -> Result<(), Error> 
 #[tokio::test]
 async fn java_null_fault_leaves_the_context_reusable() -> Result<(), Error> {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalIntObject.class"
+        "../fixtures/canonical/CanonicalIntObject.class"
     ))?])?;
     program
         .with_heap(configuration(), PAYLOAD_LIMIT, DRAIN_LIMIT, async |heap| {
@@ -235,7 +234,7 @@ async fn java_null_fault_leaves_the_context_reusable() -> Result<(), Error> {
 #[tokio::test]
 async fn scalar_entries_keep_their_primitive_dispatch_without_allocations() -> Result<(), Error> {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalScalarEntry.class"
+        "../fixtures/canonical/CanonicalScalarEntry.class"
     ))?])?;
     let completion = program
         .with_heap(configuration(), PAYLOAD_LIMIT, DRAIN_LIMIT, async |heap| {

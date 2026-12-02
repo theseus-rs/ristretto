@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -7,13 +6,13 @@ use ristretto_vm::canonical::{Error, Limits, Program, Report};
 fn program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalCastWorkload.class"
+            "../fixtures/canonical/CanonicalCastWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalCastWorkload$Node.class"
+            "../fixtures/canonical/CanonicalCastWorkload$Node.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalCastWorkload$Other.class"
+            "../fixtures/canonical/CanonicalCastWorkload$Other.class"
         ))?,
     ])?)
 }
@@ -49,7 +48,7 @@ async fn interpreted_casts_match_hotspot_and_preserve_array_components()
 -> Result<(), Box<dyn std::error::Error>> {
     let program = program()?;
     let mut rows = 0;
-    for line in include_str!("fixtures/canonical/cast-oracle.tsv").lines() {
+    for line in include_str!("../fixtures/canonical/cast-oracle.tsv").lines() {
         let mut fields = line.split('\t');
         let method = fields.next().ok_or("method")?;
         let argument = fields.next().ok_or("argument")?.parse()?;
@@ -74,13 +73,13 @@ async fn interpreted_casts_match_hotspot_and_preserve_array_components()
 fn unsupported_cast_targets_and_instanceof_reject_before_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     for bytes in [
-        include_bytes!("fixtures/canonical_rejected/CanonicalCastUnsupportedDimensions.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalCastUnsupportedDimensions.class")
             .as_slice(),
-        include_bytes!("fixtures/canonical_rejected/CanonicalCastUnsupportedInterface.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalCastUnsupportedInterface.class")
             .as_slice(),
-        include_bytes!("fixtures/canonical_rejected/CanonicalCastUnsupportedMissing.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalCastUnsupportedMissing.class")
             .as_slice(),
-        include_bytes!("fixtures/canonical_rejected/CanonicalCastUnsupportedInstanceOf.class")
+        include_bytes!("../fixtures/canonical_rejected/CanonicalCastUnsupportedInstanceOf.class")
             .as_slice(),
     ] {
         assert!(matches!(
@@ -97,7 +96,7 @@ fn access_program(
     method: &str,
 ) -> Result<Result<Program, Error>, Box<dyn std::error::Error>> {
     let mut target = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical_access/casttarget/CanonicalCastAccessTarget.class"
+        "../fixtures/canonical_access/casttarget/CanonicalCastAccessTarget.class"
     ))?;
     if !public {
         target
@@ -105,10 +104,10 @@ fn access_program(
             .remove(ristretto_classfile::ClassAccessFlags::PUBLIC);
     }
     let mut caller = ClassFile::from_bytes(if same_package {
-        include_bytes!("fixtures/canonical_access/casttarget/CanonicalCastSamePackage.class")
+        include_bytes!("../fixtures/canonical_access/casttarget/CanonicalCastSamePackage.class")
             .as_slice()
     } else {
-        include_bytes!("fixtures/canonical_access/castoutside/CanonicalCastOtherPackage.class")
+        include_bytes!("../fixtures/canonical_access/castoutside/CanonicalCastOtherPackage.class")
             .as_slice()
     })?;
     let mut retained = Vec::new();
@@ -159,7 +158,7 @@ async fn native_casts_match_hotspot_and_preserve_reference_identity()
     let program = program()?;
     let compiled = program.compile()?;
     let mut rows = 0;
-    for line in include_str!("fixtures/canonical/cast-oracle.tsv").lines() {
+    for line in include_str!("../fixtures/canonical/cast-oracle.tsv").lines() {
         let mut fields = line.split('\t');
         let method = fields.next().ok_or("method")?;
         let argument = fields.next().ok_or("argument")?.parse()?;

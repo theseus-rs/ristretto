@@ -1,22 +1,66 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { execFileSync } from 'node:child_process';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import definitions from '../languages.json' with { type: 'json' };
 
+const CHILD_TIMEOUT_MS = 755_000;
+
 // A parent process enforces a deadline even if synchronous WASM execution blocks Node.
 if (!process.argv.includes('--child')) {
-  for (const target of process.argv.slice(2).length
-    ? process.argv.slice(2)
-    : Object.keys(definitions)) {
+  const targets = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(definitions);
+  for (const target of targets) {
     assert.ok(target in definitions, `Unknown target: ${target}`);
-    execFileSync(
-      process.execPath,
-      ['--import', 'tsx', fileURLToPath(import.meta.url), target, '--child'],
-      { stdio: 'inherit', timeout: 755_000 },
-    );
   }
+  const configuredConcurrency = Number(process.env.SMOKE_CONCURRENCY);
+  const concurrency = Math.min(
+    targets.length,
+    Number.isInteger(configuredConcurrency) && configuredConcurrency > 0
+      ? configuredConcurrency
+      : Math.min(4, Math.max(1, availableParallelism())),
+  );
+
+  function runTarget(target) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', fileURLToPath(import.meta.url), target, '--child'],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on('data', (chunk) => {
+        output += chunk;
+      });
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`${target} smoke timed out\n${output}`));
+      }, CHILD_TIMEOUT_MS);
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        process.stdout.write(output);
+        if (code === 0) resolve();
+        else reject(new Error(`${target} smoke failed (code=${code}, signal=${signal ?? 'none'})`));
+      });
+    });
+  }
+
+  const queue = [...targets];
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (queue.length > 0) {
+      const target = queue.shift();
+      await runTarget(target);
+    }
+  });
+  await Promise.all(workers);
 } else {
   registerHooks({
     resolve(specifier, context, next) {
