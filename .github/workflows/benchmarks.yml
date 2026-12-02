@@ -5,7 +5,8 @@ on:
     branches:
       - main
   pull_request:
-    types: [ opened, reopened, synchronize ]
+    types: [ opened, reopened, synchronize, labeled ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,9 +16,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  benchmark:
-    name: Run Benchmarks
+  benchmark-shard:
+    name: Benchmark (${{ matrix.shard }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'run-benchmarks')
     runs-on: ubuntu-26.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            args: "-p ristretto_classfile -p ristretto_classloader"
+          - shard: vm
+            args: "-p ristretto_vm"
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
@@ -30,13 +42,48 @@ jobs:
       - name: Install Linux dependencies
         run: .github/scripts/setup-linux.sh
 
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.shard }}
+          shared-key: bench-${{ matrix.shard }}
+
       # Contributor code runs without secrets or write permissions. Publishing
       # happens on a fresh runner in benchmarks-report.yml.
       - name: Run benchmarks
         shell: bash
         run: |
           set -euo pipefail
-          cargo bench 2>&1 | tee "$RUNNER_TEMP/benchmark-results.txt"
+          cargo bench ${{ matrix.args }} 2>&1 | tee "$RUNNER_TEMP/benchmark-results-${{ matrix.shard }}.txt"
+
+      - name: Upload shard results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-results-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark:
+    name: Run Benchmarks
+    needs: [ benchmark-shard ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download shard results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: benchmark-shard-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
+      - name: Combine benchmark results
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat \
+            "$RUNNER_TEMP/shards/benchmark-results-core.txt" \
+            "$RUNNER_TEMP/shards/benchmark-results-vm.txt" \
+            > "$RUNNER_TEMP/benchmark-results.txt"
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -1,12 +1,11 @@
 //! Native request-only execution on the same admitted Java objects tier.
-#![cfg(all(feature = "experimental-canonical-jit", not(target_family = "wasm")))]
 #![expect(clippy::panic_in_result_fn, reason = "test assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
 use ristretto_vm::canonical::{CompiledLimits, Error, Limits, Program};
 fn program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([ClassFile::from_bytes(
-        include_bytes!("fixtures/canonical/CanonicalCompiledCalls.class"),
+        include_bytes!("../fixtures/canonical/CanonicalCompiledCalls.class"),
     )?])?)
 }
 fn configuration() -> Configuration {
@@ -23,7 +22,7 @@ async fn javac_calls_backedges_and_wide_locals_match_hotspot_and_interpreter()
 -> Result<(), Box<dyn std::error::Error>> {
     let program = program()?;
     let compiled = program.compile()?;
-    for line in include_str!("fixtures/canonical/compiled-calls-oracle.tsv").lines() {
+    for line in include_str!("../fixtures/canonical/compiled-calls-oracle.tsv").lines() {
         let mut fields = line.split('\t');
         let method = fields.next().ok_or("method")?;
         let argument = fields.next().ok_or("argument")?.parse::<i32>()?;
@@ -203,7 +202,7 @@ async fn native_java_depth_uses_bounded_heap_frames_instead_of_recursive_host_po
 async fn primitive_array_cast_mismatch_returns_a_java_fault()
 -> Result<(), Box<dyn std::error::Error>> {
     let program = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical_rejected/CanonicalPrimitiveArrayTypeFailure.class"
+        "../fixtures/canonical_rejected/CanonicalPrimitiveArrayTypeFailure.class"
     ))?])?;
     let compiled = program.compile()?;
     assert!(matches!(
@@ -224,10 +223,10 @@ async fn primitive_array_cast_mismatch_returns_a_java_fault()
 fn graph_program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload.class"
+            "../fixtures/canonical/CanonicalGraphWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalGraphWorkload$Node.class"
+            "../fixtures/canonical/CanonicalGraphWorkload$Node.class"
         ))?,
     ])?)
 }
@@ -317,7 +316,7 @@ async fn native_root_pressure_errors_release_the_invocation()
 async fn native_entry_drives_fieldless_scalar_class_initialization()
 -> Result<(), Box<dyn std::error::Error>> {
     let file = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalCompiledInitialization.class"
+        "../fixtures/canonical/CanonicalCompiledInitialization.class"
     ))?;
     assert_eq!(file.fields, [] as [ristretto_classfile::Field; 0]);
     assert!(file.methods.iter().any(|method| {
@@ -366,7 +365,7 @@ async fn shared_native_context_rejects_foreign_program_and_survives_limit_and_ca
     use std::task::{Context, Waker};
     let program = program()?;
     let foreign = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalCompiledCalls.class"
+        "../fixtures/canonical/CanonicalCompiledCalls.class"
     ))?])?;
     let compiled = program.compile()?;
     let foreign_compiled = foreign.compile()?;

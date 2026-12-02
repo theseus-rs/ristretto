@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "integration test assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -7,20 +6,20 @@ use ristretto_vm::canonical::{Error, Limits, Program, Report};
 fn program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalPrimitiveArrayWorkload.class"
+            "../fixtures/canonical/CanonicalPrimitiveArrayWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalPrimitiveArrayWorkload$Holder.class"
+            "../fixtures/canonical/CanonicalPrimitiveArrayWorkload$Holder.class"
         ))?,
     ])?)
 }
 fn numeric_program() -> Result<Program, Box<dyn std::error::Error>> {
     Ok(Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalNumericEdgeWorkload.class"
+            "../fixtures/canonical/CanonicalNumericEdgeWorkload.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalNumericEdgeWorkload$WideHolder.class"
+            "../fixtures/canonical/CanonicalNumericEdgeWorkload$WideHolder.class"
         ))?,
     ])?)
 }
@@ -36,21 +35,21 @@ fn cases() -> Result<[OracleCase; 3], Box<dyn std::error::Error>> {
         OracleCase {
             program: program()?,
             class: "CanonicalPrimitiveArrayWorkload",
-            oracle: include_str!("fixtures/canonical/primitive-array-oracle.tsv"),
+            oracle: include_str!("../fixtures/canonical/primitive-array-oracle.tsv"),
             expected_count: 147,
         },
         OracleCase {
             program: Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-                "fixtures/canonical_bytecode/CanonicalNarrowReturnWorkload.class"
+                "../fixtures/canonical_bytecode/CanonicalNarrowReturnWorkload.class"
             ))?])?,
             class: "CanonicalNarrowReturnWorkload",
-            oracle: include_str!("fixtures/canonical_bytecode/narrow-return-oracle.tsv"),
+            oracle: include_str!("../fixtures/canonical_bytecode/narrow-return-oracle.tsv"),
             expected_count: 40,
         },
         OracleCase {
             program: numeric_program()?,
             class: "CanonicalNumericEdgeWorkload",
-            oracle: include_str!("fixtures/canonical/numeric-edge-oracle.tsv"),
+            oracle: include_str!("../fixtures/canonical/numeric-edge-oracle.tsv"),
             expected_count: 114,
         },
     ])
@@ -133,8 +132,8 @@ async fn array_backing_limit_rejects_before_allocation() -> Result<(), Box<dyn s
 fn unsupported_wide_stack_operations_reject_before_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     for bytes in [
-        include_bytes!("fixtures/canonical_rejected/CanonicalUnsupportedPop2.class").as_slice(),
-        include_bytes!("fixtures/canonical_rejected/CanonicalUnsupportedDup2.class").as_slice(),
+        include_bytes!("../fixtures/canonical_rejected/CanonicalUnsupportedPop2.class").as_slice(),
+        include_bytes!("../fixtures/canonical_rejected/CanonicalUnsupportedDup2.class").as_slice(),
     ] {
         let class = ClassFile::from_bytes(bytes)?;
         assert!(matches!(
@@ -149,7 +148,7 @@ fn unsupported_wide_stack_operations_reject_before_execution()
 async fn primitive_array_cast_mismatch_reports_class_cast() -> Result<(), Box<dyn std::error::Error>>
 {
     let class = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical_rejected/CanonicalPrimitiveArrayTypeFailure.class"
+        "../fixtures/canonical_rejected/CanonicalPrimitiveArrayTypeFailure.class"
     ))?;
     let program = Program::from_classfiles([class])?;
     assert!(matches!(

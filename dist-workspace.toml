@@ -30,7 +30,7 @@ installers = ["shell", "powershell", "homebrew", "msi"]
 # Post-announce jobs to run in CI
 post-announce-jobs = ["./release-post-announce"]
 # Which actions to run on pull requests
-pr-run-mode = "upload"
+pr-run-mode = "plan"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
 # A GitHub repo to push Homebrew formulas to

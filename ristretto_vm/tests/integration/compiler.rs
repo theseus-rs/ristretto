@@ -1,4 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "integration tests use assertions in Result-returning async tests"

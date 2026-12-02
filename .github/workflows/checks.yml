@@ -11,15 +11,32 @@ permissions:
   contents: read
 
 jobs:
-  audit:
+  fast-checks:
+    name: Fast checks (fmt, catalogs, audit, deny)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
       - name: Install Rust
-        run: rustup toolchain install --no-self-update
-      - name: Install cargo audit
-        run: cargo install cargo-audit
+        run: rustup toolchain install --component rustfmt --no-self-update
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Validate conformance catalogs and 1:1 inventory
+        run: python3 docs/conformance/matrix.py
+
       - name: Audit dependencies
         run: |
           cargo audit \
@@ -27,87 +44,5 @@ jobs:
             --ignore RUSTSEC-2026-0192 \
             --ignore RUSTSEC-2026-0235
 
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
-      - name: Install Linux dependencies
-        run: .github/scripts/setup-linux.sh
-      - name: Check the project
-        run: |
-          cargo check --workspace --all-targets --all-features
-
-  conformance-catalogs:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Validate conformance catalogs and 1:1 inventory
-        run: python3 docs/conformance/matrix.py
-
-  deny:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
-      - name: Install cargo deny
-        run: cargo install cargo-deny
       - name: Check licenses
         run: cargo deny check --allow duplicate
-
-  doc:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
-      - name: Install Linux dependencies
-        run: .github/scripts/setup-linux.sh
-      - name: Check documentation
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --document-private-items --all-features
-
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --component rustfmt --no-self-update
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-  publish:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
-      # Check packaging and publish order; compilation is covered by the check job.
-      - name: Check crate publishing
-        run: cargo publish --workspace --dry-run --no-verify --locked
-      - name: Build the packaged native preview features
-        run: |
-          python3 .github/scripts/check-packaged-features.py \
-            ristretto_gc/experimental-canonical-runtime \
-            ristretto_vm/experimental-canonical-jit \
-            ristretto_jit/experimental-reference-dispatch
-      - name: Install WASI target
-        run: rustup target add wasm32-wasip2
-      - name: Build the packaged WASI interpreter features
-        run: |
-          python3 .github/scripts/check-packaged-features.py --target wasm32-wasip2 \
-            ristretto_gc/experimental-canonical-runtime \
-            ristretto_vm/experimental-canonical-runtime

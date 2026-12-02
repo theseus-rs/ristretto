@@ -1,5 +1,4 @@
 //! Java initializer faults retain Java failure semantics after array/cast support.
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(clippy::panic_in_result_fn, reason = "oracle and ownership assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -11,42 +10,42 @@ const CLASS: &str = "CanonicalInitializerFaults";
 fn program() -> Result<Program, Error> {
     let bytes: &[&[u8]] = &[
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Bounds.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Bounds.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$BoundsStore.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$BoundsStore.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Cast.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Cast.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Negative.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Negative.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NegativeReference.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NegativeReference.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Nested.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Nested.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NestedNegative.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NestedNegative.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Node.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Node.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NullArray.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$NullArray.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Other.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Other.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Slow.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Slow.class"
         ),
         include_bytes!(
-            "fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Store.class"
+            "../fixtures/canonical_initializer_faults/CanonicalInitializerFaults$Store.class"
         ),
-        include_bytes!("fixtures/canonical_initializer_faults/CanonicalInitializerFaults.class"),
+        include_bytes!("../fixtures/canonical_initializer_faults/CanonicalInitializerFaults.class"),
     ];
     Program::from_classfiles(
         bytes
@@ -70,7 +69,7 @@ async fn java_array_and_cast_initializer_failures_match_hotspot() -> Result<(), 
         .with_heap(config(), 4 * 1024 * 1024, 1_000_000, async |heap| {
             let mut owner = heap.attach(Limits::default())?;
             let mut subsequent = heap.attach(Limits::default())?;
-            for row in include_str!("fixtures/canonical_initializer_faults/oracle.txt").lines() {
+            for row in include_str!("../fixtures/canonical_initializer_faults/oracle.txt").lines() {
                 let columns: Vec<_> = row.split_whitespace().collect();
                 let [method, attempt, expected, expected_cause] = columns.as_slice() else {
                     return Err(Error::Boundary("initializer oracle row"));
@@ -165,7 +164,7 @@ async fn native_java_array_and_cast_initializer_failures_match_hotspot() -> Resu
                 compiled.attach(heap, ristretto_vm::canonical::CompiledLimits::default())?;
             let mut subsequent =
                 compiled.attach(heap, ristretto_vm::canonical::CompiledLimits::default())?;
-            for row in include_str!("fixtures/canonical_initializer_faults/oracle.txt").lines() {
+            for row in include_str!("../fixtures/canonical_initializer_faults/oracle.txt").lines() {
                 let columns: Vec<_> = row.split_whitespace().collect();
                 let [method, attempt, expected, expected_cause] = columns.as_slice() else {
                     return Err(Error::Boundary("initializer oracle row"));

@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-canonical-runtime")]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "test assertions report mismatches"
@@ -9,7 +8,7 @@ use ristretto_classfile::{
 };
 use ristretto_vm::canonical::Program;
 
-const SCALAR: &[u8] = include_bytes!("fixtures/canonical/CanonicalScalarEntry.class");
+const SCALAR: &[u8] = include_bytes!("../fixtures/canonical/CanonicalScalarEntry.class");
 
 #[test]
 fn closed_scalar_entries() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,10 +75,10 @@ fn strict_verifier_rejects_a_scalar_entry_with_no_operand_stack()
 #[test]
 fn loop_matches_java_and_obeys_instruction_budget() -> Result<(), Box<dyn std::error::Error>> {
     let file = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalScalarLoop.class"
+        "../fixtures/canonical/CanonicalScalarLoop.class"
     ))?;
     let program = Program::from_classfiles([file])?;
-    for line in include_str!("fixtures/canonical/scalar-loop-oracle.txt").lines() {
+    for line in include_str!("../fixtures/canonical/scalar-loop-oracle.txt").lines() {
         let (rounds, expected) = line.split_once(' ').ok_or("invalid oracle row")?;
         assert_eq!(
             program.run_scalar("CanonicalScalarLoop", "calculate", rounds.parse()?)?,
@@ -97,7 +96,7 @@ fn loop_matches_java_and_obeys_instruction_budget() -> Result<(), Box<dyn std::e
 fn typed_scalar_results_and_category_two_locals() -> Result<(), Box<dyn std::error::Error>> {
     use ristretto_vm::canonical::ScalarValue::{Double, Float, Int, Long};
     let file = ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical/CanonicalWideScalar.class"
+        "../fixtures/canonical/CanonicalWideScalar.class"
     ))?;
     let program = Program::from_classfiles([file])?;
     for (method, descriptor, input, expected) in [
@@ -121,7 +120,7 @@ fn typed_scalar_results_and_category_two_locals() -> Result<(), Box<dyn std::err
 fn reject_unsupported_instance_layouts_before_execution() -> Result<(), Box<dyn std::error::Error>>
 {
     use ristretto_classfile::FieldAccessFlags;
-    let bytes = include_bytes!("fixtures/canonical/CanonicalIntLayout.class");
+    let bytes = include_bytes!("../fixtures/canonical/CanonicalIntLayout.class");
     let file = ClassFile::from_bytes(bytes)?;
     let program = Program::from_classfiles([file.clone()])?;
     assert_eq!(17, program.run_scalar("CanonicalIntLayout", "scalar", 17)?);

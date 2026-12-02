@@ -1,5 +1,4 @@
 //! Cross-tier scalar calls checked against Java 17 classfiles and `HotSpot` results.
-#![cfg(all(feature = "experimental-canonical-jit", not(target_family = "wasm")))]
 #![expect(clippy::panic_in_result_fn, reason = "test assertions")]
 use ristretto_classfile::ClassFile;
 use ristretto_gc::canonical::Configuration;
@@ -9,14 +8,14 @@ use ristretto_vm::canonical::{CompiledLimits, Limits, Program};
 async fn scalar_calls_match_hotspot_through_compiled_return_boundaries()
 -> Result<(), Box<dyn std::error::Error>> {
     let narrow = Program::from_classfiles([ClassFile::from_bytes(include_bytes!(
-        "fixtures/canonical_bytecode/CanonicalNarrowReturnWorkload.class"
+        "../fixtures/canonical_bytecode/CanonicalNarrowReturnWorkload.class"
     ))?])?;
     let wide = Program::from_classfiles([
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalWideCalls.class"
+            "../fixtures/canonical/CanonicalWideCalls.class"
         ))?,
         ClassFile::from_bytes(include_bytes!(
-            "fixtures/canonical/CanonicalWideScalar.class"
+            "../fixtures/canonical/CanonicalWideScalar.class"
         ))?,
     ])?;
     let configuration = Configuration {
@@ -30,13 +29,13 @@ async fn scalar_calls_match_hotspot_through_compiled_return_boundaries()
         (
             narrow,
             "CanonicalNarrowReturnWorkload",
-            include_str!("fixtures/canonical_bytecode/narrow-return-oracle.tsv"),
+            include_str!("../fixtures/canonical_bytecode/narrow-return-oracle.tsv"),
             40,
         ),
         (
             wide,
             "CanonicalWideCalls",
-            include_str!("fixtures/canonical/wide-calls-oracle.tsv"),
+            include_str!("../fixtures/canonical/wide-calls-oracle.tsv"),
             10,
         ),
     ] {

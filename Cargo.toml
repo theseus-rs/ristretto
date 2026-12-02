@@ -160,7 +160,10 @@ panic = "abort"
 
 [profile.release-tests]
 inherits = "release"
+codegen-units = 256
 debug-assertions = true
+lto = false
+opt-level = 2
 panic = "unwind"
 
 [profile.dist]

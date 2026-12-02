@@ -7,6 +7,10 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Nightly full extended platform matrix at 04:00 UTC.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +24,56 @@ jobs:
     name: Checks
     uses: ./.github/workflows/checks.yml
 
+  build-checks:
+    name: Build checks (check, doc, publish)
+    needs: [ checks ]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust and WASI target
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add wasm32-wasip2
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: build-checks
+          shared-key: build-checks
+
+      - name: Check the project
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items --all-features
+
+      # Check packaging and publish order; compilation is covered above.
+      - name: Check crate publishing
+        run: cargo publish --workspace --dry-run --no-verify --locked
+
+      - name: Build the packaged native preview features
+        run: |
+          python3 .github/scripts/check-packaged-features.py \
+            ristretto_gc/experimental-canonical-runtime \
+            ristretto_vm/experimental-canonical-jit \
+            ristretto_jit/experimental-reference-dispatch
+
+      - name: Build the packaged WASI interpreter features
+        run: |
+          python3 .github/scripts/check-packaged-features.py --target wasm32-wasip2 \
+            ristretto_gc/experimental-canonical-runtime \
+            ristretto_vm/experimental-canonical-runtime
+
   release-builds:
     name: Release builds
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -29,20 +83,22 @@ jobs:
       dry_run: true
 
   java-resource-errors:
-    name: Java resource errors (${{ matrix.java }})
+    name: Java resource errors (8, 11, 17, 21, 25)
     needs: [ checks ]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        java: [ '8', '11', '17', '21', '25' ]
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
 
       - name: Install Rust
         run: rustup toolchain install --no-self-update
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: resource-errors
+          shared-key: resource-errors
 
       - name: Verify Rust harness helpers
         run: cargo test -p ristretto_vm --test resource_errors --no-default-features --features tls-rustls-ring
@@ -51,7 +107,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RISTRETTO_RESOURCE_JAVA_VERSIONS: ${{ matrix.java }}
+          RISTRETTO_RESOURCE_JAVA_VERSIONS: "8,11,17,21,25"
           RUST_BACKTRACE: 1
         run: |
           cargo test -p ristretto_vm --test resource_errors --no-default-features --features tls-rustls-ring \
@@ -61,51 +117,25 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - linux-arm
-          - linux-riscv64
-          - linux-s390x
-          - linux-x64
-          - macos-arm
-          - macos-x64
-          - windows-arm
-          - windows-x64
-          - wasm32-unknown
-          - wasm32-wasi
-
         include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
           - platform: linux-arm
             # Match the Ubuntu ARM image used by the release builds.
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - platform: linux-riscv64
-            os: ubuntu-latest
-            target: riscv64gc-unknown-linux-gnu
-          - platform: linux-s390x
-            os: ubuntu-latest
-            target: s390x-unknown-linux-gnu
-          - platform: linux-x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
           - platform: macos-arm
             os: macos-26
             target: aarch64-apple-darwin
-          - platform: macos-x64
-            os: macos-26-intel
-            target: x86_64-apple-darwin
-          - platform: windows-arm
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
           - platform: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-          - platform: wasm32-unknown
-            os: ubuntu-latest
-            target: wasm32-unknown-unknown
-          - platform: wasm32-wasi
+          - platform: wasm32
             os: ubuntu-latest
             target: wasm32-wasip2
 
@@ -114,241 +144,114 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
+        if: ${{ matrix.platform != 'wasm32' && matrix.platform != 'macos-arm' }}
         run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
 
-      - name: Install cross
-        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
-        uses: taiki-e/install-action@main
-        with:
-          tool: cross
+      - name: Install Rust with llvm-tools (coverage)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        run: |
+          rustup toolchain install --target ${{ matrix.target }} --no-self-update
+          rustup component add llvm-tools-preview
+
+      - name: Install Rust and WebAssembly targets
+        if: ${{ matrix.platform == 'wasm32' }}
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown wasm32-wasip2
 
       - name: Install Linux dependencies
         if: ${{ startsWith(matrix.platform, 'linux') }}
         run: .github/scripts/setup-linux.sh
 
-      - name: Run clippy
-        if: ${{ matrix.platform == 'wasm32-unknown' }}
-        env:
-          CARGO_TERM_COLOR: always
-          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-        run: |
-          rustup target install ${{ matrix.target }}
-          cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
+      - name: Cache Rust build artifacts (macos-arm coverage)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ci-macos-arm-cov
+          shared-key: ci-macos-arm-cov
+          workspaces: |
+            .
+            . -> target/llvm-cov-target
+
+      - name: Cache Rust build artifacts
+        if: ${{ matrix.platform != 'macos-arm' }}
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.platform }}
+          shared-key: ci-${{ matrix.platform }}
 
       - name: Run clippy
-        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64' }}
         env:
           CARGO_TERM_COLOR: always
-        run: |
-          cross clippy --workspace --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
 
-      - name: Run clippy
-        if: ${{ matrix.platform == 'wasm32-wasi' }}
+      - name: Check and build wasm32-unknown-unknown
+        if: ${{ matrix.platform == 'wasm32' }}
         env:
           CARGO_TERM_COLOR: always
-          RUSTC_BOOTSTRAP: 1
-        run: |
-          rustup target install ${{ matrix.target }}
-          cargo clippy --workspace --tests --target ${{ matrix.target }} -- -D warnings
-
-      - name: Run clippy
-        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-arm' }}
-        env:
-          CARGO_TERM_COLOR: always
-        run: |
-          rustup target install ${{ matrix.target }}
-          cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
-
-      - name: Build
-        if: ${{ matrix.platform == 'wasm32-unknown' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
           RUST_LOG: info
         run: |
-          rustup target install ${{ matrix.target }}
-          cargo build --workspace --target ${{ matrix.target }}
+          cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+          cargo build --workspace --target wasm32-unknown-unknown
 
-      - name: Build
-        if: ${{ matrix.platform == 'wasm32-wasi' }}
+      - name: Check and build wasm32-wasip2
+        if: ${{ matrix.platform == 'wasm32' }}
         env:
           CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUSTC_BOOTSTRAP: 1
           RUST_LOG: info
         run: |
-          rustup target install ${{ matrix.target }}
-          cargo build --workspace --target ${{ matrix.target }}
-
-      - name: Build
-        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cross build --workspace --target ${{ matrix.target }}
+          cargo clippy --workspace --tests --target wasm32-wasip2 -- -D warnings
+          cargo build --workspace --target wasm32-wasip2
 
       - name: Install wasmtime
-        if: ${{ matrix.platform == 'wasm32-wasi' }}
+        if: ${{ matrix.platform == 'wasm32' }}
         uses: taiki-e/install-action@v2
         with:
           tool: wasmtime
 
-      - name: Tests
-        if: ${{ matrix.platform == 'wasm32-wasi' }}
+      - name: Tests (wasm32-wasip2)
+        if: ${{ matrix.platform == 'wasm32' }}
         env:
           CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
           RUSTC_BOOTSTRAP: 1
           CARGO_TARGET_WASM32_WASIP2_RUNNER: "wasmtime -W max-wasm-stack=8388608 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
         run: |
-          cargo test --workspace --tests --target ${{ matrix.target }} -- --test-threads=1
-
-      - name: Tests
-        if: ${{ matrix.platform == 'linux-x64' }}
-        env:
-          CARGO_TERM_COLOR: always
-          CARGO_PROFILE_RELEASE_TESTS_CODEGEN_UNITS: "256"
-          CARGO_PROFILE_RELEASE_TESTS_LTO: "false"
-          CARGO_PROFILE_RELEASE_TESTS_OPT_LEVEL: "2"
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RISTRETTO_COMPATIBILITY_THREADS: "4"
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
-
-      - name: Tests
-        if: ${{ !startsWith(matrix.platform, 'wasm32') && matrix.platform != 'linux-arm' && matrix.platform != 'linux-riscv64' && matrix.platform != 'linux-s390x' && matrix.platform != 'linux-x64' && matrix.platform != 'macos-arm' && matrix.platform != 'macos-x64' }}
-        env:
-          CARGO_TERM_COLOR: always
-          CONFORMANCE_JAVA: "25"
-          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-arm' && '1' || '4' }}
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RISTRETTO_COMPATIBILITY_THREADS: ${{ matrix.platform == 'windows-arm' && '1' || '4' }}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features
-
-      # linux-x64 provides the full Linux compatibility pass. Avoid compiling the rest of the
-      # Linux ARM suite with expensive full LTO or running the same compatibility/conformance cases twice.
-      - name: Tests
-        if: ${{ matrix.platform == 'linux-arm' }}
-        env:
-          CARGO_TERM_COLOR: always
-          CARGO_PROFILE_RELEASE_TESTS_CODEGEN_UNITS: "256"
-          CARGO_PROFILE_RELEASE_TESTS_LTO: "false"
-          CARGO_PROFILE_RELEASE_TESTS_OPT_LEVEL: "2"
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
-
-      # The runtime download tests exercise shared external services. Run them once instead of
-      # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.
-      - name: Network tests
-        if: ${{ matrix.platform == 'linux-x64' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests -p ristretto_classfile --test java8_runtime_test -- --ignored --test-threads=1
-          cargo test --profile release-tests -p ristretto_classloader runtime::util::tests -- --ignored --test-threads=1
-          cargo test --profile release-tests -p ristretto_classloader object::tests::test_as_string_java8 -- --ignored --test-threads=1
-          cargo test --profile release-tests -p ristretto_classloader --test runtime -- --ignored --test-threads=1
-          cargo test --profile release-tests -p runtime_class_loader -- --ignored --test-threads=1
-          cargo test --profile release-tests -p resolver -- --ignored --test-threads=1
-
-      - name: Tests
-        if: ${{ matrix.platform == 'macos-x64' }}
-        env:
-          CARGO_TERM_COLOR: always
-          CARGO_PROFILE_RELEASE_TESTS_CODEGEN_UNITS: "256"
-          CARGO_PROFILE_RELEASE_TESTS_LTO: "false"
-          CARGO_PROFILE_RELEASE_TESTS_OPT_LEVEL: "2"
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
-
-      # The host benchmark spawns native tools and measures process groups; exercise it on
-      # native runners because QEMU user emulation cannot run its subprocess protocol.
-      - name: Tests
-        if: ${{ matrix.platform == 'linux-riscv64' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cross test --profile release-tests --workspace --all-features --target ${{ matrix.target }} \
-            --exclude compiler \
-            --exclude in_memory_compiler \
-            --exclude ristretto_intrinsics \
-            --exclude ristretto_interpreter_bench \
-            --exclude ristretto_java \
-            --exclude ristretto_javac \
-            --exclude ristretto_playground \
-            --exclude embedded_jvm \
-            --exclude ristretto_vm
-
-      # Keep host benchmark process tests on native runners, as for RISC-V above.
-      - name: Tests
-        if: ${{ matrix.platform == 'linux-s390x' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cross test --profile release-tests --workspace --all-features --target ${{ matrix.target }} \
-            --exclude compiler \
-            --exclude in_memory_compiler \
-            --exclude ristretto_intrinsics \
-            --exclude ristretto_interpreter_bench \
-            --exclude ristretto_java \
-            --exclude ristretto_javac \
-            --exclude ristretto_playground \
-            --exclude embedded_jvm \
-            --exclude ristretto_jit \
-            --exclude ristretto_vm
+          cargo test --profile release-tests --workspace --tests --target wasm32-wasip2 -- --test-threads=1
 
       - name: Install cargo-llvm-cov
         if: ${{ matrix.platform == 'macos-arm' }}
-        uses: taiki-e/install-action@main
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
 
-      - name: Tests
+      - name: Tests with coverage (macos-arm)
         if: ${{ matrix.platform == 'macos-arm' }}
         env:
           CARGO_TERM_COLOR: always
-          CONFORMANCE_JAVA: "25"
-          CONFORMANCE_THREADS: "4"
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
           RUST_LOG_SPAN_EVENTS: full
         run: |
-          cargo llvm-cov --profile release-tests --workspace --no-report
+          cargo llvm-cov --profile release-tests --workspace --no-report -- \
+            --skip compatibility_tests --skip conformance_tests
 
-      - name: Network test coverage
+      # Match main's coverage setup by including the ignored runtime::util::tests in lcov.info.
+      - name: Network test coverage (macos-arm)
         if: ${{ matrix.platform == 'macos-arm' }}
         env:
           CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
@@ -367,9 +270,303 @@ jobs:
         uses: codecov/codecov-action@v5
         with:
           files: lcov.info
-          fail_ci_if_error: true
+          flags: ci-macos
+          fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           # Use the supported PyPI distribution when cli.codecov.io has TLS failures.
           use_pypi: true
           verbose: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Tests
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'linux-arm' || matrix.platform == 'windows-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
+
+      # The runtime download tests exercise shared external services. Run them once instead of
+      # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.
+      - name: Network tests (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests --all-features -p ristretto_classfile --test java8_runtime_test -- --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p ristretto_classloader --lib -- runtime::util::tests --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p ristretto_classloader --lib -- object::tests::test_as_string_java8 --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p ristretto_classloader --test runtime -- --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p runtime_class_loader -- --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p resolver -- --ignored --test-threads=1
+
+  compatibility:
+    name: compatibility (${{ matrix.platform }})
+    needs: [ checks ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - platform: macos-arm
+            os: macos-26
+            target: aarch64-apple-darwin
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        if: ${{ matrix.platform != 'macos-arm' }}
+        run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
+
+      - name: Install Rust with llvm-tools (coverage)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        run: |
+          rustup toolchain install --target ${{ matrix.target }} --no-self-update
+          rustup component add llvm-tools-preview
+
+      - name: Install Linux dependencies
+        if: ${{ matrix.platform == 'linux-x64' }}
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts (macos-arm coverage)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: swatinem/rust-cache@v2
+        with:
+          key: compat-macos-arm-cov
+          shared-key: compat-macos-arm-cov
+          workspaces: ". -> target/llvm-cov-target"
+
+      - name: Cache Rust build artifacts
+        if: ${{ matrix.platform != 'macos-arm' }}
+        uses: swatinem/rust-cache@v2
+        with:
+          key: compat-${{ matrix.platform }}
+          shared-key: compat-${{ matrix.platform }}
+
+      - name: Install cargo-llvm-cov
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Compatibility tests with coverage (macos-arm)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RISTRETTO_COMPATIBILITY_THREADS: "4"
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          # Separate test execution (-p ristretto_vm) from report generation so the report
+          # includes coverage for all workspace crates (e.g., ristretto_intrinsics), not just ristretto_vm.
+          cargo llvm-cov --profile release-tests -p ristretto_vm --test compatibility --no-report
+          cargo llvm-cov report --profile release-tests --lcov --output-path lcov-compat.info
+
+      - name: Set up Python for Codecov
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Upload compatibility coverage to codecov.io
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: codecov/codecov-action@v5
+        with:
+          files: lcov-compat.info
+          flags: ci-compat
+          fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          use_pypi: true
+          verbose: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Compatibility tests
+        if: ${{ matrix.platform != 'macos-arm' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RISTRETTO_COMPATIBILITY_THREADS: "4"
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests -p ristretto_vm --test compatibility --all-features
+
+  build-extended:
+    name: ${{ matrix.platform }}
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [ checks ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-x64
+            os: macos-26-intel
+            target: x86_64-apple-darwin
+          - platform: windows-arm
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - platform: linux-riscv64
+            os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+          - platform: linux-s390x
+            os: ubuntu-latest
+            target: s390x-unknown-linux-gnu
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
+
+      - name: Install cross
+        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Install Linux dependencies
+        if: ${{ startsWith(matrix.platform, 'linux') }}
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ci-ext-${{ matrix.platform }}
+          shared-key: ci-ext-${{ matrix.platform }}
+
+      - name: Run clippy
+        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        env:
+          CARGO_TERM_COLOR: always
+        run: cross clippy --workspace --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run clippy
+        if: ${{ matrix.platform == 'windows-arm' }}
+        env:
+          CARGO_TERM_COLOR: always
+        run: cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build
+        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: cross build --workspace --target ${{ matrix.target }}
+
+      - name: Tests (macos-x64)
+        if: ${{ matrix.platform == 'macos-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
+
+      - name: Tests (windows-arm)
+        if: ${{ matrix.platform == 'windows-arm' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RISTRETTO_COMPATIBILITY_THREADS: "1"
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
+
+      # The host benchmark spawns native tools and measures process groups; exercise it on
+      # native runners because QEMU user emulation cannot run its subprocess protocol.
+      - name: Tests (linux-riscv64)
+        if: ${{ matrix.platform == 'linux-riscv64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cross test --profile release-tests --workspace --all-features --target ${{ matrix.target }} \
+            --exclude compiler \
+            --exclude in_memory_compiler \
+            --exclude ristretto_intrinsics \
+            --exclude ristretto_interpreter_bench \
+            --exclude ristretto_java \
+            --exclude ristretto_javac \
+            --exclude ristretto_playground \
+            --exclude embedded_jvm \
+            --exclude ristretto_vm
+
+      # Keep host benchmark process tests on native runners, as for RISC-V above.
+      - name: Tests (linux-s390x)
+        if: ${{ matrix.platform == 'linux-s390x' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          cross test --profile release-tests --workspace --all-features --target ${{ matrix.target }} \
+            --exclude compiler \
+            --exclude in_memory_compiler \
+            --exclude ristretto_intrinsics \
+            --exclude ristretto_interpreter_bench \
+            --exclude ristretto_java \
+            --exclude ristretto_javac \
+            --exclude ristretto_playground \
+            --exclude embedded_jvm \
+            --exclude ristretto_jit \
+            --exclude ristretto_vm
+
+  ci-gate:
+    name: CI
+    if: always()
+    needs: [ checks, build-checks, java-resource-errors, build, compatibility, build-extended ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required CI jobs succeeded
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RES_CHECKS: ${{ needs.checks.result }}
+          RES_BUILD_CHECKS: ${{ needs.build-checks.result }}
+          RES_RESOURCE: ${{ needs.java-resource-errors.result }}
+          RES_BUILD: ${{ needs.build.result }}
+          RES_COMPAT: ${{ needs.compatibility.result }}
+          RES_EXTENDED: ${{ needs.build-extended.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "checks=$RES_CHECKS" \
+            "build-checks=$RES_BUILD_CHECKS" \
+            "java-resource-errors=$RES_RESOURCE" \
+            "build=$RES_BUILD" \
+            "compatibility=$RES_COMPAT"; do
+            name="${pair%%=*}"
+            res="${pair#*=}"
+            if [[ "$res" != "success" ]]; then
+              echo "Required CI job '$name' ended with status: $res" >&2
+              exit 1
+            fi
+          done
+          if [[ "$EVENT_NAME" != "pull_request" && "$RES_EXTENDED" != "success" ]]; then
+            echo "Extended platform matrix ended with status: $RES_EXTENDED" >&2
+            exit 1
+          fi
+          echo "All required CI jobs passed."

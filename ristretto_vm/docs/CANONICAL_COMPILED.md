@@ -45,7 +45,7 @@ Runnable proof:
 
 ```sh
 cargo test --locked -p ristretto_vm --no-default-features \
-  --features experimental-canonical-jit --test canonical_compiled
+  --features experimental-canonical-jit --test integration canonical_compiled
 ```
 
 The Java fixture is compiled with `javac --release 17 -g`. A separate ordinary Java

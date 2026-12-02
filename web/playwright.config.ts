@@ -1,13 +1,16 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const baseURL = process.env.PLAYGROUND_BASE_URL ?? 'http://127.0.0.1:4173/ristretto/playground/';
+const configuredWorkers = Number(process.env.PLAYWRIGHT_WORKERS);
+const workers =
+  Number.isInteger(configuredWorkers) && configuredWorkers > 0 ? configuredWorkers : 1;
 
 export default defineConfig({
   testDir: './tests/browser',
   timeout: 3_600_000,
   expect: { timeout: 5_000 },
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: true,
+  workers,
   retries: 0,
   reporter: 'list',
   use: {

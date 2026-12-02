@@ -1,4 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
 #![expect(
     clippy::expect_used,
     clippy::panic_in_result_fn,
