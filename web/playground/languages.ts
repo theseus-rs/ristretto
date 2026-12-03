@@ -25,13 +25,6 @@ export const languageNames: Record<Language, string> = {
   scala: 'Scala',
   clojure: 'Clojure',
 };
-export const filenames: Record<Language, string> = {
-  java: 'Main.java',
-  kotlin: 'Main.kts',
-  groovy: 'Main.groovy',
-  scala: 'Main.sc',
-  clojure: 'Main.clj',
-};
 export function languageSupport(language: Language) {
   return language === 'java'
     ? java()

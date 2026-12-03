@@ -48,3 +48,40 @@ test('ignores malformed storage, invalid choices, and invalid drafts', () => {
   );
   assert.deepEqual(saved, { language: 'java', scalaVersion: '3', javaVersion: 25, drafts: {} });
 });
+
+test('restores multi-file Java drafts and clamps invalid active file indices', () => {
+  const saved = restoreState(
+    JSON.stringify({
+      language: 'java',
+      javaVersion: 25,
+      drafts: {
+        java: {
+          source: 'void main() { IO.println(Helper.msg()); }',
+          className: 'Main',
+          example: 'multifile',
+          files: [
+            {
+              className: 'Helper',
+              source: 'public class Helper { static String msg() { return "hi"; } }',
+            },
+            { className: 123, source: 'bad' },
+          ],
+          activeFile: 99,
+        },
+      },
+    }),
+    null,
+  );
+  assert.deepEqual(saved.drafts.java, {
+    source: 'void main() { IO.println(Helper.msg()); }',
+    className: 'Main',
+    example: 'multifile',
+    files: [
+      {
+        className: 'Helper',
+        source: 'public class Helper { static String msg() { return "hi"; } }',
+      },
+    ],
+    activeFile: 0,
+  });
+});
