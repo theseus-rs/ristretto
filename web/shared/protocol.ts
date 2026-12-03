@@ -20,6 +20,17 @@ export function executionTarget(language: Language, scalaVersion: ScalaVersion):
   return language === 'scala' ? (scalaVersion === '2.13' ? 'scala2' : 'scala3') : language;
 }
 
+export type SourceFile = {
+  className: string;
+  source: string;
+};
+
+export type BytecodeClass = {
+  name: string;
+  size: number;
+  disassembly: string;
+};
+
 export type Request = {
   javaVersion: JavaVersion;
   id: number;
@@ -28,6 +39,8 @@ export type Request = {
   scalaVersion?: ScalaVersion;
   className: string;
   source: string;
+  files?: SourceFile[];
+  includeBytecode?: boolean;
   operation?: 'input' | 'complete' | 'cancel';
   cursor?: number;
   measureCollections?: boolean;
@@ -40,6 +53,7 @@ export type Event =
     }
   | { id: number; type: 'progress'; loaded: number; total: number }
   | { id: number; type: 'compiled'; classes: number }
+  | { id: number; type: 'bytecode'; classes: BytecodeClass[] }
   | { id: number; type: 'checked' }
   | { id: number; type: 'output'; stream: 'stdout' | 'stderr'; text: string }
   | {

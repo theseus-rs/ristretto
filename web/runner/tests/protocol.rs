@@ -7,8 +7,9 @@
 use serde_json::{Value, json};
 use std::error::Error;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 struct Response {
     code: Option<i32>,
@@ -235,5 +236,135 @@ public class Main {
         result["message"]
     );
     assert!(output(&response.events, "stdout")?.len() <= 1024 * 1024);
+    Ok(())
+}
+
+fn run_interactive(
+    workspace: &Path,
+    java_home: &Path,
+    requests: &[Value],
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ristretto_playground"))
+        .arg("--interactive")
+        .env("RISTRETTO_PLAYGROUND_JAVA_HOME", java_home)
+        .env("RISTRETTO_PLAYGROUND_WORKSPACE", workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
+        for req in requests {
+            serde_json::to_writer(&mut stdin, req)?;
+            stdin.write_all(b"\n")?;
+        }
+        stdin.flush()?;
+    }
+    let child_output = child.wait_with_output()?;
+    assert!(
+        child_output.stderr.is_empty(),
+        "runner wrote outside the JSON protocol: {}",
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+    assert_eq!(Some(0), child_output.status.code());
+    Ok(String::from_utf8(child_output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multi_file_bytecode_and_warm_compiler_reuse() -> Result<(), Box<dyn Error>> {
+    let (java_home, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let requests = [
+        // 1. Intentional syntax error to verify warm compiler recovers for subsequent requests.
+        json!({
+            "id": 1,
+            "action": "compile",
+            "javaVersion": 25,
+            "className": "Main",
+            "source": "public class Main { broken; }",
+        }),
+        // 2. Multi-file compilation with bytecode disassembly enabled.
+        json!({
+            "id": 2,
+            "action": "run",
+            "javaVersion": 25,
+            "className": "example.Main",
+            "source": "",
+            "includeBytecode": true,
+            "files": [
+                {
+                    "className": "example.Main",
+                    "source": "package example;\npublic class Main {\n    public static void main(String[] args) {\n        System.out.print(Greeter.greet(\"Ristretto\"));\n    }\n}\n",
+                },
+                {
+                    "className": "example.Greeter",
+                    "source": "package example;\npublic class Greeter {\n    public static String greet(String name) {\n        return \"Hello, \" + name + \"!\";\n    }\n}\n",
+                }
+            ],
+        }),
+        // 3. Follow-up compile on the same warm compiler session with modified source.
+        json!({
+            "id": 3,
+            "action": "run",
+            "javaVersion": 25,
+            "className": "Main",
+            "source": "public class Main { public static void main(String[] args) { System.out.print(\"warm-ok\"); } }",
+            "includeBytecode": true,
+        }),
+    ];
+
+    let events = run_interactive(directory.path(), &java_home, &requests)?;
+    let for_id = |id: u64| {
+        events
+            .iter()
+            .filter(|event| event["id"] == id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let first = for_id(1);
+    assert_eq!(
+        "error",
+        first.last().ok_or("missing first terminal")?["type"]
+    );
+    assert!(output(&first, "stderr")?.contains("Main.java:1:"));
+
+    let second = for_id(2);
+    assert_eq!(
+        "done",
+        second.last().ok_or("missing second terminal")?["type"]
+    );
+    assert_eq!("Hello, Ristretto!", output(&second, "stdout")?);
+    let bytecode = second
+        .iter()
+        .find(|event| event["type"] == "bytecode")
+        .ok_or("missing bytecode event")?;
+    let classes = bytecode["classes"]
+        .as_array()
+        .ok_or("bytecode classes not array")?;
+    assert_eq!(2, classes.len());
+    let names = classes
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"example.Main"));
+    assert!(names.contains(&"example.Greeter"));
+    for entry in classes {
+        assert!(entry["size"].as_u64().unwrap_or(0) > 0);
+        let disassembly = entry["disassembly"].as_str().ok_or("missing disassembly")?;
+        assert!(disassembly.contains("Constant pool:"));
+        assert!(disassembly.contains("major version:"));
+    }
+
+    let third = for_id(3);
+    assert_eq!(
+        "done",
+        third.last().ok_or("missing third terminal")?["type"]
+    );
+    assert_eq!("warm-ok", output(&third, "stdout")?);
+    assert!(third.iter().any(|event| event["type"] == "bytecode"));
     Ok(())
 }

@@ -2,8 +2,12 @@ const playgroundHelp = `
   <section class="help-section">
     <h3>Write, check, run</h3>
     <p id="main-help">Java 25 supports compact source files with <code>void main()</code> and <code>IO.println()</code>. Earlier versions use <code>public static void main(String[] args)</code> inside a class.</p>
-    <p>Compile checks Java source. Check validates scripts without running their bodies; Clojure Check validates reader syntax only. Run starts a fresh program, including any compilation, and checks execution errors.</p>
+    <p>Compile checks Java source and populates the Bytecode tab with <code>javap</code>-style disassembly. Use <code>+</code> above the Java editor to compile multiple classes together. Check validates scripts without running their bodies; Clojure Check validates reader syntax only. Run starts a fresh program, reusing a warm Java compiler session across runs.</p>
     <div class="help-shortcut"><span>Run your code</span><kbd>⌘ / Ctrl + Enter</kbd></div>
+  </section>
+  <section class="help-section">
+    <h3>Share &amp; embed</h3>
+    <p>Use <b>Share</b> to copy a self-contained link (code is compressed into the URL fragment, never uploaded to a server) or an embeddable <code>&lt;iframe&gt;</code> snippet using <code>?embed=1</code>.</p>
   </section>
   <section class="help-section">
     <h3>On your device</h3>
@@ -45,7 +49,6 @@ export function siteHelp(product: 'playground' | 'jshell') {
   return `<details class="header-help">
     <summary aria-label="Good to know" title="Good to know" aria-controls="site-help">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5" stroke-linecap="round"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/></svg>
-      <span>Good to know</span>
     </summary>
     <section id="site-help" class="help-card" aria-labelledby="help-title">
       <div class="help-heading"><div><span class="help-eyebrow">${product === 'playground' ? 'Playground' : 'JShell'} guide</span><h2 id="help-title">Good to know</h2></div><button id="close-help" class="help-close" type="button" aria-label="Close guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 12"/></svg></button></div>
