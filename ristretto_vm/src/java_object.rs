@@ -618,6 +618,32 @@ async fn get_class_module(
         return Ok(module);
     }
 
+    // For classes loaded by built-in loaders or a loader that owns the package's named module,
+    // assign the registered named module instead of the loader's unnamed module.
+    let package = ClassLoader::package_from_class_name(class.name());
+    if let Some(module) = vm.module_system().get_module_for_package(package) {
+        let same_loader = module.as_object_ref().is_ok_and(|m| {
+            matches!(
+                (m.value("loader"), class_loader_object),
+                (Ok(Value::Object(Some(owner))), Value::Object(Some(loader)))
+                    if owner.ptr_eq(loader)
+            )
+        });
+        let builtin_loader = class.class_loader()?.is_some_and(|loader| {
+            matches!(
+                loader.loader_type(),
+                Some(
+                    ClassLoaderType::Bootstrap
+                        | ClassLoaderType::Platform
+                        | ClassLoaderType::System
+                )
+            )
+        });
+        if same_loader || builtin_loader {
+            return Ok(module);
+        }
+    }
+
     // Try to get the unnamed module from the class loader
     let module = thread
         .try_invoke(

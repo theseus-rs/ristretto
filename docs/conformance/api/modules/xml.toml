@@ -1,0 +1,29 @@
+# Java SE 8-25 java.xml conformance catalog (api/modules/xml).
+version = 2
+suite = "api/modules/xml"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+xml = "https://docs.oracle.com/en/java/javase/25/docs/api/java.xml/module-summary.html"
+
+[[case]]
+id = "API.MODULES.XML_DOM_XPATH"
+spec = ["xml"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DocumentBuilderFactory DOM parsing/mutation and XPathFactory queries evaluate nodes, attributes, and counts accurately."
+
+[[case]]
+id = "API.MODULES.XML_SAX_STAX"
+spec = ["xml"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "SAXParserFactory event callbacks and StAX XMLInputFactory/XMLOutputFactory round-trip XML documents accurately."
+
+[[case]]
+id = "API.MODULES.XML_XSLT_TRANSFORM"
+spec = ["xml"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "TransformerFactory performs identity DOM-to-String serialization and XSLT stylesheet transformation accurately."

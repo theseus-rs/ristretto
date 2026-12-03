@@ -1,0 +1,50 @@
+# Java SE 11-25 JPMS named-module & ModuleLayer conformance catalog (api/modules/jpms).
+version = 2
+suite = "api/modules/jpms"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+jpms = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Module.html"
+layer = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ModuleLayer.html"
+sl = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html"
+
+[[case]]
+id = "API.MODULES.JPMS_REQUIRES_EXPORTS"
+spec = ["jpms"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+evidence = ["modules/app.mod/app/Main.java#main"]
+expect = "Named modules enforce requires, requires transitive readability propagation, exports metadata, and Module.isNamed/canRead."
+
+[[case]]
+id = "API.MODULES.JPMS_ENCAPSULATION_OPENS"
+spec = ["jpms"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+evidence = ["modules/app.mod/app/Main.java#main"]
+expect = "Strong encapsulation rejects setAccessible(true) on closed packages with InaccessibleObjectException while allowing open and qualified-open packages."
+
+[[case]]
+id = "API.MODULES.JPMS_CLI_ADD_OPENS_EXPORTS"
+spec = ["jpms"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+jvm_args = ["--add-opens=lib.mod/lib.internal=app.mod"]
+evidence = ["modules/app.mod/app/Main.java#main"]
+expect = "CLI --add-opens grants deep reflective access to an unexported, unopened package in a named module."
+
+[[case]]
+id = "API.MODULES.JPMS_SERVICE_LOADER"
+spec = ["jpms", "sl"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+evidence = ["modules/app.mod/app/Main.java#main"]
+expect = "Named-module uses and provides...with declarations wire ServiceLoader discovery across separate modules."
+
+[[case]]
+id = "API.MODULES.JPMS_DYNAMIC_LAYER"
+spec = ["layer", "jpms"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "ModuleLayer.boot() introspection and ModuleLayer.defineModulesWithOneLoader child layer resolution behave per spec."

@@ -106,11 +106,15 @@ pub fn get_class_verification_time<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getDaemonThreadCount()I", Any)]
-pub fn get_daemon_thread_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_daemon_thread_count<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Int(0)))
+    let vm = thread.vm()?;
+    let handles = vm.thread_handles().read().await;
+    let count = handles.values().filter(|h| h.daemon).count();
+    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    Ok(Some(Value::Int(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getInitializedClassCount()J", Any)]
@@ -122,11 +126,14 @@ pub fn get_initialized_class_count<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getLiveThreadCount()I", Any)]
-pub fn get_live_thread_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_live_thread_count<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Int(0)))
+    let vm = thread.vm()?;
+    let count = vm.thread_handles().read().await.len().max(1);
+    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    Ok(Some(Value::Int(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getLoadedClassSize()J", Any)]
@@ -146,11 +153,14 @@ pub fn get_method_data_size<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getPeakThreadCount()I", Any)]
-pub fn get_peak_thread_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_peak_thread_count<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Int(0)))
+    let vm = thread.vm()?;
+    let count = vm.thread_handles().read().await.len().max(1);
+    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    Ok(Some(Value::Int(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getProcessId()I", Any)]
@@ -222,11 +232,14 @@ pub fn get_total_safepoint_time<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getTotalThreadCount()J", Any)]
-pub fn get_total_thread_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_total_thread_count<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let count = vm.thread_handles().read().await.len().max(1);
+    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getUnloadedClassCount()J", Any)]
@@ -295,12 +308,15 @@ pub async fn get_vm_arguments_0<T: Thread + 'static>(
     ))
 }
 
-/// Optional support fields are initialized from Java threads, so there is nothing to do here.
+/// Initializes optional support capability flags on `sun.management.VMManagementImpl`.
 #[intrinsic_method("sun/management/VMManagementImpl.initOptionalSupportFields()V", Any)]
-pub fn init_optional_support_fields<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn init_optional_support_fields<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let class = thread.class("sun/management/VMManagementImpl").await?;
+    let _ = class.set_static_value("objectMonitorUsageSupport", Value::from(true));
+    let _ = class.set_static_value("synchronizerUsageSupport", Value::from(true));
     Ok(None)
 }
 
@@ -387,9 +403,10 @@ mod tests {
     async fn test_get_daemon_thread_count() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let value = get_daemon_thread_count(thread, Parameters::default())
+            .await
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i32().expect("int"));
+        assert!(value.as_i32().expect("int") >= 0);
     }
 
     #[tokio::test]
@@ -405,9 +422,10 @@ mod tests {
     async fn test_get_live_thread_count() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let value = get_live_thread_count(thread, Parameters::default())
+            .await
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i32().expect("int"));
+        assert!(value.as_i32().expect("int") >= 1);
     }
 
     #[tokio::test]
@@ -432,9 +450,10 @@ mod tests {
     async fn test_get_peak_thread_count() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let value = get_peak_thread_count(thread, Parameters::default())
+            .await
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i32().expect("int"));
+        assert!(value.as_i32().expect("int") >= 1);
     }
 
     #[cfg(target_family = "wasm")]
@@ -519,9 +538,10 @@ mod tests {
     async fn test_get_total_thread_count() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let value = get_total_thread_count(thread, Parameters::default())
+            .await
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 1);
     }
 
     #[tokio::test]
@@ -594,7 +614,9 @@ mod tests {
     #[tokio::test]
     async fn test_init_optional_support_fields() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let value = init_optional_support_fields(thread, Parameters::default()).expect("value");
+        let value = init_optional_support_fields(thread, Parameters::default())
+            .await
+            .expect("value");
         assert!(value.is_none());
     }
 

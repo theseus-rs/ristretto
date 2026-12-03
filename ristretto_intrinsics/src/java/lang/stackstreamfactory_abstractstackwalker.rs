@@ -264,13 +264,13 @@ pub fn fetch_stack_frames_0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _frames = parameters.pop()?;
-    let _start_index = parameters.pop_int()?;
+    let start_index = parameters.pop_int()?;
     let _batch_size = parameters.pop_int()?;
     let _anchor = parameters.pop_long()?;
     let _mode = parameters.pop_long()?;
     let _this = parameters.pop()?;
-    // All frames were provided in callStackWalk; no additional frames to fetch.
-    Ok(Some(Value::Int(0)))
+    // All frames were provided in callStackWalk; returning start_index indicates 0 frames fetched.
+    Ok(Some(Value::Int(start_index)))
 }
 
 #[intrinsic_method(
@@ -288,7 +288,7 @@ pub fn fetch_stack_frames_1<T: Thread + 'static>(
     let _mode = parameters.pop_long()?;
     let _skip_frames = parameters.pop_int()?;
     let _this = parameters.pop()?;
-    // All frames were provided in callStackWalk; no additional frames to fetch.
+    // JDK 25+ expects the number of newly fetched frames (0 when all frames were provided).
     Ok(Some(Value::Int(0)))
 }
 

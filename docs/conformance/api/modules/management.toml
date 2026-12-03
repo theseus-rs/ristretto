@@ -1,0 +1,29 @@
+# Java SE 8-25 java.management conformance catalog (api/modules/management).
+version = 2
+suite = "api/modules/management"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+mgmt = "https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/package-summary.html"
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_RUNTIME_OS"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "RuntimeMXBean, OperatingSystemMXBean, and ClassLoadingMXBean return consistent non-empty metadata and counters."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_MEMORY_GC"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MemoryMXBean, MemoryPoolMXBeans, GarbageCollectorMXBeans, and MemoryUsage obey invariants."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_THREADS"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ThreadMXBean reports live threads, current thread ThreadInfo, thread counts, and deadlock checks accurately."
