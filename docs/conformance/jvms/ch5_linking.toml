@@ -492,3 +492,59 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 15
 expect = "A requested orderly exit waits for the shutdown hooks it started to terminate before VM termination."
+
+[[case]]
+id = "JVMS.5.4.3.6.CONDY_BASIC"
+spec = ["s5_4_3_6"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "CONSTANT_Dynamic resolves int, long, and null dynamic constants once per CP entry and caches results across repeated ldc/ldc2_w."
+
+[[case]]
+id = "JVMS.5.4.3.6.CONDY_ERROR_CACHING"
+spec = ["s5_4_3_6"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Failed CONSTANT_Dynamic bootstrap throws BootstrapMethodError and caches the failure without re-invoking the bootstrap method."
+
+[[case]]
+id = "JVMS.5.4.5.TRANSITIVE_OVERRIDE"
+spec = ["s5_4_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Transitive package-private overriding across an intermediate foreign package dispatches pkgA.C -> pkgA.A without overriding pkgB.B."
+
+[[case]]
+id = "JVMS.5.4.6.ABSTRACT_CLASS_SUPERSEDES_DEFAULT"
+spec = ["s5_4_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "An abstract method declared in a superclass supersedes an interface default method and throws AbstractMethodError if unimplemented."
+
+[[case]]
+id = "JVMS.5.4.6.PRIVATE_INTERFACE_NON_OVERRIDE"
+spec = ["s5_4_6"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Private interface methods never participate in overriding and always dispatch via invokespecial to the declaring interface."
+
+[[case]]
+id = "JVMS.5.4.3.BINARY_COMPAT_FIELD_KIND"
+spec = ["s5_4_3_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Static/instance field kind mismatches throw IncompatibleClassChangeError and external writes to final fields throw IllegalAccessError."
+
+[[case]]
+id = "JVMS.5.4.3.BINARY_COMPAT_METHOD_KIND"
+spec = ["s5_4_3_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Static/instance method kind mismatches throw IncompatibleClassChangeError and new on abstract/interface types throws InstantiationError."
+
+[[case]]
+id = "JVMS.5.5.INTERFACE_CONST_NO_INIT"
+spec = ["s5_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reading compile-time constant fields does not initialize declaring classes or interfaces, whereas non-constant static fields do."

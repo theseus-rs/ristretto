@@ -2670,3 +2670,31 @@ spec = ["s4_11"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Declared fields, declared methods and direct superinterfaces each have separate unsigned 16-bit counts. Inherited declarations do not consume these entries."
+
+[[case]]
+id = "JVMS.4.7.31.PERMITTED_SUBCLASSES_ENFORCE"
+spec = ["s4_7_31"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Dynamically defining an unpermitted subclass or implementor of a sealed type fails with IncompatibleClassChangeError."
+
+[[case]]
+id = "JVMS.4.7.28.NEST_HOST_VALIDATION"
+spec = ["s4_7_28"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "A class claiming a NestHost that does not list it in NestMembers is rejected for private nestmate access and falls back to self as nest host."
+
+[[case]]
+id = "JVMS.4.7.30.RECORD_CLASSFILE_META"
+spec = ["s4_7_30"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "A class extending java.lang.Record with a valid Record attribute reports isRecord() == true and exposes exact RecordComponents."
+
+[[case]]
+id = "JVMS.4.10.2.SUBROUTINE_DEEP"
+spec = ["s4_10_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Legacy v49 nested jsr/ret subroutines execute identically across interpreter and JIT."
