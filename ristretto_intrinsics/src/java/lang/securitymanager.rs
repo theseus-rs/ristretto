@@ -142,7 +142,7 @@ mod tests {
         let array = result.expect("class array");
         let guard = array.as_reference()?;
         let (_class, elements) = guard.as_class_vec_ref()?;
-        assert!(elements.is_empty());
+        assert_eq!(elements, [] as [Value; 0]);
         Ok(())
     }
 }

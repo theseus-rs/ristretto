@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 /// I/O streams, and JPMS module configuration.
 ///
 /// Use [`ConfigurationBuilder`](super::ConfigurationBuilder) to create instances.
+#[expect(clippy::struct_excessive_bools)]
 pub struct Configuration {
     pub(super) class_path: ClassPath,
     pub(super) bootstrap_class_path: ClassPath,

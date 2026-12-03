@@ -185,15 +185,11 @@ struct IsolatedRequest {
 #[cfg(not(target_family = "wasm"))]
 fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> ConfigurationBuilder {
     let mut idx = 0;
-    while idx < jvm_args.len() {
-        let arg = jvm_args[idx].as_str();
+    while let Some(arg) = jvm_args.get(idx).map(String::as_str) {
         let next_value = |i: &mut usize| -> Option<&str> {
-            if *i + 1 < jvm_args.len() {
-                *i += 1;
-                Some(jvm_args[*i].as_str())
-            } else {
-                None
-            }
+            let next = jvm_args.get(*i + 1).map(String::as_str)?;
+            *i += 1;
+            Some(next)
         };
         match arg {
             "--enable-preview" => builder = builder.preview_features(),
@@ -801,7 +797,11 @@ fn parse_oracle(case: &toml::Value, id: &str) -> Result<OracleMode> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[expect(clippy::too_many_arguments, reason = "catalog case expansion context")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "catalog case expansion context"
+)]
 fn parse_single_case(
     case: &toml::Value,
     catalog_path: &Path,

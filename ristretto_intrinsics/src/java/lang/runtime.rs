@@ -181,8 +181,8 @@ mod tests {
     }
 
     #[test]
-    fn test_run_finalization_0() -> Result<()> {
-        std::thread::Builder::new()
+    fn test_run_finalization_0() {
+        let result: Result<()> = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -201,7 +201,8 @@ mod tests {
             })
             .expect("spawn thread")
             .join()
-            .expect("join thread")
+            .expect("join thread");
+        assert!(result.is_ok(), "runFinalization failed: {result:?}");
     }
 
     #[tokio::test]

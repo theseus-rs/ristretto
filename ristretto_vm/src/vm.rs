@@ -977,7 +977,9 @@ impl VM {
     }
 
     /// Associates resolved `--module-path` modules with the application class loader and registers
-    /// their service providers in the application class loader's `ServicesCatalog`.
+    /// them with `BuiltinClassLoader.loadModule()` so `Class.forName(Module, String)` and
+    /// `ServiceLoader` can load classes from `--module-path` modules.
+    #[expect(clippy::too_many_lines)]
     async fn bind_module_path_modules(&self) -> Result<()> {
         let Some(app_loader) = self
             .invoke(

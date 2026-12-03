@@ -36,6 +36,7 @@ use tokio::sync::Mutex;
 ///     .build()
 ///     .unwrap();
 /// ```
+#[expect(clippy::struct_excessive_bools)]
 pub struct ConfigurationBuilder {
     class_path: Option<ClassPath>,
     main_class: Option<String>,
