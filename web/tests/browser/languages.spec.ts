@@ -6,7 +6,6 @@ const targets = [
   {
     language: 'kotlin',
     name: 'Kotlin',
-    file: 'Main.kts',
     feature: 'Null safety',
     invalid: 'val =',
     throwing: 'error("script failure")',
@@ -14,7 +13,6 @@ const targets = [
   {
     language: 'groovy',
     name: 'Groovy',
-    file: 'Main.groovy',
     feature: 'Closures',
     invalid: 'def =',
     throwing: 'throw new IllegalStateException("script failure")',
@@ -23,7 +21,6 @@ const targets = [
     language: 'scala',
     version: '2.13',
     name: 'Scala',
-    file: 'Main.sc',
     feature: 'Case classes & pattern matching',
     invalid: 'val =',
     throwing: 'throw new IllegalStateException("script failure")',
@@ -32,7 +29,6 @@ const targets = [
     language: 'scala',
     version: '3',
     name: 'Scala',
-    file: 'Main.sc',
     feature: 'Enums & pattern matching',
     invalid: 'val =',
     throwing: 'throw new IllegalStateException("script failure")',
@@ -40,7 +36,6 @@ const targets = [
   {
     language: 'clojure',
     name: 'Clojure',
-    file: 'Main.clj',
     feature: 'Functions & sequences',
     invalid: '(println',
     throwing: '(throw (Exception. "script failure"))',
@@ -60,6 +55,54 @@ async function finish(page: Page) {
 test('language controls, examples, saved drafts, and mobile layout', async ({ page }) => {
   await page.goto('./');
   await expect(page.locator('.workspace-footer')).toHaveCount(0);
+  await expect(page.locator('.source-header')).toHaveCount(0);
+  await expect(page.locator('#filename')).toHaveCount(0);
+  await expect(page.locator('#language-label')).toHaveCount(0);
+  const githubLink = page.locator('.header-actions a.github-link');
+  await expect(githubLink).toHaveAccessibleName('View on GitHub');
+  await expect(githubLink.locator('svg')).toBeVisible();
+  const helpSummary = page.locator('.header-actions .header-help summary');
+  await expect(helpSummary).toHaveAccessibleName('Good to know');
+  await expect(helpSummary).toHaveText('');
+  await expect(helpSummary.locator('svg')).toBeVisible();
+  const [logoBox, languageLabelBox, runBox, githubBox, helpBox, themeBox, shareBox] =
+    await Promise.all([
+      page.locator('.brand img').boundingBox(),
+      page.locator('label[for="programming-language"]').boundingBox(),
+      page.locator('#run').boundingBox(),
+      githubLink.boundingBox(),
+      helpSummary.boundingBox(),
+      page.locator('.header-actions #theme').boundingBox(),
+      page.locator('.header-actions #share-menu').boundingBox(),
+    ]);
+  expect(logoBox).not.toBeNull();
+  expect(languageLabelBox).not.toBeNull();
+  expect(runBox).not.toBeNull();
+  expect(githubBox).not.toBeNull();
+  expect(helpBox).not.toBeNull();
+  expect(themeBox).not.toBeNull();
+  expect(shareBox).not.toBeNull();
+  expect(Math.abs(logoBox!.x - languageLabelBox!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(helpBox!.x + helpBox!.width - (runBox!.x + runBox!.width))).toBeLessThanOrEqual(
+    1,
+  );
+  expect(githubBox!.x + githubBox!.width).toBeLessThanOrEqual(themeBox!.x);
+  expect(themeBox!.x + themeBox!.width).toBeLessThanOrEqual(shareBox!.x);
+  expect(shareBox!.x + shareBox!.width).toBeLessThanOrEqual(helpBox!.x);
+  const languageIcon = page.locator('.language-select #language-icon');
+  await expect(languageIcon).toBeVisible();
+  const javaIconSrc = await languageIcon.getAttribute('src');
+  expect(javaIconSrc).toBeTruthy();
+  const [wrapperBox, iconBox, selectBox] = await Promise.all([
+    page.locator('.language-select').boundingBox(),
+    languageIcon.boundingBox(),
+    page.getByLabel('Language').boundingBox(),
+  ]);
+  expect(wrapperBox).not.toBeNull();
+  expect(iconBox).not.toBeNull();
+  expect(selectBox).not.toBeNull();
+  expect(iconBox!.x).toBeGreaterThanOrEqual(wrapperBox!.x);
+  expect(iconBox!.x + iconBox!.width).toBeLessThanOrEqual(selectBox!.x + 1);
   await expect(page.getByLabel('Language').locator('option')).toHaveText([
     'Java',
     'Kotlin',
@@ -75,7 +118,9 @@ test('language controls, examples, saved drafts, and mobile layout', async ({ pa
     await expect(page.getByLabel('Java version')).toBeHidden();
     await expect(page.getByLabel('Java version')).toBeDisabled();
     await expect(page.getByLabel('Java version')).toHaveValue('11');
-    await expect(page.locator('#filename')).toHaveText(target.file);
+    await expect(languageIcon).toBeVisible();
+    expect(await languageIcon.getAttribute('src')).not.toBe(javaIconSrc);
+    await expect(page.locator('#file-tabs')).toBeHidden();
     await expect(page.getByRole('textbox', { name: 'Main class' })).toBeHidden();
     await expect(page.getByRole('button', { name: 'Check', exact: true })).toBeEnabled();
     await expect(page.getByLabel('Start with').locator('option')).toHaveText([
@@ -115,6 +160,8 @@ test('language controls, examples, saved drafts, and mobile layout', async ({ pa
     );
   }
   await page.getByLabel('Language').selectOption('java');
+  await expect(languageIcon).toHaveAttribute('src', javaIconSrc!);
+  await expect(page.locator('#file-tabs')).toBeVisible();
   await expect(page.getByLabel('Java version')).toBeEnabled();
   await expect(page.getByLabel('Java version')).toBeVisible();
   await expect(page.getByLabel('Java version')).toHaveValue('11');

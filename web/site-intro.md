@@ -1,5 +1,53 @@
-## Try JVM languages in your browser
+## An Embeddable, Memory-Safe JVM in Rust
 
-[Open the playground](https://theseus-rs.github.io/ristretto/playground/) to run Java, Kotlin, Groovy, Scala 2 and 3, and Clojure with Ristretto. Choose a language, start from an example, and run your code. Your code stays on your device, and no installation is needed.
+Ristretto is an embeddable Java Virtual Machine and `javac` compiler written in Rust, supporting
+**Java 8, 11, 17, 21, and 25** with a **zero-STW generational Immix GC**, a **Cranelift fast-path
+JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
 
-[Open JShell](https://theseus-rs.github.io/ristretto/jshell/) to evaluate expressions, define variables and methods, and experiment with Java in a persistent, interactive shell. Switch between both pages with the dropdown beside the Ristretto name.
+### Try JVM Languages in Your Browser
+
+[Open the playground](https://theseus-rs.github.io/ristretto/playground/) to compile and run Java
+(8, 11, 17, 21, and 25), Kotlin, Groovy, Scala 2 and 3, and Clojure entirely on your device using
+Ristretto WebAssembly—no installation and no execution server required.
+
+[Open JShell](https://theseus-rs.github.io/ristretto/jshell/) to evaluate expressions, define
+variables and methods, and experiment with Java in a persistent interactive session. Switch between
+both pages with the dropdown beside the Ristretto name.
+
+### Why Ristretto?
+
+- **Embeddable & Async-Native:** Run JVM bytecode and `javac` directly inside Rust/Tokio
+  applications with virtualized I/O, in-memory compilation, Maven POM parsing, and dependency
+  resolution.
+- **Zero-Server Browser & Edge WASM:** Permissively licensed (MIT / Apache-2.0) `wasm32-wasip2`
+  execution for browser playgrounds, interactive documentation, and sandboxed edge workloads.
+- **Zero-STW Immix GC + Cranelift JIT:** Flat packed heap layout, inline TLAB allocation, and
+  parallel mark/sweep with zero global stop-the-world pauses across `x86_64`, `aarch64`, `s390x`,
+  and `riscv64`.
+
+### Performance & Conformance Snapshot
+
+Benchmarked on a 64 MiB bounded heap against all six reclaiming OpenJDK 25 HotSpot GCs
+([full benchmark report](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/gc/PERFORMANCE.md)):
+
+| Metric                                  |       Ristretto Immix JIT |      OpenJDK 25 G1 | OpenJDK 25 ZGC (Gen) |
+| --------------------------------------- | ------------------------: | -----------------: | -------------------: |
+| `allocation` @ 10M/s (p99.9 / p99.99)   |       **24.0 / 213.0 µs** |   523.0 / 825.0 µs |     169.0 / 516.0 µs |
+| `roots` @ 5M/s (p99.9 / p99.99)         |      **111.0 / 355.0 µs** | 960.0 / 1,328.0 µs |   911.0 / 1,840.0 µs |
+| `mixed` saturation throughput           |          **14.33M ops/s** |       11.43M ops/s |         13.62M ops/s |
+| `reference-array` saturation throughput |           **1.84M ops/s** |        1.43M ops/s |          0.81M ops/s |
+| Global stop-the-world pauses            | **0** (across 57,841 GCs) |                  — |                    — |
+
+Verified by **1,120 specification-anchored differential conformance cases** across **18 suites**
+(JVMS Chapters 1–7, JLS, and Core SE APIs) comparing both interpreter and JIT against OpenJDK 8, 11,
+17, 21, and 25 ([conformance suite](https://github.com/theseus-rs/ristretto/blob/main/docs/conformance/README.md)).
+
+### Install the CLI
+
+- **Ristretto `java` runtime:** See [ristretto_java](https://theseus-rs.github.io/ristretto/ristretto_java/)
+  for shell, PowerShell, Homebrew, MSI, and Cargo installers.
+- **Ristretto `javac` compiler:** See [ristretto_javac](https://theseus-rs.github.io/ristretto/ristretto_javac/)
+  for CLI installation and Rust embedding instructions.
+- **Source & Rust crates:** Browse the repository on
+  [GitHub](https://github.com/theseus-rs/ristretto) or embed
+  [`ristretto_vm`](https://crates.io/crates/ristretto_vm) directly in Cargo projects.

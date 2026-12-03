@@ -1,5 +1,10 @@
-import { JAVA_25, type JavaVersion, type Target } from '../shared/protocol';
-export type Example = { title: string; minimumVersion: number; source: string };
+import { JAVA_25, type JavaVersion, type SourceFile, type Target } from '../shared/protocol';
+export type Example = {
+  title: string;
+  minimumVersion: number;
+  source: string;
+  files?: SourceFile[];
+};
 const javaExamples = {
   hello: {
     title: 'Hello, world',
@@ -56,7 +61,28 @@ public class Main {
 }
 `,
   },
-} as const;
+  multifile: {
+    title: 'Multiple files',
+    minimumVersion: 8,
+    source: `public class Main {
+    public static void main(String[] args) {
+        System.out.println(Greeter.greet("Ristretto"));
+    }
+}
+`,
+    files: [
+      {
+        className: 'Greeter',
+        source: `public class Greeter {
+    public static String greet(String name) {
+        return "Hello from Greeter, " + name + "! ☕";
+    }
+}
+`,
+      },
+    ],
+  },
+};
 
 const java25Examples: Record<string, Example> = {
   hello: {
@@ -104,6 +130,25 @@ void main() {
     IO.println(description);
 }
 `,
+  },
+  multifile: {
+    title: 'Multiple files',
+    minimumVersion: JAVA_25,
+    source: `void main() {
+    IO.println(Greeter.greet("Ristretto"));
+}
+`,
+    files: [
+      {
+        className: 'Greeter',
+        source: `public class Greeter {
+    public static String greet(String name) {
+        return "Hello from Greeter, " + name + "! ☕";
+    }
+}
+`,
+      },
+    ],
   },
 };
 

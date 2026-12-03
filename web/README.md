@@ -12,10 +12,12 @@ top-level statements. Each language and Scala generation retains its own draft a
 Java 25 examples use JEP 512 compact source files with `void main()` and `IO.println()`.
 Switching Java versions adapts unedited examples and preserves custom code.
 
-**Compile** checks Java. **Check** compiles Kotlin, Groovy, and Scala scripts without running
+**Compile** checks Java and populates the **Bytecode** tab with `javap`-style disassembly for every generated class. Use the `+` tab above the Java editor to compile multiple Java files together. Repeat Java compilations reuse a warm in-browser `javac` session for the active JDK. **Check** compiles Kotlin, Groovy, and Scala scripts without running
 the script body. Clojure Check validates reader syntax only, with reader evaluation disabled;
 name resolution and evaluation happen during **Run**. Run starts a fresh program without a separate Check step. Cmd+Enter
 and Ctrl+Enter run from the editor. JShell displays elapsed time while submissions are running.
+
+Use **Share** to copy a self-contained URL (`#code=...`, compressed client-side into the URL fragment so code is never sent to a server) or an embeddable `<iframe>` snippet (`?embed=1`, with optional `?autorun=1`).
 
 ## Build and test
 
@@ -75,7 +77,7 @@ Additional checks:
   limited to 1 MiB per request. Exceeding a limit ends the worker and its session.
 - Compilation is interpreted and typically takes tens of seconds in Chromium and WebKit, or
   several minutes in Firefox.
-- Multi-file projects, dependency directives, external dependencies, interactive standard input, GUI, networking, and subprocesses are
+- Multi-file script projects, dependency directives, external dependencies, interactive standard input, GUI, networking, and subprocesses are
   unavailable. Standard input returns EOF; program arguments are empty. Some Java APIs are not
   yet implemented.
 - Nonzero `System.exit` values are reported as failures without preserving the exit code.

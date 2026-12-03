@@ -3,8 +3,11 @@
 //! The component receives JSON requests and reads a Java runtime mounted at /jdk.
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
-use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
-use ristretto_vm::{ClassPath, ClassPathEntry, Compiler, ConfigurationBuilder, Memory, VM};
+use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_vm::{
+    ClassPath, ClassPathEntry, CompiledClasses, Compiler, CompilerError, ConfigurationBuilder,
+    JavaSource, Memory, VM,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::cell::RefCell;
@@ -38,12 +41,23 @@ impl Default for RuntimePaths {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceFile {
+    class_name: String,
+    source: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {
     id: u32,
     action: Action,
     java_version: u16,
     class_name: String,
     source: String,
+    #[serde(default)]
+    files: Vec<SourceFile>,
+    #[serde(default)]
+    include_bytecode: bool,
     #[serde(default)]
     measure_collections: bool,
     #[serde(default)]
@@ -154,6 +168,62 @@ fn configuration(
     builder
 }
 
+fn build_sources(request: &Request) -> Vec<JavaSource> {
+    if request.files.is_empty() {
+        vec![JavaSource::new(&request.class_name, &request.source)]
+    } else {
+        request
+            .files
+            .iter()
+            .map(|file| JavaSource::new(&file.class_name, &file.source))
+            .collect()
+    }
+}
+
+fn disassemble_classes(classes: &CompiledClasses) -> Vec<serde_json::Value> {
+    let mut entries = Vec::with_capacity(classes.len());
+    let mut total_bytes = 0usize;
+    for (name, bytes) in classes.iter() {
+        let mut disassembly = match ClassFile::from_bytes(bytes) {
+            Ok(class_file) => class_file.to_string(),
+            Err(error) => format!("// Failed to disassemble {name}: {error}"),
+        };
+        if total_bytes.saturating_add(disassembly.len()) > OUTPUT_LIMIT {
+            let remaining = OUTPUT_LIMIT.saturating_sub(total_bytes);
+            let mut cut = remaining.min(disassembly.len());
+            while cut > 0 && !disassembly.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            disassembly.truncate(cut);
+            disassembly.push_str("\n// Output truncated at 1 MiB bytecode display limit.\n");
+            total_bytes = OUTPUT_LIMIT;
+        } else {
+            total_bytes = total_bytes.saturating_add(disassembly.len());
+        }
+        entries.push(json!({
+            "name": name,
+            "size": bytes.len(),
+            "disassembly": disassembly,
+        }));
+    }
+    entries
+}
+
+async fn new_compiler(
+    request: &Request,
+    paths: &RuntimePaths,
+) -> Result<CompilerSession, Box<dyn std::error::Error>> {
+    let id = Arc::new(AtomicU32::new(request.id));
+    let written = Arc::new(AtomicUsize::new(0));
+    let config = configuration(&id, &written, paths).build()?;
+    Ok(CompilerSession {
+        compiler: Compiler::new(config).await?,
+        version: request.java_version,
+        id,
+        written,
+    })
+}
+
 async fn execute(
     request: &Request,
     paths: &RuntimePaths,
@@ -165,30 +235,60 @@ async fn execute(
         return Err("Unsupported Java version".into());
     }
     let id = request.id;
-    let written = Arc::new(AtomicUsize::new(0));
     if request.action == Action::Jshell {
         if request.language != Language::Java {
             return Err("JShell requires Java".into());
         }
+        COMPILER.with(|cell| *cell.borrow_mut() = None);
         return execute_jshell(request, paths).await;
     }
     if request.language != Language::Java {
+        COMPILER.with(|cell| *cell.borrow_mut() = None);
         return execute_script(request, paths).await;
     }
     if request.action == Action::Check {
         return Err("Use Compile to check Java source".into());
     }
-    let output_id = Arc::new(AtomicU32::new(id));
     emit(&json!({"id": id, "type": "phase", "phase": "compiling"}))?;
-    let compiler = Compiler::new(configuration(&output_id, &written, paths).build()?).await?;
-    let classes = compiler
-        .compile_source_with_options(&request.class_name, &request.source, &["-proc:none", "-g"])
-        // Format VM errors while the compiler still owns the throwable's GC heap.
+    let previous = COMPILER.with(|cell| cell.borrow_mut().take());
+    let session = match previous {
+        Some(session) if session.version == request.java_version => session,
+        _ => new_compiler(request, paths).await?,
+    };
+    session.id.store(id, Ordering::Relaxed);
+    session.written.store(0, Ordering::Relaxed);
+    let output_id = session.id.clone();
+    let written = session.written.clone();
+    let sources = build_sources(request);
+    let classes = match session
+        .compiler
+        .compile_sources(&sources, &["-proc:none", "-g"])
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(classes) => {
+            // Keep the compiler VM warm across requests unless measuring GC heap isolation.
+            if !request.measure_collections {
+                COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
+            }
+            classes
+        }
+        Err(error) => {
+            // Format VM errors while the compiler still owns the throwable's GC heap.
+            let message = error.to_string();
+            if !request.measure_collections && !matches!(error, CompilerError::Vm(_)) {
+                COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
+            }
+            return Err(message.into());
+        }
+    };
     emit(&json!({"id": id, "type": "compiled", "classes": classes.len()}))?;
-    // Drop the compiler VM before starting the user's VM to reduce peak memory.
-    drop(compiler);
+    if request.include_bytecode {
+        emit(&json!({
+            "id": id,
+            "type": "bytecode",
+            "classes": disassemble_classes(&classes),
+        }))?;
+    }
     let mut done =
         serde_json::Map::from_iter([("id".into(), id.into()), ("type".into(), "done".into())]);
     if request.action == Action::Run {
@@ -361,6 +461,13 @@ pub async fn handle_request(bytes: &[u8]) {
     }
 }
 
+struct CompilerSession {
+    compiler: Compiler,
+    version: u16,
+    id: Arc<AtomicU32>,
+    written: Arc<AtomicUsize>,
+}
+
 struct ShellSession {
     vm: Arc<VM>,
     version: u16,
@@ -382,6 +489,7 @@ struct ReloadEntry {
 
 thread_local! {
     static SHELL: RefCell<Option<ShellSession>> = const { RefCell::new(None) };
+    static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
 }
 
 async fn new_shell(
