@@ -500,16 +500,7 @@ fn test_vm(
     } else {
         Duration::from_mins(2)
     };
-    let contended = [
-        "method/varhandle/static_field_access",
-        "method/varhandle/ordering",
-        "linking/symbolic_resolution",
-        "linking/initialization",
-        "linking/termination",
-    ]
-    .iter()
-    .any(|path| test_case.relative_dir == Path::new(path));
-    let worker_threads = if is_socket_test || contended { 2 } else { 1 };
+    let worker_threads = if is_socket_test { 2 } else { 1 };
     let max_attempts = if is_socket_test { 3 } else { 1 };
     let mut result = run_vm_once(test_case, interpreted, test_timeout, worker_threads);
     for attempt in 2..=max_attempts {
