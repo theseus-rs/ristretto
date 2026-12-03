@@ -32,7 +32,7 @@ fn final_mark_drain_traces_descendants_after_satb_closes() -> Result<()> {
 
         lock(&gc.cycle).stage = CycleStage::Sweeping;
         while lock(&gc.cycle).stage == CycleStage::Sweeping {
-            gc.execute_sweep_batch(kind, cycle_id);
+            gc.step();
         }
         let child = parent.first().expect("child").rooted_clone();
         let leaf = child.first().expect("leaf").rooted_clone();

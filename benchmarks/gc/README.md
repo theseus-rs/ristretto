@@ -1,6 +1,9 @@
 # Ristretto GC Benchmark Suite
 
-End-to-end GC comparison harness executing identical Java 8 bytecode ([GcBench.java](GcBench.java)) across Ristretto (native JIT, native interpreted, and `wasm32-wasip2` / Wasmtime) and HotSpot OpenJDK GC implementations.
+End-to-end GC comparison harness executing identical Java 8 bytecode ([GcBench.java](GcBench.java)) across Ristretto (native JIT, native interpreted, and `wasm32-wasip2` / Wasmtime) and all six reclaiming HotSpot OpenJDK 25 GC implementations (`serial`, `parallel`, `g1`, `zgc`, `shenandoah`, `shenandoah-gen`).
+
+- [Documented Performance Statistics, Tables & SVG Graphs](PERFORMANCE.md)
+- [Ristretto GC Architecture](../../ristretto_gc/ARCHITECTURE.md)
 
 ## Workloads
 
@@ -35,17 +38,34 @@ cargo build --release --locked -p ristretto_vm --target wasm32-wasip2 --example 
 python3 -B -m unittest discover -s benchmarks/gc -p 'test_*.py'
 python3 -B -m unittest discover -s benchmarks/gc/release -p 'test_*.py'
 
-# Run a paired screen with run.py
-python3 benchmarks/gc/run.py \
-  --jdk /absolute/path/to/jdk-25 \
+# Run full comparison against all 6 OpenJDK 25 GCs (Native JIT) + generate SVG graphs
+python3 benchmarks/gc/run_openjdk_comparison.py \
+  --mode native --jdk /absolute/path/to/jdk-25 \
   --cpus 0 2 --workers 2 --heap-mib 64 \
-  --seconds 10 --warmup 3 --repeats 3 --timeout 120 \
-  --runtimes ristretto-candidate-jit g1 zgc \
-  --workloads control allocation roots mixed reference-array \
-  --rates 0 \
-  --output target/gc-comparison
+  --warmup 3 --seconds 5 --repeats 3 --timeout 120 --seed 42 \
+  --raw-dir target/gc-openjdk-native \
+  --out-json benchmarks/gc/results/native_results.json \
+  --graphs-dir benchmarks/gc/results/graphs
+
+# Run WASM/WASI (wasm32-wasip2 / Wasmtime) & Interpreter comparison + generate SVG graphs
+python3 benchmarks/gc/run_openjdk_comparison.py \
+  --mode wasi --jdk /absolute/path/to/jdk-25 \
+  --wasm target/wasm32-wasip2/release/examples/gc_compare.wasm \
+  --wasmtime "$(command -v wasmtime)" \
+  --cpus 0 2 --workers 2 --heap-mib 64 \
+  --warmup 2 --seconds 3 --repeats 3 --timeout 120 --seed 42 \
+  --raw-dir target/gc-openjdk-wasi \
+  --out-json benchmarks/gc/results/wasi_results.json \
+  --graphs-dir benchmarks/gc/results/graphs
+
+# Regenerate SVG graphs (pure Python stdlib, zero external dependencies) and PERFORMANCE.md
+python3 benchmarks/gc/plot_openjdk_comparison.py benchmarks/gc/results/native_results.json --output benchmarks/gc/results/graphs
+python3 benchmarks/gc/plot_openjdk_comparison.py benchmarks/gc/results/wasi_results.json --output benchmarks/gc/results/graphs --prefix wasi_
+python3 benchmarks/gc/render_performance_md.py \
+  --native benchmarks/gc/results/native_results.json \
+  --wasi benchmarks/gc/results/wasi_results.json \
+  --pause-audit benchmarks/gc/results/pause_audit.json \
+  --output benchmarks/gc/PERFORMANCE.md
 ```
 
-Results are written to the new `--output` directory with raw JSONL logs (`raw.jsonl`), frozen metadata (`metadata.json`), source hashes (`integrity.json`), aggregated summaries (`summary.json`), and a Markdown table (`REPORT.md`).
-
-See [ristretto_gc/ARCHITECTURE.md](../../ristretto_gc/ARCHITECTURE.md) for the Generational Immix collector architecture.
+Results are written to the new `--output` / `--raw-dir` directory with raw JSONL logs (`raw.jsonl`), frozen metadata (`metadata.json`), source hashes (`integrity.json`), aggregated summaries (`summary.json`), and a Markdown table (`REPORT.md`). See [PERFORMANCE.md](PERFORMANCE.md) for current recorded results and SVG charts, and [ristretto_gc/ARCHITECTURE.md](../../ristretto_gc/ARCHITECTURE.md) for the Generational Immix collector architecture.

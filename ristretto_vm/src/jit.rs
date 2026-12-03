@@ -902,7 +902,7 @@ async fn preload_inline_provider<'a>(
         let mut worklist = vec![(root_class.clone(), root_method.clone(), 0_usize)];
 
         while let Some((cur_class, cur_method, depth)) = worklist.pop() {
-            if depth >= 2 {
+            if depth > 2 {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -916,20 +916,37 @@ async fn preload_inline_provider<'a>(
             };
             let cp = cur_class.constant_pool();
             for ins in instructions {
-                let cp_index = match ins {
+                let (class_index, method_nat) = match ins {
                     ristretto_classfile::attributes::Instruction::Invokestatic(i)
                     | ristretto_classfile::attributes::Instruction::Invokespecial(i)
-                    | ristretto_classfile::attributes::Instruction::Invokevirtual(i) => *i,
+                    | ristretto_classfile::attributes::Instruction::Invokevirtual(i) => {
+                        if let Some(ristretto_classfile::Constant::MethodRef {
+                            class_index,
+                            name_and_type_index,
+                        }) = cp.get(*i)
+                        {
+                            (*class_index, Some(*name_and_type_index))
+                        } else {
+                            continue;
+                        }
+                    }
+                    ristretto_classfile::attributes::Instruction::Getfield(i)
+                    | ristretto_classfile::attributes::Instruction::Putfield(i)
+                    | ristretto_classfile::attributes::Instruction::Getstatic(i)
+                    | ristretto_classfile::attributes::Instruction::Putstatic(i) => {
+                        if let Some(ristretto_classfile::Constant::FieldRef {
+                            class_index, ..
+                        }) = cp.get(*i)
+                        {
+                            (*class_index, None)
+                        } else {
+                            continue;
+                        }
+                    }
+                    ristretto_classfile::attributes::Instruction::New(i) => (*i, None),
                     _ => continue,
                 };
-                let Some(ristretto_classfile::Constant::MethodRef {
-                    class_index,
-                    name_and_type_index,
-                }) = cp.get(cp_index)
-                else {
-                    continue;
-                };
-                let Ok(target_class_name) = cp.try_get_class(*class_index) else {
+                let Ok(target_class_name) = cp.try_get_class(class_index) else {
                     continue;
                 };
                 let target_str = target_class_name.to_str_lossy();
@@ -947,8 +964,9 @@ async fn preload_inline_provider<'a>(
                 } else {
                     continue;
                 };
-                if depth + 1 < 2
-                    && let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(*name_and_type_index)
+                if depth < 2
+                    && let Some(name_and_type_index) = method_nat
+                    && let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(name_and_type_index)
                     && let (Ok(mname), Ok(mdesc)) =
                         (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
                     && let Ok(resolved) =
@@ -1161,6 +1179,153 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         caller_class
             .resolve_method("finalize", "()V")
             .is_ok_and(|resolved| resolved.declaring_class.name() == "java/lang/Object")
+    }
+
+    fn resolve_instance_field(
+        &self,
+        caller_class_ptr: usize,
+        cp_index: u16,
+    ) -> Option<ristretto_jit::fast::ResolvedInstanceField> {
+        let (declaring_class, field) = self.resolve_accessible_field(caller_class_ptr, cp_index)?;
+        let flags = field.access_flags();
+        if flags.contains(ristretto_classfile::FieldAccessFlags::STATIC) {
+            return None;
+        }
+        let layout = declaring_class.instance_layout().ok()?;
+        let slot = declaring_class.field_storage_slot(&field).ok()?;
+        let (byte_offset, _) = declaring_class.field_byte_offset(slot).ok()?;
+        if layout.referent_byte_offset == Some(byte_offset) {
+            return None;
+        }
+        let in_arena = declaring_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::FINAL)
+            && (layout.instance_size as usize) <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE;
+        let declaring_ptr = Arc::as_ptr(&declaring_class) as usize;
+        Some(ristretto_jit::fast::ResolvedInstanceField {
+            byte_offset,
+            is_volatile: flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE),
+            is_final: flags.contains(ristretto_classfile::FieldAccessFlags::FINAL),
+            in_arena,
+            declaring_class_ptr: declaring_ptr,
+            owner: Some(declaring_class),
+        })
+    }
+
+    fn resolve_static_field(
+        &self,
+        caller_class_ptr: usize,
+        cp_index: u16,
+    ) -> Option<ristretto_jit::fast::ResolvedStaticField> {
+        let (declaring_class, field) = self.resolve_accessible_field(caller_class_ptr, cp_index)?;
+        let flags = field.access_flags();
+        if !flags.contains(ristretto_classfile::FieldAccessFlags::STATIC)
+            || !matches!(declaring_class.is_initialized(), Ok(true))
+        {
+            return None;
+        }
+        let slot = declaring_class.field_storage_slot(&field).ok()?;
+        let storage = declaring_class.static_storage(slot).ok()?;
+        let cell_ptr = storage.raw_cell_ptr() as usize;
+        let declaring_ptr = Arc::as_ptr(&declaring_class) as usize;
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((storage, declaring_class));
+        Some(ristretto_jit::fast::ResolvedStaticField {
+            cell_ptr,
+            is_volatile: flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE),
+            is_final: flags.contains(ristretto_classfile::FieldAccessFlags::FINAL),
+            declaring_class_ptr: declaring_ptr,
+            owner: Some(owner),
+        })
+    }
+
+    fn resolve_alloc_size(&self, caller_class_ptr: usize, cp_index: u16) -> Option<u32> {
+        let caller_class = self.by_ptr.get(&caller_class_ptr)?;
+        let target_class_name = caller_class.constant_pool().try_get_class(cp_index).ok()?;
+        let target = self
+            .by_name
+            .get(target_class_name.to_str_lossy().as_ref())?;
+        if !target.is_linked()
+            || target.is_interface()
+            || target.is_array()
+            || target
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
+        {
+            return None;
+        }
+        let layout = target.instance_layout().ok()?;
+        if layout.reference_kind.is_some()
+            || (layout.instance_size as usize) > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE
+        {
+            return None;
+        }
+        Some(layout.instance_size)
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+impl VmInlineProvider<'_> {
+    fn resolve_accessible_field(
+        &self,
+        caller_class_ptr: usize,
+        cp_index: u16,
+    ) -> Option<(Arc<Class>, Arc<ristretto_classloader::Field>)> {
+        let caller_class = self.by_ptr.get(&caller_class_ptr)?;
+        let cp = caller_class.constant_pool();
+        let (class_index, nat_index) = cp.try_get_field_ref(cp_index).ok()?;
+        let target_class_name = cp.try_get_class(*class_index).ok()?;
+        let (name_idx, desc_idx) = cp.try_get_name_and_type(*nat_index).ok()?;
+        let name = cp.try_get_utf8(*name_idx).ok()?.to_str_lossy();
+        let descriptor = cp.try_get_utf8(*desc_idx).ok()?.to_str_lossy();
+        let field_type = ristretto_classfile::FieldType::parse(&descriptor).ok()?;
+        let referenced_class = self
+            .by_name
+            .get(target_class_name.to_str_lossy().as_ref())?;
+        if referenced_class.is_array() {
+            return None;
+        }
+        let same_pkg = caller_class.same_runtime_package(referenced_class).ok()?;
+        if !referenced_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::PUBLIC)
+            && !same_pkg
+        {
+            return None;
+        }
+        let caller_mod = caller_class.module_name().ok().flatten();
+        let target_mod = referenced_class.module_name().ok().flatten();
+        if caller_mod.is_some() && target_mod.is_some() && caller_mod != target_mod {
+            return None;
+        }
+        let (declaring_class, field) = referenced_class
+            .resolve_field(&name, Some(&field_type))
+            .ok()??;
+        if !declaring_class.is_linked() {
+            return None;
+        }
+        let flags = field.access_flags();
+        let accessible = Arc::ptr_eq(caller_class, &declaring_class)
+            || flags.contains(ristretto_classfile::FieldAccessFlags::PUBLIC)
+            || (!flags.contains(ristretto_classfile::FieldAccessFlags::PRIVATE)
+                && caller_class
+                    .same_runtime_package(&declaring_class)
+                    .unwrap_or(false));
+        if !accessible {
+            return None;
+        }
+        Some((declaring_class, field))
     }
 }
 

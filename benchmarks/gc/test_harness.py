@@ -130,6 +130,27 @@ class ProtocolTests(unittest.TestCase):
                                   Path("/run"), Path("/gc_compare"), Path("/gc_compare.wasm"))
             self.assertEqual(command[5], policy)
 
+    def test_all_openjdk_gc_implementations_select_exact_flags(self):
+        options = SimpleNamespace(jdk=Path("/jdk"), heap_mib=64, workers=2, cpus=[0, 2],
+                                  workload="allocation", seconds=2, warmup=1, rate=0, seed=42)
+        expected = {
+            "serial": ["-XX:+UseSerialGC"],
+            "parallel": ["-XX:+UseParallelGC"],
+            "g1": ["-XX:+UseG1GC"],
+            "zgc": ["-XX:+UseZGC"],
+            "shenandoah": ["-XX:+UseShenandoahGC"],
+            "shenandoah-gen": ["-XX:+UseShenandoahGC", "-XX:ShenandoahGCMode=generational"],
+        }
+        for runtime, flags in expected.items():
+            command = command_for(runtime, options, Path("/classes"),
+                                  Path("/run"), Path("/gc_compare"), Path("/gc_compare.wasm"))
+            self.assertEqual(command[1:1 + len(flags)], flags)
+            self.assertNotIn("-Xint", command)
+            interp = command_for(f"{runtime}-int", options, Path("/classes"),
+                                 Path("/run"), Path("/gc_compare"), Path("/gc_compare.wasm"))
+            self.assertEqual(interp[1:1 + len(flags)], flags)
+            self.assertIn("-Xint", interp)
+
     def test_jit_label_requires_explicit_vm_confirmation(self):
         validate_execution_mode("ristretto-candidate-jit", {"ristretto": {"jit_enabled": True}})
         validate_execution_mode("ristretto-candidate-jit-before", {"ristretto": {"jit_enabled": True}})

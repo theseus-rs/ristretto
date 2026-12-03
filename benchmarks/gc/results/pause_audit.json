@@ -1,0 +1,42 @@
+[
+  {
+    "workload": "allocation",
+    "measured_seconds": 5,
+    "collections_measured_min": 1544,
+    "collections_measured_max": 1544,
+    "collections_total": 2208,
+    "stw_events": 0,
+    "dropped_events": 0,
+    "instrumented_capture_complete": true
+  },
+  {
+    "workload": "roots",
+    "measured_seconds": 5,
+    "collections_measured_min": 1336,
+    "collections_measured_max": 1336,
+    "collections_total": 1859,
+    "stw_events": 0,
+    "dropped_events": 0,
+    "instrumented_capture_complete": true
+  },
+  {
+    "workload": "mixed",
+    "measured_seconds": 5,
+    "collections_measured_min": 4810,
+    "collections_measured_max": 4810,
+    "collections_total": 6704,
+    "stw_events": 0,
+    "dropped_events": 0,
+    "instrumented_capture_complete": true
+  },
+  {
+    "workload": "reference-array",
+    "measured_seconds": 5,
+    "collections_measured_min": 33589,
+    "collections_measured_max": 33589,
+    "collections_total": 47070,
+    "stw_events": 0,
+    "dropped_events": 0,
+    "instrumented_capture_complete": true
+  }
+]

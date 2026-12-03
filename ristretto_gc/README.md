@@ -11,6 +11,7 @@ A unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region gar
 Native hosts run concurrent background GC workers with asynchronous thread-local handshakes, 64 KiB Immix blocks, 256-byte line-hole recycling, TLAB bump-pointer allocation, and a coalescing Large Object Space (LOS). `wasm32-wasip2`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground execute the identical collector state machine cooperatively via `step()` without requiring OS threads or shared Wasm memory.
 
 - [Architecture & Invariants](ARCHITECTURE.md)
+- [Performance Benchmarks vs. All OpenJDK 25 GCs & WASM/WASI](../benchmarks/gc/PERFORMANCE.md)
 - [GC Benchmark Suite](../benchmarks/gc/README.md)
 
 ## Features

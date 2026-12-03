@@ -61,6 +61,16 @@ pub const FIRST_USABLE_LINE: usize = BLOCK_HEADER_SIZE / LINE_SIZE;
 const HEADER_LINES_MASK: u64 = (1_u64 << FIRST_USABLE_LINE) - 1;
 /// Usable payload bytes per 64 KiB block (`64_000` bytes, 97.66% utilization).
 pub const USABLE_BLOCK_BYTES: usize = BLOCK_SIZE - BLOCK_HEADER_SIZE;
+/// First card index covering usable object payload (`1536 / 512 == 3`).
+#[cfg(all(unix, not(miri)))]
+const FIRST_PAYLOAD_CARD: usize = BLOCK_HEADER_SIZE / CARD_SIZE;
+/// Top bit of `BlockHeader::dirty_payload_end` recording that a 1-block LOS span had
+/// 100% zero payload and 100% `CARD_CLEAN` cards at allocation time (enabling sound
+/// card-tracked selective re-zeroing for dead `GEN_YOUNG` reference arrays).
+#[cfg(all(unix, not(miri)))]
+const DIRTY_WAS_FULLY_ZEROED: u32 = 1 << 31;
+
+const _: () = assert!(BLOCK_HEADER_SIZE.is_multiple_of(CARD_SIZE));
 
 /// Maximum aligned object size (including 16-byte header) allocated inside Immix TLAB blocks.
 /// Larger objects allocate in Large Object Space (block spans or external LOS).
@@ -122,8 +132,11 @@ pub struct BlockHeader {
     pub sweep_cycle_id: AtomicU32,
     /// For Arena LOS head blocks: monotonic `cycle_id` when this LOS object was last marked.
     pub los_marked_cycle_id: AtomicU32,
-    /// For Arena LOS head blocks: monotonic `cycle_id` when this LOS span was allocated (G1-TAMS).
-    pub los_born_cycle_id: AtomicU32,
+    /// Post-`RootScan` G1-TAMS birth cycle ID (`0` if born before `RootScan` completed).
+    /// Blocks with `tams_cycle_id >= cur_cycle` are implicitly black and skipped by marking/SATB.
+    pub tams_cycle_id: AtomicU32,
+    /// High-water mark of non-zero payload bytes written past `BLOCK_HEADER_SIZE` (0 = guaranteed zeroed).
+    pub dirty_payload_end: AtomicU32,
     /// Total charged bytes allocated in this block (for fast O(1) sweep refund when empty).
     pub charged_bytes: AtomicUsize,
     /// Total object count allocated in this block (for statistics).
@@ -185,7 +198,8 @@ impl BlockHeader {
         self.has_drop_objects = AtomicBool::new(false);
         self.sweep_cycle_id = AtomicU32::new(0);
         self.los_marked_cycle_id = AtomicU32::new(0);
-        self.los_born_cycle_id = AtomicU32::new(0);
+        self.tams_cycle_id = AtomicU32::new(0);
+        self.dirty_payload_end = AtomicU32::new(0);
         self.charged_bytes = AtomicUsize::new(0);
         self.object_count = AtomicU32::new(0);
         self.cycle_live_objects = AtomicU32::new(0);
@@ -234,7 +248,7 @@ impl BlockHeader {
         self.object_count.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
         self.los_marked_cycle_id.store(0, Ordering::Relaxed);
-        self.los_born_cycle_id.store(0, Ordering::Relaxed);
+        self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.cycle_live_objects.store(0, Ordering::Relaxed);
         self.cycle_live_bytes.store(0, Ordering::Relaxed);
         self.prev_line_bitmap[0].store(HEADER_LINES_MASK, Ordering::Relaxed);
@@ -244,6 +258,7 @@ impl BlockHeader {
         for w in &self.curr_line_bitmap {
             w.store(0, Ordering::Relaxed);
         }
+        #[cfg(not(all(unix, not(miri))))]
         for card in &self.cards {
             card.store(CARD_CLEAN, Ordering::Relaxed);
         }
@@ -255,6 +270,41 @@ impl BlockHeader {
         self.clear_mark_bitmap();
         // SAFETY: `span_blocks` is only mutated when the collector owns the block exclusively.
         let _ = span_blocks;
+        self.state.store(state, Ordering::Release);
+    }
+
+    /// Fast scalar-only reset for an already-clean free block being assigned to an Immix TLAB.
+    /// Relies on the free-pool invariant that `obj_start_bitmap`, `mark_bitmap`, and line bitmaps
+    /// were already cleared when the block was reclaimed from Immix (and untouched by LOS reuse).
+    #[cfg(all(unix, not(miri)))]
+    #[inline]
+    pub fn reset_for_immix_alloc(&self) {
+        self.generation.store(GEN_YOUNG, Ordering::Relaxed);
+        self.age.store(0, Ordering::Relaxed);
+        self.has_drop_objects.store(false, Ordering::Relaxed);
+        self.charged_bytes.store(0, Ordering::Relaxed);
+        self.object_count.store(0, Ordering::Relaxed);
+        self.sweep_cycle_id.store(0, Ordering::Relaxed);
+        self.los_marked_cycle_id.store(0, Ordering::Relaxed);
+        self.tams_cycle_id.store(0, Ordering::Relaxed);
+        self.cycle_live_objects.store(0, Ordering::Relaxed);
+        self.cycle_live_bytes.store(0, Ordering::Relaxed);
+        self.prev_line_bitmap[0].store(HEADER_LINES_MASK, Ordering::Relaxed);
+        self.state.store(BLOCK_STATE_ALLOCATING, Ordering::Release);
+    }
+
+    /// Fast scalar-only reset for Arena LOS head blocks (never touches Immix bitmaps or inline cards).
+    #[cfg(all(unix, not(miri)))]
+    #[inline]
+    pub fn reset_for_los_reuse(&self, state: u8) {
+        self.generation.store(GEN_YOUNG, Ordering::Relaxed);
+        self.age.store(0, Ordering::Relaxed);
+        self.has_drop_objects.store(false, Ordering::Relaxed);
+        self.charged_bytes.store(0, Ordering::Relaxed);
+        self.object_count.store(0, Ordering::Relaxed);
+        self.sweep_cycle_id.store(0, Ordering::Relaxed);
+        self.los_marked_cycle_id.store(0, Ordering::Relaxed);
+        self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.state.store(state, Ordering::Release);
     }
 
@@ -300,7 +350,9 @@ impl BlockHeader {
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
         let bit = 1_u64 << (granule & 63);
-        if let Some(word) = self.obj_start_bitmap.get(word_idx) {
+        if let Some(word) = self.obj_start_bitmap.get(word_idx)
+            && (word.load(Ordering::Relaxed) & bit) == 0
+        {
             word.fetch_or(bit, Ordering::Release);
         }
     }
@@ -398,6 +450,7 @@ impl BlockHeader {
     #[inline]
     pub fn prepare_for_cycle(&self, cycle_id: u32) {
         self.clear_mark_bitmap();
+        self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.cycle_live_objects.store(0, Ordering::Relaxed);
         self.cycle_live_bytes.store(0, Ordering::Relaxed);
         for word in &self.curr_line_bitmap {
@@ -599,6 +652,7 @@ pub(crate) struct ExternalLosEntry {
     pub generation: u8,
     pub age: u8,
     pub born_cycle_id: u32,
+    pub tams_cycle_id: u32,
     pub marked_cycle_id: AtomicU32,
     pub dirty_card: AtomicBool,
 }
@@ -623,8 +677,11 @@ struct ContiguousState {
     card_table_bias: *mut u8,
     /// High-water mark of initialized block indices (`0..initialized_blocks`).
     initialized_blocks: usize,
-    /// Fast O(1) LIFO cache of single free blocks.
+    /// Fast O(1) LIFO cache of single free blocks (payload may contain stale non-zero bytes).
     free_singles: Vec<usize>,
+    /// Fast O(1) LIFO cache of single free blocks whose payload (`BLOCK_HEADER_SIZE..BLOCK_SIZE`)
+    /// is guaranteed 100% zeroed by concurrent GC pre-zeroing.
+    free_singles_zeroed: Vec<usize>,
     /// Coalesced free multi-block spans (`start_block -> span_len`).
     free_spans: BTreeMap<usize, usize>,
     /// Active single/small Immix blocks currently in use (full/recyclable/allocating).
@@ -864,6 +921,7 @@ impl Arena {
                 card_table_bias,
                 initialized_blocks: 0,
                 free_singles: Vec::new(),
+                free_singles_zeroed: Vec::new(),
                 free_spans,
                 active_blocks: Vec::new(),
                 active_los_spans: Vec::new(),
@@ -1139,11 +1197,23 @@ impl Arena {
         }
     }
 
-    /// Acquires a fresh empty 64 KiB Immix block for a TLAB (state = `BLOCK_STATE_ALLOCATING`).
+    /// Returns the number of currently active/committed 64 KiB arena blocks (Immix + LOS).
+    #[inline]
+    #[must_use]
+    pub fn committed_blocks(&self) -> usize {
+        self.committed_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Acquires a fresh empty 64 KiB Immix block for a TLAB (state = `BLOCK_STATE_ALLOCATING`),
+    /// stamping `tams_cycle_id` for sound post-`RootScan` G1-TAMS black allocation.
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if the arena has no free block available.
-    pub fn acquire_empty_block(&self) -> Result<*mut BlockHeader> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "contains both contiguous Unix and slab block acquisition paths"
+    )]
+    pub fn acquire_empty_block(&self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
         #[cfg(all(unix, not(miri)))]
         {
             let mut state = self
@@ -1151,6 +1221,8 @@ impl Arena {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let block_idx = if let Some(idx) = state.free_singles.pop() {
+                idx
+            } else if let Some(idx) = state.free_singles_zeroed.pop() {
                 idx
             } else {
                 let Some((&start, &len)) = state.free_spans.iter().next() else {
@@ -1195,17 +1267,36 @@ impl Arena {
                 self.initialized_blocks
                     .store(state.initialized_blocks, Ordering::Release);
             } else {
-                // SAFETY: previously initialized block owned exclusively by free pool.
+                // SAFETY: previously initialized block owned exclusively by free pool;
+                // bitmaps were already zeroed on Immix reclaim (or untouched by LOS reuse).
                 unsafe {
                     (&mut *ptr).span_blocks = 1;
-                    (&*ptr).reset_for_reuse(BLOCK_STATE_ALLOCATING, 1);
+                    (&*ptr).reset_for_immix_alloc();
                 }
             }
-            // Reset this block's cards in the dense card table to CLEAN.
+            // Immix TLAB allocations may write anywhere in `BLOCK_HEADER_SIZE..BLOCK_SIZE`.
+            // Stamp post-RootScan `tams_cycle_id` so objects allocated in this fresh block after
+            // RootScan completed are implicitly black for the active cycle.
+            // SAFETY: exclusive ownership of `ptr`.
+            unsafe {
+                (&*ptr)
+                    .tams_cycle_id
+                    .store(tams_cycle_id, Ordering::Release);
+                (&*ptr).dirty_payload_end.store(
+                    u32::try_from(USABLE_BLOCK_BYTES).unwrap_or(u32::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            // Reset this block's cards in the dense card table to CLEAN in one bulk memset.
             let first_card = block_idx * CARDS_PER_BLOCK;
-            for c in first_card..(first_card + CARDS_PER_BLOCK) {
-                if let Some(slot) = state.card_table.get(c) {
-                    slot.store(CARD_CLEAN, Ordering::Relaxed);
+            if first_card + CARDS_PER_BLOCK <= state.card_table.len() {
+                // SAFETY: exclusive ownership of free block's card slice under `&mut state`.
+                unsafe {
+                    std::ptr::write_bytes(
+                        state.card_table.as_mut_ptr().add(first_card).cast::<u8>(),
+                        CARD_CLEAN,
+                        CARDS_PER_BLOCK,
+                    );
                 }
             }
             state.active_blocks.push(block_idx);
@@ -1222,6 +1313,10 @@ impl Arena {
                 // SAFETY: block owned exclusively by free list.
                 unsafe {
                     block.as_ref().reset_for_reuse(BLOCK_STATE_ALLOCATING, 1);
+                    block
+                        .as_ref()
+                        .tams_cycle_id
+                        .store(tams_cycle_id, Ordering::Release);
                 }
                 state.active_blocks.insert(block.as_ptr() as usize, block);
                 self.committed_blocks.fetch_add(1, Ordering::Relaxed);
@@ -1235,6 +1330,9 @@ impl Arena {
             // SAFETY: freshly allocated zeroed block, exclusively owned here.
             unsafe {
                 (&mut *ptr.as_ptr()).init(u32::MAX, 1, BLOCK_STATE_ALLOCATING);
+                (&*ptr.as_ptr())
+                    .tams_cycle_id
+                    .store(tams_cycle_id, Ordering::Release);
             }
             state.all_blocks.push(ptr);
             state.active_blocks.insert(ptr.as_ptr() as usize, ptr);
@@ -1280,7 +1378,7 @@ impl Arena {
     /// contiguous `mmap` arena (zero syscalls!) whenever `align <= 16` and space permits,
     /// falling back to external `std::alloc` otherwise.
     ///
-    /// Returns `(header_ptr, is_external_los)`.
+    /// Returns `(header_ptr, is_external_los, already_zeroed)`.
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] on allocation failure.
@@ -1290,17 +1388,23 @@ impl Arena {
         align: usize,
         charged_bytes: usize,
         born_cycle_id: u32,
-    ) -> Result<(*mut ObjectHeader, bool)> {
+        tams_cycle_id: u32,
+    ) -> Result<(*mut ObjectHeader, bool, bool)> {
         #[cfg(all(unix, not(miri)))]
         if align <= HEADER_SIZE {
+            let aligned_obj = align_granule(total_size);
             let needed_bytes = BLOCK_HEADER_SIZE
-                .checked_add(align_granule(total_size))
+                .checked_add(aligned_obj)
                 .ok_or(Error::OutOfMemory)?;
             let span_blocks = needed_bytes.div_ceil(BLOCK_SIZE);
-            if let Some(header) =
-                self.try_alloc_arena_span(span_blocks, charged_bytes, born_cycle_id)
-            {
-                return Ok((header, false));
+            if let Some((header, already_zeroed)) = self.try_alloc_arena_span(
+                span_blocks,
+                aligned_obj,
+                charged_bytes,
+                born_cycle_id,
+                tams_cycle_id,
+            ) {
+                return Ok((header, false, already_zeroed));
             }
         }
         // External LOS path (Wasm32, Miri, over-aligned Rust types, or huge fallback).
@@ -1329,6 +1433,7 @@ impl Arena {
             generation: GEN_YOUNG,
             age: 0,
             born_cycle_id,
+            tams_cycle_id,
             marked_cycle_id: AtomicU32::new(0),
             dirty_card: AtomicBool::new(false),
         };
@@ -1336,7 +1441,7 @@ impl Arena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(entry);
-        Ok((header, true))
+        Ok((header, true, true))
     }
 
     #[cfg(all(unix, not(miri)))]
@@ -1347,14 +1452,22 @@ impl Arena {
     fn try_alloc_arena_span(
         &self,
         span_blocks: usize,
+        aligned_obj_bytes: usize,
         charged_bytes: usize,
         born_cycle_id: u32,
-    ) -> Option<*mut ObjectHeader> {
+        tams_cycle_id: u32,
+    ) -> Option<(*mut ObjectHeader, bool)> {
         let mut state = self
             .contiguous
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut already_zeroed = false;
         let start = if span_blocks == 1
+            && let Some(idx) = state.free_singles_zeroed.pop()
+        {
+            already_zeroed = true;
+            idx
+        } else if span_blocks == 1
             && let Some(idx) = state.free_singles.pop()
         {
             idx
@@ -1367,9 +1480,13 @@ impl Arena {
             let (s, len) = if let Some(pair) = found {
                 pair
             } else {
-                // Coalesce cached single blocks back into free_spans and retry once!
+                // Coalesce cached single blocks (both dirty and zeroed) back into free_spans and retry!
                 let singles = std::mem::take(&mut state.free_singles);
                 for idx in singles {
+                    coalesce_free_span(&mut state.free_spans, idx, 1);
+                }
+                let zeroed = std::mem::take(&mut state.free_singles_zeroed);
+                for idx in zeroed {
                     coalesce_free_span(&mut state.free_spans, idx, 1);
                 }
                 state
@@ -1380,6 +1497,10 @@ impl Arena {
             state.free_spans.remove(&s);
             if len > span_blocks {
                 state.free_spans.insert(s + span_blocks, len - span_blocks);
+            }
+            if span_blocks == 1 && s >= state.initialized_blocks {
+                // Brand-new kernel-zeroed mmap page!
+                already_zeroed = true;
             }
             s
         };
@@ -1428,16 +1549,31 @@ impl Arena {
                 .add(start * BLOCK_SIZE)
                 .cast::<BlockHeader>()
         };
+        let dirty_end =
+            u32::try_from(aligned_obj_bytes.min(USABLE_BLOCK_BYTES)).unwrap_or(u32::MAX);
         // SAFETY: exclusive ownership of span under mutex.
         unsafe {
             (&mut *head_ptr).span_blocks = u32::try_from(span_blocks).unwrap_or(u32::MAX);
-            (&*head_ptr).reset_for_reuse(
-                BLOCK_STATE_LARGE,
-                u32::try_from(span_blocks).unwrap_or(u32::MAX),
-            );
+            (&*head_ptr).reset_for_los_reuse(BLOCK_STATE_LARGE);
+            // Store `born_cycle_id` in `sweep_cycle_id` (unused by LOS) for O(1) liveness queries,
+            // and post-RootScan `tams_cycle_id` for sound G1-TAMS mark/SATB skipping.
             (&*head_ptr)
-                .los_born_cycle_id
+                .sweep_cycle_id
                 .store(born_cycle_id, Ordering::Release);
+            (&*head_ptr)
+                .tams_cycle_id
+                .store(tams_cycle_id, Ordering::Release);
+            if already_zeroed && span_blocks == 1 {
+                (&*head_ptr)
+                    .dirty_payload_end
+                    .store(dirty_end | DIRTY_WAS_FULLY_ZEROED, Ordering::Relaxed);
+            } else {
+                let prev_dirty = (&*head_ptr).dirty_payload_end.load(Ordering::Relaxed)
+                    & !DIRTY_WAS_FULLY_ZEROED;
+                (&*head_ptr)
+                    .dirty_payload_end
+                    .store(prev_dirty.max(dirty_end), Ordering::Relaxed);
+            }
             (&*head_ptr)
                 .charged_bytes
                 .store(charged_bytes, Ordering::Relaxed);
@@ -1464,12 +1600,19 @@ impl Arena {
                     .store(BLOCK_STATE_LARGE_CONT, Ordering::Release);
             }
         }
-        // Reset card table entries for the entire span.
-        let first_card = start * CARDS_PER_BLOCK;
-        let last_card = end * CARDS_PER_BLOCK;
-        for c in first_card..last_card {
-            if let Some(slot) = state.card_table.get(c) {
-                slot.store(CARD_CLEAN, Ordering::Relaxed);
+        // Blocks from `free_singles_zeroed` and fresh mmap pages already have all cards `CARD_CLEAN`.
+        if !(already_zeroed && span_blocks == 1) {
+            let first_card = start * CARDS_PER_BLOCK;
+            let card_count = span_blocks * CARDS_PER_BLOCK;
+            if first_card + card_count <= state.card_table.len() {
+                // SAFETY: exclusive ownership of free span's card slice under `&mut state`.
+                unsafe {
+                    std::ptr::write_bytes(
+                        state.card_table.as_mut_ptr().add(first_card).cast::<u8>(),
+                        CARD_CLEAN,
+                        card_count,
+                    );
+                }
             }
         }
         state.active_los_spans.push(ArenaLosSpan {
@@ -1480,9 +1623,11 @@ impl Arena {
         });
         self.committed_blocks
             .fetch_add(span_blocks, Ordering::Relaxed);
-        // Zero the payload header region? Caller immediately writes ObjectHeader and payload!
         // SAFETY: `head_ptr` + `BLOCK_HEADER_SIZE` is 16-byte aligned and inside our span.
-        Some(BlockHeader::payload_start(head_ptr).cast::<ObjectHeader>())
+        Some((
+            BlockHeader::payload_start(head_ptr).cast::<ObjectHeader>(),
+            already_zeroed,
+        ))
     }
 
     /// Snapshots all currently active Immix blocks for sweeping or card-scanning.
@@ -1519,6 +1664,27 @@ impl Arena {
         }
     }
 
+    #[cfg(all(unix, not(miri)))]
+    #[inline]
+    fn max_cached_singles(&self) -> usize {
+        if self.max_heap_bytes == usize::MAX {
+            512
+        } else {
+            (self.max_heap_bytes / BLOCK_SIZE).clamp(64, 4096)
+        }
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[inline]
+    fn should_decommit_excess(&self, initialized_blocks: usize) -> bool {
+        let keep_bytes = if self.max_heap_bytes == usize::MAX {
+            64 * 1024 * 1024
+        } else {
+            self.max_heap_bytes.saturating_mul(2).min(192 * 1024 * 1024)
+        };
+        initialized_blocks.saturating_mul(BLOCK_SIZE) > keep_bytes
+    }
+
     /// Returns a free Immix block back to the arena's free pool and removes it from `active_blocks`.
     pub(crate) fn reclaim_empty_blocks(&self, freed: &[*mut BlockHeader], decommit_excess: bool) {
         if freed.is_empty() {
@@ -1547,19 +1713,17 @@ impl Arena {
                 .retain(|idx| remove_set.binary_search(idx).is_err());
 
             // Keep a hot LIFO cache of single blocks for zero-syscall reuse; coalesce excess!
-            let max_cached_singles: usize = 64;
+            let max_cached_singles = self.max_cached_singles();
+            let do_decommit =
+                decommit_excess && self.should_decommit_excess(state.initialized_blocks);
             for idx in freed_indices {
-                if state.free_singles.len() < max_cached_singles && !decommit_excess {
+                if state.free_singles.len() < max_cached_singles && !do_decommit {
                     state.free_singles.push(idx);
                 } else {
-                    if decommit_excess {
+                    if do_decommit {
                         // SAFETY: block is free; advise OS to drop physical pages to lower RSS.
                         unsafe {
                             let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                            // Keep header page valid or re-init on reuse? MADV_DONTNEED zeroes
-                            // pages on Linux so next reuse re-initializes `BlockHeader::init`!
-                            // Only decommit payload pages after `BlockHeader` (offset 4096..65536)
-                            // so `BlockHeader` remains intact without losing `drop_list` pointer!
                             if BLOCK_SIZE > 4096 {
                                 libc::madvise(
                                     ptr.add(4096).cast(),
@@ -1619,68 +1783,325 @@ impl Arena {
             .collect()
     }
 
-    /// Reclaims dead arena LOS spans back to the coalescing free-span pool (zero syscalls!).
+    /// Reclaims a single dead arena LOS span inside an already-locked `ContiguousState`.
     #[cfg(all(unix, not(miri)))]
-    pub(crate) fn reclaim_arena_los_spans(&self, dead: &[ArenaLosSpan], decommit: bool) {
-        if dead.is_empty() {
-            return;
+    fn reclaim_one_los_span_locked(
+        &self,
+        state: &mut ContiguousState,
+        span: ArenaLosSpan,
+        max_cached_singles: usize,
+        do_decommit: bool,
+    ) {
+        self.clear_span_cards(span.start_block, span.span_blocks);
+        // SAFETY: span is dead and owned exclusively by sweep.
+        let head = unsafe {
+            state
+                .base
+                .as_ptr()
+                .add(span.start_block * BLOCK_SIZE)
+                .cast::<BlockHeader>()
+        };
+        // SAFETY: exclusively owned dead block header (never touched Immix bitmaps).
+        unsafe { (&*head).reset_for_los_reuse(BLOCK_STATE_FREE) };
+        for idx in (span.start_block + 1)..(span.start_block + span.span_blocks) {
+            // SAFETY: continuation block within arena; payload overwrote header bytes, so re-init.
+            let cont = unsafe {
+                state
+                    .base
+                    .as_ptr()
+                    .add(idx * BLOCK_SIZE)
+                    .cast::<BlockHeader>()
+            };
+            // SAFETY: exclusively owned dead continuation block with no active DropList.
+            // Mark payload dirty because the dead multi-block LOS payload overwrote it.
+            unsafe {
+                (&mut *cont).init(u32::try_from(idx).unwrap_or(u32::MAX), 1, BLOCK_STATE_FREE);
+                (&*cont).dirty_payload_end.store(
+                    u32::try_from(USABLE_BLOCK_BYTES).unwrap_or(u32::MAX),
+                    Ordering::Relaxed,
+                );
+            }
         }
+        if do_decommit && span.span_blocks >= 4 {
+            for idx in span.start_block..(span.start_block + span.span_blocks) {
+                // SAFETY: within arena mapping.
+                unsafe {
+                    let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
+                    libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
+                }
+            }
+        }
+        if span.span_blocks == 1 && state.free_singles.len() < max_cached_singles && !do_decommit {
+            state.free_singles.push(span.start_block);
+        } else {
+            coalesce_free_span(&mut state.free_spans, span.start_block, span.span_blocks);
+        }
+    }
+
+    /// Zeroes a reclaimed 1-block LOS span outside `arena.contiguous` lock and resets all 128
+    /// cards in `card_table` to `CARD_CLEAN` so `free_singles_zeroed` preserves both invariants.
+    #[cfg(all(unix, not(miri)))]
+    unsafe fn prezero_reclaimed_los_block(
+        &self,
+        block_idx: usize,
+        blk: *mut BlockHeader,
+        dirty_len: usize,
+        selective: bool,
+    ) {
+        const CLEAN_WORD: u64 = u64::from_ne_bytes([CARD_CLEAN; 8]);
+        let first_card = block_idx * CARDS_PER_BLOCK;
+        let has_cards = first_card + CARDS_PER_BLOCK <= self.card_table_len;
+        if selective && has_cards {
+            // Always zero the 16-byte `ObjectHeader` (written without dirtying a card).
+            // SAFETY: caller exclusively owns `blk`.
+            unsafe {
+                std::ptr::write_bytes(BlockHeader::payload_start(blk), 0, HEADER_SIZE);
+            }
+            for c in 0..FIRST_PAYLOAD_CARD {
+                // SAFETY: `first_card + c < self.card_table_len`.
+                let slot = unsafe { &*self.card_table_ptr.add(first_card + c) };
+                if slot.load(Ordering::Relaxed) != CARD_CLEAN {
+                    slot.store(CARD_CLEAN, Ordering::Relaxed);
+                }
+            }
+            let blk_u8 = blk.cast::<u8>();
+            let mut c = 0_usize;
+            while c + 8 <= CARDS_PER_BLOCK {
+                // SAFETY: `first_card + c + 8 <= self.card_table_len`.
+                let word = unsafe {
+                    u64::from_ne_bytes([
+                        (&*self.card_table_ptr.add(first_card + c)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 1)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 2)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 3)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 4)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 5)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 6)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(first_card + c + 7)).load(Ordering::Relaxed),
+                    ])
+                };
+                if word != CLEAN_WORD {
+                    self.zero_dirty_card_group(blk_u8, first_card, c);
+                }
+                c += 8;
+            }
+        } else {
+            if dirty_len > 0 {
+                // SAFETY: caller exclusively owns `blk`.
+                unsafe {
+                    std::ptr::write_bytes(BlockHeader::payload_start(blk), 0, dirty_len);
+                }
+            }
+            if has_cards {
+                for c in 0..CARDS_PER_BLOCK {
+                    // SAFETY: `first_card + c < self.card_table_len`.
+                    let slot = unsafe { &*self.card_table_ptr.add(first_card + c) };
+                    if slot.load(Ordering::Relaxed) != CARD_CLEAN {
+                        slot.store(CARD_CLEAN, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        // SAFETY: caller exclusively owns `blk`.
+        unsafe {
+            (&*blk).dirty_payload_end.store(0, Ordering::Release);
+        }
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[inline]
+    fn zero_dirty_card_group(&self, blk_u8: *mut u8, first_card: usize, base_card: usize) {
+        for off in 0..8 {
+            let card_in_blk = base_card + off;
+            if card_in_blk < FIRST_PAYLOAD_CARD {
+                continue;
+            }
+            // SAFETY: `first_card + card_in_blk < self.card_table_len`.
+            let slot = unsafe { &*self.card_table_ptr.add(first_card + card_in_blk) };
+            if slot.load(Ordering::Relaxed) != CARD_CLEAN {
+                // SAFETY: `card_in_blk` lies in `FIRST_PAYLOAD_CARD..CARDS_PER_BLOCK`.
+                unsafe {
+                    std::ptr::write_bytes(blk_u8.add(card_in_blk * CARD_SIZE), 0, CARD_SIZE);
+                }
+                slot.store(CARD_CLEAN, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Single-pass O(N) in-place sweep of Arena LOS spans (Native Unix).
+    ///
+    /// Dead spans whose objects have neither `Drop` nor handle registration (100% of Java arrays!)
+    /// are reclaimed immediately into `free_singles` / `free_spans` with zero allocations or sorts.
+    /// Any dead spans requiring `destroy_dead_header` are returned so the caller destroys them
+    /// outside the arena lock and passes them to [`Self::reclaim_deferred_los_spans`].
+    #[cfg(all(unix, not(miri)))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-place LOS sweep with lock-free concurrent pre-zeroing kept together"
+    )]
+    pub(crate) fn sweep_arena_los_spans(
+        &self,
+        is_full: bool,
+        cur_cycle: u32,
+        promotion_age: usize,
+        types: &crate::header::TypeTable,
+    ) -> (usize, usize, usize, Vec<(ArenaLosSpan, *mut ObjectHeader)>) {
         let mut state = self
             .contiguous
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut dead_starts: Vec<usize> = dead.iter().map(|s| s.start_block).collect();
-        dead_starts.sort_unstable();
-        state
-            .active_los_spans
-            .retain(|s| dead_starts.binary_search(&s.start_block).is_err());
+        let max_cached_singles = self.max_cached_singles();
+        let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
 
-        let mut total_blocks = 0_usize;
-        for span in dead {
-            total_blocks += span.span_blocks;
-            // SAFETY: span is dead and owned exclusively by sweep.
-            let head = unsafe {
+        let mut swept_objs = 0_usize;
+        let mut swept_bytes = 0_usize;
+        let mut promoted = 0_usize;
+        let mut reclaimed_blocks = 0_usize;
+        let mut deferred_destroy: Vec<(ArenaLosSpan, *mut ObjectHeader)> = Vec::new();
+        let mut to_prezero: Vec<(usize, *mut BlockHeader, usize, bool)> = Vec::new();
+
+        let mut idx = 0_usize;
+        while idx < state.active_los_spans.len() {
+            let Some(&span) = state.active_los_spans.get(idx) else {
+                break;
+            };
+            if span.born_cycle_id >= cur_cycle {
+                idx += 1;
+                continue;
+            }
+            // SAFETY: `span.start_block < state.num_blocks`.
+            let blk = unsafe {
                 state
                     .base
                     .as_ptr()
                     .add(span.start_block * BLOCK_SIZE)
                     .cast::<BlockHeader>()
             };
-            // SAFETY: exclusively owned dead block header.
-            unsafe { (&*head).reset_for_reuse(BLOCK_STATE_FREE, 1) };
-            for idx in (span.start_block + 1)..(span.start_block + span.span_blocks) {
-                // SAFETY: continuation block within arena. Its header bytes were overwritten
-                // by LOS payload data, so re-initialize the entire `BlockHeader` cleanly
-                // (resetting `drop_list = null`, `block_index`, `span_blocks`, and bitmaps).
-                let cont = unsafe {
-                    state
-                        .base
-                        .as_ptr()
-                        .add(idx * BLOCK_SIZE)
-                        .cast::<BlockHeader>()
-                };
-                // SAFETY: exclusively owned dead continuation block with no active DropList.
-                unsafe {
-                    (&mut *cont).init(u32::try_from(idx).unwrap_or(u32::MAX), 1, BLOCK_STATE_FREE);
-                }
+            // SAFETY: `blk` is the live head block of `span`.
+            let blk_ref = unsafe { &*blk };
+            let generation = blk_ref.generation.load(Ordering::Acquire);
+            if !is_full && generation == GEN_OLD {
+                idx += 1;
+                continue;
             }
-            self.clear_span_cards(span.start_block, span.span_blocks);
-            if decommit && span.span_blocks >= 4 {
-                // Advise OS to drop payload pages for large (>= 256 KiB) reclaimed arrays.
-                // Preserve page 0 of every block so BlockHeader metadata remains valid.
-                for idx in span.start_block..(span.start_block + span.span_blocks) {
-                    // SAFETY: within arena mapping.
-                    unsafe {
-                        let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                        libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
+            let marked = blk_ref.los_marked_cycle_id.load(Ordering::Acquire) == cur_cycle;
+            if marked {
+                if generation == GEN_YOUNG {
+                    let next_age = blk_ref
+                        .age
+                        .fetch_add(1, Ordering::Relaxed)
+                        .saturating_add(1);
+                    if usize::from(next_age) >= promotion_age {
+                        let obj_hdr = BlockHeader::payload_start(blk).cast::<ObjectHeader>();
+                        // SAFETY: `obj_hdr` is live.
+                        unsafe {
+                            (&*obj_hdr).set_old();
+                            self.mark_span_cards_dirty(blk, span.span_blocks);
+                        }
+                        blk_ref.generation.store(GEN_OLD, Ordering::Release);
+                        promoted += 1;
                     }
                 }
-            }
-            if span.span_blocks == 1 && state.free_singles.len() < 64 && !decommit {
-                state.free_singles.push(span.start_block);
+                idx += 1;
             } else {
-                coalesce_free_span(&mut state.free_spans, span.start_block, span.span_blocks);
+                let removed = state.active_los_spans.swap_remove(idx);
+                let obj_hdr = BlockHeader::payload_start(blk).cast::<ObjectHeader>();
+                swept_objs += 1;
+                swept_bytes = swept_bytes.saturating_add(removed.charged_bytes);
+                // SAFETY: `obj_hdr` is unreachable and exclusively owned by sweep.
+                let (needs_destroy, is_ref_array) = unsafe {
+                    let h = &*obj_hdr;
+                    let destroy = h.has_drop() || h.has_handle_registration();
+                    let ref_arr = !destroy
+                        && !h.is_rust_gc()
+                        && types.get(h.type_id).is_some_and(|d| {
+                            matches!(d.kind, crate::header::FlatObjectKind::ReferenceArray)
+                        });
+                    (destroy, ref_arr)
+                };
+                if needs_destroy {
+                    deferred_destroy.push((removed, obj_hdr));
+                } else if removed.span_blocks == 1
+                    && !do_decommit
+                    && state.free_singles_zeroed.len() + to_prezero.len() < max_cached_singles
+                {
+                    let raw_dirty = blk_ref.dirty_payload_end.load(Ordering::Relaxed);
+                    let was_fully_zeroed = (raw_dirty & DIRTY_WAS_FULLY_ZEROED) != 0;
+                    let dirty_len =
+                        ((raw_dirty & !DIRTY_WAS_FULLY_ZEROED) as usize).min(USABLE_BLOCK_BYTES);
+                    let selective = generation == GEN_YOUNG && was_fully_zeroed && is_ref_array;
+                    blk_ref.reset_for_los_reuse(BLOCK_STATE_FREE);
+                    to_prezero.push((removed.start_block, blk, dirty_len, selective));
+                } else {
+                    reclaimed_blocks += removed.span_blocks;
+                    self.reclaim_one_los_span_locked(
+                        &mut state,
+                        removed,
+                        max_cached_singles,
+                        do_decommit,
+                    );
+                }
             }
+        }
+        drop(state);
+
+        if reclaimed_blocks > 0 {
+            self.committed_blocks
+                .fetch_sub(reclaimed_blocks, Ordering::Relaxed);
+        }
+
+        // Concurrent pre-zeroing in 32-block L3-hot chunks OUTSIDE `arena.contiguous` lock!
+        // Dead `GEN_YOUNG` 1-block reference arrays that started fully zeroed + clean-carded
+        // use card-tracked selective re-zeroing (every non-null store dirtied its 512B card,
+        // and `GEN_YOUNG` cards are never cleared during the object's lifetime).
+        if !to_prezero.is_empty() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            for chunk in to_prezero.chunks(32) {
+                for &(block_idx, blk, dirty_len, selective) in chunk {
+                    // SAFETY: `blk` was removed from `active_los_spans` and is exclusively owned.
+                    unsafe {
+                        self.prezero_reclaimed_los_block(block_idx, blk, dirty_len, selective);
+                    }
+                }
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for &(block_idx, _, _, _) in chunk {
+                    if state.free_singles_zeroed.len() < max_cached_singles {
+                        state.free_singles_zeroed.push(block_idx);
+                    } else {
+                        coalesce_free_span(&mut state.free_spans, block_idx, 1);
+                    }
+                }
+                drop(state);
+                self.committed_blocks
+                    .fetch_sub(chunk.len(), Ordering::Relaxed);
+            }
+        }
+        (swept_objs, swept_bytes, promoted, deferred_destroy)
+    }
+
+    /// Reclaims deferred dead arena LOS spans after their headers were destroyed outside the lock.
+    #[cfg(all(unix, not(miri)))]
+    pub(crate) fn reclaim_deferred_los_spans(
+        &self,
+        deferred: &[(ArenaLosSpan, *mut ObjectHeader)],
+        is_full: bool,
+    ) {
+        if deferred.is_empty() {
+            return;
+        }
+        let mut state = self
+            .contiguous
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_cached_singles = self.max_cached_singles();
+        let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
+        let mut total_blocks = 0_usize;
+        for &(span, _) in deferred {
+            total_blocks += span.span_blocks;
+            self.reclaim_one_los_span_locked(&mut state, span, max_cached_singles, do_decommit);
         }
         self.committed_blocks
             .fetch_sub(total_blocks, Ordering::Relaxed);
@@ -1703,12 +2124,43 @@ impl Arena {
     ) {
         #[cfg(all(unix, not(miri)))]
         {
+            const CLEAN_WORD: u64 = u64::from_ne_bytes([CARD_CLEAN; 8]);
             // SAFETY: `block` is a valid block inside the contiguous arena.
             let start_block = unsafe { (&*block).block_index as usize };
             let first_card = start_block * CARDS_PER_BLOCK;
             let count = span_blocks * CARDS_PER_BLOCK;
             let end_card = (first_card + count).min(self.card_table_len);
-            for c in first_card..end_card {
+            let mut c = first_card;
+            while c + 8 <= end_card {
+                // SAFETY: `c + 8 <= end_card <= self.card_table_len`.
+                let word = unsafe {
+                    u64::from_ne_bytes([
+                        (&*self.card_table_ptr.add(c)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 1)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 2)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 3)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 4)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 5)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 6)).load(Ordering::Relaxed),
+                        (&*self.card_table_ptr.add(c + 7)).load(Ordering::Relaxed),
+                    ])
+                };
+                if word != CLEAN_WORD {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    for off in 0..8 {
+                        // SAFETY: `c + off < end_card <= self.card_table_len`.
+                        let slot = unsafe { &*self.card_table_ptr.add(c + off) };
+                        if slot.load(Ordering::Relaxed) == CARD_DIRTY {
+                            slot.store(CARD_CLEAN, Ordering::Release);
+                            if visitor((c + off) - first_card) {
+                                slot.store(CARD_DIRTY, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                c += 8;
+            }
+            while c < end_card {
                 // SAFETY: `c < self.card_table_len`.
                 let slot = unsafe { &*self.card_table_ptr.add(c) };
                 if slot.load(Ordering::Acquire) == CARD_DIRTY {
@@ -1717,6 +2169,7 @@ impl Arena {
                         slot.store(CARD_DIRTY, Ordering::Release);
                     }
                 }
+                c += 1;
             }
         }
         #[cfg(not(all(unix, not(miri))))]
@@ -1735,7 +2188,8 @@ impl Arena {
         }
     }
 
-    /// Atomically marks an external LOS entry with `cycle_id`, returning `true` if newly marked.
+    /// Atomically marks an external LOS entry with `cycle_id`, returning `true` if newly marked
+    /// (and `false` for G1-TAMS newborn entries born during or after `cycle_id`).
     pub(crate) fn try_mark_external_los(&self, header: *mut ObjectHeader, cycle_id: u32) -> bool {
         let los = self
             .external_los
@@ -1743,6 +2197,9 @@ impl Arena {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in los.iter() {
             if entry.header == header {
+                if entry.tams_cycle_id >= cycle_id {
+                    return false;
+                }
                 return entry.marked_cycle_id.swap(cycle_id, Ordering::AcqRel) != cycle_id;
             }
         }

@@ -66,6 +66,7 @@ pub(crate) const fn flat_heap_abi() -> FlatHeapAbi {
         max_immix_object_size: ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE as u32,
         card_shift: ristretto_gc::arena::CARD_SHIFT as u32,
         card_dirty: ristretto_gc::arena::CARD_DIRTY,
+        arena_always_contiguous: cfg!(all(unix, not(miri))),
         type_id_boolean_array: TYPE_ID_BOOLEAN_ARRAY,
         type_id_byte_array: TYPE_ID_BYTE_ARRAY,
         type_id_char_array: TYPE_ID_CHAR_ARRAY,
@@ -683,6 +684,21 @@ extern "C" fn jit_fast_newarray_slow(
                     return 0;
                 }
             };
+            if let Some(los_res) = vm_ctx
+                .gc_ctx
+                .jit_try_alloc_los_flat(total_size, type_id, aux, 0)
+            {
+                return match los_res {
+                    Ok((href, mw)) => {
+                        jit_ctx.alloc_mark_word = mw;
+                        href.0 as usize as i64
+                    }
+                    Err(err) => {
+                        record_error(jit_ctx, vm_ctx, bci, err.into());
+                        0
+                    }
+                };
+            }
             match vm_ctx.gc_ctx.jit_alloc_flat_slow(
                 jit_ctx.tlab_cursor,
                 jit_ctx.tlab_span_start,
@@ -710,6 +726,10 @@ extern "C" fn jit_fast_newarray_slow(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "FFI slow path handles IC resolution, bounds check, LOS allocation, and TLAB refill inline"
+)]
 extern "C" fn jit_fast_anewarray_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -784,6 +804,21 @@ extern "C" fn jit_fast_anewarray_slow(
                         return 0;
                     }
                 };
+            if let Some(los_res) = vm_ctx
+                .gc_ctx
+                .jit_try_alloc_los_flat(total_size, type_id, aux, 0)
+            {
+                return match los_res {
+                    Ok((href, mw)) => {
+                        jit_ctx.alloc_mark_word = mw;
+                        href.0 as usize as i64
+                    }
+                    Err(err) => {
+                        record_error(jit_ctx, vm_ctx, bci, err.into());
+                        0
+                    }
+                };
+            }
             match vm_ctx.gc_ctx.jit_alloc_flat_slow(
                 jit_ctx.tlab_cursor,
                 jit_ctx.tlab_span_start,
