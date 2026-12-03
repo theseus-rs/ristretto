@@ -618,8 +618,11 @@ async fn get_class_module(
         return Ok(module);
     }
 
-    // For classes loaded by built-in loaders or a loader that owns the package's named module,
-    // assign the registered named module instead of the loader's unnamed module.
+    // For classes whose defining loader owns the package's named module (e.g., --module-path
+    // modules owned by the application class loader, or dynamically defined ModuleLayer modules),
+    // assign that named module instead of the loader's unnamed module. Never assign a module owned
+    // by a different non-null ClassLoader (e.g., a dynamic layer's custom loader) to a class
+    // loaded from the classpath by a built-in loader.
     let package = ClassLoader::package_from_class_name(class.name());
     if let Some(module) = vm.module_system().get_module_for_package(package) {
         let same_loader = module.as_object_ref().is_ok_and(|m| {
@@ -629,17 +632,20 @@ async fn get_class_module(
                     if owner.ptr_eq(loader)
             )
         });
-        let builtin_loader = class.class_loader()?.is_some_and(|loader| {
-            matches!(
-                loader.loader_type(),
-                Some(
-                    ClassLoaderType::Bootstrap
-                        | ClassLoaderType::Platform
-                        | ClassLoaderType::System
+        let boot_module_on_builtin_loader = module
+            .as_object_ref()
+            .is_ok_and(|m| matches!(m.value("loader"), Ok(Value::Object(None))))
+            && class.class_loader()?.is_some_and(|loader| {
+                matches!(
+                    loader.loader_type(),
+                    Some(
+                        ClassLoaderType::Bootstrap
+                            | ClassLoaderType::Platform
+                            | ClassLoaderType::System
+                    )
                 )
-            )
-        });
-        if same_loader || builtin_loader {
+            });
+        if same_loader || boot_module_on_builtin_loader {
             return Ok(module);
         }
     }
