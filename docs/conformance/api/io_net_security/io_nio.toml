@@ -1,0 +1,56 @@
+# Java SE 8-25 java.io, java.nio, Serialization, Charset & Zip/Jar conformance catalog (api/io_net_security/io_nio).
+version = 2
+suite = "api/io_net_security/io_nio"
+id_prefix = "API.IONIO."
+inventory = true
+
+[spec]
+io = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/package-summary.html"
+nio = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/package-summary.html"
+zip = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/zip/package-summary.html"
+
+[[case]]
+id = "API.IONIO.STREAMS_READERS_WRITERS"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Buffered, Data, Pushback, Sequence, and Piped streams plus Readers/Writers and StreamTokenizer preserve exact byte/char semantics."
+
+[[case]]
+id = "API.IONIO.SERIALIZATION_PROTOCOL"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ObjectInputStream/ObjectOutputStream honor custom writeObject/readObject, writeReplace/readResolve, Externalizable, NotSerializableException, and InvalidClassException."
+
+[[case]]
+id = "API.IONIO.CHARSET_CODING"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CharsetEncoder and CharsetDecoder handle UTF-8, UTF-16BE/LE, ISO-8859-1, US-ASCII, and REPORT/IGNORE/REPLACE CodingErrorActions."
+
+[[case]]
+id = "API.IONIO.FILES_PATHS_WALK"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Path normalize/resolve/relativize and Files temp dirs, walk, copy, move, readAllLines, and BasicFileAttributes work accurately."
+
+[[case]]
+id = "API.IONIO.SELECTOR_CHANNELS"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Non-blocking ServerSocketChannel/SocketChannel with Selector and Pipe channels transfer scattering/gathering buffers accurately."
+
+[[case]]
+id = "API.IONIO.ZIP_JAR_GZIP"
+spec = ["zip"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "GZIP, raw Deflater/Inflater, JarOutputStream/JarInputStream with Manifest, Adler32, and CRC32 round-trip losslessly."

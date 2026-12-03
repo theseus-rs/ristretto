@@ -80,3 +80,31 @@ spec = ["cb"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "ConstantBootstraps resolves nullConstant, primitiveClass, enumConstant, getStaticFinal, and invoke."
+
+[[case]]
+id = "API.INVOKE.HIDDEN_CLASSES"
+spec = ["mhs"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Lookup.defineHiddenClass creates NESTMATE/STRONG hidden classes with private nestmate access, isHidden() == true, and invisibility to Class.forName."
+
+[[case]]
+id = "API.INVOKE.SWITCH_POINT_AND_CALLSITES"
+spec = ["mhs", "cs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "SwitchPoint guardWithTest/invalidateAll, MutableCallSite.syncAll, VolatileCallSite, and ConstantCallSite work accurately."
+
+[[case]]
+id = "API.INVOKE.LAMBDA_AND_CONCAT_FACTORIES"
+spec = ["mhs", "mh"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "LambdaMetafactory, StringConcatFactory, and MethodHandles.tryFinally/countedLoop execute accurately."
+
+[[case]]
+id = "API.INVOKE.OBJECT_METHODS_BOOTSTRAP"
+spec = ["mhs", "cb"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "ObjectMethods.bootstrap synthesizes equals, hashCode, and toString method handles matching record semantics."

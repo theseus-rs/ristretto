@@ -1,0 +1,71 @@
+# Java SE 8-25 java.lang Wrappers, Strings, Math, Throwable & System conformance catalog (api/lang/object_wrappers).
+version = 2
+suite = "api/lang/object_wrappers"
+id_prefix = "API.LANG."
+inventory = true
+
+[spec]
+lang = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/package-summary.html"
+
+[[case]]
+id = "API.LANG.WRAPPER_NUMBERS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Numeric wrappers enforce unsigned arithmetic, bit manipulation, radix parsing, hex floating-point, and overflow bounds."
+
+[[case]]
+id = "API.LANG.STRING_OPERATIONS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "String split, replace, regionMatches, case-insensitive comparison, codePoints, String.join, and StringJoiner obey spec."
+
+[[case]]
+id = "API.LANG.STRING_BUILDER_BUFFER"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "StringBuilder and StringBuffer handle capacity growth, insert/delete/replace, surrogate-preserving reverse(), and code point APIs."
+
+[[case]]
+id = "API.LANG.CHARACTER_UNICODE"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Character classifies BMP and supplementary code points, surrogate conversions, identifiers, case mapping, and numeric values."
+
+[[case]]
+id = "API.LANG.MATH_FULL"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Math and StrictMath trig, exp/log, hypot, cbrt, rounding, ulp/nextUp/nextDown/scalb/copySign, and exact arithmetic match OpenJDK."
+
+[[case]]
+id = "API.LANG.THROWABLE_STACKTRACE"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Throwable manages cause chaining, self-causation rejection, suppressed exceptions, stack trace elements, and Objects utilities."
+
+[[case]]
+id = "API.LANG.SYSTEM_RUNTIME_ENV"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "System timing, identityHashCode, property mutation, env access, and Runtime memory/processor queries satisfy invariants."
+
+[[case]]
+id = "API.LANG.STRING_MODERN_API"
+spec = ["lang"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Modern String APIs (strip, isBlank, lines, repeat, indent, stripIndent, translateEscapes, formatted, transform) match OpenJDK."
+
+[[case]]
+id = "API.LANG.MATH_CLAMP_AND_EXACT"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "JDK 21+ Math.clamp, divideExact, floorDivExact, ceilDiv, ceilMod, and unsignedMultiplyHigh match OpenJDK."

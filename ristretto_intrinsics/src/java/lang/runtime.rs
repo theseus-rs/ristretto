@@ -36,14 +36,12 @@ pub fn free_memory<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        let sys = System::new_all()
+        let mut sys = System::new()
             .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-        let free_memory = sys.total_memory() - sys.used_memory();
-        let free_memory = if free_memory > u64::try_from(i64::MAX)? {
-            i64::MAX
-        } else {
-            i64::try_from(free_memory)?
-        };
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let free_memory = sys.total_memory().saturating_sub(sys.used_memory());
+        let free_memory = min(free_memory, u64::try_from(i64::MAX)?);
+        let free_memory = i64::try_from(free_memory)?;
         Ok(Some(Value::Long(free_memory)))
     }
     #[cfg(target_family = "wasm")]
@@ -127,16 +125,12 @@ pub fn total_memory<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        // TODO: This is not the correct implementation; should be the total memory of the JVM
-        let sys = System::new_all()
+        let mut sys = System::new()
             .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-        let used_memory = sys.used_memory();
-        let free_memory = if used_memory > u64::try_from(i64::MAX)? {
-            i64::MAX
-        } else {
-            i64::try_from(used_memory)?
-        };
-        Ok(Some(Value::Long(free_memory)))
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let total_memory = min(sys.total_memory(), u64::try_from(i64::MAX)?);
+        let total_memory = i64::try_from(total_memory)?;
+        Ok(Some(Value::Long(total_memory)))
     }
     #[cfg(target_family = "wasm")]
     {

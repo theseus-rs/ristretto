@@ -1,0 +1,36 @@
+# Java SE 8-25 java.math BigInteger & BigDecimal conformance catalog (api/math/bignum).
+version = 2
+suite = "api/math/bignum"
+id_prefix = "API.MATH."
+inventory = true
+
+[spec]
+math = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/math/package-summary.html"
+
+[[case]]
+id = "API.MATH.BIGINTEGER_ARITH"
+spec = ["math"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "BigInteger arithmetic, divideAndRemainder, gcd, bit manipulation, and two's-complement byte-array round-trips match OpenJDK."
+
+[[case]]
+id = "API.MATH.BIGINTEGER_MODULAR_PRIME"
+spec = ["math"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "BigInteger modPow, modInverse, isProbablePrime, and nextProbablePrime obey number-theoretic contracts."
+
+[[case]]
+id = "API.MATH.BIGDECIMAL_SCALE_ROUNDING"
+spec = ["math"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "BigDecimal honors all 8 RoundingModes, MathContext precision, scale/stripTrailingZeros, compareTo vs equals, and non-terminating divide errors."
+
+[[case]]
+id = "API.MATH.BIG_SQRT_AND_MODERN"
+spec = ["math"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "JDK 11+ BigInteger.sqrt/sqrtAndRemainder and BigDecimal.sqrt(MathContext) compute exact integer and arbitrary-precision square roots."

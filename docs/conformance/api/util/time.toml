@@ -1,0 +1,50 @@
+# Java SE 8-25 java.time & legacy Calendar/TimeZone conformance catalog (api/util/time).
+version = 2
+suite = "api/util/time"
+id_prefix = "API.TIME."
+inventory = true
+
+[spec]
+time = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/package-summary.html"
+
+[[case]]
+id = "API.TIME.LOCAL_DATE_TIME"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "LocalDate, LocalTime, LocalDateTime, leap years, month-end clamping, and TemporalAdjusters obey ISO-8601 rules."
+
+[[case]]
+id = "API.TIME.INSTANT_DURATION_PERIOD"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Instant, Duration, Period, and Clock handle epoch arithmetic, ISO-8601 parsing/formatting, and normalization accurately."
+
+[[case]]
+id = "API.TIME.ZONES_AND_DST"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ZonedDateTime and ZoneId handle DST spring-forward gaps, fall-back overlaps, and OffsetDateTime conversions accurately."
+
+[[case]]
+id = "API.TIME.FORMATTING_AND_PARSING"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DateTimeFormatter handles ISO presets, custom patterns, strict/smart ResolverStyle, Locale, and DateTimeParseException."
+
+[[case]]
+id = "API.TIME.CHRONOLOGIES"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ISO, Japanese, Hijrah, Minguo, and ThaiBuddhist chronologies convert dates accurately to and from LocalDate."
+
+[[case]]
+id = "API.TIME.LEGACY_CALENDAR_INTEROP"
+spec = ["time"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Date, GregorianCalendar, and TimeZone convert losslessly to and from Instant, ZonedDateTime, and ZoneId."

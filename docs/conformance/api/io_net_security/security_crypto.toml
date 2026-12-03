@@ -1,0 +1,45 @@
+# Java SE 8-25 java.security & javax.crypto conformance catalog (api/io_net_security/security_crypto).
+version = 2
+suite = "api/io_net_security/security_crypto"
+id_prefix = "API.SECURITY."
+inventory = true
+
+[spec]
+sec = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/security/package-summary.html"
+crypto = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/javax/crypto/package-summary.html"
+ssl = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/javax/net/ssl/package-summary.html"
+
+[[case]]
+id = "API.SECURITY.DIGEST_MAC_CIPHER"
+spec = ["sec", "crypto"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MessageDigest (SHA-256/SHA-512), HmacSHA256, AES-CBC, and AES-GCM with AAD (including AEADBadTagException on tamper) match spec."
+
+[[case]]
+id = "API.SECURITY.ASYMMETRIC_SIGNATURES"
+spec = ["sec", "crypto"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "KeyPairGenerator (RSA/DSA), Signature (SHA256withRSA/SHA256withDSA) sign/verify/tamper-reject, and X509/PKCS8 KeyFactory round-trip work accurately."
+
+[[case]]
+id = "API.SECURITY.EC_SIGNATURES_AND_ECDH"
+spec = ["sec", "crypto"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Pure-Java SunEC KeyPairGenerator (secp256r1), SHA256withECDSA sign/verify/tamper-reject, and ECDH KeyAgreement produce matching shared secrets."
+
+[[case]]
+id = "API.SECURITY.KEYSTORE_AND_PROVIDERS"
+spec = ["sec", "crypto"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "PKCS12 KeyStore store/load round-trip, PBKDF2WithHmacSHA256 SecretKeyFactory, and Security.getProviders() obey spec."
+
+[[case]]
+id = "API.SECURITY.TLS_ENGINE_METADATA"
+spec = ["ssl", "sec"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "SSLContext.getDefault() and SSLEngine expose non-empty supported protocols/ciphers and SecureRandom generates non-zero entropy."

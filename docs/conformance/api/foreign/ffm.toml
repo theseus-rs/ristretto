@@ -41,3 +41,24 @@ spec = ["foreign"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "MemorySegment.ofArray wraps heap arrays and setString/getString round-trips NUL-terminated UTF-8 strings."
+
+[[case]]
+id = "API.FOREIGN.LAYOUT_VARHANDLE_PATHS"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Nested StructLayout, UnionLayout, SequenceLayout, PaddingLayout, byteOffset/sliceHandle, and arrayElementVarHandle compute exact offsets and accesses."
+
+[[case]]
+id = "API.FOREIGN.FUNCTION_DESC_AND_STREAMS"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "FunctionDescriptor transformations/toMethodType, MemorySegment.elements() streams, spliterator, and MemorySegment.NULL behave per spec."
+
+[[case]]
+id = "API.FOREIGN.SEGMENT_ALLOCATOR_AND_BULK"
+spec = ["foreign"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "SegmentAllocator.slicingAllocator, MemorySegment.copy/fill/mismatch, asByteBuffer, and ofBuffer interop work accurately."

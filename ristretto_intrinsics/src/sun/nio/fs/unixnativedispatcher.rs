@@ -2760,15 +2760,10 @@ pub async fn stat_1<T: Thread + 'static>(
     let vm = thread.vm()?;
     let path_str = read_native_path(&*vm, path_address)?;
 
-    let metadata = match std::fs::metadata(path_from_bytes(&path_str)) {
-        Ok(m) => m,
-        Err(e) => {
-            #[cfg(target_os = "wasi")]
-            let errno = wasm_linux_errno(&e);
-            #[cfg(not(target_os = "wasi"))]
-            let errno = e.raw_os_error().unwrap_or(2);
-            return Err(throw_unix_exception(&thread, errno).await);
-        }
+    let Ok(metadata) = std::fs::metadata(path_from_bytes(&path_str)) else {
+        // OpenJDK's stat1(long) returns 0 on failure rather than throwing UnixException
+        // (used by UnixFileSystemProvider.isDirectory / isRegularFile).
+        return Ok(Some(Value::Int(0)));
     };
 
     #[cfg(target_family = "unix")]

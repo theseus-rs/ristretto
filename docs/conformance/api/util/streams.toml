@@ -1,0 +1,53 @@
+# Java SE 8-25 java.util.stream, Optional & Function conformance catalog (api/util/streams).
+version = 2
+suite = "api/util/streams"
+id_prefix = "API.STREAM."
+inventory = true
+
+[spec]
+stream = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/stream/package-summary.html"
+func = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/function/package-summary.html"
+
+[[case]]
+id = "API.STREAM.PIPELINE_SEQUENTIAL"
+spec = ["stream"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Sequential Stream filter/map/flatMap/distinct/sorted/limit/skip/reduce/match/find/min/max pipelines execute accurately."
+
+[[case]]
+id = "API.STREAM.PARALLEL_AND_PRIMITIVES"
+spec = ["stream"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Parallel streams and IntStream/LongStream/DoubleStream ranges, reductions, and summaryStatistics match sequential semantics."
+
+[[case]]
+id = "API.STREAM.COLLECTORS_DEEP"
+spec = ["stream"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Collectors toMap, joining, nested groupingBy, partitioningBy, mapping, collectingAndThen, and summarizing behave accurately."
+
+[[case]]
+id = "API.STREAM.OPTIONAL_AND_FUNCTIONS"
+spec = ["stream", "func"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Optional/OptionalInt/OptionalLong/OptionalDouble and java.util.function combinators obey spec."
+
+[[case]]
+id = "API.STREAM.JDK11_PLUS_OPERATIONS"
+spec = ["stream"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "JDK 11+ takeWhile, dropWhile, 3-arg Stream.iterate, Stream.ofNullable, Optional.or/stream, and Collectors.filtering/flatMapping work accurately."
+
+[[case]]
+id = "API.STREAM.GATHERERS_AND_MODERN"
+spec = ["stream"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "JDK 25 Stream.gather (JEP 485 Gatherers.fold/scan/windowFixed/windowSliding + custom Gatherer), mapMulti, teeing, and Stream.toList work accurately."

@@ -99,8 +99,10 @@ impl Index {
             reconstructed_name.push('/');
         }
         reconstructed_name.push_str(&base);
-        reconstructed_name.push('.');
-        reconstructed_name.push_str(&extension);
+        if !extension.is_empty() {
+            reconstructed_name.push('.');
+            reconstructed_name.push_str(&extension);
+        }
 
         if reconstructed_name == name {
             Ok(resource_index)
