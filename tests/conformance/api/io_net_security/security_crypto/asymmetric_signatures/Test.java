@@ -1,15 +1,26 @@
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.spec.*;
+import java.util.Random;
 import support.Checks;
 
 public class Test {
+    private static SecureRandom deterministicRandom(long seed) {
+        final Random rng = new Random(seed);
+        return new SecureRandom() {
+            @Override
+            public void nextBytes(byte[] bytes) {
+                rng.nextBytes(bytes);
+            }
+        };
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] msg = "sign this conformance payload".getBytes(StandardCharsets.UTF_8);
 
         // RSA 512-bit sign, verify, tamper-reject, and X509/PKCS8 KeyFactory round-trip
         KeyPairGenerator rsaKpg = KeyPairGenerator.getInstance("RSA");
-        rsaKpg.initialize(512);
+        rsaKpg.initialize(512, deterministicRandom(1L));
         KeyPair rsa = rsaKpg.generateKeyPair();
 
         KeyFactory rsaKf = KeyFactory.getInstance("RSA");
@@ -31,11 +42,11 @@ public class Test {
 
         // DSA 512-bit sign, verify, and tamper-reject
         KeyPairGenerator dsaKpg = KeyPairGenerator.getInstance("DSA");
-        dsaKpg.initialize(512);
+        dsaKpg.initialize(512, deterministicRandom(2L));
         KeyPair dsa = dsaKpg.generateKeyPair();
 
         Signature dsaSig = Signature.getInstance("SHA256withDSA");
-        dsaSig.initSign(dsa.getPrivate());
+        dsaSig.initSign(dsa.getPrivate(), deterministicRandom(3L));
         dsaSig.update(msg);
         byte[] dsig = dsaSig.sign();
 
