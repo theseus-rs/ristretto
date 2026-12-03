@@ -5,11 +5,44 @@ id_prefix = "JLS.17."
 inventory = true
 
 [spec]
+jls17_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1"
 jls17_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2"
 jls17_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4"
 jls17_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5"
 jls17_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6"
 jls17_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7"
+
+[[case]]
+id = "JLS.17.1.SYNC_METHOD_AND_CLASS_MONITORS"
+spec = ["jls17_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Instance synchronized methods lock 'this', static synchronized methods lock their own Class object, synchronized is not inherited by overrides, and Thread.holdsLock reports monitor ownership accurately."
+
+[[case]]
+id = "JLS.17.1.SYNC_STATEMENT_SEMANTICS"
+spec = ["jls17_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "The synchronized statement evaluates its expression once, throws NullPointerException on null, unlocks the original monitor if the variable is reassigned, and releases on normal or abrupt completion."
+
+[[case]]
+id = "JLS.17.1.REENTRANT_MONITOR_AND_WAIT_COUNT"
+spec = ["jls17_1", "jls17_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Reentrant monitor locks track nesting depth accurately; Object.wait() releases all nested lock counts so another thread can enter and restores the full lock count upon reacquisition."
+
+[[case]]
+id = "JLS.17.1.SYNC_METHOD_ABRUPT_AND_REFLECTIVE"
+spec = ["jls17_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Synchronized methods release their monitor on abrupt exception unwind and preserve mutual exclusion across direct, reflective Method.invoke, and MethodHandle calls."
 
 [[case]]
 id = "JLS.17.4.VOLATILE_ORDERING"
