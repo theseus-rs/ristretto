@@ -22,7 +22,7 @@ mod trace_impls;
 #[path = "collector_tests.rs"]
 mod tests;
 
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use crate::arena::CARD_SIZE;
 use crate::arena::{
     Arena, BLOCK_HEADER_SIZE, BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BLOCK_STATE_FULL,
@@ -2444,7 +2444,7 @@ impl GarbageCollector {
         }
 
         // Scan OLD Arena LOS spans' dirty cards (Native Unix).
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let spans = self.arena.snapshot_arena_los_spans();
             for (span, obj_hdr) in spans {
@@ -2502,7 +2502,7 @@ impl GarbageCollector {
         }
     }
 
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     fn trace_los_card_for_young(&self, obj_hdr: *mut ObjectHeader, card_idx: usize, cycle_id: u32) {
         // SAFETY: `obj_hdr` is a valid live LOS object header.
         let hdr = unsafe { &*obj_hdr };
@@ -3316,7 +3316,7 @@ impl GarbageCollector {
         self.arena.reclaim_empty_blocks(&empty, decommit);
 
         // 2. Single-pass O(N) Arena LOS sweep (Native Unix), honoring G1-TAMS (`born_cycle_id < cur_cycle`).
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) = {
             let (swept_o, swept_b, prom, deferred) = self.arena.sweep_arena_los_spans(
                 kind == CollectionKind::Full,
@@ -3333,7 +3333,7 @@ impl GarbageCollector {
             }
             (swept_o, swept_b, prom)
         };
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) =
             (0_usize, 0_usize, 0_usize);
 
@@ -4380,7 +4380,7 @@ impl Drop for GarbageCollector {
                 }
             }
         }
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let spans = self.arena.snapshot_arena_los_spans();
             for (_, obj_hdr) in spans {

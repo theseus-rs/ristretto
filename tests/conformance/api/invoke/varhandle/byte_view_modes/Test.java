@@ -83,8 +83,13 @@ public class Test {
     }
 
     public static void main(String[] args) throws Throwable {
-        exerciseViews(true);
-        exerciseViews(false);
+        for (String route : args.length == 0 ? new String[]{"DIRECT", "TO_METHOD_HANDLE"} : args) {
+            switch (route) {
+                case "DIRECT": exerciseViews(true); break;
+                case "TO_METHOD_HANDLE": exerciseViews(false); break;
+                default: throw new IllegalArgumentException("Unknown access route: " + route);
+            }
+        }
         misalignedSlice();
         System.out.println("All byte view access modes passed");
     }

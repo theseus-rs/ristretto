@@ -6,11 +6,11 @@
 //! Immix 64 KiB block arena, 256-byte line-mark tables, 512-byte card table,
 //! and coalescing block-span Large Object Space (LOS).
 //!
-//! - On Native Unix (non-Miri): reserves a 64 KiB-aligned contiguous virtual-memory
+//! - On 64-bit Unix (non-Miri): reserves a 64 KiB-aligned contiguous virtual-memory
 //!   arena via `mmap`, paired with a dense flat card table for 2-instruction JIT
 //!   card marks and user-space coalescing block spans (zero `mmap`/`munmap` syscalls
 //!   on hot 32 KiB–1 MiB arrays, `madvise(MADV_DONTNEED)` when trimming idle blocks).
-//! - On Wasm32, Windows, and Miri: allocates 64 KiB-aligned slab blocks via
+//! - On 32-bit targets, non-Unix platforms, and Miri: allocates 64 KiB-aligned slab blocks via
 //!   `std::alloc` with inline per-block card tables and strict-provenance pointer
 //!   arithmetic (`ptr.map_addr(|a| a & !BLOCK_MASK)`).
 
@@ -18,9 +18,9 @@ use crate::error::{Error, Result};
 use crate::header::{HEADER_SIZE, ObjectHeader, align_granule};
 use portable_atomic::AtomicU64;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use std::collections::BTreeMap;
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -62,12 +62,12 @@ const HEADER_LINES_MASK: u64 = (1_u64 << FIRST_USABLE_LINE) - 1;
 /// Usable payload bytes per 64 KiB block (`64_000` bytes, 97.66% utilization).
 pub const USABLE_BLOCK_BYTES: usize = BLOCK_SIZE - BLOCK_HEADER_SIZE;
 /// First card index covering usable object payload (`1536 / 512 == 3`).
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 const FIRST_PAYLOAD_CARD: usize = BLOCK_HEADER_SIZE / CARD_SIZE;
 /// Top bit of `BlockHeader::dirty_payload_end` recording that a 1-block LOS span had
 /// 100% zero payload and 100% `CARD_CLEAN` cards at allocation time (enabling sound
 /// card-tracked selective re-zeroing for dead `GEN_YOUNG` reference arrays).
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 const DIRTY_WAS_FULLY_ZEROED: u32 = 1 << 31;
 
 const _: () = assert!(BLOCK_HEADER_SIZE.is_multiple_of(CARD_SIZE));
@@ -258,7 +258,7 @@ impl BlockHeader {
         for w in &self.curr_line_bitmap {
             w.store(0, Ordering::Relaxed);
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         for card in &self.cards {
             card.store(CARD_CLEAN, Ordering::Relaxed);
         }
@@ -276,7 +276,7 @@ impl BlockHeader {
     /// Fast scalar-only reset for an already-clean free block being assigned to an Immix TLAB.
     /// Relies on the free-pool invariant that `obj_start_bitmap`, `mark_bitmap`, and line bitmaps
     /// were already cleared when the block was reclaimed from Immix (and untouched by LOS reuse).
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[inline]
     pub fn reset_for_immix_alloc(&self) {
         self.generation.store(GEN_YOUNG, Ordering::Relaxed);
@@ -294,7 +294,7 @@ impl BlockHeader {
     }
 
     /// Fast scalar-only reset for Arena LOS head blocks (never touches Immix bitmaps or inline cards).
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[inline]
     pub fn reset_for_los_reuse(&self, state: u8) {
         self.generation.store(GEN_YOUNG, Ordering::Relaxed);
@@ -662,8 +662,8 @@ unsafe impl Send for ExternalLosEntry {}
 // SAFETY: guarded by `Mutex` in `Arena`.
 unsafe impl Sync for ExternalLosEntry {}
 
-/// State of the contiguous virtual-memory arena on Unix (non-Miri).
-#[cfg(all(unix, not(miri)))]
+/// State of the contiguous virtual-memory arena on 64-bit Unix (non-Miri).
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 struct ContiguousState {
     /// 64 KiB-aligned base pointer of the `mmap` reservation.
     base: NonNull<u8>,
@@ -691,7 +691,7 @@ struct ContiguousState {
 }
 
 /// Active Large Object Space span living inside the contiguous `mmap` arena.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArenaLosSpan {
     pub start_block: usize,
@@ -700,14 +700,14 @@ pub(crate) struct ArenaLosSpan {
     pub born_cycle_id: u32,
 }
 
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 // SAFETY: arena base pointer and card table are owned exclusively by `ContiguousState` under mutex.
 unsafe impl Send for ContiguousState {}
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 // SAFETY: synchronized by mutex in `Arena`.
 unsafe impl Sync for ContiguousState {}
 
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 impl Drop for ContiguousState {
     fn drop(&mut self) {
         // Free any lazy `DropList`s attached to initialized blocks before unmapping.
@@ -738,8 +738,8 @@ impl Drop for ContiguousState {
     }
 }
 
-/// Slab-allocated Immix blocks used on Wasm32, Miri, and non-Unix platforms.
-#[cfg(not(all(unix, not(miri))))]
+/// Slab-allocated Immix blocks used on 32-bit targets, Miri, and non-Unix platforms.
+#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 #[expect(clippy::struct_field_names, reason = "explicit block pool roles")]
 struct SlabState {
     all_blocks: Vec<NonNull<BlockHeader>>,
@@ -748,14 +748,14 @@ struct SlabState {
     active_blocks: HashMap<usize, NonNull<BlockHeader>>,
 }
 
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 // SAFETY: heap-owned aligned blocks synchronized by mutex.
 unsafe impl Send for SlabState {}
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 // SAFETY: synchronized by mutex in `Arena`.
 unsafe impl Sync for SlabState {}
 
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 impl Drop for SlabState {
     fn drop(&mut self) {
         let Ok(layout) = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE) else {
@@ -773,30 +773,30 @@ impl Drop for SlabState {
 
 /// Managed heap arena backing Immix blocks, coalescing LOS spans, card table, and external LOS.
 #[cfg_attr(
-    all(unix, not(miri)),
+    all(unix, target_pointer_width = "64", not(miri)),
     expect(
         clippy::struct_field_names,
         reason = "arena_base and arena_end clearly distinguish contiguous VA bounds"
     )
 )]
 pub struct Arena {
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     contiguous: Mutex<ContiguousState>,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     arena_ptr: NonNull<u8>,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     arena_base: usize,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     arena_end: usize,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     initialized_blocks: AtomicUsize,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     card_table_ptr: *mut AtomicU8,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     card_table_len: usize,
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     card_table_bias: *mut u8,
-    #[cfg(not(all(unix, not(miri))))]
+    #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
     slabs: Mutex<SlabState>,
     /// Recyclable Immix blocks ready for hole-allocation TLABs.
     recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
@@ -826,7 +826,7 @@ impl std::fmt::Debug for Arena {
 }
 
 /// Reserve a 64 KiB-aligned contiguous virtual memory region on Unix via `mmap`.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 fn mmap_aligned_arena(bytes: usize) -> Result<NonNull<u8>> {
     let total = bytes.checked_add(BLOCK_SIZE).ok_or(Error::OutOfMemory)?;
     let flags = {
@@ -874,7 +874,7 @@ fn mmap_aligned_arena(bytes: usize) -> Result<NonNull<u8>> {
 }
 
 /// Computes virtual reservation size on Native 64-bit without committing physical RSS.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 fn choose_reservation_bytes(max_heap_bytes: usize) -> usize {
     const MIN_RESERVE: usize = 8 * 1024 * 1024; // 8 MiB minimum VA
     const UNBOUNDED_RESERVE: usize = 2 * 1024 * 1024 * 1024; // 2 GiB VA for unbounded test heaps
@@ -898,7 +898,7 @@ impl Arena {
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if OS virtual reservation fails.
     pub fn new(max_heap_bytes: usize) -> Result<Self> {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let reserved_bytes = choose_reservation_bytes(max_heap_bytes);
             let num_blocks = reserved_bytes / BLOCK_SIZE;
@@ -941,7 +941,7 @@ impl Arena {
                 committed_blocks: AtomicUsize::new(0),
             })
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             Ok(Self {
                 slabs: Mutex::new(SlabState {
@@ -966,29 +966,29 @@ impl Arena {
 
     /// Returns the biased card-table base pointer for 2-instruction native JIT card marks:
     /// `*(card_table_bias.wrapping_add(obj_addr >> CARD_SHIFT)) = CARD_DIRTY`.
-    /// Returns null on Wasm32/Miri (where inline per-block cards are used).
+    /// Returns null on slab targets, which use inline per-block cards.
     #[inline]
     #[must_use]
     pub fn card_table_bias(&self) -> *mut u8 {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             self.card_table_bias
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             std::ptr::null_mut()
         }
     }
 
-    /// Returns `(arena_base, arena_end)` on Native Unix, or `(0, 0)` on slab targets.
+    /// Returns `(arena_base, arena_end)` on 64-bit Unix, or `(0, 0)` on slab targets.
     #[inline]
     #[must_use]
     pub const fn address_range(&self) -> (usize, usize) {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             (self.arena_base, self.arena_end)
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             (0, 0)
         }
@@ -998,11 +998,11 @@ impl Arena {
     #[inline]
     #[must_use]
     pub const fn contains_contiguous(&self, addr: usize) -> bool {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             addr >= self.arena_base && addr < self.arena_end
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let _ = addr;
             false
@@ -1015,7 +1015,7 @@ impl Arena {
     /// `header_ptr` must be null or point to a valid live [`ObjectHeader`] in this arena.
     #[inline]
     pub unsafe fn mark_card_for_addr(&self, header_ptr: *mut ObjectHeader, slot_addr: usize) {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let addr = if slot_addr != 0 {
                 slot_addr
@@ -1037,7 +1037,7 @@ impl Arena {
             // External LOS fallback card mark.
             self.mark_external_los_card(header_ptr);
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             if header_ptr.is_null() {
                 return;
@@ -1076,7 +1076,7 @@ impl Arena {
         }
         let start_addr = (header_ptr as usize).saturating_add(start_offset);
         let last_addr = (header_ptr as usize).saturating_add(end_offset - 1);
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if start_addr >= self.arena_base && last_addr < self.arena_end {
                 let first_idx = (start_addr - self.arena_base) >> CARD_SHIFT;
@@ -1093,7 +1093,7 @@ impl Arena {
             }
             self.mark_external_los_card(header_ptr);
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             // SAFETY: caller guarantees `header_ptr` is a valid live `ObjectHeader`.
             let hdr = unsafe { &*header_ptr };
@@ -1130,17 +1130,17 @@ impl Arena {
     /// # Safety
     /// `block` must point to a valid live [`BlockHeader`] belonging to this arena.
     #[cfg_attr(
-        not(all(unix, not(miri))),
+        not(all(unix, target_pointer_width = "64", not(miri))),
         expect(
             clippy::unused_self,
-            reason = "Native Unix uses self.card_table_ptr while slab builds use inline block cards"
+            reason = "contiguous arenas use self.card_table_ptr while slabs use inline block cards"
         )
     )]
     pub(crate) unsafe fn mark_card_index_dirty(&self, block: *mut BlockHeader, card_idx: usize) {
         if card_idx >= CARDS_PER_BLOCK {
             return;
         }
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             // SAFETY: `block` is a valid block inside the contiguous arena.
             let start_block = unsafe { (&*block).block_index as usize };
@@ -1151,7 +1151,7 @@ impl Arena {
                 slot.store(CARD_DIRTY, Ordering::Release);
             }
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             // SAFETY: `block` is a valid slab block.
             let hdr = unsafe { &*block };
@@ -1168,7 +1168,7 @@ impl Arena {
     ///
     /// # Safety
     /// `block` must point to a valid live [`BlockHeader`] belonging to this arena.
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     pub(crate) unsafe fn mark_span_cards_dirty(&self, block: *mut BlockHeader, span_blocks: usize) {
         // SAFETY: `block` is a valid block inside the contiguous arena.
         let start_block = unsafe { (&*block).block_index as usize };
@@ -1182,8 +1182,8 @@ impl Arena {
         }
     }
 
-    /// Clears flat card-table entries for a reclaimed block span on Native Unix.
-    #[cfg(all(unix, not(miri)))]
+    /// Clears flat card-table entries for a reclaimed block span on 64-bit Unix.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     fn clear_span_cards(&self, start_block: usize, span_blocks: usize) {
         let first_card = start_block * CARDS_PER_BLOCK;
         let count = span_blocks * CARDS_PER_BLOCK;
@@ -1214,7 +1214,7 @@ impl Arena {
         reason = "contains both contiguous Unix and slab block acquisition paths"
     )]
     pub fn acquire_empty_block(&self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let mut state = self
                 .contiguous
@@ -1303,7 +1303,7 @@ impl Arena {
             self.committed_blocks.fetch_add(1, Ordering::Relaxed);
             Ok(ptr)
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let mut state = self
                 .slabs
@@ -1374,7 +1374,7 @@ impl Arena {
 
     /// Allocates a Large Object (`total_size > MAX_IMMIX_OBJECT_SIZE` or over-aligned).
     ///
-    /// On Native Unix, fits the object into a coalesced multi-block span inside the
+    /// On 64-bit Unix, fits the object into a coalesced multi-block span inside the
     /// contiguous `mmap` arena (zero syscalls!) whenever `align <= 16` and space permits,
     /// falling back to external `std::alloc` otherwise.
     ///
@@ -1390,7 +1390,7 @@ impl Arena {
         born_cycle_id: u32,
         tams_cycle_id: u32,
     ) -> Result<(*mut ObjectHeader, bool, bool)> {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         if align <= HEADER_SIZE {
             let aligned_obj = align_granule(total_size);
             let needed_bytes = BLOCK_HEADER_SIZE
@@ -1444,7 +1444,7 @@ impl Arena {
         Ok((header, true, true))
     }
 
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[expect(
         clippy::too_many_lines,
         reason = "span allocation and block header setup"
@@ -1633,7 +1633,7 @@ impl Arena {
     /// Snapshots all currently active Immix blocks for sweeping or card-scanning.
     #[must_use]
     pub fn snapshot_active_blocks(&self) -> Vec<*mut BlockHeader> {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let state = self
                 .contiguous
@@ -1654,7 +1654,7 @@ impl Arena {
                 })
                 .collect()
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let state = self
                 .slabs
@@ -1664,7 +1664,7 @@ impl Arena {
         }
     }
 
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[inline]
     fn max_cached_singles(&self) -> usize {
         if self.max_heap_bytes == usize::MAX {
@@ -1674,7 +1674,7 @@ impl Arena {
         }
     }
 
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[inline]
     fn should_decommit_excess(&self, initialized_blocks: usize) -> bool {
         let keep_bytes = if self.max_heap_bytes == usize::MAX {
@@ -1690,7 +1690,7 @@ impl Arena {
         if freed.is_empty() {
             return;
         }
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let mut state = self
                 .contiguous
@@ -1739,7 +1739,7 @@ impl Arena {
             self.committed_blocks
                 .fetch_sub(freed.len(), Ordering::Relaxed);
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let _ = decommit_excess;
             let mut state = self
@@ -1759,8 +1759,8 @@ impl Arena {
         }
     }
 
-    /// Snapshots all active arena LOS spans (Native Unix only).
-    #[cfg(all(unix, not(miri)))]
+    /// Snapshots all active arena LOS spans (64-bit Unix only).
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     pub(crate) fn snapshot_arena_los_spans(&self) -> Vec<(ArenaLosSpan, *mut ObjectHeader)> {
         let state = self
             .contiguous
@@ -1784,7 +1784,7 @@ impl Arena {
     }
 
     /// Reclaims a single dead arena LOS span inside an already-locked `ContiguousState`.
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     fn reclaim_one_los_span_locked(
         &self,
         state: &mut ContiguousState,
@@ -1840,7 +1840,7 @@ impl Arena {
 
     /// Zeroes a reclaimed 1-block LOS span outside `arena.contiguous` lock and resets all 128
     /// cards in `card_table` to `CARD_CLEAN` so `free_singles_zeroed` preserves both invariants.
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     unsafe fn prezero_reclaimed_los_block(
         &self,
         block_idx: usize,
@@ -1908,7 +1908,7 @@ impl Arena {
         }
     }
 
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[inline]
     fn zero_dirty_card_group(&self, blk_u8: *mut u8, first_card: usize, base_card: usize) {
         for off in 0..8 {
@@ -1934,7 +1934,7 @@ impl Arena {
     /// are reclaimed immediately into `free_singles` / `free_spans` with zero allocations or sorts.
     /// Any dead spans requiring `destroy_dead_header` are returned so the caller destroys them
     /// outside the arena lock and passes them to [`Self::reclaim_deferred_los_spans`].
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     #[expect(
         clippy::too_many_lines,
         reason = "in-place LOS sweep with lock-free concurrent pre-zeroing kept together"
@@ -2083,7 +2083,7 @@ impl Arena {
     }
 
     /// Reclaims deferred dead arena LOS spans after their headers were destroyed outside the lock.
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     pub(crate) fn reclaim_deferred_los_spans(
         &self,
         deferred: &[(ArenaLosSpan, *mut ObjectHeader)],
@@ -2107,8 +2107,8 @@ impl Arena {
             .fetch_sub(total_blocks, Ordering::Relaxed);
     }
 
-    /// Scans dirty cards in an OLD block (using flat card table on Native Unix,
-    /// inline cards on Wasm32/Miri), clearing each dirty card to `CARD_CLEAN`
+    /// Scans dirty cards in an OLD block (using the flat table for contiguous arenas and
+    /// inline cards for slabs), clearing each dirty card to `CARD_CLEAN`
     /// before invoking `visitor(card_idx)`. If `visitor` returns `true` (indicating
     /// the card still references at least one young object), the card is re-marked
     /// `CARD_DIRTY` so subsequent young collections continue scanning it until all
@@ -2122,7 +2122,7 @@ impl Arena {
         span_blocks: usize,
         mut visitor: impl FnMut(usize) -> bool,
     ) {
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             const CLEAN_WORD: u64 = u64::from_ne_bytes([CARD_CLEAN; 8]);
             // SAFETY: `block` is a valid block inside the contiguous arena.
@@ -2172,7 +2172,7 @@ impl Arena {
                 c += 1;
             }
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let _ = span_blocks;
             // SAFETY: `block` is a valid slab block.
@@ -2229,7 +2229,7 @@ impl Arena {
             return false;
         }
         let header_addr = header as usize;
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if header_addr >= self.arena_base && header_addr < self.arena_end {
                 let offset_in_arena = header_addr - self.arena_base;
@@ -2255,7 +2255,7 @@ impl Arena {
                 };
             }
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let offset = header_addr & BLOCK_MASK;
             if offset >= BLOCK_HEADER_SIZE {
@@ -2285,7 +2285,7 @@ impl Arena {
     #[must_use]
     pub fn header_from_payload_addr(&self, payload_addr: usize) -> Option<*mut ObjectHeader> {
         let header_addr = payload_addr.checked_sub(HEADER_SIZE)?;
-        #[cfg(all(unix, not(miri)))]
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if header_addr >= self.arena_base && header_addr < self.arena_end {
                 let offset = header_addr - self.arena_base;
@@ -2294,7 +2294,7 @@ impl Arena {
                 return Some(ptr);
             }
         }
-        #[cfg(not(all(unix, not(miri))))]
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             let offset = header_addr & BLOCK_MASK;
             if offset >= BLOCK_HEADER_SIZE {
@@ -2368,7 +2368,7 @@ impl Drop for Arena {
 }
 
 /// Inserts `(start, len)` into `free_spans`, coalescing with left and right adjacent spans.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 fn coalesce_free_span(free_spans: &mut BTreeMap<usize, usize>, mut start: usize, mut len: usize) {
     // Check right neighbor.
     if let Some(right_len) = free_spans.remove(&(start + len)) {

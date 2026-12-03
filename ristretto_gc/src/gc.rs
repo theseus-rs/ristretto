@@ -366,7 +366,7 @@ impl<T> Gc<T> {
     #[inline]
     #[must_use]
     pub fn as_ptr_i64(&self) -> i64 {
-        (self.ptr.as_ptr() as usize).cast_signed() as i64
+        (self.ptr.as_ptr().expose_provenance() as u64).cast_signed()
     }
 
     /// Reconstructs an unrooted `Gc<T>` from a raw payload pointer.

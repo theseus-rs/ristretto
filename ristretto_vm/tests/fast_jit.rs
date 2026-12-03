@@ -1,5 +1,18 @@
 //! End-to-end tests for the production flat-heap Cranelift fast-path JIT tier.
-#![cfg(not(target_family = "wasm"))]
+// The fast tier needs a supported native frame layout and an enabled VM JIT.
+#![cfg(all(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ),
+    target_endian = "little",
+    not(any(
+        target_os = "dragonfly",
+        target_os = "solaris",
+        all(target_os = "windows", target_arch = "aarch64")
+    ))
+))]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "integration tests use assertions in Result-returning tests"
