@@ -34,22 +34,18 @@ WebAssembly (`wasm32-wasip2`)** execution.
 
 ### How Ristretto Compares
 
-| Capability | Ristretto | OpenJDK / HotSpot | GraalVM | CheerpJ |
-| --- | --- | --- | --- | --- |
-| **Implementation & License** | Rust (MIT / Apache-2.0) | C++ (GPLv2+CE) | C++ / Java (GFTC / GPLv2) | Closed-source / commercial |
-| **In-Process Rust / Tokio Embedding** | Native (`ristretto_vm` crate) | Via C JNI | Via C JNI / Native Image | No |
-| **Client-Side Browser / WASI (`wasm32-wasip2`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No | Experimental (Web Image) | Yes (browser) |
-| **GC Pause Model** | Zero-STW generational Immix | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC |
-| **Mature Ecosystem & Peak C2 Throughput** | Growing (1,120+ conformance tests) | Industry standard | Industry standard | Broad browser Java |
-
-*Ristretto is not trying to replace HotSpot's C2 JIT for every server workload today—it shines when
-you need an embeddable Rust JVM, permissive dual licensing, deterministic zero-STW GC latency, or
-client-side WebAssembly execution.*
+| Capability                                       | Ristretto                                  | OpenJDK / HotSpot                     | GraalVM                   | CheerpJ                    |
+|--------------------------------------------------|--------------------------------------------|---------------------------------------|---------------------------|----------------------------|
+| **Implementation & License**                     | Rust (MIT / Apache-2.0)                    | C++ (GPLv2+CE)                        | C++ / Java (GFTC / GPLv2) | Closed-source / commercial |
+| **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
+| **Client-Side Browser / WASI (`wasm32-wasip2`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
+| **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,120+ conformance tests)         | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
-Measured end-to-end on a 64 MiB bounded heap (`-Xms64m -Xmx64m`, 2 pinned CPUs) comparing
-**Ristretto's unified zero-STW Generational Immix GC + Fast-Path Cranelift JIT** against **all six
+Measured end-to-end on a 64 MiB bounded heap (`-Xms64m -Xmx64m`, 2 pinned CPUs) comparing **Ristretto's unified zero-STW
+Generational Immix GC + Fast-Path Cranelift JIT** against **all six
 reclaiming OpenJDK 25 HotSpot GCs** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`,
 and `Generational Shenandoah`).
 
@@ -61,14 +57,23 @@ and `Generational Shenandoah`).
   <img src="benchmarks/gc/results/graphs/latency_p999_scheduled.svg" alt="Ristretto vs OpenJDK 25 GC scheduled-arrival p99.9 latency">
 </p>
 
-| Workload (`GcBench.java`) | Ristretto Immix JIT | OpenJDK 25 G1 | OpenJDK 25 ZGC (Gen) | Highlight |
-| --- | ---: | ---: | ---: | --- |
-| `allocation` @ 10M/s (p99.9 / p99.99) | **24.0 / 213.0 µs** | 523.0 / 825.0 µs | 169.0 / 516.0 µs | **7.0×** lower p99.9 than ZGC, **21.8×** lower than G1 |
-| `roots` @ 5M/s (p99.9 / p99.99) | **111.0 / 355.0 µs** | 960.0 / 1,328.0 µs | 911.0 / 1,840.0 µs | **8.2×** lower p99.9 than ZGC, **8.6×** lower than G1 |
-| `mixed` saturation throughput | **14.33M ops/s** | 11.43M ops/s | 13.62M ops/s | **125.3%** of G1, **105.2%** of ZGC |
-| `reference-array` saturation throughput | **1.84M ops/s** | 1.43M ops/s | 0.81M ops/s | **128.7%** of G1, **228.3%** of ZGC |
-| Global STW pause audit | **0 STW events** | — | — | 0 global STW pauses across **57,841** audited GCs |
-| WASM/WASI (`wasm32-wasip2`, 0 GC threads) | **22.0 µs** (`allocation` p99.9) | — | — | **30/30** runs passed, sub-300 µs cooperative p99.9 |
+<p align="center">
+  <img src="benchmarks/gc/results/graphs/memory_peak_rss.svg" alt="Ristretto vs OpenJDK 25 GC whole-process peak RSS memory">
+</p>
+
+| Workload (`GcBench.java`)                 |              Ristretto Immix JIT |      OpenJDK 25 G1 | OpenJDK 25 ZGC (Gen) | Highlight                                                  |
+|-------------------------------------------|---------------------------------:|-------------------:|---------------------:|------------------------------------------------------------|
+| `allocation` @ 10M/s (p99.9 / p99.99)     |              **24.0 / 213.0 µs** |   523.0 / 825.0 µs |     169.0 / 516.0 µs | **7.0×** lower p99.9 than ZGC, **21.8×** lower than G1     |
+| `roots` @ 5M/s (p99.9 / p99.99)           |             **111.0 / 355.0 µs** | 960.0 / 1,328.0 µs |   911.0 / 1,840.0 µs | **8.2×** lower p99.9 than ZGC, **8.6×** lower than G1      |
+| `mixed` saturation throughput             |                 **14.33M ops/s** |       11.43M ops/s |         13.62M ops/s | **125.3%** of G1, **105.2%** of ZGC                        |
+| `reference-array` saturation throughput   |                  **1.84M ops/s** |        1.43M ops/s |          0.81M ops/s | **128.7%** of G1, **228.3%** of ZGC                        |
+| `control` peak RSS (baseline)             |                         78.8 MiB |       **42.0 MiB** |             43.0 MiB | Whole-process RSS (VM, JIT, metadata, 64 MiB heap)         |
+| `allocation` peak RSS (saturation)        |                        101.7 MiB |       **82.9 MiB** |            108.5 MiB | **6.2%** lower than ZGC, 1.23× G1                          |
+| `roots` peak RSS (saturation)             |                        134.6 MiB |       **83.3 MiB** |            108.8 MiB | 1.24× ZGC, 1.62× G1                                        |
+| `mixed` peak RSS (saturation)             |                        138.4 MiB |       **95.1 MiB** |            108.6 MiB | 1.27× ZGC, 1.46× G1                                        |
+| `reference-array` peak RSS (saturation)   |                        149.4 MiB |       **81.8 MiB** |            108.5 MiB | 1.38× ZGC, 1.83× G1                                        |
+| Global STW pause audit                    |                 **0 STW events** |                  — |                    — | 0 global STW pauses across **57,841** audited GCs          |
+| WASM/WASI (`wasm32-wasip2`, 0 GC threads) | **22.0 µs** (`allocation` p99.9) |                  — |                    — | **30/30** passed, sub-300 µs p99.9, **63.4–100.1 MiB** RSS |
 
 See [benchmarks/gc/PERFORMANCE.md](benchmarks/gc/PERFORMANCE.md) for the complete dataset, all six
 OpenJDK 25 collectors, WASI/Wasmtime benchmarks, peak RSS, and full reproduction instructions.
@@ -76,15 +81,15 @@ OpenJDK 25 collectors, WASI/Wasmtime benchmarks, peak RSS, and full reproduction
 ## Specification Conformance (Java 8–25)
 
 Ristretto is verified against an executable, specification-anchored differential conformance suite
-comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases
-(**Java 8, 11, 17, 21, and 25**):
+comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases (**Java 8, 11, 17, 21, and
+25**):
 
-| Conformance Layer | Suites | Cases | Scope |
-| --- | ---: | ---: | --- |
-| **JVMS (Chapters 1–7)** | 7 | **988** | Class file parsing & verification, linking, loading, all opcodes & instructions |
-| **JLS** | 4 | **42** | Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching |
-| **Core SE APIs** | 7 | **90** | Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Runtime, Intrinsics |
-| **Total** | **18** | **1,120** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s) |
+| Conformance Layer       | Suites |     Cases | Scope                                                                                                      |
+|-------------------------|-------:|----------:|------------------------------------------------------------------------------------------------------------|
+| **JVMS (Chapters 1–7)** |      7 |   **988** | Class file parsing & verification, linking, loading, all opcodes & instructions                            |
+| **JLS**                 |      4 |    **42** | Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                  |
+| **Core SE APIs**        |      7 |    **90** | Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Runtime, Intrinsics |
+| **Total**               | **18** | **1,120** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                              |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -180,10 +185,10 @@ async fn main() -> Result<(), CompilerError> {
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
 - Fully asynchronous, non-blocking execution using Rust async/await for:
-  - `java.lang.Process`
-  - `java.lang.Thread`
-  - `java.io` & `java.nio`
-  - `java.net`
+    - `java.lang.Process`
+    - `java.lang.Thread`
+    - `java.io` & `java.nio`
+    - `java.net`
 - A unified, zero-STW generational Immix garbage collector with parallel mark/sweep (`ristretto_gc`).
 - Parallel Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, `s390x`, and `riscv64`
   with inline TLAB allocation and bytecode inlining (`ristretto_jit`).
