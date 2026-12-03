@@ -6,7 +6,9 @@ inventory = true
 
 [spec]
 jls4_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.6"
+jls4_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.9"
 jls5_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-5.html#jls-5.1"
+jls8_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.3"
 jls8_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9"
 jls9_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.6"
 jls12_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4"
@@ -99,3 +101,31 @@ spec = ["jls15_20"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reference arrays are covariant and all arrays implement Cloneable and Serializable; primitive arrays are not Object[]."
+
+[[case]]
+id = "JLS.4.9.INTERSECTION_AND_WILDCARDS"
+spec = ["jls4_9", "jls4_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Intersection bounds, wildcard capture helpers, self-bounded generics, and heap pollution ClassCastException behave per JLS 4.9."
+
+[[case]]
+id = "JLS.8.1.3.INNER_LOCAL_CLASSES"
+spec = ["jls8_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Member inner classes, qualified enclosing this, local classes capturing effectively final variables, and anonymous classes work across nesting depths."
+
+[[case]]
+id = "JLS.8.9.ENUM_ADVANCED"
+spec = ["jls8_9"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Enums enforce abstract constant methods, defensive values() cloning, valueOf() exceptions, compareTo, and singleton deserialization."
+
+[[case]]
+id = "JLS.9.6.ANNOTATIONS_COMPLEX"
+spec = ["jls9_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Annotations support all legal element types, @Inherited, @Repeatable containers, and proxy equals/hashCode/toString contracts."

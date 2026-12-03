@@ -1,0 +1,76 @@
+# Java SE 8-25 JLS Ch 12 Execution conformance catalog (jls/execution).
+version = 2
+suite = "jls/execution"
+id_prefix = "JLS."
+inventory = true
+
+[spec]
+jls12_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.2"
+jls12_3 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.3"
+jls12_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4"
+jls12_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.5"
+jls12_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7"
+jls12_8 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8"
+
+[[case]]
+id = "JLS.12.2.CLASS_LOADING_IDENTITY"
+spec = ["jls12_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Identical class bytes defined by two sibling ClassLoaders produce distinct runtime classes with isolated static state."
+
+[[case]]
+id = "JLS.12.3.LAZY_RESOLUTION"
+spec = ["jls12_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Symbolic references to absent classes on untaken code paths do not fail until an instruction requiring resolution executes."
+
+[[case]]
+id = "JLS.12.4.SUPER_AND_DEFAULT_INIT_ORDER"
+spec = ["jls12_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class initialization initializes superclasses and superinterfaces declaring default methods in exact JLS 12.4.2 order."
+
+[[case]]
+id = "JLS.12.4.CONCURRENT_INIT_LOCKING"
+spec = ["jls12_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Concurrent class initialization runs <clinit> exactly once, permits re-entrancy on the initializing thread, and blocks peers until done."
+
+[[case]]
+id = "JLS.12.4.INIT_FAILURE_POISONING"
+spec = ["jls12_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Non-Error <clinit> throws wrap in ExceptionInInitializerError, Errors propagate directly, and failed classes poison future uses with NoClassDefFoundError."
+
+[[case]]
+id = "JLS.12.5.INSTANCE_CREATION_DEFAULTS"
+spec = ["jls12_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Instance creation zeroes all primitive/reference fields, runs super() before subclass initializers, and exposes default subclass fields during super() virtual dispatch."
+
+[[case]]
+id = "JLS.12.7.CLASS_UNLOADING"
+spec = ["jls12_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Bootstrap classes never unload, classes with reachable instances/loaders remain loaded across GC, and unreachable loaders collect safely."
+
+[[case]]
+id = "JLS.12.8.SHUTDOWN_HOOKS_ORDER"
+spec = ["jls12_8"]
+java = "$all"
+evidence = ["Test.java#main"]
+isolated = true
+contended = true
+timeout_secs = 30
+expect = "Runtime shutdown hooks reject null/duplicate/started threads, support removal, and execute upon orderly VM exit."

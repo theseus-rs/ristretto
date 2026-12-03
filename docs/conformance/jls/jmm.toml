@@ -8,6 +8,8 @@ inventory = true
 jls17_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2"
 jls17_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4"
 jls17_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5"
+jls17_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6"
+jls17_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7"
 
 [[case]]
 id = "JLS.17.4.VOLATILE_ORDERING"
@@ -95,3 +97,39 @@ spec = ["jls17_2"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Calling wait(), notify(), or notifyAll() without owning the object's monitor throws IllegalMonitorStateException."
+
+[[case]]
+id = "JLS.17.4.HAPPENS_BEFORE_TRANSITIVITY"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Happens-before is transitive across volatile writes/reads, monitor unlock/lock, and Thread.join() across multiple threads."
+
+[[case]]
+id = "JLS.17.4.INTERRUPT_HAPPENS_BEFORE"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Thread.interrupt() happens-before the target thread detects interruption via isInterrupted(), interrupted(), or InterruptedException."
+
+[[case]]
+id = "JLS.17.6.WORD_TEARING_ABSENCE"
+spec = ["jls17_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Concurrent writes to adjacent byte[] and boolean[] elements by distinct threads do not cause word tearing."
+
+[[case]]
+id = "JLS.17.7.VOLATILE_64BIT_ATOMICITY"
+spec = ["jls17_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Concurrent reads and writes to volatile long and volatile double fields are atomic with no torn 32-bit halves."

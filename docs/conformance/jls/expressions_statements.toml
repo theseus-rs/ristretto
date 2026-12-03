@@ -1,0 +1,103 @@
+# Java SE 8-25 JLS Expressions, Statements, Arrays, and Numeric Semantics conformance catalog (jls/expressions_statements).
+version = 2
+suite = "jls/expressions_statements"
+id_prefix = "JLS."
+inventory = true
+
+[spec]
+jls4_2_3 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.2.3"
+jls10 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-10.html"
+jls14_11 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11"
+jls14_14 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.14"
+jls14_15 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.15"
+jls14_20 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.20"
+jls15_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.7"
+jls15_17 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.17"
+jls15_18 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.18"
+jls15_23 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.23"
+jls15_25 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.25"
+jls15_26 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.26"
+
+[[case]]
+id = "JLS.15.7.STRICT_EVAL_ORDER_COMPLEX"
+spec = ["jls15_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Complex nested expressions evaluate operands strictly left-to-right including abrupt completion on array/method/binary expressions."
+
+[[case]]
+id = "JLS.15.26.COMPOUND_ASSIGNMENT"
+spec = ["jls15_26"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Compound assignment evaluates LHS subexpressions exactly once and applies implicit narrowing conversions."
+
+[[case]]
+id = "JLS.15.17.NUMERIC_PROMOTION_OVERFLOW"
+spec = ["jls15_17"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Integer arithmetic wraps two's-complement, promotes sub-int operands to int, and throws ArithmeticException on divide/rem by zero."
+
+[[case]]
+id = "JLS.4.2.3.IEEE754_FLOATING_POINT"
+spec = ["jls4_2_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "IEEE-754 float/double semantics handle +0.0/-0.0, +/-Infinity, NaN propagation, subnormals, remainder, and bit conversions."
+
+[[case]]
+id = "JLS.10.ARRAYS_SEMANTICS"
+spec = ["jls10"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Arrays evaluate dimensions left-to-right, enforce bounds/null/store checks, and shallow-clone preserving exact runtime component type."
+
+[[case]]
+id = "JLS.14.11.SWITCH_CLASSIC"
+spec = ["jls14_11"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Classic switch handles primitives, enums, String hash collisions, fallthrough, mid-block default, and NPE on null selector."
+
+[[case]]
+id = "JLS.14.15.ABRUPT_COMPLETION_LABELED"
+spec = ["jls14_15"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Labeled break and continue transfer across nested loops/blocks and execute intervening finally clauses faithfully."
+
+[[case]]
+id = "JLS.14.20.TRY_CATCH_FINALLY_SUPPRESSED"
+spec = ["jls14_20"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Try-with-resources closes in reverse order, skips null resources, and attaches secondary close exceptions as suppressed."
+
+[[case]]
+id = "JLS.14.14.ENHANCED_FOR_ITERABLE_ARRAY"
+spec = ["jls14_14"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Enhanced for evaluates its target once, throws NPE on null array/Iterable, and unboxes elements accurately."
+
+[[case]]
+id = "JLS.15.25.CONDITIONAL_TERNARY_TYPES"
+spec = ["jls15_25"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Conditional ternary operator enforces JLS 15.25 numeric promotion, unboxing NPE, and reference LUB typing."
+
+[[case]]
+id = "JLS.15.18.STRING_CONCAT_CONVERSIONS"
+spec = ["jls15_18"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "String concatenation converts null, primitives, custom toString() returning null, and large multi-arg chains consistently."
+
+[[case]]
+id = "JLS.15.23.SHORT_CIRCUIT_AND_BITWISE"
+spec = ["jls15_23"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Logical && and || short-circuit RHS evaluation while boolean & | ^ evaluate both operands left-to-right."
