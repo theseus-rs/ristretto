@@ -3,8 +3,9 @@
 //! 16-way sharded O(1) [`GlobalRoots`] for `Gc<T>`, Java statics, and persistent handles.
 
 use crate::header::{HeapRef, ObjectHeader};
+use portable_atomic::AtomicU64;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Root registry occupancy statistics (preserved for public API compatibility).
 #[derive(Clone, Copy, Debug, Default)]

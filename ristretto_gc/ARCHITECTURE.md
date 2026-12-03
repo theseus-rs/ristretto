@@ -161,10 +161,10 @@ Immix is non-moving, so no relocation forwarding or pinning bits are required. O
 
 ### Platform Memory Backends & Large Object Space (LOS)
 
-- **Native Unix (non-Miri)**: Reserves a single 64 KiB-aligned contiguous virtual address region via `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)` (sized to `clamp(2 * max_heap_bytes + 4 MiB, 8 MiB, 8 GiB)` or `2 GiB` when unbounded) paired with a flat dense `card_table` (`card_table_bias = card_table_ptr - (arena_base >> 9)`). Free single blocks sit in hot LIFO stacks; multi-block spans coalesce in a `BTreeMap<usize, usize>`. On Full GC, excess empty blocks release physical pages via `madvise(MADV_DONTNEED)` past the 4 KiB header page.
+- **64-bit Unix (non-Miri)**: Reserves a single 64 KiB-aligned contiguous virtual address region via `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)` (sized to `clamp(2 * max_heap_bytes + 4 MiB, 8 MiB, 8 GiB)` or `2 GiB` when unbounded) paired with a flat dense `card_table` (`card_table_bias = card_table_ptr - (arena_base >> 9)`). Free single blocks sit in hot LIFO stacks; multi-block spans coalesce in a `BTreeMap<usize, usize>`. On Full GC, excess empty blocks release physical pages via `madvise(MADV_DONTNEED)` past the 4 KiB header page.
   - **Arena LOS**: Large objects (`> 16 KiB`, `align <= 16`) allocate `span_blocks = (BLOCK_HEADER_SIZE + aligned_size).div_ceil(BLOCK_SIZE)` contiguous blocks directly from the arena (`BLOCK_STATE_LARGE` + `BLOCK_STATE_LARGE_CONT`), with zero OS syscalls in steady state.
-- **WebAssembly (`wasm32`/`wasm64`), Windows & Miri**: Allocates 64 KiB-aligned slabs via `std::alloc::alloc_zeroed` with strict-provenance address masking and uses the inline `BlockHeader::cards` array.
-- **External LOS**: Fallback via `std::alloc::alloc_zeroed` (`EXTERNAL_LOS_BIT`) for Wasm/Windows/Miri large objects, over-aligned Rust types (`align > 16`), or contiguous VA exhaustion.
+- **32-bit targets, non-Unix platforms & Miri**: Allocates 64 KiB-aligned slabs via `std::alloc::alloc_zeroed` with strict-provenance address masking and uses the inline `BlockHeader::cards` array.
+- **External LOS**: Fallback via `std::alloc::alloc_zeroed` (`EXTERNAL_LOS_BIT`) for large objects on slab targets, over-aligned Rust types (`align > 16`), or contiguous VA exhaustion.
 
 ---
 
@@ -260,8 +260,8 @@ stateDiagram-v2
 | Aspect | Native (`unix` / `windows`) | WebAssembly (`wasm32-wasip2`, `wasm32`/`wasm64`) |
 |---|---|---|
 | Collector threads | 1..=8 background workers (`threads(0)` selects 1) | 0 background threads; cooperative `step()` at allocation/yield points |
-| Heap backing | Contiguous 64 KiB-aligned `mmap` arena + `madvise` trim | 64 KiB-aligned slab pool (`alloc_zeroed`) |
-| Card table | Flat dense byte array (`card_table_bias`) | Inline 128 B `BlockHeader::cards` |
+| Heap backing | Contiguous arena on 64-bit Unix, 64 KiB-aligned slabs elsewhere | 64 KiB-aligned slab pool (`alloc_zeroed`) |
+| Card table | Flat table for contiguous arenas, inline cards for slabs | Inline 128 B `BlockHeader::cards` |
 | Handshake | Asynchronous per-slot CAS + safepoint poll | Direct cooperative scan of all slots (zero spin-wait) |
 | Clocks | `CLOCK_MONOTONIC` / `Instant` | Host clock (WASIp2) or work-budget-only clockless mode (bare `wasm32`) |
 

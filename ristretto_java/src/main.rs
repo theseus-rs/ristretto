@@ -31,6 +31,21 @@ use tracing::debug;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        // musl reports only the currently mapped part of the initial thread's stack.
+        // A spawned thread has known bounds for the VM's native stack checks.
+        std::thread::Builder::new()
+            .name("main".to_owned())
+            .spawn(launch)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    launch()
+}
+
 #[cfg(any(
     target_family = "wasm",
     target_endian = "big",
@@ -39,7 +54,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
     target_arch = "mips64"
 ))]
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn launch() -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     logging::initialize()?;
@@ -60,7 +75,7 @@ async fn main() -> Result<()> {
     not(any(target_arch = "mips", target_arch = "mips64"))
 ))]
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn launch() -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     startup_trace!("[cli] argument parse");

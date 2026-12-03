@@ -153,7 +153,8 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     needs: [ build ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cold Windows build and its single-threaded suite can take over 45 minutes.
+    timeout-minutes: ${{ matrix.platform == 'windows-x64' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -186,9 +187,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
-        run: |
-          cargo test --profile release-tests -p ristretto_vm --test conformance \
-            -- --exact conformance_tests --nocapture
+        run: >-
+          cargo test --profile release-tests -p ristretto_vm --test conformance
+          -- --exact conformance_tests --nocapture
 
       - name: Upload multi-OS results
         if: always()
