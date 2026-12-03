@@ -1413,6 +1413,10 @@ impl ristretto_types::VM for VM {
         self.configuration.preview_features()
     }
 
+    fn finalization_enabled(&self) -> bool {
+        self.configuration.finalization_enabled()
+    }
+
     fn stdin(&self) -> Arc<Mutex<dyn Read + Send + Sync>> {
         self.configuration.stdin()
     }

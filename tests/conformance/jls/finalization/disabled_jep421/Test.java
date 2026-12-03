@@ -1,0 +1,68 @@
+import finsupport.FinalizationHelper;
+import java.lang.ref.Cleaner;
+import java.lang.ref.PhantomReference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Test {
+    static final AtomicInteger finalized = new AtomicInteger();
+
+    static class DisabledTarget {
+        @Override
+        protected void finalize() {
+            finalized.incrementAndGet();
+        }
+    }
+
+    static WeakReference<DisabledTarget> allocTarget(ReferenceQueue<DisabledTarget> q) {
+        return new WeakReference<DisabledTarget>(new DisabledTarget(), q);
+    }
+
+    static PhantomReference<DisabledTarget> allocPhantom(ReferenceQueue<DisabledTarget> q) {
+        return new PhantomReference<DisabledTarget>(new DisabledTarget(), q);
+    }
+
+    static void testFinalizeSkippedWhenDisabled() {
+        ReferenceQueue<DisabledTarget> q = new ReferenceQueue<DisabledTarget>();
+        WeakReference<DisabledTarget> weak = allocTarget(q);
+        FinalizationHelper.check(
+            FinalizationHelper.awaitCondition(() -> weak.get() == null && q.poll() == weak, 15000),
+            "WeakReference must still clear and enqueue when --finalization=disabled"
+        );
+        FinalizationHelper.runGcCycles(5);
+        FinalizationHelper.checkEquals(
+            finalized.get(),
+            0,
+            "finalize() must NEVER run when --finalization=disabled (JEP 421)"
+        );
+    }
+
+    static void testReferencesAndCleanerStillWork() {
+        ReferenceQueue<DisabledTarget> pq = new ReferenceQueue<DisabledTarget>();
+        PhantomReference<DisabledTarget> phantom = allocPhantom(pq);
+        FinalizationHelper.check(
+            FinalizationHelper.awaitCondition(() -> pq.poll() == phantom, 15000),
+            "PhantomReference must still enqueue when --finalization=disabled"
+        );
+
+        Cleaner cleaner = Cleaner.create();
+        final AtomicInteger cleaned = new AtomicInteger();
+        registerCleanerTarget(cleaner, cleaned);
+        FinalizationHelper.check(
+            FinalizationHelper.awaitCondition(() -> cleaned.get() == 1, 15000),
+            "Cleaner must still run when --finalization=disabled"
+        );
+        FinalizationHelper.checkEquals(finalized.get(), 0, "finalize() still must not have run");
+    }
+
+    static void registerCleanerTarget(Cleaner cleaner, final AtomicInteger cleaned) {
+        cleaner.register(new Object(), () -> cleaned.incrementAndGet());
+    }
+
+    public static void main(String[] args) {
+        testFinalizeSkippedWhenDisabled();
+        testReferencesAndCleanerStillWork();
+        System.out.println("JLS.12.6.DISABLED_JEP421 passed");
+    }
+}

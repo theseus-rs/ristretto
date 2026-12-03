@@ -1,0 +1,222 @@
+# Java SE 8-25 JLS §12.6 Finalization & JEP 421 conformance catalog (jls/finalization).
+version = 2
+suite = "jls/finalization"
+id_prefix = "JLS.12.6."
+inventory = true
+
+[spec]
+jls12_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6"
+jls12_6_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1"
+jls12_6_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.2"
+jls17_4_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5"
+jep421 = "https://openjdk.org/jeps/421"
+ref = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html"
+
+[[case]]
+id = "JLS.12.6.BASIC_INVOCATION"
+spec = ["jls12_6", "jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testUnreachableFinalized", "Test.java#testReachableNotFinalized"]
+contended = true
+timeout_secs = 30
+expect = "Unreachable objects overriding finalize() are finalized with intact field state; strongly reachable objects are not finalized."
+
+[[case]]
+id = "JLS.12.6.AT_MOST_ONCE"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testGcInvokesAtMostOnce", "Test.java#testExplicitCallDoesNotSuppressGcFinalization"]
+contended = true
+timeout_secs = 30
+expect = "The JVM invokes finalize() at most once per object, and an explicit user call to finalize() does not suppress that single JVM invocation."
+
+[[case]]
+id = "JLS.12.6.RESURRECTION"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testResurrectionAndSecondDeath"]
+contended = true
+timeout_secs = 30
+expect = "Resurrecting an object inside finalize() preserves its identity and state; once released again it is collected without re-running finalize()."
+
+[[case]]
+id = "JLS.12.6.RESURRECTION_SUBGRAPH"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testSubgraphPreserved"]
+contended = true
+timeout_secs = 30
+expect = "Resurrecting a finalizable object retains its reachable object subgraph with intact field values."
+
+[[case]]
+id = "JLS.12.6.EXCEPTION_IGNORED"
+spec = ["jls12_6"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testExceptionsSwallowedAndFinalizerSurvives"]
+contended = true
+timeout_secs = 30
+expect = "Uncaught RuntimeException, Error, and checked exceptions thrown by finalize() are ignored and do not prevent subsequent finalizers from running."
+
+[[case]]
+id = "JLS.12.6.INHERITANCE_CHAIN"
+spec = ["jls12_6"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testSuperChaining", "Test.java#testOverrideWithoutSuper", "Test.java#testInheritedFinalize"]
+contended = true
+timeout_secs = 30
+expect = "Subclass finalize() chains to super.finalize() only when explicitly invoked, and subclasses without overrides inherit superclass finalize()."
+
+[[case]]
+id = "JLS.12.6.EMPTY_FINALIZE"
+spec = ["jls12_6", "jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testEmptyAndSubclassOverride"]
+contended = true
+timeout_secs = 30
+expect = "Classes with empty finalize() bodies collect cleanly, and subclasses overriding an empty finalize() still execute their own finalize()."
+
+[[case]]
+id = "JLS.12.6.CONSTRUCTOR_EXCEPTION"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testThrowAfterObjectInitFinalizes", "Test.java#testThrowBeforeObjectInitDoesNotFinalize"]
+contended = true
+timeout_secs = 30
+expect = "An object whose constructor throws after Object.<init>() completes is still finalized; throwing before Object.<init>() completes prevents finalization."
+
+[[case]]
+id = "JLS.12.6.CLONE_FINALIZATION"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testCloneIndependentlyFinalized"]
+contended = true
+timeout_secs = 30
+expect = "Object.clone() of a finalizable Cloneable object produces an independently finalizable instance; original and clone are each finalized once."
+
+[[case]]
+id = "JLS.12.6.DESERIALIZATION_FINALIZATION"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testSerializableFinalized", "Test.java#testExternalizableFinalized"]
+contended = true
+timeout_secs = 30
+expect = "Deserialized Serializable and Externalizable instances overriding finalize() are registered and finalized once when unreachable."
+
+[[case]]
+id = "JLS.12.6.CYCLIC_FINALIZABLE_GRAPH"
+spec = ["jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testMutualCycle", "Test.java#testThreeNodeCycle"]
+contended = true
+timeout_secs = 30
+expect = "Unreachable cycles of finalizable objects are all finalized once each."
+
+[[case]]
+id = "JLS.12.6.WEAK_BEFORE_FINALIZE"
+spec = ["jls12_6_1", "ref"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testWeakClearedBeforeFinalizeAndResurrection"]
+contended = true
+timeout_secs = 30
+expect = "WeakReferences to a finalizable object are cleared before finalization even if finalize() resurrects the object."
+
+[[case]]
+id = "JLS.12.6.FINALIZE_BEFORE_PHANTOM"
+spec = ["jls12_6_1", "ref"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testPhantomWaitsForFinalizeAndResurrectionRelease"]
+contended = true
+timeout_secs = 30
+expect = "PhantomReferences are not enqueued until after finalization completes and any resurrected reference is dropped."
+
+[[case]]
+id = "JLS.12.6.FINALIZABLE_REFERENCE_SUBCLASS"
+spec = ["jls12_6_1", "ref"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testWeakReferenceSubclassFinalized"]
+contended = true
+timeout_secs = 30
+expect = "A WeakReference subclass that overrides finalize() has its referent cleared and its own finalize() executed."
+
+[[case]]
+id = "JLS.12.6.RUN_FINALIZATION"
+spec = ["jls12_6"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testSystemAndRuntimeRunFinalization"]
+contended = true
+timeout_secs = 30
+expect = "System.runFinalization() and Runtime.getRuntime().runFinalization() run safely when idle and drain pending finalizers across JDK 8-25."
+
+[[case]]
+id = "JLS.12.6.FINALIZER_THREAD_SEMANTICS"
+spec = ["jls12_6"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testDaemonThreadAndMonitorFree"]
+contended = true
+timeout_secs = 30
+expect = "finalize() runs on a daemon thread different from the allocating thread, holds no monitor on this, and can acquire synchronized(this)."
+
+[[case]]
+id = "JLS.12.6.JMM_HAPPENS_BEFORE"
+spec = ["jls12_6", "jls17_4_5"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testConstructorHappensBeforeFinalize"]
+contended = true
+timeout_secs = 30
+expect = "Constructor completion happens-before finalize() execution so plain and final fields initialized in constructors are visible in finalize()."
+
+[[case]]
+id = "JLS.12.6.REACHABILITY_FENCE"
+spec = ["jls12_6_2", "ref"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main", "Test.java#testFencePreventsPrematureFinalization", "Test.java#testFenceNullSafe"]
+contended = true
+timeout_secs = 30
+expect = "Reference.reachabilityFence keeps an object strongly reachable until after the fence returns and safely accepts null."
+
+[[case]]
+id = "JLS.12.6.CLEANER_LIFECYCLE"
+spec = ["jep421", "ref"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main", "Test.java#testAutomaticClean", "Test.java#testExplicitCleanIdempotent", "Test.java#testExceptionIsolated"]
+contended = true
+timeout_secs = 30
+expect = "java.lang.ref.Cleaner runs actions once on GC or explicit clean(), ignores duplicate clean() calls, and isolates exceptions."
+
+[[case]]
+id = "JLS.12.6.JIT_REACHABILITY"
+spec = ["jls12_6_1", "jls12_6_2"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testHotLoopFinalization", "Test.java#testExceptionPathFinalization"]
+contended = true
+timeout_secs = 30
+expect = "JIT-compiled hot loops and exception paths register finalizable objects and allow collection without double-finalization."
+
+[[case]]
+id = "JLS.12.6.DISABLED_JEP421"
+spec = ["jep421", "ref"]
+java = "$jdk21_plus"
+jvm_args = ["--finalization=disabled"]
+evidence = ["Test.java#main", "Test.java#testFinalizeSkippedWhenDisabled", "Test.java#testReferencesAndCleanerStillWork"]
+contended = true
+timeout_secs = 30
+expect = "With --finalization=disabled (JEP 421), finalize() is never invoked while WeakReference, PhantomReference, and Cleaner continue to work."
+
+[[case]]
+id = "JLS.12.6.DISABLED_CLONE_AND_DESER"
+spec = ["jep421"]
+java = "$jdk21_plus"
+jvm_args = ["--finalization=disabled"]
+evidence = ["Test.java#main", "Test.java#testCloneDeserCtorThrowSkippedWhenDisabled"]
+contended = true
+timeout_secs = 30
+expect = "With --finalization=disabled, cloned, deserialized, and constructor-throwing objects are collected without running finalize()."
+
+[[case]]
+id = "JLS.12.6.STRESS_CONCURRENT"
+spec = ["jls12_6", "jls12_6_1"]
+java = "$all"
+evidence = ["Test.java#main", "Test.java#testConcurrentAllocationAndFinalization"]
+contended = true
+timeout_secs = 45
+expect = "Concurrent multi-threaded allocation of normal, throwing, and resurrecting finalizable objects finalizes every object at most once without stalling."

@@ -138,16 +138,26 @@ def catalog(path: Path, data: dict, ids: set[str]):
         if status == "implemented":
             require("fixture" not in case, f"{key}: v2 derives fixture path deterministically from id")
             fixture = (scope / dir_name).resolve()
-            require(
-                fixture.is_relative_to(scope) and (fixture / "Test.java").is_file(),
-                f"{key}: expected 1:1 fixture {fixture / 'Test.java'}",
-            )
+            is_module_case = "main_module" in case
+            if is_module_case:
+                modules_dir = fixture / "modules"
+                require(
+                    fixture.is_relative_to(scope)
+                    and modules_dir.is_dir()
+                    and any(modules_dir.rglob("module-info.java")),
+                    f"{key}: expected JPMS module fixture with modules/*/module-info.java in {fixture}",
+                )
+            else:
+                require(
+                    fixture.is_relative_to(scope) and (fixture / "Test.java").is_file(),
+                    f"{key}: expected 1:1 fixture {fixture / 'Test.java'}",
+                )
             require(
                 fixture not in indexed_dirs,
                 f"{key}: duplicate 1:1 directory {fixture} (already owned by {indexed_dirs.get(fixture)})",
             )
             indexed_dirs[fixture] = key
-            ev_list = case.get("evidence", ["Test.java#main"])
+            ev_list = case.get("evidence", [] if is_module_case else ["Test.java#main"])
             sources = [evidence(fixture, entry) for entry in ev_list]
             require(sources, f"{key}: missing executable evidence")
         else:
@@ -203,8 +213,8 @@ def catalog(path: Path, data: dict, ids: set[str]):
                 continue
             require(child.is_dir(), f"unexpected file in suite {scope}: {child}")
             require(
-                (child / "Test.java").is_file(),
-                f"fixture directory missing Test.java: {child}",
+                (child / "Test.java").is_file() or (child / "modules").is_dir(),
+                f"fixture directory missing Test.java or modules/: {child}",
             )
             require(
                 child.resolve() in indexed_dirs,

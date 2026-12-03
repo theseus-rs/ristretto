@@ -67,6 +67,34 @@ pub fn compile_sources(
     java8_bytecode: bool,
     timeout: Duration,
 ) -> Result<Output> {
+    compile_sources_with_args(
+        home,
+        source_dir,
+        class_dir,
+        sources,
+        extra_classpath,
+        &[],
+        java_release,
+        java8_bytecode,
+        timeout,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit javac invocation parameters"
+)]
+pub fn compile_sources_with_args(
+    home: &Path,
+    source_dir: &Path,
+    class_dir: &Path,
+    sources: &[PathBuf],
+    extra_classpath: &[PathBuf],
+    extra_javac_args: &[String],
+    java_release: Option<&str>,
+    java8_bytecode: bool,
+    timeout: Duration,
+) -> Result<Output> {
     std::fs::create_dir_all(class_dir)?;
     let mut javac = command(home, "javac");
     javac.arg("-parameters");
@@ -80,6 +108,7 @@ pub fn compile_sources(
     } else if java8_bytecode {
         javac.args(["-source", "8", "-target", "8"]);
     }
+    javac.args(extra_javac_args);
     let mut cp_entries = Vec::with_capacity(extra_classpath.len() + 1);
     cp_entries.push(source_dir.to_path_buf());
     cp_entries.extend(extra_classpath.iter().cloned());
@@ -90,6 +119,39 @@ pub fn compile_sources(
         .arg(class_dir)
         .arg("-cp")
         .arg(classpath)
+        .args(sources)
+        .current_dir(source_dir);
+    let output = process::run(&mut javac, timeout)?;
+    output.require_success()?;
+    Ok(output)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit javac module compilation parameters"
+)]
+pub fn compile_modules(
+    home: &Path,
+    source_dir: &Path,
+    module_source_dir: &Path,
+    module_out_dir: &Path,
+    sources: &[PathBuf],
+    extra_javac_args: &[String],
+    java_release: Option<&str>,
+    timeout: Duration,
+) -> Result<Output> {
+    std::fs::create_dir_all(module_out_dir)?;
+    let mut javac = command(home, "javac");
+    javac.arg("-parameters");
+    if let Some(release) = java_release {
+        javac.args(["--release", release]);
+    }
+    javac.args(extra_javac_args);
+    javac
+        .arg("--module-source-path")
+        .arg(module_source_dir)
+        .arg("-d")
+        .arg(module_out_dir)
         .args(sources)
         .current_dir(source_dir);
     let output = process::run(&mut javac, timeout)?;

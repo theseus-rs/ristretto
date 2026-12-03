@@ -93,6 +93,9 @@ pub trait VM: Send + Sync {
     /// Get whether preview features are enabled.
     fn preview_features(&self) -> bool;
 
+    /// Get whether object finalization is enabled (JEP 421 `--finalization=enabled|disabled`).
+    fn finalization_enabled(&self) -> bool;
+
     /// Get the standard input stream.
     fn stdin(&self) -> Arc<Mutex<dyn Read + Send + Sync>>;
 
@@ -222,6 +225,10 @@ impl<V: VM> VM for Arc<V> {
 
     fn preview_features(&self) -> bool {
         (**self).preview_features()
+    }
+
+    fn finalization_enabled(&self) -> bool {
+        (**self).finalization_enabled()
     }
 
     fn stdin(&self) -> Arc<Mutex<dyn Read + Send + Sync>> {

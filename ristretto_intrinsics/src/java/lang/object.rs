@@ -28,6 +28,9 @@ pub async fn init<T: Thread + 'static>(
 }
 
 async fn register_finalizer<T: Thread + 'static>(thread: &Arc<T>, value: &Value) -> Result<()> {
+    if !thread.vm()?.finalization_enabled() {
+        return Ok(());
+    }
     let class = value.as_object_ref()?.class().clone();
     if let Ok(method) = class.resolve_method("finalize", "()V")
         && method.declaring_class.name() != "java/lang/Object"

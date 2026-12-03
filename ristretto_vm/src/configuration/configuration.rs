@@ -32,6 +32,7 @@ pub struct Configuration {
     pub(super) interpreted: bool,
     pub(super) batch_compilation: bool,
     pub(super) preview_features: bool,
+    pub(super) finalization_enabled: bool,
     pub(super) verify_mode: VerifyMode,
     pub(super) max_java_stack_size: usize,
     // Garbage collector
@@ -132,6 +133,14 @@ impl Configuration {
     #[must_use]
     pub fn preview_features(&self) -> bool {
         self.preview_features
+    }
+
+    /// Returns whether object finalization is enabled (JEP 421).
+    ///
+    /// Defaults to `true`. Set to `false` via `--finalization=disabled`.
+    #[must_use]
+    pub fn finalization_enabled(&self) -> bool {
+        self.finalization_enabled
     }
 
     /// Returns the verification mode for class files.
@@ -282,6 +291,7 @@ impl Debug for Configuration {
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)
+            .field("finalization_enabled", &self.finalization_enabled)
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("module_path", &self.module_path)
