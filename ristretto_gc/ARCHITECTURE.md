@@ -288,3 +288,27 @@ JVM object instances, primitive arrays, and reference arrays allocate directly i
 - **`FrameValue`**: Unrooted 16-byte `Copy` enum (`Unused | Int | Long | Float | Double | Object(HeapRef)`) backing `LocalVariables` and `OperandStack`.
 - **Unpinned synchronous execution**: While executing synchronously inside `JavaStack`, `LocalVariables` and `OperandStack` leave `pinned = None` and expose raw `HeapRef`s directly to the collector via `Thread`'s registered `FrameRootScanner`. Stack manipulation (`aload`, `astore`, `dup`, `pop`, `swap`), field/array operations (`flat_fast.rs`), and synchronous calls/returns perform **zero** atomic root-table operations; slots are pinned only when leasing frames outside `JavaStack` or crossing `.await` boundaries.
 - **Per-class fast caches (`AllocRefCache`)**: Caches `(type_id, instance_size, extra_flags, class)` for synchronous `new`/`newarray`/`anewarray` and `CachedTypeCheck` entries for synchronous `checkcast`/`instanceof`.
+
+---
+
+## Flat-Heap Cranelift Fast-Path JIT Integration
+
+`ristretto_jit::fast` and `ristretto_vm::fast_jit` compile hot Java methods directly against the flat Immix heap layout using Cranelift, eliminating interpreter dispatch and FFI round-trips on the allocation, barrier, and safepoint hot paths.
+
+### Pinned Context & Inline Caches (`ristretto_jit/src/fast/abi.rs`)
+
+- **`FastJitContext` (`#[repr(C)]`)**: Passed in register 0 to every compiled `FastFunction`. Holds live TLAB pointers (`tlab_cursor`, `tlab_limit`, `tlab_span_start`, `alloc_mark_word`, `local_alloc_objects`), collector barrier/safepoint addresses (`safepoint_flag`, `satb_active`, `card_table_bias`, `arena_base`, `arena_len`), `shadow_frame_top`, `pending_exception`, `vm_ctx`, `object_array_type_id`, and `call_depth` (bounded by `MAX_FAST_CALL_DEPTH = 512`).
+- **`FastShadowFrame` (`#[repr(C)]`)**: Compile-time asserted byte-for-byte identical to `ristretto_gc::ShadowFrame`, linked on the native stack and populated only across GC-safe slow-path FFI calls and safepoint polls using liveness sets from `ReferenceLiveness`.
+- **`FastIcTable`**: Per-function pinned inline caches (`AllocIc`, `FieldIc`, `StaticIc`, `TypeCheckIc`, `CallIc`) holding resolved offsets, `type_id`s, `StaticFieldStorage::raw` pointers, and monomorphic compiled callee pointers while retaining strong `Arc` ownership of backing metadata.
+- **Register calling convention**: Up to `MAX_REG_ARGS = 4` Java arguments pass directly in CPU registers `(ctx, a0..a3) -> u64`; higher arities use `(ctx, args_ptr) -> u64`.
+
+### Inline GC Lowering (`ristretto_jit/src/fast/compiler.rs`)
+
+- **Inline TLAB bump allocation (`new`, `newarray`, `anewarray`)**: Loads `tlab_cursor`/`tlab_limit`, performs a single unsigned bounds check (`next <= limit`), advances `tlab_cursor`, writes the 16-byte `ObjectHeader`, sets the `BlockHeader::obj_start_bitmap` bit non-atomically (the TLAB exclusively owns its active block), and zeroes the payload inline.
+- **Inline write barriers (`putfield`, `putstatic`, `aastore`)**:
+  1. 1-byte load of `*satb_active`; only when non-zero does the cold branch load the overwritten reference, spill live references to `FastShadowFrame`, and invoke `jit_fast_satb_barrier`.
+  2. Plain or `volatile` atomic store.
+  3. Card mark `*(card_table_bias + (slot_addr >> 9)) = 0` when storing a non-null reference inside the contiguous arena.
+- **Loop-backedge safepoint polls**: Every backward branch checks `*safepoint_flag` (1 byte) and branches cold to spill live references into `FastShadowFrame` and call `jit_fast_safepoint_poll`.
+- **Bytecode inlining & intrinsics**: `InlineProvider` inlines small callees (`<= 260` instructions, up to `MAX_INLINE_DEPTH = 2`) and lowers hot intrinsics (`System.nanoTime`, `Long/Integer.numberOfLeadingZeros`, `Math.min/max`, no-op `Object.<init>`) directly into Cranelift IR.
+- **GC-safe async FFI slow paths (`ristretto_vm/src/fast_jit.rs`)**: Slow paths (`run_async_gc_safe`) flush the JIT TLAB and `ShadowFrame` (`jit_tlab_sync_out`), detach the `ExecutionContext` (`gc_ctx.detach_while`) before running `block_in_place` / `block_on` for async VM operations (class loading, monitors, OOM recovery), and re-sync the TLAB on return (`jit_tlab_sync_in`) so blocking slow paths never delay zero-STW GC handshakes.

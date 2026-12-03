@@ -36,11 +36,11 @@
 //! 6. Cache the resolved method
 
 use crate::Result;
+use crate::Thread;
 use crate::frame::Frame;
 use crate::java_object::JavaObject;
 use crate::method_ref_cache::{InvokeKind, MethodRefError, MethodRefErrorKind, ResolvedMethodRef};
 use crate::module_system::{ALL_UNNAMED, AccessCheckResult, ModuleSystem};
-use crate::thread::Thread;
 use ristretto_classfile::{ClassAccessFlags, Constant, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, ResolvedMethod};
 use ristretto_types::Assignable;
@@ -75,10 +75,23 @@ pub async fn resolve_method_ref(
     invoke_kind: InvokeKind,
 ) -> Result<Arc<ResolvedMethodRef>> {
     let thread = frame.thread()?;
-    let caller_class = frame.class();
-    let entry = frame.method_refs()?.get(method_index).ok_or(
-        ristretto_classfile::Error::InvalidConstantPoolIndex(method_index),
-    )?;
+    resolve_method_ref_for_class(&thread, frame.class(), method_index, invoke_kind).await
+}
+
+/// Resolves a method reference on behalf of `caller_class` (shared by interpreter and fast JIT).
+pub async fn resolve_method_ref_for_class(
+    thread: &Arc<Thread>,
+    caller_class: &Arc<Class>,
+    method_index: u16,
+    invoke_kind: InvokeKind,
+) -> Result<Arc<ResolvedMethodRef>> {
+    let vm = thread.vm()?;
+    let refs = vm.method_ref_cache().for_class(caller_class);
+    let entry =
+        refs.get(method_index)
+            .ok_or(ristretto_classfile::Error::InvalidConstantPoolIndex(
+                method_index,
+            ))?;
     if let Some(resolved) = entry.get(invoke_kind) {
         return Ok(resolved.clone());
     }
@@ -106,12 +119,11 @@ pub async fn resolve_method_ref(
 
     // Get class name, load and check class accessibility (JVMS §5.4.3.1 / §5.4.4)
     let class_name = constant_pool.try_get_class(class_index)?;
-    let target_class = resolve_symbolic_class(&thread, caller_class, class_name).await?;
+    let target_class = resolve_symbolic_class(thread, caller_class, class_name).await?;
     let class_name = class_name.to_str_lossy();
 
     // Validate class vs interface for the invoke kind
     validate_class_kind(&target_class, invoke_kind, is_interface_method, &class_name)?;
-
     // Get method name and descriptor
     let (name_index, descriptor_index) =
         constant_pool.try_get_name_and_type(name_and_type_index)?;
@@ -129,7 +141,7 @@ pub async fn resolve_method_ref(
 
     // Check member accessibility (JVMS §5.4.4)
     check_method_access(
-        &thread,
+        thread,
         caller_class,
         &target_class,
         &resolved_class,
@@ -170,7 +182,7 @@ pub async fn resolve_method_ref(
         )
     {
         resolved_ref.call_site_type =
-            Some(super::get_method_type(&thread, caller_class, &method_descriptor).await?);
+            Some(super::get_method_type(thread, caller_class, &method_descriptor).await?);
     }
     Ok(entry.store(Arc::new(resolved_ref)))
 }

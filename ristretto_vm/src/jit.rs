@@ -65,6 +65,46 @@ pub struct Compiler {
     /// The underlying JIT compiler from `ristretto_jit`
     #[expect(clippy::struct_field_names)]
     jit_compiler: ristretto_jit::Compiler,
+    /// Production flat-heap fast-path Cranelift compiler.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "distinct flat-heap compiler tier alongside jit_compiler"
+    )]
+    fast_compiler: ristretto_jit::fast::FastCompiler,
+    /// Per-VM cache of compiled flat-heap fast functions (`None` = rejected/uncompilable).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    fast_cache: Arc<DashMap<usize, Option<Arc<ristretto_jit::fast::FastFunction>>>>,
+    /// Invocation counters for tiered compilation of hot methods.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    fast_invocations: DashMap<usize, std::sync::atomic::AtomicU32>,
     /// Per-VM function cache for compiled functions (wrapped in Arc for sharing with background task)
     function_cache: Arc<DashMap<usize, Option<Arc<Function>>>>,
     /// Per-VM compilation queue for background batch processing
@@ -109,8 +149,53 @@ impl Compiler {
             }
         };
 
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        let fast_compiler = ristretto_jit::fast::FastCompiler::from_compiler(&jit_compiler);
+
         Some(Self {
             jit_compiler,
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            fast_compiler,
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            fast_cache: Arc::new(DashMap::new()),
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            fast_invocations: DashMap::new(),
             function_cache: Arc::new(DashMap::new()),
             compilation_queue: Mutex::new(None),
             batch_compilation_enabled: batch_compilation,
@@ -118,6 +203,193 @@ impl Compiler {
             #[cfg(feature = "execution-profile")]
             execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
         })
+    }
+
+    /// Returns `true` if a legacy/experimental compiled function is already cached for `key`.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn has_legacy_function(&self, key: usize) -> bool {
+        self.function_cache
+            .get(&key)
+            .is_some_and(|entry| entry.is_some())
+    }
+
+    /// Tiered lookup / compilation for the production flat-heap fast JIT tier.
+    ///
+    /// Compiles immediately for entry points (`main`/`run`), application methods with loops,
+    /// or once a method reaches the hot invocation threshold (`16` calls), avoiding cold JDK
+    /// bootstrap compilation overhead.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) async fn compile_fast(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted || method.is_native() || method.is_abstract() {
+            return None;
+        }
+        let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.clone();
+        }
+        // Preserve legacy cooperative JIT behavior when batch compilation is disabled
+        // (used by explicit cooperative-cancellation and experimental continuation tests).
+        if !self.batch_compilation_enabled {
+            return None;
+        }
+        if is_stack_sensitive_method(class, method)
+            || !ristretto_jit::fast::FastCompiler::can_compile(
+                class.class_file(),
+                method.definition(),
+            )
+        {
+            self.fast_cache.insert(key, None);
+            return None;
+        }
+        let name = class.name();
+        let method_name = method.name();
+        let is_jdk = is_jdk_class_name(name);
+        // Never eagerly compile JDK daemon thread loops (e.g. ReferenceHandler.run) so
+        // Tokio runtime shutdown can cancel idle daemon tasks cleanly.
+        let eager = !is_jdk
+            && (matches!(method_name, "main" | "run")
+                || ristretto_jit::fast::FastCompiler::has_loop(method.definition()));
+        if !eager {
+            let count = self
+                .fast_invocations
+                .entry(key)
+                .or_insert_with(|| std::sync::atomic::AtomicU32::new(0))
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count < 15 {
+                return None;
+            }
+        }
+        self.compile_fast_eager(vm, thread, class, method).await
+    }
+
+    /// Synchronously compiles `method` via the flat-heap fast JIT compiler with bytecode inlining
+    /// of eligible hot callees (used by `CallIc` and hot/loop triggers).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) async fn compile_fast_eager(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || !self.batch_compilation_enabled
+            || method.is_native()
+            || method.is_abstract()
+        {
+            return None;
+        }
+        let cname = class.name();
+        if cname.starts_with("java/lang/ref/Reference$")
+            || cname.starts_with("java/lang/ref/Finalizer$")
+        {
+            return None;
+        }
+        let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.clone();
+        }
+        if is_stack_sensitive_method(class, method)
+            || !ristretto_jit::fast::FastCompiler::can_compile(
+                class.class_file(),
+                method.definition(),
+            )
+        {
+            self.fast_cache.insert(key, None);
+            return None;
+        }
+        let inliner = preload_inline_provider(vm, thread, class, method).await;
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let heap = crate::fast_jit::flat_heap_abi();
+        let class_ptr = Arc::as_ptr(class) as usize;
+        let compiled = match self.fast_compiler.compile_with_inliner(
+            class.class_file(),
+            method.definition(),
+            class_ptr,
+            heap,
+            &symbols,
+            &inliner,
+        ) {
+            Ok(function) => {
+                // Keep `declaring_class` alive for as long as the compiled code exists.
+                function.ic_table().retain_owner(class.clone());
+                let arc = Arc::new(function);
+                if std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some() {
+                    #[expect(clippy::print_stderr, reason = "opt-in diagnostic trace")]
+                    {
+                        eprintln!(
+                            "[fast-jit OK] {}.{}{}",
+                            class.name(),
+                            method.name(),
+                            method.descriptor()
+                        );
+                    }
+                }
+                info!(
+                    "fast-JIT compiled {}.{}{}",
+                    class.name(),
+                    method.name(),
+                    method.descriptor()
+                );
+                Some(arc)
+            }
+            Err(error) => {
+                if std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some() {
+                    #[expect(clippy::print_stderr, reason = "opt-in diagnostic trace")]
+                    {
+                        eprintln!(
+                            "[fast-jit ERR] {}.{}{}: {error}",
+                            class.name(),
+                            method.name(),
+                            method.descriptor()
+                        );
+                    }
+                }
+                debug!(
+                    "fast-JIT skipped {}.{}{}: {error}",
+                    class.name(),
+                    method.name(),
+                    method.descriptor()
+                );
+                None
+            }
+        };
+        self.fast_cache.insert(key, compiled.clone());
+        compiled
     }
 
     /// Gets a cached function by its cache key.
@@ -490,6 +762,406 @@ fn process_compilation_batch(
             function_cache.insert(key, function);
         });
     });
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn is_jdk_class_name(name: &str) -> bool {
+    name.starts_with("java/")
+        || name.starts_with("jdk/")
+        || name.starts_with("sun/")
+        || name.starts_with("com/sun/")
+}
+
+/// Returns `true` if `method` is `@CallerSensitive` or part of stack-walking / reflection /
+/// `AccessController` machinery whose frames must remain visible on `Thread`'s Java call stack
+/// (so it must execute via normal VM dispatch rather than direct fast-JIT calls or inlining).
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool {
+    let cname = class.name();
+    if cname.starts_with("jdk/internal/reflect/")
+        || cname.starts_with("sun/reflect/")
+        || cname == "java/security/AccessController"
+        || cname.starts_with("java/lang/StackWalker")
+        || cname.starts_with("java/lang/StackStreamFactory")
+    {
+        return true;
+    }
+    let cp = &class.class_file().constant_pool;
+    for attr in &method.definition().attributes {
+        let (ristretto_classfile::attributes::Attribute::RuntimeVisibleAnnotations {
+            annotations,
+            ..
+        }
+        | ristretto_classfile::attributes::Attribute::RuntimeInvisibleAnnotations {
+            annotations,
+            ..
+        }) = attr
+        else {
+            continue;
+        };
+        for ann in annotations {
+            if let Ok(ann_type) = cp.try_get_utf8(ann.type_index)
+                && (ann_type == "Ljdk/internal/reflect/CallerSensitive;"
+                    || ann_type == "Lsun/reflect/CallerSensitive;")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+struct VmInlineProvider<'a> {
+    vm: &'a VM,
+    by_ptr: ahash::AHashMap<usize, Arc<Class>>,
+    by_name: ahash::AHashMap<String, Arc<Class>>,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn register_inline_class(
+    class: &Arc<Class>,
+    by_ptr: &mut ahash::AHashMap<usize, Arc<Class>>,
+    by_name: &mut ahash::AHashMap<String, Arc<Class>>,
+) {
+    let mut current = Some(class.clone());
+    while let Some(cur) = current {
+        let ptr = Arc::as_ptr(&cur) as usize;
+        if by_ptr.contains_key(&ptr) {
+            break;
+        }
+        by_name
+            .entry(cur.name().to_owned())
+            .or_insert_with(|| cur.clone());
+        by_ptr.insert(ptr, cur.clone());
+        current = cur.parent().ok().flatten();
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+async fn preload_inline_provider<'a>(
+    vm: &'a VM,
+    thread: &Thread,
+    root_class: &Arc<Class>,
+    root_method: &Arc<Method>,
+) -> VmInlineProvider<'a> {
+    let mut by_ptr = ahash::AHashMap::default();
+    let mut by_name = ahash::AHashMap::default();
+    register_inline_class(root_class, &mut by_ptr, &mut by_name);
+
+    // Avoid triggering extra class loads when compiling JDK library methods; same-class helpers
+    // still inline directly from `root_class`.
+    if !is_jdk_class_name(root_class.name()) {
+        let mut visited_methods = ahash::AHashSet::default();
+        visited_methods.insert(cache_key(root_method));
+        let mut worklist = vec![(root_class.clone(), root_method.clone(), 0_usize)];
+
+        while let Some((cur_class, cur_method, depth)) = worklist.pop() {
+            if depth >= 2 {
+                continue;
+            }
+            let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
+                if let ristretto_classfile::attributes::Attribute::Code { code, .. } = attr {
+                    Some(code)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let cp = cur_class.constant_pool();
+            for ins in instructions {
+                let cp_index = match ins {
+                    ristretto_classfile::attributes::Instruction::Invokestatic(i)
+                    | ristretto_classfile::attributes::Instruction::Invokespecial(i)
+                    | ristretto_classfile::attributes::Instruction::Invokevirtual(i) => *i,
+                    _ => continue,
+                };
+                let Some(ristretto_classfile::Constant::MethodRef {
+                    class_index,
+                    name_and_type_index,
+                }) = cp.get(cp_index)
+                else {
+                    continue;
+                };
+                let Ok(target_class_name) = cp.try_get_class(*class_index) else {
+                    continue;
+                };
+                let target_str = target_class_name.to_str_lossy();
+                if target_str.starts_with('[') || is_jdk_class_name(&target_str) {
+                    continue;
+                }
+                let target_class = if let Some(existing) = by_name.get(target_str.as_ref()) {
+                    existing.clone()
+                } else if let Ok(loaded) = thread
+                    .load_referenced_class(&cur_class, target_class_name)
+                    .await
+                {
+                    register_inline_class(&loaded, &mut by_ptr, &mut by_name);
+                    loaded
+                } else {
+                    continue;
+                };
+                if depth + 1 < 2
+                    && let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(*name_and_type_index)
+                    && let (Ok(mname), Ok(mdesc)) =
+                        (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
+                    && let Ok(resolved) =
+                        target_class.resolve_method(&mname.to_str_lossy(), &mdesc.to_str_lossy())
+                    && visited_methods.insert(cache_key(&resolved.method))
+                {
+                    register_inline_class(&resolved.declaring_class, &mut by_ptr, &mut by_name);
+                    worklist.push((resolved.declaring_class, resolved.method, depth + 1));
+                }
+            }
+        }
+    }
+
+    VmInlineProvider {
+        vm,
+        by_ptr,
+        by_name,
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn class_package(class: &Class) -> &str {
+    let name = class.name();
+    match name.rfind('/') {
+        Some(idx) => name.get(..idx).unwrap_or(""),
+        None => "",
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "JVMS method resolution, access validation, and dispatch gating kept inline together"
+    )]
+    fn with_inline_callee(
+        &self,
+        caller_class_ptr: usize,
+        invoke_kind: u32,
+        cp_index: u16,
+        f: &mut ristretto_jit::fast::InlineCalleeCallback<'_>,
+    ) -> bool {
+        if invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE {
+            return false;
+        }
+        let Some(caller_class) = self.by_ptr.get(&caller_class_ptr) else {
+            return false;
+        };
+        let cp = caller_class.constant_pool();
+        let Some(ristretto_classfile::Constant::MethodRef {
+            class_index,
+            name_and_type_index,
+        }) = cp.get(cp_index)
+        else {
+            return false;
+        };
+        let Ok(target_class_name) = cp.try_get_class(*class_index) else {
+            return false;
+        };
+        let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(*name_and_type_index) else {
+            return false;
+        };
+        let (Ok(method_name), Ok(descriptor)) =
+            (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
+        else {
+            return false;
+        };
+        let target_name_str = target_class_name.to_str_lossy();
+        let Some(referenced_class) = self.by_name.get(target_name_str.as_ref()) else {
+            return false;
+        };
+        if referenced_class.is_interface() || referenced_class.is_array() {
+            return false;
+        }
+        let same_package = class_package(caller_class) == class_package(referenced_class);
+        if !referenced_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::PUBLIC)
+            && !same_package
+        {
+            return false;
+        }
+        let caller_mod = caller_class.module_name().ok().flatten();
+        let target_mod = referenced_class.module_name().ok().flatten();
+        if caller_mod.is_some() && target_mod.is_some() && caller_mod != target_mod {
+            return false;
+        }
+
+        let method_name_str = method_name.to_str_lossy();
+        let descriptor_str = descriptor.to_str_lossy();
+        let Ok(resolved) = referenced_class.resolve_method(&method_name_str, &descriptor_str)
+        else {
+            return false;
+        };
+
+        let target = match invoke_kind {
+            ristretto_jit::fast::FAST_INVOKE_STATIC => {
+                if !resolved.method.is_static() {
+                    return false;
+                }
+                if !Arc::ptr_eq(&resolved.declaring_class, caller_class)
+                    && !matches!(resolved.declaring_class.is_initialized(), Ok(true))
+                {
+                    return false;
+                }
+                resolved
+            }
+            ristretto_jit::fast::FAST_INVOKE_SPECIAL => {
+                if resolved.method.is_static() {
+                    return false;
+                }
+                let Ok(selected) = referenced_class.select_special_method(caller_class, &resolved)
+                else {
+                    return false;
+                };
+                selected
+            }
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL => {
+                if resolved.method.is_static() {
+                    return false;
+                }
+                let class_is_final = referenced_class
+                    .class_file()
+                    .access_flags
+                    .contains(ristretto_classfile::ClassAccessFlags::FINAL);
+                let method_is_final = resolved
+                    .method
+                    .access_flags()
+                    .contains(ristretto_classfile::MethodAccessFlags::FINAL);
+                if !(class_is_final || method_is_final || resolved.method.is_private()) {
+                    return false;
+                }
+                resolved
+            }
+            _ => return false,
+        };
+
+        let declaring = &target.declaring_class;
+        let method = &target.method;
+        if method.is_native()
+            || method.is_abstract()
+            || is_stack_sensitive_method(declaring, method)
+            || method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+        {
+            return false;
+        }
+        let decl_same_pkg = class_package(caller_class) == class_package(declaring);
+        let accessible = if method.is_private() {
+            Arc::ptr_eq(caller_class, declaring)
+        } else if method.is_public() {
+            true
+        } else {
+            decl_same_pkg
+        };
+        if !accessible {
+            return false;
+        }
+        if self
+            .vm
+            .method_registry()
+            .method(declaring.name(), method.name(), method.descriptor())
+            .is_some()
+        {
+            return false;
+        }
+
+        let declaring_ptr = Arc::as_ptr(declaring) as usize;
+        let owner: Option<Arc<dyn std::any::Any + Send + Sync>> = Some(declaring.clone());
+        f(
+            declaring.class_file(),
+            method.definition(),
+            declaring_ptr,
+            owner,
+        );
+        true
+    }
+
+    fn is_object_init_noop(&self, caller_class_ptr: usize) -> bool {
+        let Some(caller_class) = self.by_ptr.get(&caller_class_ptr) else {
+            return false;
+        };
+        if !caller_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::FINAL)
+        {
+            return false;
+        }
+        caller_class
+            .resolve_method("finalize", "()V")
+            .is_ok_and(|resolved| resolved.declaring_class.name() == "java/lang/Object")
+    }
 }
 
 /// Executes a previously JIT-compiled method with the given parameters. It handles the conversion

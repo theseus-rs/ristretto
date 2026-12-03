@@ -1,0 +1,80 @@
+//! End-to-end tests for the production flat-heap Cranelift fast-path JIT tier.
+#![cfg(not(target_family = "wasm"))]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "integration tests use assertions in Result-returning tests"
+)]
+
+mod common;
+
+use ristretto_classloader::{JAVA_25_VERSION, Value};
+use ristretto_gc::{Configuration, GarbageCollector};
+use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn compile_fast_jit_fixture() -> Result<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tests/fixtures/fast_jit");
+    let output = root.join("../target/fast-jit-fixtures");
+    let home = common::java::home(JAVA_25_VERSION)?;
+    common::java::compile(
+        &home,
+        &source,
+        &output,
+        Some("8"),
+        false,
+        Duration::from_secs(30),
+    )?;
+    Ok(output)
+}
+
+#[test]
+fn fast_jit_tlab_shadow_frames_inlining_exceptions_and_barriers() -> Result<()> {
+    let output = compile_fast_jit_fixture()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .max_heap_bytes(16 * 1024 * 1024)
+                .allocation_threshold(512 * 1024)
+                .threads(2)
+                .build(),
+        );
+        let config = ConfigurationBuilder::new()
+            .garbage_collector(gc)
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&output)))
+            .interpreted(false)
+            .build()?;
+        let vm = VM::new(config).await?;
+        assert!(vm.is_jit_enabled(), "fast JIT must be enabled");
+
+        let stress_sum = vm
+            .try_invoke("Test", "runTlabAndShadowFrameStress()J", &[] as &[Value])
+            .await?
+            .as_i64()?;
+        let mut expected_sum = 0_i64;
+        for iter in 0..4000_i64 {
+            let mark = iter & 63;
+            expected_sum += 16 * mark + 120;
+        }
+        assert_eq!(stress_sum, expected_sum);
+
+        let caught = vm
+            .try_invoke("Test", "runInlinedExceptionPropagation()I", &[] as &[Value])
+            .await?
+            .as_i32()?;
+        assert_eq!(caught, 64 * 111);
+
+        let store_caught = vm
+            .try_invoke("Test", "runArrayStoreChecks()I", &[] as &[Value])
+            .await?
+            .as_i32()?;
+        assert_eq!(store_caught, 32);
+
+        Ok(())
+    })
+}

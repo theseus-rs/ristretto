@@ -11,9 +11,11 @@ use dashmap::DashMap;
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
 };
-use ristretto_classloader::{Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, Value};
+use ristretto_classloader::{
+    Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, StaticFieldStorage, Value,
+};
 use ristretto_gc::{GarbageCollector, HeapRef};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 pub(crate) type FieldRefEntry = OnceLock<Arc<ResolvedFieldRef>>;
 pub(crate) type FieldRefCache = ReferenceCache<FieldRefEntry>;
@@ -26,7 +28,7 @@ enum FieldStorage {
         is_volatile: bool,
         is_referent: bool,
     },
-    Static(Arc<RwLock<Value>>),
+    Static(Arc<StaticFieldStorage>),
 }
 
 /// The common receiver needs only a pointer comparison. Additional receiver classes are
@@ -82,6 +84,75 @@ impl ResolvedFieldRef {
 
     pub(crate) fn is_static(&self) -> bool {
         matches!(self.storage, FieldStorage::Static(_))
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn is_volatile(&self) -> bool {
+        self.field
+            .access_flags()
+            .contains(FieldAccessFlags::VOLATILE)
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn has_protected_receiver(&self) -> bool {
+        self.protected_receiver.is_some()
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn raw_instance_layout(&self) -> Option<(u32, FlatFieldKind, bool, bool)> {
+        match self.storage {
+            FieldStorage::Instance {
+                byte_offset,
+                kind,
+                is_volatile,
+                is_referent,
+            } => Some((byte_offset, kind, is_volatile, is_referent)),
+            FieldStorage::Static(_) => None,
+        }
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn static_storage_arc(&self) -> Option<Arc<StaticFieldStorage>> {
+        match &self.storage {
+            FieldStorage::Static(storage) => Some(storage.clone()),
+            FieldStorage::Instance { .. } => None,
+        }
     }
 
     pub(crate) fn check_kind(&self, is_static: bool) -> Result<()> {

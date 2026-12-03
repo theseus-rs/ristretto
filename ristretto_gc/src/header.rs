@@ -12,6 +12,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 /// Size and alignment of every managed object header (16 bytes).
 pub const HEADER_SIZE: usize = 16;
+/// Byte offset of `ObjectHeader::mark_word` (8 bytes).
+pub const MARK_WORD_OFFSET: usize = 0;
+/// Byte offset of `ObjectHeader::type_id` (4 bytes).
+pub const TYPE_ID_OFFSET: usize = 8;
+/// Byte offset of `ObjectHeader::aux` (4 bytes, array length for arrays).
+pub const AUX_OFFSET: usize = 12;
 /// Minimum allocation granule (16 bytes).
 pub const GRANULE_SIZE: usize = 16;
 /// Shift for granule index (`1 << 4 == 16`).

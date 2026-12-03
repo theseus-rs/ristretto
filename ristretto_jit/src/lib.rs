@@ -60,6 +60,17 @@ mod compiler;
 ))]
 mod control_flow_graph;
 mod error;
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+pub mod fast;
 mod function;
 #[cfg(all(
     not(target_family = "wasm"),

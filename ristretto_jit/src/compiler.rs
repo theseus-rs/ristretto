@@ -56,7 +56,7 @@ mod frame_roots;
 #[path = "native_frame.rs"]
 mod native_frame;
 #[path = "reference_liveness.rs"]
-mod reference_liveness;
+pub(crate) mod reference_liveness;
 
 #[cfg(debug_assertions)]
 const ENABLE_VERIFIER: &str = "true";
@@ -125,6 +125,12 @@ impl Compiler {
             ));
         }
         Ok(Compiler { target_isa })
+    }
+
+    /// Returns a cloned handle to the configured native Cranelift ISA (shared with `FastCompiler`).
+    #[must_use]
+    pub(crate) fn target_isa(&self) -> OwnedTargetIsa {
+        Arc::clone(&self.target_isa)
     }
 
     /// Creates a new JIT module for the compiler using the cached target ISA.

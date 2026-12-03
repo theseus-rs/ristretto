@@ -153,6 +153,10 @@ pub struct BlockHeader {
 
 const _: () = assert!(size_of::<BlockHeader>() <= BLOCK_HEADER_SIZE);
 
+/// Byte offset of [`BlockHeader::obj_start_bitmap`] within every 64 KiB Immix block
+/// (exported for inline Cranelift JIT allocation).
+pub const OBJ_START_BITMAP_OFFSET: usize = core::mem::offset_of!(BlockHeader, obj_start_bitmap);
+
 impl std::fmt::Debug for BlockHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockHeader")

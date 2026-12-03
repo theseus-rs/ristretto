@@ -3,6 +3,7 @@ use crate::field::FieldKey;
 use crate::{ClassLoader, Field, Method, Result, Value};
 use ahash::AHashMap;
 use indexmap::IndexMap;
+use portable_atomic::AtomicU64;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{
     BaseType, CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, Constant,
@@ -16,8 +17,11 @@ use ristretto_gc::{
 use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{
+    Arc, LazyLock, LockResult, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 use tokio::sync::Notify;
 
 mod method_resolution;
@@ -77,6 +81,182 @@ impl FlatFieldKind {
             Self::Char | Self::Short => 3,
             Self::Boolean | Self::Byte => 4,
         }
+    }
+}
+
+/// Encodes a [`Value`] into the raw 64-bit mirror representation used by lock-free JIT statics.
+#[inline]
+fn encode_static_raw(value: &Value) -> u64 {
+    match value {
+        #[expect(clippy::cast_sign_loss, reason = "two's-complement bit preservation")]
+        Value::Int(v) => i64::from(*v) as u64,
+        #[expect(clippy::cast_sign_loss, reason = "two's-complement bit preservation")]
+        Value::Long(v) => *v as u64,
+        Value::Float(v) => u64::from(v.to_bits()),
+        Value::Double(v) => v.to_bits(),
+        Value::Object(None) | Value::Unused => 0,
+        Value::Object(Some(obj)) => obj.header_ptr() as usize as u64,
+    }
+}
+
+/// Decodes a primitive [`FlatFieldKind`] from its raw 64-bit atomic mirror cell.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "JVM primitive bit-reinterpretation from 64-bit static cell"
+)]
+fn decode_static_primitive(kind: FlatFieldKind, bits: u64) -> Value {
+    match kind {
+        FlatFieldKind::Boolean
+        | FlatFieldKind::Byte
+        | FlatFieldKind::Char
+        | FlatFieldKind::Short
+        | FlatFieldKind::Int => Value::Int(bits as i32),
+        FlatFieldKind::Long => Value::Long(bits as i64),
+        FlatFieldKind::Float => Value::Float(f32::from_bits(bits as u32)),
+        FlatFieldKind::Double => Value::Double(f64::from_bits(bits)),
+        FlatFieldKind::Reference => Value::Object(None),
+    }
+}
+
+/// Lock-free mirrored storage for a single Java static field.
+///
+/// - Primitive static reads (`getstatic`) and writes (`putstatic`) operate directly on `raw`
+///   without acquiring any lock, keeping JIT, interpreter, reflection, `Unsafe`, and `VarHandle`
+///   100% coherent.
+/// - Reference static reads (`getstatic`) from JIT load the raw `HeapRef` directly from `raw`,
+///   while `value` keeps the strongly-rooted `Value::Object(Option<GcObject>)` alive in the GC.
+#[derive(Debug)]
+pub struct StaticFieldStorage {
+    raw: AtomicU64,
+    kind: FlatFieldKind,
+    value: RwLock<Value>,
+}
+
+/// Read guard returned by [`StaticFieldStorage::read`].
+#[derive(Debug)]
+pub enum StaticFieldReadGuard<'a> {
+    Inline(Value),
+    Locked(RwLockReadGuard<'a, Value>),
+}
+
+impl Deref for StaticFieldReadGuard<'_> {
+    type Target = Value;
+
+    #[inline]
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Inline(v) => v,
+            Self::Locked(g) => g,
+        }
+    }
+}
+
+/// Write guard returned by [`StaticFieldStorage::write`]; mirrors writes to `raw` on drop.
+#[derive(Debug)]
+pub struct StaticFieldWriteGuard<'a> {
+    raw: &'a AtomicU64,
+    guard: RwLockWriteGuard<'a, Value>,
+}
+
+impl Deref for StaticFieldWriteGuard<'_> {
+    type Target = Value;
+
+    #[inline]
+    fn deref(&self) -> &Value {
+        &self.guard
+    }
+}
+
+impl DerefMut for StaticFieldWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.guard
+    }
+}
+
+impl Drop for StaticFieldWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.raw
+            .store(encode_static_raw(&self.guard), Ordering::Release);
+    }
+}
+
+impl StaticFieldStorage {
+    /// Creates a new mirrored static field storage cell.
+    #[must_use]
+    pub fn new(kind: FlatFieldKind, initial: Value) -> Self {
+        let raw = AtomicU64::new(encode_static_raw(&initial));
+        Self {
+            raw,
+            kind,
+            value: RwLock::new(initial),
+        }
+    }
+
+    /// Reads the current static field value (lock-free for primitives).
+    ///
+    /// # Errors
+    /// Returns a lock poison error if the backing reference lock was poisoned.
+    #[inline]
+    pub fn read(&self) -> LockResult<StaticFieldReadGuard<'_>> {
+        if self.kind != FlatFieldKind::Reference {
+            let bits = self.raw.load(Ordering::Acquire);
+            return Ok(StaticFieldReadGuard::Inline(decode_static_primitive(
+                self.kind, bits,
+            )));
+        }
+        match self.value.read() {
+            Ok(g) => Ok(StaticFieldReadGuard::Locked(g)),
+            Err(e) => Err(std::sync::PoisonError::new(StaticFieldReadGuard::Locked(
+                e.into_inner(),
+            ))),
+        }
+    }
+
+    /// Acquires exclusive mutable access to the static field, syncing the raw mirror on drop.
+    ///
+    /// # Errors
+    /// Returns a lock poison error if the backing lock was poisoned.
+    #[inline]
+    pub fn write(&self) -> LockResult<StaticFieldWriteGuard<'_>> {
+        match self.value.write() {
+            Ok(mut guard) => {
+                if self.kind != FlatFieldKind::Reference {
+                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                }
+                Ok(StaticFieldWriteGuard {
+                    raw: &self.raw,
+                    guard,
+                })
+            }
+            Err(e) => {
+                let mut guard = e.into_inner();
+                if self.kind != FlatFieldKind::Reference {
+                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                }
+                Err(std::sync::PoisonError::new(StaticFieldWriteGuard {
+                    raw: &self.raw,
+                    guard,
+                }))
+            }
+        }
+    }
+
+    /// Returns a pinned pointer to the 64-bit raw atomic cell for direct JIT `getstatic`/`putstatic`.
+    #[inline]
+    #[must_use]
+    pub fn raw_cell_ptr(&self) -> *const AtomicU64 {
+        &raw const self.raw
+    }
+
+    /// Returns the field's [`FlatFieldKind`].
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> FlatFieldKind {
+        self.kind
     }
 }
 
@@ -495,7 +675,7 @@ pub struct Class {
     /// Values for static fields.
     /// Initially set to default values (including compile-time constants from `ConstantValue`).
     /// Non-constant fields are assigned by `<clinit>`.
-    static_values: Vec<Arc<RwLock<Value>>>,
+    static_values: Vec<Arc<StaticFieldStorage>>,
     /// Instance fields declared in this class (not inherited fields).
     /// These are initialized during object construction (`<init>`).
     /// Zero values are set during allocation; actual initialization happens in constructors.
@@ -602,7 +782,8 @@ impl Class {
             if field.access_flags().contains(FieldAccessFlags::STATIC) {
                 static_fields.push(field.clone());
                 let value = field.default_static_value(constant_pool)?;
-                static_values.push(Arc::new(RwLock::new(value)));
+                let kind = FlatFieldKind::from_field_type(field.field_type());
+                static_values.push(Arc::new(StaticFieldStorage::new(kind, value)));
             } else {
                 object_fields.push(field);
             }
@@ -1712,7 +1893,7 @@ impl Class {
     ///
     /// # Errors
     /// Returns an error for an invalid index.
-    pub fn static_storage(&self, index: usize) -> Result<Arc<RwLock<Value>>> {
+    pub fn static_storage(&self, index: usize) -> Result<Arc<StaticFieldStorage>> {
         self.static_values
             .get(index)
             .cloned()
@@ -1837,7 +2018,7 @@ impl Class {
     pub fn static_field_value<K: FieldKey>(
         &self,
         key: K,
-    ) -> Result<(Arc<Field>, Arc<RwLock<Value>>)> {
+    ) -> Result<(Arc<Field>, Arc<StaticFieldStorage>)> {
         if let Some((index, field)) = key.get_field(&self.static_fields)
             && let Some(value_lock) = self.static_values.get(index)
         {
