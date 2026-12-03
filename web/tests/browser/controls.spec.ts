@@ -79,8 +79,10 @@ test('supports shareable URLs, embed mode, multi-file Java compilation, and byte
   await page.getByRole('tab', { name: /Bytecode/ }).click();
   await expect(page.locator('#bytecode-count')).toHaveText('2');
   await expect(page.getByLabel('Bytecode disassembly')).toContainText('Constant pool:');
+  await expect(page.getByLabel('Bytecode disassembly')).toContainText('SHA-256 checksum');
+  await expect(page.getByLabel('Bytecode disassembly')).toContainText('args_size=');
   await page.locator('#bytecode-class').selectOption('Greeter');
-  await expect(page.getByLabel('Bytecode disassembly')).toContainText('Greeter');
+  await expect(page.getByLabel('Bytecode disassembly')).toContainText('public class Greeter');
   await page.getByRole('tab', { name: /Console/ }).click();
 
   // Share link encodes the multi-file program into the URL hash and restores cleanly.
