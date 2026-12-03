@@ -17,4 +17,5 @@ async fn main() {
         let bytes = std::fs::read(workspace.join("request.json")).unwrap_or_default();
         ristretto_playground_engine::handle_request(&bytes).await;
     }
+    ristretto_playground_engine::shutdown();
 }

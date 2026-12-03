@@ -492,6 +492,17 @@ thread_local! {
     static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
 }
 
+/// Drops any cached VM sessions before process teardown.
+///
+/// On Windows, `ExitProcess` terminates background OS threads (such as the GC
+/// collector thread) before running `thread_local!` destructors, causing
+/// `JoinHandle::join()` during `VM::drop` to panic if sessions remain in TLS
+/// when `main` returns.
+pub fn shutdown() {
+    COMPILER.with(|cell| *cell.borrow_mut() = None);
+    SHELL.with(|cell| *cell.borrow_mut() = None);
+}
+
 async fn new_shell(
     request: &Request,
     paths: &RuntimePaths,
