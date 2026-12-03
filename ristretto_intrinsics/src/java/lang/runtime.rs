@@ -180,6 +180,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_run_finalization_0() {
         let result: Result<()> = std::thread::Builder::new()

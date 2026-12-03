@@ -281,11 +281,17 @@ mod tests {
             );
         }
         // Java 11 update releases changed these native signatures. The registry must retain both
-        // datagram send variants and the early NativeLibrary signature across Java 11 homes.
+        // datagram send variants, the early NativeLibrary signature, and the pre-cgroupv2
+        // cgroupv1 Metrics signature across Java 11 homes.
         if version_major == JAVA_11.java() {
             required_methods.push(
                 "java/lang/ClassLoader$NativeLibrary.load0(Ljava/lang/String;Z)Z".to_string(),
             );
+            if os == "linux" {
+                required_methods.push(
+                    "jdk/internal/platform/cgroupv1/Metrics.isUseContainerSupport()Z".to_string(),
+                );
+            }
             if os != "windows" {
                 required_methods.push(
                     "java/net/PlainDatagramSocketImpl.send(Ljava/net/DatagramPacket;)V".to_string(),
