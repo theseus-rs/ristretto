@@ -6,33 +6,32 @@
 [![License](https://img.shields.io/crates/l/ristretto_classloader)](https://github.com/theseus-rs/ristretto#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-Implementation of a [JVM Class Loader](https://docs.oracle.com/javase/specs/jvms/se24/html/jvms-4.html)
-that is used to load Java classes. Classes can be loaded from the file system or from a URL;
-jar and modules are supported. A runtime Java class loader can be created from any version of
-[AWS Corretto](https://github.com/corretto). The runtime class loader will download and install
-the requested version of Corretto and create a class loader that can be used to load Java
-classes.
+Implementation of a [JVM Class Loader](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html)
+that is used to load Java classes. Classes can be loaded from the file system, memory, or a URL;
+JARs, JMODs, and JImage modules are supported. Loaded classes compute flat, packed instance and
+array layouts allocated directly on `ristretto_gc`'s Generational Immix heap. A runtime Java class
+loader can be created from any LTS version of [AWS Corretto](https://github.com/corretto) (Java 8,
+11, 17, 21, and 25); the runtime class loader will download and install the requested version of
+Corretto and create a class loader that can be used to load Java classes.
 
-The AWS Corretto runtime is installed in the following directory:
+The AWS Corretto runtime is cached in the following directory:
 
-- Unix: `$HOME/.ristretto/<version>`
-- Windows: `%USERPROFILE%\.ristretto\<version>`
+- Unix: `$HOME/.ristretto/<os>-<arch>/<version>`
+- Windows: `%USERPROFILE%\.ristretto\<os>-<arch>\<version>`
 
 # Examples
 
-```rust
-use ristretto_classloader::{ClassLoader, ClassPath, JavaStr, Result};
-use std::sync::Arc;
+```rust,no_run
+use ristretto_classloader::{JavaStr, Result, runtime};
 
-fn main() -> Result<()> {
-    fn main() -> Result<()> {
-        let (version, class_loader) = runtime::class_loader("21")?;
-        let class_name = "java.util.HashMap";
-        println!("Loading {class_name} from Java runtime {version}");
-        let class = class_loader.load(JavaStr::try_from_str(class_name)?)?;
-        println!("{class:?}");
-        Ok(())
-    }
+#[tokio::main]
+async fn main() -> Result<()> {
+    let (_java_home, java_version, class_loader) = runtime::version_class_loader("21").await?;
+    let class_name = "java.util.HashMap";
+    println!("Loading {class_name} from Java runtime {java_version}");
+    let class = class_loader.load(JavaStr::try_from_str(class_name)?).await?;
+    println!("{class:?}");
+    Ok(())
 }
 ```
 

@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/crates/l/ristretto_vm)](https://github.com/theseus-rs/ristretto#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-Ristretto VM is a [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se24/html/index.html)
+Ristretto VM is a [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/index.html)
 implementation written in pure Rust. It executes Java bytecode by interpreting class files loaded
 through the Ristretto classloader.
 
@@ -20,27 +20,29 @@ through the Ristretto classloader.
     - java.lang.Thread
     - java.io & java.nio
     - java.net
-- A low-pause, concurrent, and parallel mark-and-sweep garbage collector.
-- Parallel Just-In-Time (JIT) compilation for x86-64, aarch64, s390x, and riscv64 architectures.
+- A unified Generational Immix garbage collector with zero-STW concurrent mark-sweep.
+- Fast-path Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, and `riscv64`
+  architectures with inline TLAB allocation, write barriers, inline caches, and bounded callee
+  inlining.
 - WebAssembly (WASM) compilation support for single-threaded edge and browser deployments.
 
 ## Examples
 
-```rust,ignore
-use ristretto_vm::{VM, Configuration, ConfigurationBuilder};
-use ristretto_classloader::ClassPath;
+```rust,no_run
+use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 
 #[tokio::main]
 async fn main() -> ristretto_vm::Result<()> {
     // Create a VM configuration
     let configuration = ConfigurationBuilder::new()
         .class_path(ClassPath::from(&["/path/to/classes"]))
+        .main_class("HelloWorld")
         .build()?;
 
     // Create the VM instance
-    let mut vm = VM::new(configuration).await?;
+    let vm = VM::new(configuration).await?;
 
-    // Execute main method of a class
+    // Execute main method of HelloWorld
     let _ = vm.invoke_main(&[] as &[&str]).await?;
     Ok(())
 }
@@ -54,14 +56,17 @@ For Java source compilation (file-oriented and in-memory), see [`ristretto_javac
 
 The following features are available:
 
-| Name                       | Description                                    | Default? |
-|----------------------------|------------------------------------------------|----------|
-| `audio`                    | Enables `javax.sound` support                  | Yes      |
-| `startup-trace`            | Enables startup tracing                        | No       |
-| `tls-native-tls`           | Enables Native TLS support                     | No       |
-| `tls-rustls-aws-lc-rs`     | Enables Rustls with the AWS-LC crypto provider | No       |
-| `tls-rustls-ring`          | Enables Rustls with the Ring crypto provider   | Yes      |
-| `url`                      | Enables URL class path entries                 | No       |
+| Name                     | Description                                                                        | Default? |
+|--------------------------|------------------------------------------------------------------------------------|----------|
+| `audio`                  | Enables `javax.sound` support                                                      | Yes      |
+| `execution-measurement`  | Combines `execution-profile` and `pause-recorder` for bounded measurement windows  | No       |
+| `execution-profile`      | Enables opt-in JIT/interpreter method execution profiling                          | No       |
+| `pause-recorder`         | Enables Linux-only bounded pause telemetry recorder for zero-STW audits            | No       |
+| `startup-trace`          | Enables startup tracing                                                            | No       |
+| `tls-native-tls`         | Enables Native TLS support                                                         | No       |
+| `tls-rustls-aws-lc-rs`   | Enables Rustls with the AWS-LC crypto provider                                     | No       |
+| `tls-rustls-ring`        | Enables Rustls with the Ring crypto provider                                       | Yes      |
+| `url`                    | Enables URL class path entries                                                     | No       |
 
 The TLS backend features are alternatives. To select a non-default backend without compiling Ring,
 disable default features and enable `tls-native-tls` or `tls-rustls-aws-lc-rs`, together with any

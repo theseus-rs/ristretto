@@ -6,24 +6,43 @@
 [![License](https://img.shields.io/crates/l/ristretto_jit)](https://github.com/theseus-rs/ristretto#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-Ristretto JIT provides a Just-In-Time compiler for the Ristretto VM. The JIT compiler generates native code from
-Ristretto VM bytecode, allowing for high-performance execution directly on the host machine.
+Ristretto JIT provides a Cranelift-backed Just-In-Time compiler (`FastCompiler`) for the Ristretto
+VM. It lowers JVM bytecode directly against the flat Generational Immix heap layout so hot Java
+methods execute natively on the host machine without interpreter dispatch overhead.
+
+## Features
+
+- **Static and instance methods**: Compiles static methods, instance methods, and constructors
+  (`<init>`) with direct native JIT-to-JIT calls.
+- **Inline TLAB bump allocation**: Fast-path object and array allocation (`new`, `newarray`,
+  `anewarray`) directly into thread-local Immix allocation buffers.
+- **GC write barriers & safepoints**: Flat card-marking generational write barriers, 1-byte guarded
+  SATB pre-write barriers, and single-load loop-backedge safepoint polls for zero-STW concurrent
+  garbage collection.
+- **Precise root maps & call-frame metadata**: Stack-allocated `FastShadowFrame` root maps for exact
+  GC root scanning, paired with lightweight frame metadata (declaring class, method, bytecode
+  offset, and inline frame ID) for exact stack traces and `StackWalker` / `@CallerSensitive`
+  resolution.
+- **Inline caches & inlining**: Per-site inline caches (`AllocIc`, `FieldIc`, `StaticIc`,
+  `TypeCheckIc`, `CallIc`) and bounded callee inlining.
+- **Structured exceptions**: Native exception dispatch and handler matching across compiled frames.
 
 ## Platform Support
 
-The JIT compiler automatically adapts to the target platform:
+Native JIT compilation is enabled on 64-bit little-endian platforms supported by Cranelift:
 
-- **Native platforms**:
-    - x86-64 (Intel/AMD 64-bit)
-    - aarch64 (ARM 64-bit)
-    - s390x (IBM Z Architecture)
-    - riscv64 (RISC-V 64-bit)
+- `x86_64` (Intel/AMD 64-bit: Linux, macOS, Windows, BSD)
+- `aarch64` (ARM 64-bit: Linux, macOS, Windows, BSD)
+- `riscv64` (RISC-V 64-bit: Linux)
 
-## Limitations
+Other platforms (including WebAssembly, 32-bit targets, and big-endian architectures) execute
+cleanly on the Ristretto VM interpreter.
 
-Current limitations include:
+## Exclusions
 
-- Only static methods and constructors (`<init>`) are supported
-- Limited object-oriented features (no instance method compilation yet)
-- No garbage collection integration
-- Exception handling is not fully implemented
+Methods containing any of the following remain interpreted:
+
+- `synchronized` methods, `monitorenter`, or `monitorexit`
+- `invokedynamic`
+- Legacy `jsr` / `jsr_w` / `ret` / `ret_w` subroutines
+- `native` or `abstract` methods, or methods exceeding `CALL_ARGUMENT_CAPACITY` (255) parameters

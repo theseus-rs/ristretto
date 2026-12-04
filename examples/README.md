@@ -2,7 +2,7 @@
 
 Runnable workspace examples demonstrating how to use Ristretto's crates for class file inspection
 and generation, class loading, embedded JVM execution, Java compilation, Maven dependency
-resolution, and `javax.sound` audio/MIDI playback.
+resolution, an end-to-end Spring Boot + PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
 
 ## Examples
 
@@ -53,10 +53,10 @@ Keep these notes in mind:
   the current working directory, and [`write_class`](write_class/README.md) writes
   `HelloWorld.class` into the current working directory. Run both from inside their own directory
   so paths resolve cleanly (and generated files stay ignored by `.gitignore`).
-- **Compiler performance:** [`compiler`](compiler/README.md) and
-  [`in_memory_compiler`](in_memory_compiler/README.md) run the JDK `javac` compiler inside the
-  embedded JVM; pass `--release` (or `--profile release-tests`) for faster execution and lower
-  stack usage.
+- **Compiler performance:** [`compiler`](compiler/README.md),
+  [`in_memory_compiler`](in_memory_compiler/README.md), and
+  [`spring_boot`](spring_boot/README.md) run the JDK `javac` compiler inside the embedded JVM; pass
+  `--release` (or `--profile release-tests`) for faster execution and lower stack usage.
 - **Audio hardware:** [`sound_midi`](sound_midi/README.md) and [`sound_wav`](sound_wav/README.md)
   require `ristretto_vm`'s `audio` feature (enabled by default) and host audio/MIDI support.
 
@@ -71,6 +71,7 @@ cargo test --profile release-tests \
   -p embedded_jvm \
   -p in_memory_compiler \
   -p read_class \
+  -p spring_boot \
   -p write_class
 ```
 

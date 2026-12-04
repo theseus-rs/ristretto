@@ -1,5 +1,6 @@
 # Ristretto javap
 
+[![Documentation](https://docs.rs/ristretto_javap/badge.svg)](https://docs.rs/ristretto_javap)
 [![Code Coverage](https://codecov.io/gh/theseus-rs/ristretto/branch/main/graph/badge.svg)](https://codecov.io/gh/theseus-rs/ristretto)
 [![Latest version](https://img.shields.io/crates/v/ristretto_javap.svg)](https://crates.io/crates/ristretto_javap)
 [![License](https://img.shields.io/crates/l/ristretto_javap)](https://github.com/theseus-rs/ristretto#license)

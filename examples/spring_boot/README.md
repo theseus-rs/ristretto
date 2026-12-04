@@ -20,7 +20,7 @@ Run the full showcase:
 cargo run --release -p spring_boot
 ```
 
-Optional flags:
+Pass optional flags after `--` (for example, `cargo run --release -p spring_boot -- --port 8080`):
 
 ```text
 --port <PORT>            HTTP port for Spring Boot (default: auto-selected free port)
@@ -31,8 +31,21 @@ Optional flags:
 -h, --help               Print help
 ```
 
+`--local-m2` locates the user home directory from `HOME`, then `USERPROFILE` (Windows), and finally
+the platform home directory fallback (`dirs::home_dir()`).
+
+Run the offline unit tests:
+
+```shell
+cargo test -p spring_boot
+```
+
 Run the ignored end-to-end integration test:
 
 ```shell
 cargo test --profile release-tests -p spring_boot -- --ignored --nocapture
 ```
+
+> **WebAssembly note:** On `wasm` targets, `spring_boot` compiles to a no-op stub so workspace
+> WebAssembly checks succeed (`postgresql_embedded` targets native hosts and `ristretto_resolver`
+> requires a custom `Transport` on WebAssembly).
