@@ -3,11 +3,12 @@
 
 use crate::foreign_memory;
 use crate::jdk::internal::foreign::abi::native_call::{
-    DowncallFrame, UpcallCallback, UpcallFrame, free_upcall_stub, invoke_raw_downcall,
-    register_upcall_stub, resolve_heap_or_native_address,
+    DowncallFrame, free_upcall_stub, invoke_raw_downcall, resolve_heap_or_native_address,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::jdk::internal::foreign::abi::native_call::{block_on_upcall, invoke_upcall_static};
+use crate::jdk::internal::foreign::abi::native_call::{
+    UpcallCallback, UpcallFrame, block_on_upcall, invoke_upcall_static, register_upcall_stub,
+};
 use crate::native_library::FFM_SUPPORTED;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanOrEqual};
@@ -166,7 +167,7 @@ impl FfiTypeDesc {
             .then_some((is_double, leaves.len()))
     }
 
-    /// Classifies an x86_64 SysV `<= 16`-byte struct into 1 or 2 eightbytes (`true` = SSE,
+    /// Classifies an `x86_64` `SysV` `<= 16`-byte struct into 1 or 2 eightbytes (`true` = SSE,
     /// `false` = INTEGER). Returns `None` if passed/returned in memory (`> 16` bytes).
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     fn sysv_eightbytes(&self) -> Option<Vec<bool>> {
@@ -807,6 +808,13 @@ fn marshal_downcall_win64(
     Ok(used_indirect_ret)
 }
 
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "aarch64 HFA return marshaling performs fallible offset conversion"
+    )
+)]
 fn write_fallback_downcall_return(
     native_mem: &NativeMemory,
     rtype: &FfiTypeDesc,
@@ -936,8 +944,19 @@ fn execute_fallback_downcall<T: Thread + 'static>(
     };
 
     // Keep temporary struct copy buffers alive for the duration of the native call.
+    #[cfg_attr(
+        not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_os = "windows")
+        )),
+        expect(unused_mut, reason = "populated on aarch64 and Windows x86_64 ABIs")
+    )]
     let mut temp_struct_copies: Vec<Vec<u8>> = Vec::new();
     let mut stack_bytes: Vec<u8> = Vec::new();
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        expect(unused_mut, reason = "populated on native ABI architectures")
+    )]
     let mut indirect_ret_buf: Vec<u8> = Vec::new();
 
     #[cfg(target_arch = "aarch64")]

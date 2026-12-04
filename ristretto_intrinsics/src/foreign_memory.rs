@@ -1,10 +1,10 @@
 //! Audited bridge for reading and writing both VM-managed native memory and foreign host memory.
 //!
-//! All VM allocations in [`NativeMemory`] live at real, pinned host addresses on native targets.
-//! Foreign pointers (returned by C `malloc`, static globals, C stack arguments in upcalls, or
-//! fallback FFI metadata) live outside [`NativeMemory`]. Every helper checks `NativeMemory` first
-//! and only touches raw host memory on non-WebAssembly targets for non-null addresses above the
-//! guard page (`0x1_0000`).
+//! All VM allocations in [`ristretto_types::NativeMemory`] live at real, pinned host addresses on
+//! native targets. Foreign pointers (returned by C `malloc`, static globals, C stack arguments in
+//! upcalls, or fallback FFI metadata) live outside [`ristretto_types::NativeMemory`]. Every helper
+//! checks `NativeMemory` first and only touches raw host memory on non-WebAssembly targets for
+//! non-null addresses above the guard page (`0x1_0000`).
 
 #![cfg_attr(
     not(target_family = "wasm"),
@@ -130,6 +130,13 @@ pub(crate) fn read_f64(native_mem: &NativeMemory, address: i64) -> Option<f64> {
 }
 
 /// Writes an `i8` to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_i8(native_mem: &NativeMemory, address: i64, value: i8) {
     if native_mem.try_write_bytes(address, &[value.cast_unsigned()]) {
         return;
@@ -147,6 +154,13 @@ pub(crate) fn write_i8(native_mem: &NativeMemory, address: i64, value: i8) {
 }
 
 /// Writes an `i16` (native endian) to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_i16(native_mem: &NativeMemory, address: i64, value: i16) {
     if native_mem.try_write_bytes(address, &value.to_ne_bytes()) {
         return;
@@ -164,6 +178,13 @@ pub(crate) fn write_i16(native_mem: &NativeMemory, address: i64, value: i16) {
 }
 
 /// Writes an `i32` (native endian) to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_i32(native_mem: &NativeMemory, address: i64, value: i32) {
     if native_mem.try_write_bytes(address, &value.to_ne_bytes()) {
         return;
@@ -181,6 +202,13 @@ pub(crate) fn write_i32(native_mem: &NativeMemory, address: i64, value: i32) {
 }
 
 /// Writes an `i64` (native endian) to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_i64(native_mem: &NativeMemory, address: i64, value: i64) {
     if native_mem.try_write_bytes(address, &value.to_ne_bytes()) {
         return;
@@ -198,6 +226,13 @@ pub(crate) fn write_i64(native_mem: &NativeMemory, address: i64, value: i64) {
 }
 
 /// Writes an `f32` (native endian) to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_f32(native_mem: &NativeMemory, address: i64, value: f32) {
     if native_mem.try_write_bytes(address, &value.to_ne_bytes()) {
         return;
@@ -215,6 +250,13 @@ pub(crate) fn write_f32(native_mem: &NativeMemory, address: i64, value: f32) {
 }
 
 /// Writes an `f64` (native endian) to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_f64(native_mem: &NativeMemory, address: i64, value: f64) {
     if native_mem.try_write_bytes(address, &value.to_ne_bytes()) {
         return;
@@ -260,6 +302,13 @@ pub(crate) fn read_bytes(native_mem: &NativeMemory, address: i64, len: usize) ->
 }
 
 /// Writes `data` to VM-managed native memory or a foreign host pointer.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn write_bytes(native_mem: &NativeMemory, address: i64, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -280,6 +329,13 @@ pub(crate) fn write_bytes(native_mem: &NativeMemory, address: i64, data: &[u8]) 
 }
 
 /// Fills `len` bytes at `address` with `value` in VM-managed native memory or foreign host memory.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::needless_return,
+        reason = "non-wasm targets fall through to foreign host pointer writes"
+    )
+)]
 pub(crate) fn set_bytes(native_mem: &NativeMemory, address: i64, len: usize, value: u8) {
     if len == 0 {
         return;

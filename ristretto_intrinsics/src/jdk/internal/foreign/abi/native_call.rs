@@ -16,6 +16,16 @@
         reason = "FFM native linker invokes C function pointers and emits W^X upcall trampolines"
     )
 )]
+#![cfg_attr(
+    all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ),
+    expect(
+        clippy::inline_asm_x86_intel_syntax,
+        reason = "Rust inline assembly uses Intel syntax by default"
+    )
+)]
 
 use crate::foreign_memory;
 use crate::jdk::internal::foreign::abi::nativeentrypoint::{
@@ -1108,7 +1118,7 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
 // W^X executable trampoline allocator & per-VM UpcallRegistry
 // ---------------------------------------------------------------------------
 
-/// Type-erased callback invoked from [`ristretto_upcall_dispatch`].
+/// Type-erased callback invoked from `upcall_dispatch`.
 pub(crate) type UpcallCallback = dyn Fn(&mut UpcallFrame) + Send + Sync;
 
 #[cfg(all(not(target_family = "wasm"), target_os = "macos"))]
@@ -1471,6 +1481,13 @@ impl Drop for UpcallRegistry {
 
 /// Registers an upcall callback in the VM's [`UpcallRegistry`] and returns a callable native C
 /// function pointer address (or `0` if allocation failed or FFM is unsupported).
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "non-wasm targets perform fallible VM resource lookup"
+    )
+)]
 pub(crate) fn register_upcall_stub<V: VM + ?Sized>(
     vm: &V,
     callback: Arc<UpcallCallback>,
@@ -1766,6 +1783,13 @@ fn write_upcall_return_values(
 /// # Errors
 ///
 /// Returns an error if the target handle's type or call-register descriptors are invalid.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "non-wasm targets perform fallible VM lookup and stub registration"
+    )
+)]
 pub(crate) fn create_upcall_linker_stub<T: Thread + 'static>(
     caller_thread: &Arc<T>,
     spec: UpcallStubSpec,

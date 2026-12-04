@@ -1,18 +1,19 @@
 //! JDK 17 incubating `jdk.internal.foreign.abi.ProgrammableUpcallHandler` intrinsics backed by
 //! Ristretto's native upcall trampoline engine.
 
+#[cfg(not(target_family = "wasm"))]
 use crate::jdk::internal::foreign::abi::native_call::{
-    UpcallCallback, UpcallFrame, UpcallStubSpec, create_upcall_linker_stub, map_in_gpr_slot,
+    UpcallCallback, UpcallFrame, block_on_upcall, invoke_upcall_static, map_in_gpr_slot,
     map_out_gpr_slot, register_upcall_stub,
 };
-#[cfg(not(target_family = "wasm"))]
-use crate::jdk::internal::foreign::abi::native_call::{block_on_upcall, invoke_upcall_static};
+use crate::jdk::internal::foreign::abi::native_call::{UpcallStubSpec, create_upcall_linker_stub};
 use crate::jdk::internal::foreign::abi::nativeentrypoint::{
     VMStorageDescriptor, decode_method_type,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::jdk::internal::foreign::abi::programmableinvoker::jdk17_storage_class_stride;
 use crate::jdk::internal::foreign::abi::programmableinvoker::{
     Jdk17VMStorage, decode_jdk17_abi, decode_jdk17_buffer_layout, decode_jdk17_vm_storage,
-    jdk17_storage_class_stride,
 };
 use crate::native_library::FFM_SUPPORTED;
 use ristretto_classfile::JAVA_17;
@@ -246,7 +247,7 @@ pub fn allocate_upcall_stub<T: Thread + 'static>(
 
     #[cfg(target_family = "wasm")]
     {
-        let _ = (mh_obj, abi, layout);
+        let _ = (thread, mh_obj, abi, layout);
         Ok(Some(Value::Long(0)))
     }
 }
