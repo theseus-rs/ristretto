@@ -31,6 +31,27 @@ export type BytecodeClass = {
   disassembly: string;
 };
 
+export type DependencyEntry = {
+  target: string;
+  package: string;
+  location: string;
+  jdkInternal: boolean;
+  missing: boolean;
+};
+
+export type ClassDependencies = {
+  name: string;
+  package: string;
+  dependencies: DependencyEntry[];
+};
+
+export type JdkInternalDependency = {
+  origin: string;
+  target: string;
+  module: string;
+  replacement: string;
+};
+
 export type Request = {
   javaVersion: JavaVersion;
   id: number;
@@ -42,6 +63,7 @@ export type Request = {
   files?: SourceFile[];
   includeBytecode?: boolean;
   includeJar?: boolean;
+  includeDependencies?: boolean;
   operation?: 'input' | 'complete' | 'cancel';
   cursor?: number;
   measureCollections?: boolean;
@@ -56,6 +78,14 @@ export type Event =
   | { id: number; type: 'compiled'; classes: number }
   | { id: number; type: 'bytecode'; classes: BytecodeClass[] }
   | { id: number; type: 'jar'; filename: string; size: number; entries: string[]; base64: string }
+  | {
+      id: number;
+      type: 'dependencies';
+      summary: string;
+      modules: string[];
+      classes: ClassDependencies[];
+      jdkInternals: JdkInternalDependency[];
+    }
   | { id: number; type: 'checked' }
   | { id: number; type: 'output'; stream: 'stdout' | 'stderr'; text: string }
   | {

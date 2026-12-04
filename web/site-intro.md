@@ -54,6 +54,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for creating, inspecting, validating, and extracting JAR files from the CLI or Rust.
 - **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
   for class file disassembly CLI installation and Rust library usage.
+- **Ristretto `jdeps` dependency analyzer:** See [ristretto_jdeps](https://theseus-rs.github.io/ristretto/ristretto_jdeps/)
+  for CLI installation and static bytecode dependency analysis APIs.
 - **Ristretto `jimage` tool:** See [ristretto_jimage](https://theseus-rs.github.io/ristretto/ristretto_jimage/)
   for inspecting, listing, extracting, verifying, and creating JDK `lib/modules` JImage files.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)

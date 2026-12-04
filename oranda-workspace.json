@@ -23,6 +23,10 @@
         "path": "./ristretto_javap"
       },
       {
+        "slug": "ristretto_jdeps",
+        "path": "./ristretto_jdeps"
+      },
+      {
         "slug": "ristretto_jimage",
         "path": "./ristretto_jimage"
       },

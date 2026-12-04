@@ -454,3 +454,93 @@ async fn compile_with_include_jar_emits_valid_runnable_jar() -> Result<(), Box<d
     assert_eq!(desc.main_class.as_deref(), Some("example.Main"));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn compile_with_include_dependencies_emits_jdeps_event() -> Result<(), Box<dyn Error>> {
+    let (java_home, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let requests = [
+        json!({
+            "id": 10,
+            "action": "compile",
+            "javaVersion": 25,
+            "className": "example.Main",
+            "source": "",
+            "includeDependencies": true,
+            "files": [
+                {
+                    "className": "example.Main",
+                    "source": "package example;\nimport java.util.logging.Logger;\npublic class Main {\n    public static Logger log() { return Logger.getLogger(\"demo\"); }\n    public static void main(String[] args) { Helper.run(); }\n}\n",
+                },
+                {
+                    "className": "example.Helper",
+                    "source": "package example;\npublic class Helper {\n    public static void run() { System.out.println(\"ok\"); }\n}\n",
+                }
+            ],
+        }),
+        json!({
+            "id": 11,
+            "action": "compile",
+            "javaVersion": 25,
+            "className": "Main",
+            "source": "public class Main {}",
+        }),
+    ];
+
+    let events = run_interactive(directory.path(), &java_home, &requests)?;
+    let with_deps: Vec<_> = events.iter().filter(|e| e["id"] == 10).collect();
+    assert_eq!(
+        "done",
+        with_deps.last().ok_or("missing terminal event")?["type"]
+    );
+    let dep_event = with_deps
+        .iter()
+        .find(|e| e["type"] == "dependencies")
+        .ok_or("missing dependencies event")?;
+    let summary = dep_event["summary"].as_str().ok_or("missing summary")?;
+    assert!(summary.contains("playground -> java.base"));
+    assert!(summary.contains("playground -> java.logging"));
+    let modules = dep_event["modules"]
+        .as_array()
+        .ok_or("modules not array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(modules.contains(&"java.base"));
+    assert!(modules.contains(&"java.logging"));
+    let classes = dep_event["classes"].as_array().ok_or("classes not array")?;
+    assert_eq!(2, classes.len());
+    let main_entry = classes
+        .iter()
+        .find(|entry| entry["name"] == "example.Main")
+        .ok_or("missing example.Main entry")?;
+    let main_deps = main_entry["dependencies"]
+        .as_array()
+        .ok_or("missing dependencies array")?;
+    assert!(
+        main_deps
+            .iter()
+            .any(|d| d["target"] == "java.util.logging.Logger" && d["location"] == "java.logging")
+    );
+    assert!(
+        main_deps
+            .iter()
+            .any(|d| d["target"] == "example.Helper" && d["location"] == "playground")
+    );
+    assert_eq!(
+        0,
+        dep_event["jdkInternals"]
+            .as_array()
+            .ok_or("jdkInternals not array")?
+            .len()
+    );
+
+    // Backwards compatibility: omitting `includeDependencies` does not emit a dependencies event.
+    let without_deps: Vec<_> = events.iter().filter(|e| e["id"] == 11).collect();
+    assert_eq!(
+        "done",
+        without_deps.last().ok_or("missing terminal event")?["type"]
+    );
+    assert!(!without_deps.iter().any(|e| e["type"] == "dependencies"));
+    Ok(())
+}

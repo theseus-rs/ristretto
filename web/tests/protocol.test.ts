@@ -128,3 +128,32 @@ test('passes through compiled jar archive events intact', () => {
   );
   assert.deepEqual(events, [jarEvent, { id: 7, type: 'done' }]);
 });
+
+test('decodes jdeps dependency analysis events', () => {
+  const events: Event[] = [];
+  const decoder = new EventDecoder((event) => events.push(event));
+  const dependencies: Event = {
+    id: 4,
+    type: 'dependencies',
+    summary: 'playground -> java.base\n',
+    modules: ['java.base'],
+    classes: [
+      {
+        name: 'example.Main',
+        package: 'example',
+        dependencies: [
+          {
+            target: 'java.lang.Object',
+            package: 'java.lang',
+            location: 'java.base',
+            jdkInternal: false,
+            missing: false,
+          },
+        ],
+      },
+    ],
+    jdkInternals: [],
+  };
+  decoder.push(new TextEncoder().encode(JSON.stringify(dependencies) + '\n'));
+  assert.deepEqual(events, [dependencies]);
+});

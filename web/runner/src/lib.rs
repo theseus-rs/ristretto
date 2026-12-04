@@ -9,6 +9,7 @@ use ristretto_javac::{CompiledClasses, Compiler, Error as CompilerError, JavaSou
 use ristretto_javap::{
     ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
 };
+use ristretto_jdeps::{AnalysisOptions, Verbosity, analyze_and_format_classes, descriptor};
 use ristretto_vm::{ClassPath, ClassPathEntry, ConfigurationBuilder, Memory, VM};
 use serde::Deserialize;
 use serde_json::json;
@@ -50,6 +51,10 @@ struct SourceFile {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON request flags map directly to the playground protocol"
+)]
 struct Request {
     id: u32,
     action: Action,
@@ -62,6 +67,8 @@ struct Request {
     include_bytecode: bool,
     #[serde(default)]
     include_jar: bool,
+    #[serde(default)]
+    include_dependencies: bool,
     #[serde(default)]
     measure_collections: bool,
     #[serde(default)]
@@ -300,6 +307,77 @@ fn emit_packaged_jar(
     Ok(())
 }
 
+fn analyze_dependencies(id: u32, classes: &CompiledClasses) -> serde_json::Value {
+    let class_entries: Vec<(&str, &[u8])> = classes.iter().collect();
+    let options = AnalysisOptions::default().with_verbosity(Verbosity::Verbose);
+    match analyze_and_format_classes("playground", &class_entries, &options) {
+        Ok((report, mut summary)) => {
+            if summary.len() > OUTPUT_LIMIT {
+                let mut cut = OUTPUT_LIMIT;
+                while cut > 0 && !summary.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                summary.truncate(cut);
+                summary.push_str("\n// Output truncated at 1 MiB dependency display limit.\n");
+            }
+            let mut per_class: std::collections::BTreeMap<&str, Vec<serde_json::Value>> =
+                std::collections::BTreeMap::new();
+            for &(name, _) in &class_entries {
+                per_class.entry(name).or_default();
+            }
+            let mut jdk_internals = Vec::new();
+            if let Some(archive) = report.archives.first() {
+                for dep in &archive.class_dependencies {
+                    per_class
+                        .entry(dep.origin_class.as_str())
+                        .or_default()
+                        .push(json!({
+                            "target": dep.target_class,
+                            "package": dep.target_package,
+                            "location": dep.target.kind.detail_label(),
+                            "jdkInternal": dep.target.kind.is_jdk_internal(),
+                            "missing": dep.target.kind.is_not_found(),
+                        }));
+                }
+                for warning in &archive.jdk_internals {
+                    jdk_internals.push(json!({
+                        "origin": warning.origin_class,
+                        "target": warning.target_class,
+                        "module": warning.target_module,
+                        "replacement": warning.replacement,
+                    }));
+                }
+            }
+            let class_list: Vec<serde_json::Value> = per_class
+                .into_iter()
+                .map(|(name, deps)| {
+                    json!({
+                        "name": name,
+                        "package": descriptor::package_of(name),
+                        "dependencies": deps,
+                    })
+                })
+                .collect();
+            json!({
+                "id": id,
+                "type": "dependencies",
+                "summary": summary,
+                "modules": report.module_names,
+                "classes": class_list,
+                "jdkInternals": jdk_internals,
+            })
+        }
+        Err(error) => json!({
+            "id": id,
+            "type": "dependencies",
+            "summary": format!("// Failed to analyze dependencies: {error}"),
+            "modules": [],
+            "classes": [],
+            "jdkInternals": [],
+        }),
+    }
+}
+
 async fn new_compiler(
     request: &Request,
     paths: &RuntimePaths,
@@ -382,6 +460,9 @@ async fn execute(
     }
     if request.include_jar {
         emit_packaged_jar(id, &request.class_name, &classes)?;
+    }
+    if request.include_dependencies {
+        emit(&analyze_dependencies(id, &classes))?;
     }
     let mut done =
         serde_json::Map::from_iter([("id".into(), id.into()), ("type".into(), "done".into())]);
