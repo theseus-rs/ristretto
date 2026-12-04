@@ -3654,6 +3654,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_javadoc"
+version = "0.35.0"
+dependencies = [
+ "ristretto_classloader",
+ "ristretto_gc",
+ "ristretto_vm",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+]
+
+[[package]]
 name = "ristretto_javap"
 version = "0.35.0"
 dependencies = [

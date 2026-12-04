@@ -27,7 +27,28 @@ use std::sync::Arc;
 /// invoked from Java code.
 pub async fn system<T: Thread + 'static>(thread: &Arc<T>) -> Result<AHashMap<&'static str, Value>> {
     let vm = thread.vm()?;
-    let system_properties = system_properties(&vm)?;
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "wasi")),
+        expect(unused_mut)
+    )]
+    let mut system_properties = system_properties(&vm)?;
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+    if vm.java_class_file_version() == &JAVA_8 {
+        let mut loader = vm.class_loader().read().await.clone();
+        while let Some(parent) = loader.parent().await {
+            loader = parent;
+        }
+        let boot_entries: Vec<std::path::PathBuf> = loader
+            .class_path()
+            .iter()
+            .map(|entry| std::path::PathBuf::from(entry.name()))
+            .filter(|path| path.exists())
+            .collect();
+        if !boot_entries.is_empty() {
+            let boot_class_path = join_boot_class_path(&boot_entries)?;
+            system_properties.insert("sun.boot.class.path", boot_class_path.into());
+        }
+    }
     let mut properties = AHashMap::with_capacity(system_properties.len());
     for (key, value) in system_properties {
         let value_str: &str = &value;
@@ -35,6 +56,33 @@ pub async fn system<T: Thread + 'static>(thread: &Arc<T>) -> Result<AHashMap<&'s
         properties.insert(key, value);
     }
     Ok(properties)
+}
+
+#[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+#[cfg_attr(
+    target_os = "wasi",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "non-wasm targets return Err on invalid path separators"
+    )
+)]
+fn join_boot_class_path(paths: &[std::path::PathBuf]) -> Result<String> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Ok(env::join_paths(paths)
+            .map_err(|error| InternalError(error.to_string()))?
+            .to_string_lossy()
+            .into_owned())
+    }
+    // WASI exposes a POSIX filesystem, but std::env::join_paths is unsupported.
+    #[cfg(target_os = "wasi")]
+    {
+        Ok(paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(":"))
+    }
 }
 
 /// Creates a map of all standard Java system properties.
@@ -141,18 +189,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
             boot_class_path.push(classes_path);
         }
         boot_class_path.retain(|path| path.exists());
-        #[cfg(not(target_family = "wasm"))]
-        let boot_class_path = env::join_paths(boot_class_path)
-            .map_err(|error| InternalError(error.to_string()))?
-            .to_string_lossy()
-            .into_owned();
-        // WASI exposes a POSIX filesystem, but std::env::join_paths is unsupported.
-        #[cfg(target_os = "wasi")]
-        let boot_class_path = boot_class_path
-            .iter()
-            .map(|path| path.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(":");
+        let boot_class_path = join_boot_class_path(&boot_class_path)?;
         properties.insert("sun.boot.class.path", boot_class_path.into());
     }
 

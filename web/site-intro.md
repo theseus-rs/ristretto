@@ -52,6 +52,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for CLI installation and Rust embedding instructions.
 - **Ristretto `jar` archive tool:** See [ristretto_jar](https://theseus-rs.github.io/ristretto/ristretto_jar/)
   for creating, inspecting, validating, and extracting JAR files from the CLI or Rust.
+- **Ristretto `javadoc` generator:** See [ristretto_javadoc](https://theseus-rs.github.io/ristretto/ristretto_javadoc/)
+  for HTML API documentation CLI and library usage.
 - **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
   for class file disassembly CLI installation and Rust library usage.
 - **Ristretto `jimage` tool:** See [ristretto_jimage](https://theseus-rs.github.io/ristretto/ristretto_jimage/)

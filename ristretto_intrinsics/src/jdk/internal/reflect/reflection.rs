@@ -1,4 +1,5 @@
 use crate::java::lang::class;
+use crate::jdk::internal::loader::bootloader::ensure_boot_module_reference;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::attributes::Attribute;
@@ -7,14 +8,8 @@ use ristretto_macros::intrinsic_method;
 use ristretto_types::Frame;
 use ristretto_types::JavaObject;
 use ristretto_types::Thread;
-use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-struct BootModuleReferenceState {
-    java_base: AtomicBool,
-}
 
 #[intrinsic_method(
     "jdk/internal/reflect/Reflection.areNestMates(Ljava/lang/Class;Ljava/lang/Class;)Z",
@@ -97,9 +92,9 @@ pub async fn get_caller_class<T: Thread + 'static>(
     // MethodHandles.lookup() should get a lookup for StringConcatFactory, not the user class).
     if frames.iter().rev().any(|frame| {
         matches!(frame.class().name(), "java/lang/Class" | "java/lang/Module")
-            && frame.method().name() == "getResourceAsStream"
+            && matches!(frame.method().name(), "getResourceAsStream" | "getResource")
     }) {
-        ensure_java_base_module_reference(&thread).await?;
+        ensure_boot_module_reference(&thread, "java.base").await?;
     }
 
     for frame in frames.iter().rev().skip(1) {
@@ -118,86 +113,6 @@ pub async fn get_caller_class<T: Thread + 'static>(
     }
     // No caller found
     Ok(Some(Value::Object(None)))
-}
-
-async fn ensure_java_base_module_reference<T: Thread + 'static>(thread: &Arc<T>) -> Result<()> {
-    let vm = thread.vm()?;
-    let state = vm
-        .resource_manager()
-        .get_or_init(|| BootModuleReferenceState {
-            java_base: AtomicBool::new(false),
-        })?;
-    if state.java_base.swap(true, Ordering::AcqRel) {
-        return Ok(());
-    }
-
-    if let Err(error) = register_java_base_module_reference(thread).await {
-        state.java_base.store(false, Ordering::Release);
-        return Err(error);
-    }
-
-    Ok(())
-}
-
-async fn register_java_base_module_reference<T: Thread + 'static>(thread: &Arc<T>) -> Result<()> {
-    let boot_loader = thread
-        .try_invoke(
-            "jdk.internal.loader.ClassLoaders",
-            "bootLoader()Ljdk/internal/loader/BuiltinClassLoader;",
-            &[] as &[Value],
-        )
-        .await?;
-    if boot_loader.is_null() {
-        return Ok(());
-    }
-
-    let system_finder = thread
-        .try_invoke(
-            "java.lang.module.ModuleFinder",
-            "ofSystem()Ljava/lang/module/ModuleFinder;",
-            &[] as &[Value],
-        )
-        .await?;
-    if system_finder.is_null() {
-        return Ok(());
-    }
-
-    let module_name = "java.base".to_object(thread.as_ref()).await?;
-    let finder_class = system_finder
-        .as_object_ref()?
-        .class()
-        .name()
-        .replace('/', ".");
-    let module_ref = thread
-        .try_invoke(
-            &finder_class,
-            "find(Ljava/lang/String;)Ljava/util/Optional;",
-            &[system_finder, module_name],
-        )
-        .await?;
-    if module_ref.is_null() {
-        return Ok(());
-    }
-
-    let module_ref = thread
-        .try_invoke(
-            "java.util.Optional",
-            "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[module_ref, Value::Object(None)],
-        )
-        .await?;
-    if module_ref.is_null() {
-        return Ok(());
-    }
-
-    thread
-        .invoke(
-            "jdk.internal.loader.BuiltinClassLoader",
-            "loadModule(Ljava/lang/module/ModuleReference;)V",
-            &[boot_loader, module_ref],
-        )
-        .await?;
-    Ok(())
 }
 
 fn is_caller_sensitive_frame<F: Frame>(frame: &F) -> Result<bool> {

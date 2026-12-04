@@ -17,6 +17,7 @@ changelog_include = [
     "ristretto_jar",
     "ristretto_jimage",
     "ristretto_javac",
+    "ristretto_javadoc",
     "ristretto_javap",
     "ristretto_jit",
     "ristretto_jmod",
