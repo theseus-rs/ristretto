@@ -1,0 +1,663 @@
+//! Integration tests for `ristretto_jlink` CLI (`CARGO_BIN_EXE_jlink`), plugin pipeline,
+//! and end-to-end runtime boot verification against both `OpenJDK` 25 `HotSpot` and
+//! `ristretto_vm` (when a local `OpenJDK` 25 installation is available).
+
+#![cfg(feature = "cli")]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "integration tests assert invariants inside Result-returning tests"
+)]
+
+use ristretto_classfile::attributes::{
+    Attribute, Instruction, LineNumber, ModuleAccessFlags, ModuleAttribute, Requires, RequiresFlags,
+};
+use ristretto_classfile::{
+    ClassAccessFlags, ClassFile, ConstantPool, JAVA_25, Method, MethodAccessFlags,
+};
+use ristretto_jimage::{Endian, Image};
+use ristretto_jlink::cli::{EXIT_CMDERR, EXIT_ERROR, EXIT_OK, run};
+use ristretto_jmod::{CreateOptions, create_jmod};
+use std::fs;
+#[cfg(not(target_family = "wasm"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::process::Command;
+
+fn run_cli(args: &[&str]) -> (u8, String, String) {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run(&owned, &mut stdout, &mut stderr);
+    (
+        code,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_family = "wasm")]
+    {
+        tempfile::tempdir_in("/tmp")
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tempfile::tempdir()
+    }
+}
+
+fn build_minimal_module_info(name: &str, version: &str, requires: &[&str]) -> Vec<u8> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("module-info").unwrap_or(0);
+    let attr_name = cp.add_utf8("Module").unwrap_or(0);
+    let mod_idx = cp.add_module(name).unwrap_or(0);
+    let ver_idx = cp.add_utf8(version).unwrap_or(0);
+    let mut reqs = Vec::new();
+    for &req in requires {
+        reqs.push(Requires {
+            index: cp.add_module(req).unwrap_or(0),
+            flags: RequiresFlags::empty(),
+            version_index: 0,
+        });
+    }
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::MODULE,
+        this_class,
+        super_class: 0,
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        attributes: vec![Attribute::Module {
+            name_index: attr_name,
+            module: Box::new(ModuleAttribute {
+                module_name_index: mod_idx,
+                flags: ModuleAccessFlags::empty(),
+                version_index: ver_idx,
+                requires: reqs,
+                exports: Vec::new(),
+                opens: Vec::new(),
+                uses: Vec::new(),
+                provides: Vec::new(),
+            }),
+        }],
+        code_source_url: None,
+    };
+    let mut out = Vec::new();
+    let _ = cf.to_bytes(&mut out);
+    out
+}
+
+fn build_debug_class(internal_name: &str) -> Vec<u8> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class(internal_name).unwrap_or(0);
+    let super_class = cp.add_class("java/lang/Object").unwrap_or(0);
+    let m_name = cp.add_utf8("noop").unwrap_or(0);
+    let m_desc = cp.add_utf8("()V").unwrap_or(0);
+    let code_name = cp.add_utf8("Code").unwrap_or(0);
+    let lnt_name = cp.add_utf8("LineNumberTable").unwrap_or(0);
+    let sf_name = cp.add_utf8("SourceFile").unwrap_or(0);
+    let sf_val = cp.add_utf8("Sample.java").unwrap_or(0);
+
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        this_class,
+        super_class,
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: m_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 0,
+                max_locals: 0,
+                code: vec![Instruction::Return],
+                exception_table: Vec::new(),
+                attributes: vec![Attribute::LineNumberTable {
+                    name_index: lnt_name,
+                    line_numbers: vec![LineNumber {
+                        start_pc: 0,
+                        line_number: 7,
+                    }],
+                }],
+            }],
+        }],
+        attributes: vec![Attribute::SourceFile {
+            name_index: sf_name,
+            source_file_index: sf_val,
+        }],
+        code_source_url: None,
+    };
+    let mut out = Vec::new();
+    let _ = cf.to_bytes(&mut out);
+    out
+}
+
+#[test]
+fn cli_help_version_list_plugins_and_error_codes() {
+    // Missing --output -> exit 2
+    let (code, _out, err) = run_cli(&[]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("--output must be specified"));
+
+    // Help flags -> exit 0
+    for flag in ["-h", "--help", "-?"] {
+        let (code, out, err) = run_cli(&[flag]);
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("Usage: jlink <options>"));
+        assert!(out.contains("--add-modules"));
+        assert_eq!(err, "");
+    }
+
+    // --version -> exit 0
+    let (code, out, err) = run_cli(&["--version"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.starts_with("25."));
+    assert_eq!(err, "");
+
+    // --list-plugins -> exit 0
+    let (code, out, err) = run_cli(&["--list-plugins"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("--strip-debug"));
+    assert!(out.contains("--compress"));
+    assert!(out.contains("--exclude-files"));
+    assert!(out.contains("--exclude-resources"));
+    assert!(out.contains("--include-locales"));
+    assert!(out.contains("--add-options"));
+    assert!(out.contains("--vendor-version"));
+    assert_eq!(err, "");
+
+    // Unknown option -> exit 2
+    let (code, _out, err) = run_cli(&["--bogus-option"]);
+    assert_eq!(code, EXIT_CMDERR);
+    assert!(err.contains("unknown option"));
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result<()> {
+    let tmp = create_tempdir()?;
+    let jmods_dir = tmp.path().join("jmods");
+    fs::create_dir_all(&jmods_dir)?;
+
+    // Build synthetic java.base.jmod with all sections.
+    let stage = tmp.path().join("stage_base");
+    let classes = stage.join("classes");
+    let bin = stage.join("bin");
+    let lib = stage.join("lib");
+    let conf = stage.join("conf");
+    let inc = stage.join("include");
+    let man = stage.join("man");
+    let legal = stage.join("legal");
+    for d in [&classes, &bin, &lib, &conf, &inc, &man.join("man1"), &legal] {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(
+        classes.join("module-info.class"),
+        build_minimal_module_info("java.base", "25.0.3", &[]),
+    )?;
+    fs::create_dir_all(classes.join("java/lang"))?;
+    fs::write(
+        classes.join("java/lang/Sample.class"),
+        build_debug_class("java/lang/Sample"),
+    )?;
+    fs::write(classes.join("java/lang/ignore.jcov"), b"jcov-data")?;
+    fs::write(bin.join("java"), b"#!/bin/sh\necho hi\n")?;
+    fs::write(lib.join("libcore.so"), b"ELF")?;
+    fs::write(lib.join("drop.tmp"), b"temp")?;
+    fs::write(conf.join("app.properties"), b"k=v\n")?;
+    fs::write(inc.join("jni.h"), b"/* header */")?;
+    fs::write(man.join("man1/java.1"), b"man page")?;
+    fs::write(legal.join("LICENSE"), b"MIT")?;
+
+    let _ = create_jmod(
+        jmods_dir.join("java.base.jmod"),
+        &CreateOptions {
+            class_path: vec![classes],
+            cmds: vec![bin],
+            libs: vec![lib],
+            config: vec![conf],
+            header_files: vec![inc],
+            man_pages: vec![man],
+            legal_notices: vec![legal],
+            target_platform: Some("linux-amd64".to_string()),
+            ..CreateOptions::default()
+        },
+    )?;
+
+    let out_dir = tmp.path().join("out_img");
+    let save_opts = tmp.path().join("saved.opts");
+    let argfile = tmp.path().join("jlink.args");
+    fs::write(
+        &argfile,
+        format!(
+            "# jlink argfile\n\
+             --module-path \"{}\"\n\
+             --add-modules java.base\n\
+             --strip-debug\n\
+             --compress=zip-6\n\
+             --endian big\n\
+             --no-header-files\n\
+             --no-man-pages\n\
+             --strip-native-commands\n\
+             --exclude-files=**.tmp\n\
+             --exclude-resources=**.jcov\n\
+             --launcher demo=java.base/java.lang.Sample\n\
+             --add-options=\"-Xmx64m -Ddemo=1\"\n\
+             --vendor-version=\"DemoVendor 1.0\"\n\
+             --save-opts \"{}\"\n\
+             --verbose\n\
+             --output \"{}\"\n",
+            jmods_dir.display().to_string().replace('\\', "\\\\"),
+            save_opts.display().to_string().replace('\\', "\\\\"),
+            out_dir.display().to_string().replace('\\', "\\\\")
+        ),
+    )?;
+
+    let at_arg = format!("@{}", argfile.display());
+    let (code, stdout, stderr) = run_cli(&[&at_arg]);
+    assert_eq!(code, EXIT_OK, "stderr: {stderr}");
+    assert!(stdout.contains("java.base"));
+    assert!(out_dir.join("lib/modules").is_file());
+    assert!(out_dir.join("lib/libcore.so").is_file());
+    assert!(!out_dir.join("lib/drop.tmp").exists());
+    assert!(out_dir.join("lib/options").is_file());
+    assert!(out_dir.join("conf/app.properties").is_file());
+    assert!(out_dir.join("legal/java.base/LICENSE").is_file());
+    assert!(!out_dir.join("include").exists());
+    assert!(!out_dir.join("man").exists());
+    assert!(!out_dir.join("bin/java").exists());
+    assert!(out_dir.join("bin/demo").is_file());
+    assert!(save_opts.is_file());
+
+    let image = Image::from_file(&out_dir.join("lib/modules"))?;
+    assert_eq!(image.endian(), Endian::Big);
+    assert!(
+        image
+            .get_resource("/java.base/java/lang/ignore.jcov")
+            .is_err()
+    );
+    let sample = image.get_resource("/java.base/java/lang/Sample.class")?;
+    let cf = ClassFile::from_slice(sample.data())?;
+    cf.verify()?;
+    assert!(
+        !cf.attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::SourceFile { .. }))
+    );
+
+    // Re-running with existing output directory fails with EXIT_ERROR.
+    let (code2, _out2, err2) = run_cli(&[&at_arg]);
+    assert_eq!(code2, EXIT_ERROR);
+    assert!(err2.contains("directory already exists"));
+
+    // Legacy compression `--compress=2` emits deprecation warning on stderr and succeeds.
+    let legacy_out = tmp.path().join("legacy_comp_img");
+    let (code3, _out3, err3) = run_cli(&[
+        "--module-path",
+        &jmods_dir.display().to_string(),
+        "--add-modules",
+        "java.base",
+        "--compress=2",
+        "--output",
+        &legacy_out.display().to_string(),
+    ]);
+    assert_eq!(code3, EXIT_OK);
+    assert!(err3.contains("deprecated"));
+    assert!(legacy_out.join("lib/modules").is_file());
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn find_local_jdk25() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
+        if candidate.join("jmods/java.base.jmod").is_file() && candidate.join("bin/java").is_file()
+        {
+            return Some(candidate);
+        }
+    }
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let candidate = PathBuf::from(java_home);
+        if candidate.join("jmods/java.base.jmod").is_file()
+            && candidate.join("bin/java").is_file()
+            && let Ok(rel) = fs::read_to_string(candidate.join("release"))
+            && rel.contains("JAVA_VERSION=\"25.")
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn jlink_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_jlink")
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cli_binary_help_and_version() -> std::io::Result<()> {
+    let out = Command::new(jlink_bin()).arg("--version").output()?;
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("25."));
+
+    let help = Command::new(jlink_bin()).arg("--help").output()?;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--module-path"));
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::too_many_lines)]
+async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(jdk25) = find_local_jdk25() else {
+        return Ok(());
+    };
+    let tmp = create_tempdir()?;
+    let jmods = jdk25.join("jmods");
+
+    // 1. Compile a real custom Java 25 module `demo.hello` using java.logging!
+    let src_dir = tmp.path().join("src/demo.hello");
+    fs::create_dir_all(src_dir.join("demo/hello"))?;
+    fs::write(
+        src_dir.join("module-info.java"),
+        "module demo.hello {\n    requires java.logging;\n    exports demo.hello;\n}\n",
+    )?;
+    fs::write(
+        src_dir.join("demo/hello/App.java"),
+        "package demo.hello;\n\
+         import java.util.logging.Logger;\n\
+         public class App {\n\
+             public static void main(String[] args) {\n\
+                 Logger logger = Logger.getLogger(\"demo.hello\");\n\
+                 System.out.println(\"HELLO_JLINK:\" + logger.getName() + \":\" + System.getProperty(\"ristretto.jlink.prop\", \"unset\"));\n\
+             }\n\
+         }\n",
+    )?;
+
+    let classes_out = tmp.path().join("compiled/demo.hello");
+    fs::create_dir_all(&classes_out)?;
+    let javac_status = Command::new(jdk25.join("bin/javac"))
+        .arg("-d")
+        .arg(&classes_out)
+        .arg(src_dir.join("module-info.java"))
+        .arg(src_dir.join("demo/hello/App.java"))
+        .status()?;
+    assert!(javac_status.success(), "javac failed compiling demo.hello");
+
+    let mod_jar_dir = tmp.path().join("mlib");
+    fs::create_dir_all(&mod_jar_dir)?;
+    let demo_jar = mod_jar_dir.join("demo.hello.jar");
+    let jar_status = Command::new(jdk25.join("bin/jar"))
+        .arg("--create")
+        .arg("--file")
+        .arg(&demo_jar)
+        .arg("--main-class")
+        .arg("demo.hello.App")
+        .arg("-C")
+        .arg(&classes_out)
+        .arg(".")
+        .status()?;
+    assert!(jar_status.success(), "jar failed packaging demo.hello.jar");
+
+    // 2. Link trimmed image with our `jlink` binary:
+    //    java.base + java.logging + demo.hello, --strip-debug, --compress=zip-6,
+    //    --no-header-files, --no-man-pages, --vendor-version, --add-options, --launcher!
+    let custom_img = tmp.path().join("trimmed_jre");
+    let save_opts = tmp.path().join("trimmed.opts");
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mp_arg = format!("{}{sep}{}", jmods.display(), mod_jar_dir.display());
+
+    let jlink_out = Command::new(jlink_bin())
+        .args([
+            "--module-path",
+            &mp_arg,
+            "--add-modules",
+            "java.base,java.logging,demo.hello",
+            "--strip-debug",
+            "--compress=zip-6",
+            "--no-header-files",
+            "--no-man-pages",
+            "--vendor-version=RistrettoJlink 1.0",
+            "--add-options=-Dristretto.jlink.prop=booted",
+            "--launcher",
+            "hello=demo.hello",
+            "--save-opts",
+        ])
+        .arg(&save_opts)
+        .arg("--output")
+        .arg(&custom_img)
+        .output()?;
+    assert!(
+        jlink_out.status.success(),
+        "jlink failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&jlink_out.stdout),
+        String::from_utf8_lossy(&jlink_out.stderr)
+    );
+
+    // Check section trimming & metadata.
+    assert!(!custom_img.join("include").exists());
+    assert!(!custom_img.join("man").exists());
+    assert!(custom_img.join("conf/logging.properties").is_file());
+    assert!(custom_img.join("legal/java.base/LICENSE").is_file());
+    assert!(custom_img.join("legal/java.logging/LICENSE").is_file());
+    assert!(custom_img.join("lib/options").is_file());
+    assert!(save_opts.is_file());
+    let release = fs::read_to_string(custom_img.join("release"))?;
+    assert!(release.contains("JAVA_VERSION=\"25."));
+    assert!(release.contains("MODULES=\"java.base"));
+    assert!(release.contains("java.logging"));
+    assert!(release.contains("demo.hello"));
+
+    // 3. Inspect lib/modules with ristretto_jimage AND OpenJDK 25 jimage info/list/verify!
+    let jimage_path = custom_img.join("lib/modules");
+    let parsed_img = Image::from_file(&jimage_path)?;
+    let logger_res = parsed_img.get_resource("/java.logging/java/util/logging/Logger.class")?;
+    let logger_cf = ClassFile::from_slice(logger_res.data())?;
+    logger_cf.verify()?;
+    assert!(
+        !logger_cf
+            .attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::SourceFile { .. })),
+        "--strip-debug should remove SourceFile from Logger.class"
+    );
+    for method in &logger_cf.methods {
+        for attr in &method.attributes {
+            if let Attribute::Code { attributes, .. } = attr {
+                assert!(
+                    !attributes
+                        .iter()
+                        .any(|a| matches!(a, Attribute::LineNumberTable { .. })),
+                    "--strip-debug should remove LineNumberTable from Logger.class"
+                );
+            }
+        }
+    }
+
+    let jimage_bin = jdk25.join("bin/jimage");
+    for subcmd in ["info", "list", "verify"] {
+        let res = Command::new(&jimage_bin)
+            .arg(subcmd)
+            .arg(&jimage_path)
+            .output()?;
+        assert!(
+            res.status.success(),
+            "OpenJDK jimage {subcmd} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 4. Boot the generated <tmp>/bin/java directly with OpenJDK 25 HotSpot!
+    let java_bin = custom_img.join("bin/java");
+    let ver_out = Command::new(&java_bin).arg("-version").output()?;
+    assert!(
+        ver_out.status.success(),
+        "HotSpot -version failed: {}",
+        String::from_utf8_lossy(&ver_out.stderr)
+    );
+    let ver_stderr = String::from_utf8_lossy(&ver_out.stderr);
+    assert!(
+        ver_stderr.contains("25.") && ver_stderr.contains("RistrettoJlink 1.0"),
+        "unexpected -version output: {ver_stderr}"
+    );
+
+    let mods_out = Command::new(&java_bin).arg("--list-modules").output()?;
+    assert!(
+        mods_out.status.success(),
+        "HotSpot --list-modules failed: {}",
+        String::from_utf8_lossy(&mods_out.stderr)
+    );
+    let mods_stdout = String::from_utf8_lossy(&mods_out.stdout);
+    assert!(mods_stdout.contains("java.base@"));
+    assert!(mods_stdout.contains("java.logging@"));
+    assert!(mods_stdout.contains("demo.hello"));
+
+    // 5. Execute custom launcher `<tmp>/bin/hello` directly on OpenJDK 25 HotSpot!
+    let launcher_out = Command::new(custom_img.join("bin/hello")).output()?;
+    assert!(
+        launcher_out.status.success(),
+        "custom launcher failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&launcher_out.stdout),
+        String::from_utf8_lossy(&launcher_out.stderr)
+    );
+    let launcher_stdout = String::from_utf8_lossy(&launcher_out.stdout);
+    assert!(
+        launcher_stdout.contains("HELLO_JLINK:demo.hello:booted"),
+        "unexpected launcher output: {launcher_stdout}"
+    );
+
+    // 6. Boot the generated image directly with `ristretto_vm`!
+    let vm_config = ristretto_vm::ConfigurationBuilder::new()
+        .java_home(custom_img.clone())
+        .build()?;
+    let vm = ristretto_vm::VM::new(vm_config).await?;
+    let string_cls = vm.class("java.lang.String").await?;
+    assert_eq!(string_cls.name(), "java/lang/String");
+    let logger_cls = vm.class("java.util.logging.Logger").await?;
+    assert_eq!(logger_cls.name(), "java/util/logging/Logger");
+
+    // 7. Verify --compress=zip-6 shrinks lib/modules significantly compared to uncompressed!
+    let uncompressed_img = tmp.path().join("uncompressed_jre");
+    let uncomp_out = Command::new(jlink_bin())
+        .args([
+            "--module-path",
+            &jmods.display().to_string(),
+            "--add-modules",
+            "java.base,java.logging",
+            "--compress=zip-0",
+            "--no-header-files",
+            "--no-man-pages",
+            "--output",
+        ])
+        .arg(&uncompressed_img)
+        .output()?;
+    assert!(
+        uncomp_out.status.success(),
+        "uncompressed jlink failed: {}",
+        String::from_utf8_lossy(&uncomp_out.stderr)
+    );
+    let comp_size = fs::metadata(&jimage_path)?.len();
+    let uncomp_size = fs::metadata(uncompressed_img.join("lib/modules"))?.len();
+    assert!(
+        comp_size * 10 < uncomp_size * 7,
+        "expected zip-6 + strip-debug ({comp_size}) to be significantly smaller than uncompressed ({uncomp_size})"
+    );
+
+    // 8. Verify --include-locales against real jdk.localedata.jmod, --strip-native-commands,
+    //    --exclude-files, --exclude-resources, and --endian big!
+    verify_extra_plugins_on_jdk25(&jdk25, tmp.path())?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn verify_extra_plugins_on_jdk25(
+    jdk25: &Path,
+    tmp_root: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let jmods = jdk25.join("jmods");
+    let out_extra = tmp_root.join("extra_plugins_jre");
+    let res = Command::new(jlink_bin())
+        .args([
+            "--module-path",
+            &jmods.display().to_string(),
+            "--add-modules",
+            "java.base,jdk.localedata",
+            "--include-locales=en,fr-CA",
+            "--strip-native-commands",
+            "--no-header-files",
+            "--no-man-pages",
+            "--exclude-files=glob:lib/classlist",
+            "--exclude-resources=glob:/java.base/sun/security/util/AuthResources_de.class",
+            "--endian",
+            "big",
+            "--launcher",
+            "custom=java.base/java.lang.Object",
+            "--output",
+        ])
+        .arg(&out_extra)
+        .output()?;
+    assert!(
+        res.status.success(),
+        "extra plugins jlink failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    assert!(!out_extra.join("bin/java").exists());
+    assert!(out_extra.join("bin/custom").is_file());
+    assert!(!out_extra.join("lib/classlist").exists());
+    assert!(!out_extra.join("include").exists());
+    assert!(!out_extra.join("man").exists());
+
+    let img = Image::from_file(&out_extra.join("lib/modules"))?;
+    assert_eq!(img.endian(), Endian::Big);
+    assert!(
+        img.get_resource("/java.base/sun/security/util/AuthResources_de.class")
+            .is_err()
+    );
+    assert!(
+        img.get_resource("/jdk.localedata/sun/text/resources/cldr/ext/FormatData_en_GB.class")
+            .is_ok()
+    );
+    assert!(
+        img.get_resource("/jdk.localedata/sun/text/resources/cldr/ext/FormatData_fr_CA.class")
+            .is_ok()
+    );
+    assert!(
+        img.get_resource("/jdk.localedata/sun/text/resources/cldr/ext/FormatData_fr.class")
+            .is_ok()
+    );
+    assert!(
+        img.get_resource("/jdk.localedata/sun/text/resources/cldr/ext/FormatData_de.class")
+            .is_err()
+    );
+    assert!(
+        img.get_resource("/jdk.localedata/sun/text/resources/cldr/ext/FormatData_ja.class")
+            .is_err()
+    );
+
+    // Verify --suggest-providers finds jdk.charsets for java.nio.charset.spi.CharsetProvider.
+    let suggest = Command::new(jlink_bin())
+        .args([
+            "--module-path",
+            &jmods.display().to_string(),
+            "--suggest-providers",
+            "java.nio.charset.spi.CharsetProvider",
+        ])
+        .output()?;
+    assert!(suggest.status.success());
+    let suggest_stdout = String::from_utf8_lossy(&suggest.stdout);
+    assert!(suggest_stdout.contains("Suggested providers:"));
+    assert!(suggest_stdout.contains("jdk.charsets"));
+
+    Ok(())
+}

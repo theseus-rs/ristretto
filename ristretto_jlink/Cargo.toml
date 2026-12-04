@@ -1,0 +1,51 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jlink custom runtime image linker library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jlink/"
+edition.workspace = true
+keywords = ["java", "jlink", "modules", "jpms", "cli"]
+license.workspace = true
+name = "ristretto_jlink"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "0EA49083-8F67-4438-B4AE-3E216A6F22E3"
+path-guid = "E26CF0DC-E41E-40B3-93E1-A824C8699704"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jlink"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jlink"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+regex = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", default-features = false }
+ristretto_jmod = { path = "../ristretto_jmod", version = "0.35.0", default-features = false }
+thiserror = { workspace = true }
+walkdir = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+ristretto_vm = { path = "../ristretto_vm", default-features = false }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+default = ["cli"]
+cli = []

@@ -3695,6 +3695,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_jlink"
+version = "0.35.0"
+dependencies = [
+ "indexmap",
+ "regex",
+ "ristretto_classfile",
+ "ristretto_jimage",
+ "ristretto_jmod",
+ "ristretto_vm",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
 name = "ristretto_jmod"
 version = "0.35.0"
 dependencies = [

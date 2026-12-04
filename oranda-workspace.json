@@ -27,6 +27,10 @@
         "path": "./ristretto_jimage"
       },
       {
+        "slug": "ristretto_jlink",
+        "path": "./ristretto_jlink"
+      },
+      {
         "slug": "ristretto_jmod",
         "path": "./ristretto_jmod"
       },
