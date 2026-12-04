@@ -109,3 +109,22 @@ test('discards warm Java workers after fatal traps, host exits, or shutdown erro
     assert.equal(shouldKeepWorker('java', { id: 4, type: 'error', message }), false);
   }
 });
+
+test('passes through compiled jar archive events intact', () => {
+  const events: Event[] = [];
+  const decoder = new EventDecoder((event) => events.push(event));
+  const jarEvent: Event = {
+    id: 7,
+    type: 'jar',
+    filename: 'Main.jar',
+    size: 4,
+    entries: ['META-INF/', 'META-INF/MANIFEST.MF', 'Main.class'],
+    base64: 'UEsDBA==',
+  };
+  decoder.push(
+    new TextEncoder().encode(
+      `${JSON.stringify(jarEvent)}\n${JSON.stringify({ id: 7, type: 'done' })}\n`,
+    ),
+  );
+  assert.deepEqual(events, [jarEvent, { id: 7, type: 'done' }]);
+});

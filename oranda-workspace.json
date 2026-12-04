@@ -7,6 +7,10 @@
     "docs_path": "web/site-intro.md",
     "members": [
       {
+        "slug": "ristretto_jar",
+        "path": "./ristretto_jar"
+      },
+      {
         "slug": "ristretto_java",
         "path": "./ristretto_java"
       },

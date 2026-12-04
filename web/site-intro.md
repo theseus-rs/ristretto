@@ -50,6 +50,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for shell, PowerShell, Homebrew, MSI, and Cargo installers.
 - **Ristretto `javac` compiler:** See [ristretto_javac](https://theseus-rs.github.io/ristretto/ristretto_javac/)
   for CLI installation and Rust embedding instructions.
+- **Ristretto `jar` archive tool:** See [ristretto_jar](https://theseus-rs.github.io/ristretto/ristretto_jar/)
+  for creating, inspecting, validating, and extracting JAR files from the CLI or Rust.
 - **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
   for class file disassembly CLI installation and Rust library usage.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)

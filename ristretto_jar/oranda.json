@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jar"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jar",
+          "binstall": "cargo binstall ristretto_jar"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}
