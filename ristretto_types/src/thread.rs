@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::frame::Frame;
+use crate::monitor::Monitor;
 use ristretto_classfile::JavaStr;
 use ristretto_classloader::{Class, Method, Value};
 use std::sync::Arc;
@@ -13,8 +14,17 @@ pub trait Thread: Send + Sync {
     /// The concrete stack frame type.
     type Frame: Frame;
 
-    /// Get the identifier of the thread.
+    /// Get the identifier of the carrier thread.
     fn id(&self) -> u64;
+
+    /// Get the logical thread identifier used for monitor ownership and locking.
+    ///
+    /// For platform threads this equals [`Self::id`]. When a virtual thread is mounted on this
+    /// carrier via [`Self::set_current_thread`], this returns a distinct identifier tied to that
+    /// virtual thread so monitor ownership remains valid across carrier migrations.
+    fn logical_thread_id(&self) -> u64 {
+        self.id()
+    }
 
     /// Get the virtual machine that owns the thread.
     ///
@@ -28,11 +38,132 @@ pub trait Thread: Send + Sync {
     /// Set the name of the thread.
     fn set_name<'a>(&'a self, name: &'a str) -> crate::BoxFuture<'a, ()>;
 
-    /// Get the Java object associated with this thread.
+    /// Get the Java object associated with the currently mounted logical thread
+    /// (`Thread.currentThread()`).
     fn java_object(&self) -> crate::BoxFuture<'_, Value>;
 
-    /// Set the Java object associated with this thread.
+    /// Set the carrier Java thread object associated with this platform thread.
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()>;
+
+    /// Get the underlying platform carrier Java thread object (`Thread.currentCarrierThread()`).
+    fn carrier_object(&self) -> crate::BoxFuture<'_, Value>;
+
+    /// Set the currently mounted logical Java thread (`Thread.setCurrentThread(Thread)`).
+    fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()>;
+
+    /// Get the carrier thread's `ScopedValue` cache array (`Thread.scopedValueCache()`).
+    fn scoped_value_cache(&self) -> crate::BoxFuture<'_, Value>;
+
+    /// Set the carrier thread's `ScopedValue` cache array (`Thread.setScopedValueCache(Object[])`).
+    fn set_scoped_value_cache(&self, value: Value) -> crate::BoxFuture<'_, ()>;
+
+    /// Walk the current thread's call stack to locate the innermost `ScopedValue` snapshot bindings
+    /// (`Thread.findScopedValueBindings()`).
+    ///
+    /// # Errors
+    /// Returns an error if the stack cannot be inspected.
+    fn find_scoped_value_bindings(&self) -> crate::BoxFuture<'_, Result<Value>>;
+
+    /// Enter or resume a `jdk.internal.vm.Continuation` (`Continuation.enterSpecial`).
+    ///
+    /// # Errors
+    /// Returns an error if the continuation cannot be entered or throws an uncaught exception.
+    fn continuation_enter_special(
+        &self,
+        _continuation: Value,
+        _is_continue: bool,
+        _is_virtual_thread: bool,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            Err(crate::JavaError::UnsatisfiedLinkError(
+                "jdk.internal.vm.Continuation.enterSpecial(Ljdk/internal/vm/Continuation;ZZ)V"
+                    .to_string(),
+            )
+            .into())
+        })
+    }
+
+    /// Attempt to yield the innermost mounted continuation (`Continuation.doYield`).
+    ///
+    /// Returns `Ok(pinned_reason)` if pinned (non-zero), or `Err(Error::ContinuationYield)` to
+    /// signal the trampoline to freeze and unmount the continuation.
+    ///
+    /// # Errors
+    /// Returns `Error::ContinuationYield` when unpinned, or an error if no continuation is mounted.
+    fn continuation_do_yield(&self) -> Result<i32> {
+        Err(crate::JavaError::UnsatisfiedLinkError(
+            "jdk.internal.vm.Continuation.doYield()I".to_string(),
+        )
+        .into())
+    }
+
+    /// Pin the current carrier thread's continuation (`Continuation.pin`).
+    ///
+    /// # Errors
+    /// Returns an error on pin count overflow.
+    fn continuation_pin(&self) -> Result<()> {
+        Err(crate::JavaError::UnsatisfiedLinkError(
+            "jdk.internal.vm.Continuation.pin()V".to_string(),
+        )
+        .into())
+    }
+
+    /// Unpin the current carrier thread's continuation (`Continuation.unpin`).
+    ///
+    /// # Errors
+    /// Returns `IllegalStateException` if the thread is not pinned.
+    fn continuation_unpin(&self) -> Result<()> {
+        Err(crate::JavaError::UnsatisfiedLinkError(
+            "jdk.internal.vm.Continuation.unpin()V".to_string(),
+        )
+        .into())
+    }
+
+    /// Return the pinned reason code (`0` = not pinned, `2` = critical section, `3` = native,
+    /// `4` = monitor) for the given continuation scope (`Continuation.isPinned0`).
+    fn continuation_is_pinned(&self, _scope: &Value) -> i32 {
+        0
+    }
+
+    /// Return the frozen frames of an unmounted `jdk.internal.vm.Continuation`, bottom-to-top.
+    ///
+    /// # Errors
+    /// Returns an error if the continuation registry cannot be accessed.
+    fn continuation_frames(
+        &self,
+        _continuation: &Value,
+    ) -> crate::BoxFuture<'_, Result<Vec<Arc<Self::Frame>>>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Return stack frames bounded by the active continuation scope (or the innermost virtual thread
+    /// continuation when `scope` is `None`), bottom-to-top.
+    ///
+    /// # Errors
+    /// Returns an error if the frames cannot be accessed.
+    fn frames_for_current_continuation<'a>(
+        &'a self,
+        _scope: Option<&'a Value>,
+    ) -> crate::BoxFuture<'a, Result<Vec<Arc<Self::Frame>>>> {
+        self.frames()
+    }
+
+    /// Attempt to unmount the currently mounted unpinned JDK 25 virtual thread for `Object.wait0`.
+    ///
+    /// Returns `Err(Error::ContinuationPreempt { advance_void_call: true })` if the virtual thread
+    /// was transitioned to `WAITING`/`TIMED_WAITING` and should unmount, or `Ok(false)` to fall
+    /// back to normal carrier monitor wait.
+    ///
+    /// # Errors
+    /// Returns `Error::ContinuationPreempt` on unmount or `IllegalMonitorStateException` if the
+    /// monitor is not owned by the current logical thread.
+    fn try_unmount_for_wait(
+        &self,
+        _monitor: Arc<Monitor>,
+        _millis: i64,
+    ) -> crate::BoxFuture<'_, Result<bool>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
 
     /// Get the call stack frames.
     ///
@@ -173,6 +304,90 @@ pub trait Thread: Send + Sync {
     /// # Errors
     /// Returns an error if the string cannot be interned.
     fn intern_string<'a>(&'a self, string: &'a str) -> crate::BoxFuture<'a, Result<Value>>;
+
+    /// Run registered instrumentation `ClassFileTransformer` chains on class file bytes.
+    ///
+    /// Returns `(transformed_bytes, retransform_base_bytes)` where `retransform_base_bytes`
+    /// captures the bytes after non-retransformable transformers on initial load.
+    ///
+    /// # Errors
+    /// Returns an error if a transformer throws an uncaught error or VM execution fails.
+    fn transform_class_file_bytes<'a>(
+        &'a self,
+        request: crate::ClassTransformRequest<'a>,
+    ) -> crate::BoxFuture<'a, Result<(Vec<u8>, Vec<u8>)>> {
+        Box::pin(async move {
+            let bytes = request.classfile_buffer;
+            Ok((bytes.clone(), bytes))
+        })
+    }
+
+    /// Atomically redefine one or more loaded classes via `Instrumentation.redefineClasses`.
+    ///
+    /// # Errors
+    /// Returns an error if validation, verification, or redefinition fails.
+    fn redefine_classes(
+        &self,
+        _agent_handle: i64,
+        _definitions: Vec<(Arc<Class>, Vec<u8>)>,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(crate::JavaError::UnsupportedOperationException(
+                "redefineClasses is not supported".to_string(),
+            )
+            .into())
+        })
+    }
+
+    /// Atomically retransform one or more loaded classes via `Instrumentation.retransformClasses`.
+    ///
+    /// # Errors
+    /// Returns an error if validation, transformation, verification, or redefinition fails.
+    fn retransform_classes(
+        &self,
+        _agent_handle: i64,
+        _classes: Vec<Arc<Class>>,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(crate::JavaError::UnsupportedOperationException(
+                "retransformClasses is not supported".to_string(),
+            )
+            .into())
+        })
+    }
+
+    /// Load and start an instrumentation agent from a JAR file.
+    ///
+    /// # Errors
+    /// Returns an error if the JAR cannot be opened, has no agent class, or throws during startup.
+    fn load_agent<'a>(
+        &'a self,
+        _jar_path: &'a str,
+        _options: Option<&'a str>,
+        _is_dynamic: bool,
+    ) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(crate::Error::InternalError(
+                "loadAgent is not supported".to_string(),
+            ))
+        })
+    }
+
+    /// Invalidate cached method/JIT resolutions (e.g. after native method prefix changes).
+    ///
+    /// # Errors
+    /// Returns an error if the VM cannot be accessed.
+    fn invalidate_method_caches(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Execute a blocking native operation detached from the GC safepoint protocol.
+    ///
+    /// Used by FFM downcalls with `needs_transition == true` so GC safepoints never stall
+    /// waiting on threads executing foreign C code.
+    fn detach_gc_scope(&self, f: &mut dyn FnMut()) {
+        f();
+    }
 }
 
 /// Blanket implementation of Thread for `Arc<T>` where `T: Thread`.
@@ -182,6 +397,10 @@ impl<T: Thread> Thread for Arc<T> {
 
     fn id(&self) -> u64 {
         (**self).id()
+    }
+
+    fn logical_thread_id(&self) -> u64 {
+        (**self).logical_thread_id()
     }
 
     fn vm(&self) -> Result<Arc<Self::Vm>> {
@@ -202,6 +421,73 @@ impl<T: Thread> Thread for Arc<T> {
 
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()> {
         (**self).set_java_object(value)
+    }
+
+    fn carrier_object(&self) -> crate::BoxFuture<'_, Value> {
+        (**self).carrier_object()
+    }
+
+    fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()> {
+        (**self).set_current_thread(value)
+    }
+
+    fn scoped_value_cache(&self) -> crate::BoxFuture<'_, Value> {
+        (**self).scoped_value_cache()
+    }
+
+    fn set_scoped_value_cache(&self, value: Value) -> crate::BoxFuture<'_, ()> {
+        (**self).set_scoped_value_cache(value)
+    }
+
+    fn find_scoped_value_bindings(&self) -> crate::BoxFuture<'_, Result<Value>> {
+        (**self).find_scoped_value_bindings()
+    }
+
+    fn continuation_enter_special(
+        &self,
+        continuation: Value,
+        is_continue: bool,
+        is_virtual_thread: bool,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        (**self).continuation_enter_special(continuation, is_continue, is_virtual_thread)
+    }
+
+    fn continuation_do_yield(&self) -> Result<i32> {
+        (**self).continuation_do_yield()
+    }
+
+    fn continuation_pin(&self) -> Result<()> {
+        (**self).continuation_pin()
+    }
+
+    fn continuation_unpin(&self) -> Result<()> {
+        (**self).continuation_unpin()
+    }
+
+    fn continuation_is_pinned(&self, scope: &Value) -> i32 {
+        (**self).continuation_is_pinned(scope)
+    }
+
+    fn continuation_frames(
+        &self,
+        continuation: &Value,
+    ) -> crate::BoxFuture<'_, Result<Vec<Arc<Self::Frame>>>> {
+        (**self).continuation_frames(continuation)
+    }
+
+    fn frames_for_current_continuation<'a>(
+        &'a self,
+        scope: Option<&'a Value>,
+    ) -> crate::BoxFuture<'a, Result<Vec<Arc<Self::Frame>>>> {
+        (**self).frames_for_current_continuation(scope)
+    }
+
+    fn try_unmount_for_wait(
+        &self,
+        monitor: Arc<Monitor>,
+        millis: i64,
+    ) -> crate::BoxFuture<'_, Result<bool>> {
+        (**self).try_unmount_for_wait(monitor, millis)
     }
 
     fn frames(&self) -> crate::BoxFuture<'_, Result<Vec<Arc<Self::Frame>>>> {
@@ -314,6 +600,46 @@ impl<T: Thread> Thread for Arc<T> {
     fn intern_string<'a>(&'a self, string: &'a str) -> crate::BoxFuture<'a, Result<Value>> {
         (**self).intern_string(string)
     }
+
+    fn transform_class_file_bytes<'a>(
+        &'a self,
+        request: crate::ClassTransformRequest<'a>,
+    ) -> crate::BoxFuture<'a, Result<(Vec<u8>, Vec<u8>)>> {
+        (**self).transform_class_file_bytes(request)
+    }
+
+    fn redefine_classes(
+        &self,
+        agent_handle: i64,
+        definitions: Vec<(Arc<Class>, Vec<u8>)>,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        (**self).redefine_classes(agent_handle, definitions)
+    }
+
+    fn retransform_classes(
+        &self,
+        agent_handle: i64,
+        classes: Vec<Arc<Class>>,
+    ) -> crate::BoxFuture<'_, Result<()>> {
+        (**self).retransform_classes(agent_handle, classes)
+    }
+
+    fn load_agent<'a>(
+        &'a self,
+        jar_path: &'a str,
+        options: Option<&'a str>,
+        is_dynamic: bool,
+    ) -> crate::BoxFuture<'a, Result<()>> {
+        (**self).load_agent(jar_path, options, is_dynamic)
+    }
+
+    fn invalidate_method_caches(&self) -> Result<()> {
+        (**self).invalidate_method_caches()
+    }
+
+    fn detach_gc_scope(&self, f: &mut dyn FnMut()) {
+        (**self).detach_gc_scope(f);
+    }
 }
 
 #[cfg(test)]
@@ -332,11 +658,22 @@ mod tests {
             &thread;
 
         assert_eq!(thread_ref.id(), 123);
+        assert_eq!(thread_ref.logical_thread_id(), 123);
         assert_eq!(thread_ref.vm()?.java_version(), "mock-java");
         thread_ref.set_name("arc-thread").await;
         assert_eq!(thread_ref.name().await, "arc-thread");
         thread_ref.set_java_object(Value::Int(1)).await;
         assert_eq!(thread_ref.java_object().await, Value::Int(1));
+        assert_eq!(thread_ref.carrier_object().await, Value::Int(1));
+        thread_ref.set_current_thread(Value::Int(2)).await;
+        assert_eq!(thread_ref.java_object().await, Value::Int(2));
+        assert_eq!(thread_ref.carrier_object().await, Value::Int(1));
+        thread_ref.set_scoped_value_cache(Value::Int(9)).await;
+        assert_eq!(thread_ref.scoped_value_cache().await, Value::Int(9));
+        assert_eq!(
+            thread_ref.find_scoped_value_bindings().await?,
+            Value::Object(None)
+        );
         assert!(thread_ref.frames().await?.is_empty());
         thread_ref.interrupt();
         assert!(thread_ref.is_interrupted(false));

@@ -31,7 +31,7 @@ impl Directory {
         &self.name
     }
 
-    /// Read a class from the directory.
+    /// Read raw class file bytes from the directory without caching.
     ///
     /// # Errors
     ///
@@ -40,9 +40,9 @@ impl Directory {
         target_family = "wasm",
         expect(clippy::unused_async, clippy::unused_async_trait_impl)
     )]
-    pub async fn read_class<S: AsRef<str>>(&self, name: S) -> Result<ClassFile<'static>> {
+    pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
         let name = name.as_ref();
-        let parts = name.split('.').collect::<Vec<_>>();
+        let parts = name.split(['.', '/']).collect::<Vec<_>>();
         let path = self.path.clone();
         let path = parts.iter().fold(path, |path, part| path.join(part));
         let path = path.with_extension("class");
@@ -65,6 +65,16 @@ impl Directory {
             }
         })?;
 
+        Ok(bytes)
+    }
+
+    /// Read a class from the directory.
+    ///
+    /// # Errors
+    ///
+    /// if the class file is not found or cannot be read.
+    pub async fn read_class<S: AsRef<str>>(&self, name: S) -> Result<ClassFile<'static>> {
+        let bytes = self.read_class_bytes(name).await?;
         let class_file = ClassFile::from_bytes(&bytes)?;
         Ok(class_file)
     }

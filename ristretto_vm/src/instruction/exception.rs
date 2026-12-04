@@ -42,7 +42,7 @@ pub(crate) async fn process_throwable(
         throwable_object.class().clone()
     };
     let class = frame.class();
-    let constant_pool = class.constant_pool();
+    let constant_pool = frame.constant_pool();
     let program_counter = u16::try_from(frame.program_counter())?;
 
     for exception_table_entry in exception_table {
@@ -99,7 +99,10 @@ pub(crate) async fn process_throwable(
 ///
 /// if the error cannot be converted to a throwable
 pub(crate) async fn convert_error_to_throwable(thread: &Thread, error: Error) -> Result<Value> {
-    if matches!(error, Error::Exit(_)) {
+    if matches!(
+        error,
+        Error::Exit(_) | Error::ContinuationYield | Error::ContinuationPreempt { .. }
+    ) {
         return Err(error);
     }
     // Propagation of an existing owner needs no Java execution or stack allocation.

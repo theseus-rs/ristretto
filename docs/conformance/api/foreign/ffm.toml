@@ -62,3 +62,35 @@ spec = ["foreign"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "SegmentAllocator.slicingAllocator, MemorySegment.copy/fill/mismatch, asByteBuffer, and ofBuffer interop work accurately."
+
+[[case]]
+id = "API.FOREIGN.LINKER_DOWNCALL_PRIMITIVES_AND_VARARGS"
+spec = ["foreign"]
+java = "$jdk25"
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Linker downcalls handle defaultLookup primitives, floating-point, variadic/stack arguments, C malloc foreign pointers, and multi-arena libraryLookup lifecycles."
+
+[[case]]
+id = "API.FOREIGN.LINKER_STRUCTS_AND_CAPTURE_STATE"
+spec = ["foreign"]
+java = "$jdk25"
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Linker downcalls support multi-register struct returns, captureCallState(errno), and critical(true) direct heap-array segments."
+
+[[case]]
+id = "API.FOREIGN.LINKER_UPCALLS"
+spec = ["foreign"]
+java = "$jdk25"
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Linker upcallStub invokes Java MethodHandles from native C qsort/bsearch callbacks while preserving confined Arena thread ownership and freeing stubs on Arena close."
+
+[[case]]
+id = "API.FOREIGN.LINKER_NESTED_UPCALLS_AND_CRITICAL_ARRAYS"
+spec = ["foreign"]
+java = "$jdk25"
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Nested downcall->upcall->downcall re-entrancy, critical(true) heap segments across primitive array types, and Linker.canonicalLayouts match OpenJDK."

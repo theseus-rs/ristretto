@@ -4,8 +4,8 @@
 //! VM configurations with a fluent interface.
 
 use super::{
-    Configuration, DEFAULT_MAX_JAVA_STACK_SIZE, JAVA_STACK_SLOT_SIZE, MainModule, ModuleExport,
-    ModuleOpens, ModulePatch, ModuleRead, VerifyMode,
+    AssertionConfiguration, Configuration, DEFAULT_MAX_JAVA_STACK_SIZE, JAVA_STACK_SLOT_SIZE,
+    JavaAgent, MainModule, ModuleExport, ModuleOpens, ModulePatch, ModuleRead, VerifyMode,
 };
 use crate::Error::InternalError;
 use crate::Result;
@@ -45,6 +45,9 @@ pub struct ConfigurationBuilder {
     java_home: Option<PathBuf>,
     java_version: Option<String>,
     system_properties: AHashMap<String, String>,
+    runtime_arguments: Vec<String>,
+    assertion_configuration: AssertionConfiguration,
+    java_agents: Vec<JavaAgent>,
     interpreted: bool,
     batch_compilation: bool,
     preview_features: bool,
@@ -95,6 +98,9 @@ impl ConfigurationBuilder {
             java_home: None,
             java_version: None,
             system_properties: AHashMap::default(),
+            runtime_arguments: Vec::new(),
+            assertion_configuration: AssertionConfiguration::new(),
+            java_agents: Vec::new(),
             interpreted: false,
             batch_compilation: true,
             preview_features: false,
@@ -176,6 +182,44 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn system_properties(mut self, properties: AHashMap<String, String>) -> Self {
         self.system_properties = properties;
+        self
+    }
+
+    /// Set the raw JVM runtime arguments passed before the main class, JAR, or module target.
+    #[must_use]
+    pub fn runtime_arguments(mut self, runtime_arguments: Vec<String>) -> Self {
+        self.runtime_arguments = runtime_arguments;
+        self
+    }
+
+    /// Append a single raw JVM runtime argument.
+    #[must_use]
+    pub fn add_runtime_argument(mut self, argument: impl Into<String>) -> Self {
+        self.runtime_arguments.push(argument.into());
+        self
+    }
+
+    /// Set the VM assertion configuration (`-ea`, `-da`, `-esa`, `-dsa`).
+    #[must_use]
+    pub fn assertion_configuration(
+        mut self,
+        assertion_configuration: AssertionConfiguration,
+    ) -> Self {
+        self.assertion_configuration = assertion_configuration;
+        self
+    }
+
+    /// Set the list of Java instrumentation agents (`-javaagent`).
+    #[must_use]
+    pub fn java_agents(mut self, java_agents: Vec<JavaAgent>) -> Self {
+        self.java_agents = java_agents;
+        self
+    }
+
+    /// Add a Java instrumentation agent (`-javaagent:<jarpath>[=<options>]`).
+    #[must_use]
+    pub fn add_java_agent(mut self, agent: JavaAgent) -> Self {
+        self.java_agents.push(agent);
         self
     }
 
@@ -428,6 +472,9 @@ impl ConfigurationBuilder {
                     .or_insert_with(|| "true".to_string());
                 system_properties
             },
+            runtime_arguments: self.runtime_arguments,
+            assertions: self.assertion_configuration,
+            java_agents: self.java_agents,
             interpreted: self.interpreted,
             batch_compilation: self.batch_compilation,
             preview_features: self.preview_features,
@@ -462,6 +509,9 @@ impl Debug for ConfigurationBuilder {
             .field("java_home", &self.java_home)
             .field("java_version", &self.java_version)
             .field("system_properties", &self.system_properties)
+            .field("runtime_arguments", &self.runtime_arguments)
+            .field("assertion_configuration", &self.assertion_configuration)
+            .field("java_agents", &self.java_agents)
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)

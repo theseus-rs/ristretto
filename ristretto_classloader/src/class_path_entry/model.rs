@@ -57,6 +57,20 @@ impl ClassPathEntry {
         }
     }
 
+    /// Read raw class file bytes from this entry without mutating shared caches.
+    ///
+    /// # Errors
+    ///
+    /// if the class file cannot be read.
+    pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
+        match self {
+            Self::Directory(directory) => directory.read_class_bytes(name).await,
+            Self::Image(image) => image.read_class_bytes(name).await,
+            Self::Jar(jar) => jar.read_class_bytes(name).await,
+            Self::Memory(memory) => memory.read_class_bytes(name).await,
+        }
+    }
+
     /// Read a class from the class path entry.
     ///
     /// # Errors

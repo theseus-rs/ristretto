@@ -189,12 +189,12 @@ fn get_bootstrap_method_attribute_name_and_type(
 /// cannot be found in the class's attributes.
 fn get_bootstrap_method_attribute(
     class: &Class,
+    class_file: &ristretto_classfile::ClassFile<'static>,
     bootstrap_method_attr_index: u16,
 ) -> Result<BootstrapMethod> {
     // Step 1.4 Validate that the entry contains:
     //     - bootstrap_method_attr_index (points to BootstrapMethods attribute)
-    class
-        .class_file()
+    class_file
         .attributes
         .iter()
         .find_map(|attribute| {
@@ -386,9 +386,10 @@ pub(super) async fn get_method_type(
 async fn link_method_handle(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
+    class_file: &ristretto_classfile::ClassFile<'static>,
     index: u16,
 ) -> Result<Value> {
-    let pool = caller.constant_pool();
+    let pool = &class_file.constant_pool;
     let (reference_kind, reference_index) = pool.try_get_method_handle(index)?;
     let target = pool.try_get(*reference_index)?;
     let (class_index, name_and_type_index) = match target {
@@ -489,12 +490,17 @@ async fn link_method_handle(
 async fn resolve_static_bootstrap_arguments(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
-    constant_pool: &ConstantPool<'_>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     bootstrap_method: &BootstrapMethod,
     resolving: &[u16],
 ) -> Result<Vec<Value>> {
+    let constant_pool = &class_file.constant_pool;
     let mut arguments = Vec::with_capacity(bootstrap_method.arguments.len());
     for argument in &bootstrap_method.arguments {
+        if let Some(patched) = caller.constant_pool_patch(*argument)? {
+            arguments.push(patched);
+            continue;
+        }
         let constant = constant_pool.try_get(*argument)?;
         match constant {
             Constant::Integer(value) => {
@@ -526,8 +532,8 @@ async fn resolve_static_bootstrap_arguments(
                 arguments.push(class_object);
             }
             Constant::Dynamic { .. } => {
-                let value = Box::pin(resolve_dynamic_constant(
-                    thread, caller, *argument, resolving,
+                let value = Box::pin(resolve_dynamic_constant_in_class_file(
+                    thread, caller, class_file, *argument, resolving,
                 ))
                 .await?;
                 // Apply the JDK bootstrap argument boxing rule, including its
@@ -548,7 +554,10 @@ async fn resolve_static_bootstrap_arguments(
                 arguments.push(method_type);
             }
             Constant::MethodHandle { .. } => {
-                arguments.push(resolve_method_handle(thread, caller, *argument).await?);
+                arguments.push(
+                    resolve_method_handle_in_class_file(thread, caller, class_file, *argument)
+                        .await?,
+                );
             }
             _ => {
                 return Err(BootstrapMethodError(format!(
@@ -563,26 +572,28 @@ async fn resolve_static_bootstrap_arguments(
     Ok(arguments)
 }
 
-pub(super) async fn resolve_method_handle(
+pub(super) async fn resolve_method_handle_in_class_file(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     index: u16,
 ) -> Result<Value> {
-    cached_constant(thread, caller, index, || {
-        link_method_handle(thread, caller, index)
+    cached_constant(thread, caller, Some(class_file), index, || {
+        link_method_handle(thread, caller, class_file, index)
     })
     .await
 }
 
-pub(super) async fn resolve_dynamic_constant(
+pub(super) async fn resolve_dynamic_constant_in_class_file(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     index: u16,
     resolving: &[u16],
 ) -> Result<Value> {
-    cached_constant(thread, caller, index, || {
+    cached_constant(thread, caller, Some(class_file), index, || {
         Box::pin(resolve_dynamic_constant_uncached(
-            thread, caller, index, resolving,
+            thread, caller, class_file, index, resolving,
         ))
     })
     .await
@@ -592,10 +603,14 @@ pub(super) async fn resolve_dynamic_constant(
 async fn cached_constant<F: Future<Output = Result<Value>>>(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
+    class_file: Option<&Arc<ristretto_classfile::ClassFile<'static>>>,
     index: u16,
     resolve: impl FnOnce() -> F,
 ) -> Result<Value> {
-    let entries = thread.vm()?.resolved_constants.for_class(caller);
+    let entries = thread
+        .vm()?
+        .resolved_constants
+        .for_class_file(caller, class_file);
     let entry = entries
         .get(index)
         .ok_or(crate::Error::InvalidConstantIndex(index))?;
@@ -626,6 +641,7 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
 async fn resolve_dynamic_constant_uncached(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     index: u16,
     resolving: &[u16],
 ) -> Result<Value> {
@@ -634,7 +650,7 @@ async fn resolve_dynamic_constant_uncached(
             crate::JavaError::StackOverflowError("Circular dynamic constant".to_owned()).into(),
         );
     }
-    let pool = caller.constant_pool();
+    let pool = &class_file.constant_pool;
     let Constant::Dynamic {
         bootstrap_method_attr_index,
         name_and_type_index,
@@ -642,8 +658,15 @@ async fn resolve_dynamic_constant_uncached(
     else {
         return Err(crate::Error::InvalidConstantIndex(index));
     };
-    let bootstrap = get_bootstrap_method_attribute(caller, *bootstrap_method_attr_index)?;
-    let handle = resolve_method_handle(thread, caller, bootstrap.bootstrap_method_ref).await?;
+    let bootstrap =
+        get_bootstrap_method_attribute(caller, class_file, *bootstrap_method_attr_index)?;
+    let handle = resolve_method_handle_in_class_file(
+        thread,
+        caller,
+        class_file,
+        bootstrap.bootstrap_method_ref,
+    )
+    .await?;
     let (name, descriptor) = pool.try_get_name_and_type(*name_and_type_index)?;
     let name = thread
         .vm()?
@@ -655,7 +678,7 @@ async fn resolve_dynamic_constant_uncached(
     let mut path = resolving.to_vec();
     path.push(index);
     let values =
-        resolve_static_bootstrap_arguments(thread, caller, pool, &bootstrap, &path).await?;
+        resolve_static_bootstrap_arguments(thread, caller, class_file, &bootstrap, &path).await?;
     let array = Reference::try_from((thread.class("[Ljava/lang/Object;").await?, values))?;
     let arguments = Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
     thread.try_invoke("java/lang/invoke/MethodHandleNatives",
@@ -709,7 +732,12 @@ async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
 async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<Value> {
     let thread = frame.thread()?;
     let current_class = frame.class();
-    let constant_pool = current_class.constant_pool();
+    let class_file = frame
+        .method()
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| current_class.current_class_file());
+    let constant_pool = &class_file.constant_pool;
 
     // Get the bootstrap method attribute name and type
     let (bootstrap_method_attr_index, name_and_type_index) =
@@ -726,15 +754,16 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
 
     // Get the bootstrap method
     let bootstrap_method_attribute =
-        get_bootstrap_method_attribute(current_class, bootstrap_method_attr_index)?;
+        get_bootstrap_method_attribute(current_class, &class_file, bootstrap_method_attr_index)?;
 
     // 2.2 The bootstrap method entry contains:
     //     - bootstrap_method_ref (CONSTANT_MethodHandle_info index)
     //     - num_bootstrap_arguments (count of static arguments)
     //     - bootstrap_arguments[] (array of constant pool indices)
-    let handle = resolve_method_handle(
+    let handle = resolve_method_handle_in_class_file(
         &thread,
         current_class,
+        &class_file,
         bootstrap_method_attribute.bootstrap_method_ref,
     )
     .await?;
@@ -752,7 +781,7 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
     let static_arguments = resolve_static_bootstrap_arguments(
         &thread,
         current_class,
-        constant_pool,
+        &class_file,
         &bootstrap_method_attribute,
         &[],
     )
@@ -925,8 +954,7 @@ pub(crate) async fn invokedynamic(
         .await?;
 
     // Step 3: Get the method type to determine argument count and types
-    let current_class = frame.class();
-    let constant_pool = current_class.constant_pool();
+    let constant_pool = frame.constant_pool();
     let (_, name_and_type_index) =
         get_bootstrap_method_attribute_name_and_type(constant_pool, method_index)?;
     let (_, bootstrap_method_attr_descriptor_index) =
@@ -1037,7 +1065,8 @@ mod tests {
         thread.register_class(caller.clone()).await?;
         let entries = vm.resolved_constants.for_class(&caller);
         for index in [bad_bootstrap, bad_argument] {
-            let error = resolve_dynamic_constant(&thread, &caller, index, &[])
+            let cf = caller.current_class_file();
+            let error = resolve_dynamic_constant_in_class_file(&thread, &caller, &cf, index, &[])
                 .await
                 .unwrap_err();
             let crate::Error::Throwable(cause) = error else {

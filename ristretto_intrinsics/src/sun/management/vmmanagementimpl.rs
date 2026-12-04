@@ -299,10 +299,14 @@ pub async fn get_vm_arguments_0<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // The VM is not started from a command line, so it has no input arguments.
-    let class = thread.class("[Ljava/lang/String;").await?;
-    let reference = Reference::try_from((class, Vec::<Value>::new()))?;
     let vm = thread.vm()?;
+    let args = vm.runtime_arguments();
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(arg.as_str().to_object(&*thread).await?);
+    }
+    let class = thread.class("[Ljava/lang/String;").await?;
+    let reference = Reference::try_from((class, values))?;
     Ok(Some(
         Value::try_new_object_async(vm.garbage_collector(), reference).await?,
     ))

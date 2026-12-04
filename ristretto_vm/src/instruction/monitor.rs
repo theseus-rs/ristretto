@@ -20,7 +20,14 @@ pub(crate) async fn monitorenter(
         .into());
     };
 
-    frame.thread()?.enter_monitor(&reference).await?;
+    if let Err(error) = frame.thread()?.enter_monitor(&reference).await {
+        if matches!(error, crate::Error::ContinuationPreempt { .. }) {
+            // Restore the monitor object onto the operand stack so re-executing `monitorenter`
+            // after continuation thaw observes the original stack state.
+            stack.push_object(Some(reference))?;
+        }
+        return Err(error);
+    }
 
     Ok(Continue)
 }

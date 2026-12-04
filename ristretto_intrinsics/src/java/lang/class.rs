@@ -115,11 +115,39 @@ pub async fn get_class_no_init<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Class.desiredAssertionStatus0(Ljava/lang/Class;)Z", Any)]
-pub fn desired_assertion_status_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn desired_assertion_status_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let class_object = parameters.pop()?;
+    if class_object.is_null() {
+        return Ok(Some(Value::from(false)));
+    }
+
+    let is_system_class = class_object
+        .as_object_ref()?
+        .value("classLoader")?
+        .is_null();
+    let class = get_class_no_init(&thread, &class_object).await?;
+    if class.is_primitive() {
+        return Ok(Some(Value::from(false)));
+    }
+
+    let mut target_name = class.name();
+    if class.is_array() {
+        let stripped = target_name.trim_start_matches('[');
+        if let Some(element) = stripped.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+            target_name = element;
+        } else {
+            return Ok(Some(Value::from(false)));
+        }
+    }
+
+    let vm = thread.vm()?;
+    let enabled = vm
+        .assertion_configuration()
+        .desired_assertion_status(target_name, is_system_class);
+    Ok(Some(Value::from(enabled)))
 }
 
 /// Known class names for built-in classloaders across JDK versions.
@@ -1714,12 +1742,16 @@ async fn create_accessor_method<T: Thread + 'static>(
     "java/lang/Class.getSigners()[Ljava/lang/Object;",
     LessThanOrEqual(JAVA_21)
 )]
-pub fn get_signers<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn get_signers<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // TODO: Implement get_signers
-    Ok(Some(Value::Object(None)))
+    let object = parameters.pop()?;
+    let class = get_class_no_init(&thread, &object).await?;
+    if class.is_primitive() || class.is_array() {
+        return Ok(Some(Value::Object(None)));
+    }
+    Ok(Some(class.signers()?.unwrap_or(Value::Object(None))))
 }
 
 #[intrinsic_method(
@@ -1932,11 +1964,21 @@ pub fn register_natives<T: Thread + 'static>(
     "java/lang/Class.setSigners([Ljava/lang/Object;)V",
     LessThanOrEqual(JAVA_21)
 )]
-pub fn set_signers<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn set_signers<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // TODO: Implement set_signers
+    let signers = parameters.pop()?;
+    let object = parameters.pop()?;
+    let class = get_class_no_init(&thread, &object).await?;
+    if !class.is_primitive() && !class.is_array() {
+        let signers = if signers.is_null() {
+            None
+        } else {
+            Some(signers)
+        };
+        class.set_signers(signers)?;
+    }
     Ok(None)
 }
 
@@ -1979,7 +2021,10 @@ mod tests {
     #[tokio::test]
     async fn test_desired_assertion_status_0() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = desired_assertion_status_0(thread, Parameters::default())?;
+        let class = thread.class("java.lang.String").await?;
+        let class_object = class.to_object(&thread).await?;
+        let result =
+            desired_assertion_status_0(thread, Parameters::new(vec![class_object])).await?;
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }
@@ -2967,7 +3012,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_signers() -> Result<()> {
         let (_vm, thread) = crate::test::java21_thread().await?;
-        let result = get_signers(thread, Parameters::default())?;
+        let class = thread.class("java.lang.String").await?;
+        let class_object = class.to_object(&thread).await?;
+        let result = get_signers(thread, Parameters::new(vec![class_object])).await?;
         assert_eq!(result, Some(Value::Object(None)));
         Ok(())
     }
@@ -3262,9 +3309,35 @@ mod tests {
 
     #[tokio::test]
     async fn test_set_signers() -> Result<()> {
-        let (_vm, thread) = crate::test::java21_thread().await?;
-        let result = set_signers(thread, Parameters::default())?;
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let class = thread.class("java.lang.Integer").await?;
+        let class_object = class.to_object(&thread).await?;
+        let object_array_class = thread.class("[Ljava/lang/Object;").await?;
+        let signer = "test-signer".to_object(&thread).await?;
+        let signers = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((object_array_class, vec![signer]))?,
+        );
+        let result = set_signers(
+            thread.clone(),
+            Parameters::new(vec![class_object.clone(), signers.clone()]),
+        )
+        .await?;
         assert_eq!(result, None);
+
+        let retrieved = get_signers(thread.clone(), Parameters::new(vec![class_object.clone()]))
+            .await?
+            .expect("signers");
+        assert_eq!(retrieved, signers);
+
+        // Clearing signers with null resets getSigners to null.
+        set_signers(
+            thread.clone(),
+            Parameters::new(vec![class_object.clone(), Value::Object(None)]),
+        )
+        .await?;
+        let cleared = get_signers(thread, Parameters::new(vec![class_object])).await?;
+        assert_eq!(cleared, Some(Value::Object(None)));
         Ok(())
     }
 }

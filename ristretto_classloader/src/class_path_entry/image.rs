@@ -121,6 +121,39 @@ impl Image {
         &self.name
     }
 
+    /// Read raw class file bytes from the image without mutating the shared image cache.
+    ///
+    /// # Errors
+    ///
+    /// if the class file is not found or cannot be read.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
+        let name = name.as_ref();
+        let (package, _class_name) = name.rsplit_once('/').unwrap_or(("", name));
+
+        let Some(&module_index) = self.packages.get(package) else {
+            return Err(ClassNotFound(name.to_string()));
+        };
+        let module = self
+            .modules
+            .get(module_index as usize)
+            .ok_or_else(|| ClassNotFound(name.to_string()))?;
+
+        let capacity = module.len() + name.len() + 8;
+        let mut full_name = String::with_capacity(capacity);
+        full_name.push('/');
+        full_name.push_str(module);
+        full_name.push('/');
+        full_name.push_str(name);
+        full_name.push_str(".class");
+
+        let resource = self
+            .image
+            .get_resource(&full_name)
+            .map_err(|error| ArchiveError(error.to_string()))?;
+        Ok(resource.data().to_vec())
+    }
+
     /// Read a class from the image.
     ///
     /// # Errors

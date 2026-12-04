@@ -8,6 +8,7 @@ use ahash::{AHashMap, AHashSet};
 pub use ristretto_classfile::VerifyMode;
 use ristretto_classloader::{ClassPath, ClassPathEntry};
 use ristretto_gc::GarbageCollector;
+pub use ristretto_types::{AssertionConfiguration, JavaAgent};
 use std::fmt::Debug;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -30,6 +31,9 @@ pub struct Configuration {
     pub(super) java_home: Option<PathBuf>,
     pub(super) java_version: Option<String>,
     pub(super) system_properties: AHashMap<String, String>,
+    pub(super) runtime_arguments: Vec<String>,
+    pub(super) assertions: AssertionConfiguration,
+    pub(super) java_agents: Vec<JavaAgent>,
     pub(super) interpreted: bool,
     pub(super) batch_compilation: bool,
     pub(super) preview_features: bool,
@@ -63,6 +67,12 @@ impl Configuration {
         let mut entries = vec![ClassPathEntry::new(path)];
         entries.extend(self.bootstrap_class_path.iter().cloned());
         self.bootstrap_class_path = ClassPath::new(entries);
+    }
+
+    pub(crate) fn append_class_path_entry(&mut self, entry: ClassPathEntry) {
+        let mut entries: Vec<ClassPathEntry> = self.class_path.iter().cloned().collect();
+        entries.push(entry);
+        self.class_path = ClassPath::new(entries);
     }
 
     /// Returns a reference to the bootstrap class path configuration.
@@ -122,6 +132,24 @@ impl Configuration {
     #[must_use]
     pub fn system_properties(&self) -> &AHashMap<String, String> {
         &self.system_properties
+    }
+
+    /// Returns the raw JVM runtime arguments passed before the main class, JAR, or module target.
+    #[must_use]
+    pub fn runtime_arguments(&self) -> &[String] {
+        &self.runtime_arguments
+    }
+
+    /// Returns the assertion status configuration (`-ea`, `-da`, `-esa`, `-dsa`).
+    #[must_use]
+    pub fn assertion_configuration(&self) -> &AssertionConfiguration {
+        &self.assertions
+    }
+
+    /// Returns the configured Java instrumentation agents (`-javaagent`).
+    #[must_use]
+    pub fn java_agents(&self) -> &[JavaAgent] {
+        &self.java_agents
     }
 
     /// Returns whether the VM should run in interpreted mode.
@@ -304,6 +332,9 @@ impl Debug for Configuration {
             .field("java_home", &self.java_home)
             .field("java_version", &self.java_version)
             .field("system_properties", &self.system_properties)
+            .field("runtime_arguments", &self.runtime_arguments)
+            .field("assertions", &self.assertions)
+            .field("java_agents", &self.java_agents)
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)

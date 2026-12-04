@@ -62,8 +62,10 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    optional compilation/runtime settings (`release`, `javac_args`, `jvm_args`, `main_module`,
    `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `timeout_secs`),
    and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
-   (JEP 421) and JPMS flags (`--add-opens`, `--add-exports`, `--add-reads`, `--add-modules`,
-   `--limit-modules`). No per-directory `runtime.properties` files are used.
+   (JEP 421), assertion flags (`-ea`, `-da`, `-esa`, `-dsa`, `-enableassertions`, `-disableassertions`,
+   `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, and JPMS flags
+   (`--add-opens`, `--add-exports`, `--add-reads`, `--add-modules`, `--limit-modules`). No
+   per-directory `runtime.properties` files are used.
 2. **Strict 1:1 directory per requirement ID**: Every implemented `[[case]]` maps deterministically
    from its `id` (stripping `id_prefix`, normalizing `.`/`-` to `_`, lowercasing, prefixing `s` if
    starting with a digit) to `<suite>/<dir>/Test.java` (with optional sibling `.java` files compiled

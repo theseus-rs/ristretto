@@ -88,6 +88,25 @@ impl Jar {
         archive.load_file(name.as_ref()).await
     }
 
+    /// Read raw class file bytes from the jar without mutating the cached class map.
+    ///
+    /// # Errors
+    ///
+    /// if the class file is not found or cannot be read.
+    pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
+        let name = name.as_ref();
+        let mut archive = self.archive.write().await;
+        let entry_name = if archive.is_module().await? {
+            format!("classes/{name}.class")
+        } else {
+            format!("{name}.class")
+        };
+        let Some(bytes) = archive.load_file(&entry_name).await? else {
+            return Err(ClassNotFound(name.to_string()));
+        };
+        Ok(bytes)
+    }
+
     /// Read a class from the jar.
     ///
     /// # Errors

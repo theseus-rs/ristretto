@@ -75,3 +75,10 @@ spec = ["zip"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "Deflater and Inflater round-trip across all heap/direct ByteBuffer combinations, flush modes, dynamic level updates, and direct-buffer dictionaries."
+
+[[case]]
+id = "API.IONIO.INFLATER_ADLER_AND_DICTIONARY"
+spec = ["zip"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Inflater.getAdler() tracks Adler-32 checksums across standard zlib streams, preset dictionaries, wrong-dictionary rejection, and reset(), and ZipFile reads entries accurately."

@@ -1,13 +1,19 @@
 use crate::bounds;
+use crate::foreign_memory;
 use crate::java::lang::class::{get_class, get_class_no_init};
-use crate::java::lang::classloader::defining_class_loader;
+use crate::java::lang::classloader::{
+    class_object_from_bytes, defining_class_loader, set_defining_class_loader,
+};
 use crate::java::lang::reflect::field::reflected_field;
 use crate::java::lang::thread::{ThreadState, set_thread_status};
+use ahash::AHashMap;
 use ristretto_classfile::ClassFile;
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan, GreaterThanOrEqual};
-use ristretto_classfile::{BaseType, FieldAccessFlags, FieldType, JAVA_11, JAVA_17};
+use ristretto_classfile::{
+    BaseType, Constant, FieldAccessFlags, FieldType, JAVA_11, JAVA_17, JavaString,
+};
 use ristretto_classloader::{
-    Class, Field, FlatObjectView, FlatReference, FlatReferenceMut, Object, Value,
+    Class, Field, FlatObjectView, FlatReference, FlatReferenceMut, GcObject, Object, Value,
 };
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, InvalidOperand};
@@ -143,10 +149,12 @@ fn exchange_bytes<T: Thread + 'static, const N: usize>(
     replacement: [u8; N],
 ) -> Result<Option<[u8; N]>> {
     if base.is_null() {
-        return Ok(thread
-            .vm()?
-            .native_memory()
-            .compare_exchange(offset, expected, replacement));
+        return Ok(foreign_memory::compare_exchange(
+            thread.vm()?.native_memory(),
+            offset,
+            expected,
+            replacement,
+        ));
     }
     if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         return Ok(None);
@@ -509,8 +517,8 @@ pub fn copy_memory_0<T: Thread + 'static>(
     match (src_is_null, dst_is_null) {
         (true, true) => {
             // native-to-native
-            let data = native_mem.read_bytes(source_offset, bytes);
-            native_mem.write_bytes(destination_offset, &data);
+            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes);
+            foreign_memory::write_bytes(native_mem, destination_offset, &data);
         }
         (false, true) => {
             // array-to-native
@@ -524,7 +532,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
                 if copy_len > 0 {
                     let source_bytes =
                         bounds::range(src_bytes, src_off..src_off + copy_len, "copyMemory0")?;
-                    native_mem.write_bytes(destination_offset, source_bytes);
+                    foreign_memory::write_bytes(native_mem, destination_offset, source_bytes);
                 }
             }
         }
@@ -533,7 +541,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
             let Value::Object(Some(dst_ref)) = &destination else {
                 return Ok(None);
             };
-            let data = native_mem.read_bytes(source_offset, bytes);
+            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes);
             let mut guard = dst_ref.as_reference_mut()?;
             if let Some(dst_bytes) = guard.as_bytes_mut() {
                 let dst_off = usize::try_from(destination_offset)?;
@@ -592,20 +600,18 @@ pub fn copy_memory_0<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn copy_swap_memory_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let element_size = parameters.pop_long()?;
     let bytes = parameters.pop_long()?;
-    let dest_offset = parameters.pop_long()?;
+    let dest_offset_raw = parameters.pop_long()?;
     let dest = parameters.pop()?;
-    let src_offset = parameters.pop_long()?;
+    let src_offset_raw = parameters.pop_long()?;
     let src = parameters.pop()?;
 
     let element_size = usize::try_from(element_size)?;
     let bytes = usize::try_from(bytes)?;
-    let dest_offset = usize::try_from(dest_offset)?;
-    let src_offset = usize::try_from(src_offset)?;
 
     // Validate element size (must be 2, 4, or 8)
     if element_size != 2 && element_size != 4 && element_size != 8 {
@@ -617,53 +623,54 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
         );
     }
 
-    // Get source bytes
-    let src_bytes: Vec<u8> = {
-        if !src.is_object() || src.is_null() {
-            return Err(NullPointerException(Some(
-                "copySwapMemory0: source cannot be null".to_string(),
-            ))
-            .into());
-        }
+    if bytes == 0 {
+        return Ok(None);
+    }
+
+    let vm = thread.vm()?;
+    let native_mem = vm.native_memory();
+
+    // Read source bytes (supporting both null-base native memory and heap primitive arrays)
+    let src_slice_owned: Vec<u8> = if src.is_null() {
+        foreign_memory::read_bytes(native_mem, src_offset_raw, bytes)
+    } else {
+        let src_offset = usize::try_from(src_offset_raw)?;
         let src_ref = src.as_reference()?;
-        let Some(bytes) = src_ref.as_bytes() else {
+        let Some(src_bytes) = src_ref.as_bytes() else {
             return Err(InternalError(
                 "copySwapMemory0: Invalid source type".to_string(),
             ));
         };
-        bytes.to_vec()
-    };
-
-    // Validate source bounds
-    let Some(src_end) = src_offset.checked_add(bytes) else {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: i32::try_from(src_offset)?,
-            length: src_bytes.len(),
+        let Some(src_end) = src_offset.checked_add(bytes) else {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: i32::try_from(src_offset)?,
+                length: src_bytes.len(),
+            }
+            .into());
+        };
+        if src_end > src_bytes.len() {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: i32::try_from(src_end)?,
+                length: src_bytes.len(),
+            }
+            .into());
         }
-        .into());
+        bounds::range(src_bytes, src_offset..src_end, "copySwapMemory0")?.to_vec()
     };
-    if src_end > src_bytes.len() {
-        return Err(ArrayIndexOutOfBoundsException {
-            index: i32::try_from(src_end)?,
-            length: src_bytes.len(),
-        }
-        .into());
-    }
 
     // Swap bytes according to element size
-    let src_slice = bounds::range(&src_bytes, src_offset..src_end, "copySwapMemory0")?;
     let mut swapped = Vec::with_capacity(bytes);
-    for chunk in src_slice.chunks(element_size) {
+    for chunk in src_slice_owned.chunks(element_size) {
         swapped.extend(chunk.iter().rev());
     }
 
-    // Write to destination
-    if !dest.is_object() || dest.is_null() {
-        return Err(NullPointerException(Some(
-            "copySwapMemory0: destination cannot be null".to_string(),
-        ))
-        .into());
+    // Write to destination (supporting both null-base native memory and heap primitive arrays)
+    if dest.is_null() {
+        foreign_memory::write_bytes(native_mem, dest_offset_raw, &swapped);
+        return Ok(None);
     }
+
+    let dest_offset = usize::try_from(dest_offset_raw)?;
     let mut dest_ref = dest.as_reference_mut()?;
     let Some(dest_slice) = dest_ref.as_bytes_mut() else {
         return Err(InternalError(
@@ -691,6 +698,110 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
     Ok(None)
 }
 
+async fn apply_constant_pool_patches<T: Thread + 'static>(
+    thread: &Arc<T>,
+    class_file: &mut ClassFile<'static>,
+    cp_patches: &Value,
+) -> Result<AHashMap<u16, Value>> {
+    let mut live_patches = AHashMap::new();
+    if cp_patches.is_null() {
+        return Ok(live_patches);
+    }
+
+    let (_, patches) = cp_patches.as_class_vec_ref()?;
+
+    for (index, patch) in patches.into_iter().enumerate() {
+        if index == 0 || patch.is_null() {
+            continue;
+        }
+        let cp_index = u16::try_from(index).map_err(|_| {
+            ristretto_types::JavaError::IllegalArgumentException(format!(
+                "Constant pool patch index out of range: {index}"
+            ))
+        })?;
+        let Some(existing) = class_file.constant_pool.get(cp_index).cloned() else {
+            return Err(
+                ristretto_types::JavaError::IllegalArgumentException(format!(
+                    "Constant pool patch index out of bounds: {cp_index}"
+                ))
+                .into(),
+            );
+        };
+
+        match existing {
+            Constant::Utf8(_) => {
+                let text = patch.as_string()?;
+                class_file
+                    .constant_pool
+                    .set(cp_index, Constant::Utf8(JavaString::from(text).into()))?;
+            }
+            Constant::Integer(_) => {
+                let value = patch.as_object_ref()?.value("value")?.as_i32()?;
+                class_file
+                    .constant_pool
+                    .set(cp_index, Constant::Integer(value))?;
+            }
+            Constant::Float(_) => {
+                let value = patch.as_object_ref()?.value("value")?.as_f32()?;
+                class_file
+                    .constant_pool
+                    .set(cp_index, Constant::Float(value))?;
+            }
+            Constant::Long(_) => {
+                let value = patch.as_object_ref()?.value("value")?.as_i64()?;
+                class_file
+                    .constant_pool
+                    .set(cp_index, Constant::Long(value))?;
+            }
+            Constant::Double(_) => {
+                let value = patch.as_object_ref()?.value("value")?.as_f64()?;
+                class_file
+                    .constant_pool
+                    .set(cp_index, Constant::Double(value))?;
+            }
+            Constant::Class(_) => {
+                let patch_class_name = patch.as_object_ref()?.class().name().to_string();
+                if patch_class_name == "java/lang/String" {
+                    let target_name = patch.as_string()?.replace('.', "/");
+                    let utf8_index = class_file.constant_pool.add_utf8(target_name)?;
+                    class_file
+                        .constant_pool
+                        .set(cp_index, Constant::Class(utf8_index))?;
+                } else if patch_class_name == "java/lang/Class" {
+                    let target_class = get_class_no_init(thread, &patch).await?;
+                    let utf8_index = class_file.constant_pool.add_utf8(target_class.name())?;
+                    class_file
+                        .constant_pool
+                        .set(cp_index, Constant::Class(utf8_index))?;
+                    live_patches.insert(cp_index, patch);
+                } else {
+                    return Err(
+                        ristretto_types::JavaError::IllegalArgumentException(format!(
+                            "Unsupported Class CP patch type: {patch_class_name}"
+                        ))
+                        .into(),
+                    );
+                }
+            }
+            Constant::String(_) => {
+                // Preserve the Constant::String slot so `ldc` routes through
+                // `resolve_reference_constant` and returns the live patched object.
+                live_patches.insert(cp_index, patch);
+            }
+            other => {
+                return Err(
+                    ristretto_types::JavaError::IllegalArgumentException(format!(
+                        "Unsupported constant pool patch target at index {cp_index}: {other:?}"
+                    ))
+                    .into(),
+                );
+            }
+        }
+    }
+
+    Ok(live_patches)
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.defineAnonymousClass0(Ljava/lang/Class;[B[Ljava/lang/Object;)Ljava/lang/Class;",
     Equal(JAVA_11)
@@ -699,10 +810,19 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _cp_patches = parameters.pop()?;
+    let cp_patches = parameters.pop()?;
     let bytes = parameters.pop()?;
     let host_class_object = parameters.pop()?;
+
+    if host_class_object.is_null() {
+        return Err(NullPointerException(Some("host class is null".to_string())).into());
+    }
+    if bytes.is_null() {
+        return Err(NullPointerException(Some("class bytes array is null".to_string())).into());
+    }
+
     let host_class = get_class(&thread, &host_class_object).await?;
+    let host_class_loader = host_class_object.as_object_ref()?.value("classLoader")?;
 
     let bytes = {
         let bytes = bytes.as_byte_vec_ref()?;
@@ -710,45 +830,58 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
         bytes.to_vec()
     };
 
-    let class_file = match ClassFile::from_bytes(&bytes) {
+    let mut class_file = match ClassFile::from_bytes(&bytes) {
         Ok(class_file) => class_file,
         Err(error) => {
             error!("ClassFormatError in defineAnonymousClass0: {error}");
             return Err(ClassFormatError(error.to_string()).into());
         }
     };
+    let live_patches = apply_constant_pool_patches(&thread, &mut class_file, &cp_patches).await?;
     debug!(
         "Defined anonymous class name: {class_name:?}",
         class_name = class_file.class_name()
     );
 
-    // TODO: Apply constant pool patches
-    // TODO: Set host class (nest host)
-
     let class_loader = host_class.class_loader()?;
     let class_loader_weak = class_loader.clone().map(|cl| Arc::downgrade(&cl));
-    let class = match Class::from(class_loader_weak, class_file) {
+    let suffix = thread.vm()?.next_hidden_class_suffix()?;
+    let class = match Class::from_anonymous(class_loader_weak, class_file, suffix) {
         Ok(class) => class,
         Err(error) => {
-            error!("Class::from failed in defineAnonymousClass0: {error:?}");
-            return Err(InternalError(format!("Class::from failed: {error}")));
+            error!("Class::from_anonymous failed in defineAnonymousClass0: {error:?}");
+            return Err(InternalError(format!(
+                "Class::from_anonymous failed: {error}"
+            )));
         }
     };
-    // An anonymous class is defined in the runtime package, module, and nest of its host class.
-    // This is required for private lambda method access and module-aware reflection on Java 8-11.
+    if !live_patches.is_empty() {
+        class.set_constant_pool_patches(live_patches)?;
+    }
+
+    // An anonymous class inherits the runtime package, module, protection domain, class loader,
+    // and nest host of its host class.
     class.set_module_name(host_class.module_name()?)?;
+    let host_protection_domain = crate::java::lang::class::get_protection_domain_0(
+        thread.clone(),
+        Parameters::new(vec![host_class_object.clone()]),
+    )
+    .await?
+    .filter(|value| !value.is_null());
+    class.set_protection_domain(host_protection_domain)?;
     let host = ristretto_types::method_resolution::nest_host(&*thread, &host_class).await?;
     class.set_dynamic_nest_host(host)?;
 
-    // Register the class with the class loader so it can be found later
+    // Register the class with the defining loader so internal resolution succeeds without colliding
+    // with other anonymous classes defined from identical bytecode.
     if let Some(loader) = class_loader {
         loader.register(class.clone()).await?;
     } else {
-        // For bootstrap class loader, register via the thread's VM
         thread.register_class(class.clone()).await?;
     }
 
     let class_object = class.to_object(&thread).await?;
+    set_defining_class_loader(&class_object, &host_class_loader)?;
     Ok(Some(class_object))
 }
 
@@ -760,55 +893,43 @@ pub async fn define_class_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let class_loader = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
     let name = parameters.pop()?;
 
+    if bytes.is_null() {
+        return Err(NullPointerException(Some("class bytes array is null".to_string())).into());
+    }
+
+    let expected_name = if name.is_null() {
+        None
+    } else {
+        Some(name.as_string()?)
+    };
+
     let bytes = {
         let bytes = bytes.as_byte_vec_ref()?;
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
-    let offset = usize::try_from(offset)?;
-    let length = usize::try_from(length)?;
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| InternalError("defineClass0 range overflow".to_string()))?;
-    let class_bytes = bounds::range(&bytes, offset..end, "Unsafe.defineClass0 bytes")?;
-
-    let class_file = match ClassFile::from_bytes(class_bytes) {
-        Ok(class_file) => class_file,
-        Err(error) => {
-            error!("ClassFormatError in defineClass0: {error}");
-            return Err(ClassFormatError(error.to_string()).into());
-        }
-    };
-
-    if name.is_null() {
-        debug!(
-            "Defining class (no name provided): {class_name:?}",
-            class_name = class_file.class_name()
-        );
-    } else {
-        let expected_name = name.as_string()?;
-        // TODO: Verify name matches class_file.class_name()
-        debug!("Defining class: {expected_name}");
-    }
 
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
-    let class = Class::from(defining_loader, class_file)?;
-    // Generated method-handle species must be discoverable by subsequent linking/reflection.
-    thread.register_class(class.clone()).await?;
-    let class_object = class.to_object(&thread).await?;
-
-    if !class_loader.is_null() {
-        let mut object = class_object.as_object_mut()?;
-        object.set_value("classLoader", class_loader)?;
-    }
-
+    let class_object = class_object_from_bytes(
+        &thread,
+        expected_name,
+        None,
+        &bytes,
+        offset,
+        length,
+        defining_loader,
+        protection_domain,
+        false,
+    )
+    .await?;
+    set_defining_class_loader(&class_object, &class_loader)?;
     Ok(Some(class_object))
 }
 
@@ -939,20 +1060,22 @@ async fn get_reference_type<T: Thread + 'static>(
         let vm = thread.vm()?;
         let native_mem = vm.native_memory();
         let value = match base_type {
-            BaseType::Boolean | BaseType::Byte => native_mem
-                .read_i8(offset_long)
-                .map(|v| Value::Int(i32::from(v))),
-            BaseType::Char => native_mem.read_i16(offset_long).map(|v| {
+            BaseType::Boolean | BaseType::Byte => {
+                foreign_memory::read_i8(native_mem, offset_long).map(|v| Value::Int(i32::from(v)))
+            }
+            BaseType::Char => foreign_memory::read_i16(native_mem, offset_long).map(|v| {
                 #[expect(clippy::cast_sign_loss)]
                 Value::Int(i32::from(v as u16))
             }),
-            BaseType::Short => native_mem
-                .read_i16(offset_long)
-                .map(|v| Value::Int(i32::from(v))),
-            BaseType::Int => native_mem.read_i32(offset_long).map(Value::Int),
-            BaseType::Long => native_mem.read_i64(offset_long).map(Value::Long),
-            BaseType::Float => native_mem.read_f32(offset_long).map(Value::Float),
-            BaseType::Double => native_mem.read_f64(offset_long).map(Value::Double),
+            BaseType::Short => {
+                foreign_memory::read_i16(native_mem, offset_long).map(|v| Value::Int(i32::from(v)))
+            }
+            BaseType::Int => foreign_memory::read_i32(native_mem, offset_long).map(Value::Int),
+            BaseType::Long => foreign_memory::read_i64(native_mem, offset_long).map(Value::Long),
+            BaseType::Float => foreign_memory::read_f32(native_mem, offset_long).map(Value::Float),
+            BaseType::Double => {
+                foreign_memory::read_f64(native_mem, offset_long).map(Value::Double)
+            }
         };
         if let Some(value) = value {
             return Ok(Some(value));
@@ -1116,22 +1239,22 @@ async fn put_reference_type<T: Thread + 'static>(
         #[expect(clippy::cast_possible_truncation)]
         match (base_type, &value) {
             (Some(BaseType::Byte | BaseType::Boolean), Value::Int(v)) => {
-                native_mem.write_i8(offset_long, *v as i8);
+                foreign_memory::write_i8(native_mem, offset_long, *v as i8);
             }
             (Some(BaseType::Short | BaseType::Char), Value::Int(v)) => {
-                native_mem.write_i16(offset_long, *v as i16);
+                foreign_memory::write_i16(native_mem, offset_long, *v as i16);
             }
             (Some(BaseType::Int), Value::Int(v)) => {
-                native_mem.write_i32(offset_long, *v);
+                foreign_memory::write_i32(native_mem, offset_long, *v);
             }
             (Some(BaseType::Long), Value::Long(v)) => {
-                native_mem.write_i64(offset_long, *v);
+                foreign_memory::write_i64(native_mem, offset_long, *v);
             }
             (Some(BaseType::Float), Value::Float(v)) => {
-                native_mem.write_f32(offset_long, *v);
+                foreign_memory::write_f32(native_mem, offset_long, *v);
             }
             (Some(BaseType::Double), Value::Double(v)) => {
-                native_mem.write_f64(offset_long, *v);
+                foreign_memory::write_f64(native_mem, offset_long, *v);
             }
             _ => {}
         }
@@ -1495,11 +1618,24 @@ pub async fn get_short_volatile<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn get_uncompressed_object<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _address = parameters.pop_long()?;
-    Ok(Some(Value::Object(None)))
+    let address = parameters.pop_long()?;
+    if address == 0 {
+        return Ok(Some(Value::Object(None)));
+    }
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let candidate = if vm.native_memory().contains(address) {
+        vm.native_memory()
+            .read_i64(address)
+            .and_then(|raw_oop| usize::try_from(raw_oop.cast_unsigned()).ok())
+    } else {
+        usize::try_from(address.cast_unsigned()).ok()
+    };
+    let object = candidate.and_then(|addr| GcObject::try_from_raw_address(gc, addr));
+    Ok(Some(Value::Object(object)))
 }
 
 #[intrinsic_method("jdk/internal/misc/Unsafe.isBigEndian0()Z", Equal(JAVA_11))]
@@ -1582,17 +1718,21 @@ pub async fn park<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let time = u64::try_from(parameters.pop_long()?)?;
+    let raw_time = parameters.pop_long()?;
     let is_absolute = parameters.pop_bool()?;
-    let thread_object = thread.java_object().await;
+    if raw_time < 0 {
+        return Ok(None);
+    }
+    let time = u64::try_from(raw_time)?;
+    let carrier_object = thread.carrier_object().await;
     let state = if time == 0 {
         ThreadState::WAITING
     } else {
         ThreadState::TIMED_WAITING
     };
-    let _ = set_thread_status(&thread_object, state);
+    let _ = set_thread_status(&carrier_object, state);
     thread.park(is_absolute, time).await?;
-    let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
+    let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
     Ok(None)
 }
 
@@ -1821,11 +1961,11 @@ pub async fn put_short_volatile<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn reallocate_memory_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let bytes = parameters.pop_long()?;
-    let _address = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
 
     if bytes < 0 {
         return Err(
@@ -1836,7 +1976,14 @@ pub fn reallocate_memory_0<T: Thread + 'static>(
         );
     }
 
-    Ok(Some(Value::Long(0)))
+    let size = usize::try_from(bytes)
+        .map_err(|_| OutOfMemoryError(format!("Unable to reallocate {bytes} bytes")))?;
+    let vm = thread.vm()?;
+    let new_address = vm
+        .native_memory()
+        .reallocate(address, size)
+        .ok_or_else(|| OutOfMemoryError(format!("Unable to reallocate {bytes} bytes")))?;
+    Ok(Some(Value::Long(new_address)))
 }
 
 #[intrinsic_method(
@@ -1876,16 +2023,18 @@ pub fn set_memory_0<T: Thread + 'static>(
     let object = parameters.pop()?;
 
     let bytes = usize::try_from(bytes)?;
-    let offset = usize::try_from(offset)?;
+    if bytes == 0 {
+        return Ok(None);
+    }
 
     if object.is_null() {
         // Null base means native memory
-        let address = i64::try_from(offset)?;
-        let data = vec![value; bytes];
         let vm = thread.vm()?;
-        vm.native_memory().write_bytes(address, &data);
+        foreign_memory::set_bytes(vm.native_memory(), offset, bytes, value);
         return Ok(None);
     }
+
+    let offset = usize::try_from(offset)?;
 
     let mut reference = object.as_reference_mut()?;
     let Some(slice) = reference.as_bytes_mut() else {
@@ -2235,11 +2384,10 @@ mod tests {
         let mut parameters = Parameters::default();
         parameters.push_long(1024); // Request 1024 bytes
         let result = allocate_memory_0(thread, parameters)?;
-        // The implementation returns a managed memory address (>= 0x1000_0000)
         let addr = result.expect("address").as_i64()?;
         assert!(
-            addr >= 0x1000_0000,
-            "Expected managed memory address, got {addr}"
+            addr != 0 && addr % 4096 == 0,
+            "Expected page-aligned non-zero managed memory address, got {addr}"
         );
         Ok(())
     }
@@ -2506,6 +2654,22 @@ mod tests {
         assert!(matches!(class_value, Value::Object(Some(_))));
         let anonymous_class = get_class(&thread, &class_value).await?;
         assert_eq!(host_class.module_name()?, anonymous_class.module_name()?);
+        assert!(!anonymous_class.is_hidden());
+
+        // Defining a second anonymous class from identical bytes produces a distinct class.
+        let bytes_value_2 = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::from(bytes.to_vec()),
+        );
+        let mut params2 = Parameters::default();
+        params2.push(host_class.to_object(&thread).await?);
+        params2.push(bytes_value_2);
+        params2.push(Value::Object(None));
+        let class_value_2 = define_anonymous_class_0(thread.clone(), params2)
+            .await?
+            .expect("second anonymous class");
+        let anonymous_class_2 = get_class(&thread, &class_value_2).await?;
+        assert_ne!(anonymous_class.name(), anonymous_class_2.name());
         Ok(())
     }
 
@@ -2618,12 +2782,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_uncompressed_object() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        let (vm, thread) = crate::test::thread().await?;
         let mut parameters = Parameters::default();
-        parameters.push_long(0); // address
-        let result = get_uncompressed_object(thread, parameters)?;
-        // Returns null since this VM doesn't use compressed oops
+        parameters.push_long(0); // null address
+        let result = get_uncompressed_object(thread.clone(), parameters)?;
         assert_eq!(result, Some(Value::Object(None)));
+
+        // Store a live flat object header address into native memory and recover it.
+        let string = "uncompressed-oop".to_object(&thread).await?;
+        let Value::Object(Some(gc_object)) = &string else {
+            panic!("expected live string object");
+        };
+        let raw_addr = i64::try_from(gc_object.header_ptr() as usize)?;
+        let slot_addr = vm
+            .native_memory()
+            .allocate(size_of::<i64>())
+            .expect("allocate oop slot");
+        vm.native_memory().write_i64(slot_addr, raw_addr);
+
+        let recovered = get_uncompressed_object(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(slot_addr)]),
+        )?
+        .expect("recovered object");
+        assert_eq!(recovered, string);
+
+        // Also validate direct header address recovery.
+        let direct = get_uncompressed_object(thread, Parameters::new(vec![Value::Long(raw_addr)]))?
+            .expect("direct object");
+        assert_eq!(direct, string);
+
+        vm.native_memory().free(slot_addr);
         Ok(())
     }
 
@@ -2696,13 +2885,31 @@ mod tests {
 
     #[tokio::test]
     async fn test_reallocate_memory_0() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        let (vm, thread) = crate::test::thread().await?;
         let mut parameters = Parameters::default();
         parameters.push_long(0); // address
         parameters.push_long(2048); // new size
-        let result = reallocate_memory_0(thread, parameters)?;
-        // Returns 0 as a pseudo-address since we don't manage native memory
-        assert_eq!(result, Some(Value::Long(0)));
+        let result = reallocate_memory_0(Arc::clone(&thread), parameters)?;
+        let addr = result.expect("address").as_i64()?;
+        assert!(addr != 0 && addr % 4096 == 0);
+        vm.native_memory().write_i32(addr, 0x1234_5678);
+
+        let mut grow_params = Parameters::default();
+        grow_params.push_long(addr);
+        grow_params.push_long(4096);
+        let grown = reallocate_memory_0(Arc::clone(&thread), grow_params)?
+            .expect("grown address")
+            .as_i64()?;
+        assert!(grown != 0 && grown % 4096 == 0);
+        assert_eq!(vm.native_memory().read_i32(grown), Some(0x1234_5678));
+
+        let mut free_params = Parameters::default();
+        free_params.push_long(grown);
+        free_params.push_long(0);
+        assert_eq!(
+            reallocate_memory_0(thread, free_params)?,
+            Some(Value::Long(0))
+        );
         Ok(())
     }
 

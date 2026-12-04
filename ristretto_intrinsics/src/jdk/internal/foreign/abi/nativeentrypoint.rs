@@ -26,43 +26,46 @@ const FIRST_DOWNCALL_STUB: i64 = 0x6300_0000_0000_0000;
 static NEXT_DOWNCALL_STUB: AtomicI64 = AtomicI64::new(FIRST_DOWNCALL_STUB);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct MethodTypeDescriptor {
-    parameters: Vec<String>,
-    return_type: String,
+pub(crate) struct MethodTypeDescriptor {
+    pub(crate) parameters: Vec<String>,
+    pub(crate) return_type: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct VMStorageDescriptor {
-    storage_type: i8,
-    segment_mask_or_size: i16,
-    index_or_offset: i32,
+pub(crate) struct VMStorageDescriptor {
+    pub(crate) storage_type: i8,
+    pub(crate) segment_mask_or_size: i16,
+    pub(crate) index_or_offset: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct AbiDescriptor {
-    architecture: String,
-    input_storage: Vec<Vec<VMStorageDescriptor>>,
-    output_storage: Vec<Vec<VMStorageDescriptor>>,
-    volatile_storage: Vec<Vec<VMStorageDescriptor>>,
-    stack_alignment: i32,
-    shadow_space: i32,
-    scratch1: VMStorageDescriptor,
-    scratch2: VMStorageDescriptor,
+pub(crate) struct AbiDescriptor {
+    pub(crate) architecture: String,
+    pub(crate) input_storage: Vec<Vec<VMStorageDescriptor>>,
+    pub(crate) output_storage: Vec<Vec<VMStorageDescriptor>>,
+    pub(crate) volatile_storage: Vec<Vec<VMStorageDescriptor>>,
+    pub(crate) stack_alignment: i32,
+    pub(crate) shadow_space: i32,
+    pub(crate) scratch1: VMStorageDescriptor,
+    pub(crate) scratch2: VMStorageDescriptor,
+    pub(crate) target_addr_storage: Option<VMStorageDescriptor>,
+    pub(crate) ret_buf_addr_storage: Option<VMStorageDescriptor>,
+    pub(crate) captured_state_storage: Option<VMStorageDescriptor>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct DowncallStub {
-    method_type: MethodTypeDescriptor,
-    abi: AbiDescriptor,
-    argument_moves: Vec<Option<VMStorageDescriptor>>,
-    return_moves: Vec<Option<VMStorageDescriptor>>,
-    needs_return_buffer: bool,
-    captured_state_mask: i32,
-    needs_transition: bool,
+pub(crate) struct DowncallStub {
+    pub(crate) method_type: MethodTypeDescriptor,
+    pub(crate) abi: AbiDescriptor,
+    pub(crate) argument_moves: Vec<Option<VMStorageDescriptor>>,
+    pub(crate) return_moves: Vec<Option<VMStorageDescriptor>>,
+    pub(crate) needs_return_buffer: bool,
+    pub(crate) captured_state_mask: i32,
+    pub(crate) needs_transition: bool,
 }
 
 #[derive(Debug, Default)]
-struct DowncallStubs {
+pub(crate) struct DowncallStubs {
     stubs: parking_lot::RwLock<HashMap<i64, DowncallStub>>,
 }
 
@@ -86,12 +89,19 @@ impl DowncallStubs {
         handle
     }
 
+    pub(crate) fn get(&self, handle: i64) -> Option<DowncallStub> {
+        if handle == 0 {
+            return None;
+        }
+        self.stubs.read().get(&handle).cloned()
+    }
+
     fn remove(&self, handle: i64) -> bool {
         handle != 0 && self.stubs.write().remove(&handle).is_some()
     }
 }
 
-fn downcall_stubs<V: VM + ?Sized>(vm: &V) -> Result<Arc<DowncallStubs>> {
+pub(crate) fn downcall_stubs<V: VM + ?Sized>(vm: &V) -> Result<Arc<DowncallStubs>> {
     vm.resource_manager().get_or_init(DowncallStubs::default)
 }
 
@@ -105,7 +115,7 @@ fn class_name(value: &Value) -> Result<String> {
     Ok(class.value("name")?.as_string()?)
 }
 
-fn decode_method_type(reference: &GcObject) -> Result<MethodTypeDescriptor> {
+pub(crate) fn decode_method_type(reference: &GcObject) -> Result<MethodTypeDescriptor> {
     let method_type = reference.as_reference()?;
     let method_type = method_type.as_object_ref()?;
     if method_type.class().name() != "java/lang/invoke/MethodType" {
@@ -140,7 +150,7 @@ fn decode_method_type(reference: &GcObject) -> Result<MethodTypeDescriptor> {
     })
 }
 
-fn decode_vm_storage(value: &Value) -> Result<Option<VMStorageDescriptor>> {
+pub(crate) fn decode_vm_storage(value: &Value) -> Result<Option<VMStorageDescriptor>> {
     if value.is_null() {
         // Since JDK 25 an Object heap base has no native move; its paired offset does.
         return Ok(None);
@@ -162,7 +172,7 @@ fn decode_vm_storage(value: &Value) -> Result<Option<VMStorageDescriptor>> {
     }))
 }
 
-fn decode_vm_storages(reference: &GcObject) -> Result<Vec<Option<VMStorageDescriptor>>> {
+pub(crate) fn decode_vm_storages(reference: &GcObject) -> Result<Vec<Option<VMStorageDescriptor>>> {
     let storages = reference.as_reference()?;
     let (storage_array_class, storages) = storages.as_class_vec_ref()?;
     if storage_array_class.name() != "[Ljdk/internal/foreign/abi/VMStorage;" {
@@ -218,7 +228,7 @@ fn decode_vm_storage_matrix(value: &Value) -> Result<Vec<Vec<VMStorageDescriptor
         .collect()
 }
 
-fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
+pub(crate) fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
     let (
         architecture,
         input_storage,
@@ -228,6 +238,9 @@ fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
         shadow_space,
         scratch1,
         scratch2,
+        target_addr_storage,
+        ret_buf_addr_storage,
+        captured_state_storage,
     ) = {
         let abi = reference.as_reference()?;
         let abi = abi.as_object_ref()?;
@@ -249,6 +262,9 @@ fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
             abi.value("shadowSpace")?.as_i32()?,
             abi.value("scratch1")?,
             abi.value("scratch2")?,
+            abi.value("targetAddrStorage").ok(),
+            abi.value("retBufAddrStorage").ok(),
+            abi.value("capturedStateStorage").ok(),
         )
     };
 
@@ -261,6 +277,21 @@ fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
         shadow_space,
         scratch1: decode_required_vm_storage(&scratch1)?,
         scratch2: decode_required_vm_storage(&scratch2)?,
+        target_addr_storage: target_addr_storage
+            .as_ref()
+            .map(decode_vm_storage)
+            .transpose()?
+            .flatten(),
+        ret_buf_addr_storage: ret_buf_addr_storage
+            .as_ref()
+            .map(decode_vm_storage)
+            .transpose()?
+            .flatten(),
+        captured_state_storage: captured_state_storage
+            .as_ref()
+            .map(decode_vm_storage)
+            .transpose()?
+            .flatten(),
     })
 }
 
@@ -280,12 +311,24 @@ fn validate_stub(stub: &DowncallStub, java_major_version: u16) -> Result<()> {
         .zip(&stub.argument_moves)
         .enumerate()
     {
-        if argument_move.is_none()
-            && (java_major_version < JAVA_25.java() || parameter != "java.lang.Object")
-        {
-            return Err(InternalError(format!(
-                "missing VMStorage for downcall parameter {index} of type {parameter}"
-            )));
+        if argument_move.is_none() {
+            // Since JDK 25 (`Linker.Option.critical(true)`), heap-access address parameters are
+            // passed as `(Object base, long offset)` pairs where `base` carries the destination
+            // `VMStorage` and the paired `long` offset carries `null`.
+            let valid_jdk25_heap_pair = java_major_version >= JAVA_25.java()
+                && ((parameter == "long"
+                    && index > 0
+                    && stub
+                        .method_type
+                        .parameters
+                        .get(index - 1)
+                        .is_some_and(|prev| prev == "java.lang.Object"))
+                    || parameter == "java.lang.Object");
+            if !valid_jdk25_heap_pair {
+                return Err(InternalError(format!(
+                    "missing VMStorage for downcall parameter {index} of type {parameter}"
+                )));
+            }
         }
     }
 
@@ -475,6 +518,9 @@ mod tests {
             shadow_space: 0,
             scratch1: storage,
             scratch2: storage,
+            target_addr_storage: None,
+            ret_buf_addr_storage: None,
+            captured_state_storage: None,
         }
     }
 

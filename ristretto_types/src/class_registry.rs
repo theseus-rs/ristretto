@@ -184,6 +184,35 @@ impl ClassRegistry {
         self.mirrors.read().get(&(reference.identity())).cloned()
     }
 
+    /// Return all classes that have registered canonical Java mirrors.
+    #[must_use]
+    pub fn all_mirrors(&self) -> Vec<Arc<Class>> {
+        self.mirrors.read().values().cloned().collect()
+    }
+
+    /// Return all non-builtin custom class loaders registered with this VM.
+    pub async fn all_loaders(&self) -> Vec<Arc<ClassLoader>> {
+        self.loaders.lock().await.values().cloned().collect()
+    }
+
+    /// Return all classes recorded as initiated by a specific Java `ClassLoader` instance.
+    #[must_use]
+    pub fn initiated_classes_for(&self, loader: &Value) -> Vec<Value> {
+        let Value::Object(Some(loader)) = loader else {
+            return Vec::new();
+        };
+        self.initiated_classes
+            .read()
+            .get(&loader.as_handle_i64())
+            .map_or_default(|entry| {
+                entry
+                    .classes
+                    .values()
+                    .map(|mirror| Value::Object(Some(mirror.rooted_clone())))
+                    .collect()
+            })
+    }
+
     /// Associate a named module's packages with their defining Java loader.
     ///
     /// # Errors

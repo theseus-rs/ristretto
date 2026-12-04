@@ -121,6 +121,20 @@ pub struct Compiler {
         ))
     ))]
     fast_invocations: DashMap<usize, std::sync::atomic::AtomicU32>,
+    /// Retired `FastFunction`s kept alive after class redefinition so in-flight native frames
+    /// remain valid while their `CallIc` tables have been reset.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    retired_fast_functions: std::sync::Mutex<Vec<Arc<ristretto_jit::fast::FastFunction>>>,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
@@ -179,6 +193,7 @@ impl Compiler {
                 fast_compiler,
                 fast_cache: Arc::new(DashMap::new()),
                 fast_invocations: DashMap::new(),
+                retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
                 #[cfg(feature = "execution-profile")]
@@ -199,6 +214,58 @@ impl Compiler {
         {
             let _ = (batch_compilation, interpreted);
             None
+        }
+    }
+
+    /// Evicts all compiled functions and resets every `CallIc` table so class redefinition,
+    /// class retransformation, or native-method prefix updates take effect immediately even for
+    /// callers that were previously compiled or statically inlined.
+    #[cfg_attr(
+        not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        expect(
+            clippy::unused_self,
+            reason = "no-op on targets without FastCompiler JIT"
+        )
+    )]
+    pub(crate) fn invalidate_all(&self) {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            let mut retired = self
+                .retired_fast_functions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for existing in retired.iter() {
+                existing.ic_table().reset_calls();
+            }
+            for entry in self.fast_cache.iter() {
+                if let Some(func) = entry.value() {
+                    func.ic_table().reset_calls();
+                    retired.push(func.clone());
+                }
+            }
+            drop(retired);
+            self.fast_cache.clear();
+            self.fast_invocations.clear();
         }
     }
 
@@ -246,11 +313,12 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.clone();
         }
+        let class_file = method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| class.current_class_file());
         if is_stack_sensitive_method(class, method)
-            || !ristretto_jit::fast::FastCompiler::can_compile(
-                class.class_file(),
-                method.definition(),
-            )
+            || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
@@ -321,28 +389,33 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.clone();
         }
+        let class_file = method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| class.current_class_file());
         if is_stack_sensitive_method(class, method)
-            || !ristretto_jit::fast::FastCompiler::can_compile(
-                class.class_file(),
-                method.definition(),
-            )
+            || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
             self.fast_cache.insert(key, None);
             return None;
         }
-        let inliner = preload_inline_provider(vm, thread, class, method).await;
+        let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+            class: class.clone(),
+            class_file: class_file.clone(),
+        });
+        let inliner = preload_inline_provider(vm, thread, &root_owner, method).await;
         let symbols = crate::fast_jit::fast_helper_symbols();
         let heap = crate::fast_jit::flat_heap_abi();
-        let class_ptr = Arc::as_ptr(class) as usize;
+        let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         #[cfg(feature = "execution-profile")]
         self.execution_recorder.starting(class, method);
         #[cfg(feature = "execution-profile")]
         let started = std::time::Instant::now();
         let compiled = match self.fast_compiler.compile_with_inliner(
-            class.class_file(),
+            &class_file,
             method.definition(),
             class_ptr,
             method_ptr,
@@ -351,11 +424,11 @@ impl Compiler {
             &inliner,
         ) {
             Ok(function) => {
-                // Keep `declaring_class` and `method` alive for as long as the compiled code exists
-                // so `FastShadowFrame` raw pointers remain valid for stack trace reconstruction.
+                // Keep `CompiledClassOwner` (class + exact ClassFile) and `method` alive for as long
+                // as the compiled code exists so `FastShadowFrame` raw pointers remain valid.
                 function
                     .ic_table()
-                    .retain_owner(Arc::new((class.clone(), method.clone())));
+                    .retain_owner(Arc::new((root_owner, method.clone())));
                 #[cfg(feature = "execution-profile")]
                 self.execution_recorder.finished(
                     class,
@@ -477,10 +550,21 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
         || cname == "java/security/AccessController"
         || cname.starts_with("java/lang/StackWalker")
         || cname.starts_with("java/lang/StackStreamFactory")
+        || cname.starts_with("jdk/internal/vm/Continuation")
+        || cname.starts_with("java/lang/VirtualThread")
+        || cname.starts_with("java/lang/ScopedValue")
+        || cname.starts_with("jdk/internal/misc/CarrierThread")
+        || cname.starts_with("java/util/concurrent/ForkJoinPool")
+        || cname.starts_with("java/util/concurrent/ForkJoinWorkerThread")
+        || (cname == "java/lang/Thread" && method.name() == "runWith")
     {
         return true;
     }
-    let cp = &class.class_file().constant_pool;
+    let class_file = method
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| class.current_class_file());
+    let cp = &class_file.constant_pool;
     for attr in &method.definition().attributes {
         let (ristretto_classfile::attributes::Attribute::RuntimeVisibleAnnotations {
             annotations,
@@ -518,8 +602,44 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
 ))]
 struct VmInlineProvider<'a> {
     vm: &'a VM,
-    by_ptr: ahash::AHashMap<usize, Arc<Class>>,
-    by_name: ahash::AHashMap<String, Arc<Class>>,
+    by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
+    by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn register_inline_owner(
+    owner: &Arc<crate::fast_jit::CompiledClassOwner>,
+    by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
+    by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
+) {
+    let ptr = Arc::as_ptr(owner) as usize;
+    by_ptr.insert(ptr, owner.clone());
+    by_name
+        .entry(owner.class.name().to_owned())
+        .or_insert_with(|| owner.clone());
+    let mut current = owner.class.parent().ok().flatten();
+    while let Some(cur) = current {
+        if by_name.contains_key(cur.name()) {
+            break;
+        }
+        let cur_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+            class_file: cur.current_class_file(),
+            class: cur.clone(),
+        });
+        let cur_ptr = Arc::as_ptr(&cur_owner) as usize;
+        by_name.insert(cur.name().to_owned(), cur_owner.clone());
+        by_ptr.insert(cur_ptr, cur_owner);
+        current = cur.parent().ok().flatten();
+    }
 }
 
 #[cfg(all(
@@ -554,21 +674,17 @@ fn same_class_loader(a: &Class, b: &Class) -> bool {
 ))]
 fn register_inline_class(
     class: &Arc<Class>,
-    by_ptr: &mut ahash::AHashMap<usize, Arc<Class>>,
-    by_name: &mut ahash::AHashMap<String, Arc<Class>>,
+    by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
+    by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
 ) {
-    let mut current = Some(class.clone());
-    while let Some(cur) = current {
-        let ptr = Arc::as_ptr(&cur) as usize;
-        if by_ptr.contains_key(&ptr) {
-            break;
-        }
-        by_name
-            .entry(cur.name().to_owned())
-            .or_insert_with(|| cur.clone());
-        by_ptr.insert(ptr, cur.clone());
-        current = cur.parent().ok().flatten();
+    if by_name.contains_key(class.name()) {
+        return;
     }
+    let owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class_file: class.current_class_file(),
+        class: class.clone(),
+    });
+    register_inline_owner(&owner, by_ptr, by_name);
 }
 
 #[cfg(all(
@@ -585,21 +701,21 @@ fn register_inline_class(
 async fn preload_inline_provider<'a>(
     vm: &'a VM,
     thread: &Thread,
-    root_class: &Arc<Class>,
+    root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
 ) -> VmInlineProvider<'a> {
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
-    register_inline_class(root_class, &mut by_ptr, &mut by_name);
+    register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
     // Avoid triggering extra class loads when compiling JDK library methods; same-class helpers
-    // still inline directly from `root_class`.
-    if !is_jdk_class_name(root_class.name()) {
+    // still inline directly from `root_owner`.
+    if !is_jdk_class_name(root_owner.class.name()) {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
-        let mut worklist = vec![(root_class.clone(), root_method.clone(), 0usize)];
+        let mut worklist = vec![(root_owner.clone(), root_method.clone(), 0usize)];
 
-        while let Some((cur_class, cur_method, depth)) = worklist.pop() {
+        while let Some((cur_owner, cur_method, depth)) = worklist.pop() {
             if depth > 2 {
                 continue;
             }
@@ -612,7 +728,7 @@ async fn preload_inline_provider<'a>(
             }) else {
                 continue;
             };
-            let cp = cur_class.constant_pool();
+            let cp = &cur_owner.class_file.constant_pool;
             for ins in instructions {
                 let (class_index, method_nat) = match ins {
                     ristretto_classfile::attributes::Instruction::Invokestatic(i)
@@ -652,11 +768,11 @@ async fn preload_inline_provider<'a>(
                     continue;
                 }
                 let target_class = if let Some(existing) = by_name.get(target_str.as_ref()) {
-                    existing.clone()
+                    existing.class.clone()
                 } else if let Ok(loaded) = thread
-                    .load_referenced_class(&cur_class, target_class_name)
+                    .load_referenced_class(&cur_owner.class, target_class_name)
                     .await
-                    && same_class_loader(root_class, &loaded)
+                    && same_class_loader(&root_owner.class, &loaded)
                 {
                     register_inline_class(&loaded, &mut by_ptr, &mut by_name);
                     loaded
@@ -670,11 +786,14 @@ async fn preload_inline_provider<'a>(
                         (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
                     && let Ok(resolved) =
                         target_class.resolve_method(&mname.to_str_lossy(), &mdesc.to_str_lossy())
-                    && same_class_loader(root_class, &resolved.declaring_class)
+                    && same_class_loader(&root_owner.class, &resolved.declaring_class)
                     && visited_methods.insert(cache_key(&resolved.method))
                 {
                     register_inline_class(&resolved.declaring_class, &mut by_ptr, &mut by_name);
-                    worklist.push((resolved.declaring_class, resolved.method, depth + 1));
+                    if let Some(decl_owner) = by_name.get(resolved.declaring_class.name()).cloned()
+                    {
+                        worklist.push((decl_owner, resolved.method, depth + 1));
+                    }
                 }
             }
         }
@@ -732,10 +851,11 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         if invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE {
             return false;
         }
-        let Some(caller_class) = self.by_ptr.get(&caller_class_ptr) else {
+        let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
-        let cp = caller_class.constant_pool();
+        let caller_class = &caller_owner.class;
+        let cp = &caller_owner.class_file.constant_pool;
         let Some(ristretto_classfile::Constant::MethodRef {
             class_index,
             name_and_type_index,
@@ -755,9 +875,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             return false;
         };
         let target_name_str = target_class_name.to_str_lossy();
-        let Some(referenced_class) = self.by_name.get(target_name_str.as_ref()) else {
+        let Some(referenced_owner) = self.by_name.get(target_name_str.as_ref()) else {
             return false;
         };
+        let referenced_class = &referenced_owner.class;
         if referenced_class.is_interface()
             || referenced_class.is_array()
             || !same_class_loader(caller_class, referenced_class)
@@ -862,12 +983,15 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             return false;
         }
 
-        let declaring_ptr = Arc::as_ptr(declaring) as usize;
+        let Some(declaring_owner) = self.by_name.get(declaring.name()) else {
+            return false;
+        };
+        let declaring_ptr = Arc::as_ptr(declaring_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let owner: Option<Arc<dyn std::any::Any + Send + Sync>> =
-            Some(Arc::new((declaring.clone(), method.clone())));
+            Some(Arc::new((declaring_owner.clone(), method.clone())));
         f(
-            declaring.class_file(),
+            &declaring_owner.class_file,
             method.definition(),
             declaring_ptr,
             method_ptr,
@@ -877,9 +1001,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
     }
 
     fn is_object_init_noop(&self, caller_class_ptr: usize) -> bool {
-        let Some(caller_class) = self.by_ptr.get(&caller_class_ptr) else {
+        let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
+        let caller_class = &caller_owner.class;
         if !caller_class
             .class_file()
             .access_flags
@@ -951,11 +1076,16 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
     }
 
     fn resolve_alloc_size(&self, caller_class_ptr: usize, cp_index: u16) -> Option<u32> {
-        let caller_class = self.by_ptr.get(&caller_class_ptr)?;
-        let target_class_name = caller_class.constant_pool().try_get_class(cp_index).ok()?;
-        let target = self
+        let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
+        let target_class_name = caller_owner
+            .class_file
+            .constant_pool
+            .try_get_class(cp_index)
+            .ok()?;
+        let target = &self
             .by_name
-            .get(target_class_name.to_str_lossy().as_ref())?;
+            .get(target_class_name.to_str_lossy().as_ref())?
+            .class;
         if !target.is_linked()
             || target.is_interface()
             || target.is_array()
@@ -993,17 +1123,19 @@ impl VmInlineProvider<'_> {
         caller_class_ptr: usize,
         cp_index: u16,
     ) -> Option<(Arc<Class>, Arc<ristretto_classloader::Field>)> {
-        let caller_class = self.by_ptr.get(&caller_class_ptr)?;
-        let cp = caller_class.constant_pool();
+        let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
+        let caller_class = &caller_owner.class;
+        let cp = &caller_owner.class_file.constant_pool;
         let (class_index, nat_index) = cp.try_get_field_ref(cp_index).ok()?;
         let target_class_name = cp.try_get_class(*class_index).ok()?;
         let (name_idx, desc_idx) = cp.try_get_name_and_type(*nat_index).ok()?;
         let name = cp.try_get_utf8(*name_idx).ok()?.to_str_lossy();
         let descriptor = cp.try_get_utf8(*desc_idx).ok()?.to_str_lossy();
         let field_type = ristretto_classfile::FieldType::parse(&descriptor).ok()?;
-        let referenced_class = self
+        let referenced_class = &self
             .by_name
-            .get(target_class_name.to_str_lossy().as_ref())?;
+            .get(target_class_name.to_str_lossy().as_ref())?
+            .class;
         if referenced_class.is_array() {
             return None;
         }

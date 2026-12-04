@@ -2,7 +2,7 @@ use crate::bounds;
 use crate::java::lang::class::{get_class, get_class_no_init};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_PREVIEW_MINOR_VERSION, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, GcObject, Value};
+use ristretto_classloader::{Class, ClassLoader, GcObject, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::JavaError::{
@@ -10,6 +10,7 @@ use ristretto_types::JavaError::{
     NoClassDefFoundError, UnsupportedClassVersionError, VerifyError,
 };
 use ristretto_types::JavaObject;
+use ristretto_types::ModuleAccess;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{ClassRegistry, Parameters, Result};
@@ -67,7 +68,7 @@ const HIDDEN_CLASS: i32 = 0x0000_0002;
 ///
 /// Preserve the registered named module for a package owned by this loader. Other
 /// packages use the loader's unnamed module.
-fn set_defining_class_loader(class: &Value, class_loader: &Value) -> Result<()> {
+pub(crate) fn set_defining_class_loader(class: &Value, class_loader: &Value) -> Result<()> {
     if class_loader.is_null() {
         return Ok(());
     }
@@ -157,8 +158,12 @@ async fn resolve_derivation_class<T: Thread + 'static>(
 /// Create a `java.lang.Class` object from a byte array.
 /// This method is used by the `defineClass0`, `defineClass1`, and `defineClass2` native methods.
 /// The `defineClass0` method is used by Java 8 and earlier versions.
-#[expect(clippy::too_many_arguments)]
-async fn class_object_from_bytes<T: Thread + 'static>(
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "class definition validates bounds, runs instrumentation transformers, checks format/duplicates, and links hierarchy in one cohesive JVMS §5.3.5 flow"
+)]
+pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     thread: &Arc<T>,
     expected_name: Option<String>,
     source_file: Option<GcObject>,
@@ -192,13 +197,68 @@ async fn class_object_from_bytes<T: Thread + 'static>(
             size: bytes_length,
         })?;
     let bytes = bounds::range(bytes, offset..end, "ClassLoader.defineClass bytes")?;
-    let class_file = match ClassFile::from_bytes(bytes) {
+    let vm = thread.vm()?;
+    let upgraded_loader = defining_class_loader.as_ref().and_then(Weak::upgrade);
+    let mut retransform_base_bytes: Option<Vec<u8>> = None;
+    let transformed_owned: Vec<u8>;
+    let effective_bytes: &[u8] = if !is_hidden
+        && ristretto_types::InstrumentationManager::try_for_vm(&*vm)
+            .is_some_and(|mgr| mgr.has_active_transformers())
+    {
+        let class_name_for_transform = if let Some(expected) = &expected_name {
+            expected.replace('.', "/")
+        } else {
+            let parsed =
+                ClassFile::from_bytes(bytes).map_err(|error| map_class_file_parse_error(&error))?;
+            parsed
+                .class_name()
+                .map_err(|error| ClassFormatError(error.to_string()))?
+                .to_str_lossy()
+                .into_owned()
+        };
+        let loader_obj = match &upgraded_loader {
+            Some(loader) => loader.object().await.unwrap_or(Value::Object(None)),
+            None => Value::Object(None),
+        };
+        let module_obj = if *vm.java_class_file_version() >= ristretto_classfile::JAVA_9 {
+            if loader_obj.is_null() {
+                let pkg = ClassLoader::package_from_class_name(&class_name_for_transform);
+                vm.module_system()
+                    .get_module_for_package(pkg)
+                    .or_else(|| vm.module_system().boot_unnamed_module())
+                    .unwrap_or(Value::Object(None))
+            } else if let Ok(obj) = loader_obj.as_object_ref() {
+                obj.value("unnamedModule").unwrap_or(Value::Object(None))
+            } else {
+                Value::Object(None)
+            }
+        } else {
+            Value::Object(None)
+        };
+        let (final_bytes, base_bytes) = thread
+            .transform_class_file_bytes(ristretto_types::ClassTransformRequest {
+                class_loader: &loader_obj,
+                module: &module_obj,
+                class_name: &class_name_for_transform,
+                class_being_redefined: &Value::Object(None),
+                protection_domain: &protection_domain,
+                classfile_buffer: bytes.to_vec(),
+                is_retransform: false,
+            })
+            .await?;
+        retransform_base_bytes = Some(base_bytes);
+        transformed_owned = final_bytes;
+        &transformed_owned
+    } else {
+        bytes
+    };
+
+    let class_file = match ClassFile::from_bytes(effective_bytes) {
         Ok(class_file) => class_file,
         Err(error) => return Err(map_class_file_parse_error(&error)),
     };
 
     // JVMS §4.1 / §5.3.5: validate major version and preview minor version against this JVM.
-    let vm = thread.vm()?;
     validate_class_file_version(&*vm, &class_file)?;
 
     // JVMS §4.8: validate structural class-file format before comparing names so malformed
@@ -224,7 +284,6 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     }
 
     // JVMS §5.3.5 step 2: reject duplicate definitions in the same defining loader.
-    let upgraded_loader = defining_class_loader.as_ref().and_then(Weak::upgrade);
     if !is_hidden
         && let Some(loader) = &upgraded_loader
         && loader.find_loaded_local(actual_name).await.is_some()
@@ -248,7 +307,11 @@ async fn class_object_from_bytes<T: Thread + 'static>(
         let suffix = vm.next_hidden_class_suffix()?;
         Class::from_hidden(defining_class_loader, class_file, suffix)?
     } else {
-        Class::from(defining_class_loader, class_file)?
+        let class = Class::from(defining_class_loader, class_file)?;
+        if let Some(base) = retransform_base_bytes {
+            class.set_retransform_base_bytes(Some(Arc::from(base)));
+        }
+        class
     };
 
     // JVMS §5.3.5 steps 3-4: derive direct superclass and superinterfaces while detecting
@@ -257,7 +320,8 @@ async fn class_object_from_bytes<T: Thread + 'static>(
         .as_ref()
         .map_or(0, |loader| Arc::as_ptr(loader) as usize);
     let registry = ClassRegistry::for_vm(&*vm)?;
-    let derivation_guard = registry.begin_derivation(thread.id(), loader_id, class.name())?;
+    let derivation_guard =
+        registry.begin_derivation(thread.logical_thread_id(), loader_id, class.name())?;
 
     let super_class_index = class.class_file().super_class;
     if super_class_index != 0 {
@@ -596,14 +660,56 @@ pub async fn find_bootstrap_class<T: Thread + 'static>(
     // (root) classloader directly so that application level classloaders are not
     // consulted, matching the JVM spec semantics.
     let vm = thread.vm()?;
-    let class_loader_lock = vm.class_loader();
-    let class_loader = class_loader_lock.read().await;
-    let bootstrap = class_loader.bootstrap().await?;
-    let class_name_jstr = JavaStr::cow_from_str(&class_name);
-    let Ok(class) = bootstrap.load(&class_name_jstr).await else {
-        return Ok(Some(Value::Object(None)));
+    let bootstrap = {
+        let class_loader_lock = vm.class_loader();
+        let class_loader = class_loader_lock.read().await;
+        class_loader.bootstrap().await?
     };
-    drop(class_loader);
+    let internal_name = class_name.replace('.', "/");
+    let class_name_jstr = JavaStr::cow_from_str(&internal_name);
+    let class = if let Some(existing) = bootstrap.find_loaded(&class_name_jstr).await {
+        existing
+    } else if !internal_name.starts_with('[')
+        && ristretto_types::InstrumentationManager::try_for_vm(&*vm)
+            .is_some_and(|mgr| mgr.has_active_transformers())
+    {
+        let Ok((raw_bytes, code_source_url)) = bootstrap.read_class_bytes(&internal_name).await
+        else {
+            return Ok(Some(Value::Object(None)));
+        };
+        let module_obj = if *vm.java_class_file_version() >= ristretto_classfile::JAVA_9 {
+            let pkg = ClassLoader::package_from_class_name(&internal_name);
+            vm.module_system()
+                .get_module_for_package(pkg)
+                .or_else(|| vm.module_system().boot_unnamed_module())
+                .unwrap_or(Value::Object(None))
+        } else {
+            Value::Object(None)
+        };
+        let (transformed, retransform_base) = thread
+            .transform_class_file_bytes(ristretto_types::ClassTransformRequest {
+                class_loader: &Value::Object(None),
+                module: &module_obj,
+                class_name: &internal_name,
+                class_being_redefined: &Value::Object(None),
+                protection_domain: &Value::Object(None),
+                classfile_buffer: raw_bytes,
+                is_retransform: false,
+            })
+            .await?;
+        let mut class_file = ClassFile::from_bytes(&transformed)
+            .map_err(|error| map_class_file_parse_error(&error))?;
+        class_file.code_source_url = code_source_url;
+        let (class, _) = bootstrap
+            .define_class_from_file(class_file, Some(Arc::from(retransform_base)))
+            .await?;
+        thread.resolve_class(&class, false).await?
+    } else {
+        let Ok(class) = bootstrap.load(&class_name_jstr).await else {
+            return Ok(Some(Value::Object(None)));
+        };
+        class
+    };
     let class = class.to_object(&thread).await?;
     Ok(Some(class))
 }
@@ -705,12 +811,52 @@ pub fn resolve_class_0<T: Thread + 'static>(
     "java/lang/ClassLoader.retrieveDirectives()Ljava/lang/AssertionStatusDirectives;",
     Any
 )]
-pub fn retrieve_directives<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn retrieve_directives<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // TODO: implement the `retrieveDirectives` native method
-    Ok(Some(Value::Object(None)))
+    let vm = thread.vm()?;
+    let config = vm.assertion_configuration();
+    let class_rules = config.class_rules();
+    let package_rules = config.package_rules();
+
+    let mut classes = Vec::with_capacity(class_rules.len());
+    let mut class_enabled = Vec::with_capacity(class_rules.len());
+    for (class_name, enabled) in class_rules {
+        classes.push(class_name.to_object(&thread).await?);
+        class_enabled.push(*enabled);
+    }
+
+    let mut packages = Vec::with_capacity(package_rules.len());
+    let mut package_enabled = Vec::with_capacity(package_rules.len());
+    for (package_name, enabled) in package_rules {
+        let package_value = match package_name {
+            Some(name) => name.to_object(&thread).await?,
+            None => Value::Object(None),
+        };
+        packages.push(package_value);
+        package_enabled.push(*enabled);
+    }
+
+    let string_array_class = thread.class("[Ljava/lang/String;").await?;
+    let gc = vm.garbage_collector();
+    let classes_array = Value::new_object(
+        gc,
+        Reference::try_from((string_array_class.clone(), classes))?,
+    );
+    let class_enabled_array = Value::new_object(gc, Reference::from(class_enabled));
+    let packages_array =
+        Value::new_object(gc, Reference::try_from((string_array_class, packages))?);
+    let package_enabled_array = Value::new_object(gc, Reference::from(package_enabled));
+
+    let directives_class = thread.class("java/lang/AssertionStatusDirectives").await?;
+    let mut directives = Object::new(directives_class)?;
+    directives.set_value("classes", classes_array)?;
+    directives.set_value("classEnabled", class_enabled_array)?;
+    directives.set_value("packages", packages_array)?;
+    directives.set_value("packageEnabled", package_enabled_array)?;
+    directives.set_value("deflt", Value::from(config.user_default()))?;
+    Ok(Some(Value::from_object(gc, directives)))
 }
 
 #[cfg(test)]
@@ -759,10 +905,8 @@ mod tests {
         ));
 
         // Another instance of the same built-in loader class is a different loader.
-        let other_instance = Value::from_object(
-            vm.garbage_collector(),
-            ristretto_classloader::Object::new(app_class.clone())?,
-        );
+        let other_instance =
+            Value::from_object(vm.garbage_collector(), Object::new(app_class.clone())?);
         let other_loader = defining_class_loader(&thread, &other_instance)
             .await?
             .and_then(|loader| loader.upgrade())
@@ -773,10 +917,7 @@ mod tests {
         // A same-named class from an unrelated loader must not acquire system privileges.
         let unrelated = Class::from(None, app_class.class_file().clone())?;
         unrelated.set_parent(app_class.parent()?)?;
-        let unrelated = Value::from_object(
-            vm.garbage_collector(),
-            ristretto_classloader::Object::new(unrelated)?,
-        );
+        let unrelated = Value::from_object(vm.garbage_collector(), Object::new(unrelated)?);
         let unrelated_loader = defining_class_loader(&thread, &unrelated)
             .await?
             .and_then(|loader| loader.upgrade())
@@ -839,8 +980,19 @@ mod tests {
     #[tokio::test]
     async fn test_retrieve_directives() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = retrieve_directives(thread, Parameters::default())?;
-        assert_eq!(result, Some(Value::Object(None)));
+        let result = retrieve_directives(thread, Parameters::default())
+            .await?
+            .expect("directives");
+        let directives = result.as_object_ref()?;
+        assert_eq!(
+            directives.class().name(),
+            "java/lang/AssertionStatusDirectives"
+        );
+        assert!(!directives.value("deflt")?.as_bool()?);
+        let classes: Vec<Value> = directives.value("classes")?.try_into()?;
+        assert_eq!(classes, Vec::<Value>::new());
+        let packages: Vec<Value> = directives.value("packages")?.try_into()?;
+        assert_eq!(packages, Vec::<Value>::new());
         Ok(())
     }
 }

@@ -48,6 +48,24 @@ impl LoaderBindings {
         self.0.lock().is_empty()
     }
 
+    /// Return all resolved classes recorded as initiated by this loader.
+    pub(crate) fn loaded_classes(&self) -> Vec<Arc<Class>> {
+        let bindings = self.0.lock();
+        let mut classes = Vec::with_capacity(bindings.len());
+        for binding in bindings.values() {
+            match binding {
+                Binding::Loaded(class) => classes.push(class.clone()),
+                Binding::Constrained(group) => {
+                    let root = Group::root(group.clone());
+                    if let State::Root(Some(class)) = &*root.0.lock() {
+                        classes.push(class.clone());
+                    }
+                }
+            }
+        }
+        classes
+    }
+
     pub(crate) fn constrain(&self, other: &Self, name: &JavaStr) -> Result<()> {
         let mut left = self.group(name);
         let mut right = other.group(name);

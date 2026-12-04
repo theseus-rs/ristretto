@@ -99,7 +99,7 @@ pub async fn get_thread_info_1<T: Thread + 'static>(
     {
         let handles = vm.thread_handles().read().await;
         for (id, handle) in handles.iter() {
-            let java_thread = handle.thread.java_object().await;
+            let java_thread = handle.thread.carrier_object().await;
             if !java_thread.is_null() {
                 let tid = i64::try_from(*id).unwrap_or(0);
                 thread_objects.push((tid, java_thread));
@@ -108,7 +108,7 @@ pub async fn get_thread_info_1<T: Thread + 'static>(
     }
     let self_tid = i64::try_from(thread.id()).unwrap_or(0);
     if !thread_objects.iter().any(|(tid, _)| *tid == self_tid) {
-        let self_obj = thread.java_object().await;
+        let self_obj = thread.carrier_object().await;
         if !self_obj.is_null() {
             thread_objects.push((self_tid, self_obj));
         }
@@ -220,14 +220,14 @@ pub async fn get_threads<T: Thread + 'static>(
     {
         let handles = vm.thread_handles().read().await;
         for handle in handles.values() {
-            let java_thread = handle.thread.java_object().await;
+            let java_thread = handle.thread.carrier_object().await;
             if !java_thread.is_null() {
                 threads.push(java_thread);
             }
         }
     }
     if threads.is_empty() {
-        let self_obj = thread.java_object().await;
+        let self_obj = thread.carrier_object().await;
         if !self_obj.is_null() {
             threads.push(self_obj);
         }

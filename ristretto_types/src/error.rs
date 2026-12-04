@@ -35,6 +35,17 @@ pub enum Error {
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
+    /// Internal control flow signal to freeze and unmount the active continuation (`Continuation.doYield`).
+    #[error("Continuation yield")]
+    ContinuationYield,
+    /// Internal control flow signal to preempt and unmount the active virtual thread (JDK 25 JEP 491).
+    #[error("Continuation preempt")]
+    ContinuationPreempt {
+        /// When `true`, advance past the current void intrinsic call (`Object.wait0`) before freezing.
+        /// When `false`, leave PC at the current instruction (`monitorenter` / `invoke*`) so it
+        /// re-executes upon resume.
+        advance_void_call: bool,
+    },
     /// VM halted or exited with the given status code
     #[error("VM exited with status {0}")]
     Exit(i32),

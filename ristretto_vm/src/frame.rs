@@ -165,6 +165,7 @@ pub struct Frame {
     thread: Weak<Thread>,
     class: Arc<Class>,
     method: Arc<Method>,
+    class_file_ptr: usize,
     instruction_index: AtomicUsize,
     invalid_program_counter: AtomicUsize,
     method_refs: OnceLock<Arc<ClassReferences<MethodRefEntry>>>,
@@ -377,10 +378,12 @@ impl Frame {
     /// JIT execution uses this frame for stack walking without allocating interpreter locals or an
     /// operand stack. The thread owns interpreter storage separately.
     pub fn new(thread: &Weak<Thread>, class: &Arc<Class>, method: &Arc<Method>) -> Self {
+        let class_file_ptr = Self::resolve_class_file_ptr(class, method);
         Self {
             thread: thread.clone(),
             class: class.clone(),
             method: method.clone(),
+            class_file_ptr,
             instruction_index: AtomicUsize::new(0),
             invalid_program_counter: AtomicUsize::new(0),
             method_refs: OnceLock::new(),
@@ -390,19 +393,56 @@ impl Frame {
         }
     }
 
+    #[inline]
+    fn resolve_class_file_ptr(class: &Class, method: &Method) -> usize {
+        method.class_file().map_or_else(
+            || std::ptr::from_ref(class.class_file()) as usize,
+            |cf| Arc::as_ptr(cf) as usize,
+        )
+    }
+
     /// Reuse metadata only while its Arc is unique, so stack-walker snapshots remain stable.
     pub(crate) fn reset(&mut self, class: &Arc<Class>, method: &Arc<Method>) {
-        if !Arc::ptr_eq(&self.class, class) {
+        let new_cf_ptr = Self::resolve_class_file_ptr(class, method);
+        if !Arc::ptr_eq(&self.class, class) || self.class_file_ptr != new_cf_ptr {
             self.method_refs.take();
             self.field_refs.take();
             self.alloc_refs.take();
             self.allocation_class.take();
             self.class = class.clone();
+            self.class_file_ptr = new_cf_ptr;
+        } else if self
+            .method_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.method_refs.take();
         }
         if !Arc::ptr_eq(&self.method, method) {
             self.method = method.clone();
         }
         self.instruction_index.store(0, Ordering::Relaxed);
+    }
+
+    /// Rebind this frame to a carrier thread after thawing a continuation.
+    ///
+    /// Updates `thread` in place when uniquely owned; otherwise creates a lightweight rebound
+    /// copy preserving `class`, `method`, and program counter so existing snapshots remain intact.
+    pub(crate) fn rebind_thread(frame: &mut Arc<Self>, new_thread: &Weak<Thread>) {
+        if let Some(inner) = Arc::get_mut(frame) {
+            inner.thread = new_thread.clone();
+            return;
+        }
+        let rebound = Self::new(new_thread, &frame.class, &frame.method);
+        rebound.instruction_index.store(
+            frame.instruction_index.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        rebound.invalid_program_counter.store(
+            frame.invalid_program_counter.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        *frame = Arc::new(rebound);
     }
 
     /// Get the thread that owns this frame.
@@ -418,12 +458,30 @@ impl Frame {
         &self.class
     }
 
+    /// Get the exact class file owning this frame's method (EMCP-safe across class redefinition).
+    #[inline]
+    pub fn class_file(&self) -> &ristretto_classfile::ClassFile<'static> {
+        if self.class_file_ptr == 0 {
+            return self.class.class_file();
+        }
+        self.method
+            .class_file()
+            .map_or_else(|| self.class.class_file(), Arc::as_ref)
+    }
+
+    /// Get the exact constant pool owning this frame's method (EMCP-safe across class redefinition).
+    #[inline]
+    pub fn constant_pool(&self) -> &ristretto_classfile::ConstantPool<'static> {
+        &self.class_file().constant_pool
+    }
+
     /// Get a mutable reference to the class that owns this frame.
     pub fn class_mut(&mut self) -> &mut Arc<Class> {
         self.method_refs.take();
         self.field_refs.take();
         self.alloc_refs.take();
         self.allocation_class.take();
+        self.class_file_ptr = 0;
         &mut self.class
     }
 
@@ -441,7 +499,7 @@ impl Frame {
             .thread()?
             .vm()?
             .method_ref_cache()
-            .for_class(&self.class);
+            .for_class_file(&self.class, self.method.class_file());
         Ok(self.method_refs.get_or_init(|| entries))
     }
 
@@ -459,7 +517,7 @@ impl Frame {
             .thread()?
             .vm()?
             .field_ref_cache()
-            .for_class(&self.class);
+            .for_class_file(&self.class, self.method.class_file());
         Ok(self.field_refs.get_or_init(|| entries))
     }
 
@@ -477,7 +535,7 @@ impl Frame {
             .thread()?
             .vm()?
             .alloc_ref_cache()
-            .for_class(&self.class);
+            .for_class_file(&self.class, self.method.class_file());
         Ok(self.alloc_refs.get_or_init(|| entries))
     }
 
@@ -490,7 +548,7 @@ impl Frame {
         {
             return Ok(class.clone());
         }
-        let name = self.class.constant_pool().try_get_class(index)?;
+        let name = self.constant_pool().try_get_class(index)?;
         let class = crate::instruction::resolve_symbolic_class(thread, &self.class, name).await?;
         crate::instruction::check_new_target(&class)?;
         thread.initialize_class(&class).await?;
@@ -2039,7 +2097,12 @@ impl Frame {
         stack: &mut OperandStack,
         error: crate::Error,
     ) -> Result<()> {
-        if matches!(error, crate::Error::Exit(_)) {
+        if matches!(
+            error,
+            crate::Error::Exit(_)
+                | crate::Error::ContinuationYield
+                | crate::Error::ContinuationPreempt { .. }
+        ) {
             return Err(error);
         }
         let throwable = if let crate::Error::Throwable(throwable) = error {
@@ -2107,7 +2170,7 @@ impl Frame {
         } else {
             String::new()
         };
-        let constant_pool = self.class.constant_pool();
+        let constant_pool = self.constant_pool();
         let instruction = instruction.to_formatted_string(constant_pool)?;
         debug!("  frame: {class_name}.{method_name}{method_descriptor}{source}");
         debug!("    locals: {locals}");

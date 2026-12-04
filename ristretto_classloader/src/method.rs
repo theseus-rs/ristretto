@@ -233,6 +233,15 @@ impl Method {
         &self.definition
     }
 
+    /// Get the `ClassFile` that owns this method's bytecode and constant pool, if shared.
+    #[must_use]
+    pub fn class_file(&self) -> Option<&Arc<ClassFile<'static>>> {
+        match &self.definition {
+            MethodDefinition::Shared { class_file, .. } => Some(class_file),
+            MethodDefinition::Owned(_) => None,
+        }
+    }
+
     /// Get the method access flags.
     #[must_use]
     pub fn access_flags(&self) -> &MethodAccessFlags {

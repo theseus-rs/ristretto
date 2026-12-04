@@ -57,7 +57,7 @@ pub fn load_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _throw_exception_if_fail = parameters.pop_bool()?;
+    let throw_exception_if_fail = parameters.pop_bool()?;
     let _is_jni = parameters.pop_bool()?;
     let is_builtin = parameters.pop_bool()?;
     let name = parameters.pop()?.as_string()?;
@@ -65,7 +65,15 @@ pub fn load_0<T: Thread + 'static>(
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
     let vm = thread.vm()?;
     let (handle, jni_version) =
-        crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic)?;
+        match crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if throw_exception_if_fail {
+                    return Err(error);
+                }
+                return Ok(Some(Value::Int(0)));
+            }
+        };
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
     native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;
@@ -80,14 +88,22 @@ pub fn load_1<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _throw_exception_if_fail = parameters.pop_bool()?;
+    let throw_exception_if_fail = parameters.pop_bool()?;
     let is_builtin = parameters.pop_bool()?;
     let name = parameters.pop()?.as_string()?;
     let native_library_value = parameters.pop()?;
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
     let vm = thread.vm()?;
     let (handle, jni_version) =
-        crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic)?;
+        match crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if throw_exception_if_fail {
+                    return Err(error);
+                }
+                return Ok(Some(Value::Int(0)));
+            }
+        };
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
     native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;

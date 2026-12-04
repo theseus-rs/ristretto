@@ -12,7 +12,7 @@ use ristretto_types::monitor::Monitor;
 use std::sync::Arc;
 
 #[derive(Debug)]
-struct HeldMonitor {
+pub(super) struct HeldMonitor {
     serial: u64,
     monitor: Option<Arc<Monitor>>,
     thread_id: u64,
@@ -37,6 +37,33 @@ pub(super) struct ExplicitMonitors {
 impl ExplicitMonitors {
     pub(super) fn checkpoint(&self) -> u64 {
         self.next_serial.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_held_since(&self, checkpoint: u64) -> bool {
+        self.held
+            .lock()
+            .iter()
+            .any(|entry| entry.serial >= checkpoint && entry.monitor.is_some())
+    }
+
+    pub(super) fn detach_since(&self, checkpoint: u64) -> Vec<HeldMonitor> {
+        let mut held = self.held.lock();
+        let split_idx = held
+            .iter()
+            .position(|entry| entry.serial >= checkpoint)
+            .unwrap_or(held.len());
+        held.split_off(split_idx)
+    }
+
+    pub(super) fn reattach(&self, mut monitors: Vec<HeldMonitor>) {
+        if monitors.is_empty() {
+            return;
+        }
+        let mut held = self.held.lock();
+        for entry in &mut monitors {
+            entry.serial = self.next_serial.fetch_add(1, Ordering::AcqRel);
+        }
+        held.extend(monitors);
     }
 
     pub(super) fn cancel_since(&self, checkpoint: u64) {
@@ -89,13 +116,16 @@ impl Thread {
                 value.checked_add(1)
             })
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
-        let _status = BlockedStatus::new(self.java_object().await);
-        monitor.acquire(self.id()).await?;
+        let logical_id = self.logical_thread_id();
+        if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
+            let _status = BlockedStatus::new(self.carrier_object().await);
+            monitor.acquire(logical_id).await?;
+        }
         // No await separates successful acquisition from the owning record.
         self.explicit_monitors.held.lock().push(HeldMonitor {
             serial,
             monitor: Some(monitor),
-            thread_id: self.id(),
+            thread_id: logical_id,
             _object: object,
         });
         Ok(())
@@ -106,7 +136,7 @@ impl Thread {
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.release(self.id())?;
+        monitor.release(self.logical_thread_id())?;
         let entry = {
             let mut held = self.explicit_monitors.held.lock();
             held.iter()

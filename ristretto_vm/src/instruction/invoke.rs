@@ -58,11 +58,11 @@ pub(crate) fn try_invoke(
     index: u16,
     kind: InvokeKind,
 ) -> Result<Option<ExecutionResult>> {
-    let Some(resolution) = frame
-        .method_refs()?
-        .get(index)
-        .and_then(|entry| entry.get(kind))
-    else {
+    let method_refs = frame.method_refs()?;
+    if method_refs.is_invalidated() {
+        return Ok(None);
+    }
+    let Some(resolution) = method_refs.get(index).and_then(|entry| entry.get(kind)) else {
         return Ok(None);
     };
     if resolution.call_site_type.is_some() {

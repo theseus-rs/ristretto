@@ -146,7 +146,7 @@ pub fn notify<T: Thread + 'static>(
     if let Some(id) = get_monitor_id(&reference) {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.notify(thread.id())?;
+        monitor.notify(thread.logical_thread_id())?;
     }
 
     Ok(None)
@@ -166,7 +166,7 @@ pub fn notify_all<T: Thread + 'static>(
     if let Some(id) = get_monitor_id(&reference) {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.notify_all(thread.id())?;
+        monitor.notify_all(thread.logical_thread_id())?;
     }
 
     Ok(None)
@@ -211,31 +211,33 @@ pub async fn wait_0<T: Thread + 'static>(
     if let Some(id) = monitor_id {
         let monitor = vm.monitor_registry().monitor(id);
         drop(vm);
+        // On JDK 25+ (JEP 491), an unpinned virtual thread unmounts instead of pinning the carrier.
+        let _ = thread.try_unmount_for_wait(monitor.clone(), millis).await?;
         let thread_clone = thread.clone();
         let is_interrupted = move || thread_clone.is_interrupted(false);
 
-        let thread_object = thread.java_object().await;
+        let logical_id = thread.logical_thread_id();
+        let carrier_object = thread.carrier_object().await;
+        let current_object = thread.java_object().await;
         let interrupted = if millis == 0 {
-            let _ = set_thread_status(&thread_object, ThreadState::WAITING);
-            let result = monitor
-                .wait_interruptibly(thread.id(), is_interrupted)
-                .await;
-            let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
+            let _ = set_thread_status(&carrier_object, ThreadState::WAITING);
+            let result = monitor.wait_interruptibly(logical_id, is_interrupted).await;
+            let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
             result?
         } else {
             let duration = Duration::from_millis(u64::try_from(millis)?);
-            let _ = set_thread_status(&thread_object, ThreadState::TIMED_WAITING);
+            let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
             let result = monitor
-                .wait_timeout_interruptibly(thread.id(), duration, is_interrupted)
+                .wait_timeout_interruptibly(logical_id, duration, is_interrupted)
                 .await;
-            let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
+            let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
             result?
         };
 
         if interrupted {
             // Clear the interrupt flag (consumed by InterruptedException)
             thread.is_interrupted(true);
-            clear_thread_interrupted_flag(&thread_object);
+            clear_thread_interrupted_flag(&current_object);
             return Err(InterruptedException("Thread interrupted while waiting".into()).into());
         }
     }
