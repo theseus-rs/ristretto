@@ -50,6 +50,9 @@ global = "ubuntu-latest"
 [dist.github-custom-runners.aarch64-apple-darwin]
 runner = "macos-26"
 
+[dist.github-custom-runners.x86_64-apple-darwin]
+runner = "macos-26-intel"
+
 [dist.github-custom-runners.aarch64-unknown-linux-gnu]
 runner = "ubuntu-26.04-arm"
 
