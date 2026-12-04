@@ -311,6 +311,13 @@ impl ShutdownSignal {
         }
     }
 
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "Unix SIGTERM listener mutably borrows the Signal stream"
+        )
+    )]
     async fn recv(&mut self) -> i32 {
         #[cfg(unix)]
         if let Some(sigterm) = &mut self.sigterm {
