@@ -685,6 +685,7 @@ pub struct Class {
     /// like `getDeclaredMethods()` to return methods in a consistent order.
     methods: IndexMap<String, Arc<Method>>,
     object: RwLock<Option<Value>>,
+    protection_domain: RwLock<Option<Value>>,
     /// The initialization state of the class
     /// [JVMS §5.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.5).
     initialization_state: RwLock<InitializationState>,
@@ -851,6 +852,7 @@ impl Class {
             object_fields,
             methods,
             object: RwLock::new(None),
+            protection_domain: RwLock::new(None),
             initialization_state: RwLock::new(InitializationState::NotInitialized),
             initialized: AtomicBool::new(false),
             initialization_notify: Notify::new(),
@@ -2344,6 +2346,33 @@ impl Class {
         }
     }
 
+    /// Get the `ProtectionDomain` associated with the class, if any.
+    ///
+    /// # Errors
+    ///
+    /// if the protection domain cannot be accessed due to a poisoned lock.
+    pub fn protection_domain(&self) -> Result<Option<Value>> {
+        let guard = self
+            .protection_domain
+            .read()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        Ok(guard.clone())
+    }
+
+    /// Set the `ProtectionDomain` associated with the class.
+    ///
+    /// # Errors
+    ///
+    /// if the protection domain cannot be set due to a poisoned lock.
+    pub fn set_protection_domain(&self, protection_domain: Option<Value>) -> Result<()> {
+        let mut guard = self
+            .protection_domain
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        *guard = protection_domain;
+        Ok(())
+    }
+
     /// Determine if this class is a subclass of the given class.
     ///
     /// # Errors
@@ -2419,6 +2448,10 @@ impl ristretto_gc::HeapOwner for Class {
         }
         *self
             .object
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .protection_domain
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }

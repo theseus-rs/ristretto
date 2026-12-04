@@ -31,7 +31,9 @@ use ristretto_vm::{
 };
 use std::env;
 use std::env::consts::{ARCH, OS};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::debug;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,9 +70,14 @@ async fn launch() -> Result<()> {
     let cli = Arguments::parse();
     logging::initialize()?;
     startup_trace!("[cli] initialization");
-    match common_main(cli).await {
+    let mut vm_holder = None;
+    match common_main(cli, &mut vm_holder).await {
         Ok(()) => {}
-        Err(Error::Exit(code)) => std::process::exit(code),
+        Err(Error::Exit(code)) => {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(code);
+        }
         Err(_) => std::process::exit(1),
     }
     startup_trace!("[cli] main executed");
@@ -94,9 +101,14 @@ async fn launch() -> Result<()> {
     startup_trace!("[cli] argument parse");
     logging::initialize()?;
     startup_trace!("[cli] logging initialize");
-    match common_main(cli).await {
+    let mut vm_holder = None;
+    match common_main(cli, &mut vm_holder).await {
         Ok(()) => {}
-        Err(Error::Exit(code)) => std::process::exit(code),
+        Err(Error::Exit(code)) => {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(code);
+        }
         Err(_) => std::process::exit(1),
     }
     startup_trace!("[cli] main executed");
@@ -119,7 +131,7 @@ fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {
     ClassPath::from(&entries)
 }
 
-async fn common_main(mut cli: Arguments) -> Result<()> {
+async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Result<()> {
     if cli.help {
         Arguments::command().print_help()?;
         return Ok(());
@@ -167,13 +179,12 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
 
     if let Some(properties) = &cli.properties {
         for property in properties {
-            let mut parts = property.splitn(2, '=');
-            let key = parts.next().ok_or(InternalError(
-                ["Invalid system property key: ", property].concat(),
-            ))?;
-            let value = parts.next().ok_or(InternalError(
-                ["Invalid system property value: ", property].concat(),
-            ))?;
+            let (key, value) = property.split_once('=').unwrap_or((property.as_str(), ""));
+            if key.is_empty() {
+                return Err(InternalError(
+                    ["Invalid system property key: ", property].concat(),
+                ));
+            }
             configuration_builder = configuration_builder.add_system_property(key, value);
         }
     }
@@ -207,27 +218,68 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
             return process_error(error);
         }
     };
+    *vm_holder = Some(vm.clone());
     startup_trace!("[cli] vm created");
 
     let parameters = cli.parameters.unwrap_or_default();
-    let execution = if let Some(source_file) = source_file {
-        vm.invoke_source(
-            std::path::Path::new(&source_file),
-            &parameters,
-            &source_arguments,
-        )
-        .await
-    } else {
-        vm.invoke_main(&parameters).await.map(|_| ())
+    execute_vm(&vm, source_file.as_deref(), &parameters, &source_arguments).await
+}
+
+async fn execute_vm(
+    vm: &VM,
+    source_file: Option<&str>,
+    parameters: &[String],
+    source_arguments: &[String],
+) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    let mut shutdown_signal = ShutdownSignal::new();
+
+    let execution_future = async {
+        if let Some(source_file) = source_file {
+            vm.invoke_source(
+                std::path::Path::new(source_file),
+                parameters,
+                source_arguments,
+            )
+            .await
+        } else {
+            vm.invoke_main(parameters).await.map(|_| ())
+        }
     };
+
+    #[cfg(not(target_family = "wasm"))]
+    let execution = tokio::select! {
+        execution = execution_future => execution,
+        signal_code = shutdown_signal.recv() => {
+            return run_signal_shutdown(vm, &mut shutdown_signal, signal_code).await;
+        }
+    };
+    #[cfg(target_family = "wasm")]
+    let execution = execution_future.await;
+
     let result = match execution {
         Ok(()) => Ok(()),
         Err(Error::Exit(code)) => Err(Error::Exit(code)),
         Err(error) => process_error(error),
     };
 
-    // Wait for all non-daemon threads to complete before exiting
-    // This matches JVM behavior where the VM waits for all non-daemon threads
+    // Wait for all non-daemon threads to complete before exiting.
+    // This matches JVM behavior where the VM waits for all non-daemon threads,
+    // while SIGINT/SIGTERM triggers registered Java shutdown hooks.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tokio::select! {
+            wait_result = vm.wait_for_non_daemon_threads() => {
+                if let Err(error) = wait_result {
+                    eprintln!("Error waiting for threads: {error}");
+                }
+            }
+            signal_code = shutdown_signal.recv() => {
+                return run_signal_shutdown(vm, &mut shutdown_signal, signal_code).await;
+            }
+        }
+    }
+    #[cfg(target_family = "wasm")]
     if let Err(error) = vm.wait_for_non_daemon_threads().await {
         eprintln!("Error waiting for threads: {error}");
     }
@@ -239,6 +291,62 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
     }
 
     result
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ShutdownSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        let sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        Self {
+            #[cfg(unix)]
+            sigterm,
+        }
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "Unix SIGTERM listener mutably borrows the Signal stream"
+        )
+    )]
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        if let Some(sigterm) = &mut self.sigterm {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => 130,
+                _ = sigterm.recv() => 143,
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            130
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            130
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn run_signal_shutdown(
+    vm: &VM,
+    shutdown_signal: &mut ShutdownSignal,
+    signal_code: i32,
+) -> Result<()> {
+    tokio::select! {
+        shutdown_result = vm.shutdown(signal_code) => shutdown_result,
+        second_code = shutdown_signal.recv() => Err(Error::Exit(second_code)),
+    }
 }
 
 fn process_error(error: Error) -> Result<()> {
@@ -327,7 +435,8 @@ mod tests {
     async fn test_common_main_no_parameters_error() -> Result<()> {
         let parameters: Vec<String> = Vec::new();
         let cli = Arguments::parse_from(parameters);
-        let result = common_main(cli).await;
+        let mut vm_holder = None;
+        let result = common_main(cli, &mut vm_holder).await;
         assert!(result.is_err());
         Ok(())
     }

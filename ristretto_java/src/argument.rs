@@ -199,15 +199,36 @@ pub struct Arguments {
 
 impl Arguments {
     pub fn parse() -> Self {
-        let args = Self::preprocess_args(env::args_os().collect());
-        Self::parse_from(args)
+        Self::try_parse_args(env::args_os()).unwrap_or_else(|error| error.exit())
     }
 
-    /// Preprocesses the command line arguments to replace short options with long options.
-    fn preprocess_args(mut arguments: Vec<OsString>) -> Vec<OsString> {
+    /// Parses command line arguments using Java launcher option normalization and trailing
+    /// program-argument semantics for main classes, `-jar`, and `-m`/`--module`.
+    pub fn try_parse_args<I, T>(arguments: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+        let (clap_args, trailing) = Self::preprocess_and_split_args(raw);
+        let mut cli = Self::try_parse_from(clap_args)?;
+        if let Some(trailing) = trailing
+            && !trailing.is_empty()
+        {
+            cli.parameters.get_or_insert_with(Vec::new).extend(trailing);
+        }
+        Ok(cli)
+    }
+
+    /// Preprocesses the command line arguments to replace short options with long options and
+    /// splits off trailing application arguments after `-jar` or `-m`/`--module`.
+    fn preprocess_and_split_args(
+        mut arguments: Vec<OsString>,
+    ) -> (Vec<OsString>, Option<Vec<String>>) {
         let command = Self::command();
         let mut option_value = false;
         let mut target_index = None;
+        let mut split_index = None;
         for (index, argument) in arguments.iter_mut().enumerate().skip(1) {
             if option_value {
                 option_value = false;
@@ -220,48 +241,72 @@ impl Arguments {
                 target_index = Some(index);
                 break;
             }
-            match argument.as_os_str() {
-                s if s == OsStr::new("-help") => *argument = OsString::from("-h"),
-                s if s == OsStr::new("-cp") => *argument = OsString::from("--cp"),
-                s if s == OsStr::new("-version") => *argument = OsString::from("--version"),
-                s if s == OsStr::new("-Xbatch") => *argument = OsString::from("--Xbatch"),
-                s if s == OsStr::new("-Xcomp") => *argument = OsString::from("--Xcomp"),
-                s if s == OsStr::new("-Xdebug") => *argument = OsString::from("--Xdebug"),
-                s if s == OsStr::new("-Xint") => *argument = OsString::from("--Xint"),
-                s if s == OsStr::new("-Xverify") || s == OsStr::new("-Xverify:remote") => {
-                    *argument = OsString::from("--Xverify=remote");
-                }
-                s if s == OsStr::new("-Xverify:all") => *argument = OsString::from("--Xverify=all"),
-                s if s == OsStr::new("-Xverify:none") => {
-                    *argument = OsString::from("--Xverify=none");
-                }
-                _ => {}
-            }
+            Self::normalize_option(argument);
             // Everything after the launch target belongs to the Java application.
-            if matches!(argument.to_str(), Some("--jar" | "-m" | "--module")) {
-                break;
+            if let Some(option) = argument.to_str() {
+                if matches!(option, "--jar" | "-m" | "--module") {
+                    split_index = Some(index + 2);
+                    break;
+                }
+                if option.starts_with("--jar=")
+                    || option.starts_with("--module=")
+                    || option.starts_with("-m=")
+                {
+                    split_index = Some(index + 1);
+                    break;
+                }
+                option_value = command.get_arguments().any(|arg| {
+                    let matches = if let Some(long) = option.strip_prefix("--") {
+                        arg.get_long() == Some(long)
+                            || arg
+                                .get_all_aliases()
+                                .is_some_and(|aliases| aliases.contains(&long))
+                    } else {
+                        arg.get_short()
+                            .is_some_and(|short| option == format!("-{short}"))
+                    };
+                    matches && arg.get_action().takes_values()
+                });
             }
-            let Some(option) = argument.to_str() else {
-                continue;
-            };
-            option_value = command.get_arguments().any(|arg| {
-                let matches = if let Some(long) = option.strip_prefix("--") {
-                    arg.get_long() == Some(long)
-                        || arg
-                            .get_all_aliases()
-                            .is_some_and(|aliases| aliases.contains(&long))
-                } else {
-                    arg.get_short()
-                        .is_some_and(|short| option == format!("-{short}"))
-                };
-                matches && arg.get_action().takes_values()
+        }
+        if let Some(index) = split_index {
+            let trailing = (index < arguments.len()).then(|| {
+                arguments
+                    .split_off(index)
+                    .into_iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect()
             });
+            return (arguments, trailing);
         }
         if let Some(index) = target_index {
             // Stop clap from consuming recognized options belonging to the program.
             arguments.insert(index, OsString::from("--"));
         }
-        arguments
+        (arguments, None)
+    }
+
+    fn normalize_option(argument: &mut OsString) {
+        match argument.as_os_str() {
+            s if s == OsStr::new("-help") => *argument = OsString::from("-h"),
+            s if s == OsStr::new("-cp") => *argument = OsString::from("--cp"),
+            s if s == OsStr::new("-classpath") => *argument = OsString::from("--classpath"),
+            s if s == OsStr::new("-class-path") => *argument = OsString::from("--class-path"),
+            s if s == OsStr::new("-jar") => *argument = OsString::from("--jar"),
+            s if s == OsStr::new("-version") => *argument = OsString::from("--version"),
+            s if s == OsStr::new("-Xbatch") => *argument = OsString::from("--Xbatch"),
+            s if s == OsStr::new("-Xcomp") => *argument = OsString::from("--Xcomp"),
+            s if s == OsStr::new("-Xdebug") => *argument = OsString::from("--Xdebug"),
+            s if s == OsStr::new("-Xint") => *argument = OsString::from("--Xint"),
+            s if s == OsStr::new("-Xverify") || s == OsStr::new("-Xverify:remote") => {
+                *argument = OsString::from("--Xverify=remote");
+            }
+            s if s == OsStr::new("-Xverify:all") => *argument = OsString::from("--Xverify=all"),
+            s if s == OsStr::new("-Xverify:none") => {
+                *argument = OsString::from("--Xverify=none");
+            }
+            _ => {}
+        }
     }
 }
 
@@ -326,7 +371,7 @@ mod tests {
         ]
         .map(OsString::from)
         .to_vec();
-        let cli = Arguments::try_parse_from(Arguments::preprocess_args(arguments))?;
+        let cli = Arguments::try_parse_args(arguments)?;
         assert_eq!(Some("Hello.java"), cli.mainclass.as_deref());
         assert_eq!(Some(source_version.as_str()), cli.source.as_deref());
         assert!(cli.x_options.interpreted);
@@ -337,6 +382,67 @@ mod tests {
                 "-cp".into(),
                 "a b".into()
             ]),
+            cli.parameters
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_short_jar_and_preserve_program_arguments() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Dfoo=bar",
+            "-Xint",
+            "-jar",
+            "app.jar",
+            "--port=8080",
+            "-version",
+            "-jar",
+            "ignored.jar",
+        ])?;
+        assert_eq!(Some(OsStr::new("app.jar")), cli.jar.as_deref());
+        assert!(cli.mainclass.is_none());
+        assert!(cli.x_options.interpreted);
+        assert_eq!(Some(vec!["foo=bar".to_owned()]), cli.properties);
+        assert_eq!(
+            Some(vec![
+                "--port=8080".to_owned(),
+                "-version".to_owned(),
+                "-jar".to_owned(),
+                "ignored.jar".to_owned(),
+            ]),
+            cli.parameters
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_module_and_preserve_program_arguments() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-classpath",
+            "libs",
+            "-m",
+            "my.mod/com.example.Main",
+            "--flag=1",
+            "-h",
+        ])?;
+        assert_eq!(Some(OsStr::new("libs")), cli.classpath.as_deref());
+        assert_eq!(Some("my.mod/com.example.Main"), cli.module.as_deref());
+        assert!(cli.mainclass.is_none());
+        assert_eq!(
+            Some(vec!["--flag=1".to_owned(), "-h".to_owned()]),
+            cli.parameters
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_equals_jar_and_preserve_program_arguments() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args(["java", "--jar=app.jar", "--flag", "value"])?;
+        assert_eq!(Some(OsStr::new("app.jar")), cli.jar.as_deref());
+        assert_eq!(
+            Some(vec!["--flag".to_owned(), "value".to_owned()]),
             cli.parameters
         );
         Ok(())

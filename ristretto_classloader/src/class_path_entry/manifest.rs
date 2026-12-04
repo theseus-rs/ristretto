@@ -39,6 +39,10 @@ pub const SEALED: &str = "Sealed";
 pub const MULTI_RELEASE: &str = "Multi-Release";
 /// The `Automatic-Module-Name` main attribute.
 pub const AUTOMATIC_MODULE_NAME: &str = "Automatic-Module-Name";
+/// The `Add-Exports` main attribute for executable JARs (JEP 261).
+pub const ADD_EXPORTS: &str = "Add-Exports";
+/// The `Add-Opens` main attribute for executable JARs (JEP 261).
+pub const ADD_OPENS: &str = "Add-Opens";
 // Well-known per-entry (section) attribute names
 /// The `Content-Type` per-entry attribute.
 pub const CONTENT_TYPE: &str = "Content-Type";

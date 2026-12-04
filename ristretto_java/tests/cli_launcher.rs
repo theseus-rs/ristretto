@@ -1,0 +1,242 @@
+#![cfg(not(target_family = "wasm"))]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "integration tests assert CLI behavior in Result-returning tests"
+)]
+
+use ristretto_classloader::{JAVA_25_VERSION, runtime};
+use std::error::Error;
+use std::fs;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn command(executable: &Path, directory: &Path, version: &str) -> Command {
+    let mut command = Command::new(executable);
+    command.current_dir(directory).env("JAVA_VERSION", version);
+    for variable in [
+        "JAVA_HOME",
+        "CLASSPATH",
+        "RISTRETTO_LOG",
+        "JDK_JAVA_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
+#[tokio::test]
+async fn jar_option_forwards_dashed_arguments_and_bare_system_properties() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let source = r#"
+public class App {
+    public static void main(String[] args) {
+        System.out.println("bare=" + System.getProperty("test.bare", "MISSING"));
+        System.out.println("valued=" + System.getProperty("test.valued", "MISSING"));
+        System.out.println("argc=" + args.length);
+        for (int i = 0; i < args.length; i++) {
+            System.out.println("arg[" + i + "]=" + args[i]);
+        }
+    }
+}
+"#;
+    fs::write(directory.path().join("App.java"), source)?;
+    let (java_home, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+
+    let javac = Command::new(java_home.join("bin/javac"))
+        .current_dir(directory.path())
+        .arg("App.java")
+        .output()?;
+    assert!(
+        javac.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let jar = Command::new(java_home.join("bin/jar"))
+        .current_dir(directory.path())
+        .args(["cfe", "app.jar", "App", "App.class"])
+        .output()?;
+    assert!(
+        jar.status.success(),
+        "jar failed: {}",
+        String::from_utf8_lossy(&jar.stderr)
+    );
+
+    let expected = "bare=\nvalued=ok\nargc=3\narg[0]=--httpPort=8080\narg[1]=-v\narg[2]=--flag\n";
+    for executable in [
+        java_home.join("bin/java"),
+        env!("CARGO_BIN_EXE_java").into(),
+    ] {
+        let output = command(&executable, directory.path(), JAVA_25_VERSION)
+            .args([
+                "-Dtest.bare",
+                "-Dtest.valued=ok",
+                "-jar",
+                "app.jar",
+                "--httpPort=8080",
+                "-v",
+                "--flag",
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            executable.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(actual, expected, "{}", executable.display());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_invokes_java_shutdown_hooks() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let source = r#"
+public class HookApp {
+    public static void main(String[] args) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("HOOK_RAN");
+            System.out.flush();
+        }));
+        Thread worker = new Thread(() -> {
+            System.out.println("READY");
+            System.out.flush();
+            try {
+                Thread.sleep(60_000);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        worker.setDaemon(false);
+        worker.start();
+    }
+}
+"#;
+    fs::write(directory.path().join("HookApp.java"), source)?;
+    let (java_home, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+
+    let javac = Command::new(java_home.join("bin/javac"))
+        .current_dir(directory.path())
+        .arg("HookApp.java")
+        .output()?;
+    assert!(
+        javac.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let mut child = command(
+        Path::new(env!("CARGO_BIN_EXE_java")),
+        directory.path(),
+        JAVA_25_VERSION,
+    )
+    .args(["-cp", ".", "HookApp"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+
+    let pid = child.id();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or("child stdout pipe not captured")?;
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line)?;
+    assert_eq!(first_line.trim(), "READY");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()?;
+    assert!(kill_status.success(), "failed to send SIGTERM");
+
+    let mut rest = String::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        rest.push_str(&line);
+        line.clear();
+    }
+    let status = child.wait()?;
+    assert!(
+        rest.contains("HOOK_RAN"),
+        "expected shutdown hook output, got: {rest:?} (status={status:?})"
+    );
+    assert_eq!(status.code(), Some(143));
+    Ok(())
+}
+
+#[tokio::test]
+async fn jar_manifest_add_opens_and_add_exports_apply_to_unnamed_module() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let source = r#"
+import java.lang.reflect.Field;
+import java.util.Collections;
+
+public class ManifestOpensApp {
+    public static void main(String[] args) throws Exception {
+        Module base = Object.class.getModule();
+        Module unnamed = ManifestOpensApp.class.getModule();
+        System.out.println("util_open=" + base.isOpen("java.util", unnamed));
+        System.out.println("internal_exported=" + base.isExported("jdk.internal.misc", unnamed));
+
+        Class<?> unmod = Collections.unmodifiableList(Collections.emptyList()).getClass().getSuperclass();
+        Field f = unmod.getDeclaredField("serialVersionUID");
+        f.setAccessible(true);
+        System.out.println("field_accessible=" + (f.getLong(null) != 0));
+    }
+}
+"#;
+    fs::write(directory.path().join("ManifestOpensApp.java"), source)?;
+    let manifest = "Manifest-Version: 1.0\nMain-Class: ManifestOpensApp\nAdd-Opens: java.base/java.util\nAdd-Exports: java.base/jdk.internal.misc\n";
+    fs::write(directory.path().join("MANIFEST.MF"), manifest)?;
+    let (java_home, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+
+    let javac = Command::new(java_home.join("bin/javac"))
+        .current_dir(directory.path())
+        .arg("ManifestOpensApp.java")
+        .output()?;
+    assert!(
+        javac.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let jar = Command::new(java_home.join("bin/jar"))
+        .current_dir(directory.path())
+        .args(["cfm", "opens.jar", "MANIFEST.MF", "ManifestOpensApp.class"])
+        .output()?;
+    assert!(
+        jar.status.success(),
+        "jar failed: {}",
+        String::from_utf8_lossy(&jar.stderr)
+    );
+
+    let expected = "util_open=true\ninternal_exported=true\nfield_accessible=true\n";
+    for executable in [
+        java_home.join("bin/java"),
+        env!("CARGO_BIN_EXE_java").into(),
+    ] {
+        let output = command(&executable, directory.path(), JAVA_25_VERSION)
+            .args(["-jar", "opens.jar"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            executable.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(actual, expected, "{}", executable.display());
+    }
+    Ok(())
+}

@@ -92,15 +92,126 @@ pub fn get_adler<T: Thread + 'static>(
     Ok(Some(Value::Int(1)))
 }
 
+fn read_input_array(
+    input_ref: Option<ristretto_classloader::GcObject>,
+    input_off: usize,
+    input_len: usize,
+) -> Result<Vec<u8>> {
+    let Some(input_ref) = input_ref else {
+        return Err(ristretto_types::JavaError::NullPointerException(Some(
+            "input array is null".to_string(),
+        ))
+        .into());
+    };
+    if input_len == 0 {
+        return Ok(Vec::new());
+    }
+    let guard = input_ref.as_reference()?;
+    let bytes = guard.as_byte_vec_ref()?;
+    let input_end = checked_array_end(input_off, input_len, bytes.len())?;
+    Ok(
+        bounds::range(bytes, input_off..input_end, "Inflater input")?
+            .iter()
+            .map(|b| {
+                #[expect(clippy::cast_sign_loss)]
+                let v = *b as u8;
+                v
+            })
+            .collect(),
+    )
+}
+
+fn inflate_core<T: Thread + 'static>(
+    thread: &Arc<T>,
+    handle: i64,
+    input_bytes: &[u8],
+    output_len: usize,
+) -> Result<(Vec<u8>, usize, i64)> {
+    let state = get_inflater_state(thread)?;
+    let mut guard = state.handles.write();
+    let Some(context) = guard.get_mut(&handle) else {
+        return Err(ristretto_types::JavaError::RuntimeException(
+            "Inflater has been closed".to_string(),
+        )
+        .into());
+    };
+
+    let mut output_buffer = vec![0u8; output_len];
+    let before_in = context.decompress.total_in();
+    let before_out = context.decompress.total_out();
+    let result =
+        context
+            .decompress
+            .decompress(input_bytes, &mut output_buffer, FlushDecompress::None);
+
+    let (status, need_dict) = match result {
+        Ok(status) => (Some(status), false),
+        Err(error) => {
+            if error.needs_dictionary().is_some() {
+                context.needs_dict = true;
+                (None, true)
+            } else {
+                return Err(ristretto_types::Error::InternalError(format!(
+                    "Decompression error: {error}"
+                )));
+            }
+        }
+    };
+
+    #[expect(clippy::cast_possible_wrap)]
+    let bytes_read = (context.decompress.total_in() - before_in) as i64;
+    #[expect(clippy::cast_possible_wrap)]
+    let bytes_written = (context.decompress.total_out() - before_out) as i64;
+    let finished = matches!(status, Some(flate2::Status::StreamEnd));
+
+    let mut packed: i64 = (bytes_read & 0x7fff_ffff) | ((bytes_written & 0x7fff_ffff) << 31);
+    if finished {
+        packed |= 1i64 << 62;
+    }
+    if need_dict {
+        packed |= 1i64 << 63;
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let written = bytes_written as usize;
+    Ok((output_buffer, written, packed))
+}
+
 #[intrinsic_method(
     "java/util/zip/Inflater.inflateBufferBuffer(JJIJI)J",
     GreaterThan(JAVA_8)
 )]
 pub fn inflate_buffer_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let output_len = parameters.pop_int()?;
+    let output_addr = parameters.pop_long()?;
+    let input_len = parameters.pop_int()?;
+    let input_addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+
+    #[expect(clippy::cast_sign_loss)]
+    let output_len = if output_len > 0 {
+        output_len as usize
+    } else {
+        0
+    };
+    #[expect(clippy::cast_sign_loss)]
+    let input_len = if input_len > 0 { input_len as usize } else { 0 };
+
+    let vm = thread.vm()?;
+    let input_bytes = if input_len == 0 {
+        Vec::new()
+    } else {
+        vm.native_memory().read_bytes(input_addr, input_len)
+    };
+    let (output_buffer, bytes_written, packed) =
+        inflate_core(&thread, handle, &input_bytes, output_len)?;
+    if bytes_written > 0 {
+        let slice = bounds::range_to(&output_buffer, ..bytes_written, "Inflater direct output")?;
+        vm.native_memory().write_bytes(output_addr, slice);
+    }
+    Ok(Some(Value::Long(packed)))
 }
 
 #[intrinsic_method(
@@ -108,10 +219,51 @@ pub fn inflate_buffer_buffer<T: Thread + 'static>(
     GreaterThan(JAVA_8)
 )]
 pub fn inflate_buffer_bytes<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let output_len = parameters.pop_int()?;
+    let output_off = parameters.pop_int()?;
+    let output_ref = parameters.pop_reference()?;
+    let input_len = parameters.pop_int()?;
+    let input_addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+
+    #[expect(clippy::cast_sign_loss)]
+    let output_len = if output_len > 0 {
+        output_len as usize
+    } else {
+        0
+    };
+    #[expect(clippy::cast_sign_loss)]
+    let output_off = if output_off > 0 {
+        output_off as usize
+    } else {
+        0
+    };
+    #[expect(clippy::cast_sign_loss)]
+    let input_len = if input_len > 0 { input_len as usize } else { 0 };
+
+    let vm = thread.vm()?;
+    let input_bytes = if input_len == 0 {
+        Vec::new()
+    } else {
+        vm.native_memory().read_bytes(input_addr, input_len)
+    };
+    let (output_buffer, bytes_written, packed) =
+        inflate_core(&thread, handle, &input_bytes, output_len)?;
+    if bytes_written > 0 {
+        let Some(output_ref) = output_ref else {
+            return Err(ristretto_types::JavaError::NullPointerException(Some(
+                "output array is null".to_string(),
+            ))
+            .into());
+        };
+        let mut guard = output_ref.as_reference_mut()?;
+        let output_bytes = guard.as_byte_vec_mut()?;
+        copy_output_bytes(output_bytes, output_off, &output_buffer, bytes_written)?;
+    }
+    Ok(Some(Value::Long(packed)))
 }
 
 #[intrinsic_method(
@@ -119,10 +271,36 @@ pub fn inflate_buffer_bytes<T: Thread + 'static>(
     GreaterThan(JAVA_8)
 )]
 pub fn inflate_bytes_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let output_len = parameters.pop_int()?;
+    let output_addr = parameters.pop_long()?;
+    let input_len = parameters.pop_int()?;
+    let input_off = parameters.pop_int()?;
+    let input_ref = parameters.pop_reference()?;
+    let handle = parameters.pop_long()?;
+
+    #[expect(clippy::cast_sign_loss)]
+    let output_len = if output_len > 0 {
+        output_len as usize
+    } else {
+        0
+    };
+    #[expect(clippy::cast_sign_loss)]
+    let input_len = if input_len > 0 { input_len as usize } else { 0 };
+    #[expect(clippy::cast_sign_loss)]
+    let input_off = if input_off > 0 { input_off as usize } else { 0 };
+
+    let input_bytes = read_input_array(input_ref, input_off, input_len)?;
+    let (output_buffer, bytes_written, packed) =
+        inflate_core(&thread, handle, &input_bytes, output_len)?;
+    if bytes_written > 0 {
+        let vm = thread.vm()?;
+        let slice = bounds::range_to(&output_buffer, ..bytes_written, "Inflater direct output")?;
+        vm.native_memory().write_bytes(output_addr, slice);
+    }
+    Ok(Some(Value::Long(packed)))
 }
 
 #[intrinsic_method("java/util/zip/Inflater.inflateBytes(J[BII)I", LessThanOrEqual(JAVA_8))]
@@ -238,7 +416,6 @@ pub fn inflate_bytes<T: Thread + 'static>(
     "java/util/zip/Inflater.inflateBytesBytes(J[BII[BII)J",
     GreaterThan(JAVA_8)
 )]
-#[expect(clippy::too_many_lines)]
 pub fn inflate_bytes_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -251,7 +428,6 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
     let input_ref = parameters.pop_reference()?;
     let handle = parameters.pop_long()?;
 
-    // Convert with proper bounds checking
     #[expect(clippy::cast_sign_loss)]
     let output_len = if output_len_i32 >= 0 {
         output_len_i32 as usize
@@ -277,75 +453,10 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
         0
     };
 
-    // Get input bytes; convert from i8 to u8
-    let input_bytes: Vec<u8> = {
-        let Some(input_ref) = input_ref else {
-            return Err(ristretto_types::JavaError::NullPointerException(Some(
-                "input array is null".to_string(),
-            ))
-            .into());
-        };
-        let guard = input_ref.as_reference()?;
-        let bytes = guard.as_byte_vec_ref()?;
-        // If input_len is 0, return empty vec (no data to process)
-        if input_len == 0 {
-            Vec::new()
-        } else {
-            let input_end = checked_array_end(input_off, input_len, bytes.len())?;
-            bounds::range(bytes, input_off..input_end, "Inflater input")?
-                .iter()
-                .map(|b| {
-                    #[expect(clippy::cast_sign_loss)]
-                    let v = *b as u8;
-                    v
-                })
-                .collect()
-        }
-    };
+    let input_bytes = read_input_array(input_ref, input_off, input_len)?;
+    let (output_buffer, bytes_written, packed) =
+        inflate_core(&thread, handle, &input_bytes, output_len)?;
 
-    // Get the inflater
-    let state = get_inflater_state(&thread)?;
-    let mut guard = state.handles.write();
-    let Some(context) = guard.get_mut(&handle) else {
-        return Err(ristretto_types::JavaError::RuntimeException(
-            "Inflater has been closed".to_string(),
-        )
-        .into());
-    };
-
-    // Decompress
-    let mut output_buffer = vec![0u8; output_len];
-    let before_in = context.decompress.total_in();
-    let before_out = context.decompress.total_out();
-    let result =
-        context
-            .decompress
-            .decompress(&input_bytes, &mut output_buffer, FlushDecompress::None);
-
-    let (status, need_dict) = match result {
-        Ok(status) => (Some(status), false),
-        Err(error) => {
-            // Check if this is a "needs dictionary" error
-            if error.needs_dictionary().is_some() {
-                context.needs_dict = true;
-                (None, true)
-            } else {
-                return Err(ristretto_types::Error::InternalError(format!(
-                    "Decompression error: {error}"
-                )));
-            }
-        }
-    };
-
-    #[expect(clippy::cast_possible_wrap)]
-    let bytes_read = (context.decompress.total_in() - before_in) as i64;
-    #[expect(clippy::cast_possible_wrap)]
-    let bytes_written = (context.decompress.total_out() - before_out) as i64;
-
-    // Check if finished (stream end)
-    let finished = matches!(status, Some(flate2::Status::StreamEnd));
-
-    // Copy output to array
     if bytes_written > 0 {
         let Some(output_ref) = output_ref else {
             return Err(ristretto_types::JavaError::NullPointerException(Some(
@@ -355,24 +466,10 @@ pub fn inflate_bytes_bytes<T: Thread + 'static>(
         };
         let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bytes_written = bytes_written as usize;
         copy_output_bytes(output_bytes, output_off, &output_buffer, bytes_written)?;
     }
 
-    // Return packed value according to JDK spec:
-    // bits 0-30: bytes read (31 bits)
-    // bits 31-61: bytes written (31 bits)
-    // bit 62: finished flag
-    // bit 63: needDict flag
-    let mut result: i64 = (bytes_read & 0x7fff_ffff) | ((bytes_written & 0x7fff_ffff) << 31);
-    if finished {
-        result |= 1i64 << 62;
-    }
-    if need_dict {
-        result |= 1i64 << 63;
-    }
-    Ok(Some(Value::Long(result)))
+    Ok(Some(Value::Long(packed)))
 }
 
 #[intrinsic_method("java/util/zip/Inflater.init(Z)J", Any)]
@@ -494,10 +591,31 @@ pub fn set_dictionary<T: Thread + 'static>(
     GreaterThan(JAVA_8)
 )]
 pub fn set_dictionary_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // Dictionary support is complex; for now just ignore it
+    let len = parameters.pop_int()?;
+    let addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+
+    if len <= 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let len = usize::try_from(len)?;
+    let dict_bytes = vm.native_memory().read_bytes(addr, len);
+
+    let state = get_inflater_state(&thread)?;
+    let mut guard = state.handles.write();
+    let Some(context) = guard.get_mut(&handle) else {
+        return Err(ristretto_types::JavaError::RuntimeException(
+            "Inflater has been closed".to_string(),
+        )
+        .into());
+    };
+
+    let _ = context.decompress.set_dictionary(&dict_bytes);
+    context.needs_dict = false;
     Ok(None)
 }
 
@@ -536,30 +654,179 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_inflate_buffer_buffer() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            inflate_buffer_buffer(thread, Parameters::default()).expect("inflate_buffer_buffer");
-        // Returns 0 (no progress) since direct buffer operations not implemented
-        assert_eq!(Some(Value::Long(0)), result);
+    async fn test_inflate_buffer_buffer() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut init_params = Parameters::default();
+        init_params.push_int(1); // nowrap = true
+        let handle = init(thread.clone(), init_params)?
+            .expect("handle")
+            .as_i64()?;
+
+        let expected = b"Direct buffer inflate test!";
+        let mut compress = Compress::new(Compression::default(), false);
+        let mut compressed = vec![0u8; 256];
+        let status = compress
+            .compress(expected, &mut compressed, FlushCompress::Finish)
+            .expect("compress");
+        assert!(matches!(status, Status::StreamEnd));
+        #[expect(clippy::cast_possible_truncation)]
+        let compressed_len = compress.total_out() as usize;
+
+        let in_addr = vm
+            .native_memory()
+            .allocate(compressed_len)
+            .expect("allocate in_addr");
+        vm.native_memory().write_bytes(
+            in_addr,
+            compressed.get(..compressed_len).expect("compressed slice"),
+        );
+        let out_addr = vm
+            .native_memory()
+            .allocate(expected.len())
+            .expect("allocate out_addr");
+
+        let mut parameters = Parameters::default();
+        parameters.push_long(handle);
+        parameters.push_long(in_addr);
+        parameters.push_int(i32::try_from(compressed_len)?);
+        parameters.push_long(out_addr);
+        parameters.push_int(i32::try_from(expected.len())?);
+
+        let packed = inflate_buffer_buffer(thread.clone(), parameters)?
+            .expect("packed")
+            .as_i64()?;
+        let written = usize::try_from((packed >> 31) & 0x7fff_ffff)?;
+        assert_eq!(written, expected.len());
+        assert_ne!(packed & (1i64 << 62), 0);
+        assert_eq!(vm.native_memory().read_bytes(out_addr, written), expected);
+
+        vm.native_memory().free(in_addr);
+        vm.native_memory().free(out_addr);
+        let mut end_params = Parameters::default();
+        end_params.push_long(handle);
+        end(thread, end_params)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_inflate_buffer_bytes() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            inflate_buffer_bytes(thread, Parameters::default()).expect("inflate_buffer_bytes");
-        // Returns 0 (no progress) since direct buffer operations not implemented
-        assert_eq!(Some(Value::Long(0)), result);
+    async fn test_inflate_buffer_bytes() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut init_params = Parameters::default();
+        init_params.push_int(1); // nowrap = true
+        let handle = init(thread.clone(), init_params)?
+            .expect("handle")
+            .as_i64()?;
+
+        let expected = b"Buffer to bytes inflate!";
+        let mut compress = Compress::new(Compression::default(), false);
+        let mut compressed = vec![0u8; 256];
+        let status = compress
+            .compress(expected, &mut compressed, FlushCompress::Finish)
+            .expect("compress");
+        assert!(matches!(status, Status::StreamEnd));
+        #[expect(clippy::cast_possible_truncation)]
+        let compressed_len = compress.total_out() as usize;
+
+        let in_addr = vm
+            .native_memory()
+            .allocate(compressed_len)
+            .expect("allocate in_addr");
+        vm.native_memory().write_bytes(
+            in_addr,
+            compressed.get(..compressed_len).expect("compressed slice"),
+        );
+        let out_arr = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8; 64]));
+        let Value::Object(out_ref) = out_arr.clone() else {
+            return Err(ristretto_types::Error::InternalError(
+                "expected byte array object".to_string(),
+            ));
+        };
+
+        let mut parameters = Parameters::default();
+        parameters.push_long(handle);
+        parameters.push_long(in_addr);
+        parameters.push_int(i32::try_from(compressed_len)?);
+        parameters.push_reference(out_ref);
+        parameters.push_int(0);
+        parameters.push_int(64);
+
+        let packed = inflate_buffer_bytes(thread.clone(), parameters)?
+            .expect("packed")
+            .as_i64()?;
+        let written = usize::try_from((packed >> 31) & 0x7fff_ffff)?;
+        assert_eq!(written, expected.len());
+        let actual: Vec<u8> = out_arr
+            .as_byte_vec_ref()?
+            .get(..written)
+            .expect("written slice")
+            .iter()
+            .map(|b| b.cast_unsigned())
+            .collect();
+        assert_eq!(actual, expected);
+
+        vm.native_memory().free(in_addr);
+        let mut end_params = Parameters::default();
+        end_params.push_long(handle);
+        end(thread, end_params)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_inflate_bytes_buffer() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            inflate_bytes_buffer(thread, Parameters::default()).expect("inflate_bytes_buffer");
-        // Returns 0 (no progress) since direct buffer operations not implemented
-        assert_eq!(Some(Value::Long(0)), result);
+    async fn test_inflate_bytes_buffer() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut init_params = Parameters::default();
+        init_params.push_int(1); // nowrap = true
+        let handle = init(thread.clone(), init_params)?
+            .expect("handle")
+            .as_i64()?;
+
+        let expected = b"Bytes to buffer inflate!";
+        let mut compress = Compress::new(Compression::default(), false);
+        let mut compressed = vec![0u8; 256];
+        let status = compress
+            .compress(expected, &mut compressed, FlushCompress::Finish)
+            .expect("compress");
+        assert!(matches!(status, Status::StreamEnd));
+        #[expect(clippy::cast_possible_truncation)]
+        let compressed_len = compress.total_out() as usize;
+
+        let in_vec: Vec<i8> = compressed
+            .get(..compressed_len)
+            .expect("compressed slice")
+            .iter()
+            .map(|b| b.cast_signed())
+            .collect();
+        let in_arr = Value::new_object(vm.garbage_collector(), Reference::from(in_vec));
+        let Value::Object(in_ref) = in_arr else {
+            return Err(ristretto_types::Error::InternalError(
+                "expected byte array object".to_string(),
+            ));
+        };
+        let out_addr = vm
+            .native_memory()
+            .allocate(expected.len())
+            .expect("allocate out_addr");
+
+        let mut parameters = Parameters::default();
+        parameters.push_long(handle);
+        parameters.push_reference(in_ref);
+        parameters.push_int(0);
+        parameters.push_int(i32::try_from(compressed_len)?);
+        parameters.push_long(out_addr);
+        parameters.push_int(i32::try_from(expected.len())?);
+
+        let packed = inflate_bytes_buffer(thread.clone(), parameters)?
+            .expect("packed")
+            .as_i64()?;
+        let written = usize::try_from((packed >> 31) & 0x7fff_ffff)?;
+        assert_eq!(written, expected.len());
+        assert_eq!(vm.native_memory().read_bytes(out_addr, written), expected);
+
+        vm.native_memory().free(out_addr);
+        let mut end_params = Parameters::default();
+        end_params.push_long(handle);
+        end(thread, end_params)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -713,8 +980,22 @@ mod tests {
     #[tokio::test]
     async fn test_set_dictionary_buffer() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = set_dictionary_buffer(thread, Parameters::default())?;
+        let mut init_params = Parameters::default();
+        init_params.push_int(0);
+        let handle = init(thread.clone(), init_params)?
+            .expect("handle")
+            .as_i64()?;
+
+        let mut parameters = Parameters::default();
+        parameters.push_long(handle);
+        parameters.push_long(0);
+        parameters.push_int(0);
+        let result = set_dictionary_buffer(thread.clone(), parameters)?;
         assert!(result.is_none());
+
+        let mut end_params = Parameters::default();
+        end_params.push_long(handle);
+        end(thread, end_params)?;
         Ok(())
     }
 }

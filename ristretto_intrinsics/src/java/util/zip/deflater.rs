@@ -7,7 +7,7 @@ use ristretto_classloader::Value;
 use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, VM};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -252,130 +252,14 @@ pub fn deflate_bytes<T: Thread + 'static>(
     Ok(Some(Value::Int(bytes_written as i32)))
 }
 
-#[intrinsic_method(
-    "java/util/zip/Deflater.deflateBufferBuffer(JJIJIII)J",
-    GreaterThan(JAVA_8)
-)]
-pub fn deflate_buffer_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let _flush_mode = parameters.pop_int()?;
-    let _params = parameters.pop_int()?;
-    let _out_len = parameters.pop_int()?;
-    let _out_addr = parameters.pop_long()?;
-    let _in_len = parameters.pop_int()?;
-    let _in_addr = parameters.pop_long()?;
-    let _handle = parameters.pop_long()?;
-
-    Ok(Some(Value::Long(0)))
-}
-
-#[intrinsic_method(
-    "java/util/zip/Deflater.deflateBufferBytes(JJI[BIIII)J",
-    GreaterThan(JAVA_8)
-)]
-pub fn deflate_buffer_bytes<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let _flush_mode = parameters.pop_int()?;
-    let _params = parameters.pop_int()?;
-    let _out_len = parameters.pop_int()?;
-    let _out_off = parameters.pop_int()?;
-    let _output_ref = parameters.pop_reference()?;
-    let _in_len = parameters.pop_int()?;
-    let _in_addr = parameters.pop_long()?;
-    let _handle = parameters.pop_long()?;
-
-    Ok(Some(Value::Long(0)))
-}
-
-#[intrinsic_method(
-    "java/util/zip/Deflater.deflateBytesBuffer(J[BIIJIII)J",
-    GreaterThan(JAVA_8)
-)]
-pub fn deflate_bytes_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let _flush_mode = parameters.pop_int()?;
-    let _params = parameters.pop_int()?;
-    let _out_len = parameters.pop_int()?;
-    let _out_addr = parameters.pop_long()?;
-    let _in_len = parameters.pop_int()?;
-    let _in_off = parameters.pop_int()?;
-    let _input_ref = parameters.pop_reference()?;
-    let _handle = parameters.pop_long()?;
-
-    Ok(Some(Value::Long(0)))
-}
-
-#[intrinsic_method(
-    "java/util/zip/Deflater.deflateBytesBytes(J[BII[BIIII)J",
-    GreaterThan(JAVA_8)
-)]
 #[expect(clippy::match_same_arms)]
-#[expect(clippy::too_many_lines)]
-pub fn deflate_bytes_bytes<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let _params = parameters.pop_int()?;
-    let flush_mode = parameters.pop_int()?;
-    let out_len = parameters.pop_int()?;
-    let out_off = parameters.pop_int()?;
-    let output_ref = parameters.pop_reference()?;
-    let in_len = parameters.pop_int()?;
-    let in_off = parameters.pop_int()?;
-    let input_ref = parameters.pop_reference()?;
-    let handle = parameters.pop_long()?;
-
-    let Some(input_ref) = input_ref else {
-        return Err(ristretto_types::JavaError::NullPointerException(Some(
-            "input array is null".to_string(),
-        ))
-        .into());
-    };
-    let Some(output_ref) = output_ref else {
-        return Err(ristretto_types::JavaError::NullPointerException(Some(
-            "output array is null".to_string(),
-        ))
-        .into());
-    };
-
-    if out_len <= 0 {
-        return Ok(Some(Value::Long(0)));
-    }
-
-    #[expect(clippy::cast_sign_loss)]
-    let in_off = in_off as usize;
-    #[expect(clippy::cast_sign_loss)]
-    let in_len = in_len as usize;
-    #[expect(clippy::cast_sign_loss)]
-    let out_off = out_off as usize;
-    #[expect(clippy::cast_sign_loss)]
-    let out_len = out_len as usize;
-
-    // Get input bytes
-    let input_bytes: Vec<u8> = {
-        let guard = input_ref.as_reference()?;
-        let bytes = guard.as_byte_vec_ref()?;
-        if in_len == 0 {
-            Vec::new()
-        } else {
-            let input_end = checked_array_end(in_off, in_len, bytes.len())?;
-            bounds::range(bytes, in_off..input_end, "Deflater input")?
-                .iter()
-                .map(|b| {
-                    #[expect(clippy::cast_sign_loss)]
-                    let v = *b as u8;
-                    v
-                })
-                .collect()
-        }
-    };
-
+fn deflate_core(
+    handle: i64,
+    input_bytes: &[u8],
+    out_len: usize,
+    flush_mode: i32,
+    params: i32,
+) -> Result<(Vec<u8>, usize, i64)> {
     let deflaters = get_or_init_deflaters();
     let mut guard = deflaters.write();
     let Some(map) = guard.as_mut() else {
@@ -389,6 +273,21 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
         )
         .into());
     };
+
+    if params & 1 != 0 {
+        let level = params >> 3;
+        let strategy = (params >> 1) & 3;
+        context
+            .compress
+            .set_level(level_to_compression(level))
+            .map_err(|error| {
+                ristretto_types::Error::InternalError(format!(
+                    "Failed to update compression level: {error}"
+                ))
+            })?;
+        context.level = level;
+        context.strategy = strategy;
+    }
 
     let flush = match flush_mode {
         0 => FlushCompress::None,
@@ -404,15 +303,10 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
 
     let status = context
         .compress
-        .compress(&input_bytes, &mut output_buffer, flush);
-    let status = match status {
-        Ok(s) => s,
-        Err(error) => {
-            return Err(ristretto_types::Error::InternalError(format!(
-                "Compression error: {error}"
-            )));
-        }
-    };
+        .compress(input_bytes, &mut output_buffer, flush)
+        .map_err(|error| {
+            ristretto_types::Error::InternalError(format!("Compression error: {error}"))
+        })?;
 
     #[expect(clippy::cast_possible_wrap)]
     let bytes_read = (context.compress.total_in() - before_in) as i64;
@@ -421,17 +315,13 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
     #[expect(clippy::cast_sign_loss)]
     {
         context.input_consumed += bytes_read as u64;
-    }
-    #[expect(clippy::cast_sign_loss)]
-    {
         context.output_produced += bytes_written as u64;
     }
 
-    // Update Adler32 checksum with the input data that was consumed
     if bytes_read > 0 {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let consumed_len = bytes_read as usize;
-        let consumed_input = bounds::range_to(&input_bytes, ..consumed_len, "Deflater consumed")?;
+        let consumed_input = bounds::range_to(input_bytes, ..consumed_len, "Deflater consumed")?;
         context.adler32 = update_adler32(context.adler32, consumed_input);
     }
 
@@ -440,21 +330,225 @@ pub fn deflate_bytes_bytes<T: Thread + 'static>(
         context.finished = true;
     }
 
-    // Copy output to array
-    if bytes_written > 0 {
-        let mut guard = output_ref.as_reference_mut()?;
-        let output_bytes = guard.as_byte_vec_mut()?;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bytes_written = bytes_written as usize;
-        copy_output_bytes(output_bytes, out_off, &output_buffer, bytes_written)?;
-    }
-
-    // Return packed value
     let mut result: i64 = (bytes_read & 0x7fff_ffff) | ((bytes_written & 0x7fff_ffff) << 31);
     if finished {
         result |= 1i64 << 62;
     }
-    Ok(Some(Value::Long(result)))
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let written = bytes_written as usize;
+    Ok((output_buffer, written, result))
+}
+
+fn read_input_array(
+    input_ref: Option<ristretto_classloader::GcObject>,
+    in_off: usize,
+    in_len: usize,
+) -> Result<Vec<u8>> {
+    let Some(input_ref) = input_ref else {
+        return Err(ristretto_types::JavaError::NullPointerException(Some(
+            "input array is null".to_string(),
+        ))
+        .into());
+    };
+    if in_len == 0 {
+        return Ok(Vec::new());
+    }
+    let guard = input_ref.as_reference()?;
+    let bytes = guard.as_byte_vec_ref()?;
+    let input_end = checked_array_end(in_off, in_len, bytes.len())?;
+    Ok(bounds::range(bytes, in_off..input_end, "Deflater input")?
+        .iter()
+        .map(|b| {
+            #[expect(clippy::cast_sign_loss)]
+            let v = *b as u8;
+            v
+        })
+        .collect())
+}
+
+#[intrinsic_method(
+    "java/util/zip/Deflater.deflateBufferBuffer(JJIJIII)J",
+    GreaterThan(JAVA_8)
+)]
+pub fn deflate_buffer_buffer<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let params = parameters.pop_int()?;
+    let flush_mode = parameters.pop_int()?;
+    let out_len = parameters.pop_int()?;
+    let out_addr = parameters.pop_long()?;
+    let in_len = parameters.pop_int()?;
+    let in_addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+
+    if out_len <= 0 {
+        return Ok(Some(Value::Long(0)));
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let in_len = if in_len > 0 { in_len as usize } else { 0 };
+    #[expect(clippy::cast_sign_loss)]
+    let out_len = out_len as usize;
+
+    let vm = thread.vm()?;
+    let input_bytes = if in_len == 0 {
+        Vec::new()
+    } else {
+        vm.native_memory().read_bytes(in_addr, in_len)
+    };
+    let (output_buffer, bytes_written, packed) =
+        deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
+    if bytes_written > 0 {
+        let slice = bounds::range_to(&output_buffer, ..bytes_written, "Deflater direct output")?;
+        vm.native_memory().write_bytes(out_addr, slice);
+    }
+    Ok(Some(Value::Long(packed)))
+}
+
+#[intrinsic_method(
+    "java/util/zip/Deflater.deflateBufferBytes(JJI[BIIII)J",
+    GreaterThan(JAVA_8)
+)]
+pub fn deflate_buffer_bytes<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let params = parameters.pop_int()?;
+    let flush_mode = parameters.pop_int()?;
+    let out_len = parameters.pop_int()?;
+    let out_off = parameters.pop_int()?;
+    let output_ref = parameters.pop_reference()?;
+    let in_len = parameters.pop_int()?;
+    let in_addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+
+    let Some(output_ref) = output_ref else {
+        return Err(ristretto_types::JavaError::NullPointerException(Some(
+            "output array is null".to_string(),
+        ))
+        .into());
+    };
+    if out_len <= 0 {
+        return Ok(Some(Value::Long(0)));
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let in_len = if in_len > 0 { in_len as usize } else { 0 };
+    #[expect(clippy::cast_sign_loss)]
+    let out_off = out_off as usize;
+    #[expect(clippy::cast_sign_loss)]
+    let out_len = out_len as usize;
+
+    let vm = thread.vm()?;
+    let input_bytes = if in_len == 0 {
+        Vec::new()
+    } else {
+        vm.native_memory().read_bytes(in_addr, in_len)
+    };
+    let (output_buffer, bytes_written, packed) =
+        deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
+    if bytes_written > 0 {
+        let mut guard = output_ref.as_reference_mut()?;
+        let output_bytes = guard.as_byte_vec_mut()?;
+        copy_output_bytes(output_bytes, out_off, &output_buffer, bytes_written)?;
+    }
+    Ok(Some(Value::Long(packed)))
+}
+
+#[intrinsic_method(
+    "java/util/zip/Deflater.deflateBytesBuffer(J[BIIJIII)J",
+    GreaterThan(JAVA_8)
+)]
+pub fn deflate_bytes_buffer<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let params = parameters.pop_int()?;
+    let flush_mode = parameters.pop_int()?;
+    let out_len = parameters.pop_int()?;
+    let out_addr = parameters.pop_long()?;
+    let in_len = parameters.pop_int()?;
+    let in_off = parameters.pop_int()?;
+    let input_ref = parameters.pop_reference()?;
+    let handle = parameters.pop_long()?;
+
+    if out_len <= 0 {
+        return Ok(Some(Value::Long(0)));
+    }
+    #[expect(clippy::cast_sign_loss)]
+    let in_off = if in_off > 0 { in_off as usize } else { 0 };
+    #[expect(clippy::cast_sign_loss)]
+    let in_len = if in_len > 0 { in_len as usize } else { 0 };
+    #[expect(clippy::cast_sign_loss)]
+    let out_len = out_len as usize;
+
+    let input_bytes = read_input_array(input_ref, in_off, in_len)?;
+    let (output_buffer, bytes_written, packed) =
+        deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
+    if bytes_written > 0 {
+        let vm = thread.vm()?;
+        let slice = bounds::range_to(&output_buffer, ..bytes_written, "Deflater direct output")?;
+        vm.native_memory().write_bytes(out_addr, slice);
+    }
+    Ok(Some(Value::Long(packed)))
+}
+
+#[intrinsic_method(
+    "java/util/zip/Deflater.deflateBytesBytes(J[BII[BIIII)J",
+    GreaterThan(JAVA_8)
+)]
+pub fn deflate_bytes_bytes<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let params = parameters.pop_int()?;
+    let flush_mode = parameters.pop_int()?;
+    let out_len = parameters.pop_int()?;
+    let out_off = parameters.pop_int()?;
+    let output_ref = parameters.pop_reference()?;
+    let in_len = parameters.pop_int()?;
+    let in_off = parameters.pop_int()?;
+    let input_ref = parameters.pop_reference()?;
+    let handle = parameters.pop_long()?;
+
+    let Some(output_ref) = output_ref else {
+        return Err(ristretto_types::JavaError::NullPointerException(Some(
+            "output array is null".to_string(),
+        ))
+        .into());
+    };
+    let input_bytes = read_input_array(
+        input_ref,
+        if in_off > 0 {
+            usize::try_from(in_off)?
+        } else {
+            0
+        },
+        if in_len > 0 {
+            usize::try_from(in_len)?
+        } else {
+            0
+        },
+    )?;
+
+    if out_len <= 0 {
+        return Ok(Some(Value::Long(0)));
+    }
+
+    #[expect(clippy::cast_sign_loss)]
+    let out_off = out_off as usize;
+    #[expect(clippy::cast_sign_loss)]
+    let out_len = out_len as usize;
+
+    let (output_buffer, bytes_written, packed) =
+        deflate_core(handle, &input_bytes, out_len, flush_mode, params)?;
+
+    if bytes_written > 0 {
+        let mut guard = output_ref.as_reference_mut()?;
+        let output_bytes = guard.as_byte_vec_mut()?;
+        copy_output_bytes(output_bytes, out_off, &output_buffer, bytes_written)?;
+    }
+
+    Ok(Some(Value::Long(packed)))
 }
 
 #[intrinsic_method("java/util/zip/Deflater.end(J)V", Any)]
@@ -638,15 +732,39 @@ pub fn set_dictionary<T: Thread + 'static>(
     GreaterThan(JAVA_8)
 )]
 pub fn set_dictionary_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _len = parameters.pop_int()?;
-    let _addr = parameters.pop_long()?;
-    let _handle = parameters.pop_long()?;
+    let len = parameters.pop_int()?;
+    let addr = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
 
-    // Direct buffer operations require unsafe code which is not allowed.
-    // This is a no-op; Java code should use setDictionary with byte arrays.
+    if len <= 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let len = usize::try_from(len)?;
+    let dict_bytes = vm.native_memory().read_bytes(addr, len);
+
+    let deflaters = get_or_init_deflaters();
+    let mut guard = deflaters.write();
+    let Some(map) = guard.as_mut() else {
+        return Err(ristretto_types::Error::InternalError(
+            "Deflater handles not initialized".to_string(),
+        ));
+    };
+    let Some(context) = map.get_mut(&handle) else {
+        return Err(ristretto_types::JavaError::RuntimeException(
+            "Deflater has been closed".to_string(),
+        )
+        .into());
+    };
+
+    if let Err(error) = context.compress.set_dictionary(&dict_bytes) {
+        return Err(ristretto_types::Error::InternalError(format!(
+            "Failed to set dictionary: {error}"
+        )));
+    }
     Ok(None)
 }
 

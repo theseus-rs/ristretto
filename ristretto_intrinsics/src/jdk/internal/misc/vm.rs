@@ -3,8 +3,7 @@ use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -95,14 +94,58 @@ pub fn initialize_from_archive<T: Thread + 'static>(
     Ok(None)
 }
 
+fn is_platform_or_ext_loader(loader: &Value) -> bool {
+    loader.as_object_ref().is_ok_and(|obj| {
+        matches!(
+            obj.class().name(),
+            "jdk/internal/loader/ClassLoaders$PlatformClassLoader"
+                | "sun/misc/Launcher$ExtClassLoader"
+        )
+    })
+}
+
+fn is_generated_reflection_accessor(class_name: &str) -> bool {
+    class_name.starts_with("sun/reflect/GeneratedMethodAccessor")
+        || class_name.starts_with("sun/reflect/GeneratedConstructorAccessor")
+        || class_name.starts_with("sun/reflect/GeneratedSerializationConstructorAccessor")
+        || class_name.starts_with("jdk/internal/reflect/GeneratedMethodAccessor")
+        || class_name.starts_with("jdk/internal/reflect/GeneratedConstructorAccessor")
+        || class_name.starts_with("jdk/internal/reflect/GeneratedSerializationConstructorAccessor")
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/VM.latestUserDefinedLoader0()Ljava/lang/ClassLoader;",
     GreaterThanOrEqual(JAVA_11)
 )]
-pub fn latest_user_defined_loader_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn latest_user_defined_loader_0<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let frames = thread.frames().await?;
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        if is_generated_reflection_accessor(class.name()) {
+            continue;
+        }
+        let class_loader = if let Some(class_mirror) = class.object()? {
+            class_mirror.as_object_ref()?.value("classLoader")?
+        } else if let Some(loader) = class.class_loader()? {
+            if loader.name() == "bootstrap" {
+                Value::Object(None)
+            } else if let Some(loader_obj) = loader.object().await {
+                loader_obj
+            } else {
+                let class_mirror = class.to_object(&thread).await?;
+                class_mirror.as_object_ref()?.value("classLoader")?
+            }
+        } else {
+            Value::Object(None)
+        };
+        if class_loader.is_null() || is_platform_or_ext_loader(&class_loader) {
+            continue;
+        }
+        return Ok(Some(class_loader));
+    }
     Ok(Some(Value::Object(None)))
 }
 
@@ -189,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn test_latest_user_defined_loader_0() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = latest_user_defined_loader_0(thread, Parameters::default())?;
+        let result = latest_user_defined_loader_0(thread, Parameters::default()).await?;
         assert_eq!(result, Some(Value::Object(None)));
         Ok(())
     }

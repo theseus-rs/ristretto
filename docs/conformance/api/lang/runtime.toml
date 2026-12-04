@@ -16,6 +16,13 @@ evidence = ["Test.java#main"]
 expect = "Custom ClassLoader delegates java.lang.* to parent and isolates its own defined classes."
 
 [[case]]
+id = "API.LANG.CLASSLOADER_PROTECTION_DOMAIN"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ClassLoader.defineClass preserves the supplied ProtectionDomain and CodeSource URL on the defined Class."
+
+[[case]]
 id = "API.LANG.THREADS_LIFECYCLE"
 spec = ["lang"]
 java = "$all"
@@ -23,6 +30,31 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "Thread transitions NEW -> RUNNABLE -> TERMINATED, supports daemon flag and UncaughtExceptionHandler."
+
+[[case]]
+id = "API.LANG.THREAD_UNIQUE_IDS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Every constructed Thread receives a positive, unique thread identifier distinct from all other threads."
+
+[[case]]
+id = "API.LANG.THREAD_STACK_TRACES"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Thread.getStackTrace() on another live thread and Thread.getAllStackTraces() report active Java call frames."
+
+[[case]]
+id = "API.LANG.NON_DAEMON_THREAD_AFTER_MAIN"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Live non-daemon threads continuing after main() returns remain visible to Thread.getAllStackTraces(), LockSupport.unpark(), and Thread.interrupt()."
 
 [[case]]
 id = "API.LANG.THREAD_LOCAL"
@@ -48,6 +80,13 @@ spec = ["lang"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "StackWalker walks frames in top-down order and identifies getCallerClass() with RETAIN_CLASS_REFERENCE."
+
+[[case]]
+id = "API.LANG.STACK_WALKER_FRAMES_AND_BATCHING"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "StackWalker.walk excludes StackWalker implementation frames and traverses deep call stacks across multiple batches."
 
 [[case]]
 id = "API.LANG.REFERENCES"
@@ -83,3 +122,12 @@ spec = ["lang"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "ModuleLayer.boot() exposes java.base with expected name, descriptor, and exported packages."
+
+[[case]]
+id = "API.LANG.PROCESS_BUILDER_DIRECTORY_AND_ARGS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ProcessBuilder.start() honors working directory, environment variables, empty arguments, and throws IOException on missing executables."

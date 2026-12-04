@@ -696,9 +696,14 @@ fn build_class_constructor_params<'a, T: Thread + 'static>(
             ))
         } else {
             let modifiers = Value::from(class.class_file().access_flags.bits());
-            let protection_domain = match class.class_file().code_source_url.as_deref() {
-                Some(url_str) => build_protection_domain(thread, url_str).await?,
-                None => Value::Object(None),
+            let protection_domain = if let Some(pd) = class.protection_domain()? {
+                pd
+            } else if let Some(url_str) = class.class_file().code_source_url.as_deref() {
+                let pd = build_protection_domain(thread, url_str).await?;
+                class.set_protection_domain(Some(pd.clone()))?;
+                pd
+            } else {
+                Value::Object(None)
             };
             let primitive = Value::from(class.is_primitive());
             Ok((

@@ -19,6 +19,13 @@ timeout_secs = 30
 expect = "Buffered, Data, Pushback, Sequence, and Piped streams plus Readers/Writers and StreamTokenizer preserve exact byte/char semantics."
 
 [[case]]
+id = "API.IONIO.FILE_INPUT_STREAM_SPECIAL_FILES"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileInputStream.available() and FileReader/BufferedReader succeed on regular files and non-seekable/virtual special files without throwing InternalError."
+
+[[case]]
 id = "API.IONIO.SERIALIZATION_PROTOCOL"
 spec = ["io"]
 java = "$all"
@@ -54,3 +61,17 @@ spec = ["zip"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "GZIP, raw Deflater/Inflater, JarOutputStream/JarInputStream with Manifest, Adler32, and CRC32 round-trip losslessly."
+
+[[case]]
+id = "API.IONIO.CHECKSUM_DIRECT_BUFFERS"
+spec = ["zip"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CRC32.update(ByteBuffer) and Adler32.update(ByteBuffer) on direct ByteBuffers (including non-zero positions) match byte-array checksums."
+
+[[case]]
+id = "API.IONIO.ZIP_DIRECT_BUFFERS"
+spec = ["zip"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Deflater and Inflater round-trip across all heap/direct ByteBuffer combinations, flush modes, dynamic level updates, and direct-buffer dictionaries."

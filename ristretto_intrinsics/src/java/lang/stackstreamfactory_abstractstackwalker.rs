@@ -1,4 +1,6 @@
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
+use parking_lot::Mutex;
+use portable_atomic::{AtomicI64, Ordering};
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan};
 use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::{FlatReference, FlatReferenceMut, Object, Value};
@@ -6,14 +8,94 @@ use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread, VM};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Clone, Debug)]
 struct FrameData {
     class_mirror: Value,
     member: Value,
     method_name: Value,
     descriptor: Value,
     bytecode_index: i32,
+}
+
+#[derive(Debug)]
+struct StackWalkSession {
+    frames: Vec<FrameData>,
+    cursor: usize,
+}
+
+#[derive(Debug)]
+struct StackWalkRegistry {
+    next_anchor: AtomicI64,
+    sessions: Mutex<HashMap<i64, StackWalkSession>>,
+}
+
+impl Default for StackWalkRegistry {
+    fn default() -> Self {
+        Self {
+            next_anchor: AtomicI64::new(1),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl StackWalkRegistry {
+    fn insert(&self, frames: Vec<FrameData>, cursor: usize) -> i64 {
+        let anchor = self.next_anchor.fetch_add(1, Ordering::Relaxed);
+        self.sessions
+            .lock()
+            .insert(anchor, StackWalkSession { frames, cursor });
+        anchor
+    }
+
+    fn take_batch(&self, anchor: i64, max_count: usize) -> Vec<FrameData> {
+        let mut sessions = self.sessions.lock();
+        let Some(session) = sessions.get_mut(&anchor) else {
+            return Vec::new();
+        };
+        if session.cursor >= session.frames.len() || max_count == 0 {
+            return Vec::new();
+        }
+        let end = session
+            .cursor
+            .saturating_add(max_count)
+            .min(session.frames.len());
+        let batch = session
+            .frames
+            .get(session.cursor..end)
+            .map_or_default(<[FrameData]>::to_vec);
+        session.cursor = end;
+        batch
+    }
+
+    fn remove(&self, anchor: i64) {
+        self.sessions.lock().remove(&anchor);
+    }
+}
+
+struct AnchorGuard {
+    registry: Arc<StackWalkRegistry>,
+    anchor: i64,
+}
+
+impl Drop for AnchorGuard {
+    fn drop(&mut self) {
+        self.registry.remove(self.anchor);
+    }
+}
+
+fn registry<V: VM + ?Sized>(vm: &V) -> Result<Arc<StackWalkRegistry>> {
+    vm.resource_manager()
+        .get_or_init(StackWalkRegistry::default)
+}
+
+fn is_stack_walker_impl_frame(class_name: &str) -> bool {
+    class_name == "java/lang/StackWalker"
+        || class_name.starts_with("java/lang/StackWalker$")
+        || class_name == "java/lang/StackStreamFactory"
+        || class_name.starts_with("java/lang/StackStreamFactory$")
 }
 
 /// Builds per-frame data from the filtered VM frames.
@@ -67,15 +149,24 @@ async fn build_frame_data<T: Thread + 'static>(
     Ok(frame_data)
 }
 
+fn frame_buffer_capacity(frames_value: &Value, start: usize, max_count: usize) -> Result<usize> {
+    let frames_guard = frames_value.as_reference()?;
+    let FlatReference::Array(elements) = &*frames_guard else {
+        return Err(InternalError("frames is not an array".to_string()));
+    };
+    Ok(elements.len().saturating_sub(start).min(max_count))
+}
+
 /// Populates the pre-allocated frame objects in the Java frames array.
 ///
-/// Returns the end index (exclusive) of the populated frames.
+/// Returns `(end_index, count)` where `end_index` is exclusive and `count` is the number of
+/// populated frames.
 fn populate_frames(
-    frame_data: Vec<FrameData>,
+    frame_data: &[FrameData],
     frames_value: &Value,
     start: usize,
     modern_layout: bool,
-) -> Result<i32> {
+) -> Result<(i32, i32)> {
     let frames_guard = frames_value.as_reference()?;
     let FlatReference::Array(elements) = &*frames_guard else {
         return Err(InternalError("frames is not an array".to_string()));
@@ -83,48 +174,52 @@ fn populate_frames(
     let is_class_array = elements.class.name() == "[Ljava/lang/Class;";
 
     let mut end = start;
-    for (i, frame) in frame_data.into_iter().enumerate() {
+    for (i, frame) in frame_data.iter().enumerate() {
         let array_idx = start + i;
         let Some(slot) = elements.get(array_idx) else {
             break;
         };
         if is_class_array || matches!(slot, Value::Object(None)) {
-            elements.set(array_idx, frame.class_mirror)?;
+            elements.set(array_idx, frame.class_mirror.clone())?;
         } else if let Value::Object(Some(sfi_gc)) = slot {
             let mut sfi = sfi_gc.as_reference_mut()?;
             if let FlatReferenceMut::Object(ref mut obj) = sfi {
                 let obj_class_name = obj.class().name().to_string();
                 if obj_class_name == "java/lang/ClassFrameInfo" {
-                    obj.set_value("classOrMemberName", frame.class_mirror)?;
+                    obj.set_value("classOrMemberName", frame.class_mirror.clone())?;
                 } else if modern_layout {
                     // JDK 25 keeps the resolved member and its expanded name and type directly on
                     // StackFrameInfo.
-                    obj.set_value("classOrMemberName", frame.member)?;
-                    obj.set_value("name", frame.method_name)?;
-                    obj.set_value("type", frame.descriptor)?;
+                    obj.set_value("classOrMemberName", frame.member.clone())?;
+                    obj.set_value("name", frame.method_name.clone())?;
+                    obj.set_value("type", frame.descriptor.clone())?;
                     obj.set_value("bci", Value::Int(frame.bytecode_index))?;
                 } else {
                     // JDK 11 through 21 keep all member metadata in MemberName.
-                    obj.set_value("memberName", frame.member)?;
+                    obj.set_value("memberName", frame.member.clone())?;
                     obj.set_value("bci", Value::Int(frame.bytecode_index))?;
                 }
             }
         }
         end = array_idx + 1;
     }
-    Ok(i32::try_from(end).unwrap_or(0))
+    let count = end.saturating_sub(start);
+    Ok((
+        i32::try_from(end).unwrap_or(0),
+        i32::try_from(count).unwrap_or(0),
+    ))
 }
 
 /// Shared implementation for all callStackWalk variants.
 ///
-/// Walks the thread's call stack, populates `StackFrameInfo` objects in the
-/// pre-allocated frames array, and calls back into `doStackWalk()` on the
-/// `AbstractStackWalker` instance.
+/// Walks the thread's call stack, populates the initial batch of `StackFrameInfo` objects in the
+/// pre-allocated frames array, registers the remaining frames under a unique positive anchor for
+/// subsequent `fetchStackFrames` calls, and invokes `doStackWalk()` on the `AbstractStackWalker`.
 async fn call_stack_walk_impl<T: Thread + 'static>(
     thread: Arc<T>,
     this: Value,
     skip_frames: i32,
-    _batch_size: i32,
+    batch_size: i32,
     start_index: i32,
     frames_value: Value,
 ) -> Result<Option<Value>> {
@@ -136,20 +231,25 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
     let filtered_frames: Vec<_> = vm_frames
         .iter()
         .rev()
-        .filter(|f| !f.class().name().starts_with("java/lang/StackStreamFactory"))
+        .filter(|f| !is_stack_walker_impl_frame(f.class().name()))
         .skip(usize::try_from(skip_frames).unwrap_or(0))
         .collect();
 
     let frame_data = build_frame_data(&thread, gc, &filtered_frames, modern_layout).await?;
     let start = usize::try_from(start_index).unwrap_or(0);
-    let end_index = populate_frames(frame_data, &frames_value, start, modern_layout)?;
+    let max_batch = usize::try_from(batch_size).unwrap_or(usize::MAX);
+    let capacity = frame_buffer_capacity(&frames_value, start, max_batch)?;
+    let initial_count = frame_data.len().min(capacity);
+    let initial_slice = frame_data.get(0..initial_count).unwrap_or(&[]);
+    let (end_index, populated_count) =
+        populate_frames(initial_slice, &frames_value, start, modern_layout)?;
 
-    // Set total frame depth on the walker; used by frameBuffer.setBatch().
-    let total_depth = i32::try_from(filtered_frames.len()).unwrap_or(0);
-    {
-        let mut walker_obj = this.as_object_mut()?;
-        walker_obj.set_value("depth", Value::Int(total_depth))?;
-    }
+    let walk_registry = registry(vm.as_ref())?;
+    let anchor_id = walk_registry.insert(frame_data, usize::try_from(populated_count).unwrap_or(0));
+    let _anchor_guard = AnchorGuard {
+        registry: walk_registry,
+        anchor: anchor_id,
+    };
 
     // Pre-load WalkerState so its enum constants are initialized before
     // doStackWalk runs (doStackWalk does `getstatic WalkerState.NEW`).
@@ -167,17 +267,14 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
         .find(|method| method.name() == "doStackWalk")
         .ok_or_else(|| InternalError("doStackWalk method not found".to_string()))?;
 
-    // Anchor must be a positive non-(-1) value; `consumeFrames()` checks
-    // that the walker is active via `anchor != 0 && anchor != -1`.
-    let anchor = Value::Long(1);
-    let num_frames = end_index - start_index;
+    let anchor = Value::Long(anchor_id);
     let params = if do_stack_walk.descriptor().contains("JIIIII") {
         vec![
             this,
             anchor,
             Value::Int(0),
             Value::Int(0),
-            Value::Int(num_frames),
+            Value::Int(populated_count),
             Value::Int(start_index),
             Value::Int(end_index),
         ]
@@ -186,7 +283,7 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
             this,
             anchor,
             Value::Int(0),
-            Value::Int(num_frames),
+            Value::Int(populated_count),
             Value::Int(start_index),
             Value::Int(end_index),
         ]
@@ -260,17 +357,28 @@ pub async fn call_stack_walk_2<T: Thread + 'static>(
     Between(JAVA_11, JAVA_21)
 )]
 pub fn fetch_stack_frames_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _frames = parameters.pop()?;
+    let frames = parameters.pop()?;
     let start_index = parameters.pop_int()?;
-    let _batch_size = parameters.pop_int()?;
-    let _anchor = parameters.pop_long()?;
+    let batch_size = parameters.pop_int()?;
+    let anchor = parameters.pop_long()?;
     let _mode = parameters.pop_long()?;
     let _this = parameters.pop()?;
-    // All frames were provided in callStackWalk; returning start_index indicates 0 frames fetched.
-    Ok(Some(Value::Int(start_index)))
+    if frames.is_null() {
+        return Ok(Some(Value::Int(start_index)));
+    }
+    let vm = thread.vm()?;
+    let start = usize::try_from(start_index).unwrap_or(0);
+    let max_batch = usize::try_from(batch_size).unwrap_or(0);
+    let capacity = frame_buffer_capacity(&frames, start, max_batch)?;
+    let batch = registry(vm.as_ref())?.take_batch(anchor, capacity);
+    if batch.is_empty() {
+        return Ok(Some(Value::Int(start_index)));
+    }
+    let (end_index, _count) = populate_frames(&batch, &frames, start, false)?;
+    Ok(Some(Value::Int(end_index)))
 }
 
 #[intrinsic_method(
@@ -278,18 +386,29 @@ pub fn fetch_stack_frames_0<T: Thread + 'static>(
     GreaterThan(JAVA_21)
 )]
 pub fn fetch_stack_frames_1<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _frames = parameters.pop()?;
-    let _start_index = parameters.pop_int()?;
-    let _batch_size = parameters.pop_int()?;
-    let _anchor = parameters.pop_int()?;
-    let _mode = parameters.pop_long()?;
-    let _skip_frames = parameters.pop_int()?;
+    let frames = parameters.pop()?;
+    let start_index = parameters.pop_int()?;
+    let batch_size = parameters.pop_int()?;
+    let _last_batch_frame_count = parameters.pop_int()?;
+    let anchor = parameters.pop_long()?;
+    let _mode = parameters.pop_int()?;
     let _this = parameters.pop()?;
-    // JDK 25+ expects the number of newly fetched frames (0 when all frames were provided).
-    Ok(Some(Value::Int(0)))
+    if frames.is_null() {
+        return Ok(Some(Value::Int(0)));
+    }
+    let vm = thread.vm()?;
+    let start = usize::try_from(start_index).unwrap_or(0);
+    let max_batch = usize::try_from(batch_size).unwrap_or(0);
+    let capacity = frame_buffer_capacity(&frames, start, max_batch)?;
+    let batch = registry(vm.as_ref())?.take_batch(anchor, capacity);
+    if batch.is_empty() {
+        return Ok(Some(Value::Int(0)));
+    }
+    let (_end_index, count) = populate_frames(&batch, &frames, start, true)?;
+    Ok(Some(Value::Int(count)))
 }
 
 #[intrinsic_method(
@@ -331,9 +450,9 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let params = Parameters::new(vec![
             Value::Object(None), // this
-            Value::Int(0),       // skipFrames
-            Value::Long(0),      // mode
-            Value::Int(0),       // anchor
+            Value::Int(0),       // mode
+            Value::Long(0),      // anchor
+            Value::Int(0),       // lastBatchFrameCount
             Value::Int(0),       // batchSize
             Value::Int(0),       // startIndex
             Value::Object(None), // frames

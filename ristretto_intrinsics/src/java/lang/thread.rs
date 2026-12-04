@@ -5,7 +5,7 @@ use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::VM;
 use ristretto_types::handles::ThreadHandle;
-use ristretto_types::{JavaError, Thread};
+use ristretto_types::{Frame, JavaError, JavaObject, Thread};
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,20 +133,109 @@ pub async fn current_thread<T: Thread + 'static>(
     Ok(Some(thread))
 }
 
+/// Builds a `[Ljava/lang/StackTraceElement;` array for the given Java `Thread` object, or returns
+/// `Value::Object(None)` if the thread is null or not alive.
+async fn build_thread_stack_trace<T: Thread + 'static>(
+    thread: &Arc<T>,
+    target_thread: &Value,
+) -> Result<Value> {
+    if target_thread.is_null() {
+        return Ok(Value::Object(None));
+    }
+    let eetop = target_thread
+        .as_object_ref()?
+        .value("eetop")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if eetop <= 0 {
+        return Ok(Value::Object(None));
+    }
+    let Ok(target_id) = u64::try_from(eetop) else {
+        return Ok(Value::Object(None));
+    };
+
+    let vm = thread.vm()?;
+    let target_vm_thread = {
+        let Some(handle) = vm.thread_handles().get(&target_id).await else {
+            return Ok(Value::Object(None));
+        };
+        handle.thread.clone()
+    };
+
+    let frames = target_vm_thread.frames().await?;
+    let mut elements = Vec::with_capacity(frames.len());
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        let method = frame.method();
+        let pc = frame.program_counter();
+        let declaring_class = class.name().replace('/', ".").to_object(thread).await?;
+        let method_name = method.name().to_object(thread).await?;
+        let file_name = match class.source_file() {
+            Some(source_file) => source_file.to_object(thread).await?,
+            None => Value::Object(None),
+        };
+        let line_number = if method.is_native() {
+            -2
+        } else {
+            let line = method.line_number(pc);
+            if line == 0 {
+                -1
+            } else {
+                i32::try_from(line).unwrap_or(-1)
+            }
+        };
+        let ste = thread
+            .object(
+                "java/lang/StackTraceElement",
+                "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I",
+                &[
+                    declaring_class,
+                    method_name,
+                    file_name,
+                    Value::Int(line_number),
+                ],
+            )
+            .await?;
+        if vm.java_major_version() >= JAVA_11.java() {
+            let class_mirror = class.to_object(thread).await?;
+            let mut ste_obj = ste.as_object_mut()?;
+            ste_obj.set_value("declaringClassObject", class_mirror)?;
+        }
+        elements.push(ste);
+    }
+
+    let ste_array_class = thread.class("[Ljava/lang/StackTraceElement;").await?;
+    let reference = Reference::try_from((ste_array_class, elements))?;
+    Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?)
+}
+
 #[intrinsic_method(
     "java/lang/Thread.dumpThreads([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;",
     Any
 )]
-pub fn dump_threads<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn dump_threads<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _threads = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.dumpThreads([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;"
-            .to_string(),
-    )
-    .into())
+    let threads_array = parameters.pop()?;
+    if threads_array.is_null() {
+        return Err(JavaError::NullPointerException(None).into());
+    }
+    let thread_objects: Vec<Value> = {
+        let (_class, elements) = threads_array.as_class_vec_ref()?;
+        elements.clone()
+    };
+
+    let mut traces = Vec::with_capacity(thread_objects.len());
+    for target in &thread_objects {
+        traces.push(build_thread_stack_trace(&thread, target).await?);
+    }
+
+    let vm = thread.vm()?;
+    let array_class = thread.class("[[Ljava/lang/StackTraceElement;").await?;
+    let reference = Reference::try_from((array_class, traces))?;
+    let result = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
+    Ok(Some(result))
 }
 
 #[intrinsic_method(
@@ -174,6 +263,9 @@ pub fn find_scoped_value_bindings<T: Thread + 'static>(
     .into())
 }
 
+#[derive(Debug)]
+struct NextThreadIdAddress(i64);
+
 #[intrinsic_method(
     "java/lang/Thread.getNextThreadIdOffset()J",
     GreaterThanOrEqual(JAVA_21)
@@ -183,23 +275,41 @@ pub fn get_next_thread_id_offset<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let thread_id = vm.next_thread_id()?;
-    let thread_id = i64::try_from(thread_id)?;
-    Ok(Some(Value::from(thread_id)))
+    let cell = vm.resource_manager().get_or_init(|| {
+        let addr = vm.native_memory().allocate(size_of::<i64>()).unwrap_or(0);
+        if addr != 0 {
+            // Start Java thread identifiers at 3 (after primordial thread 1 and initial VM threads).
+            let initial = vm
+                .next_thread_id()
+                .ok()
+                .and_then(|id| i64::try_from(id).ok())
+                .unwrap_or(3)
+                .max(3);
+            vm.native_memory().write_bytes(addr, &initial.to_ne_bytes());
+        }
+        NextThreadIdAddress(addr)
+    })?;
+    if cell.0 == 0 {
+        return Err(ristretto_types::Error::InternalError(
+            "failed to allocate ThreadIdentifiers counter".to_string(),
+        ));
+    }
+    Ok(Some(Value::Long(cell.0)))
 }
 
 #[intrinsic_method(
     "java/lang/Thread.getStackTrace0()Ljava/lang/Object;",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn get_stack_trace_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn get_stack_trace_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.getStackTrace0()Ljava/lang/Object;".to_string(),
-    )
-    .into())
+    let Ok(target_thread) = parameters.pop() else {
+        return Ok(Some(Value::Object(None)));
+    };
+    let trace = build_thread_stack_trace(&thread, &target_thread).await?;
+    Ok(Some(trace))
 }
 
 #[intrinsic_method("java/lang/Thread.getThreads()[Ljava/lang/Thread;", Any)]
@@ -214,7 +324,15 @@ pub async fn get_threads<T: Thread + 'static>(
     for vm_thread_handle in thread_handles.values() {
         let vm_thread = &vm_thread_handle.thread;
         let thread_object = vm_thread.java_object().await;
-        threads.push(thread_object);
+        let is_alive = thread_object
+            .as_object_ref()
+            .ok()
+            .and_then(|obj| obj.value("eetop").ok())
+            .and_then(|v| v.as_i64().ok())
+            .is_some_and(|eetop| eetop != 0);
+        if is_alive {
+            threads.push(thread_object);
+        }
     }
 
     let thread_class = thread.class("[Ljava/lang/Thread;").await?;
@@ -580,6 +698,15 @@ pub async fn start_0<T: Thread + 'static>(
 
     #[cfg(not(target_family = "wasm"))]
     {
+        struct CompletionGuard(tokio::sync::watch::Sender<bool>);
+        impl Drop for CompletionGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+
         // Register the thread handle before spawning so concurrent Unsafe.unpark() or
         // Thread.interrupt() calls can always locate the thread once it starts executing.
         let thread_handles = vm.thread_handles();
@@ -590,6 +717,8 @@ pub async fn start_0<T: Thread + 'static>(
                     thread: new_thread,
                     daemon: is_daemon,
                     join_handle: None,
+                    abort_handle: None,
+                    completed: Some(done_rx),
                 },
             )
             .await?;
@@ -599,6 +728,7 @@ pub async fn start_0<T: Thread + 'static>(
         let spawn_vm = Arc::downgrade(&vm);
         let keep_vm = (!is_daemon).then(|| vm.clone());
         let join_handle = tokio::spawn(async move {
+            let _completion_guard = CompletionGuard(done_tx);
             let _keep_vm = keep_vm;
             let result = spawn_thread
                 .execute(&run.declaring_class, &run.method, &[thread_value])
@@ -608,19 +738,28 @@ pub async fn start_0<T: Thread + 'static>(
             // 1. Thread's uncaughtExceptionHandler
             // 2. ThreadGroup's uncaughtException
             // 3. Default uncaughtExceptionHandler
-            if let Err(ristretto_types::Error::Throwable(throwable)) = result {
-                let throwable_val = throwable.clone();
-                let thread_ref = thread_object.clone();
+            match result {
+                Ok(_) => {}
+                Err(ristretto_types::Error::Throwable(throwable)) => {
+                    let throwable_val = throwable.clone();
+                    let thread_ref = thread_object.clone();
 
-                // Try to call the thread's dispatchUncaughtException method
-                // which handles the full JVM dispatch chain
-                let _ = spawn_thread
-                    .invoke(
-                        "java/lang/Thread",
-                        "dispatchUncaughtException(Ljava/lang/Throwable;)V",
-                        &[thread_ref, throwable_val],
-                    )
-                    .await;
+                    // Try to call the thread's dispatchUncaughtException method
+                    // which handles the full JVM dispatch chain
+                    let _ = spawn_thread
+                        .invoke(
+                            "java/lang/Thread",
+                            "dispatchUncaughtException(Ljava/lang/Throwable;)V",
+                            &[thread_ref, throwable_val],
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    error!(
+                        "Unhandled VM error on thread {}: {error}",
+                        spawn_thread.id()
+                    );
+                }
             }
 
             // Cancelled tasks skip these Java heap updates; normal completion marks the
@@ -654,14 +793,18 @@ pub async fn start_0<T: Thread + 'static>(
                 }
             }
 
-            // Note: We intentionally do NOT remove the thread handle here.
-            // The VM's wait_for_non_daemon_threads() will await the JoinHandle
-            // and clean up the handle. Removing it here would prevent proper
-            // thread synchronization when calling Thread.join() or VM shutdown.
+            // Remove the terminated thread from the live thread registry so finished
+            // threads do not accumulate in long-running VMs and Thread.getThreads() only
+            // observes live threads.
+            if let Some(spawn_vm) = spawn_vm.upgrade() {
+                let _ = spawn_vm.thread_handles().remove(&internal_thread_id).await;
+            }
         });
 
-        // Attach the join handle to the pre-registered entry; abort if the VM already halted.
+        // Attach the join handle to the pre-registered entry; abort if the VM already halted
+        // or if the task already completed and unregistered itself.
         if let Some(mut handle) = thread_handles.get_mut(&internal_thread_id).await {
+            handle.abort_handle = Some(join_handle.abort_handle());
             handle.join_handle = Some(join_handle);
         } else {
             join_handle.abort();
@@ -839,13 +982,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dump_threads() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = dump_threads(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "java.lang.Thread.dumpThreads([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_dump_threads() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let thread_obj = thread.java_object().await;
+        let thread_array_class = thread.class("[Ljava/lang/Thread;").await?;
+        let threads_arg = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((thread_array_class, vec![thread_obj]))?,
+        )
+        .await?;
+        let result = dump_threads(thread, Parameters::new(vec![threads_arg])).await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
@@ -877,13 +1025,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_stack_trace_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_stack_trace_0(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.Thread.getStackTrace0()Ljava/lang/Object;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_stack_trace_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let thread_obj = thread.java_object().await;
+        let result = get_stack_trace_0(thread, Parameters::new(vec![thread_obj])).await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]

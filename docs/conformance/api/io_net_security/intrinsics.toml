@@ -75,3 +75,10 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ObjectOutputStream/ObjectInputStream round-trip cyclic object graphs while skipping transient fields."
+
+[[case]]
+id = "API.STDLIB.SERIALIZATION_CUSTOM_CLASSLOADER"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ObjectInputStream resolves classes via VM.latestUserDefinedLoader() when deserializing from a custom ClassLoader."

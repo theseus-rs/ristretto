@@ -166,6 +166,7 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     offset: i32,
     length: i32,
     defining_class_loader: Option<Weak<ClassLoader>>,
+    protection_domain: Value,
     is_hidden: bool,
 ) -> Result<Value> {
     let bytes_length = i32::try_from(bytes.len())?;
@@ -281,6 +282,10 @@ async fn class_object_from_bytes<T: Thread + 'static>(
     class.validate_hierarchy()?;
     drop(derivation_guard);
 
+    if !protection_domain.is_null() {
+        class.set_protection_domain(Some(protection_domain))?;
+    }
+
     // Register the class with the VM so it can be found later.
     thread.register_class(class.clone()).await?;
 
@@ -296,7 +301,7 @@ pub async fn define_class_0_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
@@ -319,6 +324,7 @@ pub async fn define_class_0_0<T: Thread + 'static>(
         offset,
         length,
         defining_loader,
+        protection_domain,
         false,
     )
     .await?;
@@ -335,7 +341,7 @@ pub async fn define_class_1_0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let source_file = parameters.pop_reference()?;
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
@@ -358,6 +364,7 @@ pub async fn define_class_1_0<T: Thread + 'static>(
         offset,
         length,
         defining_loader,
+        protection_domain,
         false,
     )
     .await?;
@@ -374,7 +381,7 @@ pub async fn define_class_2_0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let source_file = parameters.pop_reference()?;
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let byte_buffer = parameters.pop()?;
@@ -405,6 +412,7 @@ pub async fn define_class_2_0<T: Thread + 'static>(
         offset,
         length,
         defining_loader,
+        protection_domain,
         false,
     )
     .await?;
@@ -423,7 +431,7 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     let class_data = parameters.pop()?;
     let flags = parameters.pop_int()?;
     let _initialize = parameters.pop_bool()?;
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
@@ -440,6 +448,13 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     };
     let lookup = parameters.pop()?;
     let lookup_class = get_class(&thread, &lookup).await?;
+    let effective_protection_domain = if protection_domain.is_null() {
+        lookup_class
+            .protection_domain()?
+            .unwrap_or(Value::Object(None))
+    } else {
+        protection_domain
+    };
     // Runtime package identity includes the defining loader in the Rust class metadata.
     let defining_class_loader = lookup_class.class_loader()?.as_ref().map(Arc::downgrade);
     let is_hidden = flags & HIDDEN_CLASS != 0;
@@ -451,6 +466,7 @@ pub async fn define_class_0_1<T: Thread + 'static>(
         offset,
         length,
         defining_class_loader,
+        effective_protection_domain,
         is_hidden,
     )
     .await?;
@@ -484,7 +500,7 @@ pub async fn define_class_1_1<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let source_file = parameters.pop_reference()?;
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
@@ -509,6 +525,7 @@ pub async fn define_class_1_1<T: Thread + 'static>(
         offset,
         length,
         defining_loader,
+        protection_domain,
         false,
     )
     .await?;
@@ -525,7 +542,7 @@ pub async fn define_class_2_1<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let source_file = parameters.pop_reference()?;
-    let _protection_domain = parameters.pop()?;
+    let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let byte_buffer = parameters.pop()?;
@@ -558,6 +575,7 @@ pub async fn define_class_2_1<T: Thread + 'static>(
         offset,
         length,
         defining_loader,
+        protection_domain,
         false,
     )
     .await?;
