@@ -92,12 +92,12 @@ fn collect_font_files(java_home: &Path) -> Vec<PathBuf> {
                 stack.push(path);
                 continue;
             }
-            if !file_type.is_file() && !file_type.is_symlink() {
-                continue;
-            }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
+            if !path.is_file() {
+                continue;
+            }
             if ext.eq_ignore_ascii_case("ttf") {
                 ttf_files.push(path);
             } else if ext.eq_ignore_ascii_case("ttc") || ext.eq_ignore_ascii_case("otf") {
@@ -443,17 +443,15 @@ async fn populate_font_config<T: Thread + 'static>(
         let first_font =
             Value::new_object(vm.garbage_collector(), Reference::Object(fc_font_object));
 
-        let all_fonts = if include_fallbacks {
-            Some(Value::new_object(
+        let all_fonts = include_fallbacks.then(|| {
+            Value::new_object(
                 vm.garbage_collector(),
                 Reference::Array(ristretto_classloader::ObjectArray {
                     class: fc_font_array_class.clone(),
                     elements: vec![first_font.clone()],
                 }),
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
         let mut object = element.as_object_mut()?;
         object.set_value("firstFont", first_font)?;

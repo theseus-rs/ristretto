@@ -384,7 +384,7 @@ mod tests {
         let result = update_byte_buffer_0(thread, parameters)?;
         let crc = result.expect("crc value").as_i32()?;
         // Standard IEEE CRC-32 of "123456789" is 0xcbf43926
-        assert_eq!(crc, 0xcbf4_3926_u32.cast_signed());
+        assert_eq!(crc, 0xcbf4_3926u32.cast_signed());
         vm.native_memory().free(addr);
         Ok(())
     }

@@ -270,17 +270,13 @@ impl Arguments {
             }
         }
         if let Some(index) = split_index {
-            let trailing = if index < arguments.len() {
-                Some(
-                    arguments
-                        .split_off(index)
-                        .into_iter()
-                        .map(|arg| arg.to_string_lossy().into_owned())
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let trailing = (index < arguments.len()).then(|| {
+                arguments
+                    .split_off(index)
+                    .into_iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect()
+            });
             return (arguments, trailing);
         }
         if let Some(index) = target_index {

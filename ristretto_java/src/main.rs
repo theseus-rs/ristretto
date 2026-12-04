@@ -313,7 +313,7 @@ impl ShutdownSignal {
 
     async fn recv(&mut self) -> i32 {
         #[cfg(unix)]
-        if let Some(ref mut sigterm) = self.sigterm {
+        if let Some(sigterm) = &mut self.sigterm {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => 130,
                 _ = sigterm.recv() => 143,

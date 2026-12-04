@@ -65,11 +65,7 @@ fn non_regular_available(file: &tokio::fs::File) -> Option<u64> {
     // SAFETY: `file` owns the open file descriptor for the duration of the call,
     // and `available` is a valid writable `c_int` output parameter for `FIONREAD`.
     let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut available) };
-    if result >= 0 {
-        Some(u64::try_from(available).unwrap_or(0))
-    } else {
-        None
-    }
+    (result >= 0).then(|| u64::try_from(available).unwrap_or(0))
 }
 
 #[cfg(not(target_family = "wasm"))]

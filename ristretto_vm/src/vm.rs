@@ -1433,7 +1433,7 @@ impl VM {
                 let mut target_join_id = None;
                 for (&id, handle) in handles.iter() {
                     if id != 1 && !handle.daemon {
-                        if let Some(ref completed) = handle.completed {
+                        if let Some(completed) = &handle.completed {
                             next = NextNonDaemon::Watch(id, completed.clone());
                             break;
                         }
