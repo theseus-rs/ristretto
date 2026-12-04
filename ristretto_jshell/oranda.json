@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jshell"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jshell",
+          "binstall": "cargo binstall ristretto_jshell"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

@@ -21,6 +21,10 @@
       {
         "slug": "ristretto_jmod",
         "path": "./ristretto_jmod"
+      },
+      {
+        "slug": "ristretto_jshell",
+        "path": "./ristretto_jshell"
       }
     ]
   }

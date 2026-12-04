@@ -10,6 +10,7 @@ default-members = [
     "ristretto_jit",
     "ristretto_jimage",
     "ristretto_jmod",
+    "ristretto_jshell",
     "ristretto_macros",
     "ristretto_pom",
     "ristretto_resolver",
@@ -29,6 +30,7 @@ members = [
     "ristretto_javap",
     "ristretto_jit",
     "ristretto_jmod",
+    "ristretto_jshell",
     "ristretto_macros",
     "ristretto_pom",
     "ristretto_resolver",
@@ -59,7 +61,6 @@ bytes = "1.12.2"
 bytemuck = "1.25.2"
 byteorder = "1.5.0"
 clap = "4.6.9"
-console = "0.16.6"
 core-foundation-sys = "0.8.7"
 coreaudio-sys = { version = "0.2.18", features = ["audio_unit"] }
 cpal = "0.18.2"

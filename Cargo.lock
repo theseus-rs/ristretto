@@ -526,18 +526,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.16.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
-dependencies = [
- "encode_unicode",
- "libc",
- "unicode-width",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1138,12 +1126,6 @@ dependencies = [
  "ristretto_vm",
  "tokio",
 ]
-
-[[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "env_filter"
@@ -3580,7 +3562,6 @@ dependencies = [
  "async-recursion",
  "bitflags 2.13.2",
  "byteorder",
- "console",
  "core-foundation-sys",
  "coreaudio-sys",
  "cpal",
@@ -3708,6 +3689,19 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "ristretto_jshell"
+version = "0.35.0"
+dependencies = [
+ "libc",
+ "ristretto_javac",
+ "ristretto_vm",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4844,12 +4838,6 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
-
-[[package]]
-name = "unicode-width"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unicode-xid"
