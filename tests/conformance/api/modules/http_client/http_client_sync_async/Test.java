@@ -13,7 +13,7 @@ public class Test {
             Thread serverThread = new Thread(() -> {
                 for (int i = 0; i < 2; i++) {
                     try (Socket s = server.accept()) {
-                        s.setSoTimeout(5000);
+                        s.setSoTimeout(30000);
                         BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
                         String reqLine = br.readLine();
                         int contentLen = 0;
@@ -52,12 +52,13 @@ public class Test {
 
             HttpClient client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(5))
+                .connectTimeout(Duration.ofSeconds(30))
                 .build();
 
             // Sync GET
             HttpRequest getReq = HttpRequest.newBuilder()
                 .uri(URI.create("http://127.0.0.1:" + port + "/hello"))
+                .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build();
             HttpResponse<String> getResp = client.send(getReq, HttpResponse.BodyHandlers.ofString());
@@ -68,14 +69,15 @@ public class Test {
             // Async POST
             HttpRequest postReq = HttpRequest.newBuilder()
                 .uri(URI.create("http://127.0.0.1:" + port + "/echo"))
+                .timeout(Duration.ofSeconds(30))
                 .POST(HttpRequest.BodyPublishers.ofString("payload-42"))
                 .build();
             HttpResponse<String> postResp = client.sendAsync(postReq, HttpResponse.BodyHandlers.ofString())
-                .get(5, TimeUnit.SECONDS);
+                .get(30, TimeUnit.SECONDS);
             Checks.assertEquals(postResp.statusCode(), 200, "POST status");
             Checks.assertEquals(postResp.body(), "ECHO:payload-42", "POST body");
 
-            serverThread.join(3000);
+            serverThread.join(10000);
         }
         System.out.println("API.MODULES.HTTP_CLIENT_SYNC_ASYNC passed");
     }

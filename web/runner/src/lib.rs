@@ -120,6 +120,7 @@ impl Write for EventWriter {
             emit(
                 &json!({"id": self.id.load(Ordering::Relaxed), "type": "error", "message": "Output exceeded 1 MiB; execution stopped."}),
             )?;
+            shutdown();
             std::process::exit(1);
         }
         if !bytes.is_empty() {
@@ -499,8 +500,11 @@ thread_local! {
 /// `JoinHandle::join()` during `VM::drop` to panic if sessions remain in TLS
 /// when `main` returns.
 pub fn shutdown() {
-    COMPILER.with(|cell| *cell.borrow_mut() = None);
-    SHELL.with(|cell| *cell.borrow_mut() = None);
+    let compiler =
+        COMPILER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    let shell = SHELL.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    drop(compiler);
+    drop(shell);
 }
 
 async fn new_shell(

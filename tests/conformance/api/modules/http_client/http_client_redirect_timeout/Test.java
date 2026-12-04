@@ -61,7 +61,7 @@ public class Test {
             int port = slowServer.getLocalPort();
             Thread slowThread = new Thread(() -> {
                 try (Socket s = slowServer.accept()) {
-                    Thread.sleep(2000);
+                    Thread.sleep(5000);
                 } catch (Exception ignored) {}
             });
             slowThread.setDaemon(true);
