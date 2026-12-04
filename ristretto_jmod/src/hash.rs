@@ -482,6 +482,9 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("module");
+    #[cfg(target_family = "wasm")]
+    let pid = 0u32;
+    #[cfg(not(target_family = "wasm"))]
     let pid = std::process::id();
     let temp_name = format!(".{file_name}.{pid}.jmod.tmp");
     match path.parent() {
