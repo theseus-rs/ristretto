@@ -24,7 +24,6 @@
 mod annotation_writer;
 mod attribute_writer;
 mod class_writer;
-#[cfg(feature = "cli")]
 pub mod cli;
 mod code_writer;
 mod constant_writer;

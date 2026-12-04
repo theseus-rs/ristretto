@@ -8,14 +8,13 @@
 
 Ristretto VM is a [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se24/html/index.html)
 implementation written in pure Rust. It executes Java bytecode by interpreting class files loaded
-through the Ristretto classloader and embeds the JDK Java compiler.
+through the Ristretto classloader.
 
 ### Features
 
 - Standard runtime classes backed by LTS versions of [AWS Corretto](https://github.com/corretto).
 - Flexible class loading from directories, JARs, JMODs, JImage files, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode.
-- Reusable file and memory-only Java compilation APIs.
 - Interpreter support for all Java byte codes including invokedynamic.
 - Fully asynchronous, non-blocking execution using Rust async/await for:
     - java.lang.Thread
@@ -47,21 +46,7 @@ async fn main() -> ristretto_vm::Result<()> {
 }
 ```
 
-Java sources can be compiled directly from memory:
-
-```rust,ignore
-use ristretto_vm::{Compiler, CompilerError};
-
-#[tokio::main]
-async fn main() -> Result<(), CompilerError> {
-    let compiler = Compiler::default().await?;
-    let classes = compiler
-        .compile_source("Hello", "public class Hello {}")
-        .await?;
-    assert!(classes.get("Hello").is_some());
-    Ok(())
-}
-```
+For Java source compilation (file-oriented and in-memory), see [`ristretto_javac`](../ristretto_javac).
 
 ## Feature flags
 

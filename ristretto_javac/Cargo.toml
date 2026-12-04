@@ -1,7 +1,7 @@
 [package]
 authors.workspace = true
 categories.workspace = true
-description = "A javac compatible CLI."
+description = "A Java compiler (javac) library and CLI."
 documentation = "https://theseus-rs.github.io/ristretto/ristretto_javac/"
 edition.workspace = true
 keywords = ["java", "javac", "compiler", "cli"]
@@ -17,6 +17,10 @@ path-guid = "9638A1F3-3BA7-4599-B2B3-DAEECEC1E7AE"
 license = false
 eula = false
 
+[lib]
+name = "ristretto_javac"
+path = "src/lib.rs"
+
 [[bin]]
 name = "javac"
 path = "src/main.rs"
@@ -25,7 +29,10 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+ristretto_classloader = { path = "../ristretto_classloader", version = "0.35.0", default-features = false }
 ristretto_vm = { path = "../ristretto_vm", version = "0.35.0", default-features = false }
+thiserror = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
@@ -38,6 +45,7 @@ tokio = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
@@ -46,3 +54,7 @@ tls-native-tls = ["ristretto_vm/tls-native-tls"]
 tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
 tls-rustls-ring = ["ristretto_vm/tls-rustls-ring"]
 url = ["ristretto_vm/url"]
+
+[[bench]]
+harness = false
+name = "compiler"

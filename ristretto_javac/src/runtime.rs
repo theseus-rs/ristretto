@@ -1,11 +1,11 @@
-use crate::{Configuration, Error};
 use ristretto_classfile::JAVA_8;
 use ristretto_classloader::runtime;
+use ristretto_vm::{Configuration, Error as VmError};
 use std::path::PathBuf;
 
-pub(super) async fn java8_tools_jar(
+pub(crate) async fn java8_tools_jar(
     configuration: &Configuration,
-) -> Result<Option<PathBuf>, Error> {
+) -> ristretto_vm::Result<Option<PathBuf>> {
     let (java_home, java_version) = if let Some(java_home) = configuration.java_home() {
         let (_, java_version, _) = runtime::home_class_loader(java_home).await?;
         (java_home.clone(), java_version)
@@ -26,7 +26,7 @@ pub(super) async fn java8_tools_jar(
     if tools_jar.is_file() {
         Ok(Some(tools_jar))
     } else {
-        Err(Error::InternalError(format!(
+        Err(VmError::InternalError(format!(
             "Java 8 compiler tools not found at {}",
             tools_jar.display()
         )))

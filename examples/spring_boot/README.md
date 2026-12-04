@@ -6,7 +6,7 @@ An end-to-end showcase running a **Spring Boot 4.2.0** REST API and a separate *
 
 1. **Embedded PostgreSQL 19.0.0 (`postgresql_embedded`)**: Downloads/reuses cached PostgreSQL 19.0.0 binaries and starts a fresh temporary database instance.
 2. **Native POM & Dependency Resolution (`ristretto_pom` + `ristretto_resolver`)**: Reads [pom.xml](pom.xml) directly, resolves Spring Boot 4.2.0 (`spring-boot-starter-webmvc`, `spring-boot-starter-jdbc`, `org.postgresql:postgresql`), and caches artifacts locally.
-3. **Embedded Java Compilation (`ristretto_vm::Compiler`)**: Compiles the Spring Boot server sources and the Java HTTP client sources under `src/main/java`.
+3. **Embedded Java Compilation (`ristretto_javac::Compiler`)**: Compiles the Spring Boot server sources and the Java HTTP client sources under `src/main/java`.
 4. **Concurrent Multi-VM Execution (`ristretto_vm::VM`)**:
    - **Server VM (`[server]`)**: Runs Spring Boot with embedded Tomcat and `JdbcClient` against PostgreSQL 19.0.0, serving `/api/tasks` CRUD endpoints (`POST`, `GET`, `PUT`, `DELETE`).
    - **Client VM (`[client]`)**: Runs an isolated second Ristretto VM using `java.net.http.HttpClient` to exercise every CRUD operation and verify `404` handling.

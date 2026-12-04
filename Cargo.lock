@@ -519,6 +519,7 @@ dependencies = [
 name = "compiler"
 version = "0.35.0"
 dependencies = [
+ "ristretto_javac",
  "ristretto_vm",
  "tempfile",
  "tokio",
@@ -1897,6 +1898,7 @@ dependencies = [
 name = "in_memory_compiler"
 version = "0.35.0"
 dependencies = [
+ "ristretto_javac",
  "ristretto_vm",
  "tokio",
 ]
@@ -3645,8 +3647,12 @@ dependencies = [
 name = "ristretto_javac"
 version = "0.35.0"
 dependencies = [
+ "criterion",
+ "ristretto_classfile",
+ "ristretto_classloader",
  "ristretto_vm",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing-subscriber",
 ]
@@ -3710,6 +3716,7 @@ version = "0.35.0"
 dependencies = [
  "ristretto_classfile",
  "ristretto_classloader",
+ "ristretto_javac",
  "ristretto_javap",
  "ristretto_vm",
  "serde",
@@ -3810,7 +3817,6 @@ dependencies = [
  "stacker",
  "sysinfo",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4172,6 +4178,7 @@ version = "0.35.0"
 dependencies = [
  "dirs 7.0.0",
  "postgresql_embedded",
+ "ristretto_javac",
  "ristretto_resolver",
  "ristretto_vm",
  "tempfile",

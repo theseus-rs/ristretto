@@ -10,7 +10,7 @@
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
 use ristretto_classfile::ClassFile;
 use ristretto_classloader::runtime;
-use ristretto_vm::{Compiler, ConfigurationBuilder};
+use ristretto_javac::Compiler;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -85,10 +85,7 @@ impl Fixture {
 }
 
 async fn new_compiler(interpreted: bool) -> Result<Compiler> {
-    let configuration = ConfigurationBuilder::new()
-        .interpreted(interpreted)
-        .build()?;
-    Ok(Compiler::new(configuration).await?)
+    Ok(Compiler::builder().interpreted(interpreted).build().await?)
 }
 
 fn benchmarks(criterion: &mut Criterion) {

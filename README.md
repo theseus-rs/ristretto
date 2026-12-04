@@ -155,7 +155,7 @@ Run the application with `cargo run`.
 
 ### Java Compiler (`javac`) CLI & Rust API
 
-The `javac` compiler is available as a separate Cargo package:
+The `javac` compiler is available as both a CLI and a reusable Rust library (`ristretto_javac`):
 
 ```shell
 cargo install ristretto_javac
@@ -165,12 +165,13 @@ javac -d classes HelloWorld.java
 Rust applications can also embed and reuse the compiler:
 
 ```rust
-use ristretto_vm::{Compiler, CompilerError};
+use ristretto_javac::{Compiler, Result};
 
 #[tokio::main]
-async fn main() -> Result<(), CompilerError> {
+async fn main() -> Result<()> {
     let compiler = Compiler::default().await?;
     compiler.compile(&["-d", "classes", "HelloWorld.java"]).await?;
+    compiler.shutdown().await?;
     Ok(())
 }
 ```

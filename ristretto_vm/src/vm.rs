@@ -469,7 +469,8 @@ impl VM {
     }
 
     /// Get the class loader
-    pub(crate) fn class_loader(&self) -> Arc<RwLock<Arc<ClassLoader>>> {
+    #[must_use]
+    pub fn class_loader(&self) -> Arc<RwLock<Arc<ClassLoader>>> {
         self.class_loader.clone()
     }
 
@@ -1377,6 +1378,23 @@ impl VM {
             .run(async move {
                 let thread = self.primordial_thread().await?;
                 thread.object(class_name, descriptor, parameters).await
+            })
+            .await
+    }
+
+    /// Convert a Rust value to a Java object using the VM's primordial thread.
+    ///
+    /// # Errors
+    ///
+    /// if the value cannot be converted to a Java object
+    pub async fn to_object<T>(&self, value: &T) -> Result<Value>
+    where
+        T: ristretto_types::JavaObject<Thread> + ?Sized,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                ristretto_types::JavaObject::to_object(value, &*thread).await
             })
             .await
     }

@@ -1,6 +1,9 @@
+#![cfg(not(target_family = "wasm"))]
+
 use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::runtime;
-use ristretto_vm::{ClassPath, Compiler, ConfigurationBuilder, Error, JavaError, VM};
+use ristretto_javac::Compiler;
+use ristretto_vm::{ClassPath, ConfigurationBuilder, Error, JavaError, VM};
 use std::error;
 use std::ffi::OsString;
 use std::fs;

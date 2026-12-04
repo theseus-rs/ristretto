@@ -20,7 +20,7 @@ resolution, and `javax.sound` audio/MIDI playback.
 | [`class_loader`](class_loader/README.md) | Load a compiled class from a local directory class path | `cd examples/class_loader && cargo run` |
 | [`runtime_class_loader`](runtime_class_loader/README.md) | Load `java.util.HashMap` from an AWS Corretto Java 21 runtime | `cargo run -p runtime_class_loader` |
 
-### Embedded JVM & Java Compiler (`ristretto_vm`)
+### Embedded JVM & Java Compiler (`ristretto_vm` + `ristretto_javac`)
 
 | Example | Description | Quick Run |
 |---|---|---|

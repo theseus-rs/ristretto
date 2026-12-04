@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='A javac compatible CLI.'
+            Description='A Java compiler (javac) library and CLI.'
             Manufacturer='Brian Heineman'
             InstallerVersion='450'
             Languages='1033'

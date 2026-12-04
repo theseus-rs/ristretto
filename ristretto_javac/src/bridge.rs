@@ -1,27 +1,24 @@
-use super::{CompiledClasses, CompilerError, JavaSource};
-use crate::{Class, Error, VM, Value};
+use crate::{CompiledClasses, Error, JavaSource, Result};
 use ristretto_classfile::ClassFile;
+use ristretto_vm::{Class, Error as VmError, VM, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
 
-pub(super) const BRIDGE_CLASS: &str = "org.ristretto.compiler.CompilerBridge";
-pub(super) const BRIDGE_COMPILE_METHOD: &str = concat!(
+pub(crate) const BRIDGE_CLASS: &str = "org.ristretto.compiler.CompilerBridge";
+pub(crate) const BRIDGE_COMPILE_METHOD: &str = concat!(
     "compile([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)",
     "[Ljava/lang/Object;"
 );
 
 const BRIDGE_CLASSES: &[&[u8]] = &[
-    include_bytes!("classes/org/ristretto/compiler/CompilerBridge.class"),
-    include_bytes!("classes/org/ristretto/compiler/CompilerBridge$MemoryFileManager.class"),
-    include_bytes!("classes/org/ristretto/compiler/CompilerBridge$MemoryOutput.class"),
-    include_bytes!("classes/org/ristretto/compiler/CompilerBridge$Source.class"),
+    include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge.class"),
+    include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge$MemoryFileManager.class"),
+    include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge$MemoryOutput.class"),
+    include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge$Source.class"),
 ];
 
-pub(super) fn validate_memory_arguments<O>(
-    sources: &[JavaSource],
-    options: &[O],
-) -> Result<(), CompilerError>
+pub(crate) fn validate_memory_arguments<O>(sources: &[JavaSource], options: &[O]) -> Result<()>
 where
     O: AsRef<OsStr>,
 {
@@ -30,40 +27,43 @@ where
             .iter()
             .any(|source| source.class_name.trim().is_empty())
     {
-        return Err(CompilerError::InvalidArguments);
+        return Err(Error::InvalidArguments);
     }
 
     if options.iter().any(|option| {
         let option = option.as_ref();
         option == "-d" || option == "-s" || option == "-h"
     }) {
-        return Err(CompilerError::InvalidArguments);
+        return Err(Error::InvalidArguments);
     }
     Ok(())
 }
 
-pub(super) fn parse_bridge_result(result: &Value) -> Result<CompiledClasses, CompilerError> {
-    let (_, values) = result.as_class_vec_ref().map_err(Error::from)?;
+pub(crate) fn parse_bridge_result(result: &Value) -> Result<CompiledClasses> {
+    let (_, values) = result.as_class_vec_ref().map_err(VmError::from)?;
     let Some(status) = values.first() else {
-        return Err(Error::InternalError("compiler bridge returned no status".to_string()).into());
-    };
-    let status = status.as_i32().map_err(Error::from)?;
-    CompilerError::from_exit_code(status)?;
-    if values.len() % 2 == 0 {
         return Err(
-            Error::InternalError("compiler bridge returned malformed output".to_string()).into(),
+            VmError::InternalError("compiler bridge returned no status".to_string()).into(),
         );
+    };
+    let status = status.as_i32().map_err(VmError::from)?;
+    Error::from_exit_code(status)?;
+    if values.len() % 2 == 0 {
+        return Err(VmError::InternalError(
+            "compiler bridge returned malformed output".to_string(),
+        )
+        .into());
     }
 
     let entries = values.get(1..).ok_or_else(|| {
-        Error::InternalError("compiler bridge returned malformed output".to_string())
+        VmError::InternalError("compiler bridge returned malformed output".to_string())
     })?;
     let mut classes = BTreeMap::new();
     for [class_name, bytecode] in entries.as_chunks::<2>().0 {
-        let class_name = class_name.as_string().map_err(Error::from)?;
+        let class_name = class_name.as_string().map_err(VmError::from)?;
         let bytecode = bytecode
             .as_byte_vec_ref()
-            .map_err(Error::from)?
+            .map_err(VmError::from)?
             .iter()
             .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
             .collect();
@@ -72,14 +72,14 @@ pub(super) fn parse_bridge_result(result: &Value) -> Result<CompiledClasses, Com
     Ok(CompiledClasses(classes))
 }
 
-pub(super) async fn register_bridge_classes(vm: &Arc<VM>) -> Result<(), Error> {
+pub(crate) async fn register_bridge_classes(vm: &Arc<VM>) -> ristretto_vm::Result<()> {
     let class_loader_lock = vm.class_loader();
     let class_loader = class_loader_lock.read().await;
     for bytecode in BRIDGE_CLASSES {
         let class_file = ClassFile::from_bytes(bytecode)?;
         let class =
-            Class::from(Some(Arc::downgrade(&class_loader)), class_file).map_err(Error::from)?;
-        class_loader.register(class).await.map_err(Error::from)?;
+            Class::from(Some(Arc::downgrade(&class_loader)), class_file).map_err(VmError::from)?;
+        class_loader.register(class).await.map_err(VmError::from)?;
     }
     Ok(())
 }
@@ -108,7 +108,7 @@ mod tests {
         assert!(validate_memory_arguments(&sources, &[] as &[&str]).is_ok());
         for option in ["-d", "-s", "-h"] {
             let result = validate_memory_arguments(&sources, &[option]);
-            assert!(matches!(result, Err(CompilerError::InvalidArguments)));
+            assert!(matches!(result, Err(Error::InvalidArguments)));
         }
     }
 }

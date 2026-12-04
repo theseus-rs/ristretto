@@ -1,5 +1,5 @@
 //! Compile a `.java` source file on disk and execute the generated class in an embedded JVM using
-//! `ristretto_vm`.
+//! `ristretto_javac` and `ristretto_vm`.
 //!
 //! Compiles `HelloWorld.java` into a temporary output directory using `javac` flags via
 //! [`Compiler::compile`], then boots a [`VM`] whose [`ClassPath`] points to that directory and
@@ -11,7 +11,8 @@
 
 #![forbid(unsafe_code)]
 
-use ristretto_vm::{ClassPath, Compiler, ConfigurationBuilder, VM, Value};
+use ristretto_javac::Compiler;
+use ristretto_vm::{ClassPath, ConfigurationBuilder, VM, Value};
 use std::ffi::OsString;
 use std::path::PathBuf;
 

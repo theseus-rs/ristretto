@@ -55,13 +55,19 @@ pub struct Configuration {
 }
 
 impl Configuration {
-    pub(crate) fn prepend_bootstrap_class_path<P: AsRef<std::ffi::OsStr>>(&mut self, path: P) {
+    /// Prepends an entry to the bootstrap class path.
+    ///
+    /// Entries on the bootstrap class path are searched before the runtime's standard
+    /// bootstrap libraries (for example, prepending Java 8's `lib/tools.jar`).
+    pub fn prepend_bootstrap_class_path<P: AsRef<std::ffi::OsStr>>(&mut self, path: P) {
         let mut entries = vec![ClassPathEntry::new(path)];
         entries.extend(self.bootstrap_class_path.iter().cloned());
         self.bootstrap_class_path = ClassPath::new(entries);
     }
 
-    pub(crate) fn bootstrap_class_path(&self) -> &ClassPath {
+    /// Returns a reference to the bootstrap class path configuration.
+    #[must_use]
+    pub fn bootstrap_class_path(&self) -> &ClassPath {
         &self.bootstrap_class_path
     }
 
