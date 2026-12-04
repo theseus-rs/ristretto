@@ -36,6 +36,7 @@ use ristretto_resolver::{
     Error as ResolverError, FileCache, FileDestination, RemoteRepository, ResolutionRequest,
     Resolver,
 };
+#[cfg(not(target_family = "wasm"))]
 use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 #[cfg(not(target_family = "wasm"))]
 use std::env;
