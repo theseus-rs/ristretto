@@ -441,6 +441,7 @@ fn guard_ffi<R: Default>(
         tracing::error!("panic caught at fast JIT FFI boundary: {name}");
         if !ctx.is_null() {
             // Force immediate unwind out of native code so loops never spin on a panicked runtime.
+            // SAFETY: `ctx` is non-null and points to the live `FastJitContext` from `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             jit_ctx.pending_exception = 1;
             vm_ctx.pending_host_error = Some(InternalError(format!(
@@ -466,6 +467,7 @@ extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {
         ctx,
         "jit_fast_safepoint_poll",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let (cur, lim, mw) = vm_ctx.gc_ctx.jit_poll_safepoint(
                 jit_ctx.tlab_cursor,
@@ -487,6 +489,7 @@ extern "C" fn jit_fast_satb_barrier(ctx: *mut FastJitContext, old_ref: i64) {
         ctx,
         "jit_fast_satb_barrier",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (_, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let ptr = old_ref as usize as *mut ObjectHeader;
             vm_ctx.gc.record_satb_old_ref(ptr);
@@ -499,6 +502,7 @@ extern "C" fn jit_fast_card_mark_slow(ctx: *mut FastJitContext, owner: i64, slot
         ctx,
         "jit_fast_card_mark_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (_, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let owner_ptr = owner as usize as *mut ObjectHeader;
             // SAFETY: `owner_ptr` is a live flat heap object header passed by the attached mutator.
@@ -527,7 +531,9 @@ extern "C" fn jit_fast_alloc_object_slow(
         ctx,
         "jit_fast_alloc_object_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `ic_ptr` points to a pinned `AllocIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             let state = ic.state.load(Ordering::Acquire);
 
@@ -562,7 +568,9 @@ extern "C" fn jit_fast_alloc_object_slow(
             }
 
             // First-time resolution & initialization (or `Reference` subclass / large instance).
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
@@ -646,6 +654,7 @@ extern "C" fn jit_fast_newarray_slow(
         ctx,
         "jit_fast_newarray_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             if count < 0 {
                 record_error(
@@ -743,7 +752,9 @@ extern "C" fn jit_fast_anewarray_slow(
         ctx,
         "jit_fast_anewarray_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `ic_ptr` points to a pinned `AllocIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             let mut type_id = if ic.state.load(Ordering::Acquire) == AllocIc::READY {
                 ic.type_id.load(Ordering::Relaxed)
@@ -754,7 +765,9 @@ extern "C" fn jit_fast_anewarray_slow(
             // Resolve array class FIRST (JVMS: resolution errors precede NegativeArraySizeException?
             // Actually JVMS §6.5.anewarray resolves class or checks count; resolving first populates IC).
             if type_id == 0 {
+                // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
                 let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+                // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
                 let ic_table = unsafe { &*ic_table_ptr };
                 let thread = vm_ctx.thread.clone();
                 let gc = vm_ctx.gc.clone();
@@ -858,8 +871,11 @@ extern "C" fn jit_fast_multianewarray_slow(
         ctx,
         "jit_fast_multianewarray_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: JIT stack-allocates `dims_len` initialized `i32` counts live for this copy.
             let dims = unsafe { std::slice::from_raw_parts(dims_ptr, dims_len as usize) }.to_vec();
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -902,9 +918,13 @@ extern "C" fn jit_fast_getfield_slow(
         ctx,
         "jit_fast_getfield_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
@@ -984,9 +1004,13 @@ extern "C" fn jit_fast_putfield_slow(
         ctx,
         "jit_fast_putfield_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
@@ -1068,9 +1092,13 @@ extern "C" fn jit_fast_getstatic_slow(
         ctx,
         "jit_fast_getstatic_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
 
@@ -1135,9 +1163,13 @@ extern "C" fn jit_fast_putstatic_slow(
         ctx,
         "jit_fast_putstatic_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
@@ -1208,6 +1240,7 @@ extern "C" fn jit_fast_aastore_slow(
         ctx,
         "jit_fast_aastore_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
             let Some(arr_obj) =
@@ -1242,6 +1275,7 @@ extern "C" fn jit_fast_checkcast_slow(
         ctx,
         "jit_fast_checkcast_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
             let Some(obj_rooted) =
@@ -1249,8 +1283,11 @@ extern "C" fn jit_fast_checkcast_slow(
             else {
                 return;
             };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -1291,6 +1328,7 @@ extern "C" fn jit_fast_instanceof_slow(
         ctx,
         "jit_fast_instanceof_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
             let Some(obj_rooted) =
@@ -1298,8 +1336,11 @@ extern "C" fn jit_fast_instanceof_slow(
             else {
                 return 0;
             };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -1378,7 +1419,9 @@ extern "C" fn jit_fast_ldc_slow(
         ctx,
         "jit_fast_ldc_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -1416,11 +1459,16 @@ extern "C" fn jit_fast_invoke_slow(
         ctx,
         "jit_fast_invoke_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `ic_ptr` points to a pinned `CallIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
+            // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let raw_args = if nargs > 0 {
+                // SAFETY: `nargs > 0` and JIT passes a valid stack buffer of `nargs` initialized `u64` words.
                 unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) }.to_vec()
             } else {
                 Vec::new()
@@ -1664,6 +1712,7 @@ extern "C" fn jit_fast_throw_npe(ctx: *mut FastJitContext, bci: i32) {
         ctx,
         "jit_fast_throw_npe",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
         }),
@@ -1675,6 +1724,7 @@ extern "C" fn jit_fast_throw_aioobe(ctx: *mut FastJitContext, bci: i32, index: i
         ctx,
         "jit_fast_throw_aioobe",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             record_error(
                 jit_ctx,
@@ -1695,6 +1745,7 @@ extern "C" fn jit_fast_throw_arith(ctx: *mut FastJitContext, bci: i32) {
         ctx,
         "jit_fast_throw_arith",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             record_error(
                 jit_ctx,
@@ -1711,6 +1762,7 @@ extern "C" fn jit_fast_throw_stack_overflow(ctx: *mut FastJitContext, bci: i32) 
         ctx,
         "jit_fast_throw_stack_overflow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             record_error(
                 jit_ctx,
@@ -1727,6 +1779,7 @@ extern "C" fn jit_fast_athrow(ctx: *mut FastJitContext, bci: i32, exc: i64) {
         ctx,
         "jit_fast_athrow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
             if let Some(exc_obj) =
@@ -1751,6 +1804,7 @@ extern "C" fn jit_fast_exception_matches(
         ctx,
         "jit_fast_exception_matches",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             if vm_ctx.pending_host_error.is_some() {
                 return 0;
@@ -1758,6 +1812,7 @@ extern "C" fn jit_fast_exception_matches(
             let Some(exc_obj) = vm_ctx.pending_exception_root.clone() else {
                 return 0;
             };
+            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
             let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -1779,6 +1834,7 @@ extern "C" fn jit_fast_take_exception(ctx: *mut FastJitContext) -> i64 {
         ctx,
         "jit_fast_take_exception",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let exc = jit_ctx.pending_exception as i64;
             jit_ctx.pending_exception = 0;

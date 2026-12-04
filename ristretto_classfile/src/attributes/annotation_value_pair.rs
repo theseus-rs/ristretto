@@ -104,10 +104,10 @@ impl AnnotationValuePair {
     /// );
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<AnnotationValuePair> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let name_index = bytes.read_u16()?;
         let value = AnnotationElement::from_bytes(bytes)?;
-        let annotation_value_pair = AnnotationValuePair { name_index, value };
+        let annotation_value_pair = Self { name_index, value };
 
         Ok(annotation_value_pair)
     }
@@ -168,7 +168,7 @@ impl fmt::Display for AnnotationValuePair {
     /// let output = pair.to_string();
     /// assert_eq!(output, "name_index: 5, value: String { const_value_index: 10 }");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "name_index: {}, value: {}", self.name_index, self.value)
     }
 }
@@ -205,7 +205,7 @@ mod test {
 
         let mut bytes = Vec::new();
         annotation_value_pair.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(&expected_bytes);
         assert_eq!(
             annotation_value_pair,

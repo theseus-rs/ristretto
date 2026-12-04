@@ -128,6 +128,10 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 
         // We intentionally leak the child handle here (sans pipes). The process will be
         // managed by destroyProcess/waitForProcessExit using the pid.
+        #[expect(
+            clippy::mem_forget,
+            reason = "child process lifecycle is managed via its PID by destroyProcess/waitForProcessExit"
+        )]
         std::mem::forget(child);
 
         let pid = i32::try_from(child_pid)?;
@@ -385,7 +389,7 @@ pub fn create<T: Thread + 'static>(
     let handle = raw_handle as i64;
 
     // Set stdHandles to -1 (null streams)
-    if let Some(ref handles_gc) = std_handles_ref {
+    if let Some(handles_gc) = &std_handles_ref {
         let mut guard = handles_gc.as_reference_mut()?;
         if let FlatReferenceMut::LongArray(handles) = &mut guard {
             for slot in handles.iter_mut().take(3) {
@@ -446,7 +450,6 @@ pub async fn wait_for_timeout_interruptibly<T: Thread + 'static>(
 /// Gets the exit code of a process.
 #[cfg(target_os = "windows")]
 #[expect(clippy::cast_possible_wrap)]
-#[cfg(target_os = "windows")]
 #[intrinsic_method("java/lang/ProcessImpl.getExitCodeProcess(J)I", Any)]
 pub fn get_exit_code_process<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -521,17 +524,13 @@ fn parse_windows_command_line(cmdstr: &str) -> (String, String) {
     let trimmed = cmdstr.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
         // Quoted program name
-        if let Some(end) = rest.find('"') {
-            let program = &rest[..end];
-            let args = rest[end + 1..].trim_start();
-            (program.to_string(), args.to_string())
+        if let Some((program, args)) = rest.split_once('"') {
+            (program.to_string(), args.trim_start().to_string())
         } else {
             (trimmed.to_string(), String::new())
         }
-    } else if let Some(space) = trimmed.find(' ') {
-        let program = &trimmed[..space];
-        let args = trimmed[space + 1..].trim_start();
-        (program.to_string(), args.to_string())
+    } else if let Some((program, args)) = trimmed.split_once(' ') {
+        (program.to_string(), args.trim_start().to_string())
     } else {
         (trimmed.to_string(), String::new())
     }
@@ -1041,6 +1040,7 @@ mod tests {
         assert_ne!(handle, 0);
         // Cleanup: convert back to a File and drop it; also remove the temp file.
         #[expect(unsafe_code)]
+        // SAFETY: `handle` is a valid owned Windows file handle returned by `open_for_atomic_append`.
         unsafe {
             use std::os::windows::io::FromRawHandle;
             let _ = std::fs::File::from_raw_handle(handle as *mut std::ffi::c_void);
@@ -1165,6 +1165,7 @@ mod tests {
         let handle = result.as_i64()?;
         assert_ne!(handle, 0);
         #[expect(unsafe_code)]
+        // SAFETY: `handle` is a valid owned Windows file handle returned by `open_for_atomic_append_windows_v8`.
         unsafe {
             use std::os::windows::io::FromRawHandle;
             let _ = std::fs::File::from_raw_handle(handle as *mut std::ffi::c_void);

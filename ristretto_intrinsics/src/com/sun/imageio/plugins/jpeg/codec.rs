@@ -146,41 +146,46 @@ impl Bank {
     }
 
     fn parse(&mut self, marker: u8, mut data: &[u8]) -> CodecResult<()> {
-        while !data.is_empty() {
-            let info = data[0];
+        while let Some((&info, rest)) = data.split_first() {
             let id = usize::from(info & 15);
             if id > 3 || info >> 4 > 1 {
                 return Err("Invalid JPEG table selector".into());
             }
-            data = &data[1..];
+            data = rest;
             if marker == 0xdb {
                 let bytes = if info >> 4 == 0 { 64 } else { 128 };
-                if data.len() < bytes {
+                let Some((table_bytes, remaining)) = data.split_at_checked(bytes) else {
                     return Err("Truncated JPEG quantization table".into());
-                }
+                };
                 let mut q = [0; 64];
-                for (k, &natural) in ZIGZAG_ORDER.iter().enumerate() {
-                    q[natural] = if bytes == 64 {
-                        u16::from(data[k])
-                    } else {
-                        u16::from_be_bytes([data[k * 2], data[k * 2 + 1]])
-                    };
+                if bytes == 64 {
+                    for (&natural, &byte) in ZIGZAG_ORDER.iter().zip(table_bytes) {
+                        q[natural] = u16::from(byte);
+                    }
+                } else {
+                    for (&natural, pair) in ZIGZAG_ORDER.iter().zip(table_bytes.as_chunks::<2>().0)
+                    {
+                        q[natural] = u16::from_be_bytes(*pair);
+                    }
                 }
                 self.q[id] = Some(q);
-                data = &data[bytes..];
+                data = remaining;
             } else {
-                if data.len() < 16 {
+                let Some((lengths, rest)) = data.split_first_chunk::<16>() else {
                     return Err("Truncated JPEG Huffman table".into());
-                }
+                };
                 let mut bits = [0; 17];
-                bits[1..].copy_from_slice(&data[..16]);
+                bits[1..].copy_from_slice(lengths);
                 let n: usize = bits.iter().map(|&b| usize::from(b)).sum();
-                if n > 256 || data.len() < 16 + n {
+                if n > 256 {
                     return Err("Invalid JPEG Huffman table".into());
                 }
+                let Some((values, remaining)) = rest.split_at_checked(n) else {
+                    return Err("Invalid JPEG Huffman table".into());
+                };
                 let table = HuffmanTableDef {
                     bits,
-                    values: data[16..16 + n].to_vec(),
+                    values: values.to_vec(),
                 };
                 validate_huffman(&table)?;
                 if info >> 4 == 0 {
@@ -188,7 +193,7 @@ impl Bank {
                 } else {
                     self.ac[id] = Some(table);
                 }
-                data = &data[16 + n..];
+                data = remaining;
             }
         }
         Ok(())
@@ -258,10 +263,10 @@ fn segment<'a>(bytes: &'a [u8], pos: &mut usize) -> CodecResult<Option<Segment<'
                 data: &[],
             }));
         }
-        let pair = bytes
-            .get(*pos..*pos + 2)
-            .ok_or("Truncated JPEG marker length")?;
-        let len = usize::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let Some(&[high, low]) = bytes.get(*pos..*pos + 2) else {
+            return Err("Truncated JPEG marker length".into());
+        };
+        let len = usize::from(u16::from_be_bytes([high, low]));
         if len < 2 {
             return Err("Invalid JPEG marker length".into());
         }
@@ -294,22 +299,25 @@ impl Header {
         if !matches!(part.code, 0xc0..=0xc2) {
             return Err("Unsupported JPEG coding process".into());
         }
-        let data = part.data;
-        if data.len() < 6 || data[0] != 8 {
+        let Some((&[precision, h0, h1, w0, w1, count], rest)) = part.data.split_first_chunk::<6>()
+        else {
+            return Err("Unsupported JPEG sample precision".into());
+        };
+        if precision != 8 {
             return Err("Unsupported JPEG sample precision".into());
         }
-        let n = usize::from(data[5]);
-        if !(1..=4).contains(&n) || data.len() != 6 + 3 * n {
+        let n = usize::from(count);
+        if !(1..=4).contains(&n) || rest.len() != 3 * n {
             return Err("Invalid JPEG component count".into());
         }
-        let height = usize::from(u16::from_be_bytes([data[1], data[2]]));
-        let width = usize::from(u16::from_be_bytes([data[3], data[4]]));
+        let height = usize::from(u16::from_be_bytes([h0, h1]));
+        let width = usize::from(u16::from_be_bytes([w0, w1]));
         if width == 0 || height == 0 {
             return Err("Empty JPEG image".into());
         }
 
         let mut components = Vec::new();
-        for c in data[6..].as_chunks::<3>().0 {
+        for c in rest.as_chunks::<3>().0 {
             let (h, v, q) = (
                 usize::from(c[1] >> 4),
                 usize::from(c[1] & 15),
@@ -566,7 +574,7 @@ impl Codec {
             .row(row)
     }
 
-    pub fn finish_pass(&mut self) -> CodecResult<Option<i32>> {
+    pub fn finish_pass(&self) -> CodecResult<Option<i32>> {
         self.kind(false)?;
         self.reader
             .as_ref()

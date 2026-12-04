@@ -34,32 +34,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[expect(clippy::too_many_lines, reason = "self-contained endurance driver")]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let seconds = argument(1, 60_u64);
-    let workers = argument(2, 4_usize);
-    let rate = argument(3, 10_000_u64).max(1);
-    let heap_mib = argument(4, 64_usize);
+    let seconds = argument(1, 60u64);
+    let workers = argument(2, 4usize);
+    let rate = argument(3, 10_000u64).max(1);
+    let heap_mib = argument(4, 64usize);
     let compact = argument(5, true);
     let enforce = argument(6, false);
     let diagnostics = argument(7, false);
     let predictive = argument(8, false);
     let root_slots = argument(9, false);
-    let mark_batch_size = argument(10, 1_usize);
+    let mark_batch_size = argument(10, 1usize);
     let independent_marking = argument(11, false);
-    let metadata_shards = argument(12, 1_usize);
+    let metadata_shards = argument(12, 1usize);
     let work_stealing = argument(13, false);
     let context_roots = argument(14, false);
-    let barrier_records = argument(15, 0_usize);
+    let barrier_records = argument(15, 0usize);
     let local_allocation = argument(16, false);
     let adaptive_workers = argument(17, false);
     let independent_relocation = argument(18, false);
     let cost_aware_relocation = argument(19, false);
-    let relocation_reserve_bytes = argument(20, 0_usize);
+    let relocation_reserve_bytes = argument(20, 0usize);
     let concurrent_publication = argument(21, false);
     let overlapping_generations = argument(22, false);
-    let region_shards = argument(23, 1_usize);
-    let old_collection_interval = argument(27, 0_usize);
+    let region_shards = argument(23, 1usize);
+    let old_collection_interval = argument(27, 0usize);
     let independent_phases = argument(24, false);
-    let telemetry_ms = argument(25, 1000_u64);
+    let telemetry_ms = argument(25, 1000u64);
     let mode = argument(26, "sync".to_string());
     if mode != "sync" && mode != "async" {
         return Err("endurance mode must be sync or async".into());
@@ -126,9 +126,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut samples = Histogram::default();
     let mut arrivals = Histogram::default();
     let mut steps = Histogram::default();
-    let mut random = 0x53a9_07b1_0042_ef15_u64;
-    let mut iterations = 0_u64;
-    let mut peak_backlog = 0_u64;
+    let mut random = 0x53a9_07b1_0042_ef15u64;
+    let mut iterations = 0u64;
+    let mut peak_backlog = 0u64;
     let mut peak_committed = 0;
     let mut peak_live = 0;
     let mut telemetry = capacity::Telemetry::new(telemetry_ms, seconds)?;
@@ -381,8 +381,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "young_cycles": stats.young_collections, "full_cycles": stats.full_collections, "old_cycles": stats.old_collections,
             "collection_wall_time_ns": stats.total_collection_time.as_nanos(),
             "caller_assistance_us": stats.total_pause_time_us,
-            "bytes_copied": 0_usize, "bytes_staged": 0_usize,
-            "bytes_recopied": 0_usize, "destination_failures": 0_usize,
+            "bytes_copied": 0usize, "bytes_staged": 0usize,
+            "bytes_recopied": 0usize, "destination_failures": 0usize,
             "relocations": regions.relocations, "regions_released": regions.regions_reclaimed,
             "final_live_objects": stats.live_objects, "final_occupied_bytes": regions.occupied_bytes,
             "regions": region_stats::snapshot(regions),

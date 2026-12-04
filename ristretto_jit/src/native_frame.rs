@@ -13,7 +13,10 @@ pub(super) const PROBE_SYMBOL: &str = "ristretto_jit_native_frame_probe";
 const FRAME_SETUP_BYTES: usize = 16;
 const WORD_ALIGN_SHIFT: u8 = 3; // Eight-byte stack slot alignment.
 
-pub(super) fn word_stack_slot(builder: &mut FunctionBuilder, words: usize) -> Result<StackSlot> {
+pub(super) fn word_stack_slot(
+    builder: &mut FunctionBuilder<'_>,
+    words: usize,
+) -> Result<StackSlot> {
     let bytes = u32::try_from(words)?
         .checked_mul(types::I64.bytes())
         .ok_or_else(|| Error::InternalError("stack slot size overflow".to_owned()))?;
@@ -36,7 +39,7 @@ pub(super) extern "C" fn probe() {}
 pub(super) struct SizeProbe(StackSlot);
 
 impl SizeProbe {
-    pub(super) fn new(builder: &mut FunctionBuilder) -> Self {
+    pub(super) fn new(builder: &mut FunctionBuilder<'_>) -> Self {
         Self(builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             types::I64.bytes(),
@@ -48,7 +51,7 @@ impl SizeProbe {
         self.0
     }
 
-    pub(super) fn initialize(&self, builder: &mut FunctionBuilder) {
+    pub(super) fn initialize(&self, builder: &mut FunctionBuilder<'_>) {
         let null = builder.ins().iconst(types::I64, 0);
         builder.ins().stack_store(types::I64, null, self.0, 0);
     }
@@ -59,7 +62,7 @@ impl SizeProbe {
     pub(super) fn emit_cold_path(
         &self,
         module: &mut JITModule,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         arguments_length: Value,
         body: Block,
         failure: Block,
@@ -158,7 +161,9 @@ mod tests {
             Err(Error::UnsupportedMethod(_))
         ));
         // Safety: the rejected fixture never yields an executable function owner.
-        unsafe { module.free_memory() };
+        unsafe {
+            module.free_memory();
+        }
         Ok(())
     }
 
@@ -176,7 +181,7 @@ mod tests {
         let failure = builder.create_block();
         builder.switch_to_block(entry);
         builder.append_block_params_for_function_params(entry);
-        let (_, count, _, result) = Compiler::function_pointers(&mut builder, entry)?;
+        let (_, count, _, result) = Compiler::function_pointers(&builder, entry)?;
         let probe = SizeProbe::new(&mut builder);
         probe.emit_cold_path(&mut module, &mut builder, count, body, failure)?;
         builder.switch_to_block(body);
@@ -265,7 +270,7 @@ mod tests {
         for count in [0, crate::Function::INLINE_ARGUMENT_CAPACITY + 1] {
             let arguments = vec![crate::Value::I32(0); count];
             let function = large_frame(u32::try_from(FRAME_BYTES)?, count)?;
-            let mut observed = 0_u64;
+            let mut observed = 0u64;
             let error = std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .stack_size(2 * crate::Function::STACK_RESERVE_BYTES)

@@ -120,6 +120,8 @@ pub enum FieldAccess {
     PutField,
 }
 
+/// Field access request dispatched after its generated frame returns.
+///
 /// `GetStatic` has no outgoing cells; `PutStatic` has one value cell. Instance
 /// accesses add a receiver before any value. Reference cells are opaque tokens;
 /// the embedding must retain their owning roots. Cells are never payload or
@@ -539,7 +541,7 @@ impl Activation {
             .state
             .get_mut(ContinuationLayout::FUEL)
             .ok_or_else(|| InternalError("missing continuation budget".to_owned()))? =
-            u64::from(backedge_budget.get());
+            std::num::NonZeroU64::from(backedge_budget).get();
         *self
             .state
             .get_mut(ContinuationLayout::CONTEXT)
@@ -611,6 +613,7 @@ mod tests {
         // SAFETY: this stub is used only with the eleven-word layout in the test below.
         unsafe {
             let cells = std::slice::from_raw_parts_mut(state.cast_mut().cast::<u64>(), 11);
+            assert!(cells.len() >= 11);
             if cells[0] == 0 {
                 cells[0] = ContinuationLayout::CALL_TOKEN_BASE + 9;
                 cells[4..11].copy_from_slice(&[0, 9, 5, 2, 0, u64::MAX, 42]);
@@ -675,7 +678,7 @@ mod tests {
         // SAFETY: only the owning activation below calls this stub with live cells/result.
         unsafe {
             *state.cast_mut().cast::<u64>() = u64::MAX;
-            *result = JitValue::from(42_i32);
+            *result = JitValue::from(42i32);
         }
     }
 

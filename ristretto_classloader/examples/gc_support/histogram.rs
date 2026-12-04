@@ -26,8 +26,8 @@ impl Histogram {
             usize::try_from(us).unwrap_or(1024)
         } else {
             let exponent = u64::BITS - 1 - us.leading_zeros();
-            let width = 1_u64 << (exponent - 6);
-            let sub = (us - (1_u64 << exponent)).div_ceil(width);
+            let width = 1u64 << (exponent - 6);
+            let sub = (us - (1u64 << exponent)).div_ceil(width);
             1024 + (exponent as usize - 10) * 64 + usize::try_from(sub).unwrap_or(64)
         };
         // Clamping ns above bounds even Duration::MAX within these 4096 bins.
@@ -55,7 +55,7 @@ impl Histogram {
         }
         let relative = index - 1024;
         let exponent = 10 + relative / 64;
-        (1_u64 << exponent) + (relative % 64) as u64 * (1_u64 << (exponent - 6))
+        (1u64 << exponent) + (relative % 64) as u64 * (1u64 << (exponent - 6))
     }
 
     pub(crate) fn nonempty_buckets(&self) -> BTreeMap<u64, u64> {

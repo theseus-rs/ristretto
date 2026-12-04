@@ -164,11 +164,10 @@ fn test_open_module_opens_all_packages() {
 
 #[test]
 fn test_automatic_module_from_jar_name() {
-    let packages: BTreeSet<String> = ["com/example/lib".to_string()].into_iter().collect();
+    let packages: BTreeSet<String> = std::iter::once("com/example/lib".to_string()).collect();
 
-    let desc =
-        ModuleDescriptor::automatic_from_jar_name("my-library-1.0.0.jar", None, packages.clone())
-            .expect("should create automatic module");
+    let desc = ModuleDescriptor::automatic_from_jar_name("my-library-1.0.0.jar", None, packages)
+        .expect("should create automatic module");
 
     assert_eq!(desc.name, "my.library");
 
@@ -184,7 +183,7 @@ fn test_automatic_module_from_jar_name() {
 
 #[test]
 fn test_automatic_module_with_manifest_name() {
-    let packages: BTreeSet<String> = ["com/example/lib".to_string()].into_iter().collect();
+    let packages: BTreeSet<String> = std::iter::once("com/example/lib".to_string()).collect();
 
     let desc = ModuleDescriptor::automatic_from_jar_name(
         "ugly-jar-name.jar",

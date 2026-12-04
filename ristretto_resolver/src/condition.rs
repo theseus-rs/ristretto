@@ -152,7 +152,9 @@ impl<'a> Parser<'a> {
             if self.consume_operator(Operator::Add) {
                 let right = self.parse_multiplicative()?;
                 left = if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                    Value::String(left.as_string() + &right.as_string())
+                    let mut combined = left.as_string();
+                    combined.push_str(&right.as_string());
+                    Value::String(combined)
                 } else {
                     Value::Number(left.as_number()? + right.as_number()?)
                 };
@@ -457,12 +459,13 @@ fn interpolate_path(
         let Some(start) = result.find("${") else {
             break;
         };
-        let Some(relative_end) = result.get(start + 2..).and_then(|tail| tail.find('}')) else {
+        let Some(tail) = result.get(start + 2..) else {
             break;
         };
-        let end = start + 2 + relative_end;
-        // `end` is derived from a closing brace found in this UTF-8 string.
-        let key = &result[start + 2..end];
+        let Some((key, _)) = tail.split_once('}') else {
+            break;
+        };
+        let end = start + 2 + key.len();
         let base_directory;
         let replacement = match key {
             "basedir" | "project.basedir" | "project.rootDirectory" => {

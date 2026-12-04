@@ -856,7 +856,7 @@ fn both_switch_forms_follow_default_and_case_targets() -> Result<()> {
         })),
         Instruction::Lookupswitch(Box::new(LookupSwitch {
             default: 21,
-            pairs: [(10, 19)].into_iter().collect(),
+            pairs: std::iter::once((10, 19)).collect(),
         })),
     ];
     for switch in switches {
@@ -937,7 +937,7 @@ fn invalid_branch_targets_and_fallthrough_are_rejected() {
             Instruction::Iconst_0,
             Instruction::Lookupswitch(Box::new(LookupSwitch {
                 default: 19,
-                pairs: [(0, 20)].into_iter().collect(),
+                pairs: std::iter::once((0, 20)).collect(),
             })),
             Instruction::Return,
         ],

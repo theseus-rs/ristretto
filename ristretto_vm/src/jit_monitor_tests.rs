@@ -10,7 +10,7 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
 fn handlers(
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
     method: &mut ristretto_classfile::Method,
     entries: &[ExceptionTableEntry],
 ) -> Result<()> {
@@ -248,6 +248,8 @@ async fn semantics(concurrent: bool, workers: usize, compiled: bool) -> Result<(
     for function in functions {
         assert!(function.execution_count() > 0);
     }
+    #[cfg(not(feature = "execution-profile"))]
+    assert_eq!(functions.len(), if compiled { 4 } else { 0 });
     Ok(())
 }
 

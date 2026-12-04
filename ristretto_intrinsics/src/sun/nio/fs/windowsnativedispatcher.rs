@@ -50,7 +50,11 @@ unsafe extern "system" fn copy_progress(
     if data.is_null() {
         return windows_sys::Win32::Storage::FileSystem::PROGRESS_CONTINUE;
     }
+    // SAFETY: `copy_file_ex0` passes a live `CopyCancelContext` pointer that outlives
+    // `CopyFileExW`, and `data` was checked non-null above.
     let context = unsafe { &*data.cast::<CopyCancelContext>() };
+    // SAFETY: `context.memory` points to the VM's `NativeMemory` borrowed for the synchronous
+    // `CopyFileExW` call.
     let memory = unsafe { &*context.memory };
     if memory
         .read_i32(context.address)
@@ -360,7 +364,9 @@ fn set_windows_file_attributes(path: &std::path::Path, attributes: i32) -> std::
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    if unsafe { SetFileAttributesW(path.as_ptr(), attributes.cast_unsigned()) } == 0 {
+    // SAFETY: `path` is NUL-terminated UTF-16 passed to Win32 `SetFileAttributesW`.
+    let ok = unsafe { SetFileAttributesW(path.as_ptr(), attributes.cast_unsigned()) };
+    if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -425,6 +431,7 @@ fn write_native_structure<V: VM + ?Sized, S>(
     structure: &S,
     context: &str,
 ) -> Result<()> {
+    // SAFETY: `structure` is a valid, initialized Win32 struct of `size_of::<S>()` bytes.
     let bytes = unsafe {
         std::slice::from_raw_parts(std::ptr::from_ref(structure).cast::<u8>(), size_of::<S>())
     };
@@ -445,6 +452,7 @@ pub async fn close_handle<T: Thread + 'static>(
     let vm = thread.vm()?;
     if !managed_files::close(vm.file_handles(), handle).await && !iocp::close_port(&*vm, handle)? {
         #[expect(unsafe_code)]
+        // SAFETY: `handle` is not a managed file or IOCP port; Win32 rejects invalid handles.
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             let _ = CloseHandle(handle as usize as HANDLE);
@@ -491,6 +499,8 @@ pub async fn create_file_0<T: Thread + 'static>(
             .as_ref()
             .map_or(std::ptr::null(), std::ptr::from_ref);
         #[expect(unsafe_code)]
+        // SAFETY: `path` is NUL-terminated UTF-16 and `security_attributes_pointer` is null or
+        // points to a live `SECURITY_ATTRIBUTES` whose descriptor stays alive across the call.
         let raw_handle = unsafe {
             windows_sys::Win32::Storage::FileSystem::CreateFileW(
                 path.as_ptr(),
@@ -525,6 +535,7 @@ pub async fn find_close<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_long()?;
     #[expect(unsafe_code)]
+    // SAFETY: `FindClose` safely rejects invalid search handles with a zero return value.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::FindClose(
             handle as usize as windows_sys::Win32::Foundation::HANDLE,
@@ -546,12 +557,13 @@ pub async fn find_first_file_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let first_file_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("FindFirstFile0: null FirstFile".to_string()))?;
+        .ok_or_else(|| InternalError("FindFirstFile0: null FirstFile".to_string()))?;
     let path_address = parameters.pop_long()?;
     let path = read_native_wide(&thread, path_address, "FindFirstFile0")?;
     let mut data = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
     let (handle, error) = {
         #[expect(unsafe_code)]
+        // SAFETY: `path` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
         let handle = unsafe {
             windows_sys::Win32::Storage::FileSystem::FindFirstFileW(path.as_ptr(), &raw mut data)
         };
@@ -591,6 +603,8 @@ pub async fn get_file_attributes_ex_0<T: Thread + 'static>(
     let mut attributes =
         windows_sys::Win32::Storage::FileSystem::WIN32_FILE_ATTRIBUTE_DATA::default();
     #[expect(unsafe_code)]
+    // SAFETY: `path` is NUL-terminated UTF-16 and `attributes` is a writable
+    // `WIN32_FILE_ATTRIBUTE_DATA` matching `GetFileExInfoStandard`.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetFileAttributesExW(
             path.as_ptr(),
@@ -618,6 +632,7 @@ pub async fn get_full_path_name_0<T: Thread + 'static>(
     let mut buffer = vec![0u16; 260];
     loop {
         #[expect(unsafe_code)]
+        // SAFETY: `path` is NUL-terminated UTF-16 and `buffer` has writable capacity for its length.
         let length = unsafe {
             windows_sys::Win32::Storage::FileSystem::GetFullPathNameW(
                 path.as_ptr(),
@@ -676,10 +691,13 @@ pub async fn access_check<T: Thread + 'static>(
     let mut granted = 0u32;
     let mut access_status = 0i32;
     #[expect(unsafe_code)]
+    // SAFETY: `desired` and `mapping` point to valid, initialized local values.
     unsafe {
         windows_sys::Win32::Security::MapGenericMask(&raw mut desired, &raw const mapping);
     }
     #[expect(unsafe_code)]
+    // SAFETY: `descriptor`, `mapping`, `privilege_buffer` (of `privilege_length` bytes), and all
+    // output pointers are valid; Win32 validates `token` and the security descriptor.
     let ok = unsafe {
         windows_sys::Win32::Security::AccessCheck(
             descriptor.as_mut_ptr().cast(),
@@ -711,6 +729,7 @@ pub async fn add_access_allowed_ace_ex<T: Thread + 'static>(
     let sid = read_guest_sid(&*vm, sid_address)?;
     let mut acl = read_guest_acl(&*vm, acl_address)?;
     #[expect(unsafe_code)]
+    // SAFETY: `acl` and `sid` point to owned byte buffers; Win32 validates the ACL header and size.
     let ok = unsafe {
         windows_sys::Win32::Security::AddAccessAllowedAceEx(
             acl.as_mut_ptr().cast(),
@@ -744,6 +763,7 @@ pub async fn add_access_denied_ace_ex<T: Thread + 'static>(
     let sid = read_guest_sid(&*vm, sid_address)?;
     let mut acl = read_guest_acl(&*vm, acl_address)?;
     #[expect(unsafe_code)]
+    // SAFETY: `acl` and `sid` point to owned byte buffers; Win32 validates the ACL header and size.
     let ok = unsafe {
         windows_sys::Win32::Security::AddAccessDeniedAceEx(
             acl.as_mut_ptr().cast(),
@@ -792,6 +812,8 @@ pub async fn adjust_token_privileges<T: Thread + 'static>(
         }],
     };
     #[expect(unsafe_code)]
+    // SAFETY: `privileges` points to a valid `TOKEN_PRIVILEGES` struct, output pointers are null,
+    // and Win32 validates `token`.
     let ok = unsafe {
         windows_sys::Win32::Foundation::SetLastError(0);
         AdjustTokenPrivileges(
@@ -855,6 +877,8 @@ pub async fn backup_read0<T: Thread + 'static>(
         let mut context = context as *mut std::ffi::c_void;
         let mut transferred = 0u32;
         #[expect(unsafe_code)]
+        // SAFETY: `raw_handle` is from a managed file, `buffer` has `length` writable bytes, and
+        // `transferred` and `context` are valid out-pointers.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::BackupRead(
                 raw_handle as windows_sys::Win32::Foundation::HANDLE,
@@ -946,6 +970,8 @@ pub async fn backup_seek<T: Thread + 'static>(
         let mut low_seeked = 0u32;
         let mut high_seeked = 0u32;
         #[expect(unsafe_code)]
+        // SAFETY: `raw_handle` is from a managed file and `low_seeked`, `high_seeked`, and
+        // `context` are valid pointers.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::BackupSeek(
                 raw_handle as windows_sys::Win32::Foundation::HANDLE,
@@ -985,6 +1011,7 @@ pub async fn cancel_io<T: Thread + 'static>(
     let raw_handle = file.file.as_raw_handle() as usize;
     drop(file);
     #[expect(unsafe_code)]
+    // SAFETY: `raw_handle` is from a managed file and a null `OVERLAPPED` pointer cancels all I/O.
     let ok = unsafe {
         use windows_sys::Win32::Foundation::HANDLE;
         windows_sys::Win32::System::IO::CancelIoEx(raw_handle as HANDLE, std::ptr::null())
@@ -1020,6 +1047,7 @@ pub async fn convert_string_sid_to_sid0<T: Thread + 'static>(
     let (error, sid) = {
         let mut native_sid = std::ptr::null_mut();
         #[expect(unsafe_code)]
+        // SAFETY: `sid_string` is NUL-terminated UTF-16 and `native_sid` is a valid out-pointer.
         let ok = unsafe {
             windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
                 sid_string.as_ptr(),
@@ -1030,12 +1058,15 @@ pub async fn convert_string_sid_to_sid0<T: Thread + 'static>(
             (last_windows_error(), Vec::new())
         } else {
             #[expect(unsafe_code)]
+            // SAFETY: `ConvertStringSidToSidW` succeeded, so `native_sid` is a valid Win32 SID.
             let length = unsafe { windows_sys::Win32::Security::GetLengthSid(native_sid) };
             #[expect(unsafe_code)]
+            // SAFETY: `native_sid` is valid for `length` readable bytes per `GetLengthSid`.
             let sid = unsafe {
                 std::slice::from_raw_parts(native_sid.cast::<u8>(), length as usize).to_vec()
             };
             #[expect(unsafe_code)]
+            // SAFETY: `native_sid` was allocated by `ConvertStringSidToSidW` and is freed once.
             unsafe {
                 windows_sys::Win32::Foundation::LocalFree(native_sid.cast());
             }
@@ -1090,6 +1121,8 @@ pub async fn copy_file_ex0<T: Thread + 'static>(
             (Some(copy_progress), std::ptr::from_ref(&context).cast())
         };
         #[expect(unsafe_code)]
+        // SAFETY: `existing` and `new` are NUL-terminated UTF-16, and `context` stays alive for
+        // the synchronous `CopyFileExW` call.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::CopyFileExW(
                 existing.as_ptr(),
@@ -1133,6 +1166,8 @@ pub async fn create_directory0<T: Thread + 'static>(
             .as_ref()
             .map_or(std::ptr::null(), std::ptr::from_ref);
         #[expect(unsafe_code)]
+        // SAFETY: `path` is NUL-terminated UTF-16 and `security_attributes_pointer` is null or
+        // points to a live `SECURITY_ATTRIBUTES`.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
                 path.as_ptr(),
@@ -1156,6 +1191,7 @@ pub async fn create_event<T: Thread + 'static>(
     let manual_reset = parameters.pop_bool()?;
     let (handle, error) = {
         #[expect(unsafe_code)]
+        // SAFETY: `CreateEventW` accepts null security attributes and a null event name.
         let handle = unsafe {
             windows_sys::Win32::System::Threading::CreateEventW(
                 std::ptr::null(),
@@ -1187,6 +1223,7 @@ pub async fn create_hard_link0<T: Thread + 'static>(
     let existing = read_native_wide(&thread, existing_file_address, "CreateHardLink0")?;
     let new = read_native_wide(&thread, new_file_address, "CreateHardLink0")?;
     #[expect(unsafe_code)]
+    // SAFETY: `new` and `existing` are NUL-terminated UTF-16 strings and reserved is null.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::CreateHardLinkW(
             new.as_ptr(),
@@ -1229,6 +1266,7 @@ pub async fn create_symbolic_link0<T: Thread + 'static>(
     let link = read_native_wide(&thread, link_address, "CreateSymbolicLink0")?;
     let target = read_native_wide(&thread, target_address, "CreateSymbolicLink0")?;
     #[expect(unsafe_code)]
+    // SAFETY: `link` and `target` are NUL-terminated UTF-16 strings.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::CreateSymbolicLinkW(
             link.as_ptr(),
@@ -1266,6 +1304,7 @@ pub async fn delete_file0<T: Thread + 'static>(
     }
 
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a NUL-terminated UTF-16 string.
     let ok = unsafe { windows_sys::Win32::Storage::FileSystem::DeleteFileW(path.as_ptr()) };
     if ok == 0 {
         return Err(throw_windows_exception(&thread, last_windows_error()).await);
@@ -1310,7 +1349,7 @@ async fn read_reparse_point(
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
-    let file_handle = file_handles.get(&fd).await.ok_or(6_i32)?;
+    let file_handle = file_handles.get(&fd).await.ok_or(6i32)?;
     let raw_handle = file_handle.file.as_raw_handle() as HANDLE;
     let size = usize::try_from(buffer_size.max(0)).unwrap_or(0);
     if size == 0 {
@@ -1318,6 +1357,8 @@ async fn read_reparse_point(
     }
     let mut buf = vec![0u8; size];
     let mut bytes_returned: u32 = 0;
+    // SAFETY: `raw_handle` is held open by `file_handle`, `buf` has `size` writable bytes, and
+    // `bytes_returned` is a valid out-pointer.
     let ok = unsafe {
         DeviceIoControl(
             raw_handle,
@@ -1368,6 +1409,8 @@ pub async fn device_io_control_set_sparse<T: Thread + 'static>(
     let mut returned = 0u32;
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
     #[expect(unsafe_code)]
+    // SAFETY: `raw_handle` is from a managed file, buffers are null with zero length, and
+    // `returned` is a valid out-pointer.
     let ok = unsafe {
         DeviceIoControl(
             raw_handle as HANDLE,
@@ -1400,6 +1443,7 @@ pub async fn duplicate_token_ex<T: Thread + 'static>(
     let (result, error) = {
         let mut result: HANDLE = std::ptr::null_mut();
         #[expect(unsafe_code)]
+        // SAFETY: `result` is a valid out-pointer and Win32 validates `token`.
         let ok = unsafe {
             DuplicateTokenEx(
                 token as usize as HANDLE,
@@ -1429,6 +1473,7 @@ pub async fn find_first_file1<T: Thread + 'static>(
     let path = read_native_wide(&thread, path_address, "FindFirstFile1")?;
     let mut data = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
     #[expect(unsafe_code)]
+    // SAFETY: `path` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
     let handle = unsafe {
         windows_sys::Win32::Storage::FileSystem::FindFirstFileW(path.as_ptr(), &raw mut data)
     };
@@ -1439,6 +1484,7 @@ pub async fn find_first_file1<T: Thread + 'static>(
         write_native_structure(&*thread.vm()?, data_address, &data, "FindFirstFile1")
     {
         #[expect(unsafe_code)]
+        // SAFETY: `handle` was returned by `FindFirstFileW` above and has not yet been closed.
         unsafe {
             windows_sys::Win32::Storage::FileSystem::FindClose(handle);
         }
@@ -1463,6 +1509,8 @@ pub async fn find_first_stream0<T: Thread + 'static>(
     let mut data = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_STREAM_DATA::default();
     let (handle, error) = {
         #[expect(unsafe_code)]
+        // SAFETY: `path` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_STREAM_DATA`
+        // matching `FindStreamInfoStandard`.
         let handle = unsafe {
             windows_sys::Win32::Storage::FileSystem::FindFirstStreamW(
                 path.as_ptr(),
@@ -1529,6 +1577,7 @@ async fn find_next_file_impl<T: Thread + 'static>(
     let handle = parameters.pop_long()?;
     let mut data = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
     #[expect(unsafe_code)]
+    // SAFETY: `data` is a writable `WIN32_FIND_DATAW` and Win32 validates the search handle.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::FindNextFileW(
             handle as usize as windows_sys::Win32::Foundation::HANDLE,
@@ -1579,6 +1628,7 @@ async fn find_next_stream_impl<T: Thread + 'static>(
     let handle = parameters.pop_long()?;
     let mut data = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_STREAM_DATA::default();
     #[expect(unsafe_code)]
+    // SAFETY: `data` is a writable `WIN32_FIND_STREAM_DATA` and Win32 validates the search handle.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::FindNextStreamW(
             handle as usize as windows_sys::Win32::Foundation::HANDLE,
@@ -1623,6 +1673,8 @@ fn format_win32_message(code: i32) -> Option<String> {
         FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
     };
     let mut buf = [0u16; 1024];
+    // SAFETY: `buf` is a writable UTF-16 buffer whose exact `u16` length is passed to
+    // `FormatMessageW`.
     let len = unsafe {
         FormatMessageW(
             FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -1659,6 +1711,7 @@ pub async fn get_ace<T: Thread + 'static>(
     let (error, offset) = {
         let mut ace = std::ptr::null_mut();
         #[expect(unsafe_code)]
+        // SAFETY: `acl` is an owned buffer validated by `GetAce`, and `ace` is a valid out-pointer.
         let ok = unsafe {
             windows_sys::Win32::Security::GetAce(
                 acl.as_mut_ptr().cast(),
@@ -1693,12 +1746,14 @@ pub async fn get_acl_information0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let obj_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("GetAclInformation0: null obj".to_string()))?;
+        .ok_or_else(|| InternalError("GetAclInformation0: null obj".to_string()))?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     let acl = read_guest_acl(&*vm, address)?;
     let mut information = windows_sys::Win32::Security::ACL_SIZE_INFORMATION::default();
     #[expect(unsafe_code)]
+    // SAFETY: `acl` is an owned buffer and `information` is a writable `ACL_SIZE_INFORMATION`
+    // matching `AclSizeInformation`.
     let ok = unsafe {
         windows_sys::Win32::Security::GetAclInformation(
             acl.as_ptr().cast(),
@@ -1730,6 +1785,7 @@ pub fn get_current_process<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     // Win32 returns a pseudo-handle (-1) for the current process.
     #[expect(unsafe_code)]
+    // SAFETY: `GetCurrentProcess` takes no parameters and returns a pseudo-handle.
     let handle = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
     Ok(Some(Value::Long(handle as usize as i64)))
 }
@@ -1741,6 +1797,7 @@ pub fn get_current_thread<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     // Win32 returns a pseudo-handle (-2) for the current thread.
     #[expect(unsafe_code)]
+    // SAFETY: `GetCurrentThread` takes no parameters and returns a pseudo-handle.
     let handle = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
     Ok(Some(Value::Long(handle as usize as i64)))
 }
@@ -1755,7 +1812,7 @@ pub async fn get_disk_free_space0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let obj_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("GetDiskFreeSpace0: null obj".to_string()))?;
+        .ok_or_else(|| InternalError("GetDiskFreeSpace0: null obj".to_string()))?;
     let address = parameters.pop_long()?;
     let path = read_native_string(&thread, address, "GetDiskFreeSpace0")?;
     let info = match disk_free_space(&path) {
@@ -1785,7 +1842,7 @@ pub async fn get_disk_free_space_ex0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let obj_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("GetDiskFreeSpaceEx0: null obj".to_string()))?;
+        .ok_or_else(|| InternalError("GetDiskFreeSpaceEx0: null obj".to_string()))?;
     let address = parameters.pop_long()?;
     let path = read_native_string(&thread, address, "GetDiskFreeSpaceEx0")?;
     let info = match disk_free_space_ex(&path) {
@@ -1836,6 +1893,7 @@ fn disk_free_space(path: &str) -> std::result::Result<DiskFreeSpaceInfo, i32> {
     let mut bytes_per_sector: u32 = 0;
     let mut free_clusters: u32 = 0;
     let mut total_clusters: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and all out-parameters point to valid local `u32`s.
     let ok = unsafe {
         GetDiskFreeSpaceW(
             wide.as_ptr(),
@@ -1868,6 +1926,7 @@ fn disk_free_space_ex(path: &str) -> std::result::Result<DiskFreeSpaceExInfo, i3
     let mut free_to_caller: u64 = 0;
     let mut total: u64 = 0;
     let mut total_free: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and all out-parameters point to valid local `u64`s.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -1910,6 +1969,7 @@ fn drive_type(path: &str) -> i32 {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string.
     let t = unsafe { GetDriveTypeW(wide.as_ptr()) };
     i32::try_from(t).unwrap_or(0)
 }
@@ -1927,6 +1987,7 @@ pub async fn get_file_attributes0<T: Thread + 'static>(
     let path_address = parameters.pop_long()?;
     let path = read_native_wide(&thread, path_address, "GetFileAttributes0")?;
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a NUL-terminated UTF-16 string.
     let attributes =
         unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(path.as_ptr()) };
     if attributes == u32::MAX {
@@ -1965,6 +2026,8 @@ pub async fn get_file_information_by_handle0<T: Thread + 'static>(
     let mut information =
         windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
     #[expect(unsafe_code)]
+    // SAFETY: `raw_handle` is held open by `file` and `information` is a writable
+    // `BY_HANDLE_FILE_INFORMATION` struct.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle(
             raw_handle,
@@ -1995,7 +2058,9 @@ pub(crate) async fn file_identity(
     };
     let file_handle = file_handles.get(&fd).await?;
     let raw_handle = file_handle.file.as_raw_handle() as HANDLE;
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C struct where an all-zero value is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw_handle` is held open by `file_handle` and `info` is writable storage.
     let ok = unsafe { GetFileInformationByHandle(raw_handle, &raw mut info) };
     if ok == 0 {
         return None;
@@ -2023,6 +2088,8 @@ pub async fn get_file_security0<T: Thread + 'static>(
         descriptor.as_mut_ptr().cast()
     };
     #[expect(unsafe_code)]
+    // SAFETY: `path` is NUL-terminated UTF-16, `descriptor_pointer` is null or points to
+    // `buffer_length` writable bytes, and `required` is a valid out-pointer.
     let ok = unsafe {
         windows_sys::Win32::Security::GetFileSecurityW(
             path.as_ptr(),
@@ -2111,10 +2178,12 @@ async fn final_path_name(
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let file_handle = file_handles.get(&fd).await.ok_or(6_i32)?;
+    let file_handle = file_handles.get(&fd).await.ok_or(6i32)?;
     let raw_handle = file_handle.file.as_raw_handle() as HANDLE;
     let mut buf = vec![0u16; 1024];
     loop {
+        // SAFETY: `raw_handle` is held open by `file_handle` and `buf` has writable capacity equal
+        // to `buf.len()`.
         let needed = unsafe {
             GetFinalPathNameByHandleW(
                 raw_handle,
@@ -2132,7 +2201,7 @@ async fn final_path_name(
             buf.resize(needed_usize + 1, 0);
             continue;
         }
-        let path = buf.get(..needed_usize).ok_or(87_i32)?;
+        let path = buf.get(..needed_usize).ok_or(87i32)?;
         return Ok(String::from_utf16_lossy(path));
     }
 }
@@ -2165,6 +2234,7 @@ pub async fn get_logical_drives<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     #[expect(unsafe_code)]
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns a drive bitmask.
     let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     if mask == 0 {
         return Err(throw_windows_exception(&thread, last_windows_error()).await);
@@ -2190,11 +2260,11 @@ pub async fn get_overlapped_result<T: Thread + 'static>(
         .ok_or_else(|| InternalError("GetOverlappedResult: unknown operation".to_string()))?;
     let (error, transferred) = loop {
         let notified = operation.notification.notified();
-        if let Some(result) = *operation
+        let completed = *operation
             .result
             .lock()
-            .map_err(|_| InternalError("poisoned overlapped result".to_string()))?
-        {
+            .map_err(|_| InternalError("poisoned overlapped result".to_string()))?;
+        if let Some(result) = completed {
             break result;
         }
         notified.await;
@@ -2218,9 +2288,9 @@ pub async fn get_queued_completion_status0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let status_gc = parameters.pop_reference()?.ok_or(InternalError(
-        "GetQueuedCompletionStatus0: null status".to_string(),
-    ))?;
+    let status_gc = parameters
+        .pop_reference()?
+        .ok_or_else(|| InternalError("GetQueuedCompletionStatus0: null status".to_string()))?;
     let completion_port = parameters.pop_long()?;
     let vm = thread.vm()?;
     let completion = iocp::receive(&*vm, completion_port).await?;
@@ -2249,13 +2319,13 @@ pub fn get_security_descriptor_dacl<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    if let Some(descriptor) = security_descriptors(&*vm)?
+    let descriptor = security_descriptors(&*vm)?
         .0
         .lock()
         .map_err(|_| InternalError("poisoned security descriptor map".to_string()))?
         .get(&address)
-        .cloned()
-    {
+        .cloned();
+    if let Some(descriptor) = descriptor {
         return Ok(Some(Value::Long(descriptor.dacl_address)));
     }
     let descriptor = vm
@@ -2287,13 +2357,13 @@ pub fn get_security_descriptor_owner<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    if let Some(descriptor) = security_descriptors(&*vm)?
+    let descriptor = security_descriptors(&*vm)?
         .0
         .lock()
         .map_err(|_| InternalError("poisoned security descriptor map".to_string()))?
         .get(&address)
-        .cloned()
-    {
+        .cloned();
+    if let Some(descriptor) = descriptor {
         return Ok(Some(Value::Long(descriptor.owner_address)));
     }
     let descriptor = vm
@@ -2329,6 +2399,8 @@ pub async fn get_token_information<T: Thread + 'static>(
         buffer.as_mut_ptr().cast()
     };
     #[expect(unsafe_code)]
+    // SAFETY: `pointer` is null or points to `length` writable bytes, `required` is a valid
+    // out-pointer, and Win32 validates `token`.
     let ok = unsafe {
         windows_sys::Win32::Security::GetTokenInformation(
             token as usize as windows_sys::Win32::Foundation::HANDLE,
@@ -2401,7 +2473,7 @@ pub async fn get_volume_information0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let obj_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("GetVolumeInformation0: null obj".to_string()))?;
+        .ok_or_else(|| InternalError("GetVolumeInformation0: null obj".to_string()))?;
     let address = parameters.pop_long()?;
     let path = read_native_string(&thread, address, "GetVolumeInformation0")?;
     let info = match volume_information(&path) {
@@ -2437,6 +2509,8 @@ fn volume_information(path: &str) -> std::result::Result<(String, String, u32, u
     let mut serial: u32 = 0;
     let mut max_component: u32 = 0;
     let mut flags: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16, `vol_name` and `fs_name` are writable UTF-16
+    // buffers with matching capacities, and all out-parameters point to valid locals.
     let ok = unsafe {
         GetVolumeInformationW(
             wide.as_ptr(),
@@ -2503,6 +2577,8 @@ fn volume_path_name(path: &str) -> std::result::Result<String, i32> {
         .chain(std::iter::once(0))
         .collect();
     let mut buf = [0u16; 260];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` is a writable UTF-16 buffer whose exact
+    // length is passed to `GetVolumePathNameW`.
     let ok = unsafe {
         GetVolumePathNameW(
             wide.as_ptr(),
@@ -2533,6 +2609,7 @@ pub async fn initialize_acl<T: Thread + 'static>(
         .map_err(|_| InternalError("InitializeAcl: negative ACL size".to_string()))?;
     let mut acl = vec![0u8; length];
     #[expect(unsafe_code)]
+    // SAFETY: `acl` is an owned writable buffer whose byte length is passed to `InitializeAcl`.
     let ok = unsafe {
         windows_sys::Win32::Security::InitializeAcl(
             acl.as_mut_ptr().cast(),
@@ -2606,6 +2683,8 @@ pub async fn lookup_account_name0<T: Thread + 'static>(
     let mut required_domain = 0u32;
     let mut sid_use = 0i32;
     #[expect(unsafe_code)]
+    // SAFETY: `name` is NUL-terminated UTF-16; null output buffers with valid length out-pointers
+    // query the required buffer sizes.
     unsafe {
         windows_sys::Win32::Security::LookupAccountNameW(
             std::ptr::null(),
@@ -2631,6 +2710,8 @@ pub async fn lookup_account_name0<T: Thread + 'static>(
     let mut domain = vec![0u16; usize::try_from(required_domain).unwrap_or(0)];
     let mut domain_size = required_domain;
     #[expect(unsafe_code)]
+    // SAFETY: `name` is NUL-terminated UTF-16, `sid` and `domain` are writable buffers with
+    // matching lengths, and out-parameters point to valid locals.
     let ok = unsafe {
         windows_sys::Win32::Security::LookupAccountNameW(
             std::ptr::null(),
@@ -2670,7 +2751,7 @@ pub async fn lookup_account_sid0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let obj_gc = parameters
         .pop_reference()?
-        .ok_or(InternalError("LookupAccountSid0: null obj".to_string()))?;
+        .ok_or_else(|| InternalError("LookupAccountSid0: null obj".to_string()))?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     let mut sid = read_guest_sid(&*vm, address)?;
@@ -2678,6 +2759,8 @@ pub async fn lookup_account_sid0<T: Thread + 'static>(
     let mut domain_length = 0u32;
     let mut sid_use = 0i32;
     #[expect(unsafe_code)]
+    // SAFETY: `sid` is an owned buffer; null output buffers with valid length out-pointers query
+    // the required buffer sizes.
     unsafe {
         windows_sys::Win32::Security::LookupAccountSidW(
             std::ptr::null(),
@@ -2696,6 +2779,8 @@ pub async fn lookup_account_sid0<T: Thread + 'static>(
     let mut name = vec![0u16; name_length as usize];
     let mut domain = vec![0u16; domain_length as usize];
     #[expect(unsafe_code)]
+    // SAFETY: `sid` is valid, `name` and `domain` are allocated with the queried lengths, and
+    // out-parameters point to valid locals.
     let ok = unsafe {
         windows_sys::Win32::Security::LookupAccountSidW(
             std::ptr::null(),
@@ -2736,6 +2821,7 @@ pub async fn lookup_privilege_value0<T: Thread + 'static>(
     let name = read_native_wide(&thread, name_address, "LookupPrivilegeValue0")?;
     let mut luid = windows_sys::Win32::Foundation::LUID::default();
     #[expect(unsafe_code)]
+    // SAFETY: `name` is NUL-terminated UTF-16 and `luid` is a valid out-pointer.
     let ok = unsafe {
         windows_sys::Win32::Security::LookupPrivilegeValueW(
             std::ptr::null(),
@@ -2766,6 +2852,7 @@ pub async fn move_file_ex0<T: Thread + 'static>(
     let existing = read_native_wide(&thread, existing_address, "MoveFileEx0")?;
     let new = read_native_wide(&thread, new_address, "MoveFileEx0")?;
     #[expect(unsafe_code)]
+    // SAFETY: `existing` and `new` are NUL-terminated UTF-16 strings.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(
             existing.as_ptr(),
@@ -2790,6 +2877,7 @@ pub async fn open_process_token<T: Thread + 'static>(
     let (token, error) = {
         let mut token: HANDLE = std::ptr::null_mut();
         #[expect(unsafe_code)]
+        // SAFETY: `token` is a valid out-pointer and Win32 validates `process`.
         let ok = unsafe {
             windows_sys::Win32::System::Threading::OpenProcessToken(
                 process as usize as HANDLE,
@@ -2818,6 +2906,7 @@ pub async fn open_thread_token<T: Thread + 'static>(
     let (token, error) = {
         let mut token: HANDLE = std::ptr::null_mut();
         #[expect(unsafe_code)]
+        // SAFETY: `token` is a valid out-pointer and Win32 validates `thread_handle`.
         let ok = unsafe {
             windows_sys::Win32::System::Threading::OpenThreadToken(
                 thread_handle as usize as HANDLE,
@@ -2919,6 +3008,9 @@ pub async fn read_directory_changes_w<T: Thread + 'static>(
     let mut overlapped = Box::<OVERLAPPED>::default();
     let mut initial_bytes = 0u32;
     #[expect(unsafe_code)]
+    // SAFETY: `raw_handle` is from a managed directory handle, `buffer` has `size` writable bytes,
+    // and `overlapped`/`initial_bytes` are valid out-pointers; `buffer` and `overlapped` stay
+    // alive until the blocking task below completes `GetOverlappedResult`.
     let issued = unsafe {
         windows_sys::Win32::Storage::FileSystem::ReadDirectoryChangesW(
             raw_handle as HANDLE,
@@ -2948,9 +3040,12 @@ pub async fn read_directory_changes_w<T: Thread + 'static>(
     let overlapped_pointer = Box::into_raw(overlapped) as usize;
     tokio::task::spawn_blocking(move || {
         #[expect(unsafe_code)]
+        // SAFETY: `overlapped_pointer` came from `Box::into_raw` above and is reclaimed once here.
         let overlapped = unsafe { Box::from_raw(overlapped_pointer as *mut OVERLAPPED) };
         let mut transferred = initial_bytes;
         #[expect(unsafe_code)]
+        // SAFETY: `overlapped` and `buffer` are owned by this closure, `transferred` is a valid
+        // out-pointer, and `bWait = 1` waits until Win32 finishes using them.
         let ok = unsafe {
             GetOverlappedResult(
                 raw_handle as HANDLE,
@@ -2989,6 +3084,7 @@ pub async fn remove_directory0<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let path = read_native_wide(&thread, address, "RemoveDirectory0")?;
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a NUL-terminated UTF-16 string.
     let ok = unsafe { windows_sys::Win32::Storage::FileSystem::RemoveDirectoryW(path.as_ptr()) };
     if ok == 0 {
         return Err(throw_windows_exception(&thread, last_windows_error()).await);
@@ -3049,6 +3145,7 @@ pub async fn set_file_security0<T: Thread + 'static>(
         let ok = if let Some(mut state) = state {
             let mut descriptor = windows_sys::Win32::Security::SECURITY_DESCRIPTOR::default();
             #[expect(unsafe_code)]
+            // SAFETY: `descriptor` is a writable `SECURITY_DESCRIPTOR` initialized with rev 1.
             let initialized = unsafe {
                 windows_sys::Win32::Security::InitializeSecurityDescriptor(
                     (&raw mut descriptor).cast(),
@@ -3060,6 +3157,8 @@ pub async fn set_file_security0<T: Thread + 'static>(
             }
             if let Some(owner) = state.owner.as_mut() {
                 #[expect(unsafe_code)]
+                // SAFETY: `descriptor` was initialized above and `owner` stays alive until after
+                // `SetFileSecurityW`.
                 let owner_ok = unsafe {
                     windows_sys::Win32::Security::SetSecurityDescriptorOwner(
                         (&raw mut descriptor).cast(),
@@ -3073,6 +3172,8 @@ pub async fn set_file_security0<T: Thread + 'static>(
             }
             if let Some(dacl) = state.dacl.as_mut() {
                 #[expect(unsafe_code)]
+                // SAFETY: `descriptor` was initialized above and `dacl` stays alive until after
+                // `SetFileSecurityW`.
                 let dacl_ok = unsafe {
                     windows_sys::Win32::Security::SetSecurityDescriptorDacl(
                         (&raw mut descriptor).cast(),
@@ -3086,6 +3187,8 @@ pub async fn set_file_security0<T: Thread + 'static>(
                 }
             }
             #[expect(unsafe_code)]
+            // SAFETY: `path` is NUL-terminated UTF-16 and `descriptor` (with its owner/DACL
+            // buffers in `state`) remains alive across `SetFileSecurityW`.
             unsafe {
                 windows_sys::Win32::Security::SetFileSecurityW(
                     path.as_ptr(),
@@ -3096,6 +3199,8 @@ pub async fn set_file_security0<T: Thread + 'static>(
         } else {
             let mut descriptor = read_guest_allocation(&*vm, desc_address)?;
             #[expect(unsafe_code)]
+            // SAFETY: `path` is NUL-terminated UTF-16 and `descriptor` is an owned buffer read
+            // from guest memory.
             unsafe {
                 windows_sys::Win32::Security::SetFileSecurityW(
                     path.as_ptr(),
@@ -3184,6 +3289,8 @@ async fn set_file_time_via_handle(
     } else {
         std::ptr::from_ref(&write_ft)
     };
+    // SAFETY: `raw_handle` is held open by `file_handle`, and each `FILETIME` pointer is null or
+    // points to a live local `FILETIME`.
     let ok = unsafe { SetFileTime(raw_handle, create_ptr, access_ptr, write_ptr) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
@@ -3292,6 +3399,8 @@ pub async fn set_thread_token<T: Thread + 'static>(
             &raw const thread_handle
         };
         #[expect(unsafe_code)]
+        // SAFETY: `thread_pointer` is null or points to the local `thread_handle` and Win32
+        // validates both handles.
         let ok = unsafe {
             windows_sys::Win32::System::Threading::SetThreadToken(
                 thread_pointer,

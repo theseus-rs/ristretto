@@ -4,6 +4,10 @@
     clippy::panic,
     reason = "benchmarks must not time failed operations"
 )]
+#![expect(
+    clippy::print_stderr,
+    reason = "benchmark reports allocation measurements to stderr"
+)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use ristretto_classfile::JAVA_25;
@@ -32,29 +36,33 @@ fn allocated(bytes: usize) {
     });
 }
 
-// SAFETY: every allocation and deallocation is forwarded unchanged to System.
 #[expect(
     unsafe_code,
     reason = "benchmark-only transparent global allocator instrumentation"
 )]
+// SAFETY: every allocation and deallocation is forwarded unchanged to System.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         allocated(layout.size());
+        // SAFETY: delegates allocation unchanged to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         allocated(layout.size());
+        // SAFETY: delegates zeroed allocation unchanged to the system allocator.
         unsafe { System.alloc_zeroed(layout) }
     }
 
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds GlobalAlloc::dealloc invariants for System.
+        unsafe { System.dealloc(ptr, layout) }
     }
 
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        allocated(size);
-        unsafe { System.realloc(pointer, layout, size) }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        allocated(new_size);
+        // SAFETY: caller upholds GlobalAlloc::realloc invariants for System.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -112,13 +120,15 @@ fn benchmarks(criterion: &mut Criterion) {
         black_box(registry);
     });
     allocations("arguments/inline", || {
-        black_box([Value::Float(1.0)].into_iter().collect::<Parameters>());
+        black_box(std::iter::once(Value::Float(1.0)).collect::<Parameters>());
     });
     allocations("arguments/owned_vec", || {
         black_box(Parameters::new(black_box(vec![Value::Float(1.0)])));
     });
     allocations("dispatch/sync_bound", || {
-        black_box(sync(thread.clone(), [Value::Float(1.0)].into_iter().collect()).expect("sync"));
+        black_box(
+            sync(thread.clone(), std::iter::once(Value::Float(1.0)).collect()).expect("sync"),
+        );
     });
     allocations("dispatch/async_adapter", || {
         drop(black_box(yielding(thread.clone(), Parameters::default())));
@@ -127,14 +137,14 @@ fn benchmarks(criterion: &mut Criterion) {
     runtime
         .block_on(sleep(
             thread.clone(),
-            [Value::Long(1)].into_iter().collect(),
+            std::iter::once(Value::Long(1)).collect(),
         ))
         .expect("sleep");
     allocations("dispatch/async_suspending", || {
         runtime
             .block_on(sleep(
                 thread.clone(),
-                [Value::Long(1)].into_iter().collect(),
+                std::iter::once(Value::Long(1)).collect(),
             ))
             .expect("sleep");
     });
@@ -164,7 +174,7 @@ fn benchmarks(criterion: &mut Criterion) {
             black_box(
                 sync(
                     thread.clone(),
-                    [Value::Float(black_box(1.0))].into_iter().collect(),
+                    std::iter::once(Value::Float(black_box(1.0))).collect(),
                 )
                 .expect("sync"),
             )
@@ -196,7 +206,7 @@ fn benchmarks(criterion: &mut Criterion) {
             runtime
                 .block_on(sleep(
                     thread.clone(),
-                    [Value::Long(1)].into_iter().collect(),
+                    std::iter::once(Value::Long(1)).collect(),
                 ))
                 .expect("sleep")
         });

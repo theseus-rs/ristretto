@@ -473,11 +473,7 @@ fn resolve_frame_method(class: &Class, frame: &StackTraceFrame) -> Option<Arc<Me
         .into_iter()
         .filter(|method| method.name() == frame.method_name);
     let method = methods.next()?;
-    if methods.next().is_none() {
-        Some(method)
-    } else {
-        None
-    }
+    methods.next().is_none().then_some(method)
 }
 
 /// Return the source line for a logical bytecode index using JVMS 4.7.12 semantics.

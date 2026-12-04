@@ -125,14 +125,12 @@ impl Tlab {
             return None;
         }
         let remaining = (lim as usize).saturating_sub(cur as usize);
-        if aligned <= remaining {
+        (aligned <= remaining).then(|| {
             // SAFETY: `aligned <= remaining` guarantees `cur.add(aligned) <= lim` within the same block.
             self.cursor = unsafe { cur.add(aligned) };
             self.local_hits = self.local_hits.saturating_add(1);
-            Some(cur)
-        } else {
-            None
-        }
+            cur
+        })
     }
 
     /// Ultra-fast 4-instruction bump-pointer allocation inside the current TLAB span.
@@ -397,7 +395,9 @@ impl Tlab {
             }
             // No hole big enough right now; mark full so next sweep can reconsider it.
             // SAFETY: exclusively claimed block.
-            unsafe { (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release) };
+            unsafe {
+                (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release);
+            }
         }
 
         // 4. Acquire a fresh empty 64 KiB Immix block (64,512 bytes straight bump span!).
@@ -405,7 +405,7 @@ impl Tlab {
         self.block = blk;
         self.recycling = false;
         self.next_hole_line = LINES_PER_BLOCK;
-        // SAFETY: `blk` is a valid 64 KiB Immix block.
+        // Invariant: `blk` is a valid 64 KiB Immix block.
         self.cursor = BlockHeader::payload_start(blk);
         self.limit = BlockHeader::payload_end(blk);
         slot.active_tlab_block.store(blk, Ordering::Release);

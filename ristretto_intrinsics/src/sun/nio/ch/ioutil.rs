@@ -79,7 +79,7 @@ pub async fn drain<T: Thread + 'static>(
     {
         let fd = super::posix::raw_descriptor(&*vm, fd).await;
         let mut any = false;
-        let mut bytes = [0_u8; 128];
+        let mut bytes = [0u8; 128];
         while super::posix::descriptor_readable(fd)? {
             match super::posix::read_descriptor(fd, &mut bytes)? {
                 1.. => any = true,
@@ -166,7 +166,7 @@ pub async fn drain_1<T: Thread + 'static>(
     #[cfg(target_family = "unix")]
     {
         let fd = super::posix::raw_descriptor(&*vm, fd).await;
-        let mut byte = [0_u8; 1];
+        let mut byte = [0u8; 1];
         let result = super::posix::read_descriptor(fd, &mut byte)?;
         // OpenJDK's drain1 maps EAGAIN/EWOULDBLOCK to zero, unlike normal
         // reads where IOS_UNAVAILABLE (-2) is returned.
@@ -189,10 +189,8 @@ pub async fn drain_1<T: Thread + 'static>(
             match std::io::Read::read(&mut &cloned, &mut buf) {
                 Ok(0) => Ok(-1),
                 Ok(_) => Ok(1),
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    Ok(super::IOS_INTERRUPTED)
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(super::IOS_INTERRUPTED),
                 Err(error) => Err(error),
             }
         })
@@ -294,7 +292,7 @@ pub async fn make_pipe<T: Thread + 'static>(
         #[cfg(target_family = "unix")]
         let (read_file, write_file) = {
             use std::os::fd::FromRawFd;
-            let mut descriptors = [0_i32; 2];
+            let mut descriptors = [0i32; 2];
             #[cfg(target_os = "linux")]
             let result = {
                 let flags = libc::O_CLOEXEC | if blocking { 0 } else { libc::O_NONBLOCK };
@@ -317,8 +315,8 @@ pub async fn make_pipe<T: Thread + 'static>(
                         #[expect(unsafe_code)]
                         // SAFETY: fd is live and the flags are valid for F_SETFD.
                         unsafe {
-                            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC)
-                        };
+                            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                        }
                         if !blocking {
                             #[expect(unsafe_code)]
                             // SAFETY: fd was returned by pipe and F_GETFL has no pointer argument.
@@ -326,8 +324,8 @@ pub async fn make_pipe<T: Thread + 'static>(
                             #[expect(unsafe_code)]
                             // SAFETY: fd is live and the flags are valid for F_SETFL.
                             unsafe {
-                                libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK)
-                            };
+                                libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK);
+                            }
                         }
                     }
                 }
@@ -410,7 +408,7 @@ pub fn random_bytes<T: Thread + 'static>(
         };
         let mut guard = buf.as_reference_mut()?;
         let bytes = guard.as_byte_vec_mut()?;
-        let mut random = vec![0_u8; bytes.len()];
+        let mut random = vec![0u8; bytes.len()];
         if getrandom::fill(&mut random).is_err() {
             return Ok(Some(Value::from(false)));
         }
@@ -471,9 +469,13 @@ pub async fn write_1<T: Thread + 'static>(
 
         #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let buf = [byte_val as u8];
+        // SAFETY: `raw_socket` is a managed socket handle and `buf` points to 1 readable byte.
         let result = unsafe { send(raw_socket, buf.as_ptr(), 1, 0) };
         if result == SOCKET_ERROR {
-            let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+            // SAFETY: `WSAGetLastError` takes no pointer arguments and returns the thread-local
+            // Winsock error code.
+            let code = unsafe { WSAGetLastError() };
+            let error = std::io::Error::from_raw_os_error(code);
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 super::wepoll::notify(&*vm)?;
                 return Ok(Some(Value::Int(0)));

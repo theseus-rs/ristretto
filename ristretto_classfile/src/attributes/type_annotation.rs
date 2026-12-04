@@ -125,7 +125,7 @@ impl TypeAnnotation {
     /// assert_eq!(type_annotation, expected);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<TypeAnnotation> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let target_type = TargetType::from_bytes(bytes)?;
 
         let type_path_count = bytes.read_u8()? as usize;
@@ -144,7 +144,7 @@ impl TypeAnnotation {
             elements.push(element);
         }
 
-        let type_annotation = TypeAnnotation {
+        let type_annotation = Self {
             target_type,
             type_path,
             type_index,
@@ -253,7 +253,7 @@ impl fmt::Display for TypeAnnotation {
     ///     "TypeAnnotation[target_type=Empty[target_type=19], type_path=[TargetPath { type_path_kind: 3, type_argument_index: 2 }], type_index=42, elements=[AnnotationValuePair { name_index: 1, value: Byte { const_value_index: 42 } }]]"
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "TypeAnnotation[target_type={}, type_path={:?}, type_index={}, elements={:?}]",
@@ -311,7 +311,7 @@ mod test {
 
         let mut bytes = Vec::new();
         type_annotation.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(&expected_bytes);
         assert_eq!(type_annotation, TypeAnnotation::from_bytes(&mut bytes)?);
         Ok(())

@@ -20,13 +20,13 @@ impl CallContinuation<'_> {
     )]
     pub fn emit(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         stack: &mut OperandStack,
         arguments: StackSlot,
         count: usize,
         bci: usize,
         request: (RequestKind, u16),
-        synchronous: impl FnOnce(&mut FunctionBuilder) -> Result<Value>,
+        synchronous: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<Value>,
     ) -> Result<Value> {
         self.emit_at(
             builder,
@@ -47,14 +47,14 @@ impl CallContinuation<'_> {
     )]
     pub fn emit_at(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         stack: &mut OperandStack,
         arguments: StackSlot,
         count: usize,
         bci: usize,
         site: usize,
         request: (RequestKind, u16),
-        synchronous: impl FnOnce(&mut FunctionBuilder) -> Result<Value>,
+        synchronous: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<Value>,
     ) -> Result<Value> {
         let state = self.state;
         let offset = self

@@ -25,7 +25,7 @@ pub async fn drain_1<T: Thread + 'static>(
     let fd = parameters.pop_int()?;
     let vm = thread.vm()?;
     let fd = super::posix::raw_descriptor(&*vm, fd).await;
-    let mut byte = [0_u8; 1];
+    let mut byte = [0u8; 1];
     let _ = super::posix::read_descriptor(fd, &mut byte)?;
     Ok(None)
 }
@@ -59,7 +59,7 @@ pub fn socketpair<T: Thread + 'static>(
             "KQueuePort.socketpair: array too small".to_string(),
         ));
     }
-    let mut descriptors = [0_i32; 2];
+    let mut descriptors = [0i32; 2];
     #[expect(unsafe_code)]
     // SAFETY: descriptors points to two writable integers.
     let result = unsafe {
@@ -105,7 +105,7 @@ mod tests {
 
     fn socket_pair<T: Thread + 'static>(thread: Arc<T>) -> Result<(i32, i32)> {
         let vm = thread.vm()?;
-        let pair = Value::new_object(vm.garbage_collector(), Reference::from(vec![0_i32, 0_i32]));
+        let pair = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32, 0i32]));
         let result = socketpair(thread, Parameters::new(vec![pair.clone()]))?;
         assert_eq!(None, result);
         let values = pair.as_int_vec_ref()?;

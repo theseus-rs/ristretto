@@ -399,7 +399,7 @@ fn cache_type_check(
 #[inline]
 pub(crate) async fn checkcast(
     frame: &Frame,
-    stack: &mut OperandStack,
+    stack: &OperandStack,
     class_index: u16,
 ) -> Result<ExecutionResult> {
     let Value::Object(object) = stack.peek()? else {
@@ -663,7 +663,7 @@ mod tests {
             thread.vm()?.garbage_collector(),
             Reference::ByteArray(vec![42i8]),
         );
-        let reference = Reference::try_from((class, vec![object.clone()]))?;
+        let reference = Reference::try_from((class, vec![object]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push(array)?;
         stack.push_int(-1)?;
@@ -685,7 +685,7 @@ mod tests {
             thread.vm()?.garbage_collector(),
             Reference::ByteArray(vec![42i8]),
         );
-        let reference = Reference::try_from((class, vec![object.clone()]))?;
+        let reference = Reference::try_from((class, vec![object]))?;
         let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push(array)?;
         stack.push_int(2)?;

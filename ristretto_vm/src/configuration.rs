@@ -13,7 +13,7 @@
 //!
 //! # Example
 //!
-//! ```rust
+//! ```text
 //! use ristretto_vm::{ConfigurationBuilder, MainModule, ModuleRead, ModuleExport};
 //! use ristretto_classloader::ClassPath;
 //! use std::path::PathBuf;

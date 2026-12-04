@@ -140,10 +140,12 @@ fn flat_instances_cycles_and_zero_drop_block_reclamation() -> Result<()> {
         let head = gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?;
         let rooted_head = scope.root(head);
         // SAFETY: freshly allocated 32-byte Node.
-        unsafe { node_set_value(rooted_head.as_ref(), 0) };
+        unsafe {
+            node_set_value(rooted_head.as_ref(), 0);
+        }
 
         let mut prev = rooted_head.as_ref();
-        for idx in 1..16_i32 {
+        for idx in 1..16i32 {
             let cur = gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?;
             // SAFETY: freshly allocated 32-byte Node.
             unsafe {
@@ -154,14 +156,16 @@ fn flat_instances_cycles_and_zero_drop_block_reclamation() -> Result<()> {
         }
         // Close cycle: tail -> head.
         // SAFETY: both nodes are live.
-        unsafe { node_set_next(&gc, prev, rooted_head.as_ref()) };
+        unsafe {
+            node_set_next(&gc, prev, rooted_head.as_ref());
+        }
 
         // Retire active TLAB block so full GC sweeps it while cycle stays rooted via HandleScope!
         ctx.flush();
         gc.collect_full()?;
 
         // Walk all 16 nodes and verify exact sum = 0+1+...+15 = 120.
-        let mut sum = 0_i32;
+        let mut sum = 0i32;
         let mut cursor = rooted_head.as_ref();
         for _ in 0..16 {
             // SAFETY: cycle remained strongly rooted through `rooted_head`.
@@ -278,7 +282,9 @@ fn jit_shadow_frame_roots_and_detached_contexts_do_not_block_gc() -> Result<()> 
     let parked_ref = parked_ctx.with_handle_scope(|scope| -> Result<HeapRef> {
         let n = gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?;
         // SAFETY: freshly allocated Node.
-        unsafe { node_set_value(n, 99) };
+        unsafe {
+            node_set_value(n, 99);
+        }
         let _ = scope.root(n);
         // Scope exits here, releasing `n`.
         Ok(n)
@@ -290,7 +296,9 @@ fn jit_shadow_frame_roots_and_detached_contexts_do_not_block_gc() -> Result<()> 
     active_ctx.with(|| -> Result<()> {
         let live_node = gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?;
         // SAFETY: freshly allocated Node.
-        unsafe { node_set_value(live_node, 12345) };
+        unsafe {
+            node_set_value(live_node, 12345);
+        }
         let mut slots = [live_node];
         let frame = ShadowFrame {
             prev: std::ptr::null(),
@@ -426,15 +434,9 @@ fn tlab_bump_allocation_burst_and_reclamation() -> Result<()> {
     })?;
     let elapsed = start.elapsed();
     let ns_per_obj = elapsed.as_nanos() / (count as u128);
-    #[expect(
-        clippy::print_stderr,
-        reason = "benchmark diagnostic output for --nocapture"
-    )]
-    {
-        eprintln!(
-            "tlab_bump_allocation (warm): {count} x 32B zeroed flat objects in {elapsed:?} ({ns_per_obj} ns/obj)"
-        );
-    }
+    eprintln!(
+        "tlab_bump_allocation (warm): {count} x 32B zeroed flat objects in {elapsed:?} ({ns_per_obj} ns/obj)"
+    );
     ctx.flush();
     gc.collect_full()?;
     assert_eq!(gc.statistics()?.live_objects, 0);
@@ -482,7 +484,7 @@ fn selective_los_reference_array_rezeroing_preserves_zero_invariant() -> Result<
     // 2. Repeatedly allocate 1-block ReferenceArrays from `free_singles_zeroed`, verify ALL 4097
     //    slots start null, then dirty sparse, boundary, and dense slots (with write barriers),
     //    reclaim via Young GC, and re-verify on the recycled block!
-    for round in 0..4_usize {
+    for round in 0..4usize {
         ctx.with_handle_scope(|scope| -> Result<()> {
             let marker = scope.root(gc.alloc_flat_zeroed(NODE_SIZE, node_ty, 0, 0)?);
             let arr = scope.root(gc.alloc_flat_zeroed(arr_size, ref_arr_ty, arr_len, 0)?);
@@ -492,7 +494,8 @@ fn selective_los_reference_array_rezeroing_preserves_zero_invariant() -> Result<
                 let v = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
                 assert!(
                     v.is_null(),
-                    "round {round}: recycled ReferenceArray slot {i} was non-null ({v:p})"
+                    "round {round}: recycled ReferenceArray slot {i} was non-null ({:#x})",
+                    v.addr()
                 );
             }
             let write_indices: Vec<usize> = match round {
@@ -523,7 +526,11 @@ fn selective_los_reference_array_rezeroing_preserves_zero_invariant() -> Result<
         for i in 0..(arr_len as usize) {
             // SAFETY: `i < arr_len`.
             let v = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
-            assert!(v.is_null(), "final check: slot {i} was non-null ({v:p})");
+            assert!(
+                v.is_null(),
+                "final check: slot {i} was non-null ({:#x})",
+                v.addr()
+            );
         }
         Ok(())
     })?;

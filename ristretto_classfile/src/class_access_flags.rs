@@ -83,8 +83,8 @@ impl Default for ClassAccessFlags {
     /// assert!(flags.is_empty());
     /// assert_eq!(flags.bits(), 0);
     /// ```
-    fn default() -> ClassAccessFlags {
-        ClassAccessFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -117,12 +117,12 @@ impl ClassAccessFlags {
     /// assert_eq!(flags.bits(), 0x0011);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ClassAccessFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
         if access_flags & Self::MODULE.bits() != 0 && access_flags != Self::MODULE.bits() {
             return Err(VerifyError::InvalidClassAccessFlags(access_flags).into());
         }
-        let access_flags = ClassAccessFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -159,25 +159,25 @@ impl ClassAccessFlags {
     #[must_use]
     pub fn as_code(&self) -> String {
         let mut modifiers = Vec::new();
-        if self.contains(ClassAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             modifiers.push("public");
         }
-        if self.contains(ClassAccessFlags::ABSTRACT) {
+        if self.contains(Self::ABSTRACT) {
             modifiers.push("abstract");
         }
-        if self.contains(ClassAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             modifiers.push("final");
         }
-        if self.contains(ClassAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             modifiers.push("synthetic");
         }
-        if self.contains(ClassAccessFlags::ANNOTATION) {
+        if self.contains(Self::ANNOTATION) {
             modifiers.push("annotation");
-        } else if self.contains(ClassAccessFlags::ENUM) {
+        } else if self.contains(Self::ENUM) {
             modifiers.push("enum");
-        } else if self.contains(ClassAccessFlags::INTERFACE) {
+        } else if self.contains(Self::INTERFACE) {
             modifiers.push("interface");
-        } else if self.contains(ClassAccessFlags::MODULE) {
+        } else if self.contains(Self::MODULE) {
             modifiers.push("module");
         } else {
             modifiers.push("class");
@@ -240,33 +240,33 @@ impl fmt::Display for ClassAccessFlags {
     /// let flags = ClassAccessFlags::empty();
     /// assert_eq!("(0x0000) ", flags.to_string());
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(ClassAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             access_flags.push("ACC_PUBLIC");
         }
-        if self.contains(ClassAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             access_flags.push("ACC_FINAL");
         }
-        if self.contains(ClassAccessFlags::SUPER) {
+        if self.contains(Self::SUPER) {
             access_flags.push("ACC_SUPER");
         }
-        if self.contains(ClassAccessFlags::INTERFACE) {
+        if self.contains(Self::INTERFACE) {
             access_flags.push("ACC_INTERFACE");
         }
-        if self.contains(ClassAccessFlags::ABSTRACT) {
+        if self.contains(Self::ABSTRACT) {
             access_flags.push("ACC_ABSTRACT");
         }
-        if self.contains(ClassAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(ClassAccessFlags::ANNOTATION) {
+        if self.contains(Self::ANNOTATION) {
             access_flags.push("ACC_ANNOTATION");
         }
-        if self.contains(ClassAccessFlags::ENUM) {
+        if self.contains(Self::ENUM) {
             access_flags.push("ACC_ENUM");
         }
-        if self.contains(ClassAccessFlags::MODULE) {
+        if self.contains(Self::MODULE) {
             access_flags.push("ACC_MODULE");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -341,7 +341,7 @@ mod test {
 
     #[test]
     fn module_flags_are_checked_before_reserved_bits_are_discarded() {
-        for bits in [0x8001_u16, 0x8002, 0x8080] {
+        for bits in [0x8001u16, 0x8002, 0x8080] {
             assert!(
                 ClassAccessFlags::from_bytes(&mut ByteReader::new(&bits.to_be_bytes())).is_err()
             );

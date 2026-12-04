@@ -82,7 +82,7 @@ fn retired_edge_identity_does_not_retain_storage_or_resurrect() -> Result<()> {
 }
 
 struct Node {
-    next: Option<Gc<ristretto_gc::cell::RwLock<Node>>>,
+    next: Option<Gc<ristretto_gc::cell::RwLock<Self>>>,
     drops: Arc<AtomicUsize>,
 }
 // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -91,14 +91,17 @@ unsafe impl Trace for Node {
     fn root(&mut self) {
         self.next.root();
     }
-    fn trace(&self, gc: &GarbageCollector) {
+    fn trace(&self, collector: &GarbageCollector) {
         if let Some(next) = &self.next {
-            next.trace(gc);
+            next.trace(collector);
         }
     }
     unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
         if let Some(next) = &mut self.next {
-            unsafe { Trace::unroot(next, owner) };
+            // SAFETY: `next` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(next, owner);
+            }
         }
     }
 }

@@ -85,6 +85,6 @@ pub enum Error {
 #[cfg(not(target_family = "wasm"))]
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
-        Error::RequestError(error.to_string())
+        Self::RequestError(error.to_string())
     }
 }

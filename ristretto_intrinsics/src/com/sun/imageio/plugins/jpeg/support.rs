@@ -472,7 +472,9 @@ pub(super) fn icc_profile(header: &[u8]) -> std::result::Result<Option<Vec<u8>>,
             break;
         };
         if marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0") {
-            let Some(&[index, count, ref profile @ ..]) = data.get(12..) else {
+            let Some((&[index, count], profile)) =
+                data.get(12..).and_then(<[u8]>::split_first_chunk::<2>)
+            else {
                 return Err("Invalid ICC profile data".to_string());
             };
             if index == 0

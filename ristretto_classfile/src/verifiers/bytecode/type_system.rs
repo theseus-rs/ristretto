@@ -121,7 +121,7 @@ pub enum VerificationType {
     /// - Covariance: `String[]` is a subtype of `Object[]`
     /// - Common interfaces: All arrays implement `Cloneable` and `Serializable`
     /// - Primitive arrays: `int[]`, `byte[]`, etc.
-    Array(Box<VerificationType>),
+    Array(Box<Self>),
 }
 
 impl VerificationType {
@@ -244,7 +244,7 @@ impl VerificationType {
     ///
     /// Returns `None` if not an array type.
     #[must_use]
-    pub fn component_type(&self) -> Option<&VerificationType> {
+    pub fn component_type(&self) -> Option<&Self> {
         match self {
             Self::Array(component) => Some(component.as_ref()),
             _ => None,
@@ -267,7 +267,7 @@ impl VerificationType {
     /// For `int[][][]`, returns `Integer`.
     /// For non-arrays, returns `self`.
     #[must_use]
-    pub fn element_type(&self) -> &VerificationType {
+    pub fn element_type(&self) -> &Self {
         match self {
             Self::Array(component) => component.element_type(),
             _ => self,
@@ -365,9 +365,10 @@ impl VerificationType {
             Self::Object(name) => {
                 JavaString::from_mutf8([b"L", name.as_bytes(), b";"].concat()).ok()
             }
-            Self::Array(component) => component
-                .to_descriptor()
-                .and_then(|desc| JavaString::from_mutf8([b"[", desc.as_bytes()].concat()).ok()),
+            Self::Array(component) => {
+                let desc = component.to_descriptor()?;
+                JavaString::from_mutf8([b"[", desc.as_bytes()].concat()).ok()
+            }
             _ => None,
         }
     }
@@ -396,7 +397,7 @@ impl VerificationType {
     #[expect(clippy::match_same_arms)]
     pub fn is_assignable_to<C: VerificationContext>(
         &self,
-        target: &VerificationType,
+        target: &Self,
         context: &C,
     ) -> Result<bool> {
         // Same type is always assignable
@@ -406,21 +407,19 @@ impl VerificationType {
 
         match (self, target) {
             // Top absorbs everything
-            (_, VerificationType::Top) => Ok(true),
+            (_, Self::Top) => Ok(true),
 
             // Nothing is assignable to a more specific type from Top
-            (VerificationType::Top, _) => Ok(false),
+            (Self::Top, _) => Ok(false),
 
             // Null is assignable to any reference type
-            (VerificationType::Null, target) => Ok(target.is_initialized_reference()),
+            (Self::Null, target) => Ok(target.is_initialized_reference()),
 
             // Object-to-Object assignability
-            (VerificationType::Object(source), VerificationType::Object(target)) => {
-                context.is_assignable(target, source)
-            }
+            (Self::Object(source), Self::Object(target)) => context.is_assignable(target, source),
 
             // Array-to-Object assignability
-            (VerificationType::Array(_), VerificationType::Object(target)) => {
+            (Self::Array(_), Self::Object(target)) => {
                 // Arrays are assignable to Object, Cloneable, and Serializable
                 Ok(*target == "java/lang/Object"
                     || *target == "java/lang/Cloneable"
@@ -428,11 +427,11 @@ impl VerificationType {
             }
 
             // Array-to-Array assignability (covariance for reference arrays)
-            (VerificationType::Array(source_comp), VerificationType::Array(target_comp)) => {
+            (Self::Array(source_comp), Self::Array(target_comp)) => {
                 // Primitive arrays are only assignable to the same type
                 if source_comp.is_primitive()
                     || source_comp.is_category2()
-                    || matches!(source_comp.as_ref(), VerificationType::Float)
+                    || matches!(source_comp.as_ref(), Self::Float)
                 {
                     Ok(source_comp == target_comp)
                 } else {
@@ -442,9 +441,7 @@ impl VerificationType {
             }
 
             // Uninitialized types are only assignable to themselves (checked above)
-            (VerificationType::Uninitialized(_) | VerificationType::UninitializedThis, _) => {
-                Ok(false)
-            }
+            (Self::Uninitialized(_) | Self::UninitializedThis, _) => Ok(false),
 
             // Everything else is not assignable
             _ => Ok(false),
@@ -472,11 +469,7 @@ impl VerificationType {
     /// # Errors
     ///
     /// Returns an error if the class hierarchy cannot be resolved.
-    pub fn merge<C: VerificationContext>(
-        &self,
-        other: &VerificationType,
-        context: &C,
-    ) -> Result<VerificationType> {
+    pub fn merge<C: VerificationContext>(&self, other: &Self, context: &C) -> Result<Self> {
         // Same types merge to themselves
         if self == other {
             return Ok(self.clone());
@@ -484,62 +477,61 @@ impl VerificationType {
 
         match (self, other) {
             // Top absorbs everything
-            (VerificationType::Top, _) | (_, VerificationType::Top) => Ok(VerificationType::Top),
+            (Self::Top, _) | (_, Self::Top) => Ok(Self::Top),
 
             // Null merges with reference types to produce the reference type
-            (VerificationType::Null, other) | (other, VerificationType::Null) => {
+            (Self::Null, other) | (other, Self::Null) => {
                 if other.is_initialized_reference() {
                     Ok(other.clone())
                 } else {
-                    Ok(VerificationType::Top)
+                    Ok(Self::Top)
                 }
             }
 
             // Object-to-Object merge: find common superclass
-            (VerificationType::Object(c1), VerificationType::Object(c2)) => {
+            (Self::Object(c1), Self::Object(c2)) => {
                 let common = context.common_superclass(c1, c2)?;
-                Ok(VerificationType::Object(common))
+                Ok(Self::Object(common))
             }
 
             // Array-to-Object merge
-            (VerificationType::Array(_), VerificationType::Object(obj))
-            | (VerificationType::Object(obj), VerificationType::Array(_)) => {
+            (Self::Array(_), Self::Object(obj)) | (Self::Object(obj), Self::Array(_)) => {
                 // The common type of an array and an object is Object
                 // (unless the object is Cloneable or Serializable)
                 if *obj == "java/lang/Cloneable" || *obj == "java/io/Serializable" {
-                    Ok(VerificationType::Object(obj.clone()))
+                    Ok(Self::Object(obj.clone()))
                 } else {
-                    Ok(VerificationType::java_lang_object())
+                    Ok(Self::java_lang_object())
                 }
             }
 
             // Array-to-Array merge
-            (VerificationType::Array(comp1), VerificationType::Array(comp2)) => {
+            (Self::Array(comp1), Self::Array(comp2)) => {
                 // For primitive arrays, if they differ, merge to Object
                 if comp1.is_primitive()
                     || comp1.is_category2()
-                    || matches!(comp1.as_ref(), VerificationType::Float)
+                    || matches!(comp1.as_ref(), Self::Float)
                     || comp2.is_primitive()
                     || comp2.is_category2()
-                    || matches!(comp2.as_ref(), VerificationType::Float)
+                    || matches!(comp2.as_ref(), Self::Float)
                 {
-                    Ok(VerificationType::java_lang_object())
+                    Ok(Self::java_lang_object())
                 } else {
                     // Reference arrays: merge component types
                     let merged_comp = comp1.merge(comp2, context)?;
-                    Ok(VerificationType::Array(Box::new(merged_comp)))
+                    Ok(Self::Array(Box::new(merged_comp)))
                 }
             }
 
             // Uninitialized types of different origins merge to Top
-            (VerificationType::Uninitialized(_), VerificationType::Uninitialized(_))
-            | (VerificationType::UninitializedThis, VerificationType::UninitializedThis) => {
+            (Self::Uninitialized(_), Self::Uninitialized(_))
+            | (Self::UninitializedThis, Self::UninitializedThis) => {
                 // Same uninitialized types were handled at the top
-                Ok(VerificationType::Top)
+                Ok(Self::Top)
             }
 
             // Incompatible primitive types merge to Top
-            _ => Ok(VerificationType::Top),
+            _ => Ok(Self::Top),
         }
     }
 }
@@ -563,21 +555,21 @@ impl VerificationType {
 impl Display for VerificationType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            VerificationType::Top => write!(f, "top"),
-            VerificationType::ReturnAddress(offset) => write!(f, "returnAddress({offset})"),
-            VerificationType::Integer => write!(f, "int"),
-            VerificationType::Boolean => write!(f, "boolean"),
-            VerificationType::Byte => write!(f, "byte"),
-            VerificationType::Char => write!(f, "char"),
-            VerificationType::Short => write!(f, "short"),
-            VerificationType::Float => write!(f, "float"),
-            VerificationType::Long => write!(f, "long"),
-            VerificationType::Double => write!(f, "double"),
-            VerificationType::Null => write!(f, "null"),
-            VerificationType::UninitializedThis => write!(f, "uninitializedThis"),
-            VerificationType::Uninitialized(offset) => write!(f, "uninitialized({offset})"),
-            VerificationType::Object(name) => write!(f, "{name}"),
-            VerificationType::Array(component) => write!(f, "{component}[]"),
+            Self::Top => write!(f, "top"),
+            Self::ReturnAddress(offset) => write!(f, "returnAddress({offset})"),
+            Self::Integer => write!(f, "int"),
+            Self::Boolean => write!(f, "boolean"),
+            Self::Byte => write!(f, "byte"),
+            Self::Char => write!(f, "char"),
+            Self::Short => write!(f, "short"),
+            Self::Float => write!(f, "float"),
+            Self::Long => write!(f, "long"),
+            Self::Double => write!(f, "double"),
+            Self::Null => write!(f, "null"),
+            Self::UninitializedThis => write!(f, "uninitializedThis"),
+            Self::Uninitialized(offset) => write!(f, "uninitialized({offset})"),
+            Self::Object(name) => write!(f, "{name}"),
+            Self::Array(component) => write!(f, "{component}[]"),
         }
     }
 }
@@ -662,7 +654,7 @@ mod tests {
         assert_eq!(int_array.component_type(), Some(&VerificationType::Integer));
         assert_eq!(int_array.element_type(), &VerificationType::Integer);
 
-        let int_2d_array = int_array.clone().make_array();
+        let int_2d_array = int_array.make_array();
         assert_eq!(int_2d_array.array_dimensions(), 2);
         assert_eq!(int_2d_array.element_type(), &VerificationType::Integer);
     }

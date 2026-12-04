@@ -7,6 +7,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stdout, reason = "Example prints the parsed class file")]
 
 use anyhow::{Result, bail};
 use ristretto_classfile::ClassFile;

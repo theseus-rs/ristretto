@@ -97,11 +97,11 @@ impl Requires {
     /// # Errors
     ///
     /// Returns an error if reading from the byte stream fails.
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Requires> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let index = bytes.read_u16()?;
         let flags = RequiresFlags::from_bytes(bytes)?;
         let version_index = bytes.read_u16()?;
-        let require = Requires {
+        let require = Self {
             index,
             flags,
             version_index,
@@ -174,7 +174,7 @@ impl fmt::Display for Requires {
     ///     "Requires[index=5, flags=(0x0060) ACC_TRANSITIVE, ACC_STATIC_PHASE, version_index=8]",
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "Requires[index={}, flags={}, version_index={}]",
@@ -209,8 +209,8 @@ mod test {
         };
         let expected_value = [0, 1, 128, 0, 0, 3];
         let mut bytes = Vec::new();
-        requires.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        requires.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(requires, Requires::from_bytes(&mut bytes)?);

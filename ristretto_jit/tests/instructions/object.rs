@@ -3,7 +3,7 @@ use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::Instruction;
 use ristretto_jit::{Result, Value};
 
-fn add_class(constant_pool: &mut ConstantPool, name: &str) -> Result<u16> {
+fn add_class(constant_pool: &mut ConstantPool<'_>, name: &str) -> Result<u16> {
     Ok(constant_pool.add_class(name)?)
 }
 

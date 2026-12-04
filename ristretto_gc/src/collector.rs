@@ -306,7 +306,9 @@ pub unsafe trait Trace {
     /// ```
     unsafe fn attach(&mut self, owner: crate::TraceOwner<'_>) {
         // SAFETY: forwarded to `unroot`.
-        unsafe { self.unroot(owner) };
+        unsafe {
+            self.unroot(owner);
+        }
     }
 }
 
@@ -961,7 +963,9 @@ impl GarbageCollector {
     pub fn write_barrier_ref(&self, owner: HeapRef, slot_addr: usize, old_ref: HeapRef) {
         if !owner.is_null() {
             // SAFETY: `owner` is a live managed object reference.
-            unsafe { self.arena.mark_card_for_addr(owner.0, slot_addr) };
+            unsafe {
+                self.arena.mark_card_for_addr(owner.0, slot_addr);
+            }
         }
         self.satb_record_if_active(old_ref.0);
     }
@@ -1357,14 +1361,18 @@ impl GarbageCollector {
             if !new_val.is_null() {
                 let slot_addr = (ref_obj as usize).saturating_add(referent_offset);
                 // SAFETY: `ref_obj` is a live managed object in this arena.
-                unsafe { self.arena.mark_card_for_addr(ref_obj, slot_addr) };
+                unsafe {
+                    self.arena.mark_card_for_addr(ref_obj, slot_addr);
+                }
             }
         } else {
             slot.store(new_val, Ordering::Release);
             if !new_val.is_null() {
                 let slot_addr = (ref_obj as usize).saturating_add(referent_offset);
                 // SAFETY: `ref_obj` is a live managed object in this arena.
-                unsafe { self.arena.mark_card_for_addr(ref_obj, slot_addr) };
+                unsafe {
+                    self.arena.mark_card_for_addr(ref_obj, slot_addr);
+                }
             }
         }
     }
@@ -1503,7 +1511,7 @@ impl GarbageCollector {
         // Assign a unique 48-bit ObjectId eagerly on Rust Gc<T> allocations (1 thread-local add)
         // so stale-edge checks and post-reclamation `Gc::identity()` never dereference dead memory.
         let raw_id =
-            ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()) & ((1_u64 << 48) - 1);
+            ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()) & ((1u64 << 48) - 1);
         let raw_id = if raw_id == 0 { 1 } else { raw_id };
         let base_flags = RUST_KIND_BIT | drop_flag | HASH_BIT | (raw_id << ID_HASH_SHIFT);
 
@@ -1526,7 +1534,9 @@ impl GarbageCollector {
             let owner_ctx =
                 unsafe { crate::TraceOwner::new_unchecked(&weak_gc, payload_ptr as usize) };
             // SAFETY: `header` is freshly allocated and `value` is being attached to it.
-            unsafe { value.attach(owner_ctx) };
+            unsafe {
+                value.attach(owner_ctx);
+            }
 
             // Write `T` directly into the inline payload immediately after the 16-byte header.
             // SAFETY: `payload_ptr` is aligned to `align` and has room for `size_of::<T>()`.
@@ -2376,7 +2386,7 @@ impl GarbageCollector {
 
         // 3. Mark all discovered roots into a local mark buffer and flush once.
         let mut local_stack = Vec::with_capacity(256);
-        let mut local_marked = 0_usize;
+        let mut local_marked = 0usize;
         for hdr in discovered_roots {
             self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
         }
@@ -2542,7 +2552,9 @@ impl GarbageCollector {
             OldCardSource::None => {}
             OldCardSource::ImmixCard { block, card_idx } => {
                 // SAFETY: `block` is a live OLD Immix block during a minor cycle.
-                unsafe { self.arena.mark_card_index_dirty(block, card_idx) };
+                unsafe {
+                    self.arena.mark_card_index_dirty(block, card_idx);
+                }
             }
             OldCardSource::ExternalLos(header) => {
                 self.arena.mark_external_los_card(header);
@@ -2592,7 +2604,7 @@ impl GarbageCollector {
         let mut remaining = self.config.incremental_step_size.max(8);
         let mut deferred = Vec::new();
         let mut children = Vec::new();
-        let mut local_marked = 0_usize;
+        let mut local_marked = 0usize;
         while remaining > 0 {
             let Some(mut item) = local_stack.pop() else {
                 break;
@@ -2672,7 +2684,7 @@ impl GarbageCollector {
             satb_roots.push(hdr);
         });
         let mut local_stack = Vec::with_capacity(satb_roots.len().max(64));
-        let mut local_marked = 0_usize;
+        let mut local_marked = 0usize;
         for hdr in satb_roots {
             self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
         }
@@ -2782,7 +2794,7 @@ impl GarbageCollector {
     /// Exact 5-step Java Reference Processor (`Soft -> Weak -> Final -> Tentative Enqueue -> Phantom`).
     #[expect(clippy::too_many_lines, reason = "five ordered Java reference phases")]
     fn execute_ref_process(&self, kind: CollectionKind, cycle_id: u32) {
-        let mut examined = 0_usize;
+        let mut examined = 0usize;
         let mut woke_waiters = false;
 
         let mut tentative_enqueues: Vec<(Arc<WeakSlot>, *mut ObjectHeader)> = Vec::new();
@@ -3115,9 +3127,9 @@ impl GarbageCollector {
         cycle_id: u32,
     ) {
         let mut local_empty = Vec::new();
-        let mut swept_objects = 0_usize;
-        let mut swept_bytes = 0_usize;
-        let mut promoted_objects = 0_usize;
+        let mut swept_objects = 0usize;
+        let mut swept_bytes = 0usize;
+        let mut promoted_objects = 0usize;
 
         for blk in batch_blocks {
             // SAFETY: `blk` was snapshotted from active arena blocks and has not been freed.
@@ -3334,8 +3346,7 @@ impl GarbageCollector {
             (swept_o, swept_b, prom)
         };
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
-        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) =
-            (0_usize, 0_usize, 0_usize);
+        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) = (0usize, 0usize, 0usize);
 
         // 3. Sweep External LOS entries, honoring G1-TAMS (`born_cycle_id < cur_cycle`).
         let dead_external = {
@@ -3358,7 +3369,9 @@ impl GarbageCollector {
                         entry.age = entry.age.saturating_add(1);
                         if usize::from(entry.age) >= self.config.promotion_age {
                             // SAFETY: `entry.header` is live.
-                            unsafe { (&*entry.header).set_old() };
+                            unsafe {
+                                (&*entry.header).set_old();
+                            }
                             entry.dirty_card.store(true, Ordering::Release);
                             entry.generation = GEN_OLD;
                             los_promoted += 1;
@@ -3377,7 +3390,9 @@ impl GarbageCollector {
         for entry in dead_external {
             self.destroy_dead_header(entry.header);
             // SAFETY: value dropped above; no live references remain.
-            unsafe { Arena::dealloc_external_los(&entry) };
+            unsafe {
+                Arena::dealloc_external_los(&entry);
+            }
         }
 
         if los_swept_objs > 0 {
@@ -3518,12 +3533,16 @@ impl GarbageCollector {
         if let Some(finalize_fn) = desc.finalize_fn {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: `payload` is a live initialized `T` whose finalizer hasn't run.
-                unsafe { finalize_fn(payload.cast()) };
+                unsafe {
+                    finalize_fn(payload.cast());
+                }
             }));
         }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: `payload` is initialized and being dropped exactly once during sweep.
-            unsafe { (desc.drop_fn)(payload) };
+            unsafe {
+                (desc.drop_fn)(payload);
+            }
         }));
     }
 
@@ -3568,7 +3587,7 @@ impl GarbageCollector {
 
     fn mark_header(&self, header: *mut ObjectHeader, kind: CollectionKind, cycle_id: u32) {
         let mut local_stack = Vec::new();
-        let mut local_marked = 0_usize;
+        let mut local_marked = 0usize;
         self.mark_header_into(header, kind, cycle_id, &mut local_stack, &mut local_marked);
         if local_marked > 0 {
             self.objects_marked_total
@@ -3738,7 +3757,9 @@ impl GarbageCollector {
             {
                 let payload = ObjectHeader::payload_ptr(header);
                 // SAFETY: `payload` is a live initialized `T`.
-                unsafe { (desc.trace_fn)(payload, self) };
+                unsafe {
+                    (desc.trace_fn)(payload, self);
+                }
             }
             return;
         }
@@ -3767,7 +3788,7 @@ impl GarbageCollector {
             FlatObjectKind::ReferenceArray => {
                 let len = hdr.aux as usize;
                 let base = ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();
-                let mut idx = 0_usize;
+                let mut idx = 0usize;
                 while idx + 4 <= len {
                     // SAFETY: `idx + 4 <= len` within the inline reference array.
                     let (c0, c1, c2, c3) = unsafe {
@@ -3922,7 +3943,9 @@ impl GarbageCollector {
             return;
         }
         // SAFETY: `owner` is a live managed object header.
-        unsafe { self.arena.mark_card_for_addr(owner, 0) };
+        unsafe {
+            self.arena.mark_card_for_addr(owner, 0);
+        }
     }
 
     /// Called by `cell::RwLock` write-guard unlock to dirty the generational card and,
@@ -3936,7 +3959,9 @@ impl GarbageCollector {
             return;
         }
         // SAFETY: `owner` is a live managed object header.
-        unsafe { self.arena.mark_card_for_addr(owner, 0) };
+        unsafe {
+            self.arena.mark_card_for_addr(owner, 0);
+        }
         if record_owner_barrier && let Some(_barrier) = self.begin_mark_barrier() {
             self.diagnostics
                 .pending_barrier_records
@@ -4100,7 +4125,9 @@ impl GarbageCollector {
     #[inline]
     pub fn remember<T>(&self, owner: &Gc<T>) {
         // SAFETY: `owner` holds a live managed `ObjectHeader`.
-        unsafe { self.arena.mark_card_for_addr(owner.header_ptr(), 0) };
+        unsafe {
+            self.arena.mark_card_for_addr(owner.header_ptr(), 0);
+        }
     }
 
     /// Write barrier for Rust `Gc<T>` facade mutations.
@@ -4128,7 +4155,9 @@ impl GarbageCollector {
     pub unsafe fn mark_slot_card_dirty(&self, owner: *mut ObjectHeader, slot_addr: usize) {
         if !owner.is_null() {
             // SAFETY: caller guarantees `owner` is a live managed object header in this collector.
-            unsafe { self.arena.mark_card_for_addr(owner, slot_addr) };
+            unsafe {
+                self.arena.mark_card_for_addr(owner, slot_addr);
+            }
         }
     }
 
@@ -4401,8 +4430,8 @@ struct DetachFallback(Option<(Arc<MutatorSlot>, crate::handshake::AttachToken)>)
 
 impl Drop for DetachFallback {
     fn drop(&mut self) {
-        if let Some((ref slot, prev)) = self.0 {
-            slot.detach(prev);
+        if let Some((slot, prev)) = &self.0 {
+            slot.detach(*prev);
         }
     }
 }

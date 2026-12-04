@@ -62,7 +62,7 @@ impl SocketType {
     #[must_use]
     pub fn as_raw(&self) -> Option<&Socket> {
         match self {
-            SocketType::Raw(s) => Some(s),
+            Self::Raw(s) => Some(s),
             _ => None,
         }
     }
@@ -71,7 +71,7 @@ impl SocketType {
     #[must_use]
     pub fn as_tcp_stream(&self) -> Option<&Arc<tokio::net::TcpStream>> {
         match self {
-            SocketType::TcpStream(s) => Some(s),
+            Self::TcpStream(s) => Some(s),
             _ => None,
         }
     }
@@ -80,7 +80,7 @@ impl SocketType {
     #[must_use]
     pub fn as_tcp_listener(&self) -> Option<&Arc<tokio::net::TcpListener>> {
         match self {
-            SocketType::TcpListener(l) => Some(l),
+            Self::TcpListener(l) => Some(l),
             _ => None,
         }
     }
@@ -89,7 +89,7 @@ impl SocketType {
     #[must_use]
     pub fn as_udp_socket(&self) -> Option<&Arc<tokio::net::UdpSocket>> {
         match self {
-            SocketType::UdpSocket(u) => Some(u),
+            Self::UdpSocket(u) => Some(u),
             _ => None,
         }
     }
@@ -102,10 +102,10 @@ impl SocketType {
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         match self {
-            SocketType::Raw(s) => s.as_raw_fd(),
-            SocketType::TcpStream(s) => s.as_raw_fd(),
-            SocketType::TcpListener(s) => s.as_raw_fd(),
-            SocketType::UdpSocket(s) => s.as_raw_fd(),
+            Self::Raw(s) => s.as_raw_fd(),
+            Self::TcpStream(s) => s.as_raw_fd(),
+            Self::TcpListener(s) => s.as_raw_fd(),
+            Self::UdpSocket(s) => s.as_raw_fd(),
         }
     }
 
@@ -115,10 +115,10 @@ impl SocketType {
     pub fn raw_socket(&self) -> std::os::windows::io::RawSocket {
         use std::os::windows::io::AsRawSocket;
         match self {
-            SocketType::Raw(s) => s.as_raw_socket(),
-            SocketType::TcpStream(s) => s.as_raw_socket(),
-            SocketType::TcpListener(s) => s.as_raw_socket(),
-            SocketType::UdpSocket(s) => s.as_raw_socket(),
+            Self::Raw(s) => s.as_raw_socket(),
+            Self::TcpStream(s) => s.as_raw_socket(),
+            Self::TcpListener(s) => s.as_raw_socket(),
+            Self::UdpSocket(s) => s.as_raw_socket(),
         }
     }
 }
@@ -171,7 +171,8 @@ impl SocketLifecycle {
     #[cfg(windows)]
     #[must_use]
     pub fn bound_address(&self) -> Option<SocketAddr> {
-        self.bound_address.read().ok().and_then(|address| *address)
+        let address = self.bound_address.read().ok()?;
+        *address
     }
 
     /// Record the address explicitly supplied to `connect`.
@@ -186,7 +187,8 @@ impl SocketLifecycle {
     #[cfg(windows)]
     #[must_use]
     pub fn peer_address(&self) -> Option<SocketAddr> {
-        self.peer_address.read().ok().and_then(|address| *address)
+        let address = self.peer_address.read().ok()?;
+        *address
     }
 
     /// Returns whether this socket has been closed.

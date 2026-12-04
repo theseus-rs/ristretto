@@ -233,7 +233,7 @@ pub async fn write_image<T: Thread + 'static>(
                         let index = x * usize::try_from(step_x)? * count + band;
                         if let Some(sample) = pixels.get(index) {
                             let sample = u32::from(sample.to_ne_bytes()[0]);
-                            let max = (1_u32 << u32::try_from(*size)?) - 1;
+                            let max = (1u32 << u32::try_from(*size)?) - 1;
                             *target = u8::try_from((sample.min(max) * 255 + (max >> 1)) / max)?;
                         }
                     }

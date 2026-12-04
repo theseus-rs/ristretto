@@ -20,7 +20,7 @@ impl Fixture {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         std::fs::create_dir_all(root.join("bin"))?;
-        std::fs::create_dir(root.join("lib"))?;
+        std::fs::create_dir_all(root.join("lib"))?;
         std::fs::write(root.join("lib/modules"), b"fixture JDK library")?;
         let script = r#"#!/bin/sh
 mode=
@@ -266,7 +266,7 @@ async fn rejects_invalid_run_options() -> Result<()> {
 async fn charts_filter_incomplete_results_and_validate_ratios() -> Result<()> {
     let fixture = Fixture::new()?;
     let input = fixture.path("charts");
-    std::fs::create_dir(&input)?;
+    std::fs::create_dir_all(&input)?;
     report::write_json(&input.join("metadata.json"), &json!({}))?;
     let mut rows = json!([
         {"benchmark":"exception_fresh","complete":true,"ratio":4.0,"ratio_ci_low":3.0,"ratio_ci_high":5.0},

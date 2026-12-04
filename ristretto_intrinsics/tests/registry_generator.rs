@@ -15,7 +15,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn fixture(source: &str) -> Result<TempDir> {
     let root = TempDir::new()?;
-    std::fs::create_dir(root.path().join("src"))?;
+    std::fs::create_dir_all(root.path().join("src"))?;
     std::fs::write(root.path().join("src/lib.rs"), source)?;
     Ok(root)
 }

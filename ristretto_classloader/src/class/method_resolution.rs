@@ -277,7 +277,7 @@ impl Class {
     /// unavailable metadata. The caller must check for a null receiver first.
     pub fn select_special_method(
         self: &Arc<Self>,
-        caller: &Arc<Class>,
+        caller: &Arc<Self>,
         resolved: &ResolvedMethod,
     ) -> Result<ResolvedMethod, MethodResolutionError> {
         let name = resolved.method.name();
@@ -345,7 +345,7 @@ impl Class {
     ///
     /// # Errors
     /// Returns an error if class metadata or a class mirror's loader cannot be read.
-    pub fn same_runtime_package(&self, other: &Class) -> crate::Result<bool> {
+    pub fn same_runtime_package(&self, other: &Self) -> crate::Result<bool> {
         if package_name(self.name()) != package_name(other.name()) {
             return Ok(false);
         }

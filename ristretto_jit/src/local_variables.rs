@@ -27,7 +27,7 @@ impl LocalVariables {
 
     /// Create a new local variables
     pub fn new() -> Self {
-        LocalVariables {
+        Self {
             variables: AHashMap::default(),
         }
     }
@@ -47,7 +47,7 @@ impl LocalVariables {
     /// local reads are legal. This is not a Java initialization/liveness analysis.
     pub(crate) fn declare(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         kind: StackType,
     ) -> Variable {
@@ -66,7 +66,7 @@ impl LocalVariables {
 
     fn get_type(
         &self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         expected_type: impl Into<StackType>,
         index: usize,
     ) -> Result<Value> {
@@ -85,7 +85,11 @@ impl LocalVariables {
     /// # Errors
     ///
     /// if the local variable at the given index was not found or if the value is not an int.
-    pub fn get_int(&self, function_builder: &mut FunctionBuilder, index: usize) -> Result<Value> {
+    pub fn get_int(
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+    ) -> Result<Value> {
         self.get_type(function_builder, types::I32, index)
     }
 
@@ -94,7 +98,11 @@ impl LocalVariables {
     /// # Errors
     ///
     /// if the local variable at the given index was not found or if the value is not a long.
-    pub fn get_long(&self, function_builder: &mut FunctionBuilder, index: usize) -> Result<Value> {
+    pub fn get_long(
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+    ) -> Result<Value> {
         self.get_type(function_builder, types::I64, index)
     }
 
@@ -103,7 +111,11 @@ impl LocalVariables {
     /// # Errors
     ///
     /// if the local variable at the given index was not found or if the value is not a float.
-    pub fn get_float(&self, function_builder: &mut FunctionBuilder, index: usize) -> Result<Value> {
+    pub fn get_float(
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+    ) -> Result<Value> {
         self.get_type(function_builder, types::F32, index)
     }
 
@@ -114,7 +126,7 @@ impl LocalVariables {
     /// if the local variable at the given index was not found or if the value is not a double.
     pub fn get_double(
         &self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
     ) -> Result<Value> {
         self.get_type(function_builder, types::F64, index)
@@ -127,15 +139,15 @@ impl LocalVariables {
     /// if the local variable at the given index was not found or if the value is not a pointer.
     pub fn get_object(
         &self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
     ) -> Result<Value> {
         self.get_type(function_builder, StackType::Reference, index)
     }
 
     fn set_type(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         expected_type: impl Into<StackType>,
         value: Value,
@@ -162,8 +174,8 @@ impl LocalVariables {
     ///
     /// if the index is out of bounds or if the value is not an int.
     pub fn set_int(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         value: Value,
     ) -> Result<()> {
@@ -176,8 +188,8 @@ impl LocalVariables {
     ///
     /// if the index is out of bounds or if the value is not a long.
     pub fn set_long(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         value: Value,
     ) -> Result<()> {
@@ -190,8 +202,8 @@ impl LocalVariables {
     ///
     /// if the index is out of bounds or if the value is not a float.
     pub fn set_float(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         value: Value,
     ) -> Result<()> {
@@ -204,8 +216,8 @@ impl LocalVariables {
     ///
     /// if the index is out of bounds or if the value is not a double.
     pub fn set_double(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         value: Value,
     ) -> Result<()> {
@@ -218,8 +230,8 @@ impl LocalVariables {
     ///
     /// if the index is out of bounds or if the value is not a pointer.
     pub fn set_object(
-        &mut self,
-        function_builder: &mut FunctionBuilder,
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
         index: usize,
         value: Value,
     ) -> Result<()> {
@@ -253,7 +265,7 @@ mod tests {
     }
 
     fn create_locals(
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         number_of_locals: usize,
         local_type: Type,
     ) -> LocalVariables {
@@ -271,7 +283,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::I32);
+        let local_variables = create_locals(&mut function_builder, 1, types::I32);
         let index = 0;
         let value = function_builder.ins().iconst(types::I32, 42);
         local_variables.set_int(&mut function_builder, index, value)?;
@@ -301,7 +313,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::I32);
+        let local_variables = create_locals(&mut function_builder, 1, types::I32);
         let index = 0;
         let value = function_builder.ins().iconst(types::I32, 42);
         local_variables.set_int(&mut function_builder, index, value)?;
@@ -317,7 +329,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::I64);
+        let local_variables = create_locals(&mut function_builder, 1, types::I64);
         let index = 0;
         let value = function_builder.ins().iconst(types::I64, 42);
         local_variables.set_long(&mut function_builder, index, value)?;
@@ -333,7 +345,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::F32);
+        let local_variables = create_locals(&mut function_builder, 1, types::F32);
         let index = 0;
         let value = function_builder.ins().f32const(42.1);
         local_variables.set_float(&mut function_builder, index, value)?;
@@ -349,7 +361,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::F64);
+        let local_variables = create_locals(&mut function_builder, 1, types::F64);
         let index = 0;
         let value = function_builder.ins().f64const(42.1);
         local_variables.set_double(&mut function_builder, index, value)?;
@@ -365,7 +377,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::I32);
+        let local_variables = create_locals(&mut function_builder, 1, types::I32);
         let index = 0;
         let value = function_builder.ins().iconst(types::I32, 42);
         local_variables.set_int(&mut function_builder, index, value)?;
@@ -381,7 +393,7 @@ mod tests {
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let block = function_builder.create_block();
         function_builder.switch_to_block(block);
-        let mut local_variables = create_locals(&mut function_builder, 1, types::I32);
+        let local_variables = create_locals(&mut function_builder, 1, types::I32);
         let index = 0;
         let value = function_builder.ins().iconst(types::I32, 42);
         local_variables.set_int(&mut function_builder, index, value)?;

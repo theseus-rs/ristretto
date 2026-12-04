@@ -2,7 +2,7 @@
 use super::*;
 
 fn default_constructor(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     parent: &str,
 ) -> Result<ristretto_classfile::Method> {
     let parent = pool.add_class(parent)?;
@@ -118,7 +118,10 @@ async fn virtual_dispatch_selects_overrides_beyond_the_receiver_cache() -> Resul
             }
         }
         #[cfg(not(feature = "execution-profile"))]
-        let _ = function;
+        {
+            let _ = function;
+            assert_eq!(functions.len(), if compiled { 6 } else { 0 });
+        }
     }
     Ok(())
 }

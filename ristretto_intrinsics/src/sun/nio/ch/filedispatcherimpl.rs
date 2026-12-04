@@ -1039,11 +1039,12 @@ async fn path_for_fd(
     fd: i64,
 ) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let handle = file_handles.get(&fd).await?;
-    let raw = handle.file.as_raw_handle() as HANDLE;
+    let raw = handle.file.as_raw_handle();
     let mut buf = [0u16; 1024];
+    // SAFETY: `raw` is a valid open file handle borrowed from `handle`, and `buf` is writable for
+    // `buf.len()` `u16` elements.
     let len = unsafe {
         GetFinalPathNameByHandleW(
             raw,

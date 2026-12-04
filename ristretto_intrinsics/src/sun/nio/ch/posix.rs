@@ -40,7 +40,9 @@ impl Drop for NativeDescriptors {
             for fd in descriptors.drain() {
                 // SAFETY: every descriptor in this set was returned by a successful
                 // descriptor-creating syscall and ownership was transferred here.
-                unsafe { libc::close(fd) };
+                unsafe {
+                    libc::close(fd);
+                }
             }
         }
     }

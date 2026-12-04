@@ -202,7 +202,7 @@ impl Monitor {
                 break; // Timed out
             }
             let poll_duration = remaining.min(Duration::from_millis(10));
-            if let Ok(()) = tokio::time::timeout(poll_duration, notified.as_mut()).await {
+            if tokio::time::timeout(poll_duration, notified.as_mut()).await == Ok(()) {
                 break; // Notified
             }
         }

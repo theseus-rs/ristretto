@@ -173,12 +173,9 @@ pub async fn n_open<T: ristretto_types::Thread + 'static>(
         let handle_id = audio.next_midi_in_id();
         let start_time_ms = web_sys::window()
             .and_then(|w| {
-                js_sys::Reflect::get(&w, &"performance".into())
-                    .ok()
-                    .and_then(|p| {
-                        p.dyn_ref::<web_sys::Performance>()
-                            .map(web_sys::Performance::now)
-                    })
+                let p = js_sys::Reflect::get(&w, &"performance".into()).ok()?;
+                p.dyn_ref::<web_sys::Performance>()
+                    .map(web_sys::Performance::now)
             })
             .unwrap_or(0.0);
 

@@ -16,7 +16,7 @@ impl Parameters {
     /// Create parameters from a vector of values.
     #[must_use]
     pub fn new(parameters: Vec<Value>) -> Self {
-        Parameters {
+        Self {
             parameters: SmallVec::from_vec(parameters),
             call_site_type: None,
         }
@@ -199,9 +199,9 @@ impl Parameters {
 }
 
 impl FromIterator<Value> for Parameters {
-    fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
+    fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
         Self {
-            parameters: values.into_iter().collect(),
+            parameters: iter.into_iter().collect(),
             call_site_type: None,
         }
     }

@@ -8,7 +8,7 @@ use cranelift::prelude::{FloatCC, InstBuilder, Value, types};
 ///
 /// - [JVMS §6.5.fconst_f](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fconst_f)
 pub(crate) fn fconst_0(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().f32const(0.0);
@@ -20,7 +20,7 @@ pub(crate) fn fconst_0(
 ///
 /// - [JVMS §6.5.fconst_f](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fconst_f)
 pub(crate) fn fconst_1(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().f32const(1.0);
@@ -32,7 +32,7 @@ pub(crate) fn fconst_1(
 ///
 /// - [JVMS §6.5.fconst_f](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fconst_f)
 pub(crate) fn fconst_2(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().f32const(2.0);
@@ -44,8 +44,8 @@ pub(crate) fn fconst_2(
 ///
 /// - [JVMS §6.5.fload](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload)
 pub(crate) fn fload(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u8,
 ) -> Result<()> {
@@ -60,8 +60,8 @@ pub(crate) fn fload(
 /// - [JVMS §6.5.fload](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn fload_w(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {
@@ -75,8 +75,8 @@ pub(crate) fn fload_w(
 ///
 /// - [JVMS §6.5.fload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload_n)
 pub(crate) fn fload_0(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_float(function_builder, 0)?;
@@ -88,8 +88,8 @@ pub(crate) fn fload_0(
 ///
 /// - [JVMS §6.5.fload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload_n)
 pub(crate) fn fload_1(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_float(function_builder, 1)?;
@@ -101,8 +101,8 @@ pub(crate) fn fload_1(
 ///
 /// - [JVMS §6.5.fload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload_n)
 pub(crate) fn fload_2(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_float(function_builder, 2)?;
@@ -114,8 +114,8 @@ pub(crate) fn fload_2(
 ///
 /// - [JVMS §6.5.fload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fload_n)
 pub(crate) fn fload_3(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_float(function_builder, 3)?;
@@ -127,8 +127,8 @@ pub(crate) fn fload_3(
 ///
 /// - [JVMS §6.5.fstore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore)
 pub(crate) fn fstore(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u8,
 ) -> Result<()> {
@@ -143,8 +143,8 @@ pub(crate) fn fstore(
 /// - [JVMS §6.5.fstore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn fstore_w(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {
@@ -158,8 +158,8 @@ pub(crate) fn fstore_w(
 ///
 /// - [JVMS §6.5.fstore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore_n)
 pub(crate) fn fstore_0(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_float(function_builder)?;
@@ -171,8 +171,8 @@ pub(crate) fn fstore_0(
 ///
 /// - [JVMS §6.5.fstore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore_n)
 pub(crate) fn fstore_1(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_float(function_builder)?;
@@ -184,8 +184,8 @@ pub(crate) fn fstore_1(
 ///
 /// - [JVMS §6.5.fstore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore_n)
 pub(crate) fn fstore_2(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_float(function_builder)?;
@@ -197,8 +197,8 @@ pub(crate) fn fstore_2(
 ///
 /// - [JVMS §6.5.fstore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fstore_n)
 pub(crate) fn fstore_3(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_float(function_builder)?;
@@ -209,7 +209,10 @@ pub(crate) fn fstore_3(
 /// # References
 ///
 /// - [JVMS §6.5.fadd](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fadd)
-pub(crate) fn fadd(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn fadd(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
     let value1 = stack.pop_float(function_builder)?;
     let value = function_builder.ins().fadd(value1, value2);
@@ -220,7 +223,10 @@ pub(crate) fn fadd(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 ///
 /// - [JVMS §6.5.fsub](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fsub)
-pub(crate) fn fsub(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn fsub(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
     let value1 = stack.pop_float(function_builder)?;
     let value = function_builder.ins().fsub(value1, value2);
@@ -231,7 +237,10 @@ pub(crate) fn fsub(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 ///
 /// - [JVMS §6.5.fmul](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fmul)
-pub(crate) fn fmul(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn fmul(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
     let value1 = stack.pop_float(function_builder)?;
     let value = function_builder.ins().fmul(value1, value2);
@@ -242,7 +251,10 @@ pub(crate) fn fmul(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 ///
 /// - [JVMS §6.5.fdiv](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fdiv)
-pub(crate) fn fdiv(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn fdiv(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
     let value1 = stack.pop_float(function_builder)?;
     let value = function_builder.ins().fdiv(value1, value2);
@@ -257,7 +269,10 @@ pub(crate) fn fdiv(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 ///
 /// - [JVMS §6.5.frem](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.frem)
-pub(crate) fn frem(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn frem(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
     let value1 = stack.pop_float(function_builder)?;
     // TODO: optimize this if/when cranelift supports frem
@@ -272,7 +287,10 @@ pub(crate) fn frem(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 ///
 /// - [JVMS §6.5.fneg](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fneg)
-pub(crate) fn fneg(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn fneg(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value = stack.pop_float(function_builder)?;
     let value = function_builder.ins().fneg(value);
     stack.push_float(function_builder, value)?;
@@ -283,7 +301,7 @@ pub(crate) fn fneg(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 ///
 /// - [JVMS §6.5.fcmp_op](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fcmp_op)
 pub(crate) fn fcmpl(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
@@ -312,7 +330,7 @@ pub(crate) fn fcmpl(
 ///
 /// - [JVMS §6.5.fcmp_op](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.fcmp_op)
 pub(crate) fn fcmpg(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value2 = stack.pop_float(function_builder)?;
@@ -341,7 +359,7 @@ pub(crate) fn fcmpg(
 ///
 /// - [JVMS §6.5.freturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.freturn)
 pub(crate) fn freturn(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     return_pointer: Value,
 ) -> Result<()> {

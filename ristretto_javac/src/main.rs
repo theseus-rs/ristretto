@@ -1,6 +1,7 @@
 //! Ristretto `javac` CLI entry point.
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "CLI prints compiler errors to stderr")]
 
 mod logging;
 
@@ -75,5 +76,5 @@ fn compiler_error_exit_code(error: &CompilerError) -> ExitCode {
     ) {
         eprintln!("{error}");
     }
-    u8::try_from(error.exit_code()).map_or(ExitCode::from(3), ExitCode::from)
+    u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(3), ExitCode::from)
 }

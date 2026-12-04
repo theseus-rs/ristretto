@@ -84,12 +84,12 @@ fn weak(value: &Value) -> Result<GcObjectWeak> {
 #[test]
 fn held_array_projection_allows_collection() -> Result<()> {
     for gc in collectors() {
-        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
+        let child = Value::new_object(&gc, Reference::ByteArray(vec![42i8]));
         let child_weak = weak(&child)?;
         let source = array(&gc, vec![child])?;
         let (_, guard) = source.as_class_vec_mut()?;
         for _ in 0..3 {
-            drop(Value::new_object(&gc, Reference::ByteArray(vec![7_i8])));
+            drop(Value::new_object(&gc, Reference::ByteArray(vec![7i8])));
             gc.collect();
             finish(&gc)?;
             assert!(
@@ -116,7 +116,7 @@ fn held_array_projection_allows_collection() -> Result<()> {
 #[test]
 fn array_replacements_and_nested_escapes_release_obsolete_roots() -> Result<()> {
     for gc in collectors() {
-        let child = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
+        let child = Value::new_object(&gc, Reference::ByteArray(vec![42i8]));
         let child_weak = weak(&child)?;
         let source = array(&gc, vec![child])?;
         let (_, mut guard) = source.as_class_vec_mut()?;
@@ -185,7 +185,7 @@ fn conditional_instance(gc: &Arc<GarbageCollector>, target: Value) -> Result<Val
 #[test]
 fn rooted_array_targets_still_process_conditional_references() -> Result<()> {
     for gc in collectors() {
-        let target = Value::new_object(&gc, Reference::ByteArray(vec![42_i8]));
+        let target = Value::new_object(&gc, Reference::ByteArray(vec![42i8]));
         let target_weak = weak(&target)?;
         let reference = conditional_instance(&gc, target)?;
         let reference_weak = weak(&reference)?;
@@ -235,7 +235,7 @@ fn rooted_array_targets_still_process_conditional_references() -> Result<()> {
 fn rooted_array_foreign_fields_keep_source_heap_protection() -> Result<()> {
     for gc in collectors() {
         let source_gc = GarbageCollector::new();
-        let child = Value::new_object(&source_gc, Reference::ByteArray(vec![42_i8]));
+        let child = Value::new_object(&source_gc, Reference::ByteArray(vec![42i8]));
         let child_weak = weak(&child)?;
         let owner = array(&gc, vec![child])?;
         let (_, mut guard) = owner.as_class_vec_mut()?;

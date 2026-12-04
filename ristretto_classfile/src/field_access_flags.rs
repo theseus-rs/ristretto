@@ -84,8 +84,8 @@ impl Default for FieldAccessFlags {
     /// assert!(flags.is_empty());
     /// assert_eq!(0, flags.bits());
     /// ```
-    fn default() -> FieldAccessFlags {
-        FieldAccessFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -116,9 +116,9 @@ impl FieldAccessFlags {
     /// assert!(flags.contains(FieldAccessFlags::STATIC));
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<FieldAccessFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let access_flags = FieldAccessFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -174,31 +174,31 @@ impl FieldAccessFlags {
     #[must_use]
     pub fn as_code(&self) -> String {
         let mut modifiers = Vec::new();
-        if self.contains(FieldAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             modifiers.push("public");
         }
-        if self.contains(FieldAccessFlags::PRIVATE) {
+        if self.contains(Self::PRIVATE) {
             modifiers.push("private");
         }
-        if self.contains(FieldAccessFlags::PROTECTED) {
+        if self.contains(Self::PROTECTED) {
             modifiers.push("protected");
         }
-        if self.contains(FieldAccessFlags::STATIC) {
+        if self.contains(Self::STATIC) {
             modifiers.push("static");
         }
-        if self.contains(FieldAccessFlags::VOLATILE) {
+        if self.contains(Self::VOLATILE) {
             modifiers.push("volatile");
         }
-        if self.contains(FieldAccessFlags::TRANSIENT) {
+        if self.contains(Self::TRANSIENT) {
             modifiers.push("transient");
         }
-        if self.contains(FieldAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             modifiers.push("final");
         }
-        if self.contains(FieldAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             modifiers.push("synthetic");
         }
-        if self.contains(FieldAccessFlags::ENUM) {
+        if self.contains(Self::ENUM) {
             modifiers.push("enum");
         }
 
@@ -223,33 +223,33 @@ impl fmt::Display for FieldAccessFlags {
     /// let flags = FieldAccessFlags::PRIVATE | FieldAccessFlags::FINAL;
     /// assert_eq!("(0x0012) ACC_PRIVATE, ACC_FINAL", flags.to_string());
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(FieldAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             access_flags.push("ACC_PUBLIC");
         }
-        if self.contains(FieldAccessFlags::PRIVATE) {
+        if self.contains(Self::PRIVATE) {
             access_flags.push("ACC_PRIVATE");
         }
-        if self.contains(FieldAccessFlags::PROTECTED) {
+        if self.contains(Self::PROTECTED) {
             access_flags.push("ACC_PROTECTED");
         }
-        if self.contains(FieldAccessFlags::STATIC) {
+        if self.contains(Self::STATIC) {
             access_flags.push("ACC_STATIC");
         }
-        if self.contains(FieldAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             access_flags.push("ACC_FINAL");
         }
-        if self.contains(FieldAccessFlags::VOLATILE) {
+        if self.contains(Self::VOLATILE) {
             access_flags.push("ACC_VOLATILE");
         }
-        if self.contains(FieldAccessFlags::TRANSIENT) {
+        if self.contains(Self::TRANSIENT) {
             access_flags.push("ACC_TRANSIENT");
         }
-        if self.contains(FieldAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(FieldAccessFlags::ENUM) {
+        if self.contains(Self::ENUM) {
             access_flags.push("ACC_ENUM");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -267,7 +267,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

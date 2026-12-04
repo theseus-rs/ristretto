@@ -10,8 +10,6 @@
 mod async_method;
 mod intrinsic;
 
-extern crate proc_macro;
-
 use proc_macro::TokenStream;
 
 /// A procedural attribute macro to mark a Rust function as an intrinsic method for the Ristretto

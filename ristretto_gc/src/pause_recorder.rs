@@ -81,9 +81,10 @@ pub struct PauseSnapshot {
     pub events: Vec<PauseEvent>,
 }
 
-/// Fixed-capacity, append-only recording. Overflow loses evidence, never blocks
-/// the collector, and prevents treating the capture as complete. No global
-/// singleton: configuration explicitly binds each collector to its recorder.
+/// Fixed-capacity, append-only publication-gate recorder.
+///
+/// Overflow loses evidence, never blocks the collector, and prevents treating the capture as
+/// complete. No global singleton: configuration explicitly binds each collector to its recorder.
 #[derive(Debug)]
 pub struct PauseRecorder {
     start: u64,
@@ -114,7 +115,9 @@ impl PauseRecorder {
         }
         let resolution = crate::clock::monotonic_resolution_ns()
             .ok_or_else(|| std::io::Error::other("monotonic clock resolution unavailable"))?;
-        let slots = (0..capacity).map(|_| Slot::default()).collect();
+        let slots = std::iter::repeat_with(Slot::default)
+            .take(capacity)
+            .collect();
         Ok(Self {
             start: crate::clock::monotonic_time_ns()
                 .ok_or_else(|| std::io::Error::other("monotonic clock unavailable"))?,
@@ -321,6 +324,10 @@ mod tests {
     #[test]
     fn forgotten_guard_is_reported_as_open() -> std::io::Result<()> {
         let recorder = PauseRecorder::new(1)?;
+        #[expect(
+            clippy::mem_forget,
+            reason = "test intentionally forgets PauseGuard to verify unfinished events are reported as open"
+        )]
         std::mem::forget(recorder.acquired(recorder.request()));
         let snapshot = recorder.finish();
         assert_eq!(snapshot.open_events, 1);

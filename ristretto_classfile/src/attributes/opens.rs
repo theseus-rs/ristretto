@@ -72,7 +72,7 @@ impl Opens {
     /// assert_eq!(opens.to_index, vec![3]);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Opens> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let index = bytes.read_u16()?;
         let flags = OpensFlags::from_bytes(bytes)?;
         let to_index_count = bytes.read_u16()?;
@@ -80,7 +80,7 @@ impl Opens {
         for _ in 0..to_index_count {
             to_index.push(bytes.read_u16()?);
         }
-        let requires = Opens {
+        let requires = Self {
             index,
             flags,
             to_index,
@@ -142,7 +142,7 @@ impl fmt::Display for Opens {
     /// let output = opens.to_string();
     /// assert!(output.contains("index: 1"));
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "index: {}, flags: {}, to_index: {:?}",
@@ -177,8 +177,8 @@ mod test {
         };
         let expected_value = [0, 1, 128, 0, 0, 1, 0, 3];
         let mut bytes = Vec::new();
-        opens.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        opens.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(opens, Opens::from_bytes(&mut bytes)?);

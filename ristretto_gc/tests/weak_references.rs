@@ -22,8 +22,8 @@ fn an_unreachable_reference_owner_is_never_enqueued() -> Result<()> {
                     .root_storage(storage)
                     .build(),
             );
-            let target = Gc::new(&gc, 42_u64);
-            let owner = Gc::new(&gc, 7_u64);
+            let target = Gc::new(&gc, 42u64);
+            let owner = Gc::new(&gc, 7u64);
             let edge = GcWeak::new(&target, kind, owner.as_ptr() as usize);
             drop((target, owner));
             gc.collect_full()?;
@@ -50,7 +50,7 @@ fn weak_upgrade_roots_the_referent_and_clearing_is_permanent() -> Result<()> {
                 .root_storage(storage)
                 .build(),
         );
-        let value = Gc::new(&gc, 42_u64).into_rooted();
+        let value = Gc::new(&gc, 42u64).into_rooted();
         let weak = GcWeak::new(&value, ReferenceKind::Weak, 0);
         let upgraded = weak.upgrade();
         drop(value);
@@ -81,9 +81,9 @@ fn weak_clearing_precedes_finalization_and_phantoms_follow_it() -> Result<()> {
                 .root_storage(storage)
                 .build(),
         );
-        let value = Gc::new(&gc, 42_u64).into_rooted();
-        let final_reference = Gc::new(&gc, 1_u64).into_rooted();
-        let phantom_reference = Gc::new(&gc, 2_u64).into_rooted();
+        let value = Gc::new(&gc, 42u64).into_rooted();
+        let final_reference = Gc::new(&gc, 1u64).into_rooted();
+        let phantom_reference = Gc::new(&gc, 2u64).into_rooted();
         let weak = GcWeak::new(&value, ReferenceKind::Weak, 0);
         let final_edge = GcWeak::new(
             &value,
@@ -129,8 +129,8 @@ fn a_pending_reference_keeps_its_owner_alive_until_transfer() -> Result<()> {
                 .root_storage(storage)
                 .build(),
         );
-        let target = Gc::new(&gc, 42_u64).into_rooted();
-        let reference = Gc::new(&gc, 7_u64).into_rooted();
+        let target = Gc::new(&gc, 42u64).into_rooted();
+        let reference = Gc::new(&gc, 7u64).into_rooted();
         let weak = GcWeak::new(&target, ReferenceKind::Weak, reference.as_ptr() as usize);
         drop(target);
         gc.collect_full()?;
@@ -198,8 +198,8 @@ fn weak_clearing_includes_reference_objects_reachable_only_through_finalization(
                 .root_storage(storage)
                 .build(),
         );
-        let target = Gc::new(&gc, 42_u64).into_rooted();
-        let owner = Gc::new(&gc, 7_u64).into_rooted();
+        let target = Gc::new(&gc, 42u64).into_rooted();
+        let owner = Gc::new(&gc, 7u64).into_rooted();
         let weak = GcWeak::new(&target, ReferenceKind::Weak, owner.as_ptr() as usize);
         // Both the referent and the Reference subclass have pending finalization. The
         // Reference itself is not strongly reachable at the weak-clearing boundary.

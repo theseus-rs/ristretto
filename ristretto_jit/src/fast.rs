@@ -1,6 +1,8 @@
-//! Production flat-heap Cranelift JIT compiler with inline TLAB bump allocation,
-//! 2-instruction flat card marking, guarded SATB barriers, zero-cost backedge safepoints,
-//! `ShadowFrame` root maps, per-site inline caches, and direct native JIT-to-JIT calls.
+//! Production flat-heap Cranelift JIT compiler.
+//!
+//! Supports inline TLAB bump allocation, 2-instruction flat card marking, guarded SATB barriers,
+//! zero-cost backedge safepoints, `ShadowFrame` root maps, per-site inline caches, and direct
+//! native JIT-to-JIT calls.
 
 pub mod abi;
 mod compiler;

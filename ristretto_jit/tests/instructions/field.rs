@@ -6,7 +6,7 @@ use ristretto_jit::{Result, Value};
 /// Adds a `CONSTANT_Fieldref_info` entry for class `Owner`, field `name` with field descriptor
 /// `descriptor`, returning its constant pool index.
 fn add_field_ref(
-    constant_pool: &mut ConstantPool,
+    constant_pool: &mut ConstantPool<'_>,
     class_name: &str,
     field_name: &str,
     descriptor: &str,

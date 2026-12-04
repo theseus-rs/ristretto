@@ -1,4 +1,4 @@
-//! `OpenJDK` 25 compatible `javap` command-line interface.
+//! `OpenJDK` compatible `javap` command-line interface.
 
 mod argfile;
 mod resolver;

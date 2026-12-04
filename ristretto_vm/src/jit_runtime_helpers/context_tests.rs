@@ -282,19 +282,19 @@ async fn concurrent_helper_result_ownership_keeps_distinct_identities() -> Resul
     let weak = targets.iter().map(GcObject::downgrade).collect::<Vec<_>>();
     let start = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {
-        let workers = (0..4)
-            .map(|_| {
-                scope.spawn(|| -> Result<()> {
-                    start.wait();
-                    for _ in 0..250 {
-                        for target in &targets {
-                            ctx.retain_helper_result(target)?;
-                        }
+        let workers = std::iter::repeat_with(|| {
+            scope.spawn(|| -> Result<()> {
+                start.wait();
+                for _ in 0..250 {
+                    for target in &targets {
+                        ctx.retain_helper_result(target)?;
                     }
-                    Ok(())
-                })
+                }
+                Ok(())
             })
-            .collect::<Vec<_>>();
+        })
+        .take(4)
+        .collect::<Vec<_>>();
         for worker in workers {
             worker.join().expect("helper root worker panicked")?;
         }
@@ -326,18 +326,16 @@ async fn frame_root_replacement_is_transactional_and_independent_of_a_stalled_fr
     };
     let first_weak = weak(first)?;
     let second_weak = weak(second)?;
-    let wrong_type = Gc::new(gc, 42_u64);
+    let wrong_type = Gc::new(gc, 42u64);
     let prepared = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[3])?;
     let prepared_weak = prepared.downgrade();
     // SAFETY: this test is the sole activation; a failed transfer must not release
     // either prior root. A new valid identity precedes the invalid one so failure
     // must also release the owner prepared through the cached-miss path.
-    assert!(
-        unsafe {
-            ctx.publish_frame_roots(&[first, prepared.as_handle_i64(), wrong_type.as_handle_i64()])
-        }
-        .is_err()
-    );
+    let failed_transfer = unsafe {
+        ctx.publish_frame_roots(&[first, prepared.as_handle_i64(), wrong_type.as_handle_i64()])
+    };
+    assert!(failed_transfer.is_err());
     assert_eq!(ctx.reference_roots.lock().len(), 2);
     drop(prepared);
     gc.collect_full()?;
@@ -401,6 +399,7 @@ async fn existing_frame_roots_reuse_storage_and_release_only_omitted_owners() ->
     );
     // The number of entries in the input is unchanged, but duplicate identities
     // must not keep omitted roots alive. Ownership must be compared as a set.
+    // SAFETY: this test is the sole activation and only retains `first` afterwards.
     unsafe { ctx.publish_frame_roots(&[first, first, 0]) }?;
     assert_eq!(
         location()?,
@@ -414,9 +413,12 @@ async fn existing_frame_roots_reuse_storage_and_release_only_omitted_owners() ->
     assert!(second_weak.upgrade().is_none());
     assert!(third_weak.upgrade().is_none());
     // An unknown, wrong-typed identity must still validate transactionally.
-    let wrong_type = Gc::new(gc, 42_u64);
-    assert!(unsafe { ctx.publish_frame_roots(&[first, wrong_type.as_handle_i64()]) }.is_err());
+    let wrong_type = Gc::new(gc, 42u64);
+    // SAFETY: this test is the sole activation; an invalid identity leaves prior roots intact.
+    let invalid = unsafe { ctx.publish_frame_roots(&[first, wrong_type.as_handle_i64()]) };
+    assert!(invalid.is_err());
     assert_eq!(location()?, original);
+    // SAFETY: the simulated activation no longer uses any raw object identity.
     unsafe { ctx.publish_frame_roots(&[0, 0]) }?;
     assert!(ctx.reference_roots.lock().is_empty());
     assert_eq!(ctx.reference_roots.lock().capacity(), original.1);
@@ -477,6 +479,7 @@ async fn changing_small_frame_roots_reuse_storage_without_retaining_discarded_ow
     }
     assert!(discarded_weak.upgrade().is_none());
     assert!(weak.iter().all(|owner| owner.upgrade().is_some()));
+    // SAFETY: only `retained` remains live in the simulated activation.
     unsafe { ctx.publish_frame_roots(&[retained]) }?;
     gc.collect_full()?;
     gc.collect_full()?;
@@ -489,7 +492,7 @@ async fn changing_frame_roots_release_owners_across_the_inline_limit() -> Result
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
     let ctx = RuntimeContext::new(gc, &vm, &thread, &class)?;
-    let wrong_type = Gc::new(gc, 42_u64);
+    let wrong_type = Gc::new(gc, 42u64);
     let mut prior = Vec::<GcObjectWeak>::new();
     for count in [1, 1, 8, 32, 31, 33, 32, 32, 1, 0] {
         let owners = (0..count)
@@ -507,21 +510,22 @@ async fn changing_frame_roots_release_owners_across_the_inline_limit() -> Result
         drop(owners);
         // A failed complete replacement must preserve the sole/batched/fallback
         // owner set even after all external argument owners have gone away.
-        assert!(unsafe { ctx.publish_frame_roots(&[wrong_type.as_handle_i64()]) }.is_err());
+        // SAFETY: this test is the sole activation; a failed replacement preserves existing roots.
+        let invalid_replace = unsafe { ctx.publish_frame_roots(&[wrong_type.as_handle_i64()]) };
+        assert!(invalid_replace.is_err());
         let temporary = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[99])?;
         let temporary_weak = temporary.downgrade();
         // Include an existing owner before a new valid owner and an invalid one.
         // The large fallback must release its lock before validation/rollback.
-        assert!(
-            unsafe {
-                ctx.publish_frame_roots(&[
-                    handles.first().copied().unwrap_or(0),
-                    temporary.as_handle_i64(),
-                    wrong_type.as_handle_i64(),
-                ])
-            }
-            .is_err()
-        );
+        // SAFETY: this test is the sole activation; validation rolls back on the invalid identity.
+        let invalid_mixed = unsafe {
+            ctx.publish_frame_roots(&[
+                handles.first().copied().unwrap_or(0),
+                temporary.as_handle_i64(),
+                wrong_type.as_handle_i64(),
+            ])
+        };
+        assert!(invalid_mixed.is_err());
         drop(temporary);
         assert_eq!(ctx.reference_roots.lock().len(), handles.len());
         gc.collect_full()?;
@@ -559,7 +563,7 @@ async fn invalid_call_buffers_throw_before_reading_arguments() -> Result<()> {
     let (vm, thread, class) = crate::test::class().await?;
     let ctx = RuntimeContext::new(vm.garbage_collector(), &vm, &thread, &class)?;
     let handle = alloc_reference(&ctx, Reference::IntArray(vec![1]));
-    let storage = [0_i64; 2];
+    let storage = [0i64; 2];
     let helpers: [extern "C" fn(*const u8, i32, i32, *const i64, i32) -> i64; 4] = [
         calls::jit_invokestatic,
         calls::jit_invokespecial,
@@ -769,7 +773,7 @@ async fn handler_entry_moves_the_pending_owner_without_a_second_registration() -
 async fn completed_reference_context_validates_fallbacks_and_releases_unused_roots() -> Result<()> {
     let (vm, thread, class) = crate::test::class().await?;
     let gc = vm.garbage_collector();
-    let wrong_type = Gc::new(gc, 42_u64);
+    let wrong_type = Gc::new(gc, 42u64);
     for case in 0..3 {
         let external = GcObject::try_from_primitive_slice(gc, TYPE_ID_INT_ARRAY, &[23])?;
         let external_handle = external.as_handle_i64();

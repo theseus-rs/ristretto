@@ -148,7 +148,7 @@ async fn recursive_class(thread: &Thread, synchronized: bool) -> Result<Arc<Clas
 }
 
 fn native_bridge(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
     reference: u16,
@@ -590,6 +590,10 @@ fn native_stack_child() -> Result<()> {
         .map_err(|_| InternalError("native stack probe panicked".to_owned()))?
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test helper reports native stack probe progress to stdout"
+)]
 async fn native_recursion(
     vm: &Arc<VM>,
     thread: &Arc<Thread>,
@@ -696,6 +700,10 @@ async fn native_recursion(
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test helper reports measured native stack depth to stdout"
+)]
 fn check_native_overflow(thread: &Thread, error: &Value, method: &Method) -> Result<()> {
     let (message, backtrace) = {
         let object = error.as_object_ref()?;

@@ -1,5 +1,5 @@
 //! Integration tests for the `ristretto_javap` `OpenJDK`-compatible CLI and differential parity
-//! checks against `OpenJDK` 25 `javap` when installed locally.
+//! checks against `OpenJDK` `javap` when installed locally.
 
 #![cfg(feature = "cli")]
 

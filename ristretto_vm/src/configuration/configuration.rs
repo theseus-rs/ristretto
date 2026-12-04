@@ -231,9 +231,8 @@ impl Configuration {
     /// Returns the main class within the main module, if specified.
     #[must_use]
     pub fn main_module_class(&self) -> Option<&str> {
-        self.main_module
-            .as_ref()
-            .and_then(|m| m.main_class.as_deref())
+        let m = self.main_module.as_ref()?;
+        m.main_class.as_deref()
     }
 
     /// Returns true if module mode is enabled (--module was specified).

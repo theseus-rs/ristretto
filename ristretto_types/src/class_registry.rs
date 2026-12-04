@@ -257,7 +257,8 @@ impl ClassRegistry {
         };
         let id = reference.identity();
         let registry = Self::for_vm(&*vm)?;
-        if let Some(loader) = registry.loaders.lock().await.get(&id).cloned() {
+        let cached = registry.loaders.lock().await.get(&id).cloned();
+        if let Some(loader) = cached {
             return Ok(loader);
         }
         let declaration = thread

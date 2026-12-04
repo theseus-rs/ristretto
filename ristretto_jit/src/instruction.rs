@@ -67,7 +67,7 @@ fn single_inst_result(function_builder: &FunctionBuilder<'_>, instruction: Inst)
 }
 
 fn emit_value_return(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     return_pointer: Value,
     tag: i8,
     value: Value,
@@ -151,6 +151,6 @@ pub(crate) fn emit_bci(
 ) -> Value {
     function_builder.ins().iconst(
         types::I32,
-        i64::try_from(throw_context.program_counter).unwrap_or(i64::from(i32::MAX)),
+        i64::try_from(throw_context.program_counter).unwrap_or_else(|_| i64::from(i32::MAX)),
     )
 }

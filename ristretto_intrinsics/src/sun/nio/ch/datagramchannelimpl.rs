@@ -24,7 +24,7 @@ fn receive_datagram(
     socket: socket2::Socket,
     count: usize,
 ) -> std::io::Result<(usize, Vec<u8>, SocketAddr)> {
-    let mut data = vec![0_u8; count];
+    let mut data = vec![0u8; count];
     // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`; the backing bytes
     // are already initialized and remain owned by `data` for the entire call.
     let uninitialized = unsafe {
@@ -49,7 +49,7 @@ fn receive_datagram(
     count: usize,
 ) -> std::io::Result<(usize, Vec<u8>, SocketAddr)> {
     let udp: std::net::UdpSocket = socket.into();
-    let mut data = vec![0_u8; count];
+    let mut data = vec![0u8; count];
     let (received, sender) = udp.recv_from(&mut data)?;
     data.truncate(received);
     Ok((received, data, sender))
@@ -61,7 +61,7 @@ pub(super) fn receive_connected_datagram(
     socket: &socket2::Socket,
     count: usize,
 ) -> std::io::Result<(usize, Vec<u8>)> {
-    let mut data = vec![0_u8; count];
+    let mut data = vec![0u8; count];
     // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`; the backing bytes
     // are initialized and remain valid for the duration of `recv_vectored`.
     let uninitialized = unsafe {
@@ -79,7 +79,7 @@ pub(super) fn receive_connected_datagram(
     socket: &socket2::Socket,
     count: usize,
 ) -> std::io::Result<(usize, Vec<u8>)> {
-    let mut data = vec![0_u8; count];
+    let mut data = vec![0u8; count];
     let mut socket = socket;
     let received = std::io::Read::read(&mut socket, &mut data)?;
     data.truncate(received);
@@ -178,20 +178,20 @@ fn write_sockaddr(
 ) -> Result<()> {
     let bytes = match socket_address {
         SocketAddr::V4(address) => {
-            let mut bytes = vec![0_u8; 16];
+            let mut bytes = vec![0u8; 16];
             #[cfg(target_os = "macos")]
             {
                 bytes[0] = 16;
                 bytes[1] = 2;
             }
             #[cfg(not(target_os = "macos"))]
-            bytes[..2].copy_from_slice(&2_u16.to_ne_bytes());
+            bytes[..2].copy_from_slice(&2u16.to_ne_bytes());
             bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
             bytes[4..8].copy_from_slice(&address.ip().octets());
             bytes
         }
         SocketAddr::V6(address) => {
-            let mut bytes = vec![0_u8; 28];
+            let mut bytes = vec![0u8; 28];
             #[cfg(target_os = "macos")]
             {
                 bytes[0] = 28;
@@ -354,7 +354,7 @@ pub async fn disconnect_0<T: Thread + 'static>(
             // SAFETY: cloned_socket is a valid socket handle; we connect to AF_UNSPEC
             // using a zeroed SOCKETADDRESS-sized buffer, matching OpenJDK.
             unsafe {
-                let address = [0_u8; 28];
+                let address = [0u8; 28];
                 let result = windows_sys::Win32::Networking::WinSock::connect(
                     usize::try_from(cloned_socket.as_raw_socket()).unwrap_or(usize::MAX),
                     address.as_ptr().cast(),

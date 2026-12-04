@@ -114,7 +114,7 @@ fn conditional_tracing_and_native_access_share_the_declared_reference_slot() -> 
             assert_eq!(child.java_reference_field_slot(Referent)?, 1);
             let gc = GarbageCollector::new();
             let mut object = Object::new_in(&gc, child)?;
-            for (slot, marker) in [(0, 1_i8), (1, 2), (2, 3)] {
+            for (slot, marker) in [(0, 1i8), (1, 2), (2, 3)] {
                 let value = Value::new_object(&gc, crate::Reference::ByteArray(vec![marker]));
                 object.set_value_at_slot(slot, value)?;
             }
@@ -123,7 +123,7 @@ fn conditional_tracing_and_native_access_share_the_declared_reference_slot() -> 
             gc.collect_full()?;
             let object = root.as_object_ref()?;
             assert!(object.value_at_slot(1)?.is_null());
-            for (slot, marker) in [(0, 1_i8), (2, 3)] {
+            for (slot, marker) in [(0, 1i8), (2, 3)] {
                 assert_eq!(&*object.value_at_slot(slot)?.as_byte_vec_ref()?, &[marker]);
             }
         } else {
@@ -178,12 +178,12 @@ fn concurrent_layout_finalization_preserves_shared_storage() -> Result<()> {
     let child = class("Child", Some(&base), "child")?;
     child.set_parent(Some(base))?;
     std::thread::scope(|scope| -> Result<()> {
-        let handles = (0..8)
-            .map(|_| {
-                let child = &child;
-                scope.spawn(move || child.finalize_field_layout())
-            })
-            .collect::<Vec<_>>();
+        let handles = std::iter::repeat_with(|| {
+            let child = &child;
+            scope.spawn(move || child.finalize_field_layout())
+        })
+        .take(8)
+        .collect::<Vec<_>>();
         for handle in handles {
             handle.join().expect("layout thread must finish")?;
         }

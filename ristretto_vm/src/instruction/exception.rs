@@ -121,7 +121,7 @@ pub(crate) async fn convert_error_to_throwable(thread: &Thread, error: Error) ->
 }
 
 async fn convert_new_error_to_throwable(thread: &Thread, error: Error) -> Result<Value> {
-    if let JavaError(NullPointerException(None)) = error {
+    if matches!(error, JavaError(NullPointerException(None))) {
         return thread
             .object(
                 "java/lang/NullPointerException",

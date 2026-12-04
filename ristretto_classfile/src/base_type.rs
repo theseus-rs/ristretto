@@ -61,14 +61,14 @@ impl BaseType {
     #[must_use]
     pub fn code(&self) -> char {
         match self {
-            BaseType::Boolean => 'Z',
-            BaseType::Byte => 'B',
-            BaseType::Char => 'C',
-            BaseType::Double => 'D',
-            BaseType::Float => 'F',
-            BaseType::Int => 'I',
-            BaseType::Long => 'J',
-            BaseType::Short => 'S',
+            Self::Boolean => 'Z',
+            Self::Byte => 'B',
+            Self::Char => 'C',
+            Self::Double => 'D',
+            Self::Float => 'F',
+            Self::Int => 'I',
+            Self::Long => 'J',
+            Self::Short => 'S',
         }
     }
 
@@ -88,14 +88,14 @@ impl BaseType {
     #[must_use]
     pub fn class_name(&self) -> &'static str {
         match self {
-            BaseType::Boolean => "boolean",
-            BaseType::Byte => "byte",
-            BaseType::Char => "char",
-            BaseType::Double => "double",
-            BaseType::Float => "float",
-            BaseType::Int => "int",
-            BaseType::Long => "long",
-            BaseType::Short => "short",
+            Self::Boolean => "boolean",
+            Self::Byte => "byte",
+            Self::Char => "char",
+            Self::Double => "double",
+            Self::Float => "float",
+            Self::Int => "int",
+            Self::Long => "long",
+            Self::Short => "short",
         }
     }
 
@@ -124,16 +124,16 @@ impl BaseType {
     /// assert!(BaseType::parse('X').is_err());
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn parse(code: char) -> Result<BaseType> {
+    pub fn parse(code: char) -> Result<Self> {
         let base_type = match code {
-            'Z' => BaseType::Boolean,
-            'B' => BaseType::Byte,
-            'C' => BaseType::Char,
-            'D' => BaseType::Double,
-            'F' => BaseType::Float,
-            'I' => BaseType::Int,
-            'J' => BaseType::Long,
-            'S' => BaseType::Short,
+            'Z' => Self::Boolean,
+            'B' => Self::Byte,
+            'C' => Self::Char,
+            'D' => Self::Double,
+            'F' => Self::Float,
+            'I' => Self::Int,
+            'J' => Self::Long,
+            'S' => Self::Short,
             _ => return Err(InvalidBaseTypeCode(code)),
         };
 
@@ -161,7 +161,7 @@ impl BaseType {
 /// assert_eq!(formatted, "The type is: boolean");
 /// ```
 impl fmt::Display for BaseType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.class_name())
     }
 }

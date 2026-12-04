@@ -97,7 +97,7 @@ impl Method {
     pub fn from_bytes(
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
-    ) -> Result<Method> {
+    ) -> Result<Self> {
         let access_flags = MethodAccessFlags::from_bits_truncate(bytes.read_u16()?);
         let name_index = bytes.read_u16()?;
         let descriptor_index = bytes.read_u16()?;
@@ -113,7 +113,7 @@ impl Method {
             attributes.push(attribute);
         }
 
-        Ok(Method {
+        Ok(Self {
             access_flags,
             name_index,
             descriptor_index,

@@ -1,7 +1,7 @@
 //! Bounded subprocess execution with output capture that cannot block on full pipes.
 
 use serde::Serialize;
-use std::io::{Read, Result, Seek, SeekFrom};
+use std::io::{Result, Seek, SeekFrom};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -81,8 +81,8 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
     stderr.seek(SeekFrom::Start(0))?;
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
-    stdout.read_to_end(&mut stdout_bytes)?;
-    stderr.read_to_end(&mut stderr_bytes)?;
+    std::io::copy(&mut stdout, &mut stdout_bytes)?;
+    std::io::copy(&mut stderr, &mut stderr_bytes)?;
     Ok(Output {
         command: arguments,
         exit_code: status.code(),
@@ -106,6 +106,10 @@ mod tests {
 
     #[test]
     #[ignore = "subprocess fixture for process helper tests"]
+    #[expect(
+        clippy::exit,
+        reason = "subprocess test fixture intentionally exits with a non-zero status code"
+    )]
     fn child_process() -> Result<()> {
         match std::env::var(CHILD_MODE).as_deref() {
             Ok("sleep") => {

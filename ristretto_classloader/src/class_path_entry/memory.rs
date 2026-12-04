@@ -106,9 +106,8 @@ impl PartialEq for Memory {
 }
 
 impl Debug for Memory {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Memory")
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Memory")
             .field("name", &self.name)
             .finish_non_exhaustive()
     }

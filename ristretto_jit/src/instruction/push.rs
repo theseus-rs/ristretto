@@ -6,7 +6,7 @@ use cranelift::prelude::{InstBuilder, types};
 /// # References
 /// - [JVMS §6.5.bipush](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.bipush)
 pub(crate) fn bipush(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     value: i8,
 ) -> Result<()> {
@@ -19,7 +19,7 @@ pub(crate) fn bipush(
 /// # References
 /// - [JVMS §6.5.sipush](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.sipush)
 pub(crate) fn sipush(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     value: i16,
 ) -> Result<()> {

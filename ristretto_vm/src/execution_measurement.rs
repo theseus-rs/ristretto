@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Caps apply to retained diagnostic records, copied identity/error strings and
-/// compiled-code bytes. Referenced VM method objects and allocator overhead are
-/// not an exact byte census; they remain part of the process resource budget.
+/// compiled-code bytes.
+///
+/// Referenced VM method objects and allocator overhead are not an exact byte
+/// census; they remain part of the process resource budget.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Limits {
     pub methods: usize,

@@ -241,22 +241,7 @@ mod tests {
         Ok(registry_methods)
     }
 
-    /// Verify that all the intrinsic methods are registered for a given runtime targeting the
-    /// specified OS / architecture.
-    fn test_runtime(version: &str, os: &str, arch: &str) -> Result<()> {
-        let _guard = match RUNTIME_TEST_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let intrinsic_methods = {
-            let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(get_intrinsic_methods(version, os, arch))?
-        };
-        let registry_methods = get_registry_methods(version, os)?;
-
-        // Parse Java major version to conditionally include methods
-        let version_major: u16 = version.split_once('.').unwrap_or_default().0.parse()?;
-
+    fn required_methods_for_runtime(version_major: u16, os: &str) -> Vec<String> {
         // Required methods for ristretto; some are version-specific or OS-specific
         let mut required_methods = vec![
             "java/lang/Object.<init>()V".to_string(),
@@ -321,6 +306,25 @@ mod tests {
                 "java/lang/ClassLoader.initSystemClassLoader()Ljava/lang/ClassLoader;".to_string(),
             );
         }
+        required_methods
+    }
+
+    /// Verify that all the intrinsic methods are registered for a given runtime targeting the
+    /// specified OS / architecture.
+    fn test_runtime(version: &str, os: &str, arch: &str) -> Result<()> {
+        let _guard = match RUNTIME_TEST_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let intrinsic_methods = {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(get_intrinsic_methods(version, os, arch))?
+        };
+        let registry_methods = get_registry_methods(version, os)?;
+
+        // Parse Java major version to conditionally include methods
+        let version_major: u16 = version.split_once('.').unwrap_or_default().0.parse()?;
+        let required_methods = required_methods_for_runtime(version_major, os);
 
         let missing_required_methods = required_methods
             .iter()

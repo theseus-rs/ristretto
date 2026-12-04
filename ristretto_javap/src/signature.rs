@@ -34,7 +34,7 @@ pub(crate) enum JavaType {
     Void,
     Class(ClassType),
     TypeVariable(String),
-    Array(Box<JavaType>),
+    Array(Box<Self>),
 }
 
 /// Parameterized or raw class type (including nested `Outer<A>.Inner<B>` suffixes).

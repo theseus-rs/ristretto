@@ -8,6 +8,14 @@
 //! stdout/stderr, and shuts down cleanly.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        reason = "Showcase CLI writes progress and diagnostics to stdout and stderr"
+    )
+)]
 
 #[cfg(target_family = "wasm")]
 fn main() {}

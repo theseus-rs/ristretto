@@ -22,6 +22,10 @@ static LAST: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None
 /// Internal logging shim used by the `startup_trace!` macro.
 #[doc(hidden)]
 #[cfg(feature = "startup-trace")]
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in startup phase trace output gated by startup-trace feature"
+)]
 pub fn startup_trace_log(message: &str) {
     if !*ENABLED {
         return;

@@ -286,7 +286,7 @@ async fn check_string_pressure(vm: &Arc<VM>) -> Result<()> {
     gc.collect_full()?;
     let source = Value::try_new_object(
         gc,
-        ristretto_classloader::Reference::from(vec![7_i8; 9 * 1024 * 1024]),
+        ristretto_classloader::Reference::from(vec![7i8; 9 * 1024 * 1024]),
     )?;
     let input = "a".repeat(9 * 1024 * 1024);
     let before = gc.diagnostics();
@@ -326,7 +326,7 @@ async fn check_runtime_object_pressure(vm: &Arc<VM>) -> Result<()> {
     let overhead = Gc::allocation_size(&LiveBytes(Vec::new()))?;
     let length = limit - gc.managed_bytes() - overhead;
     // A pinned host payload isolates logical exhaustion from arena fragmentation.
-    let live = Gc::try_new_async(gc, LiveBytes(vec![7_u8; length])).await?;
+    let live = Gc::try_new_async(gc, LiveBytes(vec![7u8; length])).await?;
     let before = gc.diagnostics();
     assert!(
         matches!(

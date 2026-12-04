@@ -65,10 +65,10 @@ impl MethodParameter {
     /// assert_eq!(method_parameter.access_flags, MethodParameterAccessFlags::FINAL);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<MethodParameter> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let name_index = bytes.read_u16()?;
         let access_flags = MethodParameterAccessFlags::from_bytes(bytes)?;
-        let bootstrap_method = MethodParameter {
+        let bootstrap_method = Self {
             name_index,
             access_flags,
         };
@@ -125,7 +125,7 @@ impl fmt::Display for MethodParameter {
     ///     "name_index: #7, access_flags: (0x1010) ACC_FINAL, ACC_SYNTHETIC"
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "name_index: #{}, access_flags: {}",
@@ -158,8 +158,8 @@ mod test {
         };
         let expected_value = [0, 3, 0, 16];
         let mut bytes = Vec::new();
-        method_parameter.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        method_parameter.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(method_parameter, MethodParameter::from_bytes(&mut bytes)?);

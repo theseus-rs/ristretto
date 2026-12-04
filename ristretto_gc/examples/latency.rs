@@ -41,7 +41,7 @@ fn main() -> Result<()> {
     let before = gc.statistics()?;
     gc.start();
     let mut mutator = Vec::with_capacity(100_000);
-    for i in 0..100_000_u64 {
+    for i in 0..100_000u64 {
         let start = Instant::now();
         let allocation = Gc::new(&gc, vec![i; 64]).into_rooted();
         assert_eq!(allocation.first(), Some(&i));

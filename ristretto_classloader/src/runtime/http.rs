@@ -28,7 +28,7 @@ pub(crate) async fn get_bytes(
         header_map.insert(name, value);
     }
     let client = crate::tls::reqwest_client()?;
-    let mut retries = 0_u32;
+    let mut retries = 0u32;
     loop {
         let response = async {
             client
@@ -191,16 +191,15 @@ fn resolve_redirect(base: &str, location: &str) -> String {
         return location.to_string();
     }
     if location.starts_with('/')
-        && let Some(scheme_end) = base.find("://")
+        && let Some((scheme, after_scheme)) = base.split_once("://")
     {
-        let after_scheme = &base[scheme_end + 3..];
-        if let Some(path_start) = after_scheme.find('/') {
-            return [&base[..scheme_end + 3 + path_start], location].concat();
-        }
-        return [base, location].concat();
+        let authority = after_scheme
+            .split_once('/')
+            .map_or(after_scheme, |(authority, _)| authority);
+        return [scheme, "://", authority, location].concat();
     }
-    if let Some(slash) = base.rfind('/') {
-        [&base[..slash], "/", location].concat()
+    if let Some((prefix, _)) = base.rsplit_once('/') {
+        [prefix, "/", location].concat()
     } else {
         location.to_string()
     }

@@ -50,6 +50,7 @@ fn internal_name_from_mirror(mut name: String) -> String {
     // Reuse the mirror string allocation. Replacing single-byte ASCII preserves
     // UTF-8, including supplementary characters in class and package names.
     #[expect(unsafe_code, reason = "only ASCII dots are replaced by ASCII slashes")]
+    // SAFETY: Only single-byte ASCII '.' is replaced by ASCII '/', preserving UTF-8 validity.
     for byte in unsafe { name.as_bytes_mut() } {
         if *byte == b'.' {
             *byte = b'/';
@@ -162,7 +163,7 @@ fn is_builtin_class_loader(class: &Arc<Class>) -> Result<bool> {
         return Ok(true);
     }
     let mut current = class.parent()?;
-    while let Some(ref parent) = current {
+    while let Some(parent) = current {
         if BUILTIN_CLASSLOADER_NAMES.contains(&parent.name()) {
             return Ok(true);
         }
@@ -415,10 +416,10 @@ pub async fn for_name_0<T: Thread + 'static>(
                     class_name
                 );
             }
-            Err(ristretto_types::Error::Throwable(ref throwable)) if is_builtin => {
+            Err(ristretto_types::Error::Throwable(throwable)) if is_builtin => {
                 // Java-thrown exceptions arrive as Throwable(value). Check if the throwable
                 // is a ClassNotFoundException (or subclass) before falling through.
-                let is_cnf = is_class_not_found_exception(throwable);
+                let is_cnf = is_class_not_found_exception(&throwable);
                 if is_cnf {
                     debug!(
                         "Built-in classloader threw ClassNotFoundException for '{}'; \
@@ -426,7 +427,7 @@ pub async fn for_name_0<T: Thread + 'static>(
                         class_name
                     );
                 } else {
-                    return Err(ristretto_types::Error::Throwable(throwable.clone()));
+                    return Err(ristretto_types::Error::Throwable(throwable));
                 }
             }
             Ok(_) => return Err(ClassNotFoundException(class_name).into()),
@@ -575,10 +576,7 @@ pub async fn get_declared_classes_0<T: Thread + 'static>(
         .attributes
         .iter()
         .filter_map(|attribute| match attribute {
-            Attribute::InnerClasses {
-                name_index: _,
-                classes,
-            } => Some(classes.clone()),
+            Attribute::InnerClasses { classes, .. } => Some(classes.clone()),
             _ => None,
         })
         .flatten()
@@ -1739,11 +1737,9 @@ pub async fn get_simple_binary_name_0<T: Thread + 'static>(
     }
 
     // Find the last '$' to get the simple binary name
-    let Some(dollar_pos) = class_name.rfind('$') else {
+    let Some((_, binary_name)) = class_name.rsplit_once('$') else {
         return Ok(Some(Value::Object(None)));
     };
-
-    let binary_name = &class_name[dollar_pos + 1..];
 
     // If the binary name is empty or starts with a digit (anonymous class), return null
     // Anonymous classes have names like "Test$1" where the part after $ is numeric
@@ -1760,19 +1756,14 @@ pub async fn get_simple_binary_name_0<T: Thread + 'static>(
         // This is an anonymous class or local class
         // For local classes like "Test$1LocalClass", we should return "LocalClass"
         // For anonymous classes like "Test$1", we should return null
-        let non_digit_start = binary_name.find(|c: char| !c.is_ascii_digit());
-        match non_digit_start {
-            Some(pos) => {
-                // Local class; return the part after the digits
-                let local_name = &binary_name[pos..];
-                let value: Value = local_name.to_string().to_object(&thread).await?;
-                return Ok(Some(value));
-            }
-            None => {
-                // Anonymous class; purely numeric, return null
-                return Ok(Some(Value::Object(None)));
-            }
+        let local_name = binary_name.trim_start_matches(|c: char| c.is_ascii_digit());
+        if local_name.is_empty() {
+            // Anonymous class; purely numeric, return null
+            return Ok(Some(Value::Object(None)));
         }
+        // Local class; return the part after the digits
+        let value: Value = local_name.to_string().to_object(&thread).await?;
+        return Ok(Some(value));
     }
 
     // Named inner class; return the full name after $

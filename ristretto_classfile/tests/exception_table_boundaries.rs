@@ -37,10 +37,10 @@ fn exception_range_can_end_at_code_length() -> Result<()> {
 fn exception_range_rejects_end_inside_instruction() -> Result<()> {
     let mut pool = ConstantPool::new();
     let name = pool.add_utf8("Code")?;
-    for end in [1_u16, 2] {
+    for end in [1u16, 2] {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&name.to_be_bytes());
-        bytes.extend_from_slice(&25_u32.to_be_bytes());
+        bytes.extend_from_slice(&25u32.to_be_bytes());
         bytes.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 5]);
         bytes.extend_from_slice(&[17, 0, 1, 87, 177]);
         bytes.extend_from_slice(&[0, 1, 0, 0]);

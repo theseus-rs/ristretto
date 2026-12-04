@@ -28,7 +28,7 @@ impl ClassPathEntry {
         {
             let path_str = path.to_string_lossy();
             if path_str.starts_with("https://") || path_str.starts_with("http://") {
-                return ClassPathEntry::Jar(Jar::from_url(path_str));
+                return Self::Jar(Jar::from_url(path_str));
             }
         }
 
@@ -38,11 +38,11 @@ impl ClassPathEntry {
                 && file_name == "modules"
                 && let Ok(image) = Image::new(path)
             {
-                return ClassPathEntry::Image(image);
+                return Self::Image(image);
             }
-            ClassPathEntry::Jar(Jar::new(path))
+            Self::Jar(Jar::new(path))
         } else {
-            ClassPathEntry::Directory(Directory::new(path))
+            Self::Directory(Directory::new(path))
         }
     }
 
@@ -50,10 +50,10 @@ impl ClassPathEntry {
     #[must_use]
     pub fn name(&self) -> &OsString {
         match self {
-            ClassPathEntry::Directory(directory) => directory.name(),
-            ClassPathEntry::Image(image) => image.name(),
-            ClassPathEntry::Jar(jar) => jar.name(),
-            ClassPathEntry::Memory(memory) => memory.name(),
+            Self::Directory(directory) => directory.name(),
+            Self::Image(image) => image.name(),
+            Self::Jar(jar) => jar.name(),
+            Self::Memory(memory) => memory.name(),
         }
     }
 
@@ -64,10 +64,10 @@ impl ClassPathEntry {
     /// if the class file cannot be read.
     pub async fn read_class<S: AsRef<str>>(&self, name: S) -> Result<ClassFile<'static>> {
         match self {
-            ClassPathEntry::Directory(directory) => directory.read_class(name).await,
-            ClassPathEntry::Image(image) => image.read_class(name).await,
-            ClassPathEntry::Jar(jar) => jar.read_class(name).await,
-            ClassPathEntry::Memory(memory) => memory.read_class(name).await,
+            Self::Directory(directory) => directory.read_class(name).await,
+            Self::Image(image) => image.read_class(name).await,
+            Self::Jar(jar) => jar.read_class(name).await,
+            Self::Memory(memory) => memory.read_class(name).await,
         }
     }
 
@@ -93,10 +93,10 @@ impl ClassPathEntry {
         name: S,
     ) -> Result<Option<Vec<u8>>> {
         match self {
-            ClassPathEntry::Directory(directory) => directory.read_resource(name).await,
-            ClassPathEntry::Image(image) => image.read_resource(module, name).await,
-            ClassPathEntry::Jar(jar) => jar.read_resource(name).await,
-            ClassPathEntry::Memory(memory) => memory.read_resource(name).await,
+            Self::Directory(directory) => directory.read_resource(name).await,
+            Self::Image(image) => image.read_resource(module, name).await,
+            Self::Jar(jar) => jar.read_resource(name).await,
+            Self::Memory(memory) => memory.read_resource(name).await,
         }
     }
 
@@ -107,10 +107,10 @@ impl ClassPathEntry {
     /// if the class names cannot be read.
     pub async fn class_names(&self) -> Result<Vec<String>> {
         match self {
-            ClassPathEntry::Directory(directory) => directory.class_names().await,
-            ClassPathEntry::Image(image) => image.class_names().await,
-            ClassPathEntry::Jar(jar) => jar.class_names().await,
-            ClassPathEntry::Memory(memory) => memory.class_names().await,
+            Self::Directory(directory) => directory.class_names().await,
+            Self::Image(image) => image.class_names().await,
+            Self::Jar(jar) => jar.class_names().await,
+            Self::Memory(memory) => memory.class_names().await,
         }
     }
 }

@@ -239,7 +239,10 @@ async fn pressure_constructor(concurrent: bool, workers: usize, compiled: bool) 
     Ok(())
 }
 
-fn empty_constructor(pool: &mut ConstantPool, parent: &str) -> Result<ristretto_classfile::Method> {
+fn empty_constructor(
+    pool: &mut ConstantPool<'_>,
+    parent: &str,
+) -> Result<ristretto_classfile::Method> {
     let parent = pool.add_class(parent)?;
     let init = pool.add_method_ref(parent, "<init>", "()V")?;
     method_with_flags(
@@ -604,7 +607,7 @@ async fn special_private_call_uses_all_255_cells_including_the_receiver() -> Res
     let mut code = vec![Instruction::Aload_0];
     let mut sum = Vec::new();
     let mut parameters = Vec::new();
-    let mut expected = 0_i32;
+    let mut expected = 0i32;
     for index in 1..=254 {
         code.push(Instruction::Iload(index));
         if index > 1 {

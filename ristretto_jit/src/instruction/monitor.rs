@@ -14,7 +14,7 @@ use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
     reason = "instruction and continuation emission context"
 )]
 pub(crate) fn monitor(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context: Value,
@@ -34,7 +34,7 @@ pub(crate) fn monitor(
     } else {
         helpers.monitorexit
     };
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         builder.ins().call(helper, &[context, bci, object]);
         Ok(builder.ins().iconst(types::I64, 0))
     };

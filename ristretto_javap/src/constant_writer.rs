@@ -1,4 +1,4 @@
-//! Constant pool formatting, value resolution, and Java literal escaping matching `OpenJDK` 25 `javap`.
+//! Constant pool formatting, value resolution, and Java literal escaping matching `OpenJDK` `javap`.
 
 use crate::writer::IndentWriter;
 use ristretto_classfile::{Constant, ConstantPool, ReferenceKind};
@@ -493,7 +493,7 @@ pub(crate) fn format_java_float(value: f32) -> String {
         };
     }
     let abs = value.abs();
-    let formatted = if (1e-3_f32..1e7_f32).contains(&abs) {
+    let formatted = if (1e-3f32..1e7f32).contains(&abs) {
         ensure_decimal_in_fixed(&format!("{value}"))
     } else {
         ensure_decimal_in_scientific(&format!("{value:E}"))
@@ -529,7 +529,7 @@ pub(crate) fn format_java_double(value: f64) -> String {
         };
     }
     let abs = value.abs();
-    let formatted = if (1e-3_f64..1e7_f64).contains(&abs) {
+    let formatted = if (1e-3f64..1e7f64).contains(&abs) {
         ensure_decimal_in_fixed(&format!("{value}"))
     } else {
         ensure_decimal_in_scientific(&format!("{value:E}"))

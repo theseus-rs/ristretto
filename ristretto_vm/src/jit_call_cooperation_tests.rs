@@ -6,7 +6,7 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
 fn field(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
 ) -> Result<ristretto_classfile::Field> {

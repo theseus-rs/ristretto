@@ -40,7 +40,7 @@ use crate::verifiers::error::{Result, VerifyError};
 /// frame.push(VerificationType::Integer)?;
 /// let value = frame.pop()?;
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     /// Local variable types. Index corresponds to local variable index.
     /// Category 2 types occupy two consecutive slots (value + Top).
@@ -442,7 +442,7 @@ impl Frame {
     /// - Stack depths don't match
     /// - Locals counts are incompatible
     /// - Type hierarchy checks fail
-    pub fn merge<C: VerificationContext>(&mut self, other: &Frame, context: &C) -> Result<bool> {
+    pub fn merge<C: VerificationContext>(&mut self, other: &Self, context: &C) -> Result<bool> {
         // Stack depths must match at merge points
         if self.stack.len() != other.stack.len() {
             return Err(VerifyError::VerifyError(format!(

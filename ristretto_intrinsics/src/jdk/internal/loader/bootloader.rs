@@ -16,7 +16,7 @@ async fn boot_class_loader<T: Thread + 'static>(thread: &Arc<T>) -> Result<Arc<C
     let class_loader = vm.class_loader().read().await.clone();
     let mut current_class_loader = class_loader;
     while let Some(parent) = current_class_loader.parent().await {
-        current_class_loader = parent.clone();
+        current_class_loader = parent;
     }
     Ok(current_class_loader)
 }
@@ -67,8 +67,7 @@ pub async fn get_system_package_names<T: Thread + 'static>(
         if name.starts_with('[') {
             continue;
         }
-        if let Some(last_slash) = name.rfind('/') {
-            let package = &name[..last_slash];
+        if let Some((package, _)) = name.rsplit_once('/') {
             package_set.insert(package.replace('/', "."));
         }
     }

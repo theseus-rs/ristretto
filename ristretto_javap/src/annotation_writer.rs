@@ -1,5 +1,5 @@
 //! Annotation, parameter annotation, type annotation, and `AnnotationDefault` formatting
-//! matching `OpenJDK` 25 `javap`.
+//! matching `OpenJDK` `javap`.
 
 use crate::constant_writer::{
     format_java_char_literal, format_java_double, format_java_float, format_java_string_literal,

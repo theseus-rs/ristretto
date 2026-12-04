@@ -27,6 +27,7 @@ fn test_empty_collections() {
 
     let none_option: Option<Gc<String>> = None;
     none_option.trace(&collector);
+    assert!(none_option.is_none());
 
     assert_eq!(gc_empty_vec.len(), 0);
 }
@@ -78,8 +79,8 @@ fn test_deeply_nested_structures() -> Result<()> {
     enum NestedEnum {
         Leaf(i32),
         Branch {
-            left: Gc<NestedEnum>,
-            right: Gc<NestedEnum>,
+            left: Gc<Self>,
+            right: Gc<Self>,
             value: String,
         },
     }
@@ -95,14 +96,17 @@ fn test_deeply_nested_structures() -> Result<()> {
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
             if let Self::Branch { left, right, .. } = self {
-                unsafe { Trace::unroot(left, owner) };
-                unsafe { Trace::unroot(right, owner) };
+                // SAFETY: `left` and `right` are fields of the live traced parent described by `owner`.
+                unsafe {
+                    Trace::unroot(left, owner);
+                    Trace::unroot(right, owner);
+                }
             }
         }
         fn trace(&self, collector: &GarbageCollector) {
             match self {
-                NestedEnum::Leaf(_) => {}
-                NestedEnum::Branch { left, right, .. } => {
+                Self::Leaf(_) => {}
+                Self::Branch { left, right, .. } => {
                     left.trace(collector);
                     right.trace(collector);
                 }
@@ -319,8 +323,8 @@ fn test_complex_reachability_scenario() -> Result<()> {
     // Test complex reachability patterns
     struct ComplexObject {
         id: usize,
-        references: Vec<Gc<ComplexObject>>,
-        optional_ref: Option<Gc<ComplexObject>>,
+        references: Vec<Gc<Self>>,
+        optional_ref: Option<Gc<Self>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -331,14 +335,17 @@ fn test_complex_reachability_scenario() -> Result<()> {
             self.optional_ref.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.references, owner) };
-            unsafe { Trace::unroot(&mut self.optional_ref, owner) };
+            // SAFETY: `self.references` and `self.optional_ref` are fields of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.references, owner);
+                Trace::unroot(&mut self.optional_ref, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             for reference in &self.references {
                 reference.trace(collector);
             }
-            if let Some(ref optional) = self.optional_ref {
+            if let Some(optional) = &self.optional_ref {
                 optional.trace(collector);
             }
         }

@@ -331,12 +331,10 @@ impl ModulePathFinder {
                 .map_err(|error| ModuleError::IoError(error.to_string()))?;
             if name.to_ascii_lowercase().ends_with(".class")
                 && !name.starts_with("META-INF/")
-                && let Some(last_slash) = name.rfind('/')
+                && let Some((package, _)) = name.rsplit_once('/')
+                && !package.is_empty()
             {
-                let package = &name[..last_slash];
-                if !package.is_empty() {
-                    packages.insert(package.to_string());
-                }
+                packages.insert(package.to_string());
             }
         }
 
@@ -627,7 +625,7 @@ mod tests {
     async fn test_module_path_propagates_invalid_descriptors() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let module_path = directory.path().join("broken");
-        std::fs::create_dir(&module_path)?;
+        std::fs::create_dir_all(&module_path)?;
         std::fs::write(module_path.join("module-info.class"), b"invalid")?;
         for path in [module_path, directory.path().to_path_buf()] {
             assert!(matches!(

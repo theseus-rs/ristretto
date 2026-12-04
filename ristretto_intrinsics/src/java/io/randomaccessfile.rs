@@ -288,10 +288,12 @@ pub async fn read_0<T: Thread + 'static>(
     parameters.push_int(0); // offset
     parameters.push_int(1); // length
 
-    let mut result = -1; // Default to -1 if no byte is read
-    if let Some(Value::Int(read_result)) = read_bytes_0(thread, parameters).await? {
-        result = read_result;
-    }
+    let mut result = if let Some(Value::Int(read_result)) = read_bytes_0(thread, parameters).await?
+    {
+        read_result
+    } else {
+        -1 // Default to -1 if no byte is read
+    };
     if result > 0 {
         let bytes = bytes.as_byte_vec_ref()?;
         let byte = bytes.first().copied().unwrap_or_default();

@@ -198,10 +198,10 @@ mod tests {
     async fn key_data_lifecycle() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
         let alias = "test-key".to_object(&thread).await?;
-        let data = Value::new_object(vm.garbage_collector(), Reference::from(vec![1_i8, 2, 3]));
+        let data = Value::new_object(vm.garbage_collector(), Reference::from(vec![1i8, 2, 3]));
         let password = Value::new_object(
             vm.garbage_collector(),
-            Reference::CharArray(vec![112_u16, 119]),
+            Reference::CharArray(vec![112u16, 119]),
         );
         let handle = add_item_to_keychain(
             thread.clone(),
@@ -217,7 +217,7 @@ mod tests {
         )
         .await?
         .expect("encoded key");
-        assert_eq!(&[1_i8, 2, 3], &*encoded.as_byte_vec_ref()?);
+        assert_eq!(&[1i8, 2, 3], &*encoded.as_byte_vec_ref()?);
 
         release_keychain_item_ref(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
         assert!(
@@ -242,7 +242,7 @@ mod tests {
         let password = || {
             Value::new_object(
                 vm.garbage_collector(),
-                Reference::CharArray(vec![112_u16, 119]),
+                Reference::CharArray(vec![112u16, 119]),
             )
         };
         let add = |alias: Value, data: Vec<i8>, password: Value| {
@@ -277,7 +277,7 @@ mod tests {
     async fn test_scan_keychain_0() {
         let (vm, thread) = crate::test::java21_thread().await.expect("thread");
         let alias = "passwordless-key".to_object(&thread).await.expect("alias");
-        let data = Value::new_object(vm.garbage_collector(), Reference::from(vec![1_i8]));
+        let data = Value::new_object(vm.garbage_collector(), Reference::from(vec![1i8]));
         add_item_to_keychain(
             thread.clone(),
             Parameters::new(vec![alias, Value::from(false), data, Value::Object(None)]),

@@ -86,7 +86,7 @@ impl ConfigurationBuilder {
     /// - Standard output and error streams directed to system stdout/stderr
     #[must_use]
     pub fn new() -> Self {
-        ConfigurationBuilder {
+        Self {
             class_path: None,
             main_class: None,
             jar: None,
@@ -471,7 +471,7 @@ impl Debug for ConfigurationBuilder {
 
 impl Default for ConfigurationBuilder {
     fn default() -> Self {
-        ConfigurationBuilder::new()
+        Self::new()
     }
 }
 

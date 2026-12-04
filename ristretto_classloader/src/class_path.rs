@@ -20,7 +20,7 @@ impl ClassPath {
     /// Creates a new `ClassPath` with the given class path.
     #[must_use]
     pub fn new(class_path: Vec<ClassPathEntry>) -> Self {
-        ClassPath { class_path }
+        Self { class_path }
     }
 
     /// Creates a new `ClassPath` from a string.
@@ -45,7 +45,7 @@ impl ClassPath {
             };
             class_path_entries.push(ClassPathEntry::new(class_path));
         }
-        ClassPath::new(class_path_entries)
+        Self::new(class_path_entries)
     }
 
     /// Returns an iterator over the class path.
@@ -166,9 +166,9 @@ impl IntoIterator for ClassPath {
 impl Display for ClassPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[cfg(target_os = "windows")]
-        let path_separator: &str = ";";
+        let path_separator = ";";
         #[cfg(not(target_os = "windows"))]
-        let path_separator: &str = ":";
+        let path_separator = ":";
 
         let class_path = self
             .class_path

@@ -46,7 +46,7 @@ fn assert_projects_equal(p1: &Project, p2: &Project) {
 
 #[test]
 fn test_round_trip_minimal_pom() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -62,7 +62,7 @@ fn test_round_trip_minimal_pom() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_packaging() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -79,7 +79,7 @@ fn test_round_trip_with_packaging() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_parent() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <parent>
@@ -104,7 +104,7 @@ fn test_round_trip_with_parent() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_dependencies() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -148,7 +148,7 @@ fn test_round_trip_with_dependencies() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_exclusions() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -184,7 +184,7 @@ fn test_round_trip_with_exclusions() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_dependency_management() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -221,7 +221,7 @@ fn test_round_trip_with_dependency_management() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_build() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -258,7 +258,7 @@ fn test_round_trip_with_build() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_plugin_executions() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -302,7 +302,7 @@ fn test_round_trip_with_plugin_executions() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_resources() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -343,7 +343,7 @@ fn test_round_trip_with_resources() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_profiles() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -430,7 +430,7 @@ fn test_round_trip_with_profiles() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_scm() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -463,7 +463,7 @@ fn test_round_trip_with_scm() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_distribution_management() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -498,7 +498,7 @@ fn test_round_trip_with_distribution_management() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_developers() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -549,7 +549,7 @@ fn test_round_trip_with_developers() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_organization() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -580,7 +580,7 @@ fn test_round_trip_with_organization() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_modules() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -606,7 +606,7 @@ fn test_round_trip_with_modules() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_reporting() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -651,7 +651,7 @@ fn test_round_trip_with_reporting() -> Result<()> {
 
 #[test]
 fn test_round_trip_with_repositories() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -698,7 +698,7 @@ fn test_round_trip_with_repositories() -> Result<()> {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn test_round_trip_comprehensive_pom() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
 
@@ -943,7 +943,7 @@ fn test_round_trip_fixture_checker_qual() -> Result<()> {
 
 #[test]
 fn test_round_trip_empty_dependencies() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -963,7 +963,7 @@ fn test_round_trip_empty_dependencies() -> Result<()> {
 
 #[test]
 fn test_round_trip_self_closing_dependencies() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -983,7 +983,7 @@ fn test_round_trip_self_closing_dependencies() -> Result<()> {
 
 #[test]
 fn test_round_trip_empty_properties() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -999,7 +999,7 @@ fn test_round_trip_empty_properties() -> Result<()> {
 
 #[test]
 fn test_round_trip_many_properties() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>

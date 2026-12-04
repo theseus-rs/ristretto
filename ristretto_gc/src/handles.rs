@@ -1,6 +1,8 @@
-//! Root discovery structures: JIT linked [`ShadowFrame`]s, thread-local
-//! bump-allocated [`HandleStorage`] / [`HandleScope`] for Rust/intrinsics, and
-//! 16-way sharded O(1) [`GlobalRoots`] for `Gc<T>`, Java statics, and persistent handles.
+//! Root discovery structures for the garbage collector.
+//!
+//! Includes JIT linked [`ShadowFrame`]s, thread-local bump-allocated [`HandleStorage`] /
+//! [`HandleScope`] for Rust/intrinsics, and 16-way sharded O(1) [`GlobalRoots`] for `Gc<T>`,
+//! Java statics, and persistent handles.
 
 use crate::header::{HeapRef, ObjectHeader};
 use portable_atomic::AtomicU64;
@@ -27,8 +29,10 @@ pub struct RootStatistics {
 }
 
 /// Linked native-stack frame header emitted by the Cranelift JIT (M3) for zero-refcount
-/// root discovery. Live object references are spilled into `slots[0..count]` only across
-/// calls and on cold safepoint slow-paths.
+/// root discovery.
+///
+/// Live object references are spilled into `slots[0..count]` only across calls and on cold
+/// safepoint slow-paths.
 #[repr(C)]
 #[derive(Debug)]
 pub struct ShadowFrame {
@@ -111,7 +115,9 @@ impl Drop for HandleStorage {
             let ptr = *slot.get_mut();
             if !ptr.is_null() {
                 // SAFETY: `ptr` was allocated via `Box::into_raw(HandleChunk::new_boxed())`.
-                unsafe { drop(Box::from_raw(ptr)) };
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
             }
         }
     }
@@ -156,7 +162,9 @@ impl HandleStorage {
                 Ok(_) => ptr = fresh,
                 Err(existing) => {
                     // SAFETY: `fresh` was never published.
-                    unsafe { drop(Box::from_raw(fresh)) };
+                    unsafe {
+                        drop(Box::from_raw(fresh));
+                    }
                     ptr = existing;
                 }
             }

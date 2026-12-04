@@ -184,7 +184,7 @@ impl Project {
     ///
     /// Returns an error if the XML is invalid or validation fails.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self> {
-        let project: Project = quick_xml::de::from_reader(BufReader::new(reader))?;
+        let project: Self = quick_xml::de::from_reader(BufReader::new(reader))?;
         project.validate()?;
         Ok(project)
     }
@@ -268,7 +268,7 @@ impl Project {
         }
 
         // Validate parent has all required fields (if present)
-        if let Some(ref parent) = self.parent {
+        if let Some(parent) = &self.parent {
             if parent.group_id.trim().is_empty() {
                 return Err(Error::MissingField("parent.groupId".to_string()));
             }
@@ -375,7 +375,7 @@ impl Project {
     /// # Errors
     ///
     /// Returns an error if effective validation fails.
-    pub fn validate_effective(&self, parent: Option<&Project>) -> Result<()> {
+    pub fn validate_effective(&self, parent: Option<&Self>) -> Result<()> {
         self.validate()?;
         match (&self.parent, parent) {
             (None, None) => Ok(()),
@@ -906,7 +906,7 @@ mod tests {
         reason = "test checks the fixture length first"
     )]
     fn test_parse_pom() -> Result<()> {
-        let xml = r"
+        let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>

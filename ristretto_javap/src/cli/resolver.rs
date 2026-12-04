@@ -415,12 +415,14 @@ fn find_jimage_resource(image: &Image, rel_class_path: &str) -> Result<String> {
             continue;
         };
         let full = res.full_name();
-        if full.ends_with(&suffix) && full.starts_with('/') {
+        if let Some(prefix) = full
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix(&suffix))
+            && !prefix.is_empty()
+            && !prefix.contains('/')
+        {
             // Confirm only module segment precedes `/<rel_class_path>`.
-            let prefix = &full[1..full.len() - suffix.len()];
-            if !prefix.is_empty() && !prefix.contains('/') {
-                return Ok(full.clone());
-            }
+            return Ok(full.clone());
         }
     }
     Err(Error::ClassNotFound(rel_class_path.to_string()))
@@ -500,9 +502,8 @@ fn read_zip_entry(
         explicit_source.unwrap_or_else(|| format!("jar:file://{}!/{entry_name}", abs.display()));
     let mut metadata = ClassMetadata::from_bytes(&bytes).with_source(source);
     if let Some(modified) = zip_entry_modified(&entry).or_else(|| {
-        fs::metadata(archive_path)
-            .ok()
-            .and_then(|meta| meta.modified().ok())
+        let meta = fs::metadata(archive_path).ok()?;
+        meta.modified().ok()
     }) {
         metadata = metadata.with_last_modified(modified);
     }

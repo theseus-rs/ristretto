@@ -156,11 +156,11 @@ mod tests {
         parameters.push_int(0); // crc
         parameters.push_int(i32::from(b'a')); // byte 'a'
 
-        let result = update(thread.clone(), parameters)?;
+        let result = update(thread, parameters)?;
         let crc = result.expect("crc value").as_i32()?;
 
         // Known CRC32 value for single byte 'a' starting from 0
-        assert_eq!(crc, 0xe8b7_be43_u32.cast_signed());
+        assert_eq!(crc, 0xe8b7_be43u32.cast_signed());
         Ok(())
     }
 
@@ -180,7 +180,7 @@ mod tests {
         }
 
         // Known CRC32 for "abc"
-        assert_eq!(crc, 0x3524_41c2_u32.cast_signed());
+        assert_eq!(crc, 0x3524_41c2u32.cast_signed());
         Ok(())
     }
 
@@ -207,7 +207,7 @@ mod tests {
         let crc = result.expect("crc value").as_i32()?;
 
         // Same as updating byte by byte
-        assert_eq!(crc, 0x3524_41c2_u32.cast_signed());
+        assert_eq!(crc, 0x3524_41c2u32.cast_signed());
         Ok(())
     }
 
@@ -233,7 +233,7 @@ mod tests {
         let result = update_bytes(thread, parameters)?;
         let crc = result.expect("crc value").as_i32()?;
 
-        assert_eq!(crc, 0x3524_41c2_u32.cast_signed());
+        assert_eq!(crc, 0x3524_41c2u32.cast_signed());
         Ok(())
     }
 
@@ -266,7 +266,7 @@ mod tests {
         let crc = result.expect("crc value").as_i32()?;
 
         // Same as "abc"
-        assert_eq!(crc, 0x3524_41c2_u32.cast_signed());
+        assert_eq!(crc, 0x3524_41c2u32.cast_signed());
         Ok(())
     }
 

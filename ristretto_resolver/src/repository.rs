@@ -123,8 +123,8 @@ impl SecretString {
 }
 
 impl fmt::Debug for SecretString {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[REDACTED]")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
     }
 }
 
@@ -145,18 +145,15 @@ pub enum Authentication {
 }
 
 impl fmt::Debug for Authentication {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Basic { username, .. } => formatter
+            Self::Basic { username, .. } => f
                 .debug_struct("Basic")
                 .field("username", username)
                 .field("password", &"[REDACTED]")
                 .finish(),
-            Self::Bearer(_) => formatter
-                .debug_tuple("Bearer")
-                .field(&"[REDACTED]")
-                .finish(),
-            Self::Headers(headers) => formatter
+            Self::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            Self::Headers(headers) => f
                 .debug_tuple("Headers")
                 .field(&headers.keys().collect::<Vec<_>>())
                 .finish(),

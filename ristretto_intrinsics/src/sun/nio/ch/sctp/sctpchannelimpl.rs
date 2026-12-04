@@ -389,8 +389,9 @@ pub async fn check_connect<T: Thread + 'static>(
     let socket = duplicate_socket(info.raw_fd, "duplicate SCTP socket for checkConnect")?;
     let outcome = tokio::task::spawn_blocking(move || -> std::io::Result<i32> {
         let raw_fd = socket.as_raw_fd();
-        let mut revents = libc::POLLOUT;
-        if !ready {
+        let revents = if ready {
+            libc::POLLOUT
+        } else {
             let mut descriptor = libc::pollfd {
                 fd: raw_fd,
                 events: libc::POLLOUT,
@@ -409,8 +410,8 @@ pub async fn check_connect<T: Thread + 'static>(
             if result == 0 {
                 return Ok(-2);
             }
-            revents = descriptor.revents;
-        }
+            descriptor.revents
+        };
         let mut socket_error_value: libc::c_int = 0;
         let mut length = sock_len::<libc::c_int>();
         #[expect(unsafe_code)]

@@ -288,48 +288,66 @@ pub unsafe fn flat_write_field_ordered(
         (FlatFieldKind::Boolean, RawFieldValue::Int(v)) => {
             let b = i8::from(v != 0);
             // SAFETY: 1-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI8>()).store(b, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI8>()).store(b, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Byte, RawFieldValue::Int(v)) => {
             // SAFETY: 1-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI8>()).store(v as i8, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI8>()).store(v as i8, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Char, RawFieldValue::Int(v)) => {
             // SAFETY: 2-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicU16>()).store(v as u16, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicU16>()).store(v as u16, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Short, RawFieldValue::Int(v)) => {
             // SAFETY: 2-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI16>()).store(v as i16, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI16>()).store(v as i16, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Int, RawFieldValue::Int(v)) => {
             // SAFETY: 4-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI32>()).store(v, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI32>()).store(v, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Float, RawFieldValue::Float(v)) => {
             // SAFETY: 4-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI32>()).store(v.to_bits().cast_signed(), ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI32>()).store(v.to_bits().cast_signed(), ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Long, RawFieldValue::Long(v)) => {
             // SAFETY: 8-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI64>()).store(v, ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI64>()).store(v, ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Double, RawFieldValue::Double(v)) => {
             // SAFETY: 8-byte aligned inside live flat object.
-            unsafe { (&*ptr.cast::<AtomicI64>()).store(v.to_bits().cast_signed(), ordering) };
+            unsafe {
+                (&*ptr.cast::<AtomicI64>()).store(v.to_bits().cast_signed(), ordering);
+            }
             Ok(())
         }
         (FlatFieldKind::Reference, RawFieldValue::Object(new_ref)) => {
             if is_referent {
                 // SAFETY: caller identified this slot as `Reference.referent`.
-                unsafe { gc.write_referent_barrier(header, byte_offset as usize, new_ref.0) };
+                unsafe {
+                    gc.write_referent_barrier(header, byte_offset as usize, new_ref.0);
+                }
                 return Ok(());
             }
             let seq_cst = matches!(ordering, Ordering::SeqCst);
@@ -690,7 +708,9 @@ pub unsafe fn flat_try_write_ref_elem_fast(
         }
     }
     // SAFETY: `idx < length` and type check passed.
-    unsafe { flat_write_ref_elem(gc, arr.0, idx, val) };
+    unsafe {
+        flat_write_ref_elem(gc, arr.0, idx, val);
+    }
     FastRefStore::Stored
 }
 
@@ -776,7 +796,7 @@ impl Debug for GcObject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.as_reference() {
             Ok(reference) => Debug::fmt(&reference, f),
-            Err(_) => write!(f, "GcObject({:p})", self.header),
+            Err(_) => write!(f, "GcObject({:#x})", self.header.addr()),
         }
     }
 }
@@ -785,7 +805,7 @@ impl Display for GcObject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.as_reference() {
             Ok(reference) => Display::fmt(&reference, f),
-            Err(_) => write!(f, "Object({:p})", self.header),
+            Err(_) => write!(f, "Object({:#x})", self.header.addr()),
         }
     }
 }
@@ -839,7 +859,9 @@ impl GcObject {
         let root_slot = this.root_slot;
         // SAFETY: `this` is wrapped in `ManuallyDrop` so `GcObject::drop` does not unroot
         // `root_slot`; dropping `collector` releases this handle's strong `Arc` refcount.
-        unsafe { std::ptr::drop_in_place(&raw mut this.collector) };
+        unsafe {
+            std::ptr::drop_in_place(&raw mut this.collector);
+        }
         (header, root_slot)
     }
 
@@ -1128,7 +1150,9 @@ impl GcObject {
                 ));
             };
             // SAFETY: `array` is rooted and `idx < values.len()`.
-            unsafe { write_ref_elem_with_foreign(gc, array.header, idx, opt.as_ref()) };
+            unsafe {
+                write_ref_elem_with_foreign(gc, array.header, idx, opt.as_ref());
+            }
         }
         Ok(array)
     }
@@ -1150,7 +1174,9 @@ impl GcObject {
                 ));
             };
             // SAFETY: `array` is rooted and `idx < values.len()`.
-            unsafe { write_ref_elem_with_foreign(gc, array.header, idx, opt.as_ref()) };
+            unsafe {
+                write_ref_elem_with_foreign(gc, array.header, idx, opt.as_ref());
+            }
         }
         Ok(array)
     }
@@ -1719,7 +1745,9 @@ impl GcObject {
         let start_off = HEADER_SIZE + dst_pos * size_of::<HeapRef>();
         let end_off = HEADER_SIZE + (dst_pos + length) * size_of::<HeapRef>();
         // SAFETY: `dst` is rooted and live.
-        unsafe { gc.write_barrier_range(dst.header, start_off, end_off) };
+        unsafe {
+            gc.write_barrier_range(dst.header, start_off, end_off);
+        }
         Ok(())
     }
 
@@ -1760,7 +1788,7 @@ impl GcObject {
         if start.saturating_add(N) <= byte_len && N.is_power_of_two() && start.is_multiple_of(N) {
             // SAFETY: `start + N <= byte_len` and naturally aligned inside live rooted payload.
             let ptr = unsafe { base.add(start) };
-            let mut old = [0_u8; N];
+            let mut old = [0u8; N];
             match N {
                 1 => {
                     // SAFETY: 1-byte aligned inside payload.
@@ -1847,7 +1875,7 @@ impl GcObject {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = N.min(byte_len - start);
-        let mut old = [0_u8; N];
+        let mut old = [0u8; N];
         // SAFETY: `start + count <= byte_len`, synchronized by stripe lock.
         unsafe {
             std::ptr::copy_nonoverlapping(base.add(start), old.as_mut_ptr(), count);
@@ -1970,49 +1998,65 @@ impl GcObject {
             TYPE_ID_BOOLEAN_ARRAY => {
                 let b = (value.as_i32()? & 1) as i8;
                 // SAFETY: 1-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI8>().add(index)).store(b, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI8>().add(index)).store(b, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_BYTE_ARRAY => {
                 let b = value.as_i32()? as i8;
                 // SAFETY: 1-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI8>().add(index)).store(b, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI8>().add(index)).store(b, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_CHAR_ARRAY => {
                 let c = value.as_i32()? as u16;
                 // SAFETY: 2-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicU16>().add(index)).store(c, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicU16>().add(index)).store(c, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_SHORT_ARRAY => {
                 let s = value.as_i32()? as i16;
                 // SAFETY: 2-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI16>().add(index)).store(s, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI16>().add(index)).store(s, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_INT_ARRAY => {
                 let v = value.as_i32()?;
                 // SAFETY: 4-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI32>().add(index)).store(v, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI32>().add(index)).store(v, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_FLOAT_ARRAY => {
                 let bits = value.as_f32()?.to_bits().cast_signed();
                 // SAFETY: 4-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI32>().add(index)).store(bits, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI32>().add(index)).store(bits, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_LONG_ARRAY => {
                 let v = value.as_i64()?;
                 // SAFETY: 8-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI64>().add(index)).store(v, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI64>().add(index)).store(v, ordering);
+                }
                 Ok(())
             }
             TYPE_ID_DOUBLE_ARRAY => {
                 let bits = value.as_f64()?.to_bits().cast_signed();
                 // SAFETY: 8-byte aligned inside live rooted array payload.
-                unsafe { (&*base.cast::<AtomicI64>().add(index)).store(bits, ordering) };
+                unsafe {
+                    (&*base.cast::<AtomicI64>().add(index)).store(bits, ordering);
+                }
                 Ok(())
             }
             _ => {
@@ -2323,13 +2367,17 @@ unsafe fn write_ref_elem_with_foreign(
         && !child.belongs_to(gc)
     {
         // SAFETY: caller guarantees `index` is in bounds of `owner`.
-        unsafe { flat_write_ref_elem(gc, owner, index, HeapRef::NULL) };
+        unsafe {
+            flat_write_ref_elem(gc, owner, index, HeapRef::NULL);
+        }
         gc.set_foreign_slot(owner, byte_offset, Arc::new(child.rooted_clone()));
         return;
     }
     let href = value.map_or(HeapRef::NULL, GcObject::heap_ref);
     // SAFETY: caller guarantees `index` is in bounds of `owner`.
-    unsafe { flat_write_ref_elem(gc, owner, index, href) };
+    unsafe {
+        flat_write_ref_elem(gc, owner, index, href);
+    }
     if gc.has_foreign_slots() {
         gc.clear_foreign_slot(owner, byte_offset);
     }
@@ -2400,7 +2448,9 @@ impl FlatObjectArray<'_> {
             ));
         };
         // SAFETY: `index < self.len` inside live rooted array.
-        unsafe { write_ref_elem_with_foreign(&self.gc, self.header, index, opt.as_ref()) };
+        unsafe {
+            write_ref_elem_with_foreign(&self.gc, self.header, index, opt.as_ref());
+        }
         Ok(())
     }
 
@@ -3926,43 +3976,43 @@ impl Hash for FlatReference<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Self::BooleanArray(a) => {
-                0_u8.hash(state);
+                0u8.hash(state);
                 a.hash(state);
             }
             Self::ByteArray(a) => {
-                1_u8.hash(state);
+                1u8.hash(state);
                 a.hash(state);
             }
             Self::CharArray(a) => {
-                2_u8.hash(state);
+                2u8.hash(state);
                 a.hash(state);
             }
             Self::ShortArray(a) => {
-                3_u8.hash(state);
+                3u8.hash(state);
                 a.hash(state);
             }
             Self::IntArray(a) => {
-                4_u8.hash(state);
+                4u8.hash(state);
                 a.hash(state);
             }
             Self::LongArray(a) => {
-                5_u8.hash(state);
+                5u8.hash(state);
                 a.hash(state);
             }
             Self::FloatArray(a) => {
-                6_u8.hash(state);
+                6u8.hash(state);
                 for v in *a {
                     v.to_bits().hash(state);
                 }
             }
             Self::DoubleArray(a) => {
-                7_u8.hash(state);
+                7u8.hash(state);
                 for v in *a {
                     v.to_bits().hash(state);
                 }
             }
             Self::Array(a) => {
-                8_u8.hash(state);
+                8u8.hash(state);
                 a.class.name().hash(state);
                 a.len.hash(state);
                 for v in a.to_vec() {
@@ -3970,7 +4020,7 @@ impl Hash for FlatReference<'_> {
                 }
             }
             Self::Object(o) => {
-                9_u8.hash(state);
+                9u8.hash(state);
                 o.hash(state);
             }
         }

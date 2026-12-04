@@ -25,7 +25,7 @@ pub(crate) use call::CallContinuation;
 /// Logical cells needed by an outgoing runtime request; shared by native and heap buffers.
 pub(crate) fn argument_count(
     instruction: &Instruction,
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
 ) -> Result<Option<usize>> {
     if crate::instruction::reference_constant_index(instruction, pool).is_some() {
         return Ok(Some(0));
@@ -82,14 +82,14 @@ impl Continuation {
         reason = "method metadata, bounded handler sites and compiler state define the private continuation layout"
     )]
     pub fn new(
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         blocks: &AHashMap<usize, Block>,
         instructions: &[Instruction],
         locals: &LocalVariables,
         references: &[Value],
         requires_context: bool,
         max_stack: u16,
-        pool: &ConstantPool,
+        pool: &ConstantPool<'_>,
         exception_table: &[ExceptionTableEntry],
         requests_only: bool,
     ) -> Result<Self> {
@@ -236,7 +236,12 @@ impl Continuation {
     }
 
     /// Emit in the ABI entry block, after argument locals have been declared.
-    pub fn entry(&self, builder: &mut FunctionBuilder, state: Value, initial: Block) -> Result<()> {
+    pub fn entry(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        state: Value,
+        initial: Block,
+    ) -> Result<()> {
         let token = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
@@ -368,7 +373,7 @@ impl Continuation {
     /// predecessor selected this edge. Only explicit operands are forwarded.
     pub(super) fn finish(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         state: Value,
         locals: &LocalVariables,
         mut frame_roots: Option<&mut FrameRoots>,

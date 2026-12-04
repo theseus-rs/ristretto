@@ -47,14 +47,13 @@ pub async fn get_meta_inf_entry_names<T: Thread + 'static>(
         context
             .entries
             .iter()
-            .filter_map(|entry| {
-                let name = String::from_utf8_lossy(&entry.name_bytes);
-                if name.len() >= 9 && name[..9].eq_ignore_ascii_case("META-INF/") {
-                    Some(name.into_owned())
-                } else {
-                    None
-                }
+            .filter(|entry| {
+                entry
+                    .name_bytes
+                    .get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"META-INF/"))
             })
+            .map(|entry| String::from_utf8_lossy(&entry.name_bytes).into_owned())
             .collect()
     };
 

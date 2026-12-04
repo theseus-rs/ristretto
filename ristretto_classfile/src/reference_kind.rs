@@ -98,9 +98,9 @@ impl ReferenceKind {
     /// assert!(result.is_err());
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ReferenceKind> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let byte = bytes.read_u8()?;
-        ReferenceKind::try_from(byte)
+        Self::try_from(byte)
     }
 
     /// Serialize the `ReferenceKind` to bytes.
@@ -153,15 +153,15 @@ impl ReferenceKind {
     #[must_use]
     pub fn kind(&self) -> u8 {
         match self {
-            ReferenceKind::GetField => 1,
-            ReferenceKind::GetStatic => 2,
-            ReferenceKind::PutField => 3,
-            ReferenceKind::PutStatic => 4,
-            ReferenceKind::InvokeVirtual => 5,
-            ReferenceKind::InvokeStatic => 6,
-            ReferenceKind::InvokeSpecial => 7,
-            ReferenceKind::NewInvokeSpecial => 8,
-            ReferenceKind::InvokeInterface => 9,
+            Self::GetField => 1,
+            Self::GetStatic => 2,
+            Self::PutField => 3,
+            Self::PutStatic => 4,
+            Self::InvokeVirtual => 5,
+            Self::InvokeStatic => 6,
+            Self::InvokeSpecial => 7,
+            Self::NewInvokeSpecial => 8,
+            Self::InvokeInterface => 9,
         }
     }
 
@@ -191,17 +191,17 @@ impl ReferenceKind {
     /// }
     /// ```
     #[must_use]
-    pub fn all() -> Vec<ReferenceKind> {
+    pub fn all() -> Vec<Self> {
         vec![
-            ReferenceKind::GetField,
-            ReferenceKind::GetStatic,
-            ReferenceKind::PutField,
-            ReferenceKind::PutStatic,
-            ReferenceKind::InvokeVirtual,
-            ReferenceKind::InvokeStatic,
-            ReferenceKind::InvokeSpecial,
-            ReferenceKind::NewInvokeSpecial,
-            ReferenceKind::InvokeInterface,
+            Self::GetField,
+            Self::GetStatic,
+            Self::PutField,
+            Self::PutStatic,
+            Self::InvokeVirtual,
+            Self::InvokeStatic,
+            Self::InvokeSpecial,
+            Self::NewInvokeSpecial,
+            Self::InvokeInterface,
         ]
     }
 }
@@ -235,17 +235,17 @@ impl fmt::Display for ReferenceKind {
     ///     // Processing reference kind: InvokeInterface
     /// }
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReferenceKind::GetField => write!(f, "GetField"),
-            ReferenceKind::GetStatic => write!(f, "GetStatic"),
-            ReferenceKind::PutField => write!(f, "PutField"),
-            ReferenceKind::PutStatic => write!(f, "PutStatic"),
-            ReferenceKind::InvokeVirtual => write!(f, "InvokeVirtual"),
-            ReferenceKind::InvokeStatic => write!(f, "InvokeStatic"),
-            ReferenceKind::InvokeSpecial => write!(f, "InvokeSpecial"),
-            ReferenceKind::NewInvokeSpecial => write!(f, "NewInvokeSpecial"),
-            ReferenceKind::InvokeInterface => write!(f, "InvokeInterface"),
+            Self::GetField => write!(f, "GetField"),
+            Self::GetStatic => write!(f, "GetStatic"),
+            Self::PutField => write!(f, "PutField"),
+            Self::PutStatic => write!(f, "PutStatic"),
+            Self::InvokeVirtual => write!(f, "InvokeVirtual"),
+            Self::InvokeStatic => write!(f, "InvokeStatic"),
+            Self::InvokeSpecial => write!(f, "InvokeSpecial"),
+            Self::NewInvokeSpecial => write!(f, "NewInvokeSpecial"),
+            Self::InvokeInterface => write!(f, "InvokeInterface"),
         }
     }
 }
@@ -275,15 +275,15 @@ impl TryFrom<u8> for ReferenceKind {
     /// ```
     fn try_from(value: u8) -> Result<Self> {
         match value {
-            1 => Ok(ReferenceKind::GetField),
-            2 => Ok(ReferenceKind::GetStatic),
-            3 => Ok(ReferenceKind::PutField),
-            4 => Ok(ReferenceKind::PutStatic),
-            5 => Ok(ReferenceKind::InvokeVirtual),
-            6 => Ok(ReferenceKind::InvokeStatic),
-            7 => Ok(ReferenceKind::InvokeSpecial),
-            8 => Ok(ReferenceKind::NewInvokeSpecial),
-            9 => Ok(ReferenceKind::InvokeInterface),
+            1 => Ok(Self::GetField),
+            2 => Ok(Self::GetStatic),
+            3 => Ok(Self::PutField),
+            4 => Ok(Self::PutStatic),
+            5 => Ok(Self::InvokeVirtual),
+            6 => Ok(Self::InvokeStatic),
+            7 => Ok(Self::InvokeSpecial),
+            8 => Ok(Self::NewInvokeSpecial),
+            9 => Ok(Self::InvokeInterface),
             _ => Err(InvalidReferenceKind(value)),
         }
     }

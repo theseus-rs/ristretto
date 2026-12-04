@@ -180,7 +180,7 @@ impl PartialEq for Jar {
 struct Archive {
     path: Option<PathBuf>,
     url: Option<String>,
-    bytes: Option<Arc<Vec<u8>>>,
+    bytes: Option<Arc<[u8]>>,
     zip_archive: Option<ZipArchive<io::Cursor<Vec<u8>>>>,
     is_module: Option<bool>,
     // The archive's bytes are already retained for its lifetime. Cache only
@@ -225,7 +225,7 @@ impl Archive {
         Self {
             path: None,
             url: None,
-            bytes: Some(Arc::new(bytes)),
+            bytes: Some(Arc::from(bytes)),
             zip_archive: None,
             is_module: None,
             classes: AHashMap::new(),

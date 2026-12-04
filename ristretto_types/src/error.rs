@@ -117,7 +117,7 @@ impl From<ristretto_classloader::Error> for Error {
 /// Convert [`std::io::Error` errors](std::io::Error) to [`InternalError`](Error::InternalError)
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Error::InternalError(error.to_string())
+        Self::InternalError(error.to_string())
     }
 }
 

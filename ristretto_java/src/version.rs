@@ -5,7 +5,8 @@ use std::env;
 pub fn full() -> String {
     let program_name = "java";
     let version = env!("CARGO_PKG_VERSION");
-    let java_version = env::var("JAVA_VERSION").unwrap_or(DEFAULT_JAVA_VERSION.to_string());
+    let java_version =
+        env::var("JAVA_VERSION").unwrap_or_else(|_| DEFAULT_JAVA_VERSION.to_string());
 
     #[cfg(not(target_family = "wasm"))]
     {

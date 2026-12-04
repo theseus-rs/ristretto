@@ -97,7 +97,7 @@ mod tests {
         let (vm, thread) = crate::test::java21_thread().await?;
         let session = thread.object("java/lang/Object", "", &[]).await?;
         let id = session_id(&mut Parameters::new(vec![session.clone()]))?;
-        let active = vm.native_memory().begin_scoped_access([id].into_iter());
+        let active = vm.native_memory().begin_scoped_access(std::iter::once(id));
         let args = || Parameters::new(vec![session.clone()]);
         assert_eq!(
             close_scope_0_1(thread.clone(), args())?,
@@ -114,13 +114,13 @@ mod tests {
         let session = thread.object("java/lang/Object", "", &[]).await?;
         let id = session_id(&mut Parameters::new(vec![session.clone()]))?;
         let active = vm.native_memory().begin_scoped_access([1, id].into_iter());
-        let _unrelated = vm.native_memory().begin_scoped_access([2].into_iter());
+        let _unrelated = vm.native_memory().begin_scoped_access(std::iter::once(2));
         let args = Parameters::new(vec![session, Value::Object(None)]);
         let closing = close_scope_0_2(thread, args);
         tokio::pin!(closing);
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(closing.as_mut().poll(&mut context).is_pending());
-        let _later = vm.native_memory().begin_scoped_access([id].into_iter());
+        let _later = vm.native_memory().begin_scoped_access(std::iter::once(id));
         drop(active);
         assert_eq!(closing.await?, None);
         Ok(())

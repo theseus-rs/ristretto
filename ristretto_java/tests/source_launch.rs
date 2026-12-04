@@ -257,7 +257,7 @@ async fn source_application_exception_is_reported() -> TestResult {
 async fn source_compilation_and_execution_use_classpath() -> TestResult {
     let directory = tempfile::tempdir()?;
     let libraries = directory.path().join("library classes");
-    fs::create_dir(&libraries)?;
+    fs::create_dir_all(&libraries)?;
     fs::write(
         libraries.join("Helper.java"),
         "package library; public class Helper { public static String greeting() { return \"from classpath\"; } }",

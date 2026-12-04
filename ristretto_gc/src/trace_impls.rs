@@ -34,13 +34,17 @@ unsafe impl<T: Trace> Trace for Option<T> {
     unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
         if let Some(value) = self {
             // SAFETY: this field belongs to the caller's protected owner.
-            unsafe { value.unroot(owner) };
+            unsafe {
+                value.unroot(owner);
+            }
         }
     }
     unsafe fn attach(&mut self, owner: crate::TraceOwner<'_>) {
         if let Some(value) = self {
             // SAFETY: construction protection covers the present value.
-            unsafe { value.attach(owner) };
+            unsafe {
+                value.attach(owner);
+            }
         }
     }
     fn root(&mut self) {
@@ -112,13 +116,17 @@ unsafe impl<T: Trace> Trace for Vec<T> {
     unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
         for value in self {
             // SAFETY: initialized elements share the caller's protected owner.
-            unsafe { value.unroot(owner) };
+            unsafe {
+                value.unroot(owner);
+            }
         }
     }
     unsafe fn attach(&mut self, owner: crate::TraceOwner<'_>) {
         for value in self {
             // SAFETY: construction protection covers every initialized element.
-            unsafe { value.attach(owner) };
+            unsafe {
+                value.attach(owner);
+            }
         }
     }
     fn root(&mut self) {
@@ -172,13 +180,17 @@ unsafe impl<K: Trace, V: Trace, S: ::std::hash::BuildHasher> Trace for HashMap<K
     unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
         for value in self.values_mut() {
             // SAFETY: values belong to this exclusively borrowed traced owner.
-            unsafe { value.unroot(owner) };
+            unsafe {
+                value.unroot(owner);
+            }
         }
     }
     unsafe fn attach(&mut self, owner: crate::TraceOwner<'_>) {
         for value in self.values_mut() {
             // SAFETY: construction protection covers the embedded values.
-            unsafe { value.attach(owner) };
+            unsafe {
+                value.attach(owner);
+            }
         }
     }
     fn trace(&self, collector: &GarbageCollector) {

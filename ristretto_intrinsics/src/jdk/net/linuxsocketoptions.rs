@@ -34,7 +34,7 @@ fn socket_option_error(message: &str, error: &io::Error) -> Error {
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code)]
 fn get_raw_int_socket_option(raw_fd: i32, level: i32, option: i32) -> io::Result<i32> {
-    let mut value = 0_i32;
+    let mut value = 0i32;
     let mut length = libc::socklen_t::try_from(size_of::<i32>()).unwrap_or_default();
     // SAFETY: `value` and `length` point to initialized, correctly-sized storage and `raw_fd`
     // remains owned by the managed socket handle for the duration of this call.
@@ -150,7 +150,7 @@ async fn get_peer_credentials<T: Thread + 'static>(thread: &Arc<T>, fd: i32) -> 
 
     let uid = i64::from(credentials.uid);
     let gid = i64::from(credentials.gid);
-    Ok((uid << 32) | (gid & 0xffff_ffff_i64))
+    Ok((uid << 32) | (gid & 0xffff_ffffi64))
 }
 
 #[cfg(target_os = "linux")]

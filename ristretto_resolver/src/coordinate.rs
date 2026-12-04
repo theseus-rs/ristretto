@@ -140,18 +140,18 @@ impl ArtifactKey {
 }
 
 impl fmt::Display for ArtifactKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.classifier {
             Some(classifier) => write!(
-                formatter,
+                f,
                 "{}:{}:{}:{classifier}",
                 self.group_id, self.artifact_id, self.extension
             ),
             None if self.extension == "jar" => {
-                write!(formatter, "{}:{}", self.group_id, self.artifact_id)
+                write!(f, "{}:{}", self.group_id, self.artifact_id)
             }
             None => write!(
-                formatter,
+                f,
                 "{}:{}:{}",
                 self.group_id, self.artifact_id, self.extension
             ),
@@ -280,20 +280,20 @@ impl ArtifactCoordinate {
 }
 
 impl fmt::Display for ArtifactCoordinate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.key.classifier {
             Some(classifier) => write!(
-                formatter,
+                f,
                 "{}:{}:{}:{classifier}:{}",
                 self.key.group_id, self.key.artifact_id, self.key.extension, self.version
             ),
             None if self.key.extension == "jar" => write!(
-                formatter,
+                f,
                 "{}:{}:{}",
                 self.key.group_id, self.key.artifact_id, self.version
             ),
             None => write!(
-                formatter,
+                f,
                 "{}:{}:{}:{}",
                 self.key.group_id, self.key.artifact_id, self.key.extension, self.version
             ),

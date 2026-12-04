@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 struct Node {
-    children: Vec<Gc<Node>>,
+    children: Vec<Gc<Self>>,
     value: usize,
 }
 
@@ -19,27 +19,36 @@ unsafe impl Trace for Node {
         self.children.root();
     }
     unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-        unsafe { Trace::unroot(&mut self.children, owner) };
+        // SAFETY: `self.children` is a field of the live traced parent described by `owner`.
+        unsafe {
+            Trace::unroot(&mut self.children, owner);
+        }
     }
     fn trace_work(&self) -> usize {
         self.children.len().clamp(1, 32)
     }
-    fn trace(&self, gc: &GarbageCollector) {
-        self.children.trace(gc);
+    fn trace(&self, collector: &GarbageCollector) {
+        self.children.trace(collector);
     }
-    fn trace_step(&self, gc: &GarbageCollector, offset: usize, budget: usize) -> TraceProgress {
-        self.children.trace_step(gc, offset, budget)
+    fn trace_step(
+        &self,
+        collector: &GarbageCollector,
+        offset: usize,
+        budget: usize,
+    ) -> TraceProgress {
+        self.children.trace_step(collector, offset, budget)
     }
     fn clear_step(&mut self, offset: usize, budget: usize) -> TraceProgress {
         self.children.clear_step(offset, budget)
     }
     fn external_size(&self) -> usize {
-        self.children.capacity() * size_of::<Gc<Node>>()
+        self.children.capacity() * size_of::<Gc<Self>>()
     }
 }
 
 fn graph(gc: &Arc<GarbageCollector>, nodes: usize, fanout: usize) -> Result<GcRootGuard<Node>> {
-    let mut roots: Vec<Option<GcRootGuard<Node>>> = (0..nodes).map(|_| None).collect();
+    let mut roots: Vec<Option<GcRootGuard<Node>>> =
+        std::iter::repeat_with(|| None).take(nodes).collect();
     for index in (0..nodes).rev() {
         let start = index.saturating_mul(fanout).saturating_add(1);
         let end = start.saturating_add(fanout).min(nodes);
@@ -190,7 +199,7 @@ fn main() -> Result<()> {
     let mut elapsed_ns = 0;
     for cycle in 1..=cycles {
         for _ in 0..garbage {
-            drop(Gc::try_new(&gc, 17_u64)?);
+            drop(Gc::try_new(&gc, 17u64)?);
         }
         let start = Instant::now();
         collect()?;
@@ -227,7 +236,7 @@ fn main() -> Result<()> {
     let swept = after.objects_swept - before.objects_swept;
     let freed = after.managed_bytes_freed - before.managed_bytes_freed;
     assert_eq!(swept, cycles * garbage);
-    assert_eq!(freed, swept * Gc::allocation_size(&17_u64)?);
+    assert_eq!(freed, swept * Gc::allocation_size(&17u64)?);
     let marked = after.objects_marked - before.objects_marked;
     let completed = after.full_collections - before.full_collections;
     assert_eq!(completed, cycles);

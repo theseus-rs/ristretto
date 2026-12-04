@@ -19,7 +19,7 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 ///
 /// This enum represents all possible errors that can occur during parsing, verification, and
 /// processing of JVM class files in the Ristretto system.
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
     /// Invalid annotation element tag
     #[error("Invalid annotation element tag: {0}")]
@@ -104,14 +104,14 @@ pub enum Error {
 /// Convert [`FromUtf8Error` errors](FromUtf8Error) to [`FromUtf8Error`](Error::FromUtf8Error)
 impl From<FromUtf8Error> for Error {
     fn from(error: FromUtf8Error) -> Self {
-        Error::FromUtf8Error(error.to_string())
+        Self::FromUtf8Error(error.to_string())
     }
 }
 
 /// Convert [`std::io::Error` errors](std::io::Error) to [`IoError`](Error::IoError)
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Error::IoError(error.to_string())
+        Self::IoError(error.to_string())
     }
 }
 

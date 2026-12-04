@@ -14,7 +14,7 @@ use std::time::Duration;
 mod resolution;
 
 fn field(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
     flags: FieldAccessFlags,
@@ -667,6 +667,10 @@ async fn initialization_lifetime(
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test matrix helper reports progress to stdout"
+)]
 async fn matrix() -> Result<()> {
     for concurrent in [false, true] {
         for compact in [false, true] {

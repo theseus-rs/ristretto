@@ -581,7 +581,7 @@ impl fmt::Display for Constant<'_> {
     ///     "Constants: Utf8 Hello, world!, Class #5, Methodref #3.#7"
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Constant::Utf8(value) => write!(f, "Utf8 {value}"),
             Constant::Integer(value) => write!(f, "Integer {value}"),
@@ -648,7 +648,7 @@ mod test {
     }
 
     fn test_constant(
-        constant: &Constant,
+        constant: &Constant<'_>,
         expected_bytes: &[u8],
         tag: u8,
         supported_versions: Version,
@@ -662,7 +662,7 @@ mod test {
 
         let mut bytes = Vec::new();
         constant.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(expected_bytes);
         assert_eq!(*constant, Constant::from_bytes(&mut bytes)?);
         Ok(())

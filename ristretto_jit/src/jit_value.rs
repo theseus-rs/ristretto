@@ -40,8 +40,8 @@ impl JitValue {
 
     /// Creates a new `Value` equivalent to `Option::None`.
     #[must_use]
-    pub fn new() -> JitValue {
-        JitValue {
+    pub fn new() -> Self {
+        Self {
             discriminant: NONE,
             value: 0,
         }
@@ -49,22 +49,22 @@ impl JitValue {
 }
 
 impl From<Option<crate::Value>> for JitValue {
-    fn from(value: Option<crate::Value>) -> JitValue {
+    fn from(value: Option<crate::Value>) -> Self {
         match value {
-            None => JitValue::new(),
-            Some(value) => JitValue::from(value),
+            None => Self::new(),
+            Some(value) => Self::from(value),
         }
     }
 }
 
 impl From<crate::Value> for JitValue {
-    fn from(value: crate::Value) -> JitValue {
+    fn from(value: crate::Value) -> Self {
         match value {
-            crate::Value::I32(value) => JitValue::from(value),
-            crate::Value::I64(value) => JitValue::from(value),
-            crate::Value::F32(value) => JitValue::from(value),
-            crate::Value::F64(value) => JitValue::from(value),
-            crate::Value::Ptr(value) => JitValue {
+            crate::Value::I32(value) => Self::from(value),
+            crate::Value::I64(value) => Self::from(value),
+            crate::Value::F32(value) => Self::from(value),
+            crate::Value::F64(value) => Self::from(value),
+            crate::Value::Ptr(value) => Self {
                 discriminant: PTR,
                 value,
             },
@@ -106,8 +106,8 @@ impl TryInto<crate::Value> for JitValue {
 }
 
 impl From<i32> for JitValue {
-    fn from(value: i32) -> JitValue {
-        JitValue {
+    fn from(value: i32) -> Self {
+        Self {
             discriminant: I32,
             value: i64::from(value),
         }
@@ -130,8 +130,8 @@ impl TryInto<i32> for JitValue {
 }
 
 impl From<i64> for JitValue {
-    fn from(value: i64) -> JitValue {
-        JitValue {
+    fn from(value: i64) -> Self {
+        Self {
             discriminant: I64,
             value,
         }
@@ -153,10 +153,10 @@ impl TryInto<i64> for JitValue {
 }
 
 impl From<f32> for JitValue {
-    fn from(value: f32) -> JitValue {
+    fn from(value: f32) -> Self {
         let value = value.to_bits();
         let value = i64::from(value);
-        JitValue {
+        Self {
             discriminant: F32,
             value,
         }
@@ -180,9 +180,9 @@ impl TryInto<f32> for JitValue {
 }
 
 impl From<f64> for JitValue {
-    fn from(value: f64) -> JitValue {
+    fn from(value: f64) -> Self {
         let value: i64 = zerocopy::transmute!(value.to_bits());
-        JitValue {
+        Self {
             discriminant: F64,
             value,
         }

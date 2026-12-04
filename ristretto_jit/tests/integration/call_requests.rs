@@ -69,7 +69,7 @@ fn fixture(
     Ok((class, index))
 }
 
-fn compile(class: &ClassFile) -> Result<Function> {
+fn compile(class: &ClassFile<'_>) -> Result<Function> {
     Compiler::new()?.compile_requests(
         class,
         &class.methods[0],

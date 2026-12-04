@@ -553,7 +553,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
             .anchor_states
             .get(start_index)
             .and_then(Clone::clone)
-            .ok_or(VerifyError::VerifyError("Missing frame".to_string()))?;
+            .ok_or_else(|| VerifyError::VerifyError("Missing frame".to_string()))?;
 
         self.process_straight_line(start_index, start_frame, state)
     }
@@ -648,7 +648,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
             let succ_index = self
                 .code_info
                 .index_at(*succ_offset)
-                .ok_or(VerifyError::VerifyError("Invalid successor".to_string()))?;
+                .ok_or_else(|| VerifyError::VerifyError("Invalid successor".to_string()))?;
             let changed = self.handle_successor(
                 succ_index,
                 *succ_offset,
@@ -668,7 +668,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
     fn instruction_offset(&self, index: usize) -> Result<u16> {
         self.code_info
             .offset_at(index)
-            .ok_or(VerifyError::VerifyError("Invalid index".to_string()))
+            .ok_or_else(|| VerifyError::VerifyError("Invalid index".to_string()))
     }
 
     fn instruction_at(&self, index: usize) -> Result<&Instruction> {
@@ -680,7 +680,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
     fn next_offset(&self, index: usize) -> u16 {
         self.code_info
             .offset_at(index + 1)
-            .unwrap_or(self.code_info.code_length())
+            .unwrap_or_else(|| self.code_info.code_length())
     }
 
     fn log_pre_instruction_frame(&mut self, offset: u16, current_frame: &Frame) {
@@ -841,7 +841,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
         let next_offset = if index + 1 < self.code_info.instruction_count() {
             self.code_info
                 .offset_at(index + 1)
-                .unwrap_or(self.code_info.code_length())
+                .unwrap_or_else(|| self.code_info.code_length())
         } else {
             self.code_info.code_length()
         };
@@ -850,9 +850,9 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
         let handled = self.dispatch_standard_instruction(instruction, &mut next_frame)?
             || self.handle_reference_instruction(offset, instruction, &mut next_frame)?;
 
-        handled.then_some(()).ok_or(VerifyError::VerifyError(
-            "Unhandled instruction".to_string(),
-        ))?;
+        handled
+            .then_some(())
+            .ok_or_else(|| VerifyError::VerifyError("Unhandled instruction".to_string()))?;
 
         // Compute successors
         let (successors, falls_through) =
@@ -1818,7 +1818,7 @@ mod tests {
         bad_name.name_index = 999;
         assert!(TestFastPathVerifier::extract_method_info(&class_file, &bad_name).is_err());
 
-        let mut bad_descriptor_index = method.clone();
+        let mut bad_descriptor_index = method;
         bad_descriptor_index.descriptor_index = 999;
         assert!(
             TestFastPathVerifier::extract_method_info(&class_file, &bad_descriptor_index).is_err()

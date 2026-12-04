@@ -208,7 +208,7 @@ pub fn to_utf16(input: &[u8]) -> Result<Vec<u16>> {
                 let Some(&byte2) = iter.next() else {
                     return Err(FromUtf8Error("Invalid MUTF-8 byte sequence".to_string()));
                 };
-                let ch = u16::from(byte1 & 0x1F) << 6 | u16::from(byte2 & 0x3F);
+                let ch = (u16::from(byte1 & 0x1F) << 6) | u16::from(byte2 & 0x3F);
                 result.push(ch);
             }
             // 3-byte sequence; surrogates are preserved as raw u16 values
@@ -219,8 +219,8 @@ pub fn to_utf16(input: &[u8]) -> Result<Vec<u16>> {
                 let Some(&byte3) = iter.next() else {
                     return Err(FromUtf8Error("Invalid MUTF-8 byte sequence".to_string()));
                 };
-                let ch = u16::from(byte1 & 0x0F) << 12
-                    | u16::from(byte2 & 0x3F) << 6
+                let ch = (u16::from(byte1 & 0x0F) << 12)
+                    | (u16::from(byte2 & 0x3F) << 6)
                     | u16::from(byte3 & 0x3F);
                 result.push(ch);
             }
@@ -495,8 +495,8 @@ fn decode_mutf8(input: &[u8]) -> Result<String> {
                 }
                 let byte2 = input.get(i + 1).copied().unwrap_or(0);
                 let byte3 = input.get(i + 2).copied().unwrap_or(0);
-                let ch = u32::from(byte1 & 0x0F) << 12
-                    | u32::from(byte2 & 0x3F) << 6
+                let ch = (u32::from(byte1 & 0x0F) << 12)
+                    | (u32::from(byte2 & 0x3F) << 6)
                     | u32::from(byte3 & 0x3F);
 
                 // Check if this is a surrogate (needs special handling)
@@ -506,8 +506,8 @@ fn decode_mutf8(input: &[u8]) -> Result<String> {
                     if (0xD800..=0xDBFF).contains(&ch) && i + 5 < len && next1 & 0xF0 == 0xE0 {
                         let next2 = input.get(i + 4).copied().unwrap_or(0);
                         let next3 = input.get(i + 5).copied().unwrap_or(0);
-                        let low = u32::from(next1 & 0x0F) << 12
-                            | u32::from(next2 & 0x3F) << 6
+                        let low = (u32::from(next1 & 0x0F) << 12)
+                            | (u32::from(next2 & 0x3F) << 6)
                             | u32::from(next3 & 0x3F);
                         if (0xDC00..=0xDFFF).contains(&low) {
                             // Valid surrogate pair; decode to code point

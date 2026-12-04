@@ -41,7 +41,7 @@ mod tests {
         let processed_again = process_values(&thread, &values).await?;
         assert_eq!(values, processed_again);
 
-        let vectors = [vec![0x81_u8; 65_537]];
+        let vectors = [vec![0x81u8; 65_537]];
         let arguments = process_values(&thread, &vectors).await?;
         assert!(
             arguments

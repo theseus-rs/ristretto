@@ -23,7 +23,7 @@ where
     /// Creates a new `Handles` instance.
     #[must_use]
     pub fn new() -> Self {
-        HandleManager {
+        Self {
             handles: Arc::new(RwLock::new(AHashMap::default())),
         }
     }

@@ -18,7 +18,7 @@ const CATCH_ALL: u16 = 0;
 /// If `is_new` is `false`, `block` is the shared exception return block and no further work
 /// is required.
 fn prepare_throw_target(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     throw_context: &ThrowContext<'_>,
 ) -> Result<(Block, bool)> {
     let pc_u16 = u16::try_from(throw_context.program_counter).map_err(|_| {
@@ -61,7 +61,7 @@ fn prepare_throw_target(
 /// After this function returns, the current block is one of the (terminated) blocks emitted
 /// inside the dispatch body; the caller should switch to its intended continuation block.
 fn populate_dispatch_block(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
     throw_context: &ThrowContext<'_>,
@@ -103,7 +103,7 @@ fn populate_dispatch_block(
             return Ok(());
         }
 
-        let synchronous = |builder: &mut FunctionBuilder| -> Result<Value> {
+        let synchronous = |builder: &mut FunctionBuilder<'_>| -> Result<Value> {
             let catch_type = builder
                 .ins()
                 .iconst(types::I32, i64::from(entry.catch_type));
@@ -187,7 +187,7 @@ fn populate_dispatch_block(
 /// operand stack is passed as arguments to the continuation block so the JIT's SSA form remains
 /// consistent across the branch.
 pub(crate) fn emit_pending_exception_check(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -247,7 +247,7 @@ pub(crate) fn emit_pending_exception_check(
 /// underlying runtime helper does not accept a context parameter and therefore cannot
 /// signal an NPE itself.
 pub(crate) fn emit_null_check(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -294,7 +294,7 @@ pub(crate) fn emit_null_check(
 /// return pointer and return from the function. Callers must have switched to `exception_block`
 /// before invoking this.
 pub(crate) fn emit_exception_return(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     return_pointer: Value,
 ) -> Result<()> {
     let none_discriminant = function_builder
@@ -316,7 +316,7 @@ pub(crate) fn emit_exception_return(
 /// # References
 /// - [JVMS §6.5.athrow](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.athrow)
 pub(crate) fn athrow(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,

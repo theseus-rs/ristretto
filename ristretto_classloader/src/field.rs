@@ -229,7 +229,7 @@ impl Field {
     ///
     /// - if the index is out of bounds for the constant pool.
     /// - if the value cannot be converted to the expected type.
-    pub fn default_static_value(&self, constant_pool: &ConstantPool) -> Result<Value> {
+    pub fn default_static_value(&self, constant_pool: &ConstantPool<'_>) -> Result<Value> {
         if self.access_flags.contains(FieldAccessFlags::STATIC) {
             let constant_value_index = self.attributes.iter().find_map(|attribute| {
                 if let Attribute::ConstantValue {
@@ -304,7 +304,7 @@ impl FieldKey for usize {
     }
 
     fn matches_field(&self, field: &Field) -> bool {
-        field.offset as usize == *self
+        field.offset as Self == *self
     }
 
     fn get_field<'a>(&self, fields: &'a [Arc<Field>]) -> Option<(usize, &'a Arc<Field>)> {

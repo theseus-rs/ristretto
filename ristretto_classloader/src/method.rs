@@ -34,8 +34,8 @@ impl Deref for MethodDefinition {
 }
 
 impl Debug for MethodDefinition {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Debug::fmt(&**self, formatter)
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(&**self, f)
     }
 }
 

@@ -14,9 +14,9 @@ impl ClassLoaderType {
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
-            ClassLoaderType::Bootstrap => "bootstrap",
-            ClassLoaderType::Platform => "platform",
-            ClassLoaderType::System => "app",
+            Self::Bootstrap => "bootstrap",
+            Self::Platform => "platform",
+            Self::System => "app",
         }
     }
 }

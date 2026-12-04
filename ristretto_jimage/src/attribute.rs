@@ -27,15 +27,15 @@ impl TryFrom<u8> for AttributeType {
     /// `AttributeType`.
     fn try_from(value: u8) -> Result<Self> {
         match value {
-            0 => Ok(AttributeType::End),
-            1 => Ok(AttributeType::Module),
-            2 => Ok(AttributeType::Parent),
-            3 => Ok(AttributeType::Base),
-            4 => Ok(AttributeType::Extension),
-            5 => Ok(AttributeType::Offset),
-            6 => Ok(AttributeType::Compressed),
-            7 => Ok(AttributeType::Uncompressed),
-            8 => Ok(AttributeType::Count),
+            0 => Ok(Self::End),
+            1 => Ok(Self::Module),
+            2 => Ok(Self::Parent),
+            3 => Ok(Self::Base),
+            4 => Ok(Self::Extension),
+            5 => Ok(Self::Offset),
+            6 => Ok(Self::Compressed),
+            7 => Ok(Self::Uncompressed),
+            8 => Ok(Self::Count),
             _ => Err(Error::InvalidAttributeType(value)),
         }
     }
@@ -93,7 +93,7 @@ impl Attributes {
 
     /// Parses attributes from a byte slice.
     pub fn from_bytes(byte_source: &ByteSource, mut offset: usize, limit: usize) -> Result<Self> {
-        let mut attributes = Attributes {
+        let mut attributes = Self {
             module_offset: 0,
             parent_offset: 0,
             base_offset: 0,

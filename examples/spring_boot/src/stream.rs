@@ -96,9 +96,8 @@ impl<W: Write> Drop for PrefixedWriter<W> {
 }
 
 impl<W: Write> Debug for PrefixedWriter<W> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PrefixedWriter")
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrefixedWriter")
             .field("prefix", &self.prefix)
             .field("pending_len", &self.pending.len())
             .finish_non_exhaustive()

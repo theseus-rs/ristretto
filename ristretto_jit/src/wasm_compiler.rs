@@ -5,7 +5,7 @@ use ristretto_classfile::{ClassFile, Method};
 ///
 /// This is a no-op compiler that does not actually compile any code.
 #[derive(Clone, Debug)]
-pub struct Compiler {}
+pub struct Compiler;
 
 impl Compiler {
     /// Creates a new instance of the compiler for the host machine.
@@ -15,7 +15,7 @@ impl Compiler {
     /// This function currently never returns an error, but the signature is kept consistent
     /// with the native compiler implementation.
     pub fn new() -> Result<Self> {
-        Ok(Compiler {})
+        Ok(Self)
     }
 
     /// Returns whether the method can potentially be JIT compiled.
@@ -28,14 +28,14 @@ impl Compiler {
 
     /// Cooperative targets execute Java in the interpreter.
     #[must_use]
-    pub fn can_compile_in(_class: &ClassFile, method: &Method) -> bool {
+    pub fn can_compile_in(_class: &ClassFile<'_>, method: &Method) -> bool {
         Self::can_compile(method)
     }
 
     /// Report the native compiler's absence to the VM profiler.
     #[must_use]
     pub fn rejection_in(
-        _class: &ClassFile,
+        _class: &ClassFile<'_>,
         method: &Method,
     ) -> Option<crate::CompilationRejection> {
         Self::rejection_reason(method).map(|reason| crate::CompilationRejection {
@@ -60,7 +60,7 @@ impl Compiler {
     #[cfg(feature = "experimental-reference-dispatch")]
     #[must_use]
     pub fn experimental_rejection_reason(
-        _class: &ClassFile,
+        _class: &ClassFile<'_>,
         _method: &Method,
     ) -> Option<&'static str> {
         Some("unsupported_target")
@@ -69,7 +69,10 @@ impl Compiler {
     /// Request-only native preparation is unavailable on this target.
     #[cfg(feature = "experimental-reference-dispatch")]
     #[must_use]
-    pub fn request_rejection_reason(_class: &ClassFile, _method: &Method) -> Option<&'static str> {
+    pub fn request_rejection_reason(
+        _class: &ClassFile<'_>,
+        _method: &Method,
+    ) -> Option<&'static str> {
         Some("unsupported_target")
     }
 
@@ -80,7 +83,7 @@ impl Compiler {
     /// Always returns an error as this is a no-op compiler.
     pub fn compile(
         &self,
-        _class_file: &ClassFile,
+        _class_file: &ClassFile<'_>,
         _method: &Method,
         _symbols: &[(&str, *const u8)],
     ) -> Result<Function> {
@@ -93,7 +96,7 @@ impl Compiler {
     #[cfg(feature = "experimental-reference-dispatch")]
     pub fn compile_requests(
         &self,
-        _class_file: &ClassFile,
+        _class_file: &ClassFile<'_>,
         _method: &Method,
         _symbols: &[(&str, *const u8)],
     ) -> Result<Function> {

@@ -29,7 +29,7 @@ pub struct ConstantPoolResolver<'a> {
 impl<'a> ConstantPoolResolver<'a> {
     /// Creates a new resolver.
     #[must_use]
-    pub fn new(class_file: &'a ClassFile) -> Self {
+    pub fn new(class_file: &'a ClassFile<'_>) -> Self {
         Self { class_file }
     }
 
@@ -553,11 +553,9 @@ pub fn handle_invoke<C: VerificationContext>(
     // Push return type
     if let Some(ret) = return_type {
         let ret_type = VerificationType::from_field_type(&ret);
+        frame.push(ret_type.clone())?;
         if ret_type.is_category2() {
-            frame.push(ret_type.clone())?;
             frame.push(VerificationType::Top)?;
-        } else {
-            frame.push(ret_type.clone())?;
         }
         Ok(Some(ret_type))
     } else {

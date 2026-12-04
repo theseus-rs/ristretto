@@ -222,6 +222,10 @@ pub fn write_report(
     Ok(rows)
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "CLI reports generated benchmark report path"
+)]
 pub fn replay(input: &Path, output: &Path) -> Result<()> {
     let metadata: Value = serde_json::from_slice(&std::fs::read(input.join("metadata.json"))?)?;
     let records = std::fs::read_to_string(input.join("raw.jsonl"))?

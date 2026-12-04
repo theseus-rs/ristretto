@@ -83,7 +83,7 @@ impl ParameterAnnotation {
     /// assert_eq!(element.value, AnnotationElement::Byte { const_value_index: 42 });
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ParameterAnnotation> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let annotations_count = bytes.read_u16()? as usize;
         let mut annotations = Vec::with_capacity(annotations_count.min(bytes.remaining() / 4));
         for _ in 0..annotations_count {
@@ -91,7 +91,7 @@ impl ParameterAnnotation {
             annotations.push(annotation);
         }
 
-        let parameter_annotation = ParameterAnnotation { annotations };
+        let parameter_annotation = Self { annotations };
 
         Ok(parameter_annotation)
     }
@@ -162,7 +162,7 @@ impl fmt::Display for ParameterAnnotation {
     ///     "ParameterAnnotation[annotations=[Annotation { type_index: 3, elements: [AnnotationValuePair { name_index: 1, value: Byte { const_value_index: 42 } }] }]]",
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ParameterAnnotation[annotations={:?}]", self.annotations)
     }
 }
@@ -212,7 +212,7 @@ mod test {
 
         let mut bytes = Vec::new();
         parameter_annotation.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(&expected_bytes);
         assert_eq!(
             parameter_annotation,

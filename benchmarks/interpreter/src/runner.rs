@@ -4,6 +4,11 @@
     clippy::cast_sign_loss,
     reason = "Calibration converts bounded positive batch counts and elapsed times"
 )]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI reports benchmark progress and failures"
+)]
 
 use crate::process::{self, Environment};
 use crate::report::{empty_directory, write_json, write_report};

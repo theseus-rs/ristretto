@@ -35,11 +35,11 @@ impl ByteSource {
             // 2. The contents of the file are not modified through the memory map.
             #[expect(unsafe_code)]
             if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                return Ok(ByteSource::MemoryMap(mmap));
+                return Ok(Self::MemoryMap(mmap));
             }
         }
 
-        Ok(ByteSource::File(Mutex::new(file)))
+        Ok(Self::File(Mutex::new(file)))
     }
 
     /// Reads a range of bytes from the underlying byte source.
@@ -58,11 +58,11 @@ impl ByteSource {
 
     fn get_bytes_range(&'_ self, start: usize, end: usize) -> Result<Cow<'_, [u8]>> {
         match self {
-            ByteSource::Bytes(bytes) => {
+            Self::Bytes(bytes) => {
                 let bytes = bytes.get(start..end).ok_or(InvalidIndex(start))?;
                 Ok(Cow::Borrowed(bytes))
             }
-            ByteSource::File(file) => {
+            Self::File(file) => {
                 let file = &mut lock_file(file)?;
                 file.seek(SeekFrom::Start(start as u64))?;
                 let mut buffer = vec![0u8; end - start];
@@ -70,7 +70,7 @@ impl ByteSource {
                 Ok(Cow::Owned(buffer))
             }
             #[cfg(not(target_family = "wasm"))]
-            ByteSource::MemoryMap(mmap) => {
+            Self::MemoryMap(mmap) => {
                 let bytes = mmap.get(start..end).ok_or(InvalidIndex(start))?;
                 Ok(Cow::Borrowed(bytes))
             }
@@ -85,7 +85,7 @@ impl ByteSource {
     /// Returns an error if the read operation fails or if no null byte is found.
     pub(crate) fn get_bytes_to_null(&'_ self, start_index: usize) -> Result<Cow<'_, [u8]>> {
         match self {
-            ByteSource::Bytes(bytes) => {
+            Self::Bytes(bytes) => {
                 let bytes_slice = bytes.get(start_index..).ok_or(InvalidIndex(start_index))?;
                 let length = memchr::memchr(0, bytes_slice).ok_or(InvalidIndex(start_index))?;
                 let end_index = start_index + length;
@@ -94,7 +94,7 @@ impl ByteSource {
                     .ok_or(InvalidIndex(start_index))?;
                 Ok(Cow::Borrowed(bytes))
             }
-            ByteSource::File(file) => {
+            Self::File(file) => {
                 let file = &mut lock_file(file)?;
                 file.seek(SeekFrom::Start(start_index as u64))?;
                 let mut buffer = Vec::new();
@@ -123,7 +123,7 @@ impl ByteSource {
                 Err(InvalidIndex(start_index))
             }
             #[cfg(not(target_family = "wasm"))]
-            ByteSource::MemoryMap(mmap) => {
+            Self::MemoryMap(mmap) => {
                 let bytes_slice = mmap.get(start_index..).ok_or(InvalidIndex(start_index))?;
                 let length = memchr::memchr(0, bytes_slice).ok_or(InvalidIndex(start_index))?;
                 let end_index = start_index + length;
@@ -138,8 +138,8 @@ impl ByteSource {
     /// Returns the length of the underlying byte source.
     pub(crate) fn len(&self) -> Result<usize> {
         let length = match self {
-            ByteSource::Bytes(bytes) => bytes.len(),
-            ByteSource::File(file) => {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::File(file) => {
                 let file = &mut lock_file(file)?;
                 #[cfg(target_pointer_width = "64")]
                 {
@@ -151,7 +151,7 @@ impl ByteSource {
                 }
             }
             #[cfg(not(target_family = "wasm"))]
-            ByteSource::MemoryMap(mmap) => mmap.len(),
+            Self::MemoryMap(mmap) => mmap.len(),
         };
         Ok(length)
     }

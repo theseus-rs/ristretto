@@ -212,7 +212,7 @@ pub fn define_module_0_0<T: Thread + 'static>(
 
         let packages = extract_packages(&packages_value)?;
 
-        let mut defined_module = DefinedModule::new(name.clone(), is_open);
+        let mut defined_module = DefinedModule::new(name, is_open);
         defined_module.version = version;
         defined_module.location = location;
         defined_module.packages = packages;
@@ -265,7 +265,7 @@ pub fn define_module_0_1<T: Thread + 'static>(
 
         let packages = extract_packages(&packages_value)?;
 
-        let mut defined_module = DefinedModule::new(name.clone(), is_open);
+        let mut defined_module = DefinedModule::new(name, is_open);
         defined_module.version = version;
         defined_module.location = location;
         defined_module.packages = packages;

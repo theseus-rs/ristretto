@@ -640,7 +640,7 @@ pub async fn start_0<T: Thread + 'static>(
             // before notifying to prevent a race where the join() caller checks isAlive() (true),
             // then the thread dies and notifies before wait() is called, causing a lost
             // notification.
-            if let Value::Object(Some(ref reference)) = thread_object {
+            if let Value::Object(Some(reference)) = &thread_object {
                 let monitor_id = crate::get_monitor_id(reference);
                 if let Some(id) = monitor_id
                     && let Some(spawn_vm) = spawn_vm.upgrade()
@@ -695,7 +695,7 @@ pub async fn start_0<T: Thread + 'static>(
                     error!("Failed to set eetop to 0: {error}");
                 }
                 if let Some(spawn_vm) = spawn_vm.upgrade() {
-                    if let Value::Object(Some(ref reference)) = thread_object {
+                    if let Value::Object(Some(reference)) = &thread_object {
                         let monitor_id = crate::get_monitor_id(reference);
                         if let Some(id) = monitor_id {
                             let monitor = spawn_vm.monitor_registry().monitor(id);

@@ -35,7 +35,7 @@ fn microsoft_unix_socket() -> std::io::Result<Socket> {
     // ensure that initialization has happened before enumerating providers.
     drop(Socket::new(Domain::IPV4, Type::STREAM, None)?);
 
-    let mut buffer_length = 0_u32;
+    let mut buffer_length = 0u32;
     #[expect(unsafe_code)]
     // SAFETY: Null buffers are accepted to query the required byte length.
     let initial_result = unsafe {
@@ -192,6 +192,8 @@ fn unix_address(path: &Path) -> std::io::Result<SockAddr> {
     // offset of sun_path plus the path bytes, without a trailing NUL. The
     // Microsoft AF_UNIX provider rejects the extra byte used by socket2's
     // generic Windows constructor with WSAEINVAL on the hosted runners.
+    // SAFETY: `storage` is aligned and large enough for `SOCKADDR_UN`, and is fully initialized
+    // before writing `*length = address_length`.
     let ((), address) = unsafe {
         SockAddr::try_init(|storage: *mut SockAddrStorage, length| {
             let address = storage.cast::<SOCKADDR_UN>();
@@ -296,15 +298,13 @@ pub async fn accept_0<T: Thread + 'static>(
             .map_err(|error| socket_error("accept clone", &error))?;
         (socket, handle.non_blocking)
     };
-    let accepted = if non_blocking {
-        socket.accept()
-    } else {
+    if !non_blocking {
         let status = super::socketdispatcher::wait_raw_socket(&thread, fd, false).await?;
         if status < 0 {
             return Ok(Some(Value::Int(i32::try_from(status)?)));
         }
-        socket.accept()
-    };
+    }
+    let accepted = socket.accept();
     let (accepted, peer) = match accepted {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

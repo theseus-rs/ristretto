@@ -72,7 +72,7 @@ pub async fn expand_stack_frame_info<T: Thread + 'static>(
     let declaring_class = thread.class(&class_name).await?;
 
     // Find the method by name (and descriptor if available) to resolve the descriptor
-    let method = if let Some(ref desc) = descriptor_str {
+    let method = if let Some(desc) = &descriptor_str {
         declaring_class.method(&method_name_str, desc)
     } else {
         declaring_class

@@ -91,14 +91,14 @@ impl LocalVariableTypeTable {
     /// assert_eq!(lvt_entry.index, 1);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<LocalVariableTypeTable> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let start_pc = bytes.read_u16()?;
         let length = bytes.read_u16()?;
         let name_index = bytes.read_u16()?;
         let signature_index = bytes.read_u16()?;
         let index = bytes.read_u16()?;
 
-        let inner_class = LocalVariableTypeTable {
+        let inner_class = Self {
             start_pc,
             length,
             name_index,
@@ -173,7 +173,7 @@ impl fmt::Display for LocalVariableTypeTable {
     ///     "start_pc: 10, length: 25, name_index: 42, signature_index: 43, index: 3"
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "start_pc: {}, length: {}, name_index: {}, signature_index: {}, index: {}",
@@ -212,8 +212,8 @@ mod test {
         };
         let expected_value = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5];
         let mut bytes = Vec::new();
-        local_variable_type_table.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        local_variable_type_table.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(

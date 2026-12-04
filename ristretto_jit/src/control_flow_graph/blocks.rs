@@ -15,8 +15,8 @@ use ristretto_classfile::attributes::{ExceptionTableEntry, Instruction};
 ///
 /// Returns the entry block, byte-offset block map and reference block parameters.
 pub(crate) fn get_blocks(
-    function_builder: &mut FunctionBuilder,
-    constant_pool: &ConstantPool,
+    function_builder: &mut FunctionBuilder<'_>,
+    constant_pool: &ConstantPool<'_>,
     instructions: &[Instruction],
     exception_table: &[ExceptionTableEntry],
 ) -> Result<(Block, AHashMap<usize, Block>, Vec<Value>)> {
@@ -49,7 +49,7 @@ pub(crate) fn get_blocks(
 /// Retain states only at block boundaries. A long straight-line sequence must
 /// not copy and retain its entire operand stack at every instruction.
 fn analyze_stacks(
-    constant_pool: &ConstantPool,
+    constant_pool: &ConstantPool<'_>,
     instructions: &[Instruction],
     exception_table: &[ExceptionTableEntry],
 ) -> Result<AHashMap<usize, TypeStack>> {
@@ -183,7 +183,7 @@ fn enqueue_stack(
 /// parameters are added to match the stack state, enabling proper SSA form across control flow
 /// edges.
 pub(crate) fn create_block_with_parameters(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack_states: &AHashMap<usize, TypeStack>,
     address: usize,
     blocks: &mut AHashMap<usize, Block>,
@@ -210,7 +210,7 @@ pub(crate) fn create_block_with_parameters(
 /// list. These parameters represent the values that will be on the operand stack when control
 /// reaches this block.
 pub(crate) fn append_block_params(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     block: Block,
     types: &[Type],
 ) {

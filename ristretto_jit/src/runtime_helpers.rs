@@ -122,7 +122,7 @@ impl RuntimeHelpers {
     #[expect(clippy::too_many_lines)]
     pub fn declare(
         jit_module: &mut JITModule,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
     ) -> Result<Self> {
         let ptr_type = jit_module.target_config().pointer_type();
 

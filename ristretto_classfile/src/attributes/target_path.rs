@@ -69,11 +69,11 @@ impl TargetPath {
     /// assert_eq!(target_path.type_argument_index, 0);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<TargetPath> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let type_path_kind = bytes.read_u8()?;
         let type_argument_index = bytes.read_u8()?;
 
-        let target_path = TargetPath {
+        let target_path = Self {
             type_path_kind,
             type_argument_index,
         };
@@ -130,7 +130,7 @@ impl fmt::Display for TargetPath {
     /// let output = target_path.to_string();
     /// assert_eq!(output, "TargetPath[type_path_kind=3, type_argument_index=1]");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "TargetPath[type_path_kind={}, type_argument_index={}]",
@@ -157,8 +157,8 @@ mod test {
         );
 
         let mut bytes = Vec::new();
-        target_path.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        target_path.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(target_path, TargetPath::from_bytes(&mut bytes)?);

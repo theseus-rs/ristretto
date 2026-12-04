@@ -283,7 +283,7 @@ mod tests {
         // A failed allocation must leave the VM usable.
         stack.push_int(1)?;
         newarray(&frame, stack, &ArrayType::Long).await?;
-        assert_eq!(&[0_i64], &*stack.pop()?.as_long_vec_ref()?);
+        assert_eq!(&[0i64], &*stack.pop()?.as_long_vec_ref()?);
         Ok(())
     }
 
@@ -417,7 +417,7 @@ mod tests {
             assert!(values.iter().all(|v| matches!(v, Value::Object(None))));
         }
         let gc = vm.garbage_collector();
-        let child = Value::new_object(gc, Reference::from(vec![73_i8]));
+        let child = Value::new_object(gc, Reference::from(vec![73i8]));
         let Value::Object(Some(handle)) = &child else {
             return Err(InternalError("missing allocated child".to_owned()));
         };

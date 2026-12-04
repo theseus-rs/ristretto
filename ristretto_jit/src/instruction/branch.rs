@@ -16,7 +16,7 @@ const WIDE_BRANCH_BYTES: usize = size_of::<u8>() + size_of::<i32>();
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn ifeq(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -52,7 +52,7 @@ pub(crate) fn ifeq(
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn ifne(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -88,7 +88,7 @@ pub(crate) fn ifne(
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn iflt(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -126,7 +126,7 @@ pub(crate) fn iflt(
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn ifge(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -165,7 +165,7 @@ pub(crate) fn ifge(
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn ifgt(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -203,7 +203,7 @@ pub(crate) fn ifgt(
 ///
 /// - [JVMS §6.5.if_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_cond)
 pub(crate) fn ifle(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -241,7 +241,7 @@ pub(crate) fn ifle(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmpeq(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -277,7 +277,7 @@ pub(crate) fn if_icmpeq(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmpne(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -313,7 +313,7 @@ pub(crate) fn if_icmpne(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmplt(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -351,7 +351,7 @@ pub(crate) fn if_icmplt(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmpge(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -390,7 +390,7 @@ pub(crate) fn if_icmpge(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmpgt(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -428,7 +428,7 @@ pub(crate) fn if_icmpgt(
 ///
 /// - [JVMS §6.5.if_icmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_icmp_cond)
 pub(crate) fn if_icmple(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -466,7 +466,7 @@ pub(crate) fn if_icmple(
 ///
 /// - [JVMS §6.5.if_acmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_acmp_cond)
 pub(crate) fn if_acmpeq(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -502,7 +502,7 @@ pub(crate) fn if_acmpeq(
 ///
 /// - [JVMS §6.5.if_acmp_cond](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.if_acmp_cond)
 pub(crate) fn if_acmpne(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -538,7 +538,7 @@ pub(crate) fn if_acmpne(
 ///
 /// - [JVMS §6.5.ifnull](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ifnull)
 pub(crate) fn ifnull(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -574,7 +574,7 @@ pub(crate) fn ifnull(
 ///
 /// - [JVMS §6.5.ifnonnull](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ifnonnull)
 pub(crate) fn ifnonnull(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -610,7 +610,7 @@ pub(crate) fn ifnonnull(
 ///
 /// - [JVMS §6.5.goto](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.goto)
 pub(crate) fn goto(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -625,7 +625,7 @@ pub(crate) fn goto(
 /// - [JVMS §6.5.goto_w](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.goto_w)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn goto_w(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -645,7 +645,7 @@ pub(crate) fn goto_w(
 ///
 /// - [JVMS §6.5.jsr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.jsr)
 pub(crate) fn jsr(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -666,7 +666,7 @@ pub(crate) fn jsr(
 /// - [JVMS §6.5.jsr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.jsr)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn jsr_w(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -683,7 +683,7 @@ pub(crate) fn jsr_w(
 }
 
 fn jsr_at(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -711,10 +711,10 @@ fn jsr_at(
 ///
 /// - [JVMS §6.5.ret](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ret)
 pub(crate) fn ret(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     locals: &LocalVariables,
-    stack: &mut OperandStack,
+    stack: &OperandStack,
     index: u8,
 ) -> Result<()> {
     let index = u16::from(index);
@@ -726,10 +726,10 @@ pub(crate) fn ret(
 /// - [JVMS §6.5.ret](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ret)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn ret_w(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     locals: &LocalVariables,
-    stack: &mut OperandStack,
+    stack: &OperandStack,
     index: u16,
 ) -> Result<()> {
     let index = usize::from(index);
@@ -779,7 +779,7 @@ pub(crate) fn ret_w(
 ///
 /// - [JVMS §6.5.tableswitch](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.tableswitch)
 pub(crate) fn tableswitch(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -808,7 +808,7 @@ pub(crate) fn tableswitch(
 ///
 /// - [JVMS §6.5.lookupswitch](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lookupswitch)
 pub(crate) fn lookupswitch(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -831,7 +831,7 @@ pub(crate) fn lookupswitch(
 /// distinct destination to preserve all operands below the consumed key. Those
 /// SSA values dominate the forwarding blocks; no new reference kinds are needed.
 fn emit_switch(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     stack: &mut OperandStack,
     program_counter: usize,
@@ -873,8 +873,8 @@ fn emit_switch(
 ///
 /// - [JVMS §6.5.return](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.return)
 pub(crate) fn r#return(
-    function_builder: &mut FunctionBuilder,
-    stack: &mut OperandStack,
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &OperandStack,
     _return_pointer: Value,
 ) {
     // The caller initializes the result to JitValue::new() for a void return.

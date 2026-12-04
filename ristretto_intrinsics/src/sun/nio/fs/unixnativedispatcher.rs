@@ -156,6 +156,11 @@ fn platform_signed_to_i64<T: Into<i64>>(value: T) -> i64 {
     value.into()
 }
 
+#[cfg(target_family = "unix")]
+fn platform_time_component<T: TryFrom<i64> + Default>(value: i64) -> T {
+    T::try_from(value).unwrap_or_default()
+}
+
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 fn wrapping_i32_from_unsigned<T: Into<u64>>(value: T) -> i32 {
     truncating_i32_from_u64(value.into())
@@ -207,8 +212,11 @@ fn linux_statx_supported() -> bool {
 
     *SUPPORTED.get_or_init(|| {
         #[expect(unsafe_code)]
+        // SAFETY: `libc::statx` is a plain C struct where an all-zero representation is valid.
         let mut attributes: libc::statx = unsafe { std::mem::zeroed() };
         #[expect(unsafe_code)]
+        // SAFETY: `SYS_statx` is invoked with `AT_FDCWD`, a static NUL-terminated path, valid
+        // flags/mask, and a writable `libc::statx` pointer.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_statx,
@@ -239,8 +247,10 @@ fn set_linux_birthtime_fields(
         return set_birthtime_fields(object, 0, 0, false);
     }
     #[expect(unsafe_code)]
+    // SAFETY: `libc::statx` is a plain C struct where an all-zero representation is valid.
     let mut attributes: libc::statx = unsafe { std::mem::zeroed() };
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a valid NUL-terminated CStr and `attributes` is a writable `libc::statx`.
     let result = unsafe {
         libc::syscall(
             libc::SYS_statx,
@@ -364,10 +374,12 @@ fn lookup_group_by_gid(gid: libc::gid_t) -> std::result::Result<Option<Vec<u8>>,
     let mut size = 1024usize;
     loop {
         #[expect(unsafe_code)]
+        // SAFETY: `libc::group` is a plain C struct where an all-zero representation is valid.
         let mut group: libc::group = unsafe { std::mem::zeroed() };
         let mut result = std::ptr::null_mut();
         let mut buffer = vec![0u8; size];
         #[expect(unsafe_code)]
+        // SAFETY: `group`, `buffer` (with its length), and `result` are valid writable pointers.
         let status = unsafe {
             libc::getgrgid_r(
                 gid,
@@ -388,11 +400,12 @@ fn lookup_group_by_gid(gid: libc::gid_t) -> std::result::Result<Option<Vec<u8>>,
             return Ok(None);
         }
         #[expect(unsafe_code)]
-        return Ok(Some(
-            unsafe { std::ffi::CStr::from_ptr(group.gr_name) }
-                .to_bytes()
-                .to_vec(),
-        ));
+        // SAFETY: `getgrgid_r` succeeded with non-null `result`, so `group.gr_name` is a valid
+        // NUL-terminated C string backed by `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr(group.gr_name) }
+            .to_bytes()
+            .to_vec();
+        return Ok(Some(name));
     }
 }
 
@@ -401,10 +414,12 @@ fn lookup_group_by_name(name: &CString) -> std::result::Result<Option<libc::gid_
     let mut size = 1024usize;
     loop {
         #[expect(unsafe_code)]
+        // SAFETY: `libc::group` is a plain C struct where an all-zero representation is valid.
         let mut group: libc::group = unsafe { std::mem::zeroed() };
         let mut result = std::ptr::null_mut();
         let mut buffer = vec![0u8; size];
         #[expect(unsafe_code)]
+        // SAFETY: `name` is a valid CString and `group`, `buffer`, and `result` are valid outputs.
         let status = unsafe {
             libc::getgrnam_r(
                 name.as_ptr(),
@@ -430,10 +445,12 @@ fn lookup_user_by_uid(uid: libc::uid_t) -> std::result::Result<Option<Vec<u8>>, 
     let mut size = 1024usize;
     loop {
         #[expect(unsafe_code)]
+        // SAFETY: `libc::passwd` is a plain C struct where an all-zero representation is valid.
         let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result = std::ptr::null_mut();
         let mut buffer = vec![0u8; size];
         #[expect(unsafe_code)]
+        // SAFETY: `passwd`, `buffer` (with its length), and `result` are valid writable pointers.
         let status = unsafe {
             libc::getpwuid_r(
                 uid,
@@ -454,11 +471,12 @@ fn lookup_user_by_uid(uid: libc::uid_t) -> std::result::Result<Option<Vec<u8>>, 
             return Ok(None);
         }
         #[expect(unsafe_code)]
-        return Ok(Some(
-            unsafe { std::ffi::CStr::from_ptr(passwd.pw_name) }
-                .to_bytes()
-                .to_vec(),
-        ));
+        // SAFETY: `getpwuid_r` succeeded with non-null `result`, so `passwd.pw_name` is a valid
+        // NUL-terminated C string backed by `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr(passwd.pw_name) }
+            .to_bytes()
+            .to_vec();
+        return Ok(Some(name));
     }
 }
 
@@ -467,10 +485,12 @@ fn lookup_user_by_name(name: &CString) -> std::result::Result<Option<libc::uid_t
     let mut size = 1024usize;
     loop {
         #[expect(unsafe_code)]
+        // SAFETY: `libc::passwd` is a plain C struct where an all-zero representation is valid.
         let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result = std::ptr::null_mut();
         let mut buffer = vec![0u8; size];
         #[expect(unsafe_code)]
+        // SAFETY: `name` is a valid CString and `passwd`, `buffer`, and `result` are valid outputs.
         let status = unsafe {
             libc::getpwnam_r(
                 name.as_ptr(),
@@ -500,6 +520,7 @@ fn last_errno() -> i32 {
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code)]
 fn clear_errno() {
+    // SAFETY: `__errno_location` returns a valid pointer to the current thread's `errno`.
     unsafe {
         *libc::__errno_location() = 0;
     }
@@ -508,6 +529,7 @@ fn clear_errno() {
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code)]
 fn clear_errno() {
+    // SAFETY: `__error` returns a valid pointer to the current thread's `errno`.
     unsafe {
         *libc::__error() = 0;
     }
@@ -563,6 +585,7 @@ pub async fn access_0_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result = unsafe { libc::access(c_path.as_ptr(), amode) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -596,6 +619,7 @@ pub fn access_0_1<T: Thread + 'static>(
     let path_bytes = read_native_path(&*vm, path_address)?;
     let path = to_cstring(&path_bytes)?;
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a valid NUL-terminated CString.
     let result = unsafe { libc::access(path.as_ptr(), mode) };
     let errno = if result == 0 { 0 } else { last_errno() };
     Ok(Some(Value::Int(errno)))
@@ -679,6 +703,7 @@ pub async fn chmod_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         #[expect(clippy::cast_sign_loss, unsafe_code)]
         #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_truncation))]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result = unsafe { libc::chmod(c_path.as_ptr(), mode as libc::mode_t) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -711,6 +736,7 @@ pub async fn chown_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result =
             unsafe { libc::chown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
         if result < 0 {
@@ -768,6 +794,7 @@ pub async fn closedir<T: Thread + 'static>(
             return Err(throw_unix_exception(&thread, libc::EBADF).await);
         };
         #[expect(unsafe_code)]
+        // SAFETY: `pointer` was removed from `native_resources`, transferring ownership to close it.
         let result = unsafe { libc::closedir(pointer as *mut libc::DIR) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -845,6 +872,7 @@ pub async fn fclose_1<T: Thread + 'static>(
             return Err(throw_unix_exception(&thread, libc::EBADF).await);
         };
         #[expect(unsafe_code)]
+        // SAFETY: `pointer` was removed from `native_resources`, transferring ownership to close it.
         let result = unsafe { libc::fclose(pointer as *mut libc::FILE) };
         if result != 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -885,6 +913,7 @@ pub async fn fchmod_0<T: Thread + 'static>(
     {
         #[expect(clippy::cast_sign_loss, unsafe_code)]
         #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_truncation))]
+        // SAFETY: `fchmod` takes only scalar arguments and returns `-1` with errno on invalid fds.
         let result = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -920,6 +949,7 @@ pub async fn fchmodat_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         #[expect(clippy::cast_sign_loss, unsafe_code)]
         #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_truncation))]
+        // SAFETY: `c_path` is a valid NUL-terminated CString; invalid `dirfd` fails with errno.
         let result = unsafe { libc::fchmodat(dirfd, c_path.as_ptr(), mode as libc::mode_t, flags) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -982,6 +1012,7 @@ pub async fn fchown_0<T: Thread + 'static>(
     #[cfg(target_family = "unix")]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `fchown` takes only scalar arguments and returns `-1` with errno on invalid fds.
         let result = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1009,12 +1040,18 @@ pub async fn fdopendir<T: Thread + 'static>(
     {
         let vm = thread.vm()?;
         #[expect(unsafe_code)]
+        // SAFETY: `fdopendir` takes a scalar fd and returns null with errno if invalid; on success
+        // ownership transfers to the returned `DIR*` stored in `native_resources`.
         let dir_pointer = unsafe { libc::fdopendir(fd) };
         if dir_pointer.is_null() {
             return Err(throw_unix_exception(&thread, last_errno()).await);
         }
         let dir_pointer = dir_pointer as usize;
         if let Some(handle) = vm.file_handles().remove(&i64::from(fd)).await {
+            #[expect(
+                clippy::mem_forget,
+                reason = "fdopendir takes ownership of the underlying file descriptor"
+            )]
             std::mem::forget(handle);
         }
         let handle = native_resources::insert_directory(&*vm, dir_pointer as *mut libc::DIR)?;
@@ -1058,7 +1095,7 @@ pub async fn fgetxattr_0<T: Thread + 'static>(
     {
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     }
-    let mut value = vec![0_u8; value_len];
+    let mut value = vec![0u8; value_len];
     let value_pointer = if value_len == 0 {
         std::ptr::null_mut()
     } else {
@@ -1069,6 +1106,8 @@ pub async fn fgetxattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid CString and `value_pointer` is null or points to `value_len`
+        // writable bytes.
         let result =
             unsafe { libc::fgetxattr(fd, c_name.as_ptr(), value_pointer, value_len, 0, 0) };
         if result < 0 {
@@ -1092,6 +1131,8 @@ pub async fn fgetxattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid CString and `value_pointer` is null or points to `value_len`
+        // writable bytes.
         let result = unsafe { libc::fgetxattr(fd, c_name.as_ptr(), value_pointer, value_len) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1153,7 +1194,7 @@ pub async fn flistxattr<T: Thread + 'static>(
     {
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     }
-    let mut list = vec![0_u8; size];
+    let mut list = vec![0u8; size];
     let list_pointer = if size == 0 {
         std::ptr::null_mut()
     } else {
@@ -1163,6 +1204,7 @@ pub async fn flistxattr<T: Thread + 'static>(
     #[cfg(target_os = "macos")]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `list_pointer` is null when `size == 0` or points to `size` writable bytes.
         let result = unsafe { libc::flistxattr(fd, list_pointer, size, 0) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1184,6 +1226,7 @@ pub async fn flistxattr<T: Thread + 'static>(
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `list_pointer` is null when `size == 0` or points to `size` writable bytes.
         let result = unsafe { libc::flistxattr(fd, list_pointer, size) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1241,6 +1284,7 @@ pub async fn fopen_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         let c_mode = to_cstring(&mode_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` and `c_mode` are valid NUL-terminated CStrings.
         let fp = unsafe { libc::fopen(c_path.as_ptr(), c_mode.as_ptr()) };
         if fp.is_null() {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1271,6 +1315,7 @@ pub async fn fpathconf<T: Thread + 'static>(
     {
         clear_errno();
         #[expect(unsafe_code)]
+        // SAFETY: `fpathconf` takes only scalar arguments and reports errors via `-1` and errno.
         let result = unsafe { libc::fpathconf(fd, name) };
         if result == -1 {
             let errno = last_errno();
@@ -1308,6 +1353,7 @@ pub async fn fremovexattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid NUL-terminated CString.
         let result = unsafe { libc::fremovexattr(fd, c_name.as_ptr(), 0) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1318,6 +1364,7 @@ pub async fn fremovexattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid NUL-terminated CString.
         let result = unsafe { libc::fremovexattr(fd, c_name.as_ptr()) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1378,6 +1425,8 @@ pub async fn fsetxattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid CString and `value_pointer` is null or points to `value_len`
+        // readable bytes.
         let result =
             unsafe { libc::fsetxattr(fd, c_name.as_ptr(), value_pointer, value_len, 0, 0) };
         if result < 0 {
@@ -1389,6 +1438,8 @@ pub async fn fsetxattr_0<T: Thread + 'static>(
     {
         let c_name = to_cstring(&name_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_name` is a valid CString and `value_pointer` is null or points to `value_len`
+        // readable bytes.
         let result = unsafe { libc::fsetxattr(fd, c_name.as_ptr(), value_pointer, value_len, 0) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1506,8 +1557,10 @@ pub async fn fstatat_0<T: Thread + 'static>(
 
     let path = to_cstring(&path_str)?;
     #[expect(unsafe_code)]
+    // SAFETY: `libc::stat` is a plain C struct where an all-zero representation is valid.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a valid NUL-terminated CString and `stat` is a writable `libc::stat`.
     let result = unsafe { libc::fstatat(dfd, path.as_ptr(), &raw mut stat, flag) };
     if result < 0 {
         return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1554,15 +1607,16 @@ pub async fn futimens_0<T: Thread + 'static>(
     {
         let times = [
             libc::timespec {
-                tv_sec: (access_time / 1_000_000_000) as _,
-                tv_nsec: (access_time % 1_000_000_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000_000),
+                tv_nsec: platform_time_component(access_time % 1_000_000_000),
             },
             libc::timespec {
-                tv_sec: (modification_time / 1_000_000_000) as _,
-                tv_nsec: (modification_time % 1_000_000_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000_000),
+                tv_nsec: platform_time_component(modification_time % 1_000_000_000),
             },
         ];
         #[expect(unsafe_code)]
+        // SAFETY: `times` is a valid 2-element `libc::timespec` array as required by `futimens`.
         let result = unsafe { libc::futimens(fd, times.as_ptr()) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1605,30 +1659,32 @@ pub async fn futimes_0<T: Thread + 'static>(
         #[cfg(not(any(target_os = "android", target_os = "illumos", target_os = "solaris")))]
         let times = [
             libc::timeval {
-                tv_sec: (access_time / 1_000_000) as _,
-                tv_usec: (access_time % 1_000_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000),
+                tv_usec: platform_time_component(access_time % 1_000_000),
             },
             libc::timeval {
-                tv_sec: (modification_time / 1_000_000) as _,
-                tv_usec: (modification_time % 1_000_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000),
+                tv_usec: platform_time_component(modification_time % 1_000_000),
             },
         ];
         #[cfg(any(target_os = "android", target_os = "illumos", target_os = "solaris"))]
         let times = [
             libc::timespec {
-                tv_sec: (access_time / 1_000_000) as _,
-                tv_nsec: ((access_time % 1_000_000) * 1_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000),
+                tv_nsec: platform_time_component((access_time % 1_000_000) * 1_000),
             },
             libc::timespec {
-                tv_sec: (modification_time / 1_000_000) as _,
-                tv_nsec: ((modification_time % 1_000_000) * 1_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000),
+                tv_nsec: platform_time_component((modification_time % 1_000_000) * 1_000),
             },
         ];
         #[expect(unsafe_code)]
         #[cfg(not(any(target_os = "android", target_os = "illumos", target_os = "solaris")))]
+        // SAFETY: `times` is a valid 2-element `libc::timeval` array as required by `futimes`.
         let result = unsafe { libc::futimes(fd, times.as_ptr()) };
         #[expect(unsafe_code)]
         #[cfg(any(target_os = "android", target_os = "illumos", target_os = "solaris"))]
+        // SAFETY: `times` is a valid 2-element `libc::timespec` array as required by `futimens`.
         let result = unsafe { libc::futimens(fd, times.as_ptr()) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -1748,14 +1804,18 @@ pub async fn getlinelen<T: Thread + 'static>(
     {
         let vm = thread.vm()?;
         #[expect(unsafe_code)]
-        let outcome = native_resources::with_file(&*vm, fp, |pointer| unsafe {
-            let mut line_buffer = std::ptr::null_mut::<libc::c_char>();
-            let mut capacity = 0_usize;
-            let result = libc::getline(&raw mut line_buffer, &raw mut capacity, pointer);
-            let error = last_errno();
-            let eof = libc::feof(pointer) != 0;
-            libc::free(line_buffer.cast::<libc::c_void>());
-            (result, error, eof)
+        let outcome = native_resources::with_file(&*vm, fp, |pointer| {
+            // SAFETY: `pointer` is an active `FILE*` managed by `native_resources`; `getline`
+            // allocates `line_buffer` (or leaves it null), which is freed via `libc::free`.
+            unsafe {
+                let mut line_buffer = std::ptr::null_mut::<libc::c_char>();
+                let mut capacity = 0usize;
+                let result = libc::getline(&raw mut line_buffer, &raw mut capacity, pointer);
+                let error = last_errno();
+                let eof = libc::feof(pointer) != 0;
+                libc::free(line_buffer.cast::<libc::c_void>());
+                (result, error, eof)
+            }
         })?;
         let Some((result, error, eof)) = outcome else {
             return Err(throw_unix_exception(&thread, libc::EBADF).await);
@@ -1918,6 +1978,7 @@ pub async fn lchown_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result =
             unsafe { libc::lchown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
         if result < 0 {
@@ -2038,30 +2099,32 @@ pub async fn lutimes_0<T: Thread + 'static>(
         #[cfg(not(any(target_os = "android", target_os = "illumos", target_os = "solaris")))]
         let times = [
             libc::timeval {
-                tv_sec: (access_time / 1_000_000) as _,
-                tv_usec: (access_time % 1_000_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000),
+                tv_usec: platform_time_component(access_time % 1_000_000),
             },
             libc::timeval {
-                tv_sec: (modification_time / 1_000_000) as _,
-                tv_usec: (modification_time % 1_000_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000),
+                tv_usec: platform_time_component(modification_time % 1_000_000),
             },
         ];
         #[cfg(any(target_os = "android", target_os = "illumos", target_os = "solaris"))]
         let times = [
             libc::timespec {
-                tv_sec: (access_time / 1_000_000) as _,
-                tv_nsec: ((access_time % 1_000_000) * 1_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000),
+                tv_nsec: platform_time_component((access_time % 1_000_000) * 1_000),
             },
             libc::timespec {
-                tv_sec: (modification_time / 1_000_000) as _,
-                tv_nsec: ((modification_time % 1_000_000) * 1_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000),
+                tv_nsec: platform_time_component((modification_time % 1_000_000) * 1_000),
             },
         ];
         #[expect(unsafe_code)]
         #[cfg(not(any(target_os = "android", target_os = "illumos", target_os = "solaris")))]
+        // SAFETY: `c_path` is a valid CString and `times` is a valid 2-element `timeval` array.
         let result = unsafe { libc::lutimes(c_path.as_ptr(), times.as_ptr()) };
         #[expect(unsafe_code)]
         #[cfg(any(target_os = "android", target_os = "illumos", target_os = "solaris"))]
+        // SAFETY: `c_path` is a valid CString and `times` is a valid 2-element `timespec` array.
         let result = unsafe {
             libc::utimensat(
                 libc::AT_FDCWD,
@@ -2100,6 +2163,7 @@ pub async fn mkdir_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         #[expect(clippy::cast_sign_loss, unsafe_code)]
         #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_truncation))]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result = unsafe { libc::mkdir(c_path.as_ptr(), mode as libc::mode_t) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2109,6 +2173,10 @@ pub async fn mkdir_0<T: Thread + 'static>(
     #[cfg(not(target_family = "unix"))]
     {
         let _ = mode;
+        #[expect(
+            clippy::create_dir,
+            reason = "POSIX mkdir must fail if parent directories are missing or the directory exists"
+        )]
         if let Err(error) = std::fs::create_dir(path_from_bytes(&path_str)) {
             return Err(throw_unix_exception(&thread, wasm_linux_errno(&error)).await);
         }
@@ -2135,6 +2203,7 @@ pub async fn mknod_0<T: Thread + 'static>(
         #[expect(clippy::cast_sign_loss)]
         #[cfg_attr(target_os = "macos", expect(clippy::cast_possible_truncation))]
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result =
             unsafe { libc::mknod(c_path.as_ptr(), mode as libc::mode_t, dev as libc::dev_t) };
         if result < 0 {
@@ -2165,6 +2234,7 @@ pub async fn open_0<T: Thread + 'static>(
     let path_bytes = read_native_path(&*vm, path_address)?;
     let path = to_cstring(&path_bytes)?;
     #[expect(unsafe_code)]
+    // SAFETY: `path` is a valid NUL-terminated CString and `mode` is passed as `c_uint`.
     let fd = unsafe { libc::open(path.as_ptr(), flags, mode.cast_unsigned()) };
     if fd < 0 {
         return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2215,6 +2285,7 @@ pub async fn openat_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         #[expect(clippy::cast_sign_loss)]
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString and `mode` is passed as `c_uint`.
         let result = unsafe { libc::openat(dfd, c_path.as_ptr(), flags, mode as libc::c_uint) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2250,6 +2321,7 @@ pub async fn opendir_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let dir = unsafe { libc::opendir(c_path.as_ptr()) };
         if dir.is_null() {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2370,6 +2442,7 @@ pub async fn pathconf_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         clear_errno();
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result = unsafe { libc::pathconf(c_path.as_ptr(), name) };
         if result == -1 {
             let errno = last_errno();
@@ -2474,18 +2547,22 @@ pub async fn readdir_0<T: Thread + 'static>(
     {
         let vm = thread.vm()?;
         #[expect(unsafe_code)]
-        let entry = native_resources::with_directory(&*vm, dir, |dir_pointer| unsafe {
-            clear_errno();
-            let entry = libc::readdir(dir_pointer);
-            if entry.is_null() {
-                let error = last_errno();
-                if error == 0 { Ok(None) } else { Err(error) }
-            } else {
-                Ok(Some(
-                    std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
-                        .to_bytes()
-                        .to_vec(),
-                ))
+        let entry = native_resources::with_directory(&*vm, dir, |dir_pointer| {
+            // SAFETY: `dir_pointer` is an active `DIR*` managed by `native_resources`; when
+            // `readdir` returns non-null, `d_name` is a valid NUL-terminated C string.
+            unsafe {
+                clear_errno();
+                let entry = libc::readdir(dir_pointer);
+                if entry.is_null() {
+                    let error = last_errno();
+                    if error == 0 { Ok(None) } else { Err(error) }
+                } else {
+                    Ok(Some(
+                        std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
+                            .to_bytes()
+                            .to_vec(),
+                    ))
+                }
             }
         })?;
         let Some(name_bytes) = entry else {
@@ -2615,6 +2692,7 @@ pub async fn renameat_0<T: Thread + 'static>(
         let c_from = to_cstring(&from_path)?;
         let c_to = to_cstring(&to_path)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_from` and `c_to` are valid NUL-terminated CStrings.
         let result = unsafe { libc::renameat(fromfd, c_from.as_ptr(), tofd, c_to.as_ptr()) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2642,8 +2720,11 @@ pub async fn rewind<T: Thread + 'static>(
     {
         let vm = thread.vm()?;
         #[expect(unsafe_code)]
-        let found = native_resources::with_file(&*vm, stream, |pointer| unsafe {
-            libc::rewind(pointer);
+        let found = native_resources::with_file(&*vm, stream, |pointer| {
+            // SAFETY: `pointer` is an active `FILE*` managed by `native_resources`.
+            unsafe {
+                libc::rewind(pointer);
+            }
         })?;
         if found.is_none() {
             return Err(throw_unix_exception(&thread, libc::EBADF).await);
@@ -2806,8 +2887,10 @@ pub async fn statvfs_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `libc::statvfs` is a plain C struct where an all-zero representation is valid.
         let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid CString and `buf` is a writable `libc::statvfs`.
         let result = unsafe { libc::statvfs(c_path.as_ptr(), std::ptr::from_mut(&mut buf)) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2858,11 +2941,13 @@ pub async fn strerror<T: Thread + 'static>(
     #[cfg(target_family = "unix")]
     let msg_bytes = {
         #[expect(unsafe_code)]
+        // SAFETY: `strerror` takes only an integer error number and returns a C string or null.
         let pointer = unsafe { libc::strerror(errno) };
         if pointer.is_null() {
             Vec::new()
         } else {
             #[expect(unsafe_code)]
+            // SAFETY: `strerror` returned a non-null pointer to a NUL-terminated C string.
             unsafe {
                 std::ffi::CStr::from_ptr(pointer).to_bytes().to_vec()
             }
@@ -2944,6 +3029,7 @@ pub async fn unlinkat_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path_str)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString.
         let result = unsafe { libc::unlinkat(dfd, c_path.as_ptr(), flag) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -2980,15 +3066,16 @@ pub async fn utimes_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         let times = [
             libc::timeval {
-                tv_sec: (access_time / 1_000_000) as _,
-                tv_usec: (access_time % 1_000_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000),
+                tv_usec: platform_time_component(access_time % 1_000_000),
             },
             libc::timeval {
-                tv_sec: (modification_time / 1_000_000) as _,
-                tv_usec: (modification_time % 1_000_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000),
+                tv_usec: platform_time_component(modification_time % 1_000_000),
             },
         ];
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid CString and `times` is a valid 2-element `timeval` array.
         let result = unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -3024,15 +3111,16 @@ pub async fn utimensat_0<T: Thread + 'static>(
         let c_path = to_cstring(&path_str)?;
         let times = [
             libc::timespec {
-                tv_sec: (access_time / 1_000_000_000) as _,
-                tv_nsec: (access_time % 1_000_000_000) as _,
+                tv_sec: platform_time_component(access_time / 1_000_000_000),
+                tv_nsec: platform_time_component(access_time % 1_000_000_000),
             },
             libc::timespec {
-                tv_sec: (modification_time / 1_000_000_000) as _,
-                tv_nsec: (modification_time % 1_000_000_000) as _,
+                tv_sec: platform_time_component(modification_time / 1_000_000_000),
+                tv_nsec: platform_time_component(modification_time % 1_000_000_000),
             },
         ];
         #[expect(unsafe_code)]
+        // SAFETY: `c_path` is a valid CString and `times` is a valid 2-element `timespec` array.
         let result = unsafe { libc::utimensat(dfd, c_path.as_ptr(), times.as_ptr(), flags) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -3171,7 +3259,7 @@ mod tests {
         parameters.push_int(0o644);
         let result = chmod_0(thread, parameters).await?;
         assert_eq!(result, None);
-        std::fs::remove_file(&temp_file).ok();
+        let _ = std::fs::remove_file(&temp_file);
         Ok(())
     }
 
@@ -3182,8 +3270,10 @@ mod tests {
         let temp_file = std::env::current_dir().unwrap().join("_test_chown_0.tmp");
         std::fs::write(&temp_file, b"test").unwrap();
         #[expect(unsafe_code)]
+        // SAFETY: `getuid` takes no arguments and cannot fail.
         let uid = unsafe { libc::getuid() };
         #[expect(unsafe_code)]
+        // SAFETY: `getgid` takes no arguments and cannot fail.
         let gid = unsafe { libc::getgid() };
         let path_addr = write_cstring_to_native(&*vm, temp_file.to_str().unwrap());
         let mut parameters = Parameters::new(vec![]);
@@ -3195,7 +3285,7 @@ mod tests {
         }
         let result = chown_0(thread, parameters).await?;
         assert_eq!(result, None);
-        std::fs::remove_file(&temp_file).ok();
+        let _ = std::fs::remove_file(&temp_file);
         Ok(())
     }
 
@@ -3389,7 +3479,7 @@ mod tests {
         let result = fclose_1(thread, params).await?;
         assert_eq!(result, None);
 
-        std::fs::remove_file(&temp_file).ok();
+        let _ = std::fs::remove_file(&temp_file);
         Ok(())
     }
 
@@ -3426,6 +3516,7 @@ mod tests {
         let (_vm, thread) = crate::test::java11_thread().await.expect("thread");
         let directory = std::fs::File::open(".")?;
         #[expect(unsafe_code)]
+        // SAFETY: `__errno_location` returns a valid pointer to the current thread's `errno`.
         unsafe {
             *libc::__errno_location() = libc::EIO;
         }
@@ -3624,6 +3715,7 @@ mod tests {
     async fn test_getgrgid() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         #[expect(unsafe_code)]
+        // SAFETY: `getgid` takes no arguments and cannot fail.
         let gid = unsafe { libc::getgid() };
         let mut parameters = Parameters::new(vec![]);
         #[expect(clippy::cast_possible_wrap)]
@@ -3747,8 +3839,8 @@ mod tests {
         assert_eq!(result, None);
         assert!(dst.exists());
 
-        std::fs::remove_file(&src).ok();
-        std::fs::remove_file(&dst).ok();
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
         Ok(())
     }
 
@@ -3777,7 +3869,7 @@ mod tests {
         let result = lstat_0(thread, params).await?;
         assert_eq!(result, None);
 
-        std::fs::remove_file(&temp_file).ok();
+        let _ = std::fs::remove_file(&temp_file);
         Ok(())
     }
 
@@ -3955,7 +4047,7 @@ mod tests {
         params.push_int(read_fd);
         close_0(thread, params).await?;
 
-        std::fs::remove_file(&temp_file).ok();
+        let _ = std::fs::remove_file(&temp_file);
         Ok(())
     }
 
@@ -4011,6 +4103,7 @@ mod tests {
         let (vm, thread) = crate::test::java11_thread().await.expect("thread");
         let path_addr = write_cstring_to_native(&*vm, ".");
         #[expect(unsafe_code)]
+        // SAFETY: `__errno_location` returns a valid pointer to the current thread's `errno`.
         unsafe {
             *libc::__errno_location() = libc::EIO;
         }
@@ -4085,8 +4178,8 @@ mod tests {
         let read_target = String::from_utf8_lossy(bytes);
         assert_eq!(read_target, target.to_str().unwrap());
 
-        std::fs::remove_file(&link).ok();
-        std::fs::remove_file(&target).ok();
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
         Ok(())
     }
 
@@ -4333,8 +4426,7 @@ mod tests {
             .join("_test_fdopendir_readdir_tmp");
         let child = directory.join("child");
         let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir(&directory)?;
-        std::fs::create_dir(&child)?;
+        std::fs::create_dir_all(&child)?;
 
         let path_addr = write_cstring_to_native(&*vm, directory.to_str().unwrap());
         let mut params = Parameters::new(vec![]);
@@ -4432,7 +4524,7 @@ mod tests {
 
         assert!(!from.exists());
         assert!(to.exists());
-        std::fs::remove_file(&to).ok();
+        let _ = std::fs::remove_file(&to);
         Ok(())
     }
 

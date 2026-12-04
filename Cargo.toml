@@ -44,7 +44,7 @@ edition = "2024"
 keywords = ["java", "jvm"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/theseus-rs/ristretto"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 version = "0.35.0"
 
 [workspace.dependencies]
@@ -126,30 +126,106 @@ zerocopy = "0.8.64"
 zip = { version = "9.8.1", default-features = false }
 
 [workspace.lints.rust]
-dead_code = "allow"
+deprecated_safe = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+keyword_idents = { level = "deny", priority = -1 }
+let_underscore = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+refining_impl_trait = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+warnings = { level = "deny", priority = -1 }
 missing_debug_implementations = "deny"
-unsafe_code = "deny"
 unexpected_cfgs = { level = "deny", check-cfg = ["cfg(coverage)"] }
+unsafe_code = "deny"
 unused_qualifications = "deny"
-warnings = "deny"
+dead_code = "allow" # Platform- and feature-gated helpers and JVM constants may be unused in some builds
+let_underscore_drop = "allow" # Ignoring Results with non-Copy error types via `let _ =` is idiomatic Rust
+
+[workspace.lints.rustdoc]
+all = { level = "deny", priority = -1 }
 
 [workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-allow_attributes = "deny"
-excessive_nesting = "deny"
-expect_used = "deny"
-fallible_impl_from = "deny"
-indexing_slicing = "deny"
-large_stack_arrays = "allow"
-mod_module_files = "deny"
-panic = "deny"
-panic_in_result_fn = "deny"
-result_large_err = "allow"
-todo = "deny"
-unreachable = "deny"
-unimplemented = "deny"
-unwrap_in_result = "deny"
-unwrap_used = "deny"
+restriction = { level = "deny", priority = -1 }
+absolute_paths = "allow" # Qualified paths clarify origin for infrequently used or ambiguous items
+alloc_instead_of_core = "allow" # Workspace crates target std rather than no_std
+allow_attributes_without_reason = "allow" # Existing #[expect] sites often have self-explanatory lint names
+arbitrary_source_item_ordering = "allow" # Source items are grouped logically rather than alphabetically
+arithmetic_side_effects = "allow" # JVM bytecode and GC arithmetic rely on standard operators with explicit checks
+as_conversions = "allow" # Primitive numeric casts are already guarded by pedantic cast_* lints
+assertions_on_result_states = "allow" # assert!(res.is_ok()) and assert!(res.is_err()) are clear in tests
+big_endian_bytes = "allow" # JVM class files, bytecode, and network protocols mandate big-endian encoding
+blanket_clippy_restriction_lints = "allow" # Intentionally denying restriction by default and opting out explicitly
+clone_on_ref_ptr = "allow" # .clone() on Arc and Gc handles is idiomatic and concise across the VM
+cognitive_complexity = "allow" # JVM verifiers, GC collectors, and dispatch loops exceed the default threshold
+decimal_literal_representation = "allow" # Decimal literals are clearer than hex for counts, sizes, and JVM limits
+default_numeric_fallback = "allow" # Standard Rust numeric fallback (i32/f64) is idiomatic
+doc_paragraphs_missing_punctuation = "allow" # Short doc summaries, tables, and fragments do not always end in punctuation
+else_if_without_else = "allow" # Trailing empty else blocks add noise when no fallback action is needed
+error_impl_error = "allow" # Naming each crate's primary error enum Error is idiomatic Rust
+exhaustive_enums = "allow" # Exhaustive matching on workspace enums is intentional
+exhaustive_structs = "allow" # Public structs are intentionally constructible without #[non_exhaustive]
+field_scoped_visibility_modifiers = "allow" # pub(crate) fields restrict internal state while allowing crate-local access
+float_arithmetic = "allow" # JVM floating-point bytecode instructions and benchmarks require float arithmetic
+future_not_send = "allow" # Generic async helpers and wasm32 futures do not always require Send bounds
+host_endian_bytes = "allow" # JIT, FFI, and native memory layouts require host-endian byte conversions
+impl_trait_in_params = "allow" # impl Trait in parameter position is idiomatic Rust
+implicit_return = "allow" # Conflicts with needless_return; implicit returns are idiomatic Rust
+inline_modules = "allow" # Small inline modules (such as cfg-gated helpers and tests) do not need separate files
+inline_trait_bounds = "allow" # Inline trait bounds are concise and idiomatic for simple constraints
+integer_division = "allow" # Truncating integer division is intentional in JVM semantics and layout math
+integer_division_remainder_used = "allow" # Remainder operations are standard in JVM bytecode and hash indexing
+iter_over_hash_type = "allow" # Order-independent iteration over hash collections is intentional
+iter_with_drain = "allow" # Nursery lint falsely flags Vec::drain(..) in loops reusing buffer capacity
+large_stack_arrays = "allow" # Generated intrinsic registry and lookup tables use large fixed-size arrays
+large_stack_frames = "allow" # Generated intrinsic registry initializer uses a large static lookup table
+let_underscore_must_use = "allow" # Explicit `let _ =` intentionally discards #[must_use] return values
+let_underscore_untyped = "allow" # Explicit `let _ =` without a type annotation is idiomatic Rust
+little_endian_bytes = "allow" # Native codecs and platform formats explicitly require little-endian encoding
+map_err_ignore = "allow" # Discarding low-level error details when mapping to JVM exceptions is intentional
+min_ident_chars = "allow" # Short identifiers (i, n, x, f, v) are idiomatic in loops, math, and closures
+missing_assert_message = "allow" # Assertions in tests and invariants are often self-documenting
+missing_const_for_fn = "allow" # const fn is a semver commitment and varies across platform cfg implementations
+missing_docs_in_private_items = "allow" # Private items do not require rustdoc comments
+missing_inline_in_public_items = "allow" # Compiler heuristics and LTO handle inlining without annotating every public item
+missing_trait_methods = "allow" # Default trait methods exist to avoid boilerplate overrides
+module_name_repetitions = "allow" # Repeating module names improves clarity when types are re-exported at crate roots
+modulo_arithmetic = "allow" # Modulo arithmetic is intentional in JVM semantics and hash tables
+multiple_crate_versions = "allow" # Transitive dependencies pull in multiple versions of shared crates
+multiple_inherent_impl = "allow" # Splitting large types across themed or cfg-gated impl blocks improves organization
+multiple_unsafe_ops_per_block = "allow" # Grouping tightly coupled unsafe operations under one safety invariant is clearer
+non_ascii_literal = "allow" # Unicode literals are needed for JVM UTF-8/MUTF-8 tests and CLI output
+option_if_let_else = "allow" # if let / else is often clearer than Option::map_or_else with closures
+partial_pub_fields = "allow" # Mixing public and private/pub(crate) fields is standard encapsulation
+pattern_type_mismatch = "allow" # Match ergonomics are idiomatic Rust
+pub_use = "allow" # Re-exporting public types at crate roots is standard API design
+pub_with_shorthand = "allow" # Conflicts with pub_without_shorthand; pub(crate)/pub(super) shorthand is preferred
+question_mark_used = "allow" # The ? operator is idiomatic Rust error propagation
+redundant_pub_crate = "allow" # Nursery lint with false positives across re-exports and private modules
+redundant_test_prefix = "allow" # Tests follow the test_ naming convention across the workspace
+rest_pattern_accessible_field = "allow" # Struct destructuring with .. is idiomatic when only a subset of fields is needed
+result_large_err = "allow" # Workspace Error enums are unboxed by design across VM and classloader APIs
+same_name_method = "allow" # Inherent convenience methods matching trait names are intentional
+self_named_module_files = "allow" # Conflicts with mod_module_files; module_name.rs files are used instead of mod.rs
+semicolon_outside_block = "allow" # Conflicts with semicolon_inside_block; semicolons inside blocks are preferred
+shadow_reuse = "allow" # Variable shadowing during transformation is idiomatic Rust
+shadow_same = "allow" # Rebinding the same name for borrowing or mutability is idiomatic Rust
+shadow_unrelated = "allow" # Reusing common local variable names in sequential scopes is idiomatic Rust
+significant_drop_tightening = "allow" # Nursery lint prone to noisy false positives around lock guards
+single_call_fn = "allow" # Extracting single-use helper functions improves readability and modularity
+single_char_lifetime_names = "allow" # Single-character lifetimes like 'a are standard Rust convention
+std_instead_of_alloc = "allow" # Workspace crates target std rather than no_std
+std_instead_of_core = "allow" # Workspace crates target std rather than no_std
+str_to_string = "allow" # .to_string() on &str is idiomatic and equivalent in performance to .to_owned()
+tests_outside_test_module = "allow" # Integration tests and test files do not need an extra mod tests wrapper
+unseparated_literal_suffix = "allow" # Conflicts with separated_literal_suffix; unseparated suffixes (e.g., 1u32) are preferred
+unused_trait_names = "allow" # Named trait imports are clearer than anonymous `use Trait as _`
+use_debug = "allow" # Debug formatting is standard for diagnostics, logging, and tests
+wildcard_enum_match_arm = "allow" # Wildcard arms are appropriate when matching subsets of large enums like JVM instructions
 
 [workspace.metadata.release]
 shared-version = true

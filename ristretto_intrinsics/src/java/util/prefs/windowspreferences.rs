@@ -472,12 +472,10 @@ fn reg_query_value_ex(h_key: i64, value_name: &[u8]) -> Option<Vec<u8>> {
     }
 
     // Only return REG_SZ values, matching OpenJDK behavior
-    if value_type == REG_SZ {
+    (value_type == REG_SZ).then(|| {
         buffer.truncate(value_size as usize);
-        Some(buffer)
-    } else {
-        None
-    }
+        buffer
+    })
 }
 
 #[expect(clippy::cast_possible_truncation)]

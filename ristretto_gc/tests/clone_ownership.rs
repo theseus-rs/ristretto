@@ -30,7 +30,7 @@ fn collectors() -> impl Iterator<Item = Arc<GarbageCollector>> {
 fn cloned_read_edge_owns_its_graph_after_source_reclamation() -> Result<()> {
     for gc in collectors() {
         let context = gc.register_context();
-        let child = Gc::try_new(&gc, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&gc, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let source = Gc::try_new(&gc, RwLock::new(Some(child)))?;
         let before = gc.diagnostics().root_registrations;
@@ -60,7 +60,7 @@ fn cloned_read_edge_owns_its_graph_after_source_reclamation() -> Result<()> {
 fn cloned_guard_and_handles_share_one_registration_and_keep_the_heap_alive() -> Result<()> {
     for gc in collectors() {
         let context = gc.register_context();
-        let root = context.with(|| Gc::try_new(&gc, 42_u64))?;
+        let root = context.with(|| Gc::try_new(&gc, 42u64))?;
         let weak = GcWeak::new(&root, ReferenceKind::Weak, 0);
         let guard = root.clone();
         let handle = root.clone_gc();
@@ -85,8 +85,8 @@ fn cloned_guard_and_handles_share_one_registration_and_keep_the_heap_alive() -> 
 #[test]
 fn clones_of_replaced_guards_protect_the_replacement_without_registering_it_again() -> Result<()> {
     for gc in collectors() {
-        let mut original = Gc::try_new(&gc, 1_u64)?;
-        let replacement = Gc::try_new(&gc, 42_u64)?;
+        let mut original = Gc::try_new(&gc, 1u64)?;
+        let replacement = Gc::try_new(&gc, 42u64)?;
         *original = replacement.clone_gc();
         let guard = original.clone();
         let cloned = original.clone_gc();
@@ -108,8 +108,8 @@ fn clones_of_replaced_guards_protect_the_replacement_without_registering_it_agai
 #[test]
 fn moving_a_guards_inner_handle_preserves_its_registration() -> Result<()> {
     for gc in collectors() {
-        let mut original = Gc::try_new(&gc, 42_u64)?;
-        let replacement = Gc::try_new(&gc, 7_u64)?;
+        let mut original = Gc::try_new(&gc, 42u64)?;
+        let replacement = Gc::try_new(&gc, 7u64)?;
         let weak = GcWeak::new(&original, ReferenceKind::Weak, 0);
         let moved = std::mem::replace(&mut *original, replacement.clone_gc());
         assert_eq!(gc.diagnostics().root_registrations, 2);
@@ -136,7 +136,7 @@ fn a_suspended_clone_keeps_descendants_until_cancellation() -> Result<()> {
     use std::task::{Context, Waker};
 
     for gc in collectors() {
-        let leaf = Gc::try_new(&gc, 42_u64)?.into_rooted();
+        let leaf = Gc::try_new(&gc, 42u64)?.into_rooted();
         let weak = GcWeak::new(&leaf, ReferenceKind::Weak, 0);
         let child = Gc::try_new(&gc, vec![leaf])?.into_rooted();
         let parent = Gc::try_new(&gc, RwLock::new(Some(child)))?;
@@ -176,7 +176,7 @@ fn borrowed_edge_clones_survive_concurrent_collection_and_cross_thread_drop() ->
             workers.push(std::thread::spawn(move || -> Result<()> {
                 let context = gc.register_context();
                 for _ in 0..32 {
-                    let leaf = Gc::try_new(&gc, 42_u64)?.into_rooted();
+                    let leaf = Gc::try_new(&gc, 42u64)?.into_rooted();
                     let weak = GcWeak::new(&leaf, ReferenceKind::Weak, 0);
                     let parent = Gc::try_new(&gc, RwLock::new(Some(leaf)))?;
                     let cloned = context.with(|| parent.read().as_ref().expect("leaf").clone());
@@ -207,7 +207,7 @@ fn borrowed_edge_clones_survive_concurrent_collection_and_cross_thread_drop() ->
 fn cloning_an_expired_edge_rejects_it_without_leaking_a_reserved_root() -> Result<()> {
     for gc in collectors() {
         let context = gc.register_context();
-        let root = Gc::try_new(&gc, 42_u64)?;
+        let root = Gc::try_new(&gc, 42u64)?;
         let mut stale = root.clone_gc();
         // An identity-only stale-edge fixture. No payload access after demotion.
         // SAFETY: The root still protects this identity; after retirement only checked cloning is attempted.

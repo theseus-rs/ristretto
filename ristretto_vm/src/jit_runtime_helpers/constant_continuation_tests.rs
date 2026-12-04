@@ -244,7 +244,7 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
             "wideText" => assert_eq!(compiled.as_string()?, "wide constant"),
             "surrogates" => {
                 let bytes = compiled.as_object_ref()?.value("value")?;
-                let expected: Vec<i8> = [0xd800_u16, 0x0061, 0xdfff]
+                let expected: Vec<i8> = [0xd800u16, 0x0061, 0xdfff]
                     .into_iter()
                     .flat_map(u16::to_ne_bytes)
                     .map(|byte| i8::from_ne_bytes([byte]))
@@ -466,6 +466,10 @@ async fn suspended_resolution(
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test matrix helper reports progress to stdout"
+)]
 async fn matrix() -> Result<()> {
     for concurrent in [false, true] {
         for compact in [false, true] {

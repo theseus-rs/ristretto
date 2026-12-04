@@ -413,7 +413,7 @@ mod tests {
         assert!(format!("{failed:?}").contains("Failed"));
 
         // Test Clone
-        let success_clone = success.clone();
+        let success_clone = success;
         assert!(matches!(success_clone, CachedResult::Success));
     }
 

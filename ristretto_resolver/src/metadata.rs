@@ -221,7 +221,7 @@ mod tests {
         reason = "assertions provide clearer diagnostics in unit tests"
     )]
     fn parses_version_and_snapshot_metadata() -> Result<()> {
-        let xml = r"<metadata><versioning><latest>2.0</latest><release>1.0</release>
+        let xml = "<metadata><versioning><latest>2.0</latest><release>1.0</release>
               <versions><version>1.0</version><version>2.0-SNAPSHOT</version></versions>
               <snapshot><timestamp>20260101.120000</timestamp><buildNumber>3</buildNumber></snapshot>
               <snapshotVersions><snapshotVersion><extension>jar</extension>
@@ -353,7 +353,7 @@ mod tests {
 
         let mismatched = RepositoryMetadata {
             group_id: Some("other".to_string()),
-            ..metadata.clone()
+            ..metadata
         };
         assert!(!mismatched.matches_key(&key));
         assert!(!mismatched.matches_coordinate(&coordinate));

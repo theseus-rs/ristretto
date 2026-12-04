@@ -90,8 +90,10 @@ pub(super) fn notify<V: VM + ?Sized>(vm: &V) -> Result<()> {
 
 #[expect(unsafe_code)]
 fn socket_is_listener(socket: SOCKET) -> std::io::Result<bool> {
-    let mut value = 0_i32;
+    let mut value = 0i32;
     let mut length = i32::try_from(size_of::<i32>()).unwrap_or(i32::MAX);
+    // SAFETY: `value` and `length` are valid stack-allocated outputs whose size matches
+    // `size_of::<i32>()` for querying `SO_ACCEPTCONN`.
     let result = unsafe {
         getsockopt(
             socket,
@@ -102,9 +104,9 @@ fn socket_is_listener(socket: SOCKET) -> std::io::Result<bool> {
         )
     };
     if result == SOCKET_ERROR {
-        return Err(std::io::Error::from_raw_os_error(unsafe {
-            WSAGetLastError()
-        }));
+        // SAFETY: `WSAGetLastError` reads the calling thread's last Winsock error code.
+        let error = unsafe { WSAGetLastError() };
+        return Err(std::io::Error::from_raw_os_error(error));
     }
     Ok(value != 0)
 }
@@ -133,13 +135,14 @@ fn poll_sockets(
             if socket.is_unix && !socket.is_listener {
                 let mut returned = 0;
                 if socket.events & EPOLL_IN != 0 {
-                    let mut available = 0_u32;
+                    let mut available = 0u32;
+                    // SAFETY: `available` is a valid stack-allocated `u32` output for `FIONREAD`.
                     let result =
                         unsafe { ioctlsocket(socket.raw_socket, FIONREAD, &raw mut available) };
                     if result == SOCKET_ERROR {
-                        return Err(std::io::Error::from_raw_os_error(unsafe {
-                            WSAGetLastError()
-                        }));
+                        // SAFETY: `WSAGetLastError` reads the calling thread's last Winsock error code.
+                        let error = unsafe { WSAGetLastError() };
+                        return Err(std::io::Error::from_raw_os_error(error));
                     }
                     if available != 0 {
                         returned |= EPOLL_IN;
@@ -193,6 +196,8 @@ fn poll_sockets(
             // service provider. Polling one socket at a time supports both the
             // INET and AF_UNIX providers and preserves level-triggered
             // readiness when data arrived before the wait began.
+            // SAFETY: `read_ptr`, `write_ptr`, and `except_ptr` are either null or point to
+            // initialized `FD_SET` values on the stack, and `timeout_value` is a valid `TIMEVAL`.
             let result = unsafe {
                 select(
                     0,
@@ -203,9 +208,9 @@ fn poll_sockets(
                 )
             };
             if result == SOCKET_ERROR {
-                return Err(std::io::Error::from_raw_os_error(unsafe {
-                    WSAGetLastError()
-                }));
+                // SAFETY: `WSAGetLastError` reads the calling thread's last Winsock error code.
+                let error = unsafe { WSAGetLastError() };
+                return Err(std::io::Error::from_raw_os_error(error));
             }
             let mut returned = 0;
             if !read_ptr.is_null() && read_set.fd_count != 0 {
@@ -403,7 +408,7 @@ pub async fn wait<T: Thread + 'static>(
         let base = address
             .checked_add(i64::try_from(index).unwrap_or(i64::MAX) * i64::from(EVENT_SIZE))
             .ok_or_else(|| InternalError("WEPoll result address overflow".to_string()))?;
-        let mut bytes = [0_u8; EVENT_SIZE as usize];
+        let mut bytes = [0u8; EVENT_SIZE as usize];
         bytes[0..4].copy_from_slice(&events.to_ne_bytes());
         bytes[8..16].copy_from_slice(&socket.to_ne_bytes());
         if !vm.native_memory().try_write_bytes(base, &bytes) {
@@ -423,7 +428,7 @@ mod tests {
         pollers
             .pollers
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 1,
                 Poller {

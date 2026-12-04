@@ -6,7 +6,7 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::Seek;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -90,9 +90,7 @@ fn command(args: &[String], env: &Environment, cwd: &Path) -> Result<Command> {
 
 fn read_file(file: &mut File) -> Result<String> {
     file.rewind()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
+    Ok(std::io::read_to_string(file)?)
 }
 
 pub fn elapsed_ns(start: Instant) -> Result<u64> {

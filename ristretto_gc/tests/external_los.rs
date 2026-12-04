@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[repr(align(64))]
 struct AlignedNode {
-    edges: Vec<Gc<RwLock<AlignedNode>>>,
+    edges: Vec<Gc<RwLock<Self>>>,
     drops: Arc<AtomicUsize>,
 }
 
 // SAFETY: all managed edges participate in tracing and ownership transfer.
 #[expect(unsafe_code, reason = "Trace requires an explicit ownership contract")]
 unsafe impl Trace for AlignedNode {
-    fn trace(&self, gc: &GarbageCollector) {
-        self.edges.trace(gc);
+    fn trace(&self, collector: &GarbageCollector) {
+        self.edges.trace(collector);
     }
 
     fn root(&mut self) {
@@ -24,7 +24,9 @@ unsafe impl Trace for AlignedNode {
 
     unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
         // SAFETY: the caller protects the enclosing node during demotion.
-        unsafe { self.edges.unroot(owner) };
+        unsafe {
+            self.edges.unroot(owner);
+        }
     }
 }
 

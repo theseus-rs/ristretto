@@ -34,7 +34,7 @@ pub(crate) enum FieldKind {
 }
 
 impl FieldKind {
-    pub(crate) fn bits(self, builder: &mut FunctionBuilder, value: Value) -> Value {
+    pub(crate) fn bits(self, builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
         match self {
             Self::Int => builder.ins().sextend(types::I64, value),
             Self::Float => {
@@ -50,7 +50,7 @@ impl FieldKind {
         }
     }
 
-    pub(crate) fn value(self, builder: &mut FunctionBuilder, bits: Value) -> Value {
+    pub(crate) fn value(self, builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
         match self {
             Self::Int => builder.ins().ireduce(types::I32, bits),
             Self::Float => {
@@ -70,11 +70,11 @@ impl FieldKind {
             InternalError(["empty field descriptor: ", &descriptor.to_str_lossy()].concat())
         })?;
         Ok(match first {
-            b'B' | b'C' | b'S' | b'Z' | b'I' => FieldKind::Int,
-            b'J' => FieldKind::Long,
-            b'F' => FieldKind::Float,
-            b'D' => FieldKind::Double,
-            b'L' | b'[' => FieldKind::Object,
+            b'B' | b'C' | b'S' | b'Z' | b'I' => Self::Int,
+            b'J' => Self::Long,
+            b'F' => Self::Float,
+            b'D' => Self::Double,
+            b'L' | b'[' => Self::Object,
             _ => {
                 return Err(InternalError(
                     ["unsupported field descriptor: ", &descriptor.to_str_lossy()].concat(),
@@ -86,7 +86,7 @@ impl FieldKind {
 
 /// Resolves the field descriptor string for a `CONSTANT_Fieldref_info` entry.
 pub(crate) fn resolve_field_descriptor<'a>(
-    constant_pool: &'a ConstantPool,
+    constant_pool: &'a ConstantPool<'_>,
     cp_field_ref_index: u16,
 ) -> Result<&'a JavaStr> {
     let (_class_index, name_and_type_index) =
@@ -104,8 +104,8 @@ pub(crate) fn resolve_field_descriptor<'a>(
     reason = "field emission context and owning request"
 )]
 pub(crate) fn getfield(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -128,7 +128,7 @@ pub(crate) fn getfield(
         FieldKind::Double => helpers.getfield_double,
         FieldKind::Object => helpers.getfield_object,
     };
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder
             .ins()
             .call(helper, &[context_pointer, bci, field_ref, object]);
@@ -171,8 +171,8 @@ pub(crate) fn getfield(
     reason = "field emission context and owning request"
 )]
 pub(crate) fn putfield(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -201,7 +201,7 @@ pub(crate) fn putfield(
         FieldKind::Double => helpers.putfield_double,
         FieldKind::Object => helpers.putfield_object,
     };
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         builder
             .ins()
             .call(helper, &[context_pointer, bci, field_ref, object, value]);

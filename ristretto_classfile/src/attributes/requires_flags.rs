@@ -69,8 +69,8 @@ impl Default for RequiresFlags {
     /// assert_eq!(flags.bits(), 0);
     /// assert!(!flags.contains(RequiresFlags::TRANSITIVE));
     /// ```
-    fn default() -> RequiresFlags {
-        RequiresFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -102,9 +102,9 @@ impl RequiresFlags {
     /// assert!(flags.contains(RequiresFlags::STATIC_PHASE));
     /// assert!(!flags.contains(RequiresFlags::SYNTHETIC));
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<RequiresFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let access_flags = RequiresFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -150,18 +150,18 @@ impl fmt::Display for RequiresFlags {
     /// let output = RequiresFlags::TRANSITIVE.to_string();
     /// assert_eq!(output, "(0x0020) ACC_TRANSITIVE");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(RequiresFlags::TRANSITIVE) {
+        if self.contains(Self::TRANSITIVE) {
             access_flags.push("ACC_TRANSITIVE");
         }
-        if self.contains(RequiresFlags::STATIC_PHASE) {
+        if self.contains(Self::STATIC_PHASE) {
             access_flags.push("ACC_STATIC_PHASE");
         }
-        if self.contains(RequiresFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(RequiresFlags::MANDATED) {
+        if self.contains(Self::MANDATED) {
             access_flags.push("ACC_MANDATED");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -179,7 +179,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

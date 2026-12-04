@@ -248,13 +248,11 @@ async fn lifetime(vm: &Arc<VM>, cancel: bool) -> TestResult {
         weak.upgrade().is_some(),
         "migrated compiled local lost its owner"
     );
-    if cancel {
-        drop(call);
-    } else {
+    if !cancel {
         class.set_static_value("release", Value::Int(1))?;
         assert_eq!(call.as_mut().await?, Some(Value::Int(73)));
-        drop(call);
     }
+    drop(call);
     assert!(thread.frames()?.is_empty());
     vm.garbage_collector().collect_full()?;
     vm.garbage_collector().collect_full()?;

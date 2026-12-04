@@ -76,14 +76,14 @@ impl ArrayType {
     #[must_use]
     pub fn code(&self) -> u8 {
         match self {
-            ArrayType::Boolean => 4,
-            ArrayType::Char => 5,
-            ArrayType::Float => 6,
-            ArrayType::Double => 7,
-            ArrayType::Byte => 8,
-            ArrayType::Short => 9,
-            ArrayType::Int => 10,
-            ArrayType::Long => 11,
+            Self::Boolean => 4,
+            Self::Char => 5,
+            Self::Float => 6,
+            Self::Double => 7,
+            Self::Byte => 8,
+            Self::Short => 9,
+            Self::Int => 10,
+            Self::Long => 11,
         }
     }
 
@@ -115,18 +115,18 @@ impl ArrayType {
     /// }
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ArrayType> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let code = bytes.read_u8()?;
 
         let array_type = match code {
-            4 => ArrayType::Boolean,
-            5 => ArrayType::Char,
-            6 => ArrayType::Float,
-            7 => ArrayType::Double,
-            8 => ArrayType::Byte,
-            9 => ArrayType::Short,
-            10 => ArrayType::Int,
-            11 => ArrayType::Long,
+            4 => Self::Boolean,
+            5 => Self::Char,
+            6 => Self::Float,
+            7 => Self::Double,
+            8 => Self::Byte,
+            9 => Self::Short,
+            10 => Self::Int,
+            11 => Self::Long,
             _ => return Err(InvalidArrayTypeCode(code)),
         };
         Ok(array_type)
@@ -175,16 +175,16 @@ impl fmt::Display for ArrayType {
     /// let output = ArrayType::Int.to_string();
     /// assert_eq!(output, "int");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ArrayType::Boolean => write!(f, "boolean"),
-            ArrayType::Char => write!(f, "char"),
-            ArrayType::Float => write!(f, "float"),
-            ArrayType::Double => write!(f, "double"),
-            ArrayType::Byte => write!(f, "byte"),
-            ArrayType::Short => write!(f, "short"),
-            ArrayType::Int => write!(f, "int"),
-            ArrayType::Long => write!(f, "long"),
+            Self::Boolean => write!(f, "boolean"),
+            Self::Char => write!(f, "char"),
+            Self::Float => write!(f, "float"),
+            Self::Double => write!(f, "double"),
+            Self::Byte => write!(f, "byte"),
+            Self::Short => write!(f, "short"),
+            Self::Int => write!(f, "int"),
+            Self::Long => write!(f, "long"),
         }
     }
 }

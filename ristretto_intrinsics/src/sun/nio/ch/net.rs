@@ -235,6 +235,8 @@ fn change_ipv6_source(
     // is copied using its kernel-provided length into equally sized storage.
     let mut request: GroupSourceRequest = unsafe { std::mem::zeroed() };
     request.interface = interface;
+    // SAFETY: `group` and `source` are valid `SockAddr` values whose lengths fit within
+    // `libc::sockaddr_storage`, and they do not overlap with `request`.
     unsafe {
         std::ptr::copy_nonoverlapping(
             group.as_ptr().cast::<u8>(),
@@ -455,7 +457,7 @@ mod sock_const {
 #[expect(unsafe_code)]
 fn get_raw_socket_option(socket: &Socket, level: i32, option: i32) -> std::io::Result<i32> {
     use std::os::fd::AsRawFd;
-    let mut value = 0_i32;
+    let mut value = 0i32;
     let mut length = libc::socklen_t::try_from(size_of::<i32>()).unwrap_or_default();
     // SAFETY: value and length point to writable storage of the declared size.
     let result = unsafe {
@@ -478,7 +480,7 @@ fn get_raw_socket_option(socket: &Socket, level: i32, option: i32) -> std::io::R
 #[expect(unsafe_code)]
 fn get_raw_socket_option(socket: &Socket, level: i32, option: i32) -> std::io::Result<i32> {
     use std::os::windows::io::AsRawSocket;
-    let mut value = 0_i32;
+    let mut value = 0i32;
     let mut length = i32::try_from(size_of::<i32>()).unwrap_or_default();
     // SAFETY: value and length point to writable storage of the declared size.
     let result = unsafe {
@@ -930,7 +932,7 @@ pub async fn available<T: Thread + 'static>(
         .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
     #[cfg(unix)]
     let available = {
-        let mut available = 0_i32;
+        let mut available = 0i32;
         #[expect(unsafe_code)]
         // SAFETY: available points to writable storage for FIONREAD.
         if unsafe {
@@ -950,7 +952,7 @@ pub async fn available<T: Thread + 'static>(
     };
     #[cfg(windows)]
     let available = {
-        let mut available = 0_u32;
+        let mut available = 0u32;
         #[expect(unsafe_code)]
         // SAFETY: available points to writable storage for FIONREAD.
         if unsafe {
@@ -2263,7 +2265,7 @@ mod tests {
             .object("java.io.FileDescriptor", "", &[] as &[Value])
             .await?;
         set_fd(&fd_value, fd)?;
-        let group = i32::from_ne_bytes(0xe800_0001_u32.to_ne_bytes());
+        let group = i32::from_ne_bytes(0xe800_0001u32.to_ne_bytes());
         let source = 0x7f00_0001;
 
         for join in [1, 0] {

@@ -88,7 +88,7 @@ pub const HASH_BIT: u64 = 1 << 14;
 pub const EXTERNAL_LOS_BIT: u64 = 1 << 15;
 /// Bits 16..63: 48-bit identity hash, `ObjectId`, thin-lock owner, or monitor index.
 pub const ID_HASH_SHIFT: u32 = 16;
-pub const ID_HASH_MASK: u64 = !((1_u64 << ID_HASH_SHIFT) - 1);
+pub const ID_HASH_MASK: u64 = !((1u64 << ID_HASH_SHIFT) - 1);
 
 /// Mask + color value pair for cycle-scoped marking (separate bitfields for Young vs Full cycles).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,7 +322,7 @@ impl ObjectHeader {
         if (word & HASH_BIT) != 0 {
             return word >> ID_HASH_SHIFT;
         }
-        let fresh = allocate_id() & ((1_u64 << 48) - 1);
+        let fresh = allocate_id() & ((1u64 << 48) - 1);
         let fresh = if fresh == 0 { 1 } else { fresh };
         let mut cur = word;
         loop {
@@ -515,7 +515,9 @@ impl Drop for TypeTable {
                     let desc_ptr = *entry_slot.get_mut();
                     if !desc_ptr.is_null() {
                         // SAFETY: `desc_ptr` was allocated via `Box::into_raw(Box::new(descriptor))`.
-                        unsafe { drop(Box::from_raw(desc_ptr)) };
+                        unsafe {
+                            drop(Box::from_raw(desc_ptr));
+                        }
                     }
                 }
             }
@@ -580,7 +582,9 @@ impl TypeTable {
                 Ok(_) => ptr = fresh,
                 Err(existing) => {
                     // SAFETY: `fresh` was never published.
-                    unsafe { drop(Box::from_raw(fresh)) };
+                    unsafe {
+                        drop(Box::from_raw(fresh));
+                    }
                     ptr = existing;
                 }
             }
@@ -665,7 +669,9 @@ impl std::fmt::Debug for RustTypeDescriptor {
 
 unsafe fn rust_trace<T: Trace>(payload: *const u8, collector: &GarbageCollector) {
     // SAFETY: `payload` points to a live initialized `T`.
-    unsafe { (&*payload.cast::<T>()).trace(collector) };
+    unsafe {
+        (&*payload.cast::<T>()).trace(collector);
+    }
 }
 
 unsafe fn rust_trace_step<T: Trace>(
@@ -680,7 +686,9 @@ unsafe fn rust_trace_step<T: Trace>(
 
 unsafe fn rust_drop<T>(payload: *mut u8) {
     // SAFETY: `payload` points to an initialized `T` being swept once.
-    unsafe { std::ptr::drop_in_place(payload.cast::<T>()) };
+    unsafe {
+        std::ptr::drop_in_place(payload.cast::<T>());
+    }
 }
 
 unsafe fn rust_heap_owner<T: Trace>(payload: *const u8) -> Option<Arc<dyn HeapOwner>> {

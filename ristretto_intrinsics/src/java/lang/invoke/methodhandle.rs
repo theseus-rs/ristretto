@@ -198,7 +198,7 @@ async fn interpret_name<T: Thread + 'static>(
     };
 
     // Handle intrinsic operations
-    if let Some(ref intrinsic) = intrinsic_name {
+    if let Some(intrinsic) = &intrinsic_name {
         match intrinsic.as_str() {
             "IDENTITY" => {
                 if let Some(arg) = resolved_args.first() {
@@ -207,7 +207,7 @@ async fn interpret_name<T: Thread + 'static>(
                 return Ok(Value::Object(None));
             }
             "ZERO" => {
-                if let Some(ref type_val) = type_val_opt
+                if let Some(type_val) = &type_val_opt
                     && !type_val.is_null()
                 {
                     return Ok(get_zero_value(type_val));
@@ -237,7 +237,7 @@ async fn interpret_name<T: Thread + 'static>(
     };
 
     // Check if we need to box the result based on the Name's expected type
-    if let Some(ref type_val) = type_val_opt {
+    if let Some(type_val) = &type_val_opt {
         let expected_object = is_object_type(type_val);
         if expected_object && is_primitive(&result) {
             // Box the primitive result
@@ -629,7 +629,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         };
     }
 
-    let member_descriptor = if let Ok(ref type_val) = member_type {
+    let member_descriptor = if let Ok(type_val) = &member_type {
         let type_class = get_object_class_name(type_val);
 
         if let Some(class_name) = type_class {
@@ -788,11 +788,12 @@ async fn invoke_special<T: Thread + 'static>(
 
     if is_constructor_invocation {
         // Allocate object and invoke constructor
-        let start_index = method_descriptor.find('(').map_or(0, |i| i + 1);
-        let end_index = method_descriptor
-            .rfind(')')
-            .unwrap_or(method_descriptor.len());
-        let descriptor = &method_descriptor[start_index..end_index];
+        let after_open = method_descriptor
+            .split_once('(')
+            .map_or(method_descriptor.as_str(), |(_, rest)| rest);
+        let descriptor = after_open
+            .rsplit_once(')')
+            .map_or(after_open, |(params, _)| params);
 
         if let Some(allocation_class_name) = object_return_class_name(&method_descriptor)
             && allocation_class_name != target_class.name()
@@ -1054,7 +1055,7 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
             {
                 let member_ref = member.as_object_ref()?;
                 let member_clazz = member_ref.value("clazz").ok();
-                let target_class_name = if let Some(ref clazz) = member_clazz
+                let target_class_name = if let Some(clazz) = &member_clazz
                     && !clazz.is_null()
                 {
                     clazz
@@ -1078,7 +1079,7 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
 
         // Check if member points to a real constructor
         if let Some((member, target_class_name)) = member_info
-            && let Some(ref class_name) = target_class_name
+            && let Some(class_name) = &target_class_name
         {
             if is_holder_class(class_name) {
                 debug!("newInvokeSpecial: member points to holder class, skipping");
@@ -1111,8 +1112,11 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
                             == Some("java/lang/invoke/MethodType")
                     {
                         let descriptor = method_type_descriptor(&thread, &type_value).await?;
-                        let end = descriptor.rfind(')').unwrap_or(descriptor.len());
-                        [&descriptor[..=end], "V"].concat()
+                        if let Some((params, _)) = descriptor.rsplit_once(')') {
+                            [params, ")V"].concat()
+                        } else {
+                            [descriptor.as_str(), "V"].concat()
+                        }
                     } else {
                         "()V".to_string()
                     };

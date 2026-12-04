@@ -31,8 +31,8 @@ impl Version {
 }
 
 impl fmt::Display for Version {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -104,17 +104,17 @@ impl VersionSpec {
 }
 
 impl fmt::Display for VersionSpec {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exact(version) => version.fmt(formatter),
-            Self::Latest => formatter.write_str("LATEST"),
-            Self::Release => formatter.write_str("RELEASE"),
+            Self::Exact(version) => version.fmt(f),
+            Self::Latest => f.write_str("LATEST"),
+            Self::Release => f.write_str("RELEASE"),
             Self::Ranges(ranges) => {
                 for (index, range) in ranges.iter().enumerate() {
                     if index > 0 {
-                        formatter.write_str(",")?;
+                        f.write_str(",")?;
                     }
-                    range.fmt(formatter)?;
+                    range.fmt(f)?;
                 }
                 Ok(())
             }
@@ -164,20 +164,20 @@ impl VersionRange {
 }
 
 impl fmt::Display for VersionRange {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(if self.lower.as_ref().is_some_and(|(_, value)| *value) {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.lower.as_ref().is_some_and(|(_, value)| *value) {
             "["
         } else {
             "("
         })?;
         if let Some((version, _)) = &self.lower {
-            version.fmt(formatter)?;
+            version.fmt(f)?;
         }
-        formatter.write_str(",")?;
+        f.write_str(",")?;
         if let Some((version, _)) = &self.upper {
-            version.fmt(formatter)?;
+            version.fmt(f)?;
         }
-        formatter.write_str(if self.upper.as_ref().is_some_and(|(_, value)| *value) {
+        f.write_str(if self.upper.as_ref().is_some_and(|(_, value)| *value) {
             "]"
         } else {
             ")"

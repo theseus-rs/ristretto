@@ -37,7 +37,7 @@ pub fn create_function(descriptor: &str, instructions: &[Instruction]) -> Result
 ///
 /// If there is an error creating the function
 pub fn create_function_with_constant_pool(
-    constant_pool: ConstantPool,
+    constant_pool: ConstantPool<'_>,
     descriptor: &str,
     instructions: &[Instruction],
 ) -> Result<Function> {
@@ -51,7 +51,7 @@ pub fn create_function_with_constant_pool(
 ///
 /// If there is an error creating the function
 pub fn create_function_with_exception_table(
-    constant_pool: ConstantPool,
+    constant_pool: ConstantPool<'_>,
     descriptor: &str,
     instructions: &[Instruction],
     exception_table: Vec<ristretto_classfile::attributes::ExceptionTableEntry>,
@@ -89,7 +89,7 @@ pub fn create_internal_function(
 }
 
 fn create_function_with_limits(
-    mut constant_pool: ConstantPool,
+    mut constant_pool: ConstantPool<'_>,
     descriptor: &str,
     instructions: &[Instruction],
     exception_table: Vec<ristretto_classfile::attributes::ExceptionTableEntry>,
@@ -145,8 +145,12 @@ unsafe fn alloc_array(count: i32, element_size: usize) -> i64 {
     let data_size = count as usize * element_size;
     let total_size = HEADER_SIZE + data_size;
     let layout = Layout::from_size_align(total_size, align_of::<i64>()).expect("invalid layout");
+    // SAFETY: `total_size >= HEADER_SIZE` (non-zero) and `layout` has valid `i64` alignment.
     let ptr = unsafe { alloc_zeroed(layout) };
-    unsafe { *(ptr as *mut i64) = count as i64 };
+    // SAFETY: `ptr` is non-null, `i64`-aligned, and points to at least `HEADER_SIZE` writable bytes.
+    unsafe {
+        *(ptr as *mut i64) = count as i64;
+    }
     ptr as i64
 }
 
@@ -156,6 +160,7 @@ fn alloc_primitive_array(ctx: *const u8, count: i32, element_size: usize) -> i64
         set_pending(ctx, next_object_id());
         return 0;
     }
+    // SAFETY: `count` is non-negative and bounded (`< i32::MAX`) so the allocation layout is valid.
     unsafe { alloc_array(count, element_size) }
 }
 
@@ -196,6 +201,7 @@ extern "C" fn jit_arraylength(ctx: *const u8, bci: i32, array_ptr: i64) -> i32 {
         jit_throw_npe(ctx, bci);
         return Default::default();
     }
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with an `i64` length header at offset 0.
     unsafe { *(array_ptr as *const i64) as i32 }
 }
 
@@ -205,6 +211,7 @@ extern "C" fn jit_baload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const i8;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) as i32 }
 }
 
@@ -214,7 +221,10 @@ extern "C" fn jit_bastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut i8;
-    unsafe { *data.add(index as usize) = value as i8 };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value as i8;
+    }
 }
 
 extern "C" fn jit_caload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> i32 {
@@ -223,6 +233,7 @@ extern "C" fn jit_caload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const u16;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) as i32 }
 }
 
@@ -232,7 +243,10 @@ extern "C" fn jit_castore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut u16;
-    unsafe { *data.add(index as usize) = value as u16 };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value as u16;
+    }
 }
 
 extern "C" fn jit_saload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> i32 {
@@ -241,6 +255,7 @@ extern "C" fn jit_saload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const i16;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) as i32 }
 }
 
@@ -250,7 +265,10 @@ extern "C" fn jit_sastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut i16;
-    unsafe { *data.add(index as usize) = value as i16 };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value as i16;
+    }
 }
 
 extern "C" fn jit_iaload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> i32 {
@@ -259,6 +277,7 @@ extern "C" fn jit_iaload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const i32;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) }
 }
 
@@ -268,7 +287,10 @@ extern "C" fn jit_iastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut i32;
-    unsafe { *data.add(index as usize) = value };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value;
+    }
 }
 
 extern "C" fn jit_laload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> i64 {
@@ -277,6 +299,7 @@ extern "C" fn jit_laload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const i64;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) }
 }
 
@@ -286,7 +309,10 @@ extern "C" fn jit_lastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut i64;
-    unsafe { *data.add(index as usize) = value };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value;
+    }
 }
 
 extern "C" fn jit_faload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> f32 {
@@ -295,6 +321,7 @@ extern "C" fn jit_faload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const f32;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) }
 }
 
@@ -304,7 +331,10 @@ extern "C" fn jit_fastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut f32;
-    unsafe { *data.add(index as usize) = value };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value;
+    }
 }
 
 extern "C" fn jit_daload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> f64 {
@@ -313,6 +343,7 @@ extern "C" fn jit_daload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const f64;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) }
 }
 
@@ -322,7 +353,10 @@ extern "C" fn jit_dastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *mut f64;
-    unsafe { *data.add(index as usize) = value };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value;
+    }
 }
 
 extern "C" fn jit_aaload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -> i64 {
@@ -331,6 +365,7 @@ extern "C" fn jit_aaload(ctx: *const u8, bci: i32, array_ptr: i64, index: i32) -
         return Default::default();
     }
     let data = (array_ptr as usize + HEADER_SIZE) as *const i64;
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds elements at `HEADER_SIZE`.
     unsafe { *data.add(index as usize) }
 }
 
@@ -341,7 +376,10 @@ extern "C" fn jit_aastore(ctx: *const u8, bci: i32, array_ptr: i64, index: i32, 
     }
 
     let data = (array_ptr as usize + HEADER_SIZE) as *mut i64;
-    unsafe { *data.add(index as usize) = value };
+    // SAFETY: non-null `array_ptr` was allocated by `alloc_array` with in-bounds writable elements at `HEADER_SIZE`.
+    unsafe {
+        *data.add(index as usize) = value;
+    }
 }
 
 fn test_runtime_helper_symbols() -> Vec<(&'static str, *const u8)> {
@@ -417,11 +455,15 @@ impl TestContext {
     }
 
     pub fn pending_exception(&self) -> i64 {
+        // SAFETY: `TestContext` is accessed only on the single thread running the test invocation.
         unsafe { *self.pending_exception.get() }
     }
 
     pub fn clear_pending(&self) {
-        unsafe { *self.pending_exception.get() = 0 };
+        // SAFETY: `TestContext` is accessed only on the single thread running the test invocation.
+        unsafe {
+            *self.pending_exception.get() = 0;
+        }
     }
 }
 
@@ -458,14 +500,19 @@ fn set_pending(ctx: *const u8, value: i64) {
     }
     // SAFETY: ctx points at a TestContext for the duration of the test.
     let ctx = unsafe { &*(ctx as *const TestContext) };
-    unsafe { *ctx.pending_exception.get() = value };
+    // SAFETY: single-threaded test callback has exclusive access to `pending_exception`.
+    unsafe {
+        *ctx.pending_exception.get() = value;
+    }
 }
 
 fn pending(ctx: *const u8) -> i64 {
     if ctx.is_null() {
         return 0;
     }
+    // SAFETY: non-null `ctx` points at a live, aligned `TestContext` for the duration of the test.
     let ctx = unsafe { &*(ctx as *const TestContext) };
+    // SAFETY: single-threaded test callback has non-conflicting access to `pending_exception`.
     unsafe { *ctx.pending_exception.get() }
 }
 
@@ -474,6 +521,7 @@ extern "C" fn jit_new(_ctx: *const u8, _bci: i32, _cp_class_index: i32) -> i64 {
 }
 
 extern "C" fn jit_anewarray(_ctx: *const u8, _bci: i32, _cp_class_index: i32, count: i32) -> i64 {
+    // SAFETY: test invokes `anewarray` with a non-negative `count` for `i64` object reference slots.
     unsafe { alloc_array(count, size_of::<i64>()) }
 }
 
@@ -488,65 +536,67 @@ extern "C" fn jit_multianewarray(
     if dims_len == 0 {
         return 0;
     }
+    // SAFETY: `dims_len > 0` guarantees `dims_ptr` points to at least one initialized `i32` dimension.
     let outermost = unsafe { *dims_ptr };
+    // SAFETY: test passes a valid non-negative outermost dimension for `i64` array elements.
     unsafe { alloc_array(outermost, size_of::<i64>()) }
 }
 
 extern "C" fn jit_getstatic_int(ctx: *const u8, _bci: i32, field_ref: i32) -> i32 {
-    match static_storage()
+    let value = static_storage()
         .lock()
         .expect("test")
         .get(&(ctx as usize, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Int(v)) => v,
         _ => 0,
     }
 }
 
 extern "C" fn jit_getstatic_long(ctx: *const u8, _bci: i32, field_ref: i32) -> i64 {
-    match static_storage()
+    let value = static_storage()
         .lock()
         .expect("test")
         .get(&(ctx as usize, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Long(v)) => v,
         _ => 0,
     }
 }
 
 extern "C" fn jit_getstatic_float(ctx: *const u8, _bci: i32, field_ref: i32) -> f32 {
-    match static_storage()
+    let value = static_storage()
         .lock()
         .expect("test")
         .get(&(ctx as usize, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Float(v)) => v,
         _ => 0.0,
     }
 }
 
 extern "C" fn jit_getstatic_double(ctx: *const u8, _bci: i32, field_ref: i32) -> f64 {
-    match static_storage()
+    let value = static_storage()
         .lock()
         .expect("test")
         .get(&(ctx as usize, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Double(v)) => v,
         _ => 0.0,
     }
 }
 
 extern "C" fn jit_getstatic_object(ctx: *const u8, _bci: i32, field_ref: i32) -> i64 {
-    match static_storage()
+    let value = static_storage()
         .lock()
         .expect("test")
         .get(&(ctx as usize, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Object(v)) => v,
         _ => 0,
     }
@@ -592,12 +642,12 @@ extern "C" fn jit_getfield_int(ctx: *const u8, _bci: i32, field_ref: i32, obj: i
         set_pending(ctx, next_object_id());
         return 0;
     }
-    match instance_storage()
+    let value = instance_storage()
         .lock()
         .expect("test")
         .get(&(obj, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Int(v)) => v,
         _ => 0,
     }
@@ -608,12 +658,12 @@ extern "C" fn jit_getfield_long(ctx: *const u8, _bci: i32, field_ref: i32, obj: 
         set_pending(ctx, next_object_id());
         return 0;
     }
-    match instance_storage()
+    let value = instance_storage()
         .lock()
         .expect("test")
         .get(&(obj, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Long(v)) => v,
         _ => 0,
     }
@@ -624,12 +674,12 @@ extern "C" fn jit_getfield_float(ctx: *const u8, _bci: i32, field_ref: i32, obj:
         set_pending(ctx, next_object_id());
         return 0.0;
     }
-    match instance_storage()
+    let value = instance_storage()
         .lock()
         .expect("test")
         .get(&(obj, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Float(v)) => v,
         _ => 0.0,
     }
@@ -640,12 +690,12 @@ extern "C" fn jit_getfield_double(ctx: *const u8, _bci: i32, field_ref: i32, obj
         set_pending(ctx, next_object_id());
         return 0.0;
     }
-    match instance_storage()
+    let value = instance_storage()
         .lock()
         .expect("test")
         .get(&(obj, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Double(v)) => v,
         _ => 0.0,
     }
@@ -656,12 +706,12 @@ extern "C" fn jit_getfield_object(ctx: *const u8, _bci: i32, field_ref: i32, obj
         set_pending(ctx, next_object_id());
         return 0;
     }
-    match instance_storage()
+    let value = instance_storage()
         .lock()
         .expect("test")
         .get(&(obj, field_ref as u32))
-        .copied()
-    {
+        .copied();
+    match value {
         Some(TestFieldValue::Object(v)) => v,
         _ => 0,
     }
@@ -770,15 +820,22 @@ extern "C" fn jit_exception_matches(ctx: *const u8, cp_class_index: i32) -> i32 
 extern "C" fn jit_take_pending_exception(ctx: *const u8) -> i64 {
     // SAFETY: ctx points at a TestContext for the duration of the test.
     let test_ctx = unsafe { &*(ctx as *const TestContext) };
+    // SAFETY: single-threaded test callback has exclusive access to `pending_exception`.
     let value = unsafe { *test_ctx.pending_exception.get() };
-    unsafe { *test_ctx.pending_exception.get() = 0 };
+    // SAFETY: single-threaded test callback has exclusive access to `pending_exception`.
+    unsafe {
+        *test_ctx.pending_exception.get() = 0;
+    }
     value
 }
 
 extern "C" fn jit_throw_npe(ctx: *const u8, _bci: i32) {
     // SAFETY: ctx points at a TestContext for the duration of the test.
     let test_ctx = unsafe { &*(ctx as *const TestContext) };
-    unsafe { *test_ctx.pending_exception.get() = -1 };
+    // SAFETY: single-threaded test callback has exclusive access to `pending_exception`.
+    unsafe {
+        *test_ctx.pending_exception.get() = -1;
+    }
 }
 
 // Synthetic identity only: actual string/class semantics live in VM tests.

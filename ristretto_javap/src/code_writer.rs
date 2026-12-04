@@ -1,5 +1,5 @@
 //! `Code` attribute, JVM bytecode instruction, exception table, line number table, local variable
-//! table, and `StackMapTable` formatting matching `OpenJDK` 25 `javap`.
+//! table, and `StackMapTable` formatting matching `OpenJDK` `javap`.
 
 use crate::attribute_writer;
 use crate::constant_writer::{

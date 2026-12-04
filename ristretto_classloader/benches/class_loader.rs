@@ -11,7 +11,7 @@ mod inner {
     use tokio::runtime::Runtime;
 
     fn benchmarks(criterion: &mut Criterion) {
-        bench_lifecycle(criterion).ok();
+        let _ = bench_lifecycle(criterion);
     }
 
     fn bench_lifecycle(criterion: &mut Criterion) -> Result<()> {

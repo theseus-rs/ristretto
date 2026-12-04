@@ -16,7 +16,7 @@ fn check_container<T: Trace + Send + Sync + 'static>(
     build: impl FnOnce(Cell) -> T,
     cell: impl FnOnce(&T) -> &Cell,
 ) -> Result<()> {
-    let child = Gc::try_new(gc, 42_u64)?.into_rooted();
+    let child = Gc::try_new(gc, 42u64)?.into_rooted();
     let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
     let parent = Gc::try_new(gc, build(RwLock::new(Some(child))))?;
     let moved = cell(&parent).write().take().expect("child");
@@ -43,9 +43,9 @@ fn nested_container_cells_root_values_before_mutable_escape() -> Result<()> {
         context.with(|| -> Result<()> {
             check_container(&gc, Some, |v| v.as_ref().expect("cell"))?;
             check_container(&gc, |c| vec![c], |v| v.first().expect("cell"))?;
-            check_container(&gc, |c| (c, 7_u64), |v| &v.0)?;
-            check_container(&gc, |c| (7_u64, c, 9_u64), |v| &v.1)?;
-            check_container(&gc, |c| HashMap::from([(7_u64, c)]), |v| &v[&7])?;
+            check_container(&gc, |c| (c, 7u64), |v| &v.0)?;
+            check_container(&gc, |c| (7u64, c, 9u64), |v| &v.1)?;
+            check_container(&gc, |c| HashMap::from([(7u64, c)]), |v| &v[&7])?;
             check_container(
                 &gc,
                 |c| HeapBuffer::from(vec![c]),
@@ -62,7 +62,7 @@ fn nested_container_cells_root_values_before_mutable_escape() -> Result<()> {
 #[test]
 fn detached_cells_do_not_demote_host_values_after_the_parent_dies() -> Result<()> {
     for gc in collectors() {
-        let child = Gc::try_new(&gc, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&gc, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let parent = Gc::try_new(&gc, RwLock::new(RwLock::new(Some(child))))?;
         let moved = std::mem::replace(&mut *parent.write(), RwLock::new(None));
@@ -88,7 +88,7 @@ fn detached_cells_do_not_demote_host_values_after_the_parent_dies() -> Result<()
 #[test]
 fn rebound_cells_restore_mutation_hooks_for_the_new_parent() -> Result<()> {
     for gc in collectors() {
-        let child = Gc::try_new(&gc, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&gc, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let old = Gc::try_new(&gc, RwLock::new(RwLock::new(Some(child))))?;
         let moved = std::mem::replace(&mut *old.write(), RwLock::new(None));
@@ -120,27 +120,31 @@ fn rebound_cells_restore_mutation_hooks_for_the_new_parent() -> Result<()> {
 #[test]
 fn nested_cell_cycles_are_reclaimed_after_their_roots_drop() -> Result<()> {
     struct Node {
-        edge: Vec<RwLock<Option<Gc<Node>>>>,
+        edge: Vec<RwLock<Option<Gc<Self>>>>,
     }
-    // SAFETY: every strong field and nested cell receives paired ownership hooks.
     #[expect(
         unsafe_code,
         reason = "recursive fixture implements the Trace ownership contract"
     )]
+    // SAFETY: every strong field and nested cell receives paired ownership hooks.
     unsafe impl Trace for Node {
-        fn trace(&self, gc: &GarbageCollector) {
-            self.edge.trace(gc);
+        fn trace(&self, collector: &GarbageCollector) {
+            self.edge.trace(collector);
         }
         fn root(&mut self) {
             self.edge.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
             // SAFETY: edge is a field of the supplied protected owner.
-            unsafe { self.edge.unroot(owner) };
+            unsafe {
+                self.edge.unroot(owner);
+            }
         }
         unsafe fn attach(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
             // SAFETY: construction protection covers every nested cell.
-            unsafe { self.edge.attach(owner) };
+            unsafe {
+                self.edge.attach(owner);
+            }
         }
     }
     for gc in collectors() {
@@ -179,14 +183,14 @@ fn partial_root_unwind_rebinds_nested_cells_before_releasing_the_writer() -> Res
         cell: Cell,
         once: bool,
     }
-    // SAFETY: the cell is traced and always rebound on guard cleanup, including unwind.
     #[expect(
         unsafe_code,
         reason = "fixture tests partial rooting under the Trace contract"
     )]
+    // SAFETY: the cell is traced and always rebound on guard cleanup, including unwind.
     unsafe impl Trace for Panics {
-        fn trace(&self, gc: &GarbageCollector) {
-            self.cell.trace(gc);
+        fn trace(&self, collector: &GarbageCollector) {
+            self.cell.trace(collector);
         }
         fn root(&mut self) {
             self.cell.root();
@@ -197,11 +201,13 @@ fn partial_root_unwind_rebinds_nested_cells_before_releasing_the_writer() -> Res
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
             // SAFETY: the guard retains exclusive access and the owning graph.
-            unsafe { self.cell.unroot(owner) };
+            unsafe {
+                self.cell.unroot(owner);
+            }
         }
     }
     for gc in collectors() {
-        let child = Gc::try_new(&gc, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&gc, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let parent = Gc::try_new(
             &gc,

@@ -9,7 +9,7 @@ fn final_mark_drain_traces_descendants_after_satb_closes() -> Result<()> {
                 .allocation_threshold(usize::MAX)
                 .build(),
         );
-        let leaf = Gc::new(&gc, 42_u64).into_rooted();
+        let leaf = Gc::new(&gc, 42u64).into_rooted();
         let leaf_header = leaf.header_ptr();
         let child = Gc::new(&gc, vec![leaf]).into_rooted();
         let child_header = child.header_ptr();
@@ -52,7 +52,7 @@ fn final_mark_drain_waits_for_admitted_mutator_work() {
             .allocation_threshold(usize::MAX)
             .build(),
     );
-    let leaf = Gc::new(&gc, 42_u64).into_rooted();
+    let leaf = Gc::new(&gc, 42u64).into_rooted();
     let leaf_header = leaf.header_ptr();
     let parent = Gc::new(&gc, vec![leaf]).into_rooted();
     gc.retire_idle_and_self_tlabs();
@@ -97,7 +97,7 @@ fn weak_target_in_allocating_block_retains_its_sweepable_children() -> Result<()
             .allocation_threshold(usize::MAX)
             .build(),
     );
-    let leaf = Gc::new(&gc, 42_u64).into_rooted();
+    let leaf = Gc::new(&gc, 42u64).into_rooted();
     let leaf_header = leaf.header_ptr();
     let leaf_id = leaf.identity();
     gc.retire_idle_and_self_tlabs();

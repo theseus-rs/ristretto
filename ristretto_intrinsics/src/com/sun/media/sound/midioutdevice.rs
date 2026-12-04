@@ -122,12 +122,9 @@ pub async fn n_open<T: ristretto_types::Thread + 'static>(
         let handle_id = audio.next_midi_out_id();
         let start_time_ms = web_sys::window()
             .and_then(|w| {
-                js_sys::Reflect::get(&w, &"performance".into())
-                    .ok()
-                    .and_then(|p| {
-                        p.dyn_ref::<web_sys::Performance>()
-                            .map(web_sys::Performance::now)
-                    })
+                let p = js_sys::Reflect::get(&w, &"performance".into()).ok()?;
+                p.dyn_ref::<web_sys::Performance>()
+                    .map(web_sys::Performance::now)
             })
             .unwrap_or(0.0);
 
@@ -205,7 +202,7 @@ pub fn n_send_long_message<T: ristretto_types::Thread + 'static>(
         let guard = audio.midi_out_handles().read();
         if let Some(handle) = guard.get(&handle_id)
             && let Ok(mut conn_guard) = handle.connection.lock()
-            && let Some(ref mut conn) = *conn_guard
+            && let Some(conn) = conn_guard.as_mut()
             && let Ok(bytes) = data.as_bytes()
         {
             let end = (length as usize).min(bytes.len());
@@ -230,7 +227,7 @@ pub fn n_send_long_message<T: ristretto_types::Thread + 'static>(
             .get_or_init(super::audio_state::AudioState::new)?;
         let guard = audio.midi_out_handles().read();
         if let Some(handle) = guard.get(&handle_id)
-            && let Some(ref output) = handle.midi_output
+            && let Some(output) = &handle.midi_output
             && let Ok(bytes) = data.as_bytes()
         {
             let end = (length as usize).min(bytes.len());
@@ -265,7 +262,7 @@ pub fn n_send_short_message<T: ristretto_types::Thread + 'static>(
         let guard = audio.midi_out_handles().read();
         if let Some(handle) = guard.get(&handle_id)
             && let Ok(mut conn_guard) = handle.connection.lock()
-            && let Some(ref mut conn) = *conn_guard
+            && let Some(conn) = conn_guard.as_mut()
         {
             let status = (packed_msg & 0xFF) as u8;
             let data1 = ((packed_msg >> 8) & 0xFF) as u8;
@@ -290,13 +287,13 @@ pub fn n_send_short_message<T: ristretto_types::Thread + 'static>(
             .get_or_init(super::audio_state::AudioState::new)?;
         let guard = audio.midi_out_handles().read();
         if let Some(handle) = guard.get(&handle_id)
-            && let Some(ref output) = handle.midi_output
+            && let Some(output) = &handle.midi_output
         {
             let status = (packed_msg & 0xFF) as u8;
             let data1 = ((packed_msg >> 8) & 0xFF) as u8;
             let data2 = ((packed_msg >> 16) & 0xFF) as u8;
             let msg = [status, data1, data2];
-            let js_array = js_sys::Uint8Array::from(&msg[..]);
+            let js_array = js_sys::Uint8Array::from(msg.as_slice());
             let _ = output.inner().send(&js_array);
         }
     }

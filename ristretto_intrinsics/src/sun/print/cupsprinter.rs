@@ -24,9 +24,10 @@ fn cups_server_from_env() -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let host = match raw.rfind(':') {
-        Some(idx) if !raw.starts_with('[') => &raw[..idx],
-        _ => raw,
+    let host = if raw.starts_with('[') {
+        raw
+    } else {
+        raw.rsplit_once(':').map_or(raw, |(host, _)| host)
     };
     Some(host.trim_matches(|c| c == '[' || c == ']').to_string())
 }
@@ -44,8 +45,8 @@ fn cups_port_from_env() -> i32 {
     if let Ok(value) = env::var("CUPS_SERVER") {
         let value = value.trim();
         if !value.starts_with('[')
-            && let Some(idx) = value.rfind(':')
-            && let Ok(port) = value[idx + 1..].parse::<i32>()
+            && let Some((_, port_str)) = value.rsplit_once(':')
+            && let Ok(port) = port_str.parse::<i32>()
             && (1..=65_535).contains(&port)
         {
             return port;
@@ -158,8 +159,8 @@ fn read_ppd(printer: &str) -> Option<String> {
 /// Splits a PPD `key/text` pair on the first unescaped `/` character.  Per the PPD spec the key
 /// is what CUPS uses programmatically and the text is the human-readable label shown in UIs.
 fn split_ppd_key(raw: &str) -> (String, String) {
-    if let Some(idx) = raw.find('/') {
-        (raw[..idx].to_string(), raw[idx + 1..].to_string())
+    if let Some((key, label)) = raw.split_once('/') {
+        (key.to_string(), label.to_string())
     } else {
         (raw.to_string(), raw.to_string())
     }
@@ -175,10 +176,10 @@ fn parse_ppd_option_choices(ppd: &str, option: &str) -> Vec<(String, String)> {
         let Some(rest) = line.strip_prefix(&prefix) else {
             continue;
         };
-        let Some(colon) = rest.find(':') else {
+        let Some((raw_key, _)) = rest.split_once(':') else {
             continue;
         };
-        let raw_key = rest[..colon].trim();
+        let raw_key = raw_key.trim();
         let (key, label) = split_ppd_key(raw_key);
         if !key.is_empty() {
             choices.push((key, label));

@@ -33,7 +33,7 @@ unsafe impl Trace for ConstructionBatch {
         let gc = owner.collector().upgrade().expect("fixture collector");
         if self.depth == 0 {
             for _ in 0..8 {
-                drop(Gc::try_new(&gc, std::hint::black_box(42_u64)).expect("temporary root"));
+                drop(Gc::try_new(&gc, std::hint::black_box(42u64)).expect("temporary root"));
             }
         } else {
             drop(

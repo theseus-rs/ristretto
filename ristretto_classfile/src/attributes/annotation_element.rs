@@ -110,7 +110,7 @@ pub enum AnnotationElement {
     /// Contains another `Annotation` structure.
     Annotation { annotation: Annotation },
     /// An array value, where each element is an `AnnotationElement`.
-    Array { values: Vec<AnnotationElement> },
+    Array { values: Vec<Self> },
 }
 
 impl AnnotationElement {
@@ -133,19 +133,19 @@ impl AnnotationElement {
     #[must_use]
     pub fn tag(&self) -> u8 {
         match self {
-            AnnotationElement::Byte { .. } => b'B',
-            AnnotationElement::Char { .. } => b'C',
-            AnnotationElement::Double { .. } => b'D',
-            AnnotationElement::Float { .. } => b'F',
-            AnnotationElement::Int { .. } => b'I',
-            AnnotationElement::Long { .. } => b'J',
-            AnnotationElement::Short { .. } => b'S',
-            AnnotationElement::Boolean { .. } => b'Z',
-            AnnotationElement::String { .. } => b's',
-            AnnotationElement::Enum { .. } => b'e',
-            AnnotationElement::Class { .. } => b'c',
-            AnnotationElement::Annotation { .. } => b'@',
-            AnnotationElement::Array { .. } => b'[',
+            Self::Byte { .. } => b'B',
+            Self::Char { .. } => b'C',
+            Self::Double { .. } => b'D',
+            Self::Float { .. } => b'F',
+            Self::Int { .. } => b'I',
+            Self::Long { .. } => b'J',
+            Self::Short { .. } => b'S',
+            Self::Boolean { .. } => b'Z',
+            Self::String { .. } => b's',
+            Self::Enum { .. } => b'e',
+            Self::Class { .. } => b'c',
+            Self::Annotation { .. } => b'@',
+            Self::Array { .. } => b'[',
         }
     }
 
@@ -186,60 +186,60 @@ impl AnnotationElement {
     /// assert!(AnnotationElement::from_bytes(&mut reader).is_err());
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<AnnotationElement> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         bytes.nested(Self::parse)
     }
 
-    fn parse(bytes: &mut ByteReader<'_>) -> Result<AnnotationElement> {
+    fn parse(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let tag = bytes.read_u8()?;
 
         let element = match tag {
-            b'B' => AnnotationElement::Byte {
+            b'B' => Self::Byte {
                 const_value_index: bytes.read_u16()?,
             },
-            b'C' => AnnotationElement::Char {
+            b'C' => Self::Char {
                 const_value_index: bytes.read_u16()?,
             },
-            b'D' => AnnotationElement::Double {
+            b'D' => Self::Double {
                 const_value_index: bytes.read_u16()?,
             },
-            b'F' => AnnotationElement::Float {
+            b'F' => Self::Float {
                 const_value_index: bytes.read_u16()?,
             },
-            b'I' => AnnotationElement::Int {
+            b'I' => Self::Int {
                 const_value_index: bytes.read_u16()?,
             },
-            b'J' => AnnotationElement::Long {
+            b'J' => Self::Long {
                 const_value_index: bytes.read_u16()?,
             },
-            b'S' => AnnotationElement::Short {
+            b'S' => Self::Short {
                 const_value_index: bytes.read_u16()?,
             },
-            b'Z' => AnnotationElement::Boolean {
+            b'Z' => Self::Boolean {
                 const_value_index: bytes.read_u16()?,
             },
-            b's' => AnnotationElement::String {
+            b's' => Self::String {
                 const_value_index: bytes.read_u16()?,
             },
-            b'e' => AnnotationElement::Enum {
+            b'e' => Self::Enum {
                 type_name_index: bytes.read_u16()?,
                 const_name_index: bytes.read_u16()?,
             },
-            b'c' => AnnotationElement::Class {
+            b'c' => Self::Class {
                 class_info_index: bytes.read_u16()?,
             },
             b'@' => {
                 let annotation = Annotation::from_bytes(bytes)?;
-                AnnotationElement::Annotation { annotation }
+                Self::Annotation { annotation }
             }
             b'[' => {
                 let values_count = bytes.read_u16()?;
                 let mut values = Vec::with_capacity(values_count as usize);
                 for _ in 0..values_count {
-                    let value = AnnotationElement::from_bytes(bytes)?;
+                    let value = Self::from_bytes(bytes)?;
                     values.push(value);
                 }
-                AnnotationElement::Array { values }
+                Self::Array { values }
             }
             _ => return Err(InvalidAnnotationElementTag(tag)),
         };
@@ -282,31 +282,31 @@ impl AnnotationElement {
     pub fn to_bytes(&self, bytes: &mut Vec<u8>) -> Result<()> {
         bytes.write_u8(self.tag())?;
         match self {
-            AnnotationElement::Byte { const_value_index }
-            | AnnotationElement::Char { const_value_index }
-            | AnnotationElement::Double { const_value_index }
-            | AnnotationElement::Float { const_value_index }
-            | AnnotationElement::Int { const_value_index }
-            | AnnotationElement::Long { const_value_index }
-            | AnnotationElement::Short { const_value_index }
-            | AnnotationElement::Boolean { const_value_index }
-            | AnnotationElement::String { const_value_index } => {
+            Self::Byte { const_value_index }
+            | Self::Char { const_value_index }
+            | Self::Double { const_value_index }
+            | Self::Float { const_value_index }
+            | Self::Int { const_value_index }
+            | Self::Long { const_value_index }
+            | Self::Short { const_value_index }
+            | Self::Boolean { const_value_index }
+            | Self::String { const_value_index } => {
                 bytes.write_u16::<BigEndian>(*const_value_index)?;
             }
-            AnnotationElement::Enum {
+            Self::Enum {
                 type_name_index,
                 const_name_index,
             } => {
                 bytes.write_u16::<BigEndian>(*type_name_index)?;
                 bytes.write_u16::<BigEndian>(*const_name_index)?;
             }
-            AnnotationElement::Class { class_info_index } => {
+            Self::Class { class_info_index } => {
                 bytes.write_u16::<BigEndian>(*class_info_index)?;
             }
-            AnnotationElement::Annotation { annotation } => {
+            Self::Annotation { annotation } => {
                 annotation.to_bytes(bytes)?;
             }
-            AnnotationElement::Array { values } => {
+            Self::Array { values } => {
                 let values_length = u16::try_from(values.len())?;
                 bytes.write_u16::<BigEndian>(values_length)?;
                 for value in values {
@@ -336,49 +336,49 @@ impl fmt::Display for AnnotationElement {
     /// let output = string_element.to_string();
     /// assert_eq!(output, "String { const_value_index: 42 }");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AnnotationElement::Byte { const_value_index } => {
+            Self::Byte { const_value_index } => {
                 write!(f, "Byte {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Char { const_value_index } => {
+            Self::Char { const_value_index } => {
                 write!(f, "Char {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Double { const_value_index } => {
+            Self::Double { const_value_index } => {
                 write!(f, "Double {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Float { const_value_index } => {
+            Self::Float { const_value_index } => {
                 write!(f, "Float {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Int { const_value_index } => {
+            Self::Int { const_value_index } => {
                 write!(f, "Int {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Long { const_value_index } => {
+            Self::Long { const_value_index } => {
                 write!(f, "Long {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Short { const_value_index } => {
+            Self::Short { const_value_index } => {
                 write!(f, "Short {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Boolean { const_value_index } => {
+            Self::Boolean { const_value_index } => {
                 write!(f, "Boolean {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::String { const_value_index } => {
+            Self::String { const_value_index } => {
                 write!(f, "String {{ const_value_index: {const_value_index} }}")
             }
-            AnnotationElement::Enum {
+            Self::Enum {
                 type_name_index,
                 const_name_index,
             } => write!(
                 f,
                 "Enum {{ type_name_index: {type_name_index}, const_name_index: {const_name_index} }}"
             ),
-            AnnotationElement::Class { class_info_index } => {
+            Self::Class { class_info_index } => {
                 write!(f, "Class {{ class_info_index: {class_info_index} }}")
             }
-            AnnotationElement::Annotation { annotation } => {
+            Self::Annotation { annotation } => {
                 write!(f, "Annotation {{ annotation: {annotation:?} }}")
             }
-            AnnotationElement::Array { values } => {
+            Self::Array { values } => {
                 write!(f, "Array {{ values: {values:?} }}")
             }
         }
@@ -405,7 +405,7 @@ mod test {
 
         let mut bytes = Vec::new();
         element.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(expected_bytes);
         assert_eq!(*element, AnnotationElement::from_bytes(&mut bytes)?);
         Ok(())

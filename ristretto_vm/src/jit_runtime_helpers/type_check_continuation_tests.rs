@@ -545,6 +545,10 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test matrix helper reports progress to stdout"
+)]
 async fn matrix() -> Result<()> {
     for concurrent in [false, true] {
         for compact in [false, true] {

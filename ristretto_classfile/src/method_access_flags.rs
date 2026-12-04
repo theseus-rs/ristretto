@@ -91,8 +91,8 @@ impl Default for MethodAccessFlags {
     /// assert!(flags.is_empty());
     /// assert_eq!(flags.bits(), 0);
     /// ```
-    fn default() -> MethodAccessFlags {
-        MethodAccessFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -121,9 +121,9 @@ impl MethodAccessFlags {
     /// assert_eq!(flags.bits(), 0x0009);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<MethodAccessFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let method_access_flags = MethodAccessFlags::from_bits_truncate(access_flags);
+        let method_access_flags = Self::from_bits_truncate(access_flags);
         Ok(method_access_flags)
     }
 
@@ -176,28 +176,28 @@ impl MethodAccessFlags {
     #[must_use]
     pub fn as_code(&self) -> String {
         let mut modifiers = Vec::new();
-        if self.contains(MethodAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             modifiers.push("public");
         }
-        if self.contains(MethodAccessFlags::PRIVATE) {
+        if self.contains(Self::PRIVATE) {
             modifiers.push("private");
         }
-        if self.contains(MethodAccessFlags::PROTECTED) {
+        if self.contains(Self::PROTECTED) {
             modifiers.push("protected");
         }
-        if self.contains(MethodAccessFlags::STATIC) {
+        if self.contains(Self::STATIC) {
             modifiers.push("static");
         }
-        if self.contains(MethodAccessFlags::ABSTRACT) {
+        if self.contains(Self::ABSTRACT) {
             modifiers.push("abstract");
         }
-        if self.contains(MethodAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             modifiers.push("final");
         }
-        if self.contains(MethodAccessFlags::SYNCHRONIZED) {
+        if self.contains(Self::SYNCHRONIZED) {
             modifiers.push("synchronized");
         }
-        if self.contains(MethodAccessFlags::NATIVE) {
+        if self.contains(Self::NATIVE) {
             modifiers.push("native");
         }
 
@@ -222,42 +222,42 @@ impl fmt::Display for MethodAccessFlags {
     /// let flags = MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC | MethodAccessFlags::FINAL;
     /// assert_eq!("(0x0019) ACC_PUBLIC, ACC_STATIC, ACC_FINAL", flags.to_string());
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(MethodAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             access_flags.push("ACC_PUBLIC");
         }
-        if self.contains(MethodAccessFlags::PRIVATE) {
+        if self.contains(Self::PRIVATE) {
             access_flags.push("ACC_PRIVATE");
         }
-        if self.contains(MethodAccessFlags::PROTECTED) {
+        if self.contains(Self::PROTECTED) {
             access_flags.push("ACC_PROTECTED");
         }
-        if self.contains(MethodAccessFlags::STATIC) {
+        if self.contains(Self::STATIC) {
             access_flags.push("ACC_STATIC");
         }
-        if self.contains(MethodAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             access_flags.push("ACC_FINAL");
         }
-        if self.contains(MethodAccessFlags::SYNCHRONIZED) {
+        if self.contains(Self::SYNCHRONIZED) {
             access_flags.push("ACC_SYNCHRONIZED");
         }
-        if self.contains(MethodAccessFlags::BRIDGE) {
+        if self.contains(Self::BRIDGE) {
             access_flags.push("ACC_BRIDGE");
         }
-        if self.contains(MethodAccessFlags::VARARGS) {
+        if self.contains(Self::VARARGS) {
             access_flags.push("ACC_VARARGS");
         }
-        if self.contains(MethodAccessFlags::NATIVE) {
+        if self.contains(Self::NATIVE) {
             access_flags.push("ACC_NATIVE");
         }
-        if self.contains(MethodAccessFlags::ABSTRACT) {
+        if self.contains(Self::ABSTRACT) {
             access_flags.push("ACC_ABSTRACT");
         }
-        if self.contains(MethodAccessFlags::STRICT) {
+        if self.contains(Self::STRICT) {
             access_flags.push("ACC_STRICT");
         }
-        if self.contains(MethodAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -275,7 +275,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

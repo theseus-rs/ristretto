@@ -46,15 +46,17 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller supplies this allocator's live pointer and layout.
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe {
+            System.dealloc(ptr, layout);
+        }
         released(layout.size());
     }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: preserve the caller's pointer, old layout, and requested new size.
-        let result = unsafe { System.realloc(ptr, layout, size) };
+        let result = unsafe { System.realloc(ptr, layout, new_size) };
         if !result.is_null() {
             released(layout.size());
-            allocated(result, size);
+            allocated(result, new_size);
         }
         result
     }
@@ -97,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "candidate" => true,
         _ => return Err("expected baseline or candidate".into()),
     };
-    let operations = args.get(2).map_or(Ok(10_000_u64), |s| s.parse())?;
+    let operations = args.get(2).map_or(Ok(10_000u64), |s| s.parse())?;
     if !(1..=100_000).contains(&operations) {
         return Err("operations must be 1..=100000".into());
     }

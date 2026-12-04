@@ -18,8 +18,8 @@ use ristretto_classfile::ConstantPool;
     reason = "field emission context and owning request"
 )]
 pub(crate) fn getstatic(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -40,7 +40,7 @@ pub(crate) fn getstatic(
         FieldKind::Double => helpers.getstatic_double,
         FieldKind::Object => helpers.getstatic_object,
     };
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder
             .ins()
             .call(helper, &[context_pointer, bci, field_ref]);
@@ -83,8 +83,8 @@ pub(crate) fn getstatic(
     reason = "field emission context and owning request"
 )]
 pub(crate) fn putstatic(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -112,7 +112,7 @@ pub(crate) fn putstatic(
         FieldKind::Double => helpers.putstatic_double,
         FieldKind::Object => helpers.putstatic_object,
     };
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         builder
             .ins()
             .call(helper, &[context_pointer, bci, field_ref, value]);

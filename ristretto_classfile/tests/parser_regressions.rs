@@ -99,7 +99,7 @@ fn attribute_payload_lengths_are_enforced() {
     let attr = code(&mut pool, vec![Instruction::Return]);
     let mut bytes = Vec::new();
     attr.to_bytes(&mut bytes).unwrap();
-    for length in [0_u32, 1, 12, 14, u32::MAX] {
+    for length in [0u32, 1, 12, 14, u32::MAX] {
         bytes[2..6].copy_from_slice(&length.to_be_bytes());
         assert!(Attribute::from_bytes(&pool, &mut ByteReader::new(&bytes)).is_err());
     }

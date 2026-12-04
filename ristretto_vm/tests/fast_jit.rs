@@ -69,8 +69,8 @@ fn fast_jit_tlab_shadow_frames_inlining_exceptions_and_barriers() -> Result<()> 
             .try_invoke("Test", "runTlabAndShadowFrameStress()J", &[] as &[Value])
             .await?
             .as_i64()?;
-        let mut expected_sum = 0_i64;
-        for iter in 0..4000_i64 {
+        let mut expected_sum = 0i64;
+        for iter in 0..4000i64 {
             let mark = iter & 63;
             expected_sum += 16 * mark + 120;
         }

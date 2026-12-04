@@ -248,9 +248,10 @@ pub(super) fn convert(mut samples: [u8; 4], input: i32, output: i32) -> [u8; 4] 
         if output == 1 {
             return samples;
         }
-        let (r, g, b) =
-            libjpeg_turbo_rs::decode::color::ycbcr_to_rgb_pixel(samples[0], samples[1], samples[2]);
-        samples[..3].copy_from_slice(&[r, g, b]);
+        let rgb: [u8; 3] =
+            libjpeg_turbo_rs::decode::color::ycbcr_to_rgb_pixel(samples[0], samples[1], samples[2])
+                .into();
+        samples[..3].copy_from_slice(&rgb);
         if input == 5 {
             for value in &mut samples[..3] {
                 *value = 255 - *value;

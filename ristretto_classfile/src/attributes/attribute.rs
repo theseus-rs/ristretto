@@ -173,7 +173,7 @@ pub enum Attribute {
         max_locals: u16,
         code: Vec<Instruction>,
         exception_table: Vec<ExceptionTableEntry>,
-        attributes: Vec<Attribute>,
+        attributes: Vec<Self>,
     },
 
     /// Represents a stack map table for type checking during bytecode verification.
@@ -797,14 +797,14 @@ impl Attribute {
             | Self::Exceptions { name_index, .. }
             | Self::InnerClasses { name_index, .. }
             | Self::EnclosingMethod { name_index, .. }
-            | Self::Synthetic { name_index, .. }
+            | Self::Synthetic { name_index }
             | Self::Signature { name_index, .. }
             | Self::SourceFile { name_index, .. }
             | Self::SourceDebugExtension { name_index, .. }
             | Self::LineNumberTable { name_index, .. }
             | Self::LocalVariableTable { name_index, .. }
             | Self::LocalVariableTypeTable { name_index, .. }
-            | Self::Deprecated { name_index, .. }
+            | Self::Deprecated { name_index }
             | Self::RuntimeVisibleAnnotations { name_index, .. }
             | Self::RuntimeInvisibleAnnotations { name_index, .. }
             | Self::RuntimeVisibleParameterAnnotations { name_index, .. }
@@ -877,37 +877,37 @@ impl Attribute {
     #[must_use]
     pub fn valid_for_version(&self, version: &Version) -> bool {
         match self {
-            Attribute::ConstantValue { .. } => *version >= VERSION_45_3,
-            Attribute::Code { .. } => *version >= VERSION_45_3,
-            Attribute::StackMapTable { .. } => *version >= VERSION_50_0,
-            Attribute::Exceptions { .. } => *version >= VERSION_45_3,
-            Attribute::InnerClasses { .. } => *version >= VERSION_45_3,
-            Attribute::EnclosingMethod { .. } => *version >= VERSION_49_0,
-            Attribute::Synthetic { .. } => *version >= VERSION_45_3,
-            Attribute::Signature { .. } => *version >= VERSION_49_0,
-            Attribute::SourceFile { .. } => *version >= VERSION_45_3,
-            Attribute::SourceDebugExtension { .. } => *version >= VERSION_49_0,
-            Attribute::LineNumberTable { .. } => *version >= VERSION_45_3,
-            Attribute::LocalVariableTable { .. } => *version >= VERSION_45_3,
-            Attribute::LocalVariableTypeTable { .. } => *version >= VERSION_49_0,
-            Attribute::Deprecated { .. } => *version >= VERSION_45_3,
-            Attribute::RuntimeVisibleAnnotations { .. } => *version >= VERSION_49_0,
-            Attribute::RuntimeInvisibleAnnotations { .. } => *version >= VERSION_49_0,
-            Attribute::RuntimeVisibleParameterAnnotations { .. } => *version >= VERSION_49_0,
-            Attribute::RuntimeInvisibleParameterAnnotations { .. } => *version >= VERSION_49_0,
-            Attribute::RuntimeVisibleTypeAnnotations { .. } => *version >= VERSION_52_0,
-            Attribute::RuntimeInvisibleTypeAnnotations { .. } => *version >= VERSION_52_0,
-            Attribute::AnnotationDefault { .. } => *version >= VERSION_49_0,
-            Attribute::BootstrapMethods { .. } => *version >= VERSION_51_0,
-            Attribute::MethodParameters { .. } => *version >= VERSION_52_0,
-            Attribute::Module { .. } => *version >= VERSION_53_0,
-            Attribute::ModulePackages { .. } => *version >= VERSION_53_0,
-            Attribute::ModuleMainClass { .. } => *version >= VERSION_53_0,
-            Attribute::NestHost { .. } => *version >= VERSION_55_0,
-            Attribute::NestMembers { .. } => *version >= VERSION_55_0,
-            Attribute::Record { .. } => *version >= VERSION_60_0,
-            Attribute::PermittedSubclasses { .. } => *version >= VERSION_61_0,
-            Attribute::Unknown { .. } => *version >= VERSION_45_3,
+            Self::ConstantValue { .. } => *version >= VERSION_45_3,
+            Self::Code { .. } => *version >= VERSION_45_3,
+            Self::StackMapTable { .. } => *version >= VERSION_50_0,
+            Self::Exceptions { .. } => *version >= VERSION_45_3,
+            Self::InnerClasses { .. } => *version >= VERSION_45_3,
+            Self::EnclosingMethod { .. } => *version >= VERSION_49_0,
+            Self::Synthetic { .. } => *version >= VERSION_45_3,
+            Self::Signature { .. } => *version >= VERSION_49_0,
+            Self::SourceFile { .. } => *version >= VERSION_45_3,
+            Self::SourceDebugExtension { .. } => *version >= VERSION_49_0,
+            Self::LineNumberTable { .. } => *version >= VERSION_45_3,
+            Self::LocalVariableTable { .. } => *version >= VERSION_45_3,
+            Self::LocalVariableTypeTable { .. } => *version >= VERSION_49_0,
+            Self::Deprecated { .. } => *version >= VERSION_45_3,
+            Self::RuntimeVisibleAnnotations { .. } => *version >= VERSION_49_0,
+            Self::RuntimeInvisibleAnnotations { .. } => *version >= VERSION_49_0,
+            Self::RuntimeVisibleParameterAnnotations { .. } => *version >= VERSION_49_0,
+            Self::RuntimeInvisibleParameterAnnotations { .. } => *version >= VERSION_49_0,
+            Self::RuntimeVisibleTypeAnnotations { .. } => *version >= VERSION_52_0,
+            Self::RuntimeInvisibleTypeAnnotations { .. } => *version >= VERSION_52_0,
+            Self::AnnotationDefault { .. } => *version >= VERSION_49_0,
+            Self::BootstrapMethods { .. } => *version >= VERSION_51_0,
+            Self::MethodParameters { .. } => *version >= VERSION_52_0,
+            Self::Module { .. } => *version >= VERSION_53_0,
+            Self::ModulePackages { .. } => *version >= VERSION_53_0,
+            Self::ModuleMainClass { .. } => *version >= VERSION_53_0,
+            Self::NestHost { .. } => *version >= VERSION_55_0,
+            Self::NestMembers { .. } => *version >= VERSION_55_0,
+            Self::Record { .. } => *version >= VERSION_60_0,
+            Self::PermittedSubclasses { .. } => *version >= VERSION_61_0,
+            Self::Unknown { .. } => *version >= VERSION_45_3,
         }
     }
 
@@ -957,7 +957,7 @@ impl Attribute {
     pub fn from_bytes(
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
-    ) -> Result<Attribute> {
+    ) -> Result<Self> {
         Self::from_bytes_in(constant_pool, bytes, AttributeLocation::Any)
     }
 
@@ -969,7 +969,7 @@ impl Attribute {
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
         location: AttributeLocation,
-    ) -> Result<Attribute> {
+    ) -> Result<Self> {
         let name_index = bytes.read_u16()?;
         let Some(Constant::Utf8(attribute_name)) = constant_pool.get_unchecked(name_index) else {
             return Err(InvalidAttributeNameIndex(name_index));
@@ -989,7 +989,7 @@ impl Attribute {
                 if info_length != 2 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::ConstantValue {
+                Self::ConstantValue {
                     name_index,
                     constant_value_index: bytes.read_u16()?,
                 }
@@ -1041,7 +1041,7 @@ impl Attribute {
                     // Frame encodings were parsed above. Java 6 frame offsets may
                     // be stale and must reach type checking before inference fallback.
                     if bytes.class_major_version == JAVA_6.major()
-                        && matches!(attribute, Attribute::StackMapTable { .. })
+                        && matches!(attribute, Self::StackMapTable { .. })
                     {
                         continue;
                     }
@@ -1051,7 +1051,7 @@ impl Attribute {
                         boundary,
                     )?;
                 }
-                Attribute::Code {
+                Self::Code {
                     name_index,
                     max_stack,
                     max_locals,
@@ -1067,7 +1067,7 @@ impl Attribute {
                     let stack_frame = StackFrame::from_bytes(bytes)?;
                     frames.push(stack_frame);
                 }
-                Attribute::StackMapTable { name_index, frames }
+                Self::StackMapTable { name_index, frames }
             }
             AttributeKind::Exceptions => {
                 let exception_indexes_count = bytes.read_u16()?;
@@ -1076,7 +1076,7 @@ impl Attribute {
                 for _ in 0..exception_indexes_count {
                     exception_indexes.push(bytes.read_u16()?);
                 }
-                Attribute::Exceptions {
+                Self::Exceptions {
                     name_index,
                     exception_indexes,
                 }
@@ -1089,7 +1089,7 @@ impl Attribute {
                     let inner_class = InnerClass::from_bytes(bytes)?;
                     classes.push(inner_class);
                 }
-                Attribute::InnerClasses {
+                Self::InnerClasses {
                     name_index,
                     classes,
                 }
@@ -1098,7 +1098,7 @@ impl Attribute {
                 if info_length != 4 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::EnclosingMethod {
+                Self::EnclosingMethod {
                     name_index,
                     class_index: bytes.read_u16()?,
                     method_index: bytes.read_u16()?,
@@ -1108,13 +1108,13 @@ impl Attribute {
                 if info_length != 0 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::Synthetic { name_index }
+                Self::Synthetic { name_index }
             }
             AttributeKind::Signature => {
                 if info_length != 2 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::Signature {
+                Self::Signature {
                     name_index,
                     signature_index: bytes.read_u16()?,
                 }
@@ -1123,7 +1123,7 @@ impl Attribute {
                 if info_length != 2 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::SourceFile {
+                Self::SourceFile {
                     name_index,
                     source_file_index: bytes.read_u16()?,
                 }
@@ -1132,13 +1132,13 @@ impl Attribute {
                 let debug_extension_bytes = bytes.read_bytes(info_length as usize)?;
                 let debug_extension = mutf8::from_bytes(debug_extension_bytes)?;
                 if mutf8::to_bytes(&debug_extension)? == debug_extension_bytes {
-                    Attribute::SourceDebugExtension {
+                    Self::SourceDebugExtension {
                         name_index,
                         debug_extension,
                     }
                 } else {
                     // Rust String cannot represent isolated UTF-16 surrogates. Preserve the bytes.
-                    Attribute::Unknown {
+                    Self::Unknown {
                         name_index,
                         info: debug_extension_bytes.to_vec(),
                     }
@@ -1151,7 +1151,7 @@ impl Attribute {
                 for _ in 0..line_number_table_count {
                     line_numbers.push(LineNumber::from_bytes(bytes)?);
                 }
-                Attribute::LineNumberTable {
+                Self::LineNumberTable {
                     name_index,
                     line_numbers,
                 }
@@ -1163,7 +1163,7 @@ impl Attribute {
                 for _ in 0..variables_count {
                     variables.push(LocalVariableTable::from_bytes(bytes)?);
                 }
-                Attribute::LocalVariableTable {
+                Self::LocalVariableTable {
                     name_index,
                     variables,
                 }
@@ -1175,7 +1175,7 @@ impl Attribute {
                 for _ in 0..variable_types_count {
                     variable_types.push(LocalVariableTypeTable::from_bytes(bytes)?);
                 }
-                Attribute::LocalVariableTypeTable {
+                Self::LocalVariableTypeTable {
                     name_index,
                     variable_types,
                 }
@@ -1184,7 +1184,7 @@ impl Attribute {
                 if info_length != 0 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::Deprecated { name_index }
+                Self::Deprecated { name_index }
             }
             AttributeKind::RuntimeVisibleAnnotations => {
                 let annotations_count = bytes.read_u16()?;
@@ -1194,7 +1194,7 @@ impl Attribute {
                     let annotation = Annotation::from_bytes(bytes)?;
                     annotations.push(annotation);
                 }
-                Attribute::RuntimeVisibleAnnotations {
+                Self::RuntimeVisibleAnnotations {
                     name_index,
                     annotations,
                 }
@@ -1207,7 +1207,7 @@ impl Attribute {
                     let annotation = Annotation::from_bytes(bytes)?;
                     annotations.push(annotation);
                 }
-                Attribute::RuntimeInvisibleAnnotations {
+                Self::RuntimeInvisibleAnnotations {
                     name_index,
                     annotations,
                 }
@@ -1221,7 +1221,7 @@ impl Attribute {
                     let parameter_annotation = ParameterAnnotation::from_bytes(bytes)?;
                     parameter_annotations.push(parameter_annotation);
                 }
-                Attribute::RuntimeVisibleParameterAnnotations {
+                Self::RuntimeVisibleParameterAnnotations {
                     name_index,
                     parameter_annotations,
                 }
@@ -1235,7 +1235,7 @@ impl Attribute {
                     let parameter_annotation = ParameterAnnotation::from_bytes(bytes)?;
                     parameter_annotations.push(parameter_annotation);
                 }
-                Attribute::RuntimeInvisibleParameterAnnotations {
+                Self::RuntimeInvisibleParameterAnnotations {
                     name_index,
                     parameter_annotations,
                 }
@@ -1248,7 +1248,7 @@ impl Attribute {
                     let type_annotation = TypeAnnotation::from_bytes(bytes)?;
                     type_annotations.push(type_annotation);
                 }
-                Attribute::RuntimeVisibleTypeAnnotations {
+                Self::RuntimeVisibleTypeAnnotations {
                     name_index,
                     type_annotations,
                 }
@@ -1261,14 +1261,14 @@ impl Attribute {
                     let type_annotation = TypeAnnotation::from_bytes(bytes)?;
                     type_annotations.push(type_annotation);
                 }
-                Attribute::RuntimeInvisibleTypeAnnotations {
+                Self::RuntimeInvisibleTypeAnnotations {
                     name_index,
                     type_annotations,
                 }
             }
             AttributeKind::AnnotationDefault => {
                 let element = AnnotationElement::from_bytes(bytes)?;
-                Attribute::AnnotationDefault {
+                Self::AnnotationDefault {
                     name_index,
                     element,
                 }
@@ -1281,7 +1281,7 @@ impl Attribute {
                     let bootstrap_method = BootstrapMethod::from_bytes(bytes)?;
                     methods.push(bootstrap_method);
                 }
-                Attribute::BootstrapMethods {
+                Self::BootstrapMethods {
                     name_index,
                     methods,
                 }
@@ -1294,7 +1294,7 @@ impl Attribute {
                     let method_parameters = MethodParameter::from_bytes(bytes)?;
                     parameters.push(method_parameters);
                 }
-                Attribute::MethodParameters {
+                Self::MethodParameters {
                     name_index,
                     parameters,
                 }
@@ -1335,7 +1335,7 @@ impl Attribute {
                     let provide = Provides::from_bytes(bytes)?;
                     provides.push(provide);
                 }
-                Attribute::Module {
+                Self::Module {
                     name_index,
                     module: Box::new(ModuleAttribute {
                         module_name_index,
@@ -1356,7 +1356,7 @@ impl Attribute {
                 for _ in 0..package_indexes_count {
                     package_indexes.push(bytes.read_u16()?);
                 }
-                Attribute::ModulePackages {
+                Self::ModulePackages {
                     name_index,
                     package_indexes,
                 }
@@ -1365,7 +1365,7 @@ impl Attribute {
                 if info_length != 2 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::ModuleMainClass {
+                Self::ModuleMainClass {
                     name_index,
                     main_class_index: bytes.read_u16()?,
                 }
@@ -1374,7 +1374,7 @@ impl Attribute {
                 if info_length != 2 {
                     return Err(InvalidAttributeLength(info_length));
                 }
-                Attribute::NestHost {
+                Self::NestHost {
                     name_index,
                     host_class_index: bytes.read_u16()?,
                 }
@@ -1386,7 +1386,7 @@ impl Attribute {
                 for _ in 0..class_indexes_count {
                     class_indexes.push(bytes.read_u16()?);
                 }
-                Attribute::NestMembers {
+                Self::NestMembers {
                     name_index,
                     class_indexes,
                 }
@@ -1399,7 +1399,7 @@ impl Attribute {
                     let record = Record::from_bytes(constant_pool, bytes)?;
                     records.push(record);
                 }
-                Attribute::Record {
+                Self::Record {
                     name_index,
                     records,
                 }
@@ -1411,14 +1411,14 @@ impl Attribute {
                 for _ in 0..class_indexes_count {
                     class_indexes.push(bytes.read_u16()?);
                 }
-                Attribute::PermittedSubclasses {
+                Self::PermittedSubclasses {
                     name_index,
                     class_indexes,
                 }
             }
             AttributeKind::Unknown => {
                 let info = bytes.read_bytes(info_length as usize)?.to_vec();
-                Attribute::Unknown { name_index, info }
+                Self::Unknown { name_index, info }
             }
         };
         if bytes.remaining() != 0 {
@@ -1430,11 +1430,13 @@ impl Attribute {
     fn from_bytes_code_attributes(
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
-    ) -> Result<Vec<Attribute>> {
+    ) -> Result<Vec<Self>> {
         let count = bytes.read_u16()?;
-        (0..count)
-            .map(|_| Self::from_bytes_in(constant_pool, bytes, AttributeLocation::Code))
-            .collect()
+        std::iter::repeat_with(|| {
+            Self::from_bytes_in(constant_pool, bytes, AttributeLocation::Code)
+        })
+        .take(usize::from(count))
+        .collect()
     }
 
     /// Serialize the Attribute to bytes.
@@ -1480,17 +1482,17 @@ impl Attribute {
         bytes.write_u32::<BigEndian>(0)?;
         let payload_start = bytes.len();
         match self {
-            Attribute::ConstantValue {
-                name_index: _,
+            Self::ConstantValue {
                 constant_value_index,
+                ..
             } => bytes.write_u16::<BigEndian>(*constant_value_index)?,
-            Attribute::Code {
-                name_index: _,
+            Self::Code {
                 max_stack,
                 max_locals,
                 code,
                 exception_table,
                 attributes,
+                ..
             } => {
                 bytes.write_u16::<BigEndian>(*max_stack)?;
                 bytes.write_u16::<BigEndian>(*max_locals)?;
@@ -1513,19 +1515,15 @@ impl Attribute {
                     attribute.to_bytes(bytes)?;
                 }
             }
-            Attribute::StackMapTable {
-                name_index: _,
-                frames,
-            } => {
+            Self::StackMapTable { frames, .. } => {
                 let frames_length = u16::try_from(frames.len())?;
                 bytes.write_u16::<BigEndian>(frames_length)?;
                 for frame in frames {
                     frame.to_bytes(bytes)?;
                 }
             }
-            Attribute::Exceptions {
-                name_index: _,
-                exception_indexes,
+            Self::Exceptions {
+                exception_indexes, ..
             } => {
                 let exception_indexes_length = u16::try_from(exception_indexes.len())?;
                 bytes.write_u16::<BigEndian>(exception_indexes_length)?;
@@ -1533,93 +1531,72 @@ impl Attribute {
                     bytes.write_u16::<BigEndian>(*exception_index)?;
                 }
             }
-            Attribute::InnerClasses {
-                name_index: _,
-                classes,
-            } => {
+            Self::InnerClasses { classes, .. } => {
                 let classes_length = u16::try_from(classes.len())?;
                 bytes.write_u16::<BigEndian>(classes_length)?;
                 for inner_class in classes {
                     inner_class.to_bytes(bytes)?;
                 }
             }
-            Attribute::EnclosingMethod {
-                name_index: _,
+            Self::EnclosingMethod {
                 class_index,
                 method_index,
+                ..
             } => {
                 bytes.write_u16::<BigEndian>(*class_index)?;
                 bytes.write_u16::<BigEndian>(*method_index)?;
             }
-            Attribute::Synthetic { name_index: _ } => {}
-            Attribute::Signature {
-                name_index: _,
-                signature_index,
+            Self::Synthetic { .. } => {}
+            Self::Signature {
+                signature_index, ..
             } => bytes.write_u16::<BigEndian>(*signature_index)?,
-            Attribute::SourceFile {
-                name_index: _,
-                source_file_index: sourcefile_index,
-            } => bytes.write_u16::<BigEndian>(*sourcefile_index)?,
-            Attribute::SourceDebugExtension {
-                name_index: _,
-                debug_extension,
+            Self::SourceFile {
+                source_file_index, ..
+            } => bytes.write_u16::<BigEndian>(*source_file_index)?,
+            Self::SourceDebugExtension {
+                debug_extension, ..
             } => {
                 bytes.extend_from_slice(&mutf8::to_bytes(debug_extension)?);
             }
-            Attribute::LineNumberTable {
-                name_index: _,
-                line_numbers,
-            } => {
+            Self::LineNumberTable { line_numbers, .. } => {
                 let line_numbers_length = u16::try_from(line_numbers.len())?;
                 bytes.write_u16::<BigEndian>(line_numbers_length)?;
                 for line_number in line_numbers {
                     line_number.to_bytes(bytes)?;
                 }
             }
-            Attribute::LocalVariableTable {
-                name_index: _,
-                variables,
-            } => {
+            Self::LocalVariableTable { variables, .. } => {
                 let variables_length = u16::try_from(variables.len())?;
                 bytes.write_u16::<BigEndian>(variables_length)?;
                 for variable in variables {
                     variable.to_bytes(bytes)?;
                 }
             }
-            Attribute::LocalVariableTypeTable {
-                name_index: _,
-                variable_types,
-            } => {
+            Self::LocalVariableTypeTable { variable_types, .. } => {
                 let variable_types_length = u16::try_from(variable_types.len())?;
                 bytes.write_u16::<BigEndian>(variable_types_length)?;
                 for variable_type in variable_types {
                     variable_type.to_bytes(bytes)?;
                 }
             }
-            Attribute::Deprecated { name_index: _ } => {}
-            Attribute::RuntimeVisibleAnnotations {
-                name_index: _,
-                annotations,
-            } => {
+            Self::Deprecated { .. } => {}
+            Self::RuntimeVisibleAnnotations { annotations, .. } => {
                 let annotations_length = u16::try_from(annotations.len())?;
                 bytes.write_u16::<BigEndian>(annotations_length)?;
                 for annotation in annotations {
                     annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::RuntimeInvisibleAnnotations {
-                name_index: _,
-                annotations,
-            } => {
+            Self::RuntimeInvisibleAnnotations { annotations, .. } => {
                 let annotations_length = u16::try_from(annotations.len())?;
                 bytes.write_u16::<BigEndian>(annotations_length)?;
                 for annotation in annotations {
                     annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::RuntimeVisibleParameterAnnotations {
-                name_index: _,
+            Self::RuntimeVisibleParameterAnnotations {
                 parameter_annotations,
+                ..
             } => {
                 let parameter_annotations_length = u8::try_from(parameter_annotations.len())?;
                 bytes.write_u8(parameter_annotations_length)?;
@@ -1627,9 +1604,9 @@ impl Attribute {
                     parameter_annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::RuntimeInvisibleParameterAnnotations {
-                name_index: _,
+            Self::RuntimeInvisibleParameterAnnotations {
                 parameter_annotations,
+                ..
             } => {
                 let parameter_annotations_length = u8::try_from(parameter_annotations.len())?;
                 bytes.write_u8(parameter_annotations_length)?;
@@ -1637,9 +1614,8 @@ impl Attribute {
                     parameter_annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::RuntimeVisibleTypeAnnotations {
-                name_index: _,
-                type_annotations,
+            Self::RuntimeVisibleTypeAnnotations {
+                type_annotations, ..
             } => {
                 let type_annotations_length = u16::try_from(type_annotations.len())?;
                 bytes.write_u16::<BigEndian>(type_annotations_length)?;
@@ -1647,9 +1623,8 @@ impl Attribute {
                     type_annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::RuntimeInvisibleTypeAnnotations {
-                name_index: _,
-                type_annotations,
+            Self::RuntimeInvisibleTypeAnnotations {
+                type_annotations, ..
             } => {
                 let type_annotations_length = u16::try_from(type_annotations.len())?;
                 bytes.write_u16::<BigEndian>(type_annotations_length)?;
@@ -1657,33 +1632,24 @@ impl Attribute {
                     type_annotation.to_bytes(bytes)?;
                 }
             }
-            Attribute::AnnotationDefault {
-                name_index: _,
-                element,
-            } => {
+            Self::AnnotationDefault { element, .. } => {
                 element.to_bytes(bytes)?;
             }
-            Attribute::BootstrapMethods {
-                name_index: _,
-                methods,
-            } => {
+            Self::BootstrapMethods { methods, .. } => {
                 let methods_length = u16::try_from(methods.len())?;
                 bytes.write_u16::<BigEndian>(methods_length)?;
                 for method in methods {
                     method.to_bytes(bytes)?;
                 }
             }
-            Attribute::MethodParameters {
-                name_index: _,
-                parameters,
-            } => {
+            Self::MethodParameters { parameters, .. } => {
                 let parameters_length = u8::try_from(parameters.len())?;
                 bytes.write_u8(parameters_length)?;
                 for parameter in parameters {
                     parameter.to_bytes(bytes)?;
                 }
             }
-            Attribute::Module { module, .. } => {
+            Self::Module { module, .. } => {
                 let ModuleAttribute {
                     module_name_index,
                     flags,
@@ -1728,9 +1694,8 @@ impl Attribute {
                     provide.to_bytes(bytes)?;
                 }
             }
-            Attribute::ModulePackages {
-                name_index: _,
-                package_indexes,
+            Self::ModulePackages {
+                package_indexes, ..
             } => {
                 let package_indexes_length = u16::try_from(package_indexes.len())?;
                 bytes.write_u16::<BigEndian>(package_indexes_length)?;
@@ -1738,48 +1703,34 @@ impl Attribute {
                     bytes.write_u16::<BigEndian>(*package_index)?;
                 }
             }
-            Attribute::ModuleMainClass {
-                name_index: _,
-                main_class_index,
+            Self::ModuleMainClass {
+                main_class_index, ..
             } => bytes.write_u16::<BigEndian>(*main_class_index)?,
-            Attribute::NestHost {
-                name_index: _,
-                host_class_index,
+            Self::NestHost {
+                host_class_index, ..
             } => bytes.write_u16::<BigEndian>(*host_class_index)?,
-            Attribute::NestMembers {
-                name_index: _,
-                class_indexes,
-            } => {
+            Self::NestMembers { class_indexes, .. } => {
                 let class_indexes_length = u16::try_from(class_indexes.len())?;
                 bytes.write_u16::<BigEndian>(class_indexes_length)?;
                 for class_index in class_indexes {
                     bytes.write_u16::<BigEndian>(*class_index)?;
                 }
             }
-            Attribute::Record {
-                name_index: _,
-                records,
-            } => {
+            Self::Record { records, .. } => {
                 let records_length = u16::try_from(records.len())?;
                 bytes.write_u16::<BigEndian>(records_length)?;
                 for record in records {
                     record.to_bytes(bytes)?;
                 }
             }
-            Attribute::PermittedSubclasses {
-                name_index: _,
-                class_indexes,
-            } => {
+            Self::PermittedSubclasses { class_indexes, .. } => {
                 let class_indexes_length = u16::try_from(class_indexes.len())?;
                 bytes.write_u16::<BigEndian>(class_indexes_length)?;
                 for class_index in class_indexes {
                     bytes.write_u16::<BigEndian>(*class_index)?;
                 }
             }
-            Attribute::Unknown {
-                name_index: _,
-                info,
-            } => bytes.extend_from_slice(info),
+            Self::Unknown { info, .. } => bytes.extend_from_slice(info),
         }
 
         let length = u32::try_from(bytes.len() - payload_start)?;
@@ -1838,7 +1789,7 @@ impl fmt::Display for Attribute {
     /// ```
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Attribute::Module { name_index, module } => f
+            Self::Module { name_index, module } => f
                 .debug_struct("Module")
                 .field("name_index", name_index)
                 .field("module_name_index", &module.module_name_index)
@@ -1850,7 +1801,7 @@ impl fmt::Display for Attribute {
                 .field("uses", &module.uses)
                 .field("provides", &module.provides)
                 .finish()?,
-            Attribute::Code {
+            Self::Code {
                 max_stack,
                 max_locals,
                 code,
@@ -1874,7 +1825,7 @@ impl fmt::Display for Attribute {
 
                 for attribute in attributes {
                     match attribute {
-                        Attribute::LineNumberTable { line_numbers, .. } => {
+                        Self::LineNumberTable { line_numbers, .. } => {
                             writeln!(f, "  LineNumberTable:")?;
                             for line_number in line_numbers {
                                 let start_pc = line_number.start_pc;
@@ -1886,7 +1837,7 @@ impl fmt::Display for Attribute {
                     }
                 }
             }
-            Attribute::StackMapTable { frames, .. } => {
+            Self::StackMapTable { frames, .. } => {
                 writeln!(f, "StackMapTable: number_of_entries = {}", frames.len())?;
                 for frame in frames {
                     writeln!(f, "{}", indent_lines(&frame.to_string(), "  "))?;
@@ -1956,7 +1907,7 @@ mod test {
 
         let mut bytes = Vec::new();
         attribute.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut reader = ByteReader::new(expected_bytes);
         assert_eq!(
             *attribute,
@@ -2028,7 +1979,7 @@ mod test {
         ];
         let stack_map_table = Attribute::StackMapTable {
             name_index: 4,
-            frames: frames.clone(),
+            frames,
         };
         let exception_table_entry = ExceptionTableEntry {
             range_pc: 0..1,
@@ -2112,7 +2063,7 @@ mod test {
 
         let mut bytes = Vec::new();
         attribute.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut reader = ByteReader::new(&expected_bytes);
 
         let code_attribute = Attribute::from_bytes(&constant_pool, &mut reader)?;
@@ -2849,7 +2800,7 @@ mod test {
 
         let mut bytes = Vec::new();
         attribute.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut reader = ByteReader::new(&expected_bytes);
         assert_eq!(
             attribute,

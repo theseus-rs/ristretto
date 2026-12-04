@@ -149,12 +149,10 @@ pub async fn get_children_for_node<T: Thread + 'static>(
             let mut child_set = HashSet::new();
             for key in domain.keys() {
                 if let Some(suffix) = key.strip_prefix(path.as_str())
-                    && let Some(slash_pos) = suffix.find('/')
+                    && let Some((child_name, _)) = suffix.split_once('/')
+                    && !child_name.is_empty()
                 {
-                    let child_name = &suffix[..slash_pos];
-                    if !child_name.is_empty() {
-                        child_set.insert(child_name.to_string());
-                    }
+                    child_set.insert(child_name.to_string());
                 }
             }
             child_set.into_iter().collect()
@@ -222,13 +220,8 @@ pub async fn get_keys_for_node<T: Thread + 'static>(
             domain
                 .keys()
                 .filter_map(|k| {
-                    k.strip_prefix(path.as_str()).and_then(|suffix| {
-                        if !suffix.is_empty() && !suffix.contains('/') {
-                            Some(suffix.to_string())
-                        } else {
-                            None
-                        }
-                    })
+                    let suffix = k.strip_prefix(path.as_str())?;
+                    (!suffix.is_empty() && !suffix.contains('/')).then(|| suffix.to_string())
                 })
                 .collect()
         } else {

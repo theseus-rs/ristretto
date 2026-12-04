@@ -234,13 +234,13 @@ impl StackFrame {
     #[must_use]
     pub fn frame_type(&self) -> u8 {
         match self {
-            StackFrame::SameFrame { frame_type }
-            | StackFrame::SameLocals1StackItemFrame { frame_type, .. }
-            | StackFrame::SameLocals1StackItemFrameExtended { frame_type, .. }
-            | StackFrame::ChopFrame { frame_type, .. }
-            | StackFrame::SameFrameExtended { frame_type, .. }
-            | StackFrame::AppendFrame { frame_type, .. }
-            | StackFrame::FullFrame { frame_type, .. } => *frame_type,
+            Self::SameFrame { frame_type }
+            | Self::SameLocals1StackItemFrame { frame_type, .. }
+            | Self::SameLocals1StackItemFrameExtended { frame_type, .. }
+            | Self::ChopFrame { frame_type, .. }
+            | Self::SameFrameExtended { frame_type, .. }
+            | Self::AppendFrame { frame_type, .. }
+            | Self::FullFrame { frame_type, .. } => *frame_type,
         }
     }
 
@@ -282,16 +282,16 @@ impl StackFrame {
     #[must_use]
     pub fn offset_delta(&self) -> u16 {
         match self {
-            StackFrame::SameFrame { frame_type } => u16::from(*frame_type),
-            StackFrame::SameLocals1StackItemFrame { frame_type, .. } => {
+            Self::SameFrame { frame_type } => u16::from(*frame_type),
+            Self::SameLocals1StackItemFrame { frame_type, .. } => {
                 let frame_type = u16::from(*frame_type);
                 frame_type.saturating_sub(64)
             }
-            StackFrame::AppendFrame { offset_delta, .. }
-            | StackFrame::ChopFrame { offset_delta, .. }
-            | StackFrame::FullFrame { offset_delta, .. }
-            | StackFrame::SameFrameExtended { offset_delta, .. }
-            | StackFrame::SameLocals1StackItemFrameExtended { offset_delta, .. } => *offset_delta,
+            Self::AppendFrame { offset_delta, .. }
+            | Self::ChopFrame { offset_delta, .. }
+            | Self::FullFrame { offset_delta, .. }
+            | Self::SameFrameExtended { offset_delta, .. }
+            | Self::SameLocals1StackItemFrameExtended { offset_delta, .. } => *offset_delta,
         }
     }
 
@@ -323,20 +323,20 @@ impl StackFrame {
     /// assert!(matches!(frame, StackFrame::SameFrame { frame_type: 10 }));
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<StackFrame> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let frame_type = bytes.read_u8()?;
         let frame = match frame_type {
-            0..=63 => StackFrame::SameFrame { frame_type },
+            0..=63 => Self::SameFrame { frame_type },
             64..=127 => {
                 let verification_type = VerificationType::from_bytes(bytes)?;
                 let stack = [verification_type];
-                StackFrame::SameLocals1StackItemFrame { frame_type, stack }
+                Self::SameLocals1StackItemFrame { frame_type, stack }
             }
             247 => {
                 let offset_delta = bytes.read_u16()?;
                 let verification_type = VerificationType::from_bytes(bytes)?;
                 let stack = [verification_type];
-                StackFrame::SameLocals1StackItemFrameExtended {
+                Self::SameLocals1StackItemFrameExtended {
                     frame_type,
                     offset_delta,
                     stack,
@@ -344,14 +344,14 @@ impl StackFrame {
             }
             248..=250 => {
                 let offset_delta = bytes.read_u16()?;
-                StackFrame::ChopFrame {
+                Self::ChopFrame {
                     frame_type,
                     offset_delta,
                 }
             }
             251 => {
                 let offset_delta = bytes.read_u16()?;
-                StackFrame::SameFrameExtended {
+                Self::SameFrameExtended {
                     frame_type,
                     offset_delta,
                 }
@@ -364,7 +364,7 @@ impl StackFrame {
                     let verification_type = VerificationType::from_bytes(bytes)?;
                     locals.push(verification_type);
                 }
-                StackFrame::AppendFrame {
+                Self::AppendFrame {
                     frame_type,
                     offset_delta,
                     locals,
@@ -386,7 +386,7 @@ impl StackFrame {
                     let verification_type = VerificationType::from_bytes(bytes)?;
                     stack.push(verification_type);
                 }
-                StackFrame::FullFrame {
+                Self::FullFrame {
                     frame_type,
                     offset_delta,
                     locals,
@@ -452,15 +452,15 @@ impl StackFrame {
     pub fn to_bytes(&self, bytes: &mut Vec<u8>) -> Result<()> {
         self.validate()?;
         match self {
-            StackFrame::SameFrame { frame_type } => {
+            Self::SameFrame { frame_type } => {
                 bytes.write_u8(*frame_type)?;
             }
-            StackFrame::SameLocals1StackItemFrame { frame_type, stack } => {
+            Self::SameLocals1StackItemFrame { frame_type, stack } => {
                 bytes.write_u8(*frame_type)?;
                 let stack = stack.first().ok_or(InvalidStackFrameType(*frame_type))?;
                 stack.to_bytes(bytes)?;
             }
-            StackFrame::SameLocals1StackItemFrameExtended {
+            Self::SameLocals1StackItemFrameExtended {
                 frame_type,
                 offset_delta,
                 stack,
@@ -470,21 +470,21 @@ impl StackFrame {
                 let stack = stack.first().ok_or(InvalidStackFrameType(*frame_type))?;
                 stack.to_bytes(bytes)?;
             }
-            StackFrame::ChopFrame {
+            Self::ChopFrame {
                 frame_type,
                 offset_delta,
             } => {
                 bytes.write_u8(*frame_type)?;
                 bytes.write_u16::<BigEndian>(*offset_delta)?;
             }
-            StackFrame::SameFrameExtended {
+            Self::SameFrameExtended {
                 frame_type,
                 offset_delta,
             } => {
                 bytes.write_u8(*frame_type)?;
                 bytes.write_u16::<BigEndian>(*offset_delta)?;
             }
-            StackFrame::AppendFrame {
+            Self::AppendFrame {
                 frame_type,
                 offset_delta,
                 locals,
@@ -495,7 +495,7 @@ impl StackFrame {
                     verification_type.to_bytes(bytes)?;
                 }
             }
-            StackFrame::FullFrame {
+            Self::FullFrame {
                 frame_type,
                 offset_delta,
                 locals,
@@ -538,12 +538,12 @@ impl fmt::Display for StackFrame {
     /// let output = same_frame.to_string();
     /// assert_eq!(output, "frame_type = 42 /* same */");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StackFrame::SameFrame { frame_type } => {
+            Self::SameFrame { frame_type } => {
                 write!(f, "frame_type = {frame_type} /* same */")
             }
-            StackFrame::SameLocals1StackItemFrame { frame_type, stack } => {
+            Self::SameLocals1StackItemFrame { frame_type, stack } => {
                 let header = format!("frame_type = {frame_type} /* same_locals_1_stack_item */");
                 writeln!(f, "{header}")?;
                 let stack = stack
@@ -553,7 +553,7 @@ impl fmt::Display for StackFrame {
                     .join(", ");
                 write!(f, "  stack = [ {stack} ]")
             }
-            StackFrame::SameLocals1StackItemFrameExtended {
+            Self::SameLocals1StackItemFrameExtended {
                 frame_type,
                 offset_delta,
                 stack,
@@ -571,21 +571,21 @@ impl fmt::Display for StackFrame {
                     .join(", ");
                 write!(f, "  stack = [ {stack} ]")
             }
-            StackFrame::ChopFrame {
+            Self::ChopFrame {
                 frame_type,
                 offset_delta,
             } => {
                 writeln!(f, "frame_type = {frame_type} /* chop */")?;
                 write!(f, "  offset_delta = {offset_delta}")
             }
-            StackFrame::SameFrameExtended {
+            Self::SameFrameExtended {
                 frame_type,
                 offset_delta,
             } => {
                 writeln!(f, "frame_type = {frame_type} /* same_frame_extended */")?;
                 write!(f, "  offset_delta = {offset_delta}")
             }
-            StackFrame::AppendFrame {
+            Self::AppendFrame {
                 frame_type,
                 offset_delta,
                 locals,
@@ -599,7 +599,7 @@ impl fmt::Display for StackFrame {
                     .join(", ");
                 write!(f, "  locals = [ {locals} ]")
             }
-            StackFrame::FullFrame {
+            Self::FullFrame {
                 frame_type,
                 offset_delta,
                 locals,
@@ -646,7 +646,7 @@ mod test {
     fn test_stack_frame(stack_frame: &StackFrame, expected_bytes: &[u8]) -> Result<()> {
         let mut bytes = Vec::new();
         stack_frame.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(expected_bytes);
         assert_eq!(*stack_frame, StackFrame::from_bytes(&mut bytes)?);
         Ok(())

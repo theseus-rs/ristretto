@@ -1211,7 +1211,7 @@ mod tests {
         let target = thread.class("double").await?.to_object(&thread).await?;
         let collector = vm.garbage_collector();
         let before = collector.statistics()?.bytes_live;
-        for n in [-0.0_f32, 1.25, f32::MAX, f32::MIN_POSITIVE] {
+        for n in [-0.0f32, 1.25, f32::MAX, f32::MIN_POSITIVE] {
             let value = adapt_value(&*thread, &source, &target, Some(Value::Float(n)))
                 .await?
                 .expect("double");

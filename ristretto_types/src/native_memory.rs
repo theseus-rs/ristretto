@@ -37,7 +37,7 @@ impl NativeMemory {
     /// Creates a new `NativeMemory` instance.
     #[must_use]
     pub fn new() -> Self {
-        NativeMemory {
+        Self {
             next_address: AtomicI64::new(0x1000_0000),
             memory: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
@@ -653,19 +653,19 @@ mod tests {
         let addr = allocate(&mem, 1024);
         mem.write_bytes(addr, &[42u8; 1024]);
 
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let mem = Arc::clone(&mem);
-                std::thread::spawn(move || {
-                    for _ in 0..1000 {
-                        let data = mem.read_bytes(addr, 1024);
-                        assert!(data.iter().all(|&b| b == 42));
-                        assert!(mem.contains(addr));
-                        assert_eq!(mem.read_i32(addr), Some(i32::from_ne_bytes([42; 4])));
-                    }
-                })
+        let handles: Vec<_> = std::iter::repeat_with(|| {
+            let mem = Arc::clone(&mem);
+            std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    let data = mem.read_bytes(addr, 1024);
+                    assert!(data.iter().all(|&b| b == 42));
+                    assert!(mem.contains(addr));
+                    assert_eq!(mem.read_i32(addr), Some(i32::from_ne_bytes([42; 4])));
+                }
             })
-            .collect();
+        })
+        .take(8)
+        .collect();
 
         for h in handles {
             h.join().expect("thread panicked");

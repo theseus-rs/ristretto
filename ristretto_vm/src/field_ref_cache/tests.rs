@@ -614,22 +614,22 @@ async fn receiver_cache_supports_concurrent_publication() -> Result<()> {
     }
     let gc = vm.garbage_collector();
     std::thread::scope(|scope| -> Result<()> {
-        let handles = (0..8)
-            .map(|_| {
-                let classes = &classes;
-                let resolved = &resolved;
-                scope.spawn(move || -> Result<()> {
-                    for class in classes {
-                        let object = GcObject::try_new_instance(gc, class)?;
-                        for value in 0..10 {
-                            resolved.put(&mut object.as_reference_mut()?, Value::Int(value))?;
-                            assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(value));
-                        }
+        let handles = std::iter::repeat_with(|| {
+            let classes = &classes;
+            let resolved = &resolved;
+            scope.spawn(move || -> Result<()> {
+                for class in classes {
+                    let object = GcObject::try_new_instance(gc, class)?;
+                    for value in 0..10 {
+                        resolved.put(&mut object.as_reference_mut()?, Value::Int(value))?;
+                        assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(value));
                     }
-                    Ok(())
-                })
+                }
+                Ok(())
             })
-            .collect::<Vec<_>>();
+        })
+        .take(8)
+        .collect::<Vec<_>>();
         for handle in handles {
             handle.join().expect("receiver access thread must finish")?;
         }

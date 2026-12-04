@@ -197,7 +197,7 @@ pub(crate) async fn wait<T: Thread + 'static>(
             .get(&(kqfd, ident, filter))
             .copied()
             .map_or(ident, |fd| usize::try_from(fd).unwrap_or_default());
-        let mut bytes = [0_u8; KEVENT_SIZE as usize];
+        let mut bytes = [0u8; KEVENT_SIZE as usize];
         bytes[0..8].copy_from_slice(&u64::try_from(ident).unwrap_or_default().to_ne_bytes());
         bytes[8..10].copy_from_slice(&filter.to_ne_bytes());
         bytes[10..12].copy_from_slice(&flags.to_ne_bytes());

@@ -1,14 +1,14 @@
 {
   "rust": {
-    "release": "1.100.0",
-    "commit": "0ef1bc386059596dada8fb65b50425aab2ea637a"
+    "release": "1.100.1",
+    "commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
   },
   "components": [
     {
-      "name": "Rust standard library 1.100.0",
+      "name": "Rust standard library 1.100.1",
       "directory": "rust",
       "repository": "https://github.com/rust-lang/rust",
-      "revision": "0ef1bc386059596dada8fb65b50425aab2ea637a",
+      "revision": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
       "license": "Apache-2.0 OR MIT",
       "files": [
         {

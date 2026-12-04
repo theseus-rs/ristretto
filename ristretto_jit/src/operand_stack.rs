@@ -18,7 +18,7 @@ pub struct OperandStack {
 impl OperandStack {
     /// Creates a new operand stack with the specified capacity.
     pub fn with_capacity(capacity: u16) -> Self {
-        OperandStack {
+        Self {
             stack: Vec::with_capacity(usize::from(capacity)),
             references: AHashSet::default(),
         }
@@ -36,7 +36,7 @@ impl OperandStack {
     /// Pushes a value of the specified type onto the stack.
     fn push_type(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         expected_type: Type,
         value: Value,
     ) -> Result<()> {
@@ -50,14 +50,14 @@ impl OperandStack {
     }
 
     /// Push an int value onto the operand stack.
-    pub fn push_int(&mut self, function_builder: &mut FunctionBuilder, value: Value) -> Result<()> {
+    pub fn push_int(&mut self, function_builder: &FunctionBuilder<'_>, value: Value) -> Result<()> {
         self.push_type(function_builder, types::I32, value)
     }
 
     /// Push a long value onto the operand stack.
     pub fn push_long(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         value: Value,
     ) -> Result<()> {
         self.push_type(function_builder, types::I64, value)
@@ -66,7 +66,7 @@ impl OperandStack {
     /// Push a float value onto the operand stack.
     pub fn push_float(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         value: Value,
     ) -> Result<()> {
         self.push_type(function_builder, types::F32, value)
@@ -75,7 +75,7 @@ impl OperandStack {
     /// Push a double value onto the operand stack.
     pub fn push_double(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         value: Value,
     ) -> Result<()> {
         self.push_type(function_builder, types::F64, value)
@@ -84,7 +84,7 @@ impl OperandStack {
     /// Push an object reference (pointer) onto the operand stack.
     pub fn push_object(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         value: Value,
     ) -> Result<()> {
         self.push_type(function_builder, types::I64, value)?;
@@ -104,7 +104,7 @@ impl OperandStack {
     /// Preserve their reference kinds before resetting the stack to those parameters.
     pub(crate) fn inherit_block_references(
         &mut self,
-        function_builder: &FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         block: Block,
     ) -> Result<()> {
         let parameters = function_builder.func.dfg.block_params(block);
@@ -132,7 +132,7 @@ impl OperandStack {
     /// Pop a value of the specified type from the stack.
     fn pop_type(
         &mut self,
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         expected_type: Type,
     ) -> Result<Value> {
         let value = self.pop()?;
@@ -146,27 +146,27 @@ impl OperandStack {
     }
 
     /// Pop an int from the operand stack.
-    pub fn pop_int(&mut self, function_builder: &mut FunctionBuilder) -> Result<Value> {
+    pub fn pop_int(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
         self.pop_type(function_builder, types::I32)
     }
 
     /// Pop a long from the operand stack.
-    pub fn pop_long(&mut self, function_builder: &mut FunctionBuilder) -> Result<Value> {
+    pub fn pop_long(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
         self.pop_type(function_builder, types::I64)
     }
 
     /// Pop a float from the operand stack.
-    pub fn pop_float(&mut self, function_builder: &mut FunctionBuilder) -> Result<Value> {
+    pub fn pop_float(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
         self.pop_type(function_builder, types::F32)
     }
 
     /// Pop a double from the operand stack.
-    pub fn pop_double(&mut self, function_builder: &mut FunctionBuilder) -> Result<Value> {
+    pub fn pop_double(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
         self.pop_type(function_builder, types::F64)
     }
 
     /// Pop an object reference (pointer) from the operand stack.
-    pub fn pop_object(&mut self, function_builder: &mut FunctionBuilder) -> Result<Value> {
+    pub fn pop_object(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
         self.pop_type(function_builder, types::I64)
     }
 
@@ -194,7 +194,7 @@ impl OperandStack {
     }
 
     /// Returns a vector of types based on the values in the stack.
-    pub fn to_type_vec(&self, function_builder: &FunctionBuilder) -> Vec<Type> {
+    pub fn to_type_vec(&self, function_builder: &FunctionBuilder<'_>) -> Vec<Type> {
         self.stack
             .iter()
             .map(|value| function_builder.func.dfg.value_type(*value))
@@ -202,7 +202,7 @@ impl OperandStack {
     }
 
     /// Sets the stack to the given values.
-    pub fn reset(&mut self, function_builder: &mut FunctionBuilder) -> Result<()> {
+    pub fn reset(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<()> {
         let Some(current_block) = function_builder.current_block() else {
             return Err(InternalError("No current block".to_string()));
         };
@@ -269,7 +269,7 @@ mod tests {
         assert!(operand_stack.is_empty());
         assert!(
             operand_stack
-                .push_type(&mut function_builder, types::F32, value)
+                .push_type(&function_builder, types::F32, value)
                 .is_err()
         );
         Ok(())
@@ -286,9 +286,9 @@ mod tests {
         let mut operand_stack = OperandStack::with_capacity(1);
         let value = function_builder.ins().iconst(types::I32, 42);
         assert!(operand_stack.is_empty());
-        operand_stack.push_int(&mut function_builder, value)?;
+        operand_stack.push_int(&function_builder, value)?;
         assert_eq!(operand_stack.len(), 1);
-        assert_eq!(operand_stack.pop_int(&mut function_builder)?, value);
+        assert_eq!(operand_stack.pop_int(&function_builder)?, value);
         assert!(operand_stack.is_empty());
         Ok(())
     }
@@ -304,9 +304,9 @@ mod tests {
         let mut operand_stack = OperandStack::with_capacity(1);
         let value = function_builder.ins().iconst(types::I64, 42);
         assert!(operand_stack.is_empty());
-        operand_stack.push_long(&mut function_builder, value)?;
+        operand_stack.push_long(&function_builder, value)?;
         assert_eq!(operand_stack.len(), 1);
-        assert_eq!(operand_stack.pop_long(&mut function_builder)?, value);
+        assert_eq!(operand_stack.pop_long(&function_builder)?, value);
         assert!(operand_stack.is_empty());
         Ok(())
     }
@@ -322,9 +322,9 @@ mod tests {
         let mut operand_stack = OperandStack::with_capacity(1);
         let value = function_builder.ins().f32const(42.1);
         assert!(operand_stack.is_empty());
-        operand_stack.push_float(&mut function_builder, value)?;
+        operand_stack.push_float(&function_builder, value)?;
         assert_eq!(operand_stack.len(), 1);
-        assert_eq!(operand_stack.pop_float(&mut function_builder)?, value);
+        assert_eq!(operand_stack.pop_float(&function_builder)?, value);
         assert!(operand_stack.is_empty());
         Ok(())
     }
@@ -340,9 +340,9 @@ mod tests {
         let mut operand_stack = OperandStack::with_capacity(1);
         let value = function_builder.ins().f64const(42.1);
         assert!(operand_stack.is_empty());
-        operand_stack.push_double(&mut function_builder, value)?;
+        operand_stack.push_double(&function_builder, value)?;
         assert_eq!(operand_stack.len(), 1);
-        assert_eq!(operand_stack.pop_double(&mut function_builder)?, value);
+        assert_eq!(operand_stack.pop_double(&function_builder)?, value);
         assert!(operand_stack.is_empty());
         Ok(())
     }
@@ -372,7 +372,7 @@ mod tests {
         let mut operand_stack = OperandStack::with_capacity(1);
         let value = function_builder.ins().iconst(types::I32, 42);
         operand_stack.push(value)?;
-        assert!(operand_stack.pop_long(&mut function_builder).is_err());
+        assert!(operand_stack.pop_long(&function_builder).is_err());
         Ok(())
     }
 
@@ -471,7 +471,7 @@ mod tests {
 
         operand_stack.push(int_value)?;
         assert_eq!(operand_stack.len(), 1);
-        operand_stack.reset(&mut function_builder)?;
+        operand_stack.reset(&function_builder)?;
         assert!(operand_stack.is_empty());
         Ok(())
     }
@@ -479,10 +479,10 @@ mod tests {
     #[test]
     fn test_reset_no_current_block_error() -> Result<()> {
         let (mut module_context, mut function_context) = create_function_builder_contexts()?;
-        let mut function_builder =
+        let function_builder =
             FunctionBuilder::new(&mut module_context.func, &mut function_context);
         let mut operand_stack = OperandStack::with_capacity(1);
-        assert!(operand_stack.reset(&mut function_builder).is_err());
+        assert!(operand_stack.reset(&function_builder).is_err());
         Ok(())
     }
 }

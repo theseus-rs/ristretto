@@ -42,6 +42,9 @@ pub async fn probe_0<T: Thread + 'static>(
     };
 
     #[expect(unsafe_code)]
+    // SAFETY: `extension` is readable for `extension_length` UTF-16 code units, every Core
+    // Foundation / UTI reference is checked non-null before use and released on every exit path,
+    // and `chars` has capacity for `cf_length` UTF-16 code units.
     let mime_type = unsafe {
         let extension_ref =
             CFStringCreateWithCharacters(std::ptr::null(), extension.as_ptr(), extension_length);

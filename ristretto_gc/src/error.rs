@@ -42,7 +42,7 @@ pub enum Error {
 
 impl<T> From<PoisonError<T>> for Error {
     fn from(error: PoisonError<T>) -> Self {
-        Error::LockError(format!("Poisoned lock: {error}"))
+        Self::LockError(format!("Poisoned lock: {error}"))
     }
 }
 

@@ -26,6 +26,7 @@ fn last_errno() -> i32 {
 async fn register_raw_fd<T: Thread + 'static>(thread: &Arc<T>, raw_fd: i32) -> Result<()> {
     use std::os::fd::FromRawFd;
     #[expect(unsafe_code)]
+    // SAFETY: `raw_fd` is a newly created, exclusively owned descriptor transferred into `File`.
     let std_file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
     let tokio_file = tokio::fs::File::from_std(std_file);
     let handle = FileHandle {
@@ -57,6 +58,7 @@ pub async fn configure_blocking<T: Thread + 'static>(
     #[cfg(target_os = "linux")]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `fcntl(F_GETFL)` takes no pointers and returns `-1` with `EBADF` for invalid fds.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -67,6 +69,7 @@ pub async fn configure_blocking<T: Thread + 'static>(
             flags | libc::O_NONBLOCK
         };
         #[expect(unsafe_code)]
+        // SAFETY: `fcntl(F_SETFL)` takes only scalar arguments and returns `-1` for invalid fds.
         let result = unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -134,6 +137,7 @@ pub async fn inotify_add_watch<T: Thread + 'static>(
             ristretto_types::Error::InternalError(format!("Invalid path: {error}"))
         })?;
         #[expect(clippy::cast_sign_loss, unsafe_code)]
+        // SAFETY: `c_path` is a valid NUL-terminated CString; invalid fds fail with errno.
         let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask as u32) };
         if wd < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -159,6 +163,7 @@ pub async fn inotify_init<T: Thread + 'static>(
     #[cfg(target_os = "linux")]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `inotify_init1` takes only flag bits and has no pointer arguments.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -188,6 +193,7 @@ pub async fn inotify_rm_watch<T: Thread + 'static>(
     #[cfg(target_os = "linux")]
     {
         #[expect(unsafe_code)]
+        // SAFETY: `inotify_rm_watch` takes only scalar arguments and reports errors via errno.
         let result = unsafe { libc::inotify_rm_watch(fd, wd) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -230,6 +236,7 @@ pub async fn poll<T: Thread + 'static>(
             ];
             loop {
                 #[expect(unsafe_code)]
+                // SAFETY: `fds` is a valid mutable 2-element `libc::pollfd` array matching count 2.
                 let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
                 if n < 0 {
                     let err = last_errno();
@@ -286,6 +293,7 @@ pub async fn socketpair<T: Thread + 'static>(
 
         let mut sv: [i32; 2] = [0; 2];
         #[expect(unsafe_code)]
+        // SAFETY: `sv` is a valid mutable 2-element `i32` array as required by `socketpair`.
         let result = unsafe {
             libc::socketpair(
                 libc::AF_UNIX,

@@ -35,7 +35,7 @@ pub(super) fn fixture(descriptor: &str, code: &[Instruction]) -> Result<ClassFil
     Ok(class)
 }
 
-fn compile(class: &ClassFile) -> Result<Function> {
+fn compile(class: &ClassFile<'_>) -> Result<Function> {
     Compiler::new()?.compile_requests(class, &class.methods[0], &[])
 }
 

@@ -553,7 +553,7 @@ pub static POLYMORPHIC_METHODS: LazyLock<AHashMap<(&'static str, &'static str), 
 /// This follows the
 /// [JVMS §5.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.5)
 /// for class initialization.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InitializationState {
     /// The class has been loaded but not yet initialized.
     #[default]
@@ -573,7 +573,7 @@ pub enum InitializationState {
 }
 
 /// The action to take after calling `begin_initialization`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitializationAction {
     /// The class needs to be initialized by the calling thread.
     ShouldInitialize,
@@ -652,12 +652,12 @@ pub struct Class {
     name_str: String,
     /// Set only by an explicit hidden-class definition.
     hidden: bool,
-    dynamic_nest_host: OnceLock<Arc<Class>>,
+    dynamic_nest_host: OnceLock<Arc<Self>>,
     /// The base element class of an object array, including hidden-definition metadata.
-    array_base_class: Option<Arc<Class>>,
+    array_base_class: Option<Arc<Self>>,
     source_file: Option<String>,
     class_file: Arc<ClassFile<'static>>,
-    parent: RwLock<Option<Arc<Class>>>,
+    parent: RwLock<Option<Arc<Self>>>,
     /// Published after linking; ancestor slots are a stable prefix of descendant layouts.
     field_layout: OnceLock<InstanceLayout>,
     /// Fast-path single-VM cache mapping collector address -> registered Immix `TypeTable` ID.
@@ -667,7 +667,7 @@ pub struct Class {
     extra_type_ids: OnceLock<Mutex<Vec<(usize, u32)>>>,
     /// Verification is independent of linking and initialization.
     verification: OnceLock<std::result::Result<(), String>>,
-    interfaces: RwLock<Vec<Arc<Class>>>,
+    interfaces: RwLock<Vec<Arc<Self>>>,
     /// Static fields declared in this class.
     /// These are initialized during class initialization (`<clinit>`).
     /// Compile-time constants are initialized from `ConstantValue` attributes.
@@ -723,7 +723,7 @@ impl Class {
     pub(crate) fn from_array(
         class_loader: Option<Weak<ClassLoader>>,
         class_file: ClassFile<'static>,
-        array_base_class: Option<Arc<Class>>,
+        array_base_class: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let class =
             Self::from_definition(class_loader, Arc::new(class_file), false, array_base_class)?;
@@ -742,7 +742,7 @@ impl Class {
         class_loader: Option<Weak<ClassLoader>>,
         mut class_file: Arc<ClassFile<'static>>,
         hidden: bool,
-        array_base_class: Option<Arc<Class>>,
+        array_base_class: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let mut source_file = None;
 
@@ -1005,8 +1005,7 @@ impl Class {
     #[must_use]
     pub fn package(&self) -> &str {
         let name = self.name();
-        let index = name.rfind('/').unwrap_or(name.len());
-        &name[..index]
+        name.rsplit_once('/').map_or(name, |(package, _)| package)
     }
 
     /// Get the module name this class belongs to.
@@ -1116,7 +1115,7 @@ impl Class {
 
     /// Get the resolved base element definition of an object array.
     #[must_use]
-    pub fn array_base_class(&self) -> Option<&Arc<Class>> {
+    pub fn array_base_class(&self) -> Option<&Arc<Self>> {
         self.array_base_class.as_ref()
     }
 
@@ -1319,7 +1318,7 @@ impl Class {
 
     /// The nest inherited when the VM defined this class as a dynamic nestmate.
     #[must_use]
-    pub fn dynamic_nest_host(&self) -> Option<&Arc<Class>> {
+    pub fn dynamic_nest_host(&self) -> Option<&Arc<Self>> {
         self.dynamic_nest_host.get()
     }
 
@@ -1327,7 +1326,7 @@ impl Class {
     ///
     /// # Errors
     /// Returns an error if a host was already installed.
-    pub fn set_dynamic_nest_host(&self, host: Arc<Class>) -> Result<()> {
+    pub fn set_dynamic_nest_host(&self, host: Arc<Self>) -> Result<()> {
         self.dynamic_nest_host
             .set(host)
             .map_err(|_| InternalError(format!("Nest host already set for {}", self.name())))
@@ -1352,7 +1351,7 @@ impl Class {
     /// # Errors
     ///
     /// if the parent class cannot be accessed due to a poisoned lock.
-    pub fn parent(&self) -> Result<Option<Arc<Class>>> {
+    pub fn parent(&self) -> Result<Option<Arc<Self>>> {
         let parent_guard = self
             .parent
             .read()
@@ -1368,7 +1367,7 @@ impl Class {
     /// # Errors
     ///
     /// if the parent class cannot be set due to a poisoned lock.
-    pub fn set_parent(&self, parent: Option<Arc<Class>>) -> Result<()> {
+    pub fn set_parent(&self, parent: Option<Arc<Self>>) -> Result<()> {
         let mut parent_guard = self
             .parent
             .write()
@@ -1394,7 +1393,7 @@ impl Class {
     /// # Errors
     ///
     /// if the interfaces cannot be accessed due to a poisoned lock.
-    pub fn interfaces(&self) -> Result<Vec<Arc<Class>>> {
+    pub fn interfaces(&self) -> Result<Vec<Arc<Self>>> {
         let parent_guard = self
             .interfaces
             .read()
@@ -1408,7 +1407,7 @@ impl Class {
     /// # Errors
     ///
     /// if the interfaces cannot be set due to a poisoned lock.
-    pub fn set_interfaces(&self, interfaces: Vec<Arc<Class>>) -> Result<()> {
+    pub fn set_interfaces(&self, interfaces: Vec<Arc<Self>>) -> Result<()> {
         let mut interfaces_guard = self
             .interfaces
             .write()
@@ -1507,9 +1506,10 @@ impl Class {
         fields.extend(self.object_fields.iter().cloned());
         let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
             pack_class_fields(parent_layout, &self.object_fields);
-        let reference_kind = self
-            .declared_reference_kind()
-            .or_else(|| parent_layout.and_then(|layout| layout.reference_kind));
+        let reference_kind = self.declared_reference_kind().or_else(|| {
+            let layout = parent_layout?;
+            layout.reference_kind
+        });
         // Resolve the declaring class once. A subclass may declare a strong field with
         // the same name and descriptor, while its inherited slot stays at the same offset.
         // Standalone synthetic reference classes without a `java/lang/ref/Reference` parent
@@ -2349,9 +2349,9 @@ impl Class {
     /// # Errors
     ///
     /// if the parent class cannot be accessed due to a poisoned lock.
-    pub fn is_subclass_of(&self, class: &Class) -> Result<bool> {
-        let mut current: Option<Arc<Class>> = self.parent()?;
-        while let Some(ref parent) = current {
+    pub fn is_subclass_of(&self, class: &Self) -> Result<bool> {
+        let mut current: Option<Arc<Self>> = self.parent()?;
+        while let Some(parent) = current {
             if std::ptr::eq(parent.as_ref(), class) {
                 return Ok(true);
             }
@@ -2792,7 +2792,7 @@ mod tests {
         let string_class = string_class().await?;
         let parent = string_class
             .parent()?
-            .ok_or(Error::ClassNotFound("java.lang.Object".to_string()))?;
+            .ok_or_else(|| Error::ClassNotFound("java.lang.Object".to_string()))?;
         assert_eq!("java/lang/Object", parent.name());
         Ok(())
     }

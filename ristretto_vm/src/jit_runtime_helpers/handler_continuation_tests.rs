@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 fn handlers(
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
     method: &mut ristretto_classfile::Method,
     entries: &[ExceptionTableEntry],
 ) -> Result<()> {

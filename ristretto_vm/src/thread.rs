@@ -820,7 +820,7 @@ impl ParkState {
 pub struct Thread {
     id: u64,
     vm: Weak<VM>,
-    thread: Weak<Thread>,
+    thread: Weak<Self>,
     name: Arc<RwLock<String>>,
     java_object: Arc<RwLock<Value>>,
     stack: parking_lot::RwLock<JavaStack>,
@@ -923,7 +923,7 @@ impl Thread {
         let max_stack_slots = max_stack_size / JAVA_STACK_SLOT_SIZE;
         let name = format!("Thread-{id}");
         let java_object = Value::Object(None);
-        let thread = Arc::new_cyclic(|thread| Thread {
+        let thread = Arc::new_cyclic(|thread| Self {
             id,
             vm: vm_ref,
             thread: thread.clone(),
@@ -1724,7 +1724,7 @@ impl Thread {
         }
 
         let result = load_result?;
-        if let Some(ref value) = result
+        if let Some(value) = &result
             && !value.is_null()
         {
             let class =
@@ -1924,7 +1924,7 @@ impl Thread {
         // Step 8: <clinit> threw, so mark the class as erroneous.
         let error_msg = format!("{error:#}");
         class.fail_initialization(error_msg.clone())?;
-        let crate::Error::Throwable(ref cause) = error else {
+        let crate::Error::Throwable(cause) = &error else {
             return Err(ExceptionInInitializerError(error_msg).into());
         };
         let cause_class = cause.as_object_ref()?.class().clone();
@@ -2043,9 +2043,10 @@ impl Thread {
     {
         let class = self.class(class).await?;
         let method = method.as_ref();
-        let index = method.find('(').unwrap_or_default();
-        let name = &method[..index];
-        let descriptor = &method[index..];
+        let (name, descriptor) = method
+            .find('(')
+            .and_then(|index| method.split_at_checked(index))
+            .unwrap_or(("", method));
         let resolved = class.resolve_method(name, descriptor)?;
         let parameters = process_values(self, parameters).await?;
         let target = if resolved.method.is_static()
@@ -2905,6 +2906,10 @@ impl Thread {
     }
 
     /// Print the stack trace. Used for debugging.
+    #[expect(
+        clippy::print_stderr,
+        reason = "diagnostic stack trace printer writes to stderr"
+    )]
     pub(crate) async fn print_stack_trace(&self) {
         let name = self.name().await;
         eprintln!("Thread: {name}");
@@ -2943,72 +2948,72 @@ impl ristretto_types::Thread for Thread {
     }
 
     fn vm(&self) -> Result<Arc<VM>> {
-        Thread::vm(self)
+        Self::vm(self)
     }
 
     fn name(&self) -> ristretto_types::BoxFuture<'_, String> {
-        Box::pin(async move { Thread::name(self).await })
+        Box::pin(async move { Self::name(self).await })
     }
 
     fn set_name<'a>(&'a self, name: &'a str) -> ristretto_types::BoxFuture<'a, ()> {
-        Box::pin(async move { Thread::set_name(self, name).await })
+        Box::pin(async move { Self::set_name(self, name).await })
     }
 
     fn java_object(&self) -> ristretto_types::BoxFuture<'_, Value> {
-        Box::pin(async move { Thread::java_object(self).await })
+        Box::pin(async move { Self::java_object(self).await })
     }
 
     fn set_java_object(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {
-        Box::pin(async move { Thread::set_java_object(self, value).await })
+        Box::pin(async move { Self::set_java_object(self, value).await })
     }
 
     fn frames(&self) -> ristretto_types::BoxFuture<'_, Result<Vec<Arc<Frame>>>> {
-        Box::pin(std::future::ready(Thread::frames(self)))
+        Box::pin(std::future::ready(Self::frames(self)))
     }
 
     fn interrupt(&self) {
-        Thread::interrupt(self);
+        Self::interrupt(self);
     }
 
     fn is_interrupted(&self, clear_interrupt: bool) -> bool {
-        Thread::is_interrupted(self, clear_interrupt)
+        Self::is_interrupted(self, clear_interrupt)
     }
 
     fn sleep(&self, duration: Duration) -> ristretto_types::BoxFuture<'_, bool> {
-        Box::pin(async move { Thread::sleep(self, duration).await })
+        Box::pin(async move { Self::sleep(self, duration).await })
     }
 
     fn park(&self, is_absolute: bool, time: u64) -> ristretto_types::BoxFuture<'_, Result<()>> {
-        Box::pin(async move { Thread::park(self, is_absolute, time).await })
+        Box::pin(async move { Self::park(self, is_absolute, time).await })
     }
 
     fn unpark(&self) {
-        Thread::unpark(self);
+        Self::unpark(self);
     }
 
     fn class<'a>(
         &'a self,
         class_name: &'a str,
     ) -> ristretto_types::BoxFuture<'a, Result<Arc<Class>>> {
-        Box::pin(async move { Thread::class(self, class_name).await })
+        Box::pin(async move { Self::class(self, class_name).await })
     }
 
     fn class_java_str<'a>(
         &'a self,
         class_name: &'a JavaStr,
     ) -> ristretto_types::BoxFuture<'a, Result<Arc<Class>>> {
-        Box::pin(async move { Thread::class_java_str(self, class_name).await })
+        Box::pin(async move { Self::class_java_str(self, class_name).await })
     }
 
     fn load_and_link_class<'a>(
         &'a self,
         class_name: &'a JavaStr,
     ) -> ristretto_types::BoxFuture<'a, Result<Arc<Class>>> {
-        Box::pin(async move { Thread::load_and_link_class(self, class_name).await })
+        Box::pin(async move { Self::load_and_link_class(self, class_name).await })
     }
 
     fn register_class(&self, class: Arc<Class>) -> ristretto_types::BoxFuture<'_, Result<()>> {
-        Box::pin(async move { Thread::register_class(self, class).await })
+        Box::pin(async move { Self::register_class(self, class).await })
     }
 
     fn load_referenced_class<'a>(
@@ -3016,7 +3021,7 @@ impl ristretto_types::Thread for Thread {
         caller: &'a Arc<Class>,
         name: &'a JavaStr,
     ) -> ristretto_types::BoxFuture<'a, Result<Arc<Class>>> {
-        Box::pin(async move { Thread::load_referenced_class(self, caller, name).await })
+        Box::pin(async move { Self::load_referenced_class(self, caller, name).await })
     }
 
     fn resolve_class<'a>(
@@ -3039,7 +3044,7 @@ impl ristretto_types::Thread for Thread {
         method: &'a str,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Option<Value>>> {
-        Box::pin(async move { Thread::invoke(self, class, method, parameters).await })
+        Box::pin(async move { Self::invoke(self, class, method, parameters).await })
     }
 
     fn try_invoke<'a>(
@@ -3048,7 +3053,7 @@ impl ristretto_types::Thread for Thread {
         method: &'a str,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Value>> {
-        Box::pin(async move { Thread::try_invoke(self, class, method, parameters).await })
+        Box::pin(async move { Self::try_invoke(self, class, method, parameters).await })
     }
 
     fn execute<'a>(
@@ -3057,7 +3062,7 @@ impl ristretto_types::Thread for Thread {
         method: &'a Arc<Method>,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Option<Value>>> {
-        Box::pin(async move { Thread::execute(self, class, method, parameters).await })
+        Box::pin(async move { Self::execute(self, class, method, parameters).await })
     }
 
     fn try_execute<'a>(
@@ -3066,7 +3071,7 @@ impl ristretto_types::Thread for Thread {
         method: &'a Arc<Method>,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Value>> {
-        Box::pin(async move { Thread::try_execute(self, class, method, parameters).await })
+        Box::pin(async move { Self::try_execute(self, class, method, parameters).await })
     }
 
     fn object<'a>(
@@ -3075,7 +3080,7 @@ impl ristretto_types::Thread for Thread {
         descriptor: &'a str,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Value>> {
-        Box::pin(async move { Thread::object(self, class_name, descriptor, parameters).await })
+        Box::pin(async move { Self::object(self, class_name, descriptor, parameters).await })
     }
 
     fn intern_string<'a>(
@@ -3083,7 +3088,7 @@ impl ristretto_types::Thread for Thread {
         string: &'a str,
     ) -> ristretto_types::BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
-            let vm = Thread::vm(self)?;
+            let vm = Self::vm(self)?;
             vm.string_pool().intern(self, string).await
         })
     }

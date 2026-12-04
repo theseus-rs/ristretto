@@ -8,7 +8,7 @@ use ristretto_gc::{Error, Gc, GcWeak, ReferenceKind, Result};
 #[test]
 fn fallible_rooting_rejects_a_foreign_collector_without_registering() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
-        let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&source, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let before_source = source.diagnostics().root_registrations;
         let before_destination = destination.diagnostics().root_registrations;
@@ -37,7 +37,7 @@ fn fallible_rooting_rejects_a_foreign_collector_without_registering() -> Result<
 #[test]
 fn infallible_foreign_rooting_rejects_before_registration_and_cleans_up() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
-        let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&source, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let before = destination.diagnostics().root_registrations;
         assert!(
@@ -64,7 +64,7 @@ fn infallible_foreign_rooting_rejects_before_registration_and_cleans_up() -> Res
 fn same_heap_guard_conversions_keep_owning_protection() -> Result<()> {
     for source in collectors() {
         for operation in 0..5 {
-            let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+            let child = Gc::try_new(&source, 42u64)?.into_rooted();
             let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
             let guard = if operation == 0 {
                 child.as_root(&source)?
@@ -102,7 +102,7 @@ fn guarding_a_borrowed_field_registers_once_and_survives_unlink() -> Result<()> 
     for gc in collectors() {
         let context = gc.register_context();
         context.with(|| -> Result<()> {
-            let leaf = Gc::try_new(&gc, 42_u64)?.into_rooted();
+            let leaf = Gc::try_new(&gc, 42u64)?.into_rooted();
             let weak = GcWeak::new(&leaf, ReferenceKind::Weak, 0);
             let parent = Gc::try_new(&gc, vec![leaf])?;
             let before = gc.diagnostics().root_registrations;
@@ -127,8 +127,8 @@ fn guarding_a_borrowed_field_registers_once_and_survives_unlink() -> Result<()> 
 #[test]
 fn a_replaced_guard_retains_the_foreign_replacements_own_registration() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
-        let mut guard = Gc::try_new(&source, 7_u64)?;
-        let replacement = Gc::try_new(&destination, 42_u64)?.into_rooted();
+        let mut guard = Gc::try_new(&source, 7u64)?;
+        let replacement = Gc::try_new(&destination, 42u64)?.into_rooted();
         let weak = GcWeak::new(&replacement, ReferenceKind::Weak, 0);
         let old = std::mem::replace(&mut *guard, replacement);
         drop(old);

@@ -61,9 +61,8 @@ pub struct TransportResponse {
 }
 
 impl fmt::Debug for TransportResponse {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TransportResponse")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportResponse")
             .field("content_length", &self.content_length)
             .field("from_cache", &self.from_cache)
             .finish_non_exhaustive()

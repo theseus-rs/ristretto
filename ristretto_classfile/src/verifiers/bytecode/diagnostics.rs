@@ -161,7 +161,7 @@ impl VerificationDiagnostic {
         );
         let _ = writeln!(result, "  PC: {}", self.pc);
 
-        if let Some(ref instr) = self.instruction {
+        if let Some(instr) = &self.instruction {
             let _ = writeln!(result, "  Instruction: {instr}");
         }
 
@@ -175,7 +175,7 @@ impl VerificationDiagnostic {
             push_type_list(&mut result, "Actual", actual);
         }
 
-        if let Some(ref frame) = self.pre_frame {
+        if let Some(frame) = &self.pre_frame {
             result.push_str("  Frame state:\n");
             result.push_str("    Locals: [");
             for (i, t) in frame.locals.iter().enumerate() {

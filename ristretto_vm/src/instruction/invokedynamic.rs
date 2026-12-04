@@ -948,7 +948,7 @@ pub(crate) async fn invokedynamic(
         (form, member)
     };
 
-    let result = if let Some(ref form_val) = form
+    let result = if let Some(form_val) = &form
         && !form_val.is_null()
     {
         let vmentry = {
@@ -956,13 +956,13 @@ pub(crate) async fn invokedynamic(
             form_ref.value("vmentry").ok()
         };
 
-        if let Some(ref vmentry_val) = vmentry
+        if let Some(vmentry_val) = &vmentry
             && !vmentry_val.is_null()
         {
             // Prepend the MethodHandle to parameters for LambdaForm invocation
             parameters.insert(0, target_method_handle.clone());
             call_method_handle_target(thread.clone(), vmentry_val, parameters).await?
-        } else if let Some(ref member_val) = member
+        } else if let Some(member_val) = &member
             && !member_val.is_null()
         {
             call_method_handle_target(thread.clone(), member_val, parameters).await?
@@ -972,7 +972,7 @@ pub(crate) async fn invokedynamic(
             )
             .into());
         }
-    } else if let Some(ref member_val) = member
+    } else if let Some(member_val) = &member
         && !member_val.is_null()
     {
         call_method_handle_target(thread.clone(), member_val, parameters).await?

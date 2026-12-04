@@ -100,7 +100,7 @@ pub enum ModuleError {
 /// Convert [`std::io::Error`] to [`ModuleError::IoError`]
 impl From<std::io::Error> for ModuleError {
     fn from(error: std::io::Error) -> Self {
-        ModuleError::IoError(error.to_string())
+        Self::IoError(error.to_string())
     }
 }
 

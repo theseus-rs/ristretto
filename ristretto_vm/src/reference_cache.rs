@@ -41,8 +41,8 @@ impl<T: Default> ReferenceCache<T> {
                 Arc::new(ClassReferences {
                     _class: class.clone(),
                     // CP indices start at one; the length includes wide constant placeholders.
-                    entries: (0..=class.constant_pool().len())
-                        .map(|_| T::default())
+                    entries: std::iter::repeat_with(|| T::default())
+                        .take(class.constant_pool().len() + 1)
                         .collect(),
                 })
             })

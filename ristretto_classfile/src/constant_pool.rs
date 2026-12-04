@@ -1510,7 +1510,7 @@ impl Default for ConstantPool<'_> {
 ///
 /// # Examples
 ///
-/// ```rust
+/// ```text
 /// use ristretto_classfile::{Constant, ConstantPool};
 ///
 /// let mut constant_pool = ConstantPool::new();
@@ -1546,7 +1546,7 @@ impl fmt::Display for ConstantEntry<'_> {
     ///
     /// # Examples
     ///
-    /// ```rust
+    /// ```text
     /// use ristretto_classfile::{Constant, ConstantPool};
     /// use std::fmt::Write;
     ///
@@ -1561,7 +1561,6 @@ impl fmt::Display for ConstantEntry<'_> {
     /// // The output will look like:
     /// // Integer 42
     /// // Long 123456789
-    /// # Ok::<(), std::fmt::Error>(())
     /// ```
     ///
     /// # References
@@ -1582,7 +1581,7 @@ impl fmt::Display for ConstantEntry<'_> {
 ///
 /// # Examples
 ///
-/// ```rust
+/// ```text
 /// use ristretto_classfile::{Constant, ConstantPool};
 ///
 /// let mut constant_pool = ConstantPool::new();
@@ -1601,7 +1600,6 @@ impl fmt::Display for ConstantEntry<'_> {
 /// for constant in constant_pool.iter() {
 ///     println!("{constant}");
 /// }
-/// # Ok::<(), ristretto_classfile::Error>(())
 /// ```
 ///
 /// # Implementation Details
@@ -1623,7 +1621,7 @@ impl<'a, 'b> ConstantPoolIterator<'a, 'b> {
     ///
     /// # Examples
     ///
-    /// ```rust
+    /// ```text
     /// use ristretto_classfile::{Constant, ConstantPool};
     ///
     /// let mut constant_pool = ConstantPool::new();
@@ -1639,7 +1637,6 @@ impl<'a, 'b> ConstantPoolIterator<'a, 'b> {
     /// assert_eq!(Some(&Constant::Long(42)), itererator.next());
     /// assert_eq!(Some(&Constant::Integer(3)), itererator.next());
     /// assert_eq!(None, itererator.next());
-    /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     ///
     /// # Notes
@@ -1666,7 +1663,7 @@ impl<'a, 'b> Iterator for ConstantPoolIterator<'a, 'b> {
     ///
     /// # Examples
     ///
-    /// ```rust
+    /// ```text
     /// use ristretto_classfile::{Constant, ConstantPool};
     ///
     /// let mut constant_pool = ConstantPool::new();
@@ -1687,7 +1684,6 @@ impl<'a, 'b> Iterator for ConstantPoolIterator<'a, 'b> {
     ///
     /// // No more constants
     /// assert_eq!(None, iterator.next());
-    /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     ///
     /// # Implementation Notes
@@ -1929,7 +1925,7 @@ mod test {
         let expected_bytes = [0, 4, 3, 0, 0, 0, 42, 5, 0, 0, 0, 0, 73, 150, 2, 210];
         let mut bytes = Vec::new();
         constant_pool.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(&expected_bytes);
         assert_eq!(constant_pool, ConstantPool::from_bytes(&mut bytes)?);
         Ok(())

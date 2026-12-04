@@ -598,12 +598,13 @@ pub async fn bindx<T: Thread + 'static>(
             return Err(InternalError("expected InetAddress[]".to_string()));
         };
         for index in 0..address_count {
-            let address = array
-                .get(index)
-                .ok_or(JavaError::ArrayIndexOutOfBoundsException {
-                    index: i32::try_from(index).unwrap_or(i32::MAX),
-                    length: array.len(),
-                })?;
+            let address =
+                array
+                    .get(index)
+                    .ok_or_else(|| JavaError::ArrayIndexOutOfBoundsException {
+                        index: i32::try_from(index).unwrap_or(i32::MAX),
+                        length: array.len(),
+                    })?;
             let address = inet_address_value(&address)?;
             let (sockaddr, length) = make_sockaddr(address, port, prefer_ipv6 && info.is_ipv6);
             buffer.extend_from_slice(sockaddr_bytes(&sockaddr, length)?);

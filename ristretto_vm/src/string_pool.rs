@@ -15,7 +15,7 @@ pub struct StringPool {
 impl StringPool {
     /// Creates a new empty string pool
     pub fn new() -> Self {
-        StringPool {
+        Self {
             strings: Arc::new(RwLock::new(AHashMap::default())),
         }
     }

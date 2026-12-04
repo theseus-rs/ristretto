@@ -1,7 +1,7 @@
-//! Java 25 compliant `javap` class file disassembler library.
+//! Java compliant `javap` class file disassembler library.
 //!
-//! `ristretto_javap` formats Java `.class` files parsed by [`ristretto_classfile`] into `OpenJDK` 25
-//! `javap`-compliant disassembly text. It supports every standard JVMS 25 constant pool entry,
+//! `ristretto_javap` formats Java `.class` files parsed by [`ristretto_classfile`] into `OpenJDK`
+//! `javap`-compliant disassembly text. It supports every standard JVMS constant pool entry,
 //! bytecode instruction, generic signature, annotation, type annotation, stack map frame, record,
 //! sealed class, and module attribute, as well as all `javap` visibility and detail modes (`-v`,
 //! `-c`, `-l`, `-s`, `-sysinfo`, `-constants`, `-public`, `-protected`, `-package`, `-p`, and

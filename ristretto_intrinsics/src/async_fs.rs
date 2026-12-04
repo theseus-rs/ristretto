@@ -21,6 +21,10 @@ mod wasm_impl {
     use std::io;
     use std::path::Path;
 
+    #[expect(
+        clippy::create_dir,
+        reason = "Java mkdir semantics require failing when parent directories are missing or the directory exists"
+    )]
     pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
         std::fs::create_dir(path)
     }

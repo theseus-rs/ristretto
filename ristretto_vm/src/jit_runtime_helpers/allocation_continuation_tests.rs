@@ -259,7 +259,7 @@ async fn basic(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Result
         assert!(empty.as_bytes()?.is_empty());
         let failure = thread.execute(class, &body, &[Value::Int(-1)]).await;
         assert!(
-            matches!(failure, Err(crate::Error::Throwable(ref value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NegativeArraySizeException")),
+            matches!(&failure, Err(crate::Error::Throwable(value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NegativeArraySizeException")),
             "{failure:?}"
         );
     }
@@ -273,7 +273,7 @@ async fn basic(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Result
             .execute(class, &class.try_get_method(name, descriptor)?, &arguments)
             .await;
         assert!(
-            matches!(result, Err(crate::Error::Throwable(ref value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NegativeArraySizeException")),
+            matches!(&result, Err(crate::Error::Throwable(value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NegativeArraySizeException")),
             "{result:?}"
         );
     }
@@ -325,7 +325,7 @@ async fn ready_requests_yield(
     );
     for (name, descriptor, parameters) in [
         ("allocLoop", "()V", vec![]),
-        ("monitorLoop", "(Ljava/lang/Object;)V", vec![lock.clone()]),
+        ("monitorLoop", "(Ljava/lang/Object;)V", vec![lock]),
     ] {
         let function = install_experimental(vm, class, name, descriptor)?;
         let body = class.try_get_method(name, descriptor)?;
@@ -721,7 +721,7 @@ async fn class_initialization_cancel(vm: &Arc<VM>, thread: &Arc<Thread>) -> Resu
     ));
     let result = thread.execute(&caller, &method, &parameters).await;
     assert!(
-        matches!(result, Err(crate::Error::Throwable(ref value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NoClassDefFoundError")),
+        matches!(&result, Err(crate::Error::Throwable(value)) if value.as_object_ref().is_ok_and(|object| object.class().name() == "java/lang/NoClassDefFoundError")),
         "{result:?}"
     );
     assert_eq!(
@@ -732,6 +732,10 @@ async fn class_initialization_cancel(vm: &Arc<VM>, thread: &Arc<Thread>) -> Resu
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test matrix helper reports progress to stdout"
+)]
 async fn matrix() -> Result<()> {
     for concurrent in [false, true] {
         for compact in [false, true] {
