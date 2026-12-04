@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto javap"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_javap",
+          "binstall": "cargo binstall ristretto_javap"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

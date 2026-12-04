@@ -2,7 +2,7 @@ const playgroundHelp = `
   <section class="help-section">
     <h3>Write, check, run</h3>
     <p id="main-help">Java 25 supports compact source files with <code>void main()</code> and <code>IO.println()</code>. Earlier versions use <code>public static void main(String[] args)</code> inside a class.</p>
-    <p>Compile checks Java source and populates the Bytecode tab with <code>javap</code>-style disassembly. Use <code>+</code> above the Java editor to compile multiple classes together. Check validates scripts without running their bodies; Clojure Check validates reader syntax only. Run starts a fresh program, reusing a warm Java compiler session across runs.</p>
+    <p>Compile checks Java source and populates the Bytecode tab with <code>javap</code> disassembly. Use <code>+</code> above the Java editor to compile multiple classes together. Check validates scripts without running their bodies; Clojure Check validates reader syntax only. Run starts a fresh program, reusing a warm Java compiler session across runs.</p>
     <div class="help-shortcut"><span>Run your code</span><kbd>⌘ / Ctrl + Enter</kbd></div>
   </section>
   <section class="help-section">

@@ -355,8 +355,14 @@ async fn multi_file_bytecode_and_warm_compiler_reuse() -> Result<(), Box<dyn Err
     for entry in classes {
         assert!(entry["size"].as_u64().unwrap_or(0) > 0);
         let disassembly = entry["disassembly"].as_str().ok_or("missing disassembly")?;
+        assert!(disassembly.contains("Classfile example/"));
+        assert!(disassembly.contains("SHA-256 checksum "));
+        assert!(disassembly.contains("Compiled from \""));
         assert!(disassembly.contains("Constant pool:"));
         assert!(disassembly.contains("major version:"));
+        assert!(disassembly.contains("args_size="));
+        assert!(disassembly.contains("LineNumberTable:"));
+        assert!(disassembly.contains("LocalVariableTable:"));
     }
 
     let third = for_id(3);

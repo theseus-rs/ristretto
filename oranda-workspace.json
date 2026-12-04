@@ -13,6 +13,10 @@
       {
         "slug": "ristretto_javac",
         "path": "./ristretto_javac"
+      },
+      {
+        "slug": "ristretto_javap",
+        "path": "./ristretto_javap"
       }
     ]
   }

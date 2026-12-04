@@ -1,0 +1,47 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java 25 compliant javap disassembler library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_javap/"
+edition.workspace = true
+keywords = ["java", "javap", "disassembler", "bytecode", "cli"]
+license.workspace = true
+name = "ristretto_javap"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "A3D9E4C1-7B28-4F6E-91A4-5E8C3B2D6F10"
+path-guid = "C7F2A8E5-4D19-4A3B-8E62-1B9D4C7F3A28"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_javap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "javap"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", optional = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+indexmap = { workspace = true }
+indoc = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:ristretto_jimage", "dep:zip"]

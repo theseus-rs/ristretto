@@ -3,7 +3,10 @@
 //! The component receives JSON requests and reads a Java runtime mounted at /jdk.
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
-use ristretto_classfile::{ClassFile, JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_javap::{
+    ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
+};
 use ristretto_vm::{
     ClassPath, ClassPathEntry, CompiledClasses, Compiler, CompilerError, ConfigurationBuilder,
     JavaSource, Memory, VM,
@@ -182,11 +185,14 @@ fn build_sources(request: &Request) -> Vec<JavaSource> {
 }
 
 fn disassemble_classes(classes: &CompiledClasses) -> Vec<serde_json::Value> {
+    let options = JavapOptions::verbose().with_visibility(Visibility::Private);
     let mut entries = Vec::with_capacity(classes.len());
     let mut total_bytes = 0usize;
     for (name, bytes) in classes.iter() {
-        let mut disassembly = match ClassFile::from_bytes(bytes) {
-            Ok(class_file) => class_file.to_string(),
+        let source = format!("{}.class", name.replace('.', "/"));
+        let metadata = ClassMetadata::from_bytes(bytes).with_source(source);
+        let mut disassembly = match format_bytes_with_metadata(bytes, Some(&metadata), &options) {
+            Ok(formatted) => formatted,
             Err(error) => format!("// Failed to disassemble {name}: {error}"),
         };
         if total_bytes.saturating_add(disassembly.len()) > OUTPUT_LIMIT {
