@@ -30,6 +30,7 @@ impl Context {
 }
 
 extern "C" fn publish(context: *const u8, roots: *const i64, count: i32) -> i32 {
+    // SAFETY: tests pass a live, aligned `Context` pointer as the JIT context for this callback.
     let context = unsafe { &*context.cast::<Context>() };
     let Ok(count) = usize::try_from(count) else {
         return 0;
@@ -40,6 +41,8 @@ extern "C" fn publish(context: *const u8, roots: *const i64, count: i32) -> i32 
     let values = if count == 0 {
         &[]
     } else {
+        // SAFETY: when `count > 0`, the generated root-publication helper passes a valid,
+        // aligned pointer to `count` initialized `i64` root cells live for this callback.
         unsafe { std::slice::from_raw_parts(roots, count) }
     };
     let mut copy = [0; ROOT_CAPACITY];
@@ -89,7 +92,7 @@ fn fixture(
     compile(&class, index)
 }
 
-fn compile(class: &ClassFile, index: u16) -> Result<(Function, u16)> {
+fn compile(class: &ClassFile<'_>, index: u16) -> Result<(Function, u16)> {
     Ok((
         Compiler::new()?.compile_requests(
             class,

@@ -89,7 +89,7 @@ impl Exports {
     /// assert_eq!(exports_directive.to_index[0], 15);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Exports> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let index = bytes.read_u16()?;
         let flags = ExportsFlags::from_bytes(bytes)?;
         let to_index_count = bytes.read_u16()?;
@@ -97,7 +97,7 @@ impl Exports {
         for _ in 0..to_index_count {
             to_index.push(bytes.read_u16()?);
         }
-        let requires = Exports {
+        let requires = Self {
             index,
             flags,
             to_index,
@@ -163,7 +163,7 @@ impl fmt::Display for Exports {
     /// let output = exports.to_string();
     /// assert_eq!(output, "index: 7, flags: (0x1000) ACC_SYNTHETIC, to_index: [10, 11]");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "index: {}, flags: {}, to_index: {:?}",
@@ -199,8 +199,8 @@ mod test {
         let expected_value = [0, 1, 128, 0, 0, 1, 0, 3];
 
         let mut bytes = Vec::new();
-        exports.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        exports.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(exports, Exports::from_bytes(&mut bytes)?);

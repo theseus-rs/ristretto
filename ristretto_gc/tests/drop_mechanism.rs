@@ -24,7 +24,6 @@ impl TestObject {
 
 impl Drop for TestObject {
     fn drop(&mut self) {
-        println!("Dropping TestObject {}", self.id);
         self.dropped.store(true, Ordering::Release);
     }
 }
@@ -60,14 +59,12 @@ impl TestObjectWithFinalizer {
 
 impl Drop for TestObjectWithFinalizer {
     fn drop(&mut self) {
-        println!("Dropping TestObjectWithFinalizer {}", self.id);
         self.dropped.store(true, Ordering::Release);
     }
 }
 
 impl Finalize for TestObjectWithFinalizer {
     fn finalize(&self) {
-        println!("Finalizing TestObjectWithFinalizer {}", self.id);
         self.finalized.store(true, Ordering::Release);
     }
 }
@@ -157,6 +154,8 @@ fn test_multiple_objects() {
         objects.push(Gc::new(&collector, obj));
         drop_flags.push(dropped);
     }
+
+    assert_eq!(objects.len(), 5);
 
     // Drop all references
     objects.clear();

@@ -17,7 +17,8 @@ pub(crate) fn implementation_timeout_millis(implementation: &Value) -> Result<Op
 
 pub(crate) fn implementation_timeout(implementation: &Value) -> Result<Option<Duration>> {
     implementation_timeout_millis(implementation).map(|timeout| {
-        timeout.and_then(|timeout| u64::try_from(timeout).ok().map(Duration::from_millis))
+        let timeout = timeout?;
+        u64::try_from(timeout).ok().map(Duration::from_millis)
     })
 }
 

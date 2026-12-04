@@ -518,7 +518,7 @@ fn read_input_samples(
         return;
     };
     for &sample in data {
-        let byte = ((sample * 128.0) + 128.0).clamp(0.0, 255.0) as u8;
+        let byte = f32::mul_add(sample, 128.0, 128.0).clamp(0.0, 255.0) as u8;
         buffer.push_back(byte);
     }
     byte_position.fetch_add(data.len() as i64, Ordering::Relaxed);
@@ -610,7 +610,7 @@ pub fn n_start<T: ristretto_types::Thread + 'static>(
     if let Some(handle) = guard.get(&handle_id) {
         handle.is_running.store(true, Ordering::Relaxed);
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        if let Some(ref ctx) = handle.audio_context {
+        if let Some(ctx) = &handle.audio_context {
             let _ = ctx.inner().resume();
         }
     }
@@ -633,7 +633,7 @@ pub fn n_stop<T: ristretto_types::Thread + 'static>(
     if let Some(handle) = guard.get(&handle_id) {
         handle.is_running.store(false, Ordering::Relaxed);
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        if let Some(ref ctx) = handle.audio_context {
+        if let Some(ctx) = &handle.audio_context {
             let _ = ctx.inner().suspend();
         }
     }
@@ -742,7 +742,7 @@ fn wasm_write_audio(
     let Some(handle) = guard.get_mut(&handle_id) else {
         return 0;
     };
-    let Some(ref ctx_wrapper) = handle.audio_context else {
+    let Some(ctx_wrapper) = &handle.audio_context else {
         return len;
     };
     let ctx = ctx_wrapper.inner();

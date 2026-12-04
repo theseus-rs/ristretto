@@ -549,7 +549,7 @@ impl Value {
     ///
     /// # Errors
     /// Returns `InvalidValueType` if not a reference array.
-    pub fn as_class_vec_ref(&self) -> Result<(Arc<Class>, Vec<Value>)> {
+    pub fn as_class_vec_ref(&self) -> Result<(Arc<Class>, Vec<Self>)> {
         match self {
             Self::Object(Some(obj)) => obj.as_class_vec_ref(),
             _ => Err(InvalidValueType("Expected a reference value".to_owned())),
@@ -750,10 +750,10 @@ impl From<f64> for Value {
     }
 }
 
-impl TryInto<Vec<Value>> for Value {
+impl TryInto<Vec<Self>> for Value {
     type Error = crate::Error;
 
-    fn try_into(self) -> Result<Vec<Value>> {
+    fn try_into(self) -> Result<Vec<Self>> {
         let (_class, values) = self.as_class_vec_ref()?;
         Ok(values)
     }
@@ -801,15 +801,15 @@ mod tests {
     #[test]
     fn test_flat_primitive_arrays_and_bytes_views() -> Result<()> {
         let gc = GarbageCollector::new();
-        let val = test_ref(&gc, vec![1_i8, 2, 3]);
+        let val = test_ref(&gc, vec![1i8, 2, 3]);
         assert_eq!(val.to_string(), "byte[1, 2, 3]");
-        assert_eq!(&*val.as_byte_vec_ref()?, &[1_i8, 2, 3]);
+        assert_eq!(&*val.as_byte_vec_ref()?, &[1i8, 2, 3]);
         {
             let mut slice = val.as_byte_vec_mut()?;
             slice[1] = 9;
         }
-        assert_eq!(&*val.as_byte_vec_ref()?, &[1_i8, 9, 3]);
-        assert_eq!(&*val.as_bytes()?, &[1_u8, 9, 3]);
+        assert_eq!(&*val.as_byte_vec_ref()?, &[1i8, 9, 3]);
+        assert_eq!(&*val.as_bytes()?, &[1u8, 9, 3]);
         drop(val);
         gc.collect_full()?;
         assert_eq!(gc.managed_bytes(), 0);
@@ -820,10 +820,10 @@ mod tests {
     async fn test_flat_reference_array_and_equality() -> Result<()> {
         let gc = GarbageCollector::new();
         let arr_class = load_class("[Ljava/lang/Object;").await?;
-        let elem = test_ref(&gc, vec![7_i32, 8]);
+        let elem = test_ref(&gc, vec![7i32, 8]);
         let arr = Value::try_new_object(
             &gc,
-            Reference::try_from((arr_class.clone(), vec![elem.clone(), Value::Object(None)]))?,
+            Reference::try_from((arr_class, vec![elem.clone(), Value::Object(None)]))?,
         )?;
         let (cls, elems) = arr.as_class_vec_ref()?;
         assert_eq!(cls.name(), "[Ljava/lang/Object;");
@@ -846,7 +846,7 @@ mod tests {
         let mut obj = Object::new_in_async(&gc, int_class).await?;
         obj.set_value("value", Value::Int(1234))?;
         let val = Value::try_from_object_async(&gc, obj).await?;
-        let Value::Object(Some(ref flat)) = val else {
+        let Value::Object(Some(flat)) = &val else {
             panic!("expected flat object");
         };
         let cloned = Value::Object(Some(flat.try_clone_async().await?));
@@ -869,7 +869,7 @@ mod tests {
         let mut obj = Object::new_in_async(&gc, int_class).await?;
         obj.set_value("value", Value::Int(7))?;
         let object_val = Value::try_from_object_async(&gc, obj).await?;
-        let array_val = test_ref(&gc, vec![1_i8, 2, 3]);
+        let array_val = test_ref(&gc, vec![1i8, 2, 3]);
         drop(gc);
 
         // Escaped `GcObject` handles keep the owning collector alive so formatting, equality,
@@ -878,8 +878,8 @@ mod tests {
         assert_eq!(format!("{object_val}"), "Integer(7)");
         assert!(format!("{object_val:?}").contains("java/lang/Integer"));
         assert_eq!(format!("{array_val}"), "byte[1, 2, 3]");
-        assert_eq!(&*array_val.as_byte_vec_ref()?, &[1_i8, 2, 3]);
-        assert_eq!(&*array_val.as_bytes()?, &[1_u8, 2, 3]);
+        assert_eq!(&*array_val.as_byte_vec_ref()?, &[1i8, 2, 3]);
+        assert_eq!(&*array_val.as_bytes()?, &[1u8, 2, 3]);
         assert_eq!(object_val, object_val);
         assert_ne!(object_val, array_val);
 
@@ -888,10 +888,10 @@ mod tests {
         array_val.hash(&mut hasher);
 
         {
-            let Value::Object(Some(ref object_handle)) = object_val else {
+            let Value::Object(Some(object_handle)) = &object_val else {
                 panic!("expected flat object");
             };
-            let Value::Object(Some(ref array_handle)) = array_val else {
+            let Value::Object(Some(array_handle)) = &array_val else {
                 panic!("expected flat array");
             };
             assert_eq!(object_handle.class_name()?, "java/lang/Integer");

@@ -145,16 +145,16 @@ impl TargetType {
     #[must_use]
     pub fn target_type(&self) -> u8 {
         match self {
-            TargetType::TypeParameter { target_type, .. }
-            | TargetType::SuperType { target_type, .. }
-            | TargetType::TypeParameterBound { target_type, .. }
-            | TargetType::Empty { target_type }
-            | TargetType::FormalParameter { target_type, .. }
-            | TargetType::Throws { target_type, .. }
-            | TargetType::LocalVar { target_type, .. }
-            | TargetType::Catch { target_type, .. }
-            | TargetType::Offset { target_type, .. }
-            | TargetType::TypeArgument { target_type, .. } => *target_type,
+            Self::TypeParameter { target_type, .. }
+            | Self::SuperType { target_type, .. }
+            | Self::TypeParameterBound { target_type, .. }
+            | Self::Empty { target_type }
+            | Self::FormalParameter { target_type, .. }
+            | Self::Throws { target_type, .. }
+            | Self::LocalVar { target_type, .. }
+            | Self::Catch { target_type, .. }
+            | Self::Offset { target_type, .. }
+            | Self::TypeArgument { target_type, .. } => *target_type,
         }
     }
 
@@ -186,14 +186,14 @@ impl TargetType {
     /// assert_eq!(target_type_empty, TargetType::Empty { target_type: 0x13 });
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<TargetType> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let target_type = bytes.read_u8()?;
 
         let array_type = match target_type {
             0..=1 => {
                 // 0x00 | 0x01
                 let type_parameter_index = bytes.read_u8()?;
-                TargetType::TypeParameter {
+                Self::TypeParameter {
                     target_type,
                     type_parameter_index,
                 }
@@ -201,7 +201,7 @@ impl TargetType {
             16 => {
                 // 0x10
                 let supertype_index = bytes.read_u16()?;
-                TargetType::SuperType {
+                Self::SuperType {
                     target_type,
                     supertype_index,
                 }
@@ -210,17 +210,17 @@ impl TargetType {
                 // 0x11 | 0x12
                 let type_parameter_index = bytes.read_u8()?;
                 let bound_index = bytes.read_u8()?;
-                TargetType::TypeParameterBound {
+                Self::TypeParameterBound {
                     target_type,
                     type_parameter_index,
                     bound_index,
                 }
             }
-            19..=21 => TargetType::Empty { target_type }, // 0x13 | 0x14 | 0x15
+            19..=21 => Self::Empty { target_type }, // 0x13 | 0x14 | 0x15
             22 => {
                 // 0x16
                 let formal_parameter_index = bytes.read_u8()?;
-                TargetType::FormalParameter {
+                Self::FormalParameter {
                     target_type,
                     formal_parameter_index,
                 }
@@ -228,7 +228,7 @@ impl TargetType {
             23 => {
                 // 0x17
                 let throws_type_index = bytes.read_u16()?;
-                TargetType::Throws {
+                Self::Throws {
                     target_type,
                     throws_type_index,
                 }
@@ -242,7 +242,7 @@ impl TargetType {
                     targets.push(target);
                 }
 
-                TargetType::LocalVar {
+                Self::LocalVar {
                     target_type,
                     local_variable_targets: targets,
                 }
@@ -250,7 +250,7 @@ impl TargetType {
             66 => {
                 // 0x42
                 let exception_table_index = bytes.read_u16()?;
-                TargetType::Catch {
+                Self::Catch {
                     target_type,
                     exception_table_index,
                 }
@@ -258,7 +258,7 @@ impl TargetType {
             67..=70 => {
                 // 0x43 | 0x44 | 0x45 | 0x46
                 let offset = bytes.read_u16()?;
-                TargetType::Offset {
+                Self::Offset {
                     target_type,
                     offset,
                 }
@@ -267,7 +267,7 @@ impl TargetType {
                 // 0x47 | 0x48 | 0x49 | 0x4A | 0x4B
                 let offset = bytes.read_u16()?;
                 let type_argument_index = bytes.read_u8()?;
-                TargetType::TypeArgument {
+                Self::TypeArgument {
                     target_type,
                     offset,
                     type_argument_index,
@@ -320,21 +320,21 @@ impl TargetType {
     pub fn to_bytes(&self, bytes: &mut Vec<u8>) -> Result<()> {
         self.validate()?;
         match self {
-            TargetType::TypeParameter {
+            Self::TypeParameter {
                 target_type,
                 type_parameter_index,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u8(*type_parameter_index)?;
             }
-            TargetType::SuperType {
+            Self::SuperType {
                 target_type,
                 supertype_index,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u16::<BigEndian>(*supertype_index)?;
             }
-            TargetType::TypeParameterBound {
+            Self::TypeParameterBound {
                 target_type,
                 type_parameter_index,
                 bound_index,
@@ -343,24 +343,24 @@ impl TargetType {
                 bytes.write_u8(*type_parameter_index)?;
                 bytes.write_u8(*bound_index)?;
             }
-            TargetType::Empty { target_type } => {
+            Self::Empty { target_type } => {
                 bytes.write_u8(*target_type)?;
             }
-            TargetType::FormalParameter {
+            Self::FormalParameter {
                 target_type,
                 formal_parameter_index,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u8(*formal_parameter_index)?;
             }
-            TargetType::Throws {
+            Self::Throws {
                 target_type,
                 throws_type_index,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u16::<BigEndian>(*throws_type_index)?;
             }
-            TargetType::LocalVar {
+            Self::LocalVar {
                 target_type,
                 local_variable_targets,
             } => {
@@ -371,21 +371,21 @@ impl TargetType {
                     target.to_bytes(bytes)?;
                 }
             }
-            TargetType::Catch {
+            Self::Catch {
                 target_type,
                 exception_table_index,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u16::<BigEndian>(*exception_table_index)?;
             }
-            TargetType::Offset {
+            Self::Offset {
                 target_type,
                 offset,
             } => {
                 bytes.write_u8(*target_type)?;
                 bytes.write_u16::<BigEndian>(*offset)?;
             }
-            TargetType::TypeArgument {
+            Self::TypeArgument {
                 target_type,
                 offset,
                 type_argument_index,
@@ -418,23 +418,23 @@ impl fmt::Display for TargetType {
     ///     "SuperType[target_type=16, supertype_index=5]"
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TargetType::TypeParameter {
+            Self::TypeParameter {
                 target_type,
                 type_parameter_index,
             } => write!(
                 f,
                 "TypeParameter[target_type={target_type}, type_parameter_index={type_parameter_index}]",
             ),
-            TargetType::SuperType {
+            Self::SuperType {
                 target_type,
                 supertype_index,
             } => write!(
                 f,
                 "SuperType[target_type={target_type}, supertype_index={supertype_index}]",
             ),
-            TargetType::TypeParameterBound {
+            Self::TypeParameterBound {
                 target_type,
                 type_parameter_index,
                 bound_index,
@@ -442,42 +442,42 @@ impl fmt::Display for TargetType {
                 f,
                 "TypeParameterBound[target_type={target_type}, type_parameter_index={type_parameter_index}, bound_index={bound_index}]",
             ),
-            TargetType::Empty { target_type } => {
+            Self::Empty { target_type } => {
                 write!(f, "Empty[target_type={target_type}]")
             }
-            TargetType::FormalParameter {
+            Self::FormalParameter {
                 target_type,
                 formal_parameter_index,
             } => write!(
                 f,
                 "FormalParameter[target_type={target_type}, formal_parameter_index={formal_parameter_index}]",
             ),
-            TargetType::Throws {
+            Self::Throws {
                 target_type,
                 throws_type_index,
             } => write!(
                 f,
                 "Throws[target_type={target_type}, throws_type_index={throws_type_index}]",
             ),
-            TargetType::LocalVar {
+            Self::LocalVar {
                 target_type,
                 local_variable_targets,
             } => write!(
                 f,
                 "LocalVar[target_type={target_type}, local_variable_targets={local_variable_targets:?}]",
             ),
-            TargetType::Catch {
+            Self::Catch {
                 target_type,
                 exception_table_index,
             } => write!(
                 f,
                 "Catch[target_type={target_type}, exception_table_index={exception_table_index}]",
             ),
-            TargetType::Offset {
+            Self::Offset {
                 target_type,
                 offset,
             } => write!(f, "Offset[target_type={target_type}, offset={offset}]"),
-            TargetType::TypeArgument {
+            Self::TypeArgument {
                 target_type,
                 offset,
                 type_argument_index,
@@ -507,7 +507,7 @@ mod test {
         assert_eq!(target_type.target_type(), expected_bytes[0]);
         let mut bytes = Vec::new();
         target_type.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(expected_bytes);
         assert_eq!(*target_type, TargetType::from_bytes(&mut bytes)?);
         Ok(())

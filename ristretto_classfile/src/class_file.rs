@@ -199,7 +199,7 @@ impl<'a> ClassFile<'a> {
     /// # Errors
     ///
     /// Returns an error if the bytes do not represent a valid class file.
-    pub fn from_slice(data: &'a [u8]) -> Result<ClassFile<'a>> {
+    pub fn from_slice(data: &'a [u8]) -> Result<Self> {
         let mut reader = ByteReader::new(data);
         let class_file = Self::from_byte_reader(&mut reader)?;
         if reader.remaining() != 0 {
@@ -217,7 +217,7 @@ impl<'a> ClassFile<'a> {
     }
 
     /// Internal fast-path parser using `ByteReader` for zero-overhead reads.
-    fn from_byte_reader(reader: &mut ByteReader<'a>) -> Result<ClassFile<'a>> {
+    fn from_byte_reader(reader: &mut ByteReader<'a>) -> Result<Self> {
         let magic = reader.read_u32()?;
         if magic != MAGIC {
             return Err(InvalidMagicNumber(magic));
@@ -600,7 +600,7 @@ mod test {
 
     #[test]
     fn test_from_slice_invalid_magic() {
-        let invalid_magic = 0xDEAD_BEEF_u32;
+        let invalid_magic = 0xDEAD_BEEFu32;
         assert_eq!(
             Err(InvalidMagicNumber(invalid_magic)),
             ClassFile::from_slice(&invalid_magic.to_be_bytes())
@@ -641,7 +641,7 @@ mod test {
     fn test_minimum_to_string() -> Result<()> {
         let class_bytes = include_bytes!("../../classes/Minimum.class");
         let class_file = ClassFile::from_bytes(class_bytes.as_slice())?;
-        let expected = indoc! {r"
+        let expected = indoc! {"
             public class Minimum
               minor version: 0
               major version: 52 (Java 8)

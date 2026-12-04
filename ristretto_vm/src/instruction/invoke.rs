@@ -54,7 +54,7 @@ fn receiver_target<'a>(
 #[inline(always)]
 pub(crate) fn try_invoke(
     frame: &Frame,
-    stack: &mut OperandStack,
+    stack: &OperandStack,
     index: u16,
     kind: InvokeKind,
 ) -> Result<Option<ExecutionResult>> {

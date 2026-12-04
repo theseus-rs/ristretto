@@ -16,9 +16,9 @@ impl Error {
 }
 
 impl Display for Error {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
-            formatter,
+            f,
             "Core Audio operation {} failed with status {}",
             self.operation, self.status
         )
@@ -32,6 +32,8 @@ struct AudioUnit {
     instance: coreaudio_sys::AudioUnit,
 }
 
+// SAFETY: `AudioUnit` owns its Core Audio component instance handle exclusively and does not
+// tie it to the creating thread.
 unsafe impl Send for AudioUnit {}
 
 impl AudioUnit {
@@ -43,6 +45,8 @@ impl AudioUnit {
             componentFlags: 0,
             componentFlagsMask: 0,
         };
+        // SAFETY: `description` is initialized, `component` is checked non-null before creating
+        // an instance into `instance`, and `assume_init` is only called on a zero status.
         unsafe {
             let component =
                 coreaudio_sys::AudioComponentFindNext(ptr::null_mut(), &raw const description);
@@ -61,6 +65,7 @@ impl AudioUnit {
     }
 
     fn initialize(&self) -> Result<(), Error> {
+        // SAFETY: `self.instance` is a valid Core Audio component instance owned by `self`.
         let status = unsafe { coreaudio_sys::AudioUnitInitialize(self.instance) };
         if status == 0 {
             Ok(())
@@ -72,6 +77,8 @@ impl AudioUnit {
 
 impl Drop for AudioUnit {
     fn drop(&mut self) {
+        // SAFETY: `self.instance` is a valid Core Audio component instance owned exclusively by
+        // `self` and is uninitialized and disposed once here during drop.
         unsafe {
             let _ = coreaudio_sys::AudioUnitUninitialize(self.instance);
             let _ = coreaudio_sys::AudioComponentInstanceDispose(self.instance);
@@ -104,6 +111,9 @@ impl DlsSynth {
         };
         let connection_size = u32::try_from(size_of::<coreaudio_sys::AudioUnitConnection>())
             .map_err(|_| Error::new("AudioUnitConnection size", -1))?;
+        // SAFETY: `output.instance` and `synth.instance` are valid audio unit instances, and
+        // `&raw const connection` points to a valid `AudioUnitConnection` of `connection_size`
+        // bytes.
         let status = unsafe {
             coreaudio_sys::AudioUnitSetProperty(
                 output.instance,
@@ -119,6 +129,7 @@ impl DlsSynth {
         }
         synth.initialize()?;
         output.initialize()?;
+        // SAFETY: `output.instance` is a valid, initialized Core Audio output unit.
         let status = unsafe { coreaudio_sys::AudioOutputUnitStart(output.instance) };
         if status != 0 {
             return Err(Error::new("AudioOutputUnitStart", status));
@@ -128,6 +139,7 @@ impl DlsSynth {
 
     /// Send a three-byte MIDI channel message to the synthesizer.
     pub fn send_short_message(&mut self, status: u8, data1: u8, data2: u8) -> Result<(), Error> {
+        // SAFETY: `self.synth.instance` is a valid, initialized DLS MusicDevice audio unit.
         let result = unsafe {
             coreaudio_sys::MusicDeviceMIDIEvent(
                 self.synth.instance,
@@ -148,6 +160,8 @@ impl DlsSynth {
     pub fn send_system_exclusive(&mut self, message: &[u8]) -> Result<(), Error> {
         let length = u32::try_from(message.len())
             .map_err(|_| Error::new("system-exclusive message length", -1))?;
+        // SAFETY: `self.synth.instance` is a valid DLS MusicDevice audio unit, and `message` is
+        // readable for `length` bytes.
         let result = unsafe {
             coreaudio_sys::MusicDeviceSysEx(self.synth.instance, message.as_ptr(), length)
         };
@@ -161,6 +175,8 @@ impl DlsSynth {
 
 impl Drop for DlsSynth {
     fn drop(&mut self) {
+        // SAFETY: `self.output.instance` is a valid Core Audio output unit owned by `self` and
+        // dropped after this `Drop::drop` finishes.
         let _ = unsafe { coreaudio_sys::AudioOutputUnitStop(self.output.instance) };
     }
 }

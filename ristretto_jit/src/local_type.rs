@@ -15,56 +15,50 @@ pub trait LocalType {
 impl LocalType for Instruction {
     fn local_type(&self) -> Result<Option<(usize, FieldType)>> {
         let local_type = match self {
-            Instruction::Aload_0 | Instruction::Astore_0 => (0, OBJECT_TYPE),
-            Instruction::Aload_1 | Instruction::Astore_1 => (1, OBJECT_TYPE),
-            Instruction::Aload_2 | Instruction::Astore_2 => (2, OBJECT_TYPE),
-            Instruction::Aload_3 | Instruction::Astore_3 => (3, OBJECT_TYPE),
-            Instruction::Aload(index) | Instruction::Astore(index) => {
-                (usize::from(*index), OBJECT_TYPE)
-            }
-            Instruction::Aload_w(index) | Instruction::Astore_w(index) => {
-                (usize::from(*index), OBJECT_TYPE)
-            }
-            Instruction::Dload_0 | Instruction::Dstore_0 => (0, FieldType::Base(BaseType::Double)),
-            Instruction::Dload_1 | Instruction::Dstore_1 => (1, FieldType::Base(BaseType::Double)),
-            Instruction::Dload_2 | Instruction::Dstore_2 => (2, FieldType::Base(BaseType::Double)),
-            Instruction::Dload_3 | Instruction::Dstore_3 => (3, FieldType::Base(BaseType::Double)),
-            Instruction::Dload(index) | Instruction::Dstore(index) => {
+            Self::Aload_0 | Self::Astore_0 => (0, OBJECT_TYPE),
+            Self::Aload_1 | Self::Astore_1 => (1, OBJECT_TYPE),
+            Self::Aload_2 | Self::Astore_2 => (2, OBJECT_TYPE),
+            Self::Aload_3 | Self::Astore_3 => (3, OBJECT_TYPE),
+            Self::Aload(index) | Self::Astore(index) => (usize::from(*index), OBJECT_TYPE),
+            Self::Aload_w(index) | Self::Astore_w(index) => (usize::from(*index), OBJECT_TYPE),
+            Self::Dload_0 | Self::Dstore_0 => (0, FieldType::Base(BaseType::Double)),
+            Self::Dload_1 | Self::Dstore_1 => (1, FieldType::Base(BaseType::Double)),
+            Self::Dload_2 | Self::Dstore_2 => (2, FieldType::Base(BaseType::Double)),
+            Self::Dload_3 | Self::Dstore_3 => (3, FieldType::Base(BaseType::Double)),
+            Self::Dload(index) | Self::Dstore(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Double))
             }
-            Instruction::Dload_w(index) | Instruction::Dstore_w(index) => {
+            Self::Dload_w(index) | Self::Dstore_w(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Double))
             }
-            Instruction::Fload_0 | Instruction::Fstore_0 => (0, FieldType::Base(BaseType::Float)),
-            Instruction::Fload_1 | Instruction::Fstore_1 => (1, FieldType::Base(BaseType::Float)),
-            Instruction::Fload_2 | Instruction::Fstore_2 => (2, FieldType::Base(BaseType::Float)),
-            Instruction::Fload_3 | Instruction::Fstore_3 => (3, FieldType::Base(BaseType::Float)),
-            Instruction::Fload(index) | Instruction::Fstore(index) => {
+            Self::Fload_0 | Self::Fstore_0 => (0, FieldType::Base(BaseType::Float)),
+            Self::Fload_1 | Self::Fstore_1 => (1, FieldType::Base(BaseType::Float)),
+            Self::Fload_2 | Self::Fstore_2 => (2, FieldType::Base(BaseType::Float)),
+            Self::Fload_3 | Self::Fstore_3 => (3, FieldType::Base(BaseType::Float)),
+            Self::Fload(index) | Self::Fstore(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Float))
             }
-            Instruction::Fload_w(index) | Instruction::Fstore_w(index) => {
+            Self::Fload_w(index) | Self::Fstore_w(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Float))
             }
-            Instruction::Iload_0 | Instruction::Istore_0 => (0, FieldType::Base(BaseType::Int)),
-            Instruction::Iload_1 | Instruction::Istore_1 => (1, FieldType::Base(BaseType::Int)),
-            Instruction::Iload_2 | Instruction::Istore_2 => (2, FieldType::Base(BaseType::Int)),
-            Instruction::Iload_3 | Instruction::Istore_3 => (3, FieldType::Base(BaseType::Int)),
-            Instruction::Iload(index)
-            | Instruction::Istore(index)
-            | Instruction::Iinc(index, ..) => (usize::from(*index), FieldType::Base(BaseType::Int)),
-            Instruction::Iload_w(index)
-            | Instruction::Istore_w(index)
-            | Instruction::Iinc_w(index, ..) => {
+            Self::Iload_0 | Self::Istore_0 => (0, FieldType::Base(BaseType::Int)),
+            Self::Iload_1 | Self::Istore_1 => (1, FieldType::Base(BaseType::Int)),
+            Self::Iload_2 | Self::Istore_2 => (2, FieldType::Base(BaseType::Int)),
+            Self::Iload_3 | Self::Istore_3 => (3, FieldType::Base(BaseType::Int)),
+            Self::Iload(index) | Self::Istore(index) | Self::Iinc(index, ..) => {
                 (usize::from(*index), FieldType::Base(BaseType::Int))
             }
-            Instruction::Lload_0 | Instruction::Lstore_0 => (0, FieldType::Base(BaseType::Long)),
-            Instruction::Lload_1 | Instruction::Lstore_1 => (1, FieldType::Base(BaseType::Long)),
-            Instruction::Lload_2 | Instruction::Lstore_2 => (2, FieldType::Base(BaseType::Long)),
-            Instruction::Lload_3 | Instruction::Lstore_3 => (3, FieldType::Base(BaseType::Long)),
-            Instruction::Lload(index) | Instruction::Lstore(index) => {
+            Self::Iload_w(index) | Self::Istore_w(index) | Self::Iinc_w(index, ..) => {
+                (usize::from(*index), FieldType::Base(BaseType::Int))
+            }
+            Self::Lload_0 | Self::Lstore_0 => (0, FieldType::Base(BaseType::Long)),
+            Self::Lload_1 | Self::Lstore_1 => (1, FieldType::Base(BaseType::Long)),
+            Self::Lload_2 | Self::Lstore_2 => (2, FieldType::Base(BaseType::Long)),
+            Self::Lload_3 | Self::Lstore_3 => (3, FieldType::Base(BaseType::Long)),
+            Self::Lload(index) | Self::Lstore(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Long))
             }
-            Instruction::Lload_w(index) | Instruction::Lstore_w(index) => {
+            Self::Lload_w(index) | Self::Lstore_w(index) => {
                 (usize::from(*index), FieldType::Base(BaseType::Long))
             }
             _ => return Ok(None),

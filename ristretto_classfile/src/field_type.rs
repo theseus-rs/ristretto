@@ -94,7 +94,7 @@ use std::fmt::{self, Write};
 pub enum FieldType {
     Base(BaseType),
     Object(JavaString),
-    Array(Box<FieldType>),
+    Array(Box<Self>),
 }
 
 /// Descriptor facts needed by verification without allocating owned type trees.
@@ -171,9 +171,9 @@ impl FieldType {
     #[must_use]
     pub fn code(&self) -> char {
         match self {
-            FieldType::Base(base_type) => base_type.code(),
-            FieldType::Object(..) => 'L',
-            FieldType::Array(..) => '[',
+            Self::Base(base_type) => base_type.code(),
+            Self::Object(..) => 'L',
+            Self::Array(..) => '[',
         }
     }
 
@@ -199,9 +199,9 @@ impl FieldType {
     #[must_use]
     pub fn class_name(&self) -> String {
         match self {
-            FieldType::Base(base_type) => base_type.class_name().to_string(),
-            FieldType::Object(class_name) => class_name.to_rust_string(),
-            FieldType::Array(_) => self.descriptor(),
+            Self::Base(base_type) => base_type.class_name().to_string(),
+            Self::Object(class_name) => class_name.to_rust_string(),
+            Self::Array(_) => self.descriptor(),
         }
     }
 
@@ -290,7 +290,7 @@ impl FieldType {
     #[must_use]
     pub const fn slot_count(&self) -> u8 {
         match self {
-            FieldType::Base(BaseType::Long | BaseType::Double) => 2,
+            Self::Base(BaseType::Long | BaseType::Double) => 2,
             _ => 1,
         }
     }
@@ -329,7 +329,7 @@ impl FieldType {
     /// );
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn parse(descriptor: &str) -> Result<FieldType> {
+    pub fn parse(descriptor: &str) -> Result<Self> {
         Self::parse_bytes(descriptor.as_bytes(), descriptor)
     }
 
@@ -341,12 +341,12 @@ impl FieldType {
     ///
     /// # Errors
     /// Returns an error if the descriptor is invalid.
-    pub fn parse_java_str(descriptor: &JavaStr) -> Result<FieldType> {
+    pub fn parse_java_str(descriptor: &JavaStr) -> Result<Self> {
         Self::parse_bytes(descriptor.as_bytes(), descriptor)
     }
 
     /// Internal byte-level field type parser shared by `parse` and `parse_java_str`.
-    fn parse_bytes(bytes: &[u8], display_desc: impl fmt::Display) -> Result<FieldType> {
+    fn parse_bytes(bytes: &[u8], display_desc: impl fmt::Display) -> Result<Self> {
         // Primitive fields need neither the array/object parser nor a trailing-byte check.
         if let [code] = bytes
             && !matches!(code, b'L' | b'[')
@@ -423,9 +423,7 @@ impl FieldType {
     /// # Errors
     /// - Returns `InvalidMethodDescriptor` if the descriptor format is invalid
     /// - Returns other errors if field types cannot be parsed
-    pub fn parse_method_descriptor(
-        descriptor: &JavaStr,
-    ) -> Result<(Vec<FieldType>, Option<FieldType>)> {
+    pub fn parse_method_descriptor(descriptor: &JavaStr) -> Result<(Vec<Self>, Option<Self>)> {
         Self::parse_method_descriptor_bytes(descriptor.as_bytes(), descriptor)
     }
 
@@ -443,7 +441,7 @@ impl FieldType {
     fn parse_method_descriptor_bytes(
         bytes: &[u8],
         display_desc: impl fmt::Display + Copy,
-    ) -> Result<(Vec<FieldType>, Option<FieldType>)> {
+    ) -> Result<(Vec<Self>, Option<Self>)> {
         let mut parameters = Vec::new();
         let (_, return_type) = Self::scan_method_descriptor(bytes, display_desc, |field| {
             parameters.push(field.into_field_type());
@@ -459,7 +457,7 @@ impl FieldType {
         if bytes.first().copied() != Some(b'(') {
             return Err(InvalidMethodDescriptor(display_desc.to_string()));
         }
-        let mut slots = 0_u16;
+        let mut slots = 0u16;
         let mut pos = 1;
         while bytes.get(pos).copied() != Some(b')') {
             let field_bytes = bytes
@@ -502,7 +500,7 @@ impl FieldType {
     fn parse_field_type_bytes(
         bytes: &[u8],
         display_desc: impl fmt::Display,
-    ) -> Result<(FieldType, usize)> {
+    ) -> Result<(Self, usize)> {
         let (field, consumed) = Self::parse_field_descriptor(bytes, display_desc)?;
         Ok((field.into_field_type(), consumed))
     }
@@ -554,9 +552,9 @@ impl FieldType {
 impl fmt::Display for FieldType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FieldType::Base(base_type) => write!(f, "{}", base_type.class_name()),
-            FieldType::Object(class_name) => write!(f, "{class_name}"),
-            FieldType::Array(component_type) => write!(f, "{component_type}[]"),
+            Self::Base(base_type) => write!(f, "{}", base_type.class_name()),
+            Self::Object(class_name) => write!(f, "{class_name}"),
+            Self::Array(component_type) => write!(f, "{component_type}[]"),
         }
     }
 }
@@ -741,7 +739,7 @@ mod test {
     fn test_class_name_base() {
         let field_type = FieldType::Base(BaseType::Int);
         assert_eq!("int", field_type.class_name());
-        let field_type_array = FieldType::Array(Box::new(field_type.clone()));
+        let field_type_array = FieldType::Array(Box::new(field_type));
         assert_eq!("[I", field_type_array.class_name());
         let field_type_multi_array = FieldType::Array(Box::new(field_type_array));
         assert_eq!("[[I", field_type_multi_array.class_name());
@@ -751,7 +749,7 @@ mod test {
     fn test_class_name_object() {
         let field_type = FieldType::Object(JavaString::from("java/lang/Object"));
         assert_eq!("java/lang/Object", field_type.class_name());
-        let field_type_array = FieldType::Array(Box::new(field_type.clone()));
+        let field_type_array = FieldType::Array(Box::new(field_type));
         assert_eq!("[Ljava/lang/Object;", field_type_array.class_name());
         let field_type_multi_array = FieldType::Array(Box::new(field_type_array));
         assert_eq!("[[Ljava/lang/Object;", field_type_multi_array.class_name());

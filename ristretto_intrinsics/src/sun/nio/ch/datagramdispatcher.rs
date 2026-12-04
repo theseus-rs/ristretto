@@ -140,7 +140,7 @@ pub async fn readv_0<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     let iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
-    let total_len = iov_entries.iter().try_fold(0_usize, |total, (_, length)| {
+    let total_len = iov_entries.iter().try_fold(0usize, |total, (_, length)| {
         total
             .checked_add(*length)
             .ok_or_else(|| InternalError("iovec total length overflow".to_string()))
@@ -283,7 +283,7 @@ pub async fn writev_0<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     let iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
-    let total_len = iov_entries.iter().try_fold(0_usize, |total, (_, length)| {
+    let total_len = iov_entries.iter().try_fold(0usize, |total, (_, length)| {
         total
             .checked_add(*length)
             .ok_or_else(|| InternalError("iovec total length overflow".to_string()))

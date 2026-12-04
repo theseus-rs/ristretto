@@ -54,7 +54,7 @@ impl CodeInfo {
             .map_or_else(Vec::new, |offset| vec![0; usize::from(*offset) / 64 + 1]);
         for &offset in &instruction_offsets {
             if let Some(bits) = valid_offsets.get_mut(usize::from(offset) / 64) {
-                *bits |= 1_u64 << (offset % 64);
+                *bits |= 1u64 << (offset % 64);
             }
         }
         let instruction_count = instruction_offsets.len();
@@ -145,7 +145,7 @@ impl CodeInfo {
     pub fn is_valid_offset(&self, offset: u16) -> bool {
         self.valid_offsets
             .get(usize::from(offset) / 64)
-            .is_some_and(|bits| bits & (1_u64 << (offset % 64)) != 0)
+            .is_some_and(|bits| bits & (1u64 << (offset % 64)) != 0)
     }
 
     /// Returns the total code length.

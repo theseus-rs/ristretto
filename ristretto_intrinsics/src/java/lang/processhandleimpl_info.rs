@@ -39,7 +39,7 @@ pub async fn info_0<T: Thread + 'static>(
             let exe_path = process.exe().map(|p| p.to_string_lossy().to_string());
             let start_time = i64::try_from(process.start_time()).unwrap_or_default() * 1000;
 
-            let command_value = if let Some(ref exe) = exe_path {
+            let command_value = if let Some(exe) = &exe_path {
                 Some(exe.as_str().to_object(&thread).await?)
             } else {
                 None

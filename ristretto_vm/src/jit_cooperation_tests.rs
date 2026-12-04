@@ -137,7 +137,7 @@ async fn lifecycle(concurrent: bool, workers: usize, mixed: bool) -> Result<()> 
         assert_eq!(record.activity.compiled_resumes, 1);
         assert_eq!(
             record.activity.compiled_backedges,
-            u64::from(function.cooperation_budget().get())
+            std::num::NonZeroU64::from(function.cooperation_budget()).get()
         );
     }
     let mut acquire = Box::pin(monitor.acquire(thread.id() + 1));

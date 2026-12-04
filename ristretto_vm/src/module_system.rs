@@ -127,7 +127,7 @@ impl ModuleSystem {
         let mut module_system = Self::empty();
 
         // Build the resolver with command line overrides
-        let resolver = Self::build_resolver(configuration, &mut module_system);
+        let resolver = Self::build_resolver(configuration, &module_system);
 
         // For Java 8 and earlier, there's no module system; use configuration with overrides only
         if java_major_version <= JAVA_8.java() {
@@ -239,7 +239,7 @@ impl ModuleSystem {
     }
 
     /// Builds the resolver with command-line overrides and populates initial dynamic state.
-    fn build_resolver(configuration: &Configuration, module_system: &mut Self) -> Resolver {
+    fn build_resolver(configuration: &Configuration, module_system: &Self) -> Resolver {
         let mut resolver = Resolver::new();
 
         // Apply --add-reads
@@ -1000,11 +1000,9 @@ impl ModuleSystem {
     /// - `MyClass` -> empty string (default package)
     #[must_use]
     pub fn package_from_class_name(class_name: &str) -> &str {
-        if let Some(last_slash) = class_name.rfind('/') {
-            &class_name[..last_slash]
-        } else {
-            "" // Default package
-        }
+        class_name
+            .rsplit_once('/')
+            .map_or("", |(package, _)| package)
     }
 
     /// Returns an `IllegalAccessError` message for a denied access check.
@@ -1136,43 +1134,43 @@ impl ModuleSystem {
 
 impl ModuleAccess for ModuleSystem {
     fn add_export(&self, source_module: &str, package: &str, target_module: Option<&str>) {
-        ModuleSystem::add_export(self, source_module, package, target_module);
+        Self::add_export(self, source_module, package, target_module);
     }
 
     fn add_export_to_all(&self, source_module: &str, package: &str) {
-        ModuleSystem::add_export_to_all(self, source_module, package);
+        Self::add_export_to_all(self, source_module, package);
     }
 
     fn add_export_to_all_unnamed(&self, source_module: &str, package: &str) {
-        ModuleSystem::add_export_to_all_unnamed(self, source_module, package);
+        Self::add_export_to_all_unnamed(self, source_module, package);
     }
 
     fn add_opens(&self, source_module: &str, package: &str, target_module: Option<&str>) {
-        ModuleSystem::add_opens(self, source_module, package, target_module);
+        Self::add_opens(self, source_module, package, target_module);
     }
 
     fn add_opens_to_all(&self, source_module: &str, package: &str) {
-        ModuleSystem::add_opens_to_all(self, source_module, package);
+        Self::add_opens_to_all(self, source_module, package);
     }
 
     fn add_opens_to_all_unnamed(&self, source_module: &str, package: &str) {
-        ModuleSystem::add_opens_to_all_unnamed(self, source_module, package);
+        Self::add_opens_to_all_unnamed(self, source_module, package);
     }
 
     fn add_read(&self, source_module: &str, target_module: &str) {
-        ModuleSystem::add_read(self, source_module, target_module);
+        Self::add_read(self, source_module, target_module);
     }
 
     fn define_module(&self, module: DefinedModule) {
-        ModuleSystem::define_module(self, module);
+        Self::define_module(self, module);
     }
 
     fn get_module(&self, name: &str) -> Option<DefinedModule> {
-        ModuleSystem::get_module(self, name)
+        Self::get_module(self, name)
     }
 
     fn is_module_open(&self, name: &str) -> bool {
-        ModuleSystem::is_module_open(self, name)
+        Self::is_module_open(self, name)
     }
 
     fn check_access(
@@ -1181,7 +1179,7 @@ impl ModuleAccess for ModuleSystem {
         to_module: Option<&str>,
         to_class_name: &str,
     ) -> AccessCheckResult {
-        ModuleSystem::check_access(self, from_module, to_module, to_class_name)
+        Self::check_access(self, from_module, to_module, to_class_name)
     }
 
     fn check_reflection_access(
@@ -1190,7 +1188,7 @@ impl ModuleAccess for ModuleSystem {
         to_module: Option<&str>,
         to_class_name: &str,
     ) -> AccessCheckResult {
-        ModuleSystem::check_reflection_access(self, from_module, to_module, to_class_name)
+        Self::check_reflection_access(self, from_module, to_module, to_class_name)
     }
 
     fn require_reflection_access(
@@ -1199,31 +1197,31 @@ impl ModuleAccess for ModuleSystem {
         to_module: Option<&str>,
         to_class_name: &str,
     ) -> Result<()> {
-        ModuleSystem::require_reflection_access(self, from_module, to_module, to_class_name)
+        Self::require_reflection_access(self, from_module, to_module, to_class_name)
     }
 
     fn set_boot_unnamed_module(&self, module: Value) {
-        ModuleSystem::set_boot_unnamed_module(self, module);
+        Self::set_boot_unnamed_module(self, module);
     }
 
     fn boot_unnamed_module(&self) -> Option<Value> {
-        ModuleSystem::boot_unnamed_module(self)
+        Self::boot_unnamed_module(self)
     }
 
     fn get_module_for_package(&self, package: &str) -> Option<Value> {
-        ModuleSystem::get_module_for_package(self, package)
+        Self::get_module_for_package(self, package)
     }
 
     fn resolved_configuration(&self) -> &ResolvedConfiguration {
-        ModuleSystem::resolved_configuration(self)
+        Self::resolved_configuration(self)
     }
 
     fn resolved_configuration_arc(&self) -> Arc<ResolvedConfiguration> {
-        ModuleSystem::resolved_configuration_arc(self)
+        Self::resolved_configuration_arc(self)
     }
 
     fn all_defined_packages(&self) -> Vec<String> {
-        ModuleSystem::all_defined_packages(self)
+        Self::all_defined_packages(self)
     }
 }
 

@@ -581,7 +581,7 @@ mod tests {
             ristretto_classloader::GcObject::try_from_primitive_slice(
                 vm.garbage_collector(),
                 ristretto_gc::TYPE_ID_INT_ARRAY,
-                &[1_i32],
+                &[1i32],
             )?,
         ));
         let source = reference_array(
@@ -642,14 +642,14 @@ mod tests {
             ristretto_classloader::GcObject::try_from_primitive_slice(
                 vm.garbage_collector(),
                 ristretto_gc::TYPE_ID_INT_ARRAY,
-                &[1_i32],
+                &[1i32],
             )?,
         ));
         let longs = Value::Object(Some(
             ristretto_classloader::GcObject::try_from_primitive_slice(
                 vm.garbage_collector(),
                 ristretto_gc::TYPE_ID_LONG_ARRAY,
-                &[1_i64],
+                &[1i64],
             )?,
         ));
         for (source, destination) in [(object.clone(), object), (ints, longs)] {

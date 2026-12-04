@@ -29,8 +29,10 @@ impl VerificationContext for Context {
         Some(1)
     }
 
-    fn is_subclass(&self, child: &JavaStr, parent: &JavaStr) -> error::Result<bool> {
-        Ok(child == parent || parent == "java/lang/Object" || parent == "java/lang/Throwable")
+    fn is_subclass(&self, subclass: &JavaStr, superclass: &JavaStr) -> error::Result<bool> {
+        Ok(subclass == superclass
+            || superclass == "java/lang/Object"
+            || superclass == "java/lang/Throwable")
     }
 
     fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> error::Result<bool> {

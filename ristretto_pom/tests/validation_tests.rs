@@ -22,7 +22,7 @@ fn parse_xml(xml: &str) -> Result<Project> {
 
 #[test]
 fn test_valid_minimal_pom() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -36,7 +36,7 @@ fn test_valid_minimal_pom() {
 
 #[test]
 fn test_missing_group_id_without_parent() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <artifactId>my-app</artifactId>
@@ -53,7 +53,7 @@ fn test_missing_group_id_without_parent() {
 
 #[test]
 fn test_missing_version_without_parent() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -70,7 +70,7 @@ fn test_missing_version_without_parent() {
 
 #[test]
 fn test_group_id_inherited_from_parent() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <parent>
@@ -90,7 +90,7 @@ fn test_group_id_inherited_from_parent() {
 
 #[test]
 fn test_version_inherited_from_parent() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <parent>
@@ -112,7 +112,7 @@ fn test_version_inherited_from_parent() {
 fn test_supported_model_versions() {
     for model_version in ["3.0.0", "4.0.0", "4.1.0"] {
         let xml = format!(
-            r"
+            "
 <project>
     <modelVersion>{model_version}</modelVersion>
     <groupId>com.example</groupId>
@@ -129,7 +129,7 @@ fn test_supported_model_versions() {
 #[test]
 fn test_pom_version_is_structured_model_version() -> Result<()> {
     let project = parse_xml(
-        r"
+        "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -146,7 +146,7 @@ fn test_pom_version_is_structured_model_version() -> Result<()> {
     assert_eq!(PomVersion::default(), PomVersion::DEFAULT_MODEL);
     assert!(
         parse_xml(
-            r"
+            "
 <project>
     <modelVersion>4.0</modelVersion>
     <groupId>com.example</groupId>
@@ -162,7 +162,7 @@ fn test_pom_version_is_structured_model_version() -> Result<()> {
 
 #[test]
 fn test_unsupported_model_version() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>5.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -180,13 +180,13 @@ fn test_unsupported_model_version() {
 
 #[test]
 fn test_rejects_invalid_dependency_and_repository_fields() {
-    let empty_dependency = r"
+    let empty_dependency = "
 <project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
 <artifactId>app</artifactId><version>1</version><dependencies><dependency>
 <groupId></groupId><artifactId>lib</artifactId></dependency></dependencies></project>";
     assert!(parse_xml(empty_dependency).is_err());
 
-    let duplicate_repository = r"
+    let duplicate_repository = "
 <project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
 <artifactId>app</artifactId><version>1</version><repositories>
 <repository><id>same</id><url>https://one.example</url></repository>
@@ -197,14 +197,14 @@ fn test_rejects_invalid_dependency_and_repository_fields() {
 
 #[test]
 fn test_rejects_invalid_import_and_system_dependency_semantics() {
-    let import_outside_management = r"
+    let import_outside_management = "
 <project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
 <artifactId>app</artifactId><version>1</version><dependencies><dependency>
 <groupId>com.example</groupId><artifactId>bom</artifactId><version>1</version>
 <type>pom</type><scope>import</scope></dependency></dependencies></project>";
     assert!(parse_xml(import_outside_management).is_err());
 
-    let system_path_without_scope = r"
+    let system_path_without_scope = "
 <project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
 <artifactId>app</artifactId><version>1</version><dependencies><dependency>
 <groupId>com.example</groupId><artifactId>local</artifactId><version>1</version>
@@ -214,7 +214,7 @@ fn test_rejects_invalid_import_and_system_dependency_semantics() {
 
 #[test]
 fn test_parses_nested_plugin_configuration() -> Result<()> {
-    let nested_configuration = r"
+    let nested_configuration = "
 <project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
 <artifactId>app</artifactId><version>1</version><build><plugins><plugin>
 <artifactId>maven-compiler-plugin</artifactId><configuration>
@@ -302,7 +302,7 @@ fn effective_validation_checks_the_resolved_parent_coordinates() {
 
 #[test]
 fn rejects_conflicting_file_profile_activation() {
-    let xml = r"<project>
+    let xml = "<project>
       <modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>
       <artifactId>app</artifactId><version>1.0</version>
       <profiles><profile><id>invalid</id><activation><file>
@@ -317,7 +317,7 @@ fn rejects_conflicting_file_profile_activation() {
 
 #[test]
 fn test_empty_dependencies() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -334,7 +334,7 @@ fn test_empty_dependencies() {
 
 #[test]
 fn test_empty_dependencies_full_tag() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -366,7 +366,7 @@ fn test_xml_round_trip() -> Result<()> {
 
 #[test]
 fn test_from_reader() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -393,7 +393,7 @@ fn test_to_writer() -> Result<()> {
 
 #[test]
 fn test_profile_activation_parsing() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>
@@ -477,7 +477,7 @@ fn test_profile_activation_parsing() {
 
 #[test]
 fn test_dependency_exclusions() {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>

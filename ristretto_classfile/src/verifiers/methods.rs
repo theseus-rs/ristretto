@@ -260,7 +260,9 @@ fn reachable_instructions(
             let Some(instruction) = code.get(index) else {
                 continue;
             };
-            let next = info.offset_at(index + 1).unwrap_or(info.code_length());
+            let next = info
+                .offset_at(index + 1)
+                .unwrap_or_else(|| info.code_length());
             match instruction {
                 Instruction::Jsr(target) => {
                     pending.push(info.branch_target(pc, i32::from(*target))?);

@@ -243,12 +243,12 @@ impl<T: Thread> JavaObject<T> for Value {
         let val = self.clone();
         Box::pin(async move {
             match &val {
-                Value::Int(value) => value.to_object(thread).await,
-                Value::Long(value) => value.to_object(thread).await,
-                Value::Float(value) => value.to_object(thread).await,
-                Value::Double(value) => value.to_object(thread).await,
-                Value::Object(_) => Ok(val),
-                Value::Unused => Err(InternalError(
+                Self::Int(value) => value.to_object(thread).await,
+                Self::Long(value) => value.to_object(thread).await,
+                Self::Float(value) => value.to_object(thread).await,
+                Self::Double(value) => value.to_object(thread).await,
+                Self::Object(_) => Ok(val),
+                Self::Unused => Err(InternalError(
                     "Cannot convert unused value to object".to_string(),
                 )),
             }

@@ -191,7 +191,9 @@ impl MutatorSlot {
             });
         if !token.prev_slot.is_null() && token.saved_prev_depth != 0 {
             // SAFETY: `token.prev_slot` is held alive by the outer guard higher on this thread's stack.
-            unsafe { (&*token.prev_slot).resume_state_only(token.saved_prev_depth) };
+            unsafe {
+                (&*token.prev_slot).resume_state_only(token.saved_prev_depth);
+            }
         }
         let _ = CURRENT_ATTACHED_SLOT.try_with(|c| c.set(token.prev_slot));
     }
@@ -300,7 +302,9 @@ impl MutatorSlot {
         let top = self.shadow_frame_top.load(Ordering::Acquire);
         if !top.is_null() {
             // SAFETY: mutator is at safepoint or detached; chain is quiescent.
-            unsafe { ShadowFrame::visit_chain(top, &mut visitor) };
+            unsafe {
+                ShadowFrame::visit_chain(top, &mut visitor);
+            }
         }
         // 2. Registered VM interpreter frame root scanner, if any.
         if let Some(scanner) = self
@@ -325,7 +329,9 @@ impl MutatorSlot {
     ) {
         if self.acked_epoch.load(Ordering::Acquire) < target_epoch {
             // SAFETY: called by the owning mutator at its own safepoint poll.
-            unsafe { self.scan_roots_and_satb(&mut root_sink) };
+            unsafe {
+                self.scan_roots_and_satb(&mut root_sink);
+            }
             self.acked_epoch.store(target_epoch, Ordering::Release);
         }
         self.safepoint_flag.store(0, Ordering::Release);
@@ -505,7 +511,9 @@ impl HandshakeCoordinator {
                     }
                     if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
                         // SAFETY: we exclusively hold `MUTATOR_SCANNING` on a detached slot.
-                        unsafe { slot.scan_roots_and_satb(&mut root_sink) };
+                        unsafe {
+                            slot.scan_roots_and_satb(&mut root_sink);
+                        }
                         slot.acked_epoch.store(target_epoch, Ordering::Release);
                     }
                     slot.safepoint_flag.store(0, Ordering::Release);
@@ -531,7 +539,9 @@ impl HandshakeCoordinator {
                                 tlab.alloc_mark_word = alloc_mark_word;
                             }
                             // SAFETY: single-threaded Wasm cooperative execution.
-                            unsafe { slot.scan_roots_and_satb(&mut root_sink) };
+                            unsafe {
+                                slot.scan_roots_and_satb(&mut root_sink);
+                            }
                             slot.acked_epoch.store(target_epoch, Ordering::Release);
                             slot.safepoint_flag.store(0, Ordering::Release);
                         }

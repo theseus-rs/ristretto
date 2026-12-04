@@ -34,7 +34,7 @@ pub struct FileHandle {
 #[cfg(target_os = "wasi")]
 impl From<(std::fs::File, FileModeFlags)> for FileHandle {
     fn from((file, mode): (std::fs::File, FileModeFlags)) -> Self {
-        FileHandle {
+        Self {
             file,
             append: false,
             mode,
@@ -45,7 +45,7 @@ impl From<(std::fs::File, FileModeFlags)> for FileHandle {
 #[cfg(not(target_family = "wasm"))]
 impl From<(tokio::fs::File, FileModeFlags)> for FileHandle {
     fn from((file, mode): (tokio::fs::File, FileModeFlags)) -> Self {
-        FileHandle {
+        Self {
             file,
             append: false,
             mode,
@@ -56,7 +56,7 @@ impl From<(tokio::fs::File, FileModeFlags)> for FileHandle {
 #[cfg(target_os = "wasi")]
 impl From<(std::fs::File, bool)> for FileHandle {
     fn from((file, append): (std::fs::File, bool)) -> Self {
-        FileHandle {
+        Self {
             file,
             append,
             mode: FileModeFlags::empty(),
@@ -67,7 +67,7 @@ impl From<(std::fs::File, bool)> for FileHandle {
 #[cfg(not(target_family = "wasm"))]
 impl From<(tokio::fs::File, bool)> for FileHandle {
     fn from((file, append): (tokio::fs::File, bool)) -> Self {
-        FileHandle {
+        Self {
             file,
             append,
             mode: FileModeFlags::empty(),
@@ -80,7 +80,7 @@ impl TryInto<std::fs::File> for FileHandle {
     type Error = crate::Error;
 
     fn try_into(self) -> Result<std::fs::File, Self::Error> {
-        let FileHandle { file, .. } = self;
+        let Self { file, .. } = self;
         Ok(file)
     }
 }
@@ -90,7 +90,7 @@ impl TryInto<tokio::fs::File> for FileHandle {
     type Error = crate::Error;
 
     fn try_into(self) -> Result<tokio::fs::File, Self::Error> {
-        let FileHandle { file, .. } = self;
+        let Self { file, .. } = self;
         Ok(file)
     }
 }

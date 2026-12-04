@@ -427,9 +427,15 @@ async fn matrix() -> Result<()> {
                 for cancel in [false, true] {
                     suspended(&vm, &thread, &class, cancel).await?;
                 }
-                println!(
-                    "reference-store matrix passed concurrent={concurrent} compact={compact} workers={workers}"
-                );
+                #[expect(
+                    clippy::print_stdout,
+                    reason = "test matrix helper reports progress to stdout"
+                )]
+                {
+                    println!(
+                        "reference-store matrix passed concurrent={concurrent} compact={compact} workers={workers}"
+                    );
+                }
             }
         }
     }

@@ -114,7 +114,7 @@ impl Reference {
     pub fn new_array(
         collector: &Arc<GarbageCollector>,
         class: Arc<Class>,
-        value: Vec<Option<Reference>>,
+        value: Vec<Option<Self>>,
     ) -> Self {
         let elements: Vec<Value> = value
             .into_iter()

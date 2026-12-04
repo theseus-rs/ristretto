@@ -36,7 +36,7 @@ pub(super) struct Edges {
 impl BackedgeProfile {
     pub fn new(
         module: &mut JITModule,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         blocks: &AHashMap<usize, Block>,
     ) -> Result<Self> {
         let pointer_type = module.target_config().pointer_type();
@@ -66,7 +66,7 @@ impl BackedgeProfile {
 
     pub fn edges(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         blocks: &AHashMap<usize, Block>,
         pc: usize,
         instruction: &Instruction,
@@ -98,7 +98,7 @@ impl BackedgeProfile {
         Ok(Some(edges))
     }
 
-    pub fn emit(&self, builder: &mut FunctionBuilder, edges: Edges) {
+    pub fn emit(&self, builder: &mut FunctionBuilder<'_>, edges: Edges) {
         for (forward, target, operands) in edges.forwards {
             builder.switch_to_block(forward);
             #[expect(

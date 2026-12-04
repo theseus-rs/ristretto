@@ -13,25 +13,25 @@ pub enum Value {
 
 impl From<i32> for Value {
     fn from(value: i32) -> Self {
-        Value::I32(value)
+        Self::I32(value)
     }
 }
 
 impl From<i64> for Value {
     fn from(value: i64) -> Self {
-        Value::I64(value)
+        Self::I64(value)
     }
 }
 
 impl From<f32> for Value {
     fn from(value: f32) -> Self {
-        Value::F32(value)
+        Self::F32(value)
     }
 }
 
 impl From<f64> for Value {
     fn from(value: f64) -> Self {
-        Value::F64(value)
+        Self::F64(value)
     }
 }
 

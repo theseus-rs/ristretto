@@ -513,6 +513,10 @@ async fn catch_resolution_does_not_initialize(vm: &Arc<VM>, thread: &Arc<Thread>
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "test matrix helper reports progress to stdout"
+)]
 async fn matrix() -> Result<()> {
     for concurrent in [false, true] {
         for compact in [false, true] {

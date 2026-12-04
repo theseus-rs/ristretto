@@ -54,7 +54,7 @@ mod platform {
     #![expect(unsafe_code)]
 
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
-    use core_foundation_sys::base::{Boolean, CFIndex, CFRange, CFRelease, CFTypeRef};
+    use core_foundation_sys::base::{Boolean, CFIndex, CFRange, CFRelease};
     use core_foundation_sys::locale::{
         CFLocaleCopyCurrent, CFLocaleCopyPreferredLanguages, CFLocaleGetIdentifier,
     };
@@ -98,6 +98,8 @@ mod platform {
 
     /// Returns the first entry from `CFLocaleCopyPreferredLanguages()`.
     fn preferred_primary_language() -> Option<String> {
+        // SAFETY: Core Foundation functions are called with valid references, null checks guard
+        // every use, and the owned `languages` array is released before returning.
         let result = unsafe {
             let languages = CFLocaleCopyPreferredLanguages();
             if languages.is_null() {
@@ -118,14 +120,16 @@ mod platform {
 
     /// Returns `CFLocaleGetIdentifier(CFLocaleCopyCurrent())` (e.g., `"en_US"`).
     fn current_locale_identifier() -> Option<String> {
+        // SAFETY: Core Foundation functions are called with valid references, null is checked
+        // before use, and the owned `cflocale` reference is released before returning.
         unsafe {
             let cflocale = CFLocaleCopyCurrent();
             if cflocale.is_null() {
                 return None;
             }
-            let ident: CFStringRef = CFLocaleGetIdentifier(cflocale);
+            let ident = CFLocaleGetIdentifier(cflocale);
             let value = cfstring_to_string(ident);
-            CFRelease(cflocale.cast::<core::ffi::c_void>() as CFTypeRef);
+            CFRelease(cflocale.cast::<core::ffi::c_void>());
             value
         }
     }
@@ -136,6 +140,7 @@ mod platform {
         if s.is_null() {
             return None;
         }
+        // SAFETY: `s` is a non-null `CFStringRef` guaranteed by the caller.
         let length = unsafe { CFStringGetLength(s) };
         if length <= 0 {
             return Some(String::new());
@@ -145,6 +150,8 @@ mod platform {
             length,
         };
         let mut needed: CFIndex = 0;
+        // SAFETY: `s` is a valid `CFStringRef`, `range` is within its length, and `needed` is a
+        // writable `CFIndex` output pointer.
         let converted = unsafe {
             CFStringGetBytes(
                 s,
@@ -161,6 +168,8 @@ mod platform {
             return None;
         }
         let mut buffer = vec![0u8; usize::try_from(needed).ok()?];
+        // SAFETY: `s` is a valid `CFStringRef`, `range` is within its length, and `buffer` has
+        // `needed` writable bytes.
         let written = unsafe {
             CFStringGetBytes(
                 s,
@@ -199,6 +208,7 @@ mod platform {
     /// remappings (`nb` / `nn` -> `no_NO`, regardless of the LCID-reported country, matching
     /// `SetupI18nProps`). Falls back to `("en", None)` when both queries fail.
     pub(super) fn default_locale() -> (String, Option<String>) {
+        // SAFETY: `GetUserDefaultLCID` takes no arguments and returns the user default locale ID.
         let lcid = unsafe { GetUserDefaultLCID() };
         let language = locale_info(lcid, LOCALE_SISO639LANGNAME);
         let country = locale_info(lcid, LOCALE_SISO3166CTRYNAME);
@@ -218,6 +228,7 @@ mod platform {
     fn locale_info(lcid: u32, lc_type: u32) -> Option<String> {
         // OpenJDK uses an 8-character buffer (PROPSIZE = 9 including NUL); 16 is more than enough.
         let mut buffer = [0u16; 16];
+        // SAFETY: `buffer` is writable for `buffer.len()` `u16` elements.
         let written = unsafe {
             GetLocaleInfoW(
                 lcid,

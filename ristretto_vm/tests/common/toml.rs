@@ -13,8 +13,8 @@ pub enum Value {
     String(String),
     Integer(i64),
     Bool(bool),
-    Array(Vec<Value>),
-    Table(BTreeMap<String, Value>),
+    Array(Vec<Self>),
+    Table(BTreeMap<String, Self>),
 }
 
 impl Value {
@@ -43,7 +43,7 @@ impl Value {
     }
 
     #[must_use]
-    pub fn as_array(&self) -> Option<&[Value]> {
+    pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
             _ => None,
@@ -51,7 +51,7 @@ impl Value {
     }
 
     #[must_use]
-    pub fn as_table(&self) -> Option<&BTreeMap<String, Value>> {
+    pub fn as_table(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Table(t) => Some(t),
             _ => None,
@@ -59,8 +59,9 @@ impl Value {
     }
 
     #[must_use]
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        self.as_table().and_then(|t| t.get(key))
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        let t = self.as_table()?;
+        t.get(key)
     }
 }
 

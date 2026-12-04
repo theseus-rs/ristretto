@@ -11,7 +11,7 @@ pub struct MemberHandle {
 
 impl From<Arc<Method>> for MemberHandle {
     fn from(method: Arc<Method>) -> Self {
-        MemberHandle {
+        Self {
             method: Some(method),
             field: None,
         }
@@ -20,7 +20,7 @@ impl From<Arc<Method>> for MemberHandle {
 
 impl From<usize> for MemberHandle {
     fn from(field: usize) -> Self {
-        MemberHandle {
+        Self {
             method: None,
             field: Some(field),
         }

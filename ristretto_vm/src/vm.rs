@@ -50,7 +50,7 @@ pub(crate) const CLASS_FILE_MAJOR_VERSION_OFFSET: u16 = 44;
 #[derive(Debug)]
 pub struct VM {
     /// Weak reference to self to avoid reference cycles
-    vm: Weak<VM>,
+    vm: Weak<Self>,
     local_scheduler: crate::local_scheduler::LocalScheduler,
     /// VM configuration
     configuration: Configuration,
@@ -205,7 +205,7 @@ impl VM {
                     .cloned()
                     .unwrap_or_else(GarbageCollector::new);
 
-                let vm = Arc::new_cyclic(|vm| VM {
+                let vm = Arc::new_cyclic(|vm| Self {
                     vm: vm.clone(),
                     local_scheduler,
                     configuration,
@@ -416,9 +416,9 @@ impl VM {
     /// # Errors
     ///
     /// if the VM cannot be created
-    pub async fn default() -> Result<Arc<VM>> {
+    pub async fn default() -> Result<Arc<Self>> {
         let configuration = ConfigurationBuilder::default().build()?;
-        VM::new(configuration).await
+        Self::new(configuration).await
     }
 
     /// Get the configuration
@@ -1359,9 +1359,8 @@ impl VM {
     /// Return the VM's recorded exit status if `Shutdown.halt0` has been invoked.
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
-        ristretto_types::VmExitState::for_vm(self)
-            .ok()
-            .and_then(|state| state.exit_code())
+        let state = ristretto_types::VmExitState::for_vm(self).ok()?;
+        state.exit_code()
     }
 
     /// Wait for all non-daemon threads to complete.
@@ -1532,29 +1531,29 @@ impl ristretto_types::VM for VM {
     }
 
     fn next_thread_id(&self) -> Result<u64> {
-        VM::next_thread_id(self)
+        Self::next_thread_id(self)
     }
 
     fn next_hidden_class_suffix(&self) -> Result<u64> {
-        VM::next_hidden_class_suffix(self)
+        Self::next_hidden_class_suffix(self)
     }
 
     fn next_nio_fd(&self) -> i32 {
-        VM::next_nio_fd(self)
+        Self::next_nio_fd(self)
     }
 
     fn class<'a>(
         &'a self,
         class_name: &'a str,
     ) -> ristretto_types::BoxFuture<'a, Result<Arc<Class>>> {
-        Box::pin(async move { VM::class(self, class_name).await })
+        Box::pin(async move { Self::class(self, class_name).await })
     }
 
     fn invoke_main<'a>(
         &'a self,
         parameters: &'a [&'a str],
     ) -> ristretto_types::BoxFuture<'a, Result<Option<Value>>> {
-        Box::pin(async move { VM::invoke_main(self, parameters).await })
+        Box::pin(async move { Self::invoke_main(self, parameters).await })
     }
 
     fn module_system(&self) -> &ModuleSystem {
@@ -1590,15 +1589,15 @@ impl ristretto_types::VM for VM {
     }
 
     fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
-        VM::file_handles(self)
+        Self::file_handles(self)
     }
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Thread>> {
-        VM::thread_handles(self)
+        Self::thread_handles(self)
     }
 
     fn monitor_registry(&self) -> &MonitorRegistry {
-        VM::monitor_registry(self)
+        Self::monitor_registry(self)
     }
 
     fn native_memory(&self) -> &NativeMemory {
@@ -1615,7 +1614,7 @@ impl ristretto_types::VM for VM {
     }
 
     fn class_loader(&self) -> Arc<RwLock<Arc<ClassLoader>>> {
-        VM::class_loader(self)
+        Self::class_loader(self)
     }
 
     fn intern_string<'a>(
@@ -1632,7 +1631,7 @@ impl ristretto_types::VM for VM {
         descriptor: &'a str,
         parameters: &'a [Value],
     ) -> ristretto_types::BoxFuture<'a, Result<Value>> {
-        Box::pin(async move { VM::object(self, class_name, descriptor, parameters).await })
+        Box::pin(async move { Self::object(self, class_name, descriptor, parameters).await })
     }
 
     fn create_thread(&self, id: u64) -> Result<Arc<Thread>> {

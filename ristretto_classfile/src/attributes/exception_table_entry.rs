@@ -83,13 +83,13 @@ impl ExceptionTableEntry {
     /// assert_eq!(entry.catch_type, 2);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ExceptionTableEntry> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let start_pc = bytes.read_u16()?;
         let end_pc = bytes.read_u16()?;
         let range_pc = start_pc..end_pc;
         let handler_pc = bytes.read_u16()?;
         let catch_type = bytes.read_u16()?;
-        let exception_table_entry = ExceptionTableEntry {
+        let exception_table_entry = Self {
             range_pc,
             handler_pc,
             catch_type,
@@ -152,7 +152,7 @@ impl fmt::Display for ExceptionTableEntry {
     /// let output = entry.to_string();
     /// assert_eq!(output, "start_pc: 10, end_pc: 20, handler_pc: 50, catch_type: 15");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "start_pc: {}, end_pc: {}, handler_pc: {}, catch_type: {}",
@@ -188,8 +188,8 @@ mod test {
         let expected_value = [0, 1, 0, 2, 0, 3, 0, 4];
 
         let mut bytes = Vec::new();
-        exception_table_entry.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        exception_table_entry.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(

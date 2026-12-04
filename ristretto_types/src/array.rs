@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn test_array_allocator_failure() {
         assert!(matches!(
-            allocate_array(isize::MAX as usize, 0_u8),
+            allocate_array(isize::MAX as usize, 0u8),
             Err(Error::JavaError(JavaError::OutOfMemoryError(_)))
         ));
     }

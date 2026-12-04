@@ -11,6 +11,10 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stdout,
+    reason = "Example prints the loaded runtime class"
+)]
 
 use ristretto_classloader::{Class, JavaStr, Result, runtime};
 use std::sync::Arc;

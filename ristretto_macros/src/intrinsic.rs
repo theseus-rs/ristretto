@@ -11,14 +11,14 @@ struct IntrinsicMethodArgs {
 }
 
 impl Parse for IntrinsicMethodArgs {
-    fn parse(input: ParseStream) -> parse::Result<Self> {
+    fn parse(input: ParseStream<'_>) -> parse::Result<Self> {
         let signature: LitStr = input.parse()?;
         input.parse::<syn::Token![,]>()?;
         let version_spec: Expr = input.parse()?;
         if input.peek(syn::Token![,]) {
             input.parse::<syn::Token![,]>()?;
         }
-        Ok(IntrinsicMethodArgs {
+        Ok(Self {
             signature,
             version_specification: version_spec,
         })

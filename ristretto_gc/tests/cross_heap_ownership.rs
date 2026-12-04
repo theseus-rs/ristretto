@@ -11,7 +11,7 @@ use std::sync::Arc;
 fn a_foreign_child_remains_live_while_its_parent_is_rooted() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
         let context = source.register_context();
-        let child = context.with(|| Gc::try_new(&source, 42_u64))?.into_rooted();
+        let child = context.with(|| Gc::try_new(&source, 42u64))?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let parent = Gc::try_new(&destination, RwLock::new(Some(child)))?;
         for _ in 0..3 {
@@ -43,7 +43,7 @@ fn a_foreign_child_remains_live_while_its_parent_is_rooted() -> Result<()> {
 fn replacement_foreign_edges_survive_writes_and_release_with_the_owner() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
         let parent = Gc::try_new(&destination, RwLock::new(None))?;
-        let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&source, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         *parent.write() = Some(child);
         // An untouched writer must also preserve the foreign root.
@@ -66,11 +66,11 @@ fn replacement_foreign_edges_survive_writes_and_release_with_the_owner() -> Resu
 #[test]
 fn a_moved_nested_cell_rebinds_to_its_destination_heap() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
-        let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&source, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let old = Gc::try_new(&source, RwLock::new(RwLock::new(Some(child))))?;
         let moved = std::mem::replace(&mut *old.write(), RwLock::new(None));
-        let new = Gc::try_new(&destination, (moved, 7_u64))?;
+        let new = Gc::try_new(&destination, (moved, 7u64))?;
         drop(old);
         drop(new.0.write());
         for _ in 0..3 {
@@ -100,7 +100,7 @@ fn a_moved_nested_cell_rebinds_to_its_destination_heap() -> Result<()> {
 #[test]
 fn foreign_roots_survive_two_collectors_running_during_mutation() -> Result<()> {
     for (source, destination) in collectors().zip(collectors()) {
-        let child = Gc::try_new(&source, 42_u64)?.into_rooted();
+        let child = Gc::try_new(&source, 42u64)?.into_rooted();
         let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
         let parent = Gc::try_new(&destination, RwLock::new(Some(child)))?;
         let start = Arc::new(std::sync::Barrier::new(3));

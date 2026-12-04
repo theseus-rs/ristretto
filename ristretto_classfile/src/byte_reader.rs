@@ -199,7 +199,7 @@ impl<'a> ByteReader<'a> {
     }
 
     /// Bounds both the byte range and nesting of recursively encoded attributes.
-    pub(crate) fn read_nested(&mut self, len: usize) -> crate::Result<ByteReader<'a>> {
+    pub(crate) fn read_nested(&mut self, len: usize) -> crate::Result<Self> {
         let depth = self.next_depth()?;
         Ok(ByteReader {
             data: self.read_bytes(len)?,
@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn test_read_f32_special_values() -> crate::Result<()> {
         let mut data = Vec::new();
-        data.extend_from_slice(&0.0_f32.to_be_bytes());
+        data.extend_from_slice(&0.0f32.to_be_bytes());
         data.extend_from_slice(&f32::INFINITY.to_be_bytes());
         data.extend_from_slice(&f32::NEG_INFINITY.to_be_bytes());
         data.extend_from_slice(&f32::NAN.to_be_bytes());
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn test_read_f64_special_values() -> crate::Result<()> {
         let mut data = Vec::new();
-        data.extend_from_slice(&0.0_f64.to_be_bytes());
+        data.extend_from_slice(&0.0f64.to_be_bytes());
         data.extend_from_slice(&f64::INFINITY.to_be_bytes());
         data.extend_from_slice(&f64::NEG_INFINITY.to_be_bytes());
         data.extend_from_slice(&f64::NAN.to_be_bytes());
@@ -658,9 +658,9 @@ mod tests {
     fn test_sequential_mixed_reads() -> crate::Result<()> {
         let mut data = Vec::new();
         data.push(0x42); // u8
-        data.extend_from_slice(&0x1234_u16.to_be_bytes()); // u16
-        data.extend_from_slice(&0xDEAD_BEEF_u32.to_be_bytes()); // u32
-        data.extend_from_slice(&(-1_i64).to_be_bytes()); // i64
+        data.extend_from_slice(&0x1234u16.to_be_bytes()); // u16
+        data.extend_from_slice(&0xDEAD_BEEFu32.to_be_bytes()); // u32
+        data.extend_from_slice(&(-1i64).to_be_bytes()); // i64
         data.extend_from_slice(&std::f64::consts::PI.to_be_bytes()); // f64
 
         let mut reader = ByteReader::new(&data);
@@ -745,13 +745,13 @@ mod tests {
         assert_eq!(reader.remaining(), 0);
 
         // Exactly 4 bytes for u32
-        let data = 42_u32.to_be_bytes();
+        let data = 42u32.to_be_bytes();
         let mut reader = ByteReader::new(&data);
         assert_eq!(reader.read_u32()?, 42);
         assert_eq!(reader.remaining(), 0);
 
         // Exactly 8 bytes for i64
-        let data = 123_456_789_i64.to_be_bytes();
+        let data = 123_456_789i64.to_be_bytes();
         let mut reader = ByteReader::new(&data);
         assert_eq!(reader.read_i64()?, 123_456_789);
         assert_eq!(reader.remaining(), 0);
@@ -893,7 +893,7 @@ mod tests {
 
     #[test]
     fn test_read_i64_zero() -> crate::Result<()> {
-        let data = 0_i64.to_be_bytes();
+        let data = 0i64.to_be_bytes();
         let mut reader = ByteReader::new(&data);
         assert_eq!(reader.read_i64()?, 0);
         Ok(())
@@ -901,7 +901,7 @@ mod tests {
 
     #[test]
     fn test_read_i64_negative_one() -> crate::Result<()> {
-        let data = (-1_i64).to_be_bytes();
+        let data = (-1i64).to_be_bytes();
         let mut reader = ByteReader::new(&data);
         assert_eq!(reader.read_i64()?, -1);
         Ok(())
@@ -921,7 +921,7 @@ mod tests {
 
     #[test]
     fn test_read_f32_negative_zero() -> crate::Result<()> {
-        let data = (-0.0_f32).to_be_bytes();
+        let data = (-0.0f32).to_be_bytes();
         let mut reader = ByteReader::new(&data);
         let val = reader.read_f32()?;
         assert!(val.is_sign_negative());
@@ -963,7 +963,7 @@ mod tests {
 
     #[test]
     fn test_read_f64_negative_zero() -> crate::Result<()> {
-        let data = (-0.0_f64).to_be_bytes();
+        let data = (-0.0f64).to_be_bytes();
         let mut reader = ByteReader::new(&data);
         let val = reader.read_f64()?;
         assert!(val.is_sign_negative());
@@ -1164,7 +1164,7 @@ mod tests {
     fn test_i64_big_endian_byte_order() -> crate::Result<()> {
         let data = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
         let mut reader = ByteReader::new(&data);
-        assert_eq!(reader.read_i64()?, 0x0123_4567_89AB_CDEF_i64);
+        assert_eq!(reader.read_i64()?, 0x0123_4567_89AB_CDEFi64);
         Ok(())
     }
 
@@ -1196,10 +1196,10 @@ mod tests {
     #[test]
     fn test_interleaved_signed_unsigned_reads() -> crate::Result<()> {
         let mut data = Vec::new();
-        data.extend_from_slice(&0x7FFF_u16.to_be_bytes()); // u16: 32767
-        data.extend_from_slice(&(-1_i16).to_be_bytes()); // i16: -1
-        data.extend_from_slice(&0xDEAD_BEEF_u32.to_be_bytes()); // u32
-        data.extend_from_slice(&(-42_i32).to_be_bytes()); // i32: -42
+        data.extend_from_slice(&0x7FFFu16.to_be_bytes()); // u16: 32767
+        data.extend_from_slice(&(-1i16).to_be_bytes()); // i16: -1
+        data.extend_from_slice(&0xDEAD_BEEFu32.to_be_bytes()); // u32
+        data.extend_from_slice(&(-42i32).to_be_bytes()); // i32: -42
 
         let mut reader = ByteReader::new(&data);
         assert_eq!(reader.read_u16()?, 0x7FFF);
@@ -1215,12 +1215,12 @@ mod tests {
         let mut data = Vec::new();
         data.push(0xAB); // u8
         data.push(0x80); // i8 as byte
-        data.extend_from_slice(&0x1234_u16.to_be_bytes());
-        data.extend_from_slice(&(-4321_i16).to_be_bytes());
-        data.extend_from_slice(&0xCAFE_BABE_u32.to_be_bytes());
-        data.extend_from_slice(&(-123_456_i32).to_be_bytes());
-        data.extend_from_slice(&0x0102_0304_0506_0708_i64.to_be_bytes());
-        data.extend_from_slice(&1.5_f32.to_be_bytes());
+        data.extend_from_slice(&0x1234u16.to_be_bytes());
+        data.extend_from_slice(&(-4321i16).to_be_bytes());
+        data.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        data.extend_from_slice(&(-123_456i32).to_be_bytes());
+        data.extend_from_slice(&0x0102_0304_0506_0708i64.to_be_bytes());
+        data.extend_from_slice(&1.5f32.to_be_bytes());
         data.extend_from_slice(&std::f64::consts::E.to_be_bytes());
 
         let mut reader = ByteReader::new(&data);
@@ -1230,9 +1230,9 @@ mod tests {
         assert_eq!(reader.read_i16()?, -4321);
         assert_eq!(reader.read_u32()?, 0xCAFE_BABE);
         assert_eq!(reader.read_i32()?, -123_456);
-        assert_eq!(reader.read_i64()?, 0x0102_0304_0506_0708_i64);
+        assert_eq!(reader.read_i64()?, 0x0102_0304_0506_0708i64);
         let f = reader.read_f32()?;
-        assert!((f - 1.5_f32).abs() < f32::EPSILON);
+        assert!((f - 1.5f32).abs() < f32::EPSILON);
         let e = reader.read_f64()?;
         assert!((e - std::f64::consts::E).abs() < f64::EPSILON);
         assert_eq!(reader.remaining(), 0);
@@ -1408,8 +1408,8 @@ mod tests {
     fn test_position_tracking_through_various_reads() -> crate::Result<()> {
         let mut data = Vec::new();
         data.push(0x01); // 1 byte
-        data.extend_from_slice(&0x0203_u16.to_be_bytes()); // 2 bytes
-        data.extend_from_slice(&0x0405_0607_u32.to_be_bytes()); // 4 bytes
+        data.extend_from_slice(&0x0203u16.to_be_bytes()); // 2 bytes
+        data.extend_from_slice(&0x0405_0607u32.to_be_bytes()); // 4 bytes
         data.push(0x08); // 1 byte
 
         let mut reader = ByteReader::new(&data);

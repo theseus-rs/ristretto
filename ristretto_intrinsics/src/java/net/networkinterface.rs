@@ -75,6 +75,7 @@ unsafe fn windows_inet_address(
         // SAFETY: reading the byte representation of the address union is valid.
         let bytes = unsafe { address.sin6_addr.u.Byte };
         let ip = Ipv6Addr::from(bytes);
+        // SAFETY: reading `sin6_scope_id` from the `SOCKADDR_IN6` anonymous union is valid.
         let scope = unsafe { address.Anonymous.sin6_scope_id };
         let scope = windows_ipv6_scope(ip, scope, interface_index);
         return Some((InetAddressValue::V6(ip, scope), 128));
@@ -94,7 +95,8 @@ unsafe fn windows_wide_string(pointer: *const u16) -> String {
         length += 1;
     }
     // SAFETY: `length` was determined by scanning the same allocation.
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, length) })
+    let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
+    String::from_utf16_lossy(slice)
 }
 
 #[cfg(all(not(target_family = "wasm"), not(windows)))]
@@ -149,7 +151,7 @@ fn interfaces() -> Vec<InterfaceData> {
             let index = interface_index(&name);
             InterfaceData {
                 name: name.clone(),
-                display_name: name.clone(),
+                display_name: name,
                 index: i32::try_from(if index == 0 {
                     u32::try_from(position + 1).unwrap_or(u32::MAX)
                 } else {
@@ -224,6 +226,7 @@ fn interfaces() -> Vec<InterfaceData> {
         };
         // SAFETY: `FriendlyName` is a nul-terminated string owned by the adapter buffer.
         let display_name = unsafe { windows_wide_string(data.FriendlyName) };
+        // SAFETY: reading `IfIndex` from the `IP_ADAPTER_ADDRESSES_LH` anonymous union is valid.
         let ipv4_index = unsafe { data.Anonymous1.Anonymous.IfIndex };
         let index = if data.Ipv6IfIndex != 0 {
             data.Ipv6IfIndex
@@ -237,9 +240,8 @@ fn interfaces() -> Vec<InterfaceData> {
             let unicast_data = unsafe { &*unicast };
             let socket_address = unicast_data.Address.lpSockaddr;
             // SAFETY: the sockaddr is owned by the current unicast-address node.
-            if let Some((address, max_prefix)) =
-                unsafe { windows_inet_address(socket_address, index) }
-            {
+            let inet_address = unsafe { windows_inet_address(socket_address, index) };
+            if let Some((address, max_prefix)) = inet_address {
                 addresses.push((address, unicast_data.OnLinkPrefixLength.min(max_prefix)));
             }
             unicast = unicast_data.Next;
@@ -252,6 +254,7 @@ fn interfaces() -> Vec<InterfaceData> {
             .get(..mac_length)
             .filter(|address| !address.is_empty())
             .map(<[u8]>::to_vec);
+        // SAFETY: reading `Flags` from the `IP_ADAPTER_ADDRESSES_LH` anonymous union is valid.
         let adapter_flags = unsafe { data.Anonymous2.Flags };
         result.push(InterfaceData {
             name,
@@ -336,7 +339,9 @@ fn interface_flags(name: &str) -> Option<u32> {
         current = address.ifa_next;
     }
     // SAFETY: `list` came from a successful `getifaddrs` call.
-    unsafe { libc::freeifaddrs(list) };
+    unsafe {
+        libc::freeifaddrs(list);
+    }
     result
 }
 

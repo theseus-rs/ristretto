@@ -58,7 +58,7 @@ pub const BLOCK_HEADER_SIZE: usize = 1536;
 /// First line index usable for object payloads (`1536 / 256 == 6`).
 pub const FIRST_USABLE_LINE: usize = BLOCK_HEADER_SIZE / LINE_SIZE;
 /// Bitmask of reserved header lines (`0..6`).
-const HEADER_LINES_MASK: u64 = (1_u64 << FIRST_USABLE_LINE) - 1;
+const HEADER_LINES_MASK: u64 = (1u64 << FIRST_USABLE_LINE) - 1;
 /// Usable payload bytes per 64 KiB block (`64_000` bytes, 97.66% utilization).
 pub const USABLE_BLOCK_BYTES: usize = BLOCK_SIZE - BLOCK_HEADER_SIZE;
 /// First card index covering usable object payload (`1536 / 512 == 3`).
@@ -268,7 +268,7 @@ impl BlockHeader {
             }
         }
         self.clear_mark_bitmap();
-        // SAFETY: `span_blocks` is only mutated when the collector owns the block exclusively.
+        // Invariant: `span_blocks` is only mutated when the collector owns the block exclusively.
         let _ = span_blocks;
         self.state.store(state, Ordering::Release);
     }
@@ -313,7 +313,9 @@ impl BlockHeader {
         let ptr = self.drop_list.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !ptr.is_null() {
             // SAFETY: `ptr` was allocated via `Box::into_raw` in `register_drop_entry`.
-            unsafe { drop(Box::from_raw(ptr)) };
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
         }
     }
 
@@ -349,7 +351,7 @@ impl BlockHeader {
     pub fn set_object_start(&self, offset: usize) {
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
-        let bit = 1_u64 << (granule & 63);
+        let bit = 1u64 << (granule & 63);
         if let Some(word) = self.obj_start_bitmap.get(word_idx)
             && (word.load(Ordering::Relaxed) & bit) == 0
         {
@@ -362,7 +364,7 @@ impl BlockHeader {
     pub fn clear_object_start(&self, offset: usize) {
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
-        let bit = 1_u64 << (granule & 63);
+        let bit = 1u64 << (granule & 63);
         if let Some(word) = self.obj_start_bitmap.get(word_idx) {
             word.fetch_and(!bit, Ordering::Release);
         }
@@ -377,7 +379,7 @@ impl BlockHeader {
         }
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
-        let bit = 1_u64 << (granule & 63);
+        let bit = 1u64 << (granule & 63);
         self.obj_start_bitmap
             .get(word_idx)
             .is_some_and(|word| (word.load(Ordering::Acquire) & bit) != 0)
@@ -398,7 +400,7 @@ impl BlockHeader {
         let end_line = (end_byte >> LINE_SHIFT).min(LINES_PER_BLOCK - 1);
         for line_idx in start_line..=end_line {
             let word_idx = line_idx >> 6;
-            let bit = 1_u64 << (line_idx & 63);
+            let bit = 1u64 << (line_idx & 63);
             if let Some(slot) = self.curr_line_bitmap.get(word_idx)
                 && (slot.load(Ordering::Relaxed) & bit) == 0
             {
@@ -413,7 +415,7 @@ impl BlockHeader {
     pub fn try_mark_granule(&self, offset: usize) -> bool {
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
-        let bit = 1_u64 << (granule & 63);
+        let bit = 1u64 << (granule & 63);
         let Some(word) = self.mark_bitmap.get(word_idx) else {
             return false;
         };
@@ -429,7 +431,7 @@ impl BlockHeader {
     pub fn is_granule_marked(&self, offset: usize) -> bool {
         let granule = offset >> crate::header::GRANULE_SHIFT;
         let word_idx = granule >> 6;
-        let bit = 1_u64 << (granule & 63);
+        let bit = 1u64 << (granule & 63);
         self.mark_bitmap
             .get(word_idx)
             .is_some_and(|word| (word.load(Ordering::Acquire) & bit) != 0)
@@ -510,7 +512,9 @@ impl BlockHeader {
                 Ok(_) => ptr = fresh,
                 Err(existing) => {
                     // SAFETY: `fresh` was never published.
-                    unsafe { drop(Box::from_raw(fresh)) };
+                    unsafe {
+                        drop(Box::from_raw(fresh));
+                    }
                     ptr = existing;
                 }
             }
@@ -535,7 +539,7 @@ impl BlockHeader {
                 .prev_line_bitmap
                 .get(line >> 6)
                 .map_or(u64::MAX, |w| w.load(Ordering::Acquire));
-            (word & (1_u64 << (line & 63))) != 0
+            (word & (1u64 << (line & 63))) != 0
         };
         while idx < LINES_PER_BLOCK {
             if !is_live(idx) {
@@ -729,7 +733,9 @@ impl Drop for ContiguousState {
                     .cast::<BlockHeader>()
             };
             // SAFETY: block `idx` was initialized before `initialized_blocks` advanced.
-            unsafe { (&*blk).free_drop_list() };
+            unsafe {
+                (&*blk).free_drop_list();
+            }
         }
         // SAFETY: `self.base` and `self.reserved_bytes` came from our `mmap` allocation.
         unsafe {
@@ -904,8 +910,9 @@ impl Arena {
             let num_blocks = reserved_bytes / BLOCK_SIZE;
             let base = mmap_aligned_arena(reserved_bytes)?;
             let card_count = reserved_bytes / CARD_SIZE;
-            let card_table: Box<[AtomicU8]> =
-                (0..card_count).map(|_| AtomicU8::new(CARD_CLEAN)).collect();
+            let card_table: Box<[AtomicU8]> = std::iter::repeat_with(|| AtomicU8::new(CARD_CLEAN))
+                .take(card_count)
+                .collect();
             let base_addr = base.as_ptr() as usize;
             let card_table_ptr = card_table.as_ptr().cast_mut();
             let card_table_bias = card_table_ptr
@@ -1056,7 +1063,9 @@ impl Arena {
                 (header_ptr as usize) & BLOCK_MASK
             };
             // SAFETY: `block` is a valid aligned `BlockHeader`.
-            unsafe { (&*block).mark_inline_card(offset) };
+            unsafe {
+                (&*block).mark_inline_card(offset);
+            }
         }
     }
 
@@ -1107,7 +1116,9 @@ impl Arena {
             let last_card = (last_addr & BLOCK_MASK) >> CARD_SHIFT;
             for card_idx in first_card..=last_card {
                 // SAFETY: `block` is a valid aligned `BlockHeader`.
-                unsafe { (&*block).mark_inline_card(card_idx << CARD_SHIFT) };
+                unsafe {
+                    (&*block).mark_inline_card(card_idx << CARD_SHIFT);
+                }
             }
         }
     }
@@ -1591,7 +1602,9 @@ impl Arena {
             if idx < prev_initialized {
                 // SAFETY: previously free Immix block whose DropList must be freed before
                 // the contiguous LOS payload overwrites offset 0 of this block.
-                unsafe { (&*cont_ptr).free_drop_list() };
+                unsafe {
+                    (&*cont_ptr).free_drop_list();
+                }
             }
             // SAFETY: continuation block exclusively owned.
             unsafe {
@@ -1623,7 +1636,7 @@ impl Arena {
         });
         self.committed_blocks
             .fetch_add(span_blocks, Ordering::Relaxed);
-        // SAFETY: `head_ptr` + `BLOCK_HEADER_SIZE` is 16-byte aligned and inside our span.
+        // Invariant: `head_ptr` + `BLOCK_HEADER_SIZE` is 16-byte aligned and inside our span.
         Some((
             BlockHeader::payload_start(head_ptr).cast::<ObjectHeader>(),
             already_zeroed,
@@ -1701,7 +1714,9 @@ impl Arena {
                 // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
                 let idx = unsafe { (&*blk).block_index as usize };
                 // SAFETY: `blk` is empty and exclusively owned.
-                unsafe { (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1) };
+                unsafe {
+                    (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
+                }
                 self.clear_span_cards(idx, 1);
                 freed_indices.push(idx);
             }
@@ -1748,7 +1763,9 @@ impl Arena {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for &blk in freed {
                 // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
-                unsafe { (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1) };
+                unsafe {
+                    (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
+                }
                 if let Some(nn) = NonNull::new(blk) {
                     state.active_blocks.remove(&(blk as usize));
                     state.free_blocks.push(nn);
@@ -1802,7 +1819,9 @@ impl Arena {
                 .cast::<BlockHeader>()
         };
         // SAFETY: exclusively owned dead block header (never touched Immix bitmaps).
-        unsafe { (&*head).reset_for_los_reuse(BLOCK_STATE_FREE) };
+        unsafe {
+            (&*head).reset_for_los_reuse(BLOCK_STATE_FREE);
+        }
         for idx in (span.start_block + 1)..(span.start_block + span.span_blocks) {
             // SAFETY: continuation block within arena; payload overwrote header bytes, so re-init.
             let cont = unsafe {
@@ -1865,7 +1884,7 @@ impl Arena {
                 }
             }
             let blk_u8 = blk.cast::<u8>();
-            let mut c = 0_usize;
+            let mut c = 0usize;
             while c + 8 <= CARDS_PER_BLOCK {
                 // SAFETY: `first_card + c + 8 <= self.card_table_len`.
                 let word = unsafe {
@@ -1953,14 +1972,14 @@ impl Arena {
         let max_cached_singles = self.max_cached_singles();
         let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
 
-        let mut swept_objs = 0_usize;
-        let mut swept_bytes = 0_usize;
-        let mut promoted = 0_usize;
-        let mut reclaimed_blocks = 0_usize;
+        let mut swept_objs = 0usize;
+        let mut swept_bytes = 0usize;
+        let mut promoted = 0usize;
+        let mut reclaimed_blocks = 0usize;
         let mut deferred_destroy: Vec<(ArenaLosSpan, *mut ObjectHeader)> = Vec::new();
         let mut to_prezero: Vec<(usize, *mut BlockHeader, usize, bool)> = Vec::new();
 
-        let mut idx = 0_usize;
+        let mut idx = 0usize;
         while idx < state.active_los_spans.len() {
             let Some(&span) = state.active_los_spans.get(idx) else {
                 break;
@@ -2098,7 +2117,7 @@ impl Arena {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let max_cached_singles = self.max_cached_singles();
         let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
-        let mut total_blocks = 0_usize;
+        let mut total_blocks = 0usize;
         for &(span, _) in deferred {
             total_blocks += span.span_blocks;
             self.reclaim_one_los_span_locked(&mut state, span, max_cached_singles, do_decommit);
@@ -2362,7 +2381,9 @@ impl Drop for Arena {
             .collect();
         for entry in &entries {
             // SAFETY: arena teardown owns all remaining external LOS backing.
-            unsafe { Self::dealloc_external_los(entry) };
+            unsafe {
+                Self::dealloc_external_los(entry);
+            }
         }
     }
 }

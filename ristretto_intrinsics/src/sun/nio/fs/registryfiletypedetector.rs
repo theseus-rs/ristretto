@@ -51,7 +51,9 @@ pub async fn query_string_value<T: Thread + 'static>(
 
     let value = (|| -> Result<Option<String>> {
         let mut registry_key: HKEY = std::ptr::null_mut();
-        if unsafe {
+        // SAFETY: `key` is a null-terminated UTF-16 string and `registry_key` is a valid output
+        // pointer for `RegOpenKeyExW`.
+        let status = unsafe {
             RegOpenKeyExW(
                 HKEY_CLASSES_ROOT,
                 key.as_ptr(),
@@ -59,13 +61,15 @@ pub async fn query_string_value<T: Thread + 'static>(
                 KEY_READ,
                 &raw mut registry_key,
             )
-        } != ERROR_SUCCESS
-        {
+        };
+        if status != ERROR_SUCCESS {
             return Ok(None);
         }
 
         let mut value_type = 0u32;
         let mut size = 0u32;
+        // SAFETY: `registry_key` is an open handle from `RegOpenKeyExW`, `name` is null-terminated
+        // UTF-16, and `value_type`/`size` are valid stack output pointers.
         let status = unsafe {
             RegQueryValueExW(
                 registry_key,
@@ -77,11 +81,17 @@ pub async fn query_string_value<T: Thread + 'static>(
             )
         };
         if status != ERROR_SUCCESS || value_type != REG_SZ || size < 2 {
-            unsafe { RegCloseKey(registry_key) };
+            // SAFETY: `registry_key` is a valid handle opened by `RegOpenKeyExW` and is not used
+            // again after closing.
+            unsafe {
+                RegCloseKey(registry_key);
+            }
             return Ok(None);
         }
 
         let mut bytes = vec![0u8; usize::try_from(size).unwrap_or(0)];
+        // SAFETY: `registry_key` is valid, `name` is null-terminated UTF-16, and `bytes` has
+        // length `size` matching the output buffer size passed to `RegQueryValueExW`.
         let status = unsafe {
             RegQueryValueExW(
                 registry_key,
@@ -92,7 +102,11 @@ pub async fn query_string_value<T: Thread + 'static>(
                 &raw mut size,
             )
         };
-        unsafe { RegCloseKey(registry_key) };
+        // SAFETY: `registry_key` is a valid handle opened by `RegOpenKeyExW` and is not used
+        // again after closing.
+        unsafe {
+            RegCloseKey(registry_key);
+        }
         if status != ERROR_SUCCESS || value_type != REG_SZ {
             return Ok(None);
         }

@@ -333,6 +333,10 @@ fn source_hashes(options: &Options) -> Result<BTreeMap<String, String>> {
     Ok(hashes)
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "resource-error test matrix prints selected JDK banners to stdout"
+)]
 fn run_matrix(options: &Options, report: &mut Report) -> Result<()> {
     for &version in &options.versions {
         let home = jdk_home(version)?;
@@ -498,11 +502,23 @@ fn run_family(
                     Status::Fail
                 };
                 if result.status == Status::Fail {
-                    eprintln!("{:?}\n{}{}", output.command, output.stdout, output.stderr);
+                    #[expect(
+                        clippy::print_stderr,
+                        reason = "resource-error harness prints failing command output to stderr"
+                    )]
+                    {
+                        eprintln!("{:?}\n{}{}", output.command, output.stdout, output.stderr);
+                    }
                 }
                 result.output = Some(output);
             }
-            println!("{:?} java{version} {}", result.status, result.test);
+            #[expect(
+                clippy::print_stdout,
+                reason = "resource-error harness prints per-case status to stdout"
+            )]
+            {
+                println!("{:?} java{version} {}", result.status, result.test);
+            }
             report.results.push(result);
         }
     }

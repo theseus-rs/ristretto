@@ -203,6 +203,7 @@ pub(crate) struct RuntimeContext {
 // SAFETY: All non-pointer fields are Send/Sync. The raw `gc` pointer is owned by `gc_owner`.
 // We never observe the raw pointer mutably, and the underlying object outlives the context.
 unsafe impl Send for RuntimeContext {}
+// SAFETY: All non-pointer fields are Sync, and `gc` is a read-only pointer kept alive by `gc_owner`.
 unsafe impl Sync for RuntimeContext {}
 
 impl RuntimeContext {
@@ -694,6 +695,10 @@ fn gc_ref_from_ptr_or_pending(ctx: &RuntimeContext, ptr: i64) -> Option<GcObject
 /// aborts cleanly (unwinding across Cranelift generated frames is UB and produces cryptic
 /// "failed to initiate panic" errors on some platforms). This is a safety net; helpers
 /// should avoid panicking in normal operation.
+#[expect(
+    clippy::print_stderr,
+    reason = "report panic payload to stderr before aborting across FFI boundary"
+)]
 fn guard_helper<R, F>(name: &str, f: F) -> R
 where
     F: FnOnce() -> R + std::panic::UnwindSafe,
@@ -1518,6 +1523,8 @@ fn jit_multianewarray_impl(
         reason = "validated i32-aligned JIT dimensions"
     )]
     let dimensions =
+        // SAFETY: `dims_ptr` was checked non-null and `i32`-aligned, and the JIT caller keeps
+        // `dims_len` (1..=255) initialized `i32` dimensions live for this synchronous copy.
         unsafe { std::slice::from_raw_parts(dims_ptr.cast::<i32>(), usize::try_from(dims_len)?) }
             .to_vec();
     run_async(allocations::multi_array(ctx, cp_class_index, &dimensions))
@@ -2507,7 +2514,7 @@ mod tests {
         let (vm, thread, class) = test::class().await?;
         let collector = vm.garbage_collector();
         let context = RuntimeContext::new(collector, &vm, &thread, &class)?;
-        let array_handle = alloc_reference(&context, Reference::from(vec![42_i8]));
+        let array_handle = alloc_reference(&context, Reference::from(vec![42i8]));
         let array = Value::Object(Some(gc_ref_from_ptr(&context, array_handle)?));
         let sentinel = Value::Object(Some(gc_ref_from_ptr(&context, context.sentinel_throwable)?));
         let mut context = Some(context);
@@ -2529,7 +2536,7 @@ mod tests {
         // Both escaped values own roots independently of the compiled invocation.
         // Unrelated bootstrap allocations are allowed to be reclaimed.
         assert!(collector.statistics()?.collections_completed >= 2);
-        assert_eq!(&[42_i8], &*array.as_byte_vec_ref()?);
+        assert_eq!(&[42i8], &*array.as_byte_vec_ref()?);
         assert_eq!(
             "java/lang/VirtualMachineError",
             sentinel.as_object_ref()?.class().name()

@@ -31,7 +31,7 @@ fn reference_owner(value: &Value) -> Result<&GcObject> {
 }
 
 pub(crate) fn method(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
     code: Vec<Instruction>,
@@ -46,7 +46,7 @@ pub(crate) fn method(
 }
 
 fn method_with_flags(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
     code: Vec<Instruction>,
@@ -82,11 +82,12 @@ fn call_class(
     let mut caller_code = loads.to_vec();
     caller_code.extend([Instruction::Invokestatic(callee_ref), ret.clone()]);
     let caller = method(&mut pool, "caller", descriptor, caller_code)?;
-    let mut callee_code = loads.to_vec();
     // The mixed-width reference fixture returns only its final reference.
-    if descriptor == "(JFD[I)[I" {
-        callee_code = vec![Instruction::Aload(5)];
-    }
+    let mut callee_code = if descriptor == "(JFD[I)[I" {
+        vec![Instruction::Aload(5)]
+    } else {
+        loads.to_vec()
+    };
     callee_code.push(ret);
     let callee = method(&mut pool, "callee", descriptor, callee_code)?;
     Ok(Class::from(

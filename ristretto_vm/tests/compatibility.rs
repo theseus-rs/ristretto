@@ -644,7 +644,8 @@ async fn run_test(
     let garbage_collector = GarbageCollector::with_config(gc_config);
     let user_dir = {
         let s = test_case.source_dir.to_string_lossy().to_string();
-        s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+        s.strip_prefix(r"\\?\")
+            .map_or_else(|| s.clone(), str::to_string)
     };
     let mut configuration_builder = ConfigurationBuilder::new()
         .class_path(class_path)

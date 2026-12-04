@@ -30,6 +30,7 @@ pub async fn discard_urgent_data<T: Thread + 'static>(
     let mut discarded = false;
     let mut data = [0u8; 8];
     loop {
+        // SAFETY: `socket` is a managed socket handle and `data` is writable for `data.len()` bytes.
         let read = unsafe {
             recv(
                 socket,
@@ -57,6 +58,7 @@ pub async fn reset_wakeup_socket0<T: Thread + 'static>(
         return Ok(None);
     };
     let mut available = 0u32;
+    // SAFETY: `socket` is a managed socket handle and `available` is a writable `u32`.
     let result = unsafe { ioctlsocket(socket, FIONREAD, &raw mut available) };
     if result == SOCKET_ERROR || available == 0 {
         return Ok(None);
@@ -65,6 +67,7 @@ pub async fn reset_wakeup_socket0<T: Thread + 'static>(
     let mut buffer = vec![0u8; remaining.min(64 * 1024)];
     while remaining > 0 {
         let length = remaining.min(buffer.len()).min(i32::MAX as usize);
+        // SAFETY: `socket` is a managed socket handle and `buffer` is writable for `length` bytes.
         let read = unsafe {
             recv(
                 socket,
@@ -92,6 +95,7 @@ pub async fn set_wakeup_socket0<T: Thread + 'static>(
         let byte = [1u8];
         // OpenJDK deliberately ignores send failures here: wakeup is best-effort and a concurrent
         // selector close can invalidate the socket at any point.
+        // SAFETY: `socket` is a managed socket handle and `byte` points to 1 readable byte.
         let _ = unsafe { send(socket, byte.as_ptr(), 1, 0) };
     }
     Ok(None)

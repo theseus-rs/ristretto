@@ -802,7 +802,7 @@ impl Resolver {
             .as_ref()
             .map(|checksum| ChecksumDigester::new(&checksum.algorithm));
         let expected_length = response.content_length;
-        let mut received_length = 0_u64;
+        let mut received_length = 0u64;
         let transfer_result = async {
             while let Some(chunk) = response.body.next().await {
                 let chunk = chunk?;
@@ -930,13 +930,13 @@ impl Resolver {
     ) -> Result<Option<Vec<u8>>> {
         repository.validate_resource_url(url)?;
         let cache_key = (repository.id.clone(), url.to_string());
-        if let Some(bytes) = self
+        let cached = self
             .session_cache
             .lock()
             .map_err(|error| Error::InvalidConfiguration(error.to_string()))?
             .get(&cache_key)
-            .cloned()
-        {
+            .cloned();
+        if let Some(bytes) = cached {
             return Ok(Some((*bytes).clone()));
         }
         #[cfg(not(target_family = "wasm"))]
@@ -2475,7 +2475,7 @@ impl<'a> ResolutionSession<'a> {
                 // credential-free internal alias instead of silently binding a
                 // downloaded artifact to the wrong URL.
                 let original_id = repository.id.clone();
-                let mut suffix = 1_u64;
+                let mut suffix = 1u64;
                 loop {
                     let candidate = format!("{original_id}~declared-{suffix}");
                     if !repositories.iter().any(|known| known.id == candidate) {
@@ -2615,9 +2615,10 @@ fn selected_artifact_key(
 ) -> Result<ArtifactKey> {
     let key = ArtifactKey::new(&coordinate.key.group_id, &coordinate.key.artifact_id)?
         .with_extension(extension)?;
-    classifier.map_or(Ok(key.clone()), |classifier| {
-        key.with_classifier(classifier)
-    })
+    match classifier {
+        Some(classifier) => key.with_classifier(classifier),
+        None => Ok(key),
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2703,8 +2704,8 @@ fn dependency_from_pom(
     let scope = dependency
         .scope_expression()
         .map(|value| {
-            interpolate(value, properties, context)
-                .and_then(|value| value.parse::<DependencyScope>().map_err(Error::from))
+            let value = interpolate(value, properties, context)?;
+            value.parse::<DependencyScope>().map_err(Error::from)
         })
         .transpose()?
         .or(dependency.scope)
@@ -3464,7 +3465,7 @@ mod checksum_tests {
                     })),
                     TestBehavior::Oversized => Ok(Some(crate::TransportResponse {
                         body: Box::pin(stream::once(async {
-                            Ok(Bytes::from(vec![0_u8; 16 * 1024 * 1024 + 1]))
+                            Ok(Bytes::from(vec![0u8; 16 * 1024 * 1024 + 1]))
                         })),
                         content_length: None,
                         from_cache: false,
@@ -3720,7 +3721,7 @@ mod checksum_tests {
 
         let mut releases = source.clone();
         releases.snapshots.enabled = false;
-        let mut snapshots = source.clone();
+        let mut snapshots = source;
         snapshots.releases.enabled = false;
         snapshots.snapshots.enabled = true;
         let merged = resolver.apply_mirrors(&[releases, snapshots]);
@@ -4094,6 +4095,10 @@ mod checksum_tests {
             ("checksum".to_string(), "fail".to_string()),
         ]);
         let context = ResolutionContext::default();
+        #[expect(
+            clippy::literal_string_with_formatting_args,
+            reason = "Maven POM XML property placeholders use ${name} syntax"
+        )]
         let policy: ristretto_pom::RepositoryPolicy = quick_xml::de::from_str(
             "<releases><enabled>${enabled}</enabled><updatePolicy>${update}</updatePolicy>\
              <checksumPolicy>${checksum}</checksumPolicy></releases>",
@@ -4396,7 +4401,7 @@ mod checksum_tests {
         let b_key = ArtifactKey::new("org.example", "b").expect("b key");
         let b = ArtifactCoordinate::from_key(b_key.clone(), "1").expect("b coordinate");
 
-        let managed_root = br"<project><modelVersion>4.0.0</modelVersion>
+        let managed_root = b"<project><modelVersion>4.0.0</modelVersion>
             <groupId>org.example</groupId><artifactId>root</artifactId><version>1</version>
             <dependencyManagement><dependencies><dependency>
             <groupId>org.example</groupId><artifactId>b</artifactId><version>1</version>
@@ -4418,7 +4423,7 @@ mod checksum_tests {
                 .all(|node| node.coordinate.key != b_key)
         );
 
-        let excluded_root = br"<project><modelVersion>4.0.0</modelVersion>
+        let excluded_root = b"<project><modelVersion>4.0.0</modelVersion>
             <groupId>org.example</groupId><artifactId>excluded-root</artifactId><version>1</version>
             <dependencies><dependency><groupId>org.example</groupId><artifactId>a</artifactId>
             <version>1</version><exclusions><exclusion><groupId>org.example</groupId>
@@ -4510,7 +4515,7 @@ mod checksum_tests {
                 .any(|node| matches!(node.status, NodeStatus::Conflict { .. }))
         );
 
-        let range_root = br"<project><modelVersion>4.0.0</modelVersion>
+        let range_root = b"<project><modelVersion>4.0.0</modelVersion>
             <groupId>org.example</groupId><artifactId>range-root</artifactId><version>1</version>
             <dependencies><dependency><groupId>org.example</groupId><artifactId>b</artifactId>
             <version>[2,3)</version></dependency></dependencies></project>";
@@ -4531,7 +4536,7 @@ mod checksum_tests {
     #[tokio::test]
     async fn covers_local_system_and_artifact_selection_boundaries() {
         let resolver = Resolver::builder().build().expect("resolver");
-        let missing_path = br"<project><modelVersion>4.0.0</modelVersion>
+        let missing_path = b"<project><modelVersion>4.0.0</modelVersion>
             <groupId>org.example</groupId><artifactId>system-root</artifactId><version>1</version>
             <dependencies><dependency><groupId>org.example</groupId><artifactId>system</artifactId>
             <version>1</version><scope>system</scope></dependency></dependencies></project>";
@@ -4600,7 +4605,7 @@ mod checksum_tests {
         let context = ResolutionContext::default();
 
         let raw_packaging_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>raw-packaging</artifactId><version>1</version>
               <packaging>${loop}</packaging><properties><loop>${loop}</loop></properties></project>",
         );
@@ -4611,7 +4616,7 @@ mod checksum_tests {
         );
 
         let raw_repository_error = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>raw-repository</artifactId><version>1</version><repositories>
               <repository><id>legacy</id><url>https://repo.example</url>
               <layout>legacy</layout></repository></repositories></project>",
@@ -4625,7 +4630,7 @@ mod checksum_tests {
         let mut active = context.clone();
         active.active_profiles.insert("active".to_string());
         let raw_profile_repository_error = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>raw-profile-repository</artifactId><version>1</version><profiles>
               <profile><id>active</id><repositories><repository><id>legacy</id>
               <url>https://repo.example</url><layout>legacy</layout></repository>
@@ -4638,7 +4643,7 @@ mod checksum_tests {
         );
 
         let profile_packaging_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>profile-packaging</artifactId><version>1</version>
               <packaging>${kind}</packaging><properties><kind>jar</kind></properties><profiles>
               <profile><id>active</id><properties><kind>${kind}</kind></properties>
@@ -4651,7 +4656,7 @@ mod checksum_tests {
         );
 
         let profile_artifact_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>${name}</artifactId><version>1</version>
               <properties><name>profile-artifact</name></properties><profiles>
               <profile><id>active</id><properties><name>${name}</name></properties>
@@ -4664,7 +4669,7 @@ mod checksum_tests {
         );
 
         let final_packaging_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>final-packaging</artifactId><version>1</version>
               <packaging>${project.packaging}</packaging></project>",
         );
@@ -4675,7 +4680,7 @@ mod checksum_tests {
         );
 
         let dependency_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>dependency-cycle</artifactId><version>1</version>
               <properties><loop>${loop}</loop></properties><dependencies><dependency>
               <groupId>${loop}</groupId><artifactId>child</artifactId><version>1</version>
@@ -4688,7 +4693,7 @@ mod checksum_tests {
         );
 
         let profile_dependency_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>profile-dependency-cycle</artifactId><version>1</version>
               <properties><loop>${loop}</loop></properties><profiles><profile><id>active</id>
               <dependencies><dependency><groupId>${loop}</groupId><artifactId>child</artifactId>
@@ -4701,7 +4706,7 @@ mod checksum_tests {
         );
 
         let profile_management = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>profile-management</artifactId><version>1</version><profiles>
               <profile><id>active</id><dependencyManagement><dependencies><dependency>
               <groupId>org.example</groupId><artifactId>managed</artifactId><version>1</version>
@@ -4713,7 +4718,7 @@ mod checksum_tests {
         assert_eq!(model.dependency_management.len(), 1);
 
         let mut bom_without_version = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>missing-bom-version</artifactId><version>1</version>
               <dependencyManagement><dependencies><dependency><groupId>org.example</groupId>
               <artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope>
@@ -4736,12 +4741,12 @@ mod checksum_tests {
 
         let directory = TempDir::new().expect("parent directory");
         let child_directory = directory.path().join("child");
-        std::fs::create_dir(&child_directory).expect("child directory");
+        std::fs::create_dir_all(&child_directory).expect("child directory");
         let mut parent_context = context.clone();
         parent_context.base_directory = Some(child_directory.clone());
 
         let empty_relative_parent = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath></relativePath></parent><artifactId>empty-relative</artifactId></project>",
         );
@@ -4751,9 +4756,9 @@ mod checksum_tests {
                 .is_err()
         );
 
-        std::fs::create_dir(directory.path().join("parent")).expect("parent path directory");
+        std::fs::create_dir_all(directory.path().join("parent")).expect("parent path directory");
         let directory_parent = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent</relativePath></parent><artifactId>directory-parent</artifactId>
               </project>",
@@ -4767,12 +4772,12 @@ mod checksum_tests {
         let parent_file = directory.path().join("parent.xml");
         std::fs::write(
             &parent_file,
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>",
         )
         .expect("parent POM");
         let cyclic_parent = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent.xml</relativePath></parent><artifactId>cyclic-parent</artifactId>
               </project>",
@@ -4792,14 +4797,14 @@ mod checksum_tests {
 
         std::fs::write(
             &parent_file,
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>${name}</artifactId><version>1</version><packaging>pom</packaging>
               <properties><name>parent</name></properties><profiles><profile><id>active</id>
               <properties><name>other</name></properties></profile></profiles></project>",
         )
         .expect("mismatched parent POM");
         let mismatched_parent = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent.xml</relativePath></parent>
               <artifactId>mismatched-parent</artifactId></project>",
@@ -4820,13 +4825,13 @@ mod checksum_tests {
 
         std::fs::write(
             &parent_file,
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>
               <properties><kind>${kind}</kind></properties></project>",
         )
         .expect("packaging parent POM");
         let inherited_packaging_cycle = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent.xml</relativePath></parent>
               <artifactId>inherited-packaging</artifactId><packaging>${kind}</packaging></project>",
@@ -4843,13 +4848,13 @@ mod checksum_tests {
 
         std::fs::write(
             &parent_file,
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>
               <properties><bad>with space</bad></properties></project>",
         )
         .expect("property parent POM");
         let invalid_inherited_repository = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent.xml</relativePath></parent><artifactId>invalid-repo</artifactId>
               <repositories><repository><id>${bad}</id><url>https://repo.example</url>
@@ -4866,7 +4871,7 @@ mod checksum_tests {
         );
 
         let invalid_profile_repository = project(
-            r"<project><modelVersion>4.0.0</modelVersion><parent>
+            "<project><modelVersion>4.0.0</modelVersion><parent>
               <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
               <relativePath>../parent.xml</relativePath></parent>
               <artifactId>invalid-profile-repo</artifactId><profiles><profile><id>active</id>
@@ -5134,7 +5139,7 @@ mod checksum_tests {
             .store_small(
                 &oversized_repository,
                 &metadata_url,
-                &vec![0_u8; 16 * 1024 * 1024 + 1],
+                &vec![0u8; 16 * 1024 * 1024 + 1],
             )
             .await
             .expect("oversized cache fixture");
@@ -5290,7 +5295,7 @@ mod checksum_tests {
             }),
         );
         let project = project(
-            r"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
               <artifactId>bom-root</artifactId><version>1</version>
               <dependencyManagement><dependencies><dependency><groupId>org.example</groupId>
               <artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope>

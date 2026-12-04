@@ -76,10 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ClassFile::default()
             },
         )?;
-        let first = Value::new_object(&gc, Reference::from(vec![1_i8; 16]));
-        let second = Value::new_object(&gc, Reference::from(vec![2_i8; 16]));
+        let first = Value::new_object(&gc, Reference::from(vec![1i8; 16]));
+        let second = Value::new_object(&gc, Reference::from(vec![2i8; 16]));
         let source = if mode.starts_with("primitive-") {
-            Value::new_object(&gc, Reference::IntArray(vec![7_i32; length]))
+            Value::new_object(&gc, Reference::IntArray(vec![7i32; length]))
         } else if mode == "field-store" {
             let mut object = Object::new(class)?;
             for index in 0..length {

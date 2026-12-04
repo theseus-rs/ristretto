@@ -31,7 +31,7 @@ use std::borrow::Cow;
 const HASH_MULTIPLIER: usize = 0x0100_0193;
 
 /// Provides methods to access the index section of a Image file.
-pub(crate) struct Index {}
+pub(crate) struct Index;
 
 impl Index {
     /// Retrieves the redirect table entry for the given index. Returns the offset into the

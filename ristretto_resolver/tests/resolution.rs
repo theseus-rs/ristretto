@@ -171,7 +171,7 @@ fn pom(
 
 fn dependency(group: &str, artifact: &str, version: &str) -> String {
     format!(
-        r"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version></dependency>"
+        "<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version></dependency>"
     )
 }
 

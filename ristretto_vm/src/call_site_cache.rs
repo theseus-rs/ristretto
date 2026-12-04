@@ -18,9 +18,8 @@ pub struct CallSiteKey {
 }
 
 impl fmt::Debug for CallSiteKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CallSiteKey")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallSiteKey")
             .field("class", &self.class.name())
             .field("method", &self.method.name())
             .field("instruction_index", &self.instruction_index)

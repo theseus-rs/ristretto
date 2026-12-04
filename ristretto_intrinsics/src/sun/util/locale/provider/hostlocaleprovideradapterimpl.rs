@@ -11,7 +11,6 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 #[cfg(not(target_os = "linux"))]
 use ristretto_classloader::{Reference, Value};
 #[cfg(not(target_os = "linux"))]
-#[cfg(not(target_os = "linux"))]
 use ristretto_macros::intrinsic_method;
 #[cfg(not(target_os = "linux"))]
 use ristretto_types::JavaObject;
@@ -533,6 +532,8 @@ mod macos {
     }
 
     pub(super) fn date_time_pattern(date_style: i32, time_style: i32) -> Option<String> {
+        // SAFETY: Core Foundation objects returned by `CFLocaleCopyCurrent` and
+        // `CFDateFormatterCreate` are null-checked before use and released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -558,6 +559,8 @@ mod macos {
     }
 
     pub(super) fn calendar_id() -> Option<String> {
+        // SAFETY: `locale` is null-checked before reading `kCFLocaleCalendarIdentifier` and
+        // released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -571,6 +574,8 @@ mod macos {
     }
 
     pub(super) fn calendar_int(r#type: i32) -> i32 {
+        // SAFETY: `calendar` is null-checked before querying calendar properties and released
+        // before returning.
         unsafe {
             let calendar = CFCalendarCopyCurrent();
             if calendar.is_null() {
@@ -592,6 +597,8 @@ mod macos {
     }
 
     pub(super) fn number_pattern(style: i32) -> Option<String> {
+        // SAFETY: `locale` and `formatter` are null-checked before use and released before
+        // returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -616,6 +623,8 @@ mod macos {
     }
 
     pub(super) fn number_symbol_string(r#type: CFNumberFormatterKey) -> Option<String> {
+        // SAFETY: `locale`, `formatter`, and the copied property string are null-checked before
+        // use and released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -638,6 +647,8 @@ mod macos {
     }
 
     pub(super) fn number_symbol_char(r#type: CFNumberFormatterKey) -> Option<i32> {
+        // SAFETY: `locale`, `formatter`, and the copied property string are null-checked before
+        // use and released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -660,6 +671,8 @@ mod macos {
     }
 
     pub(super) fn zero_digit() -> Option<i32> {
+        // SAFETY: `locale` and `formatter` are null-checked, `&raw const zero` points to an `i32`
+        // matching `kCFNumberIntType`, and all owned CF objects are released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -670,7 +683,7 @@ mod macos {
             let result = if formatter.is_null() {
                 None
             } else {
-                let zero = 0_i32;
+                let zero = 0i32;
                 let string = CFNumberFormatterCreateStringWithValue(
                     kCFAllocatorDefault,
                     formatter,
@@ -688,51 +701,79 @@ mod macos {
     }
 
     pub(super) fn currency_symbol() -> Option<String> {
-        number_symbol_string(unsafe { kCFNumberFormatterCurrencySymbol })
+        // SAFETY: `kCFNumberFormatterCurrencySymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterCurrencySymbol };
+        number_symbol_string(key)
     }
 
     pub(super) fn decimal_separator() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterDecimalSeparator })
+        // SAFETY: `kCFNumberFormatterDecimalSeparator` is an immutable Core Foundation key
+        // constant.
+        let key = unsafe { kCFNumberFormatterDecimalSeparator };
+        number_symbol_char(key)
     }
 
     pub(super) fn grouping_separator() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterGroupingSeparator })
+        // SAFETY: `kCFNumberFormatterGroupingSeparator` is an immutable Core Foundation key
+        // constant.
+        let key = unsafe { kCFNumberFormatterGroupingSeparator };
+        number_symbol_char(key)
     }
 
     pub(super) fn infinity() -> Option<String> {
-        number_symbol_string(unsafe { kCFNumberFormatterInfinitySymbol })
+        // SAFETY: `kCFNumberFormatterInfinitySymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterInfinitySymbol };
+        number_symbol_string(key)
     }
 
     pub(super) fn international_currency_symbol() -> Option<String> {
-        number_symbol_string(unsafe { kCFNumberFormatterInternationalCurrencySymbol })
+        // SAFETY: `kCFNumberFormatterInternationalCurrencySymbol` is an immutable Core Foundation
+        // key constant.
+        let key = unsafe { kCFNumberFormatterInternationalCurrencySymbol };
+        number_symbol_string(key)
     }
 
     pub(super) fn minus_sign() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterMinusSign })
+        // SAFETY: `kCFNumberFormatterMinusSign` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterMinusSign };
+        number_symbol_char(key)
     }
 
     pub(super) fn monetary_decimal_separator() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterCurrencyDecimalSeparator })
+        // SAFETY: `kCFNumberFormatterCurrencyDecimalSeparator` is an immutable Core Foundation key
+        // constant.
+        let key = unsafe { kCFNumberFormatterCurrencyDecimalSeparator };
+        number_symbol_char(key)
     }
 
     pub(super) fn nan() -> Option<String> {
-        number_symbol_string(unsafe { kCFNumberFormatterNaNSymbol })
+        // SAFETY: `kCFNumberFormatterNaNSymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterNaNSymbol };
+        number_symbol_string(key)
     }
 
     pub(super) fn percent() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterPercentSymbol })
+        // SAFETY: `kCFNumberFormatterPercentSymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterPercentSymbol };
+        number_symbol_char(key)
     }
 
     pub(super) fn per_mill() -> Option<i32> {
-        number_symbol_char(unsafe { kCFNumberFormatterPerMillSymbol })
+        // SAFETY: `kCFNumberFormatterPerMillSymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterPerMillSymbol };
+        number_symbol_char(key)
     }
 
     pub(super) fn exponent_separator() -> Option<String> {
-        number_symbol_string(unsafe { kCFNumberFormatterExponentSymbol })
+        // SAFETY: `kCFNumberFormatterExponentSymbol` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFNumberFormatterExponentSymbol };
+        number_symbol_string(key)
     }
 
     pub(super) fn am_pm_strings(style: i32) -> Option<StringArrayData> {
         let mut replacements = Vec::with_capacity(2);
+        // SAFETY: `formatter` is a non-null `CFDateFormatterRef` owned by this scope; copied AM/PM
+        // strings and `formatter` are released before returning.
         unsafe {
             let formatter = current_date_formatter(style, style)?;
             let am = CFDateFormatterCopyProperty(formatter, kCFDateFormatterAMSymbol).cast();
@@ -754,6 +795,8 @@ mod macos {
     }
 
     pub(super) fn eras(style: i32) -> Option<StringArrayData> {
+        // SAFETY: `formatter` and `eras` are null-checked before querying array elements and
+        // released before returning.
         unsafe {
             let formatter = current_date_formatter(style, style)?;
             let eras: CFArrayRef =
@@ -788,19 +831,29 @@ mod macos {
     }
 
     pub(super) fn months() -> Option<StringArrayData> {
-        date_array(unsafe { kCFDateFormatterMonthSymbols }, 0, 0)
+        // SAFETY: `kCFDateFormatterMonthSymbols` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFDateFormatterMonthSymbols };
+        date_array(key, 0, 0)
     }
 
     pub(super) fn short_months() -> Option<StringArrayData> {
-        date_array(unsafe { kCFDateFormatterShortMonthSymbols }, 0, 0)
+        // SAFETY: `kCFDateFormatterShortMonthSymbols` is an immutable Core Foundation key
+        // constant.
+        let key = unsafe { kCFDateFormatterShortMonthSymbols };
+        date_array(key, 0, 0)
     }
 
     pub(super) fn weekdays() -> Option<StringArrayData> {
-        date_array(unsafe { kCFDateFormatterWeekdaySymbols }, 0, 1)
+        // SAFETY: `kCFDateFormatterWeekdaySymbols` is an immutable Core Foundation key constant.
+        let key = unsafe { kCFDateFormatterWeekdaySymbols };
+        date_array(key, 0, 1)
     }
 
     pub(super) fn short_weekdays() -> Option<StringArrayData> {
-        date_array(unsafe { kCFDateFormatterShortWeekdaySymbols }, 0, 1)
+        // SAFETY: `kCFDateFormatterShortWeekdaySymbols` is an immutable Core Foundation key
+        // constant.
+        let key = unsafe { kCFDateFormatterShortWeekdaySymbols };
+        date_array(key, 0, 1)
     }
 
     pub(super) fn calendar_display_strings(field: i32, style: i32) -> Option<StringArrayData> {
@@ -813,6 +866,8 @@ mod macos {
     }
 
     pub(super) fn display_string(tag: &str, r#type: i32, value: &str) -> Option<String> {
+        // SAFETY: All created `CFStringRef` and `CFLocaleRef` handles are null-checked before use
+        // and released before returning.
         unsafe {
             let tag = cfstring_create(tag)?;
             let locale = CFLocaleCreate(kCFAllocatorDefault, tag);
@@ -848,6 +903,8 @@ mod macos {
         r#type: i32,
         timezone: &str,
     ) -> Option<String> {
+        // SAFETY: All created `CFStringRef`, `CFLocaleRef`, and `CFTimeZoneRef` handles are
+        // null-checked before use and released before returning.
         unsafe {
             let tag = cfstring_create(tag)?;
             let locale = CFLocaleCreate(kCFAllocatorDefault, tag);
@@ -890,6 +947,8 @@ mod macos {
         source_index: usize,
         dest_index: usize,
     ) -> Option<StringArrayData> {
+        // SAFETY: `formatter` and `array` are null-checked before reading elements and released
+        // before returning.
         unsafe {
             let formatter = current_date_formatter(0, 0)?;
             let array: CFArrayRef = CFDateFormatterCopyProperty(formatter, key).cast();
@@ -909,6 +968,8 @@ mod macos {
     }
 
     fn weekdays_for_style(style: i32) -> Option<StringArrayData> {
+        // SAFETY: `formatter` and `array` are null-checked before reading elements and released
+        // before returning.
         unsafe {
             let formatter = current_date_formatter(style, style)?;
             let array: CFArrayRef =
@@ -932,10 +993,13 @@ mod macos {
         date_style: i32,
         time_style: i32,
     ) -> Option<core_foundation_sys::date_formatter::CFDateFormatterRef> {
+        // SAFETY: `CFLocaleCopyCurrent` takes no pointers and returns a retained `CFLocaleRef` or
+        // null.
         let locale = unsafe { CFLocaleCopyCurrent() };
         if locale.is_null() {
             return None;
         }
+        // SAFETY: `locale` was checked non-null and remains alive during `CFDateFormatterCreate`.
         let formatter = unsafe {
             CFDateFormatterCreate(
                 kCFAllocatorDefault,
@@ -944,7 +1008,10 @@ mod macos {
                 convert_date_formatter_style(time_style),
             )
         };
-        unsafe { release(locale.cast::<c_void>()) };
+        // SAFETY: `locale` is a non-null retained Core Foundation object owned by this function.
+        unsafe {
+            release(locale.cast::<c_void>());
+        }
         if formatter.is_null() {
             None
         } else {
@@ -953,6 +1020,8 @@ mod macos {
     }
 
     fn current_calendar_is_japanese() -> bool {
+        // SAFETY: `locale` is null-checked before reading `kCFLocaleCalendarIdentifier`,
+        // `kCFJapaneseCalendar` is a valid CF constant, and `locale` is released before returning.
         unsafe {
             let locale = CFLocaleCopyCurrent();
             if locale.is_null() {
@@ -968,6 +1037,7 @@ mod macos {
 
     unsafe fn cfstring_create(value: &str) -> Option<CFStringRef> {
         let len = CFIndex::try_from(value.len()).ok()?;
+        // SAFETY: `value.as_ptr()` is valid for `len` UTF-8 bytes converted from `value.len()`.
         let string = unsafe {
             CFStringCreateWithBytes(
                 kCFAllocatorDefault,
@@ -984,6 +1054,7 @@ mod macos {
         if string.is_null() {
             return None;
         }
+        // SAFETY: Caller guarantees `string` is a valid non-null `CFStringRef`.
         let length = unsafe { CFStringGetLength(string) };
         if length <= 0 {
             return Some(String::new());
@@ -993,6 +1064,8 @@ mod macos {
             length,
         };
         let mut needed: CFIndex = 0;
+        // SAFETY: `string` is a valid `CFStringRef`, `range` covers its length, and `needed` is a
+        // valid out-pointer.
         let converted = unsafe {
             CFStringGetBytes(
                 string,
@@ -1008,7 +1081,8 @@ mod macos {
         if converted == 0 || needed <= 0 {
             return None;
         }
-        let mut buffer = vec![0_u8; usize::try_from(needed).ok()?];
+        let mut buffer = vec![0u8; usize::try_from(needed).ok()?];
+        // SAFETY: `buffer` has capacity for `needed` writable bytes as reported above.
         let written = unsafe {
             CFStringGetBytes(
                 string,
@@ -1028,10 +1102,17 @@ mod macos {
     }
 
     unsafe fn cfstring_first_char(string: CFStringRef) -> Option<i32> {
-        if string.is_null() || unsafe { CFStringGetLength(string) } <= 0 {
+        if string.is_null() {
             return None;
         }
-        Some(i32::from(unsafe { CFStringGetCharacterAtIndex(string, 0) }))
+        // SAFETY: Caller guarantees `string` is a valid non-null `CFStringRef`.
+        let length = unsafe { CFStringGetLength(string) };
+        if length <= 0 {
+            return None;
+        }
+        // SAFETY: `string` is a valid `CFStringRef` with length > 0, so index 0 is in bounds.
+        let ch = unsafe { CFStringGetCharacterAtIndex(string, 0) };
+        Some(i32::from(ch))
     }
 
     unsafe fn copy_array_elements(
@@ -1051,8 +1132,12 @@ mod macos {
             let Ok(source) = CFIndex::try_from(source) else {
                 break;
             };
+            // SAFETY: Caller guarantees `array` is a valid `CFArrayRef` of `CFStringRef` items and
+            // `source` is in bounds.
             let string = unsafe { CFArrayGetValueAtIndex(array, source) }.cast();
-            if let Some(value) = unsafe { cfstring_to_string(string) } {
+            // SAFETY: `string` is borrowed from `array` and `cfstring_to_string` handles nulls.
+            let value = unsafe { cfstring_to_string(string) };
+            if let Some(value) = value {
                 replacements.push((dest_index + index, value));
             }
         }
@@ -1060,12 +1145,18 @@ mod macos {
     }
 
     unsafe fn release(pointer: *const c_void) {
-        unsafe { CFRelease(pointer as CFTypeRef) };
+        // SAFETY: Caller guarantees `pointer` is a valid, non-null retained `CFTypeRef`.
+        unsafe {
+            CFRelease(pointer as CFTypeRef);
+        }
     }
 
     unsafe fn release_opt(pointer: *const c_void) {
         if !pointer.is_null() {
-            unsafe { release(pointer) };
+            // SAFETY: `pointer` is non-null and caller guarantees it is a retained `CFTypeRef`.
+            unsafe {
+                release(pointer);
+            }
         }
     }
 }
@@ -1274,6 +1365,8 @@ mod windows {
 
     pub(super) fn default_locale(cat: i32) -> String {
         let locale = if cat == 0 {
+            // SAFETY: `GetUserDefaultUILanguage` takes no parameters and returns the current UI
+            // language identifier.
             unsafe {
                 let langid = u32::from(GetUserDefaultUILanguage());
                 locale_name_from_lcid(langid)
@@ -1288,7 +1381,9 @@ mod windows {
 
     pub(super) fn locale_info_string(tag: &str, r#type: u32) -> Option<String> {
         let locale = locale_name(tag);
-        let mut buffer = [0_u16; BUFLEN];
+        let mut buffer = [0u16; BUFLEN];
+        // SAFETY: `locale` is NUL-terminated UTF-16 and `buffer` has writable capacity equal to
+        // `buffer.len()`.
         let written = unsafe {
             GetLocaleInfoEx(
                 locale.as_ptr(),
@@ -1301,7 +1396,8 @@ mod windows {
     }
 
     pub(super) fn locale_info_char(tag: &str, r#type: u32) -> Option<i32> {
-        locale_info_string(tag, r#type).and_then(|value| value.encode_utf16().next().map(i32::from))
+        let value = locale_info_string(tag, r#type)?;
+        value.encode_utf16().next().map(i32::from)
     }
 
     pub(super) fn calendar_data_value(tag: &str, r#type: i32) -> i32 {
@@ -1435,7 +1531,9 @@ mod windows {
 
     fn locale_info_number(tag: &str, r#type: u32) -> Option<u32> {
         let locale = locale_name(tag);
-        let mut number = 0_u32;
+        let mut number = 0u32;
+        // SAFETY: `locale` is NUL-terminated UTF-16 and `number` provides writable `u32` storage
+        // for `LOCALE_RETURN_NUMBER`.
         let got = unsafe {
             GetLocaleInfoEx(
                 locale.as_ptr(),
@@ -1449,7 +1547,9 @@ mod windows {
 
     fn calendar_info_string(tag: &str, calid: i32, r#type: u32) -> Option<String> {
         let locale = locale_name(tag);
-        let mut buffer = [0_u16; BUFLEN];
+        let mut buffer = [0u16; BUFLEN];
+        // SAFETY: `locale` is NUL-terminated UTF-16 and `buffer` has writable capacity equal to
+        // `buffer.len()`.
         let got = unsafe {
             GetCalendarInfoEx(
                 locale.as_ptr(),
@@ -1541,6 +1641,8 @@ mod windows {
         let locale = locale_name(tag);
         let mut buffer = Vec::<u16>::new();
         let lparam = LPARAM::try_from((&raw mut buffer).addr()).ok()?;
+        // SAFETY: `locale` is NUL-terminated UTF-16 and `lparam` encodes the address of `buffer`,
+        // which stays alive for the synchronous `EnumCalendarInfoExEx` callback.
         let got = unsafe {
             EnumCalendarInfoExEx(
                 Some(enum_calendar_info_proc),
@@ -1569,12 +1671,22 @@ mod windows {
         _reserved: PCWSTR,
         lparam: LPARAM,
     ) -> BOOL {
-        let Some(buffer) = (unsafe { (lparam as *mut Vec<u16>).as_mut() }) else {
+        // SAFETY: `enum_calendar_info` passes the address of a live `Vec<u16>` via `lparam`.
+        let buffer = unsafe { (lparam as *mut Vec<u16>).as_mut() };
+        let Some(buffer) = buffer else {
             return 0;
         };
         let mut current = info;
-        while !current.is_null() && unsafe { *current } != 0 {
-            buffer.push(unsafe { *current });
+        while !current.is_null() {
+            // SAFETY: Windows passes `info` as a NUL-terminated UTF-16 string and `current` has
+            // not passed the NUL terminator.
+            let unit = unsafe { *current };
+            if unit == 0 {
+                break;
+            }
+            buffer.push(unit);
+            // SAFETY: `unit` was non-zero, so advancing by one `u16` stays within the
+            // NUL-terminated UTF-16 string.
             current = unsafe { current.add(1) };
         }
         buffer.push(u16::from(b','));
@@ -1675,7 +1787,9 @@ mod windows {
     }
 
     fn user_default_locale_name() -> Option<String> {
-        let mut buffer = [0_u16; LOCALE_NAME_MAX_LENGTH as usize];
+        let mut buffer = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
+        // SAFETY: `buffer` is a writable UTF-16 buffer whose exact `u16` capacity is passed to
+        // `GetUserDefaultLocaleName`.
         let written = unsafe {
             GetUserDefaultLocaleName(buffer.as_mut_ptr(), i32::try_from(buffer.len()).ok()?)
         };
@@ -1683,7 +1797,9 @@ mod windows {
     }
 
     fn locale_name_from_lcid(lcid: u32) -> Option<String> {
-        let mut buffer = [0_u16; LOCALE_NAME_MAX_LENGTH as usize];
+        let mut buffer = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
+        // SAFETY: `buffer` is a writable UTF-16 buffer whose exact `u16` capacity is passed to
+        // `LCIDToLocaleName`.
         let written = unsafe {
             LCIDToLocaleName(
                 lcid,

@@ -393,7 +393,7 @@ mod tests {
         dispose_reader(thread.clone(), Parameters::new(vec![Value::Long(id)]))?;
         let error = abort_read(thread.clone(), Parameters::new(vec![Value::Long(id)])).await;
         assert!(
-            matches!(error, Err(Error::Throwable(ref value)) if value.as_object_ref()?.class().name() == "java/lang/IllegalStateException")
+            matches!(&error, Err(Error::Throwable(value)) if value.as_object_ref()?.class().name() == "java/lang/IllegalStateException")
         );
         assert!(
             support::context(thread.as_ref(), other, false)

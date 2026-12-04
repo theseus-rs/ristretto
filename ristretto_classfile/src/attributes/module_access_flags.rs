@@ -54,8 +54,8 @@ bitflags! {
 }
 
 impl Default for ModuleAccessFlags {
-    fn default() -> ModuleAccessFlags {
-        ModuleAccessFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -77,9 +77,9 @@ impl ModuleAccessFlags {
     /// assert_eq!(flags, ModuleAccessFlags::OPEN);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ModuleAccessFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let access_flags = ModuleAccessFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -126,15 +126,15 @@ impl fmt::Display for ModuleAccessFlags {
     /// let empty = ModuleAccessFlags::empty();
     /// assert_eq!(empty.to_string(), "(0x0000) ");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(ModuleAccessFlags::OPEN) {
+        if self.contains(Self::OPEN) {
             access_flags.push("ACC_OPEN");
         }
-        if self.contains(ModuleAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(ModuleAccessFlags::MANDATED) {
+        if self.contains(Self::MANDATED) {
             access_flags.push("ACC_MANDATED");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -152,7 +152,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

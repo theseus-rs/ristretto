@@ -47,8 +47,8 @@ impl Default for ExportsFlags {
     /// let default_flags = ExportsFlags::default();
     /// assert!(default_flags.is_empty());
     /// ```
-    fn default() -> ExportsFlags {
-        ExportsFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -80,9 +80,9 @@ impl ExportsFlags {
     /// assert_eq!(flags_mandated, ExportsFlags::MANDATED);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<ExportsFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let access_flags = ExportsFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -142,12 +142,12 @@ impl fmt::Display for ExportsFlags {
     /// let empty = ExportsFlags::empty();
     /// assert_eq!(empty.to_string(), "(0x0000) ");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(ExportsFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(ExportsFlags::MANDATED) {
+        if self.contains(Self::MANDATED) {
             access_flags.push("ACC_MANDATED");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -165,7 +165,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

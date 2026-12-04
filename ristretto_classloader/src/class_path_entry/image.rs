@@ -15,7 +15,7 @@ type ClassCache = DashMap<Box<str>, Arc<ClassFile<'static>>, RandomState>;
 struct CachedImage {
     image: Arc<ristretto_jimage::Image>,
     packages: Arc<AHashMap<Box<str>, u16>>,
-    modules: Arc<Vec<String>>,
+    modules: Arc<[String]>,
     classes: Arc<ClassCache>,
 }
 
@@ -31,7 +31,7 @@ pub struct Image {
     #[expect(clippy::struct_field_names)]
     image: Arc<ristretto_jimage::Image>,
     packages: Arc<AHashMap<Box<str>, u16>>,
-    modules: Arc<Vec<String>>,
+    modules: Arc<[String]>,
     classes: Arc<ClassCache>,
 }
 
@@ -43,7 +43,8 @@ impl Image {
     /// if the image cannot be read.
     pub fn new<S: AsRef<OsStr>>(path: S) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(cached) = IMAGE_CACHE.read().get(path).cloned() {
+        let cached = IMAGE_CACHE.read().get(path).cloned();
+        if let Some(cached) = cached {
             return Ok(Self {
                 name: path.to_os_string(),
                 image: cached.image,
@@ -101,7 +102,7 @@ impl Image {
         let cached = CachedImage {
             image: Arc::new(image),
             packages: Arc::new(packages),
-            modules: Arc::new(modules),
+            modules: Arc::from(modules),
             classes: Arc::new(DashMap::with_hasher(RandomState::new())),
         };
         cache.insert(path.to_os_string(), cached.clone());

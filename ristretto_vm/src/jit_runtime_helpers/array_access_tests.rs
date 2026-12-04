@@ -480,6 +480,10 @@ async fn semantics(vm: &Arc<VM>, thread: &Arc<Thread>, class: &Arc<Class>) -> Re
     clippy::too_many_lines,
     reason = "one forced schedule covers payload/error waiting, GC, migration, cancellation and completion"
 )]
+#[expect(
+    clippy::print_stdout,
+    reason = "test helper reports schedule progress to stdout"
+)]
 async fn suspended(
     vm: &Arc<VM>,
     thread: &Arc<Thread>,
@@ -543,7 +547,6 @@ async fn suspended(
             drop(future);
             drop(activation);
             drop(context);
-            drop(held_owner);
         } else {
             activation.complete_call(future.await?)?;
             assert_eq!(context.pending_exception(), 0);
@@ -562,8 +565,8 @@ async fn suspended(
             }
             drop(context);
             drop(activation);
-            drop(held_owner);
         }
+        drop(held_owner);
         collect(gc)?;
         assert!(array_weak.upgrade().is_none());
         assert!(garbage_weak.upgrade().is_none());
@@ -721,9 +724,15 @@ async fn matrix() -> Result<()> {
                         suspended(&vm, &thread, &class, kind, true, cancel).await?;
                     }
                 }
-                println!(
-                    "array-access matrix passed concurrent={concurrent} compact={compact} workers={workers}"
-                );
+                #[expect(
+                    clippy::print_stdout,
+                    reason = "test matrix helper reports progress to stdout"
+                )]
+                {
+                    println!(
+                        "array-access matrix passed concurrent={concurrent} compact={compact} workers={workers}"
+                    );
+                }
             }
         }
     }

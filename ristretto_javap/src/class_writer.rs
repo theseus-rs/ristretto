@@ -1,4 +1,4 @@
-//! Top-level class, interface, enum, record, and module disassembly writer matching `OpenJDK` 25
+//! Top-level class, interface, enum, record, and module disassembly writer matching `OpenJDK`
 //! `javap`.
 
 use crate::attribute_writer;

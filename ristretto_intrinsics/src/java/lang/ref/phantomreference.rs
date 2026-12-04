@@ -75,7 +75,7 @@ mod tests {
             )
             .await?;
         let mut parameters = Parameters::default();
-        parameters.push(phantom_reference.clone());
+        parameters.push(phantom_reference);
         parameters.push(value.clone());
 
         let value = refers_to_0(thread, parameters)?.expect("refers to");

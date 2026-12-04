@@ -102,7 +102,7 @@ impl ModuleReference {
 impl fmt::Display for ModuleReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.descriptor)?;
-        if let Some(ref loc) = self.location {
+        if let Some(loc) = &self.location {
             write!(f, " ({})", loc.display())?;
         }
         Ok(())

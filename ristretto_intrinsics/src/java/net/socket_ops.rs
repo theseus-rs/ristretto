@@ -182,6 +182,7 @@ pub(crate) async fn set_exclusive_bind<V: VM + ?Sized>(
     let handle = vm.socket_handles().get(&fd).await.ok_or_else(closed)?;
     let socket = socket_from_type(&handle.socket_type);
     let value = 1i32;
+    // SAFETY: `socket` holds an open handle and `value` is a readable `i32` of size `size_of_val(&value)`.
     let result = unsafe {
         setsockopt(
             usize::try_from(socket.as_raw_socket()).unwrap_or(usize::MAX),
@@ -273,10 +274,8 @@ pub(crate) async fn local_address<V: VM + ?Sized>(vm: &V, fd: i32) -> Result<Soc
     #[cfg(windows)]
     {
         let peer_address = handle.lifecycle.peer_address().or_else(|| {
-            socket
-                .peer_addr()
-                .ok()
-                .and_then(|address| address.as_socket())
+            let address = socket.peer_addr().ok()?;
+            address.as_socket()
         });
         Ok(reported_local_address(
             local_address,
@@ -789,12 +788,16 @@ pub(crate) async fn disconnect_udp<V: VM + ?Sized>(vm: &V, fd: i32) -> Result<()
         use std::os::fd::AsRawFd;
         #[cfg(target_os = "linux")]
         let local_address = socket.local_addr().ok();
+        // SAFETY: `libc::sockaddr_storage` is a plain C struct where an all-zero representation
+        // sets `ss_family` to `AF_UNSPEC` (0), requesting UDP disconnection.
         let address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let address_length = if is_ipv6 {
             size_of::<libc::sockaddr_in6>()
         } else {
             size_of::<libc::sockaddr_in>()
         };
+        // SAFETY: `socket` holds an open file descriptor and `address` is a zero-initialized
+        // `sockaddr_storage` of size at least `address_length`.
         let result = unsafe {
             libc::connect(
                 socket.as_raw_fd(),
@@ -841,6 +844,8 @@ pub(crate) async fn disconnect_udp<V: VM + ?Sized>(vm: &V, fd: i32) -> Result<()
             ss_family: AF_UNSPEC,
             ..Default::default()
         };
+        // SAFETY: `socket` holds an open handle and `address` is a valid `SOCKADDR_STORAGE` of
+        // size `size_of_val(&address)`.
         let result = unsafe {
             connect(
                 usize::try_from(socket.as_raw_socket()).unwrap_or(usize::MAX),

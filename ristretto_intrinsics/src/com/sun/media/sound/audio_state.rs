@@ -15,8 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct WasmValue<T>(T);
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-// SAFETY: WASM targets are single-threaded; no concurrent access is possible.
 #[expect(unsafe_code)]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "WASM targets are single-threaded, so wrapped JS handles cannot cross threads"
+)]
+// SAFETY: WASM targets are single-threaded; no concurrent access is possible.
 unsafe impl<T> Send for WasmValue<T> {}
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -244,15 +248,12 @@ pub(crate) fn performance_now_micros() -> i64 {
     use wasm_bindgen::JsCast;
     web_sys::window()
         .and_then(|w| {
-            js_sys::Reflect::get(&w, &"performance".into())
-                .ok()
-                .and_then(|p| {
-                    p.dyn_ref::<web_sys::Performance>().map(|p| {
-                        #[expect(clippy::cast_possible_truncation)]
-                        let micros = (p.now() * 1000.0) as i64;
-                        micros
-                    })
-                })
+            let p = js_sys::Reflect::get(&w, &"performance".into()).ok()?;
+            p.dyn_ref::<web_sys::Performance>().map(|p| {
+                #[expect(clippy::cast_possible_truncation)]
+                let micros = (p.now() * 1000.0) as i64;
+                micros
+            })
         })
         .unwrap_or(0)
 }

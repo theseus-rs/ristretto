@@ -574,7 +574,7 @@ mod tests {
 
         let expected = b"Hello, World!";
         let mut compressor = Compress::new(Compression::default(), false);
-        let mut compressed = vec![0_u8; 100];
+        let mut compressed = vec![0u8; 100];
         let status = compressor
             .compress(expected, &mut compressed, FlushCompress::Finish)
             .expect("compress test input");

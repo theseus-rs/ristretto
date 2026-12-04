@@ -62,8 +62,12 @@ impl<'a> SignatureParser<'a> {
         }
     }
 
+    fn remaining(&self) -> &'a str {
+        self.input.get(self.pos..).unwrap_or_default()
+    }
+
     fn peek(&self) -> Option<char> {
-        self.input[self.pos..].chars().next()
+        self.remaining().chars().next()
     }
 
     fn advance(&mut self) -> Option<char> {
@@ -126,7 +130,12 @@ impl<'a> SignatureParser<'a> {
                 message: format!("Expected identifier at position {start}"),
             });
         }
-        Ok(&self.input[start..self.pos])
+        self.input
+            .get(start..self.pos)
+            .ok_or_else(|| VerificationError {
+                context: "Signature".to_string(),
+                message: format!("Expected identifier at position {start}"),
+            })
     }
 
     /// Parse a class name (internal form with '/')
@@ -144,7 +153,12 @@ impl<'a> SignatureParser<'a> {
                 message: format!("Expected class name at position {start}"),
             });
         }
-        let name = &self.input[start..self.pos];
+        let Some(name) = self.input.get(start..self.pos) else {
+            return Err(VerificationError {
+                context: "Signature".to_string(),
+                message: "Invalid class name".to_string(),
+            });
+        };
         if name.split('/').any(str::is_empty) {
             return Err(VerificationError {
                 context: "Signature".to_string(),
@@ -238,7 +252,12 @@ impl<'a> SignatureParser<'a> {
                 });
             }
         }
-        Ok(&self.input[start..self.pos])
+        self.input
+            .get(start..self.pos)
+            .ok_or_else(|| VerificationError {
+                context: "Signature".to_string(),
+                message: "Unexpected end of signature".to_string(),
+            })
     }
 
     /// Parse a class type signature: `L ClassName TypeArguments? (. Identifier TypeArguments?)* ;`
@@ -331,11 +350,10 @@ impl<'a> SignatureParser<'a> {
     fn parse_type_signature(&mut self) -> Result<()> {
         if let Some('B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z') = self.peek() {
             self.advance();
-            Ok(())
         } else {
             self.parse_field_type_signature()?;
-            Ok(())
         }
+        Ok(())
     }
 
     /// Parse a return type: `TypeSignature | V`
@@ -467,7 +485,7 @@ pub fn verify_method_signature_with_context(
             context: "Signature".to_string(),
             message: [
                 "Unexpected characters at end of method signature: '",
-                &signature[parser.pos..],
+                parser.remaining(),
                 "'",
             ]
             .concat(),
@@ -505,7 +523,7 @@ pub fn verify_field_signature(signature: &str, class_type_params: &[String]) -> 
             context: "Signature".to_string(),
             message: [
                 "Unexpected characters at end of field signature: '",
-                &signature[parser.pos..],
+                parser.remaining(),
                 "'",
             ]
             .concat(),

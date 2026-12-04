@@ -49,12 +49,12 @@ fn nested_scopes_restore_the_context_and_unscoped_roots_stay_visible() -> Result
         let outer = gc.register_context();
         let inner = gc.register_context();
         let (a, b, c) = outer.with(|| -> Result<_> {
-            let a = Gc::try_new(&gc, 1_u64)?;
-            let b = inner.with(|| Gc::try_new(&gc, 2_u64))?;
-            let c = Gc::try_new(&gc, 3_u64)?;
+            let a = Gc::try_new(&gc, 1u64)?;
+            let b = inner.with(|| Gc::try_new(&gc, 2u64))?;
+            let c = Gc::try_new(&gc, 3u64)?;
             Ok((a, b, c))
         })?;
-        let unscoped = Gc::try_new(&gc, 4_u64)?;
+        let unscoped = Gc::try_new(&gc, 4u64)?;
         assert_eq!(gc.root_statistics().slot_roots, 4);
         gc.collect_full()?;
         assert_eq!((**a, **b, **c, **unscoped), (1, 2, 3, 4));
@@ -72,7 +72,7 @@ fn a_foreign_heap_cannot_use_the_current_context() -> Result<()> {
         let first = collector_with_publication(1, concurrent);
         let second = collector_with_publication(1, concurrent);
         let context = first.register_context();
-        let root = context.with(|| Gc::try_new(&second, 7_u64))?;
+        let root = context.with(|| Gc::try_new(&second, 7u64))?;
         assert_eq!(first.root_statistics().slot_roots, 0);
         assert_eq!(second.root_statistics().slot_roots, 1);
         second.collect_full()?;
@@ -89,7 +89,7 @@ fn escaped_roots_keep_objects_alive_after_context_drop_and_stop() -> Result<()> 
     for concurrent in [false, true] {
         let gc = collector_with_publication(4, concurrent);
         let context = gc.register_context();
-        let root = context.with(|| Gc::try_new(&gc, 42_u64))?;
+        let root = context.with(|| Gc::try_new(&gc, 42u64))?;
         let clone = root.clone();
         let escaped = root.into_rooted();
         drop(context);
@@ -110,7 +110,7 @@ fn detached_satb_buffers_preserve_snapshot_reachability() -> Result<()> {
     for concurrent in [false, true] {
         let gc = collector_with_publication(4, concurrent);
         let context = gc.register_context();
-        let root = context.with(|| Gc::try_new(&gc, 7_u64))?;
+        let root = context.with(|| Gc::try_new(&gc, 7u64))?;
         let weak = GcWeak::new(&root, ReferenceKind::Weak, 0);
         gc.collect();
         assert!(!gc.step());
@@ -131,7 +131,7 @@ fn bulk_mid_cycle_root_drops_preserve_snapshot_and_reclaim_on_next_cycle() -> Re
         let gc = collector_with_publication(64, concurrent);
         let context = gc.register_context();
         let roots = context.with(|| {
-            (0..130_u64)
+            (0..130u64)
                 .map(|value| Gc::try_new(&gc, value))
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -152,7 +152,7 @@ fn a_suspended_future_keeps_context_roots_without_blocking_gc() -> Result<()> {
         let gc = collector_with_publication(4, concurrent);
         let context = gc.register_context();
         let mut future = Box::pin(context.scope(async {
-            let root = Gc::try_new(&gc, 9_u64)?;
+            let root = Gc::try_new(&gc, 9u64)?;
             std::future::pending::<()>().await;
             assert_eq!(**root, 9);
             Ok::<_, ristretto_gc::Error>(())
@@ -163,7 +163,7 @@ fn a_suspended_future_keeps_context_roots_without_blocking_gc() -> Result<()> {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        let unscoped = Gc::try_new(&gc, 10_u64)?;
+        let unscoped = Gc::try_new(&gc, 10u64)?;
         assert_eq!(gc.root_statistics().slot_roots, 2);
         gc.collect_full()?;
         assert_eq!(gc.statistics()?.live_objects, 2);
@@ -181,12 +181,12 @@ fn a_future_resumes_in_its_context_on_another_thread_and_cancels_there() -> Resu
     for concurrent in [false, true] {
         let gc = collector_with_publication(2, concurrent);
         let context = gc.register_context();
-        let task_context = context.clone();
+        let task_context = context;
         let task_gc = gc.clone();
         let mut future = Box::pin(async move {
             task_context
                 .scope(async move {
-                    let first = Gc::try_new(&task_gc, 1_u64)?;
+                    let first = Gc::try_new(&task_gc, 1u64)?;
                     let mut suspended = false;
                     std::future::poll_fn(|cx| {
                         if std::mem::replace(&mut suspended, true) {
@@ -197,7 +197,7 @@ fn a_future_resumes_in_its_context_on_another_thread_and_cancels_there() -> Resu
                         }
                     })
                     .await;
-                    let second = Gc::try_new(&task_gc, 2_u64)?;
+                    let second = Gc::try_new(&task_gc, 2u64)?;
                     std::future::pending::<()>().await;
                     assert_eq!((**first, **second), (1, 2));
                     Ok::<_, ristretto_gc::Error>(())
@@ -241,7 +241,7 @@ fn unwinding_a_scope_restores_tls_and_flush_can_be_explicit() -> Result<()> {
     for concurrent in [false, true] {
         let gc = collector_with_publication(4, concurrent);
         let context = gc.register_context();
-        let root = Gc::try_new(&gc, 1_u64)?;
+        let root = Gc::try_new(&gc, 1u64)?;
         gc.collect();
         let _ = gc.step();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -252,7 +252,7 @@ fn unwinding_a_scope_restores_tls_and_flush_can_be_explicit() -> Result<()> {
         }));
         assert!(result.is_err());
         context.flush();
-        let unscoped = Gc::try_new(&gc, 2_u64)?;
+        let unscoped = Gc::try_new(&gc, 2u64)?;
         assert_eq!(gc.root_statistics().slot_roots, 2);
         drop((root, unscoped));
         gc.stop()?;
@@ -266,7 +266,7 @@ fn repeated_write_barriers_preserve_snapshot_reachability() -> Result<()> {
     for concurrent in [false, true] {
         let gc = collector_with_publication(1, concurrent);
         let context = gc.register_context();
-        let root = Gc::try_new(&gc, 42_u64)?;
+        let root = Gc::try_new(&gc, 42u64)?;
         let weak = GcWeak::new(&root, ReferenceKind::Weak, 0);
         gc.collect();
         assert!(!gc.step());

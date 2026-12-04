@@ -45,7 +45,7 @@ impl PartialEq<Type> for StackType {
 /// This struct maintains Java reference kinds alongside machine types during
 /// compilation. It helps with type checking and ensures proper stack manipulation in the control
 /// flow graph.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypeStack {
     stack: Vec<StackType>,
 }
@@ -53,7 +53,7 @@ pub struct TypeStack {
 impl TypeStack {
     /// Creates a new empty type stack.
     pub fn new() -> Self {
-        TypeStack { stack: Vec::new() }
+        Self { stack: Vec::new() }
     }
 
     /// Pushes a value onto the stack.

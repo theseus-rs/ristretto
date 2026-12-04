@@ -105,11 +105,10 @@ fn get_rss_bytes() -> usize {
     #[cfg(target_os = "macos")]
     {
         // Use sysctl-style ps to get RSS for the current process
-        let output = std::process::Command::new("ps")
+        std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &std::process::id().to_string()])
             .output()
-            .ok();
-        output
+            .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map_or(0, |kb| kb * 1024) // ps reports in KB
@@ -152,6 +151,9 @@ fn get_rss_bytes() -> usize {
         }
 
         #[expect(unsafe_code)]
+        // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C struct valid when zeroed,
+        // `GetCurrentProcess` returns a pseudo-handle for the current process, and `pmc` is a
+        // valid writable pointer of size `pmc.cb`.
         unsafe {
             let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
             pmc.cb = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(0);

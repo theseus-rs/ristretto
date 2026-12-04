@@ -45,7 +45,7 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
     validate(workload, policy, operations);
     let gc = GarbageCollector::with_config(configuration(policy, diagnostics));
     let context = gc.register_context();
-    let resident = Gc::try_new(&gc, 42_u64)?;
+    let resident = Gc::try_new(&gc, 42u64)?;
     // Borrow the guard's heap edge so root acquisition measures a registration.
     let edge: &Gc<u64> = &resident;
     let traced = matches!(workload, "traced_barrier" | "traced_barrier_idle")
@@ -62,10 +62,12 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
         "barrier64" => 64,
         _ => 0,
     };
-    let edges = (0..working_set)
-        .map(|_| Gc::try_new(&gc, 42_u64).map(ristretto_gc::GcRootGuard::into_rooted))
-        .collect::<Result<Vec<_>>>()?;
-    let mut cursor = 0_usize;
+    let edges = std::iter::repeat_with(|| {
+        Gc::try_new(&gc, 42u64).map(ristretto_gc::GcRootGuard::into_rooted)
+    })
+    .take(working_set)
+    .collect::<Result<Vec<_>>>()?;
+    let mut cursor = 0usize;
     let shared = ["clones", "unroot"]
         .contains(&workload)
         .then(|| context.with(|| edge.rooted_clone()));
@@ -76,7 +78,7 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
     }
     let owner = Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(None::<Gc<u64>>))?;
     let leaf = (workload == "leaf_write")
-        .then(|| Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(42_u64)))
+        .then(|| Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(42u64)))
         .transpose()?;
     let nested = (workload == "nested_write")
         .then(|| {
@@ -88,7 +90,7 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
         .transpose()?;
     let mut elapsed = Duration::ZERO;
     let mut completed = 0;
-    let mut checksum = 0_u64;
+    let mut checksum = 0u64;
     let wall = Instant::now();
     context.with(|| -> Result<()> {
         while completed < operations {
@@ -114,8 +116,8 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
             if workload == "pending_transfer" {
                 let mut owners = Vec::new();
                 for _ in 0..count {
-                    let target = Gc::try_new(&gc, 0_u64)?;
-                    let reference = Gc::try_new(&gc, 42_u64)?;
+                    let target = Gc::try_new(&gc, 0u64)?;
+                    let reference = Gc::try_new(&gc, 42u64)?;
                     pending_slots.push(ristretto_gc::GcWeak::new(
                         &target,
                         ristretto_gc::ReferenceKind::Weak,
@@ -135,15 +137,15 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
                         checksum += black_box(root.value());
                     }
                     "allocation" => {
-                        let root = Gc::try_new(&gc, Payload(black_box([42_u64; 4])))?;
+                        let root = Gc::try_new(&gc, Payload(black_box([42u64; 4])))?;
                         checksum += black_box(root.0[0]);
                     }
                     "leaf_allocation" => {
-                        let root = Gc::try_new(&gc, DeclaredLeaf(black_box([42_u64; 4])))?;
+                        let root = Gc::try_new(&gc, DeclaredLeaf(black_box([42u64; 4])))?;
                         checksum += black_box(root.0[0]);
                     }
                     "owning_allocation" => {
-                        let root = Gc::try_new(&gc, Payload(black_box([42_u64; 4])))?.into_rooted();
+                        let root = Gc::try_new(&gc, Payload(black_box([42u64; 4])))?.into_rooted();
                         checksum += black_box(root.0[0]);
                     }
                     "cell_allocation" => {
@@ -242,7 +244,7 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
                             }
                         }
                     }
-                    _ => checksum += black_box(42_u64),
+                    _ => checksum += black_box(42u64),
                 }
             }
             elapsed += start.elapsed();

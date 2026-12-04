@@ -125,17 +125,17 @@ mod tests {
     fn concurrent_refills_produce_unique_ids() -> Result<()> {
         let counter = AtomicU64::new(1);
         let mut ids = std::thread::scope(|scope| -> Result<Vec<ObjectId>> {
-            let handles: Vec<_> = (0..4)
-                .map(|_| {
-                    let counter = &counter;
-                    scope.spawn(move || {
-                        let mut range = Range::default();
-                        (0..129)
-                            .map(|_| range.take(counter))
-                            .collect::<Result<Vec<_>>>()
-                    })
+            let handles: Vec<_> = std::iter::repeat_with(|| {
+                let counter = &counter;
+                scope.spawn(move || {
+                    let mut range = Range::default();
+                    std::iter::repeat_with(|| range.take(counter))
+                        .take(129)
+                        .collect::<Result<Vec<_>>>()
                 })
-                .collect();
+            })
+            .take(4)
+            .collect();
             let mut ids = Vec::new();
             for handle in handles {
                 ids.extend(

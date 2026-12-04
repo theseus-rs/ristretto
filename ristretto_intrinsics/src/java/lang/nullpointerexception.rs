@@ -137,11 +137,11 @@ enum Source {
     /// Explicit "this" reference
     This,
     /// Field access, with optional receiver source
-    Field(String, Option<Box<Source>>),
+    Field(String, Option<Box<Self>>),
     /// Method return value (class name, method name)
     MethodReturn(String, String),
     /// Array element access with optional array source
-    ArrayAccess(Option<Box<Source>>),
+    ArrayAccess(Option<Box<Self>>),
     /// Constant value (e.g., null literal)
     Constant,
     /// Unknown source
@@ -251,21 +251,17 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 Instruction::Getfield(idx) => {
                     let receiver = stack.pop();
                     let (_class_name, field_name, descriptor) = self.resolve_field(*idx);
-                    let source = Source::Field(field_name.clone(), receiver.map(Box::new));
+                    let source = Source::Field(field_name, receiver.map(Box::new));
+                    stack.push(source);
                     if descriptor == "D" || descriptor == "J" {
-                        stack.push(source.clone());
                         stack.push(Source::Unknown);
-                    } else {
-                        stack.push(source);
                     }
                 }
                 Instruction::Getstatic(idx) => {
                     let (_, field_name, descriptor) = self.resolve_field(*idx);
+                    stack.push(Source::Field(field_name, None));
                     if descriptor == "D" || descriptor == "J" {
-                        stack.push(Source::Field(field_name.clone(), None));
                         stack.push(Source::Unknown);
-                    } else {
-                        stack.push(Source::Field(field_name, None));
                     }
                 }
 
@@ -284,10 +280,7 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
 
                     let return_type = descriptor.split(')').nth(1).unwrap_or("V");
                     if return_type != "V" {
-                        stack.push(Source::MethodReturn(
-                            class_name.clone(),
-                            method_name.clone(),
-                        ));
+                        stack.push(Source::MethodReturn(class_name, method_name));
                         if return_type == "D" || return_type == "J" {
                             stack.push(Source::Unknown);
                         }
@@ -1158,21 +1151,21 @@ mod tests {
     #[test]
     fn test_source_clone_local() {
         let source = Source::Local(5);
-        let cloned = source.clone();
+        let cloned = source;
         assert!(matches!(cloned, Source::Local(5)));
     }
 
     #[test]
     fn test_source_clone_this() {
         let source = Source::This;
-        let cloned = source.clone();
+        let cloned = source;
         assert!(matches!(cloned, Source::This));
     }
 
     #[test]
     fn test_source_clone_field() {
         let source = Source::Field("test".to_string(), Some(Box::new(Source::This)));
-        let cloned = source.clone();
+        let cloned = source;
         if let Source::Field(name, receiver) = cloned {
             assert_eq!(name, "test");
             assert!(receiver.is_some());
@@ -1184,7 +1177,7 @@ mod tests {
     #[test]
     fn test_source_clone_method_return() {
         let source = Source::MethodReturn("Class".to_string(), "method".to_string());
-        let cloned = source.clone();
+        let cloned = source;
         if let Source::MethodReturn(class_name, method_name) = cloned {
             assert_eq!(class_name, "Class");
             assert_eq!(method_name, "method");
@@ -1196,21 +1189,21 @@ mod tests {
     #[test]
     fn test_source_clone_array_access() {
         let source = Source::ArrayAccess(Some(Box::new(Source::Local(1))));
-        let cloned = source.clone();
+        let cloned = source;
         assert!(matches!(cloned, Source::ArrayAccess(Some(_))));
     }
 
     #[test]
     fn test_source_clone_constant() {
         let source = Source::Constant;
-        let cloned = source.clone();
+        let cloned = source;
         assert!(matches!(cloned, Source::Constant));
     }
 
     #[test]
     fn test_source_clone_unknown() {
         let source = Source::Unknown;
-        let cloned = source.clone();
+        let cloned = source;
         assert!(matches!(cloned, Source::Unknown));
     }
 

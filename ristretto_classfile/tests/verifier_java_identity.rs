@@ -22,18 +22,20 @@ struct Context {
 }
 
 impl VerificationContext for Context {
-    fn is_subclass(&self, source: &JavaStr, target: &JavaStr) -> error::Result<bool> {
-        self.is_assignable(target, source)
+    fn is_subclass(&self, subclass: &JavaStr, superclass: &JavaStr) -> error::Result<bool> {
+        self.is_assignable(superclass, subclass)
     }
 
     fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> error::Result<bool> {
         Ok(target == source || target == "java/lang/Object")
     }
 
-    fn common_superclass(&self, a: &JavaStr, b: &JavaStr) -> error::Result<JavaString> {
-        self.merges.borrow_mut().push((a.to_owned(), b.to_owned()));
-        Ok(if a == b {
-            a.to_owned()
+    fn common_superclass(&self, class1: &JavaStr, class2: &JavaStr) -> error::Result<JavaString> {
+        self.merges
+            .borrow_mut()
+            .push((class1.to_owned(), class2.to_owned()));
+        Ok(if class1 == class2 {
+            class1.to_owned()
         } else {
             "java/lang/Object".into()
         })

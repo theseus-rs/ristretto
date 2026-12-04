@@ -2,6 +2,10 @@
     clippy::expect_used,
     reason = "benchmarks must fail instead of timing failed compiler operations"
 )]
+#![expect(
+    clippy::print_stderr,
+    reason = "benchmark reports resolved JDK information to stderr"
+)]
 
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
 use ristretto_classfile::ClassFile;
@@ -31,7 +35,7 @@ impl Fixture {
         let source_file = directory.path().join("HelloWorld.java");
         let classes = directory.path().join("classes");
         fs::write(&source_file, HELLO_WORLD)?;
-        fs::create_dir(&classes)?;
+        fs::create_dir_all(&classes)?;
         let arguments = vec![
             OsString::from("-classpath"),
             classes.as_os_str().to_owned(),

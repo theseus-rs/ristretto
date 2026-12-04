@@ -5,7 +5,7 @@ use crate::verifiers::VerifyError;
 use crate::{ConstantPool, Error, FieldType, Method, Result};
 
 pub(super) fn slot_count(locals: &[u8]) -> Result<u16> {
-    locals.iter().try_fold(0_u16, |count, &width| {
+    locals.iter().try_fold(0u16, |count, &width| {
         Ok(u16::try_from(u32::from(count) + u32::from(width))?)
     })
 }

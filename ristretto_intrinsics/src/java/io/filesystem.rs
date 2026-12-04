@@ -51,6 +51,8 @@ fn check_effective_access(path: &Path, access_mode: FileAccessMode) -> bool {
     let flags = libc::AT_EACCESS;
     #[cfg(target_os = "android")]
     let flags = 0;
+    // SAFETY: `path` is a valid NUL-terminated CString and `AT_FDCWD` with valid mode/flags is
+    // safe to pass to `faccessat`.
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, flags) == 0 }
 }
 
@@ -100,7 +102,7 @@ pub(crate) fn canonicalize_best_effort(path: &Path) -> String {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
 
-    let mut existing = absolute.clone();
+    let mut existing = absolute;
     let mut trailing: Vec<std::ffi::OsString> = Vec::new();
     while !existing.as_os_str().is_empty() && !existing.exists() {
         let file_name = match existing.file_name() {

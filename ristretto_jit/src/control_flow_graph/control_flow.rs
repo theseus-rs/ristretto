@@ -23,37 +23,37 @@ impl InstructionControlFlow for Instruction {
     fn changes_control_flow(&self) -> bool {
         matches!(
             self,
-            Instruction::Ifeq(..)
-                | Instruction::Ifne(..)
-                | Instruction::Iflt(..)
-                | Instruction::Ifge(..)
-                | Instruction::Ifgt(..)
-                | Instruction::Ifle(..)
-                | Instruction::If_icmpeq(..)
-                | Instruction::If_icmpne(..)
-                | Instruction::If_icmplt(..)
-                | Instruction::If_icmpge(..)
-                | Instruction::If_icmpgt(..)
-                | Instruction::If_icmple(..)
-                | Instruction::If_acmpeq(..)
-                | Instruction::If_acmpne(..)
-                | Instruction::Ifnull(..)
-                | Instruction::Ifnonnull(..)
-                | Instruction::Goto(..)
-                | Instruction::Goto_w(..)
-                | Instruction::Jsr(..)
-                | Instruction::Jsr_w(..)
-                | Instruction::Tableswitch { .. }
-                | Instruction::Lookupswitch { .. }
-                | Instruction::Ret(..)
-                | Instruction::Ret_w(..)
-                | Instruction::Return
-                | Instruction::Ireturn
-                | Instruction::Lreturn
-                | Instruction::Freturn
-                | Instruction::Dreturn
-                | Instruction::Areturn
-                | Instruction::Athrow
+            Self::Ifeq(..)
+                | Self::Ifne(..)
+                | Self::Iflt(..)
+                | Self::Ifge(..)
+                | Self::Ifgt(..)
+                | Self::Ifle(..)
+                | Self::If_icmpeq(..)
+                | Self::If_icmpne(..)
+                | Self::If_icmplt(..)
+                | Self::If_icmpge(..)
+                | Self::If_icmpgt(..)
+                | Self::If_icmple(..)
+                | Self::If_acmpeq(..)
+                | Self::If_acmpne(..)
+                | Self::Ifnull(..)
+                | Self::Ifnonnull(..)
+                | Self::Goto(..)
+                | Self::Goto_w(..)
+                | Self::Jsr(..)
+                | Self::Jsr_w(..)
+                | Self::Tableswitch { .. }
+                | Self::Lookupswitch { .. }
+                | Self::Ret(..)
+                | Self::Ret_w(..)
+                | Self::Return
+                | Self::Ireturn
+                | Self::Lreturn
+                | Self::Freturn
+                | Self::Dreturn
+                | Self::Areturn
+                | Self::Athrow
         )
     }
 }

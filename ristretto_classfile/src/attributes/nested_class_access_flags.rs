@@ -68,8 +68,8 @@ bitflags! {
 }
 
 impl Default for NestedClassAccessFlags {
-    fn default() -> NestedClassAccessFlags {
-        NestedClassAccessFlags::empty()
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -91,9 +91,9 @@ impl NestedClassAccessFlags {
     /// assert_eq!(flags, NestedClassAccessFlags::PUBLIC);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<NestedClassAccessFlags> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let access_flags = bytes.read_u16()?;
-        let access_flags = NestedClassAccessFlags::from_bits_truncate(access_flags);
+        let access_flags = Self::from_bits_truncate(access_flags);
         Ok(access_flags)
     }
 
@@ -137,36 +137,36 @@ impl fmt::Display for NestedClassAccessFlags {
     /// let output = flags.to_string();
     /// assert_eq!(output, "(0x0009) ACC_PUBLIC, ACC_STATIC");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut access_flags = Vec::new();
-        if self.contains(NestedClassAccessFlags::PUBLIC) {
+        if self.contains(Self::PUBLIC) {
             access_flags.push("ACC_PUBLIC");
         }
-        if self.contains(NestedClassAccessFlags::PRIVATE) {
+        if self.contains(Self::PRIVATE) {
             access_flags.push("ACC_PRIVATE");
         }
-        if self.contains(NestedClassAccessFlags::PROTECTED) {
+        if self.contains(Self::PROTECTED) {
             access_flags.push("ACC_PROTECTED");
         }
-        if self.contains(NestedClassAccessFlags::STATIC) {
+        if self.contains(Self::STATIC) {
             access_flags.push("ACC_STATIC");
         }
-        if self.contains(NestedClassAccessFlags::FINAL) {
+        if self.contains(Self::FINAL) {
             access_flags.push("ACC_FINAL");
         }
-        if self.contains(NestedClassAccessFlags::INTERFACE) {
+        if self.contains(Self::INTERFACE) {
             access_flags.push("ACC_INTERFACE");
         }
-        if self.contains(NestedClassAccessFlags::ABSTRACT) {
+        if self.contains(Self::ABSTRACT) {
             access_flags.push("ACC_ABSTRACT");
         }
-        if self.contains(NestedClassAccessFlags::SYNTHETIC) {
+        if self.contains(Self::SYNTHETIC) {
             access_flags.push("ACC_SYNTHETIC");
         }
-        if self.contains(NestedClassAccessFlags::ANNOTATION) {
+        if self.contains(Self::ANNOTATION) {
             access_flags.push("ACC_ANNOTATION");
         }
-        if self.contains(NestedClassAccessFlags::ENUM) {
+        if self.contains(Self::ENUM) {
             access_flags.push("ACC_ENUM");
         }
         write!(f, "({:#06X}) {}", self.bits(), access_flags.join(", "))
@@ -187,7 +187,7 @@ mod test {
 
     #[test]
     fn test_all_access_flags() {
-        let access_flags: u16 = u16::MAX;
+        let access_flags = u16::MAX;
         let binding = access_flags.to_be_bytes();
         let mut bytes = ByteReader::new(&binding);
         assert_eq!(

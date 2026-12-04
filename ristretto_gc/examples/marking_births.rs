@@ -51,7 +51,7 @@ fn run<T: Trace + Send + Sync + 'static>(
     make: impl Fn(usize, &GcRootGuard<usize>) -> T,
     read: impl Fn(&T) -> usize,
 ) -> Result<()> {
-    let anchor = Gc::try_new(gc, 0_usize)?;
+    let anchor = Gc::try_new(gc, 0usize)?;
     if young {
         gc.collect_full()?;
         gc.collect_young();

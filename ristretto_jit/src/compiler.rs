@@ -124,7 +124,7 @@ impl Compiler {
                 "native frame sizing is not supported for this ISA",
             ));
         }
-        Ok(Compiler { target_isa })
+        Ok(Self { target_isa })
     }
 
     /// Returns a cloned handle to the configured native Cranelift ISA (shared with `FastCompiler`).
@@ -192,13 +192,16 @@ impl Compiler {
 
     /// Check ordinary dispatch with the declaring constant pool available.
     #[must_use]
-    pub fn can_compile_in(class: &ClassFile, method: &Method) -> bool {
+    pub fn can_compile_in(class: &ClassFile<'_>, method: &Method) -> bool {
         Self::production_rejection(Some(class), method).is_none()
     }
 
     /// Diagnose the same classfile-aware policy used by ordinary VM dispatch.
     #[must_use]
-    pub fn rejection_in(class: &ClassFile, method: &Method) -> Option<crate::CompilationRejection> {
+    pub fn rejection_in(
+        class: &ClassFile<'_>,
+        method: &Method,
+    ) -> Option<crate::CompilationRejection> {
         Self::production_rejection(Some(class), method).map(|rejection| {
             crate::CompilationRejection {
                 reason: rejection.reason(),
@@ -208,7 +211,7 @@ impl Compiler {
     }
 
     fn production_rejection<'m>(
-        class: Option<&ClassFile>,
+        class: Option<&ClassFile<'_>>,
         method: &'m Method,
     ) -> Option<Rejection<'m>> {
         if !method.access_flags.contains(MethodAccessFlags::STATIC) {
@@ -290,7 +293,7 @@ impl Compiler {
     #[cfg(feature = "experimental-reference-dispatch")]
     #[must_use]
     pub fn experimental_rejection_reason(
-        class: &ClassFile,
+        class: &ClassFile<'_>,
         method: &Method,
     ) -> Option<&'static str> {
         Self::reference_rejection_reason(class, method, false)
@@ -308,7 +311,10 @@ impl Compiler {
     /// initialization and supported layouts remain the embedding's responsibility.
     #[cfg(feature = "experimental-reference-dispatch")]
     #[must_use]
-    pub fn request_rejection_reason(class: &ClassFile, method: &Method) -> Option<&'static str> {
+    pub fn request_rejection_reason(
+        class: &ClassFile<'_>,
+        method: &Method,
+    ) -> Option<&'static str> {
         let Ok(descriptor) = class.constant_pool.try_get_utf8(method.descriptor_index) else {
             return Some("experimental_descriptor");
         };
@@ -319,7 +325,7 @@ impl Compiler {
     }
 
     #[cfg(feature = "experimental-reference-dispatch")]
-    fn is_request_extension_instruction(class: &ClassFile, instruction: &Instruction) -> bool {
+    fn is_request_extension_instruction(class: &ClassFile<'_>, instruction: &Instruction) -> bool {
         match instruction {
             Instruction::Checkcast(index) => {
                 let Ok(name) = class.constant_pool.try_get_class(*index) else {
@@ -363,7 +369,7 @@ impl Compiler {
 
     #[cfg(feature = "experimental-reference-dispatch")]
     fn reference_rejection_reason(
-        class: &ClassFile,
+        class: &ClassFile<'_>,
         method: &Method,
         request_extensions: bool,
     ) -> Option<&'static str> {
@@ -454,7 +460,7 @@ impl Compiler {
     }
 
     #[cfg(feature = "experimental-reference-dispatch")]
-    fn request_static_metadata_valid(class: &ClassFile, index: u16) -> bool {
+    fn request_static_metadata_valid(class: &ClassFile<'_>, index: u16) -> bool {
         Self::static_field_descriptor(class, index)
             .is_some_and(|descriptor| FieldType::parse_java_str(descriptor).is_ok())
     }
@@ -466,7 +472,7 @@ impl Compiler {
     /// if the Java byte code cannot be compiled to native code
     pub fn compile(
         &self,
-        class_file: &ClassFile,
+        class_file: &ClassFile<'_>,
         method: &Method,
         symbols: &[(&str, *const u8)],
     ) -> Result<Function> {
@@ -487,7 +493,7 @@ impl Compiler {
     #[cfg(feature = "experimental-reference-dispatch")]
     pub fn compile_requests(
         &self,
-        class_file: &ClassFile,
+        class_file: &ClassFile<'_>,
         method: &Method,
         symbols: &[(&str, *const u8)],
     ) -> Result<Function> {
@@ -500,7 +506,7 @@ impl Compiler {
     #[expect(clippy::too_many_lines)]
     fn compile_mode(
         &self,
-        class_file: &ClassFile,
+        class_file: &ClassFile<'_>,
         method: &Method,
         symbols: &[(&str, *const u8)],
         requests_only: bool,
@@ -567,7 +573,7 @@ impl Compiler {
         function_builder.switch_to_block(entry_block);
         function_builder.append_block_params_for_function_params(entry_block);
         let (arguments_pointer, arguments_length, return_pointer, context_pointer) =
-            Self::function_pointers(&mut function_builder, entry_block)?;
+            Self::function_pointers(&function_builder, entry_block)?;
         // One shared outgoing buffer per activation, rather than one stack slot
         // per call site. Nested calls have their own native activation buffers.
         let mut request_capacity = exception_table
@@ -588,7 +594,7 @@ impl Compiler {
             None
         };
 
-        let (mut locals, argument_types) = Self::locals(
+        let (locals, argument_types) = Self::locals(
             &mut function_builder,
             method_descriptor,
             instructions,
@@ -750,7 +756,7 @@ impl Compiler {
                     }
 
                     function_builder.switch_to_block(*block);
-                    stack.reset(&mut function_builder)?;
+                    stack.reset(&function_builder)?;
                 }
                 // We've switched to a new block, so it's not terminated yet
                 block_is_terminated = false;
@@ -794,7 +800,7 @@ impl Compiler {
                 &mut function_builder,
                 instruction_blocks,
                 handler_blocks.as_ref().unwrap_or(&blocks),
-                &mut locals,
+                &locals,
                 &mut stack,
                 program_counter,
                 return_pointer,
@@ -851,8 +857,12 @@ impl Compiler {
         let native_stack_bytes = match native_frame::stack_bytes(&module_context) {
             Ok(bytes) => bytes,
             Err(error) => {
-                // No entry pointer has escaped; release code allocated before metadata rejection.
-                unsafe { jit_module.free_memory() };
+                // SAFETY: `define_function` succeeded for this local `jit_module` and no
+                // finalized function pointer has escaped, so freeing its JIT memory cannot
+                // invalidate any live code reference.
+                unsafe {
+                    jit_module.free_memory();
+                }
                 return Err(error);
             }
         };
@@ -864,6 +874,9 @@ impl Compiler {
         jit_module.finalize_definitions()?;
 
         let code = jit_module.get_finalized_function(function);
+        // SAFETY: `function` was defined with `Compiler::signature` (`(*const JitValue, usize,
+        // *mut JitValue, *const u8)`) and finalized in `jit_module`, which is moved into the
+        // returned `Function` to keep the machine code alive for as long as the entry point exists.
         let function = unsafe {
             let function: unsafe extern "C" fn(*const JitValue, usize, *mut JitValue, *const u8) =
                 mem::transmute(code);
@@ -903,7 +916,7 @@ impl Compiler {
     ///
     /// If the function pointers cannot be retrieved
     fn function_pointers(
-        function_builder: &mut FunctionBuilder,
+        function_builder: &FunctionBuilder<'_>,
         block: Block,
     ) -> Result<(Value, Value, Value, Value)> {
         let mut params = function_builder.block_params(block).to_vec();
@@ -938,7 +951,7 @@ impl Compiler {
     ///
     /// If the locals array cannot be created
     fn locals(
-        function_builder: &mut FunctionBuilder,
+        function_builder: &mut FunctionBuilder<'_>,
         descriptor: &JavaStr,
         instructions: &[Instruction],
         arguments_pointer: Value,
@@ -1279,11 +1292,11 @@ impl Compiler {
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::too_many_lines)]
     fn process_instruction(
-        constant_pool: &ConstantPool,
-        function_builder: &mut FunctionBuilder,
+        constant_pool: &ConstantPool<'_>,
+        function_builder: &mut FunctionBuilder<'_>,
         blocks: &AHashMap<usize, Block>,
         exception_blocks: &AHashMap<usize, Block>,
-        locals: &mut LocalVariables,
+        locals: &LocalVariables,
         stack: &mut OperandStack,
         program_counter: usize,
         return_pointer: Value,

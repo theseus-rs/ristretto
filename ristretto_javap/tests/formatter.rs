@@ -742,7 +742,7 @@ fn format_module_default_and_verbose() {
 
     let def = format_class_file(&class_file, &Options::default()).unwrap();
     assert_eq!(
-        indoc! {r"
+        indoc! {"
             open module com.example.app@1.0 {
               requires transitive java.base;
               exports com.example.api to
@@ -1196,27 +1196,27 @@ fn format_all_constant_pool_entries_reference_kinds_and_literals() {
 
     // All float and double formatting branches
     let float_cases: &[(&str, f32)] = &[
-        ("F_POS_ZERO", 0.0_f32),
-        ("F_NEG_ZERO", -0.0_f32),
+        ("F_POS_ZERO", 0.0f32),
+        ("F_NEG_ZERO", -0.0f32),
         ("F_INF", f32::INFINITY),
         ("F_NEG_INF", f32::NEG_INFINITY),
         ("F_MIN", f32::from_bits(1)),
         ("F_NEG_MIN", f32::from_bits(0x8000_0001)),
-        ("F_SCI_SMALL", 1.0e-5_f32),
-        ("F_SCI_LARGE", 1.0e10_f32),
-        ("F_INT", 42.0_f32),
+        ("F_SCI_SMALL", 1.0e-5f32),
+        ("F_SCI_LARGE", 1.0e10f32),
+        ("F_INT", 42.0f32),
     ];
     let double_cases: &[(&str, f64)] = &[
         ("D_NAN", f64::NAN),
-        ("D_POS_ZERO", 0.0_f64),
-        ("D_NEG_ZERO", -0.0_f64),
+        ("D_POS_ZERO", 0.0f64),
+        ("D_NEG_ZERO", -0.0f64),
         ("D_INF", f64::INFINITY),
         ("D_NEG_INF", f64::NEG_INFINITY),
         ("D_MIN", f64::from_bits(1)),
         ("D_NEG_MIN", f64::from_bits(0x8000_0000_0000_0001)),
-        ("D_SCI_SMALL", 1.0e-5_f64),
-        ("D_SCI_LARGE", 1.0e10_f64),
-        ("D_INT", 42.0_f64),
+        ("D_SCI_SMALL", 1.0e-5f64),
+        ("D_SCI_LARGE", 1.0e10f64),
+        ("D_INT", 42.0f64),
     ];
 
     let mut fields = Vec::new();

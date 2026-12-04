@@ -270,7 +270,10 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the version index is invalid.
-    fn parse_version(constant_pool: &ConstantPool, version_index: u16) -> Result<Option<String>> {
+    fn parse_version(
+        constant_pool: &ConstantPool<'_>,
+        version_index: u16,
+    ) -> Result<Option<String>> {
         if version_index != 0 {
             Ok(Some(Self::get_utf8(constant_pool, version_index)?))
         } else {
@@ -284,7 +287,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if any required module name or version cannot be resolved.
     fn parse_requires(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         requires: &[ristretto_classfile::attributes::Requires],
     ) -> Result<Vec<Requires>> {
         let mut parsed = Vec::with_capacity(requires.len());
@@ -310,7 +313,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if any exported package name or target module cannot be resolved.
     fn parse_exports(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         exports: &[ristretto_classfile::attributes::Exports],
     ) -> Result<Vec<Exports>> {
         let mut parsed = Vec::with_capacity(exports.len());
@@ -336,7 +339,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if any opened package name or target module cannot be resolved.
     fn parse_opens(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         opens: &[ristretto_classfile::attributes::Opens],
     ) -> Result<Vec<Opens>> {
         let mut parsed = Vec::with_capacity(opens.len());
@@ -361,7 +364,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if any used service interface cannot be resolved.
-    fn parse_uses(constant_pool: &ConstantPool, uses: &[u16]) -> Result<Vec<String>> {
+    fn parse_uses(constant_pool: &ConstantPool<'_>, uses: &[u16]) -> Result<Vec<String>> {
         let mut parsed = Vec::with_capacity(uses.len());
         for &use_index in uses {
             let service = Self::get_class_name(constant_pool, use_index)?;
@@ -376,7 +379,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if any service interface or implementation class cannot be resolved.
     fn parse_provides(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         provides: &[ristretto_classfile::attributes::Provides],
     ) -> Result<Vec<Provides>> {
         let mut parsed = Vec::with_capacity(provides.len());
@@ -400,7 +403,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if any package name cannot be resolved.
     fn parse_packages(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         packages_attr: Option<&Attribute>,
     ) -> Result<BTreeSet<String>> {
         let mut parsed = BTreeSet::new();
@@ -422,7 +425,7 @@ impl ModuleDescriptor {
     ///
     /// Returns an error if the main class name cannot be resolved.
     fn parse_main_class(
-        constant_pool: &ConstantPool,
+        constant_pool: &ConstantPool<'_>,
         main_class_attr: Option<&Attribute>,
     ) -> Result<Option<String>> {
         if let Some(Attribute::ModuleMainClass {
@@ -490,7 +493,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the index does not point to a UTF-8 constant.
-    fn get_utf8(constant_pool: &ConstantPool, index: u16) -> Result<String> {
+    fn get_utf8(constant_pool: &ConstantPool<'_>, index: u16) -> Result<String> {
         match constant_pool.get(index) {
             Some(Constant::Utf8(s)) => Ok(s.to_string()),
             _ => Err(ModuleError::DescriptorParseError(format!(
@@ -504,7 +507,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the index does not point to a Module constant.
-    fn get_module_name(constant_pool: &ConstantPool, index: u16) -> Result<String> {
+    fn get_module_name(constant_pool: &ConstantPool<'_>, index: u16) -> Result<String> {
         match constant_pool.get(index) {
             Some(Constant::Module(name_index)) => Self::get_utf8(constant_pool, *name_index),
             _ => Err(ModuleError::DescriptorParseError(format!(
@@ -518,7 +521,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the index does not point to a Package constant.
-    fn get_package_name(constant_pool: &ConstantPool, index: u16) -> Result<String> {
+    fn get_package_name(constant_pool: &ConstantPool<'_>, index: u16) -> Result<String> {
         match constant_pool.get(index) {
             Some(Constant::Package(name_index)) => Self::get_utf8(constant_pool, *name_index),
             _ => Err(ModuleError::DescriptorParseError(format!(
@@ -532,7 +535,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the index does not point to a Package constant.
-    fn get_class_name(constant_pool: &ConstantPool, index: u16) -> Result<String> {
+    fn get_class_name(constant_pool: &ConstantPool<'_>, index: u16) -> Result<String> {
         match constant_pool.get(index) {
             Some(Constant::Class(name_index)) => Self::get_utf8(constant_pool, *name_index),
             _ => Err(ModuleError::DescriptorParseError(format!(
@@ -548,7 +551,7 @@ impl fmt::Display for ModuleDescriptor {
             write!(f, "open ")?;
         }
         write!(f, "module {}", self.name)?;
-        if let Some(ref version) = self.version {
+        if let Some(version) = &self.version {
             write!(f, "@{version}")?;
         }
         Ok(())
@@ -663,8 +666,11 @@ fn derive_automatic_module_name(jar_name: &str) -> Result<String> {
 fn strip_version_suffix(name: &str) -> &str {
     let bytes = name.as_bytes();
     for i in (0..bytes.len().saturating_sub(1)).rev() {
-        if bytes.get(i).copied() == Some(b'-') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            return &name[..i];
+        if bytes.get(i).copied() == Some(b'-')
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && let Some(prefix) = name.get(..i)
+        {
+            return prefix;
         }
     }
     name

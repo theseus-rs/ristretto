@@ -9,7 +9,7 @@ use cranelift::prelude::types;
 /// # References
 /// - [JVMS §2.11.1-320](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.11.1-320)
 fn is_category_1(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &FunctionBuilder<'_>,
     stack: &OperandStack,
     value: Value,
 ) -> bool {
@@ -26,7 +26,7 @@ pub(crate) fn pop(stack: &mut OperandStack) -> Result<()> {
 
 /// # References
 /// - [JVMS §6.5.pop2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.pop2)
-pub(crate) fn pop2(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn pop2(function_builder: &FunctionBuilder<'_>, stack: &mut OperandStack) -> Result<()> {
     let value = stack.pop()?;
     if is_category_1(function_builder, stack, value) {
         let _ = stack.pop()?;
@@ -57,7 +57,7 @@ pub(crate) fn dup_x1(stack: &mut OperandStack) -> Result<()> {
 /// # References
 /// - [JVMS §6.5.dup_x2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup_x2)
 pub(crate) fn dup_x2(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value1 = stack.pop()?;
@@ -66,37 +66,34 @@ pub(crate) fn dup_x2(
         let value3 = stack.pop()?;
         stack.push(value1)?;
         stack.push(value3)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
     } else {
         stack.push(value1)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
     }
+    stack.push(value2)?;
+    stack.push(value1)?;
     Ok(())
 }
 
 /// # References
 /// - [JVMS §6.5.dup2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2)
-pub(crate) fn dup2(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn dup2(function_builder: &FunctionBuilder<'_>, stack: &mut OperandStack) -> Result<()> {
     let value1 = stack.pop()?;
     if is_category_1(function_builder, stack, value1) {
         let value2 = stack.pop()?;
         stack.push(value2)?;
         stack.push(value1)?;
         stack.push(value2)?;
-        stack.push(value1)?;
     } else {
         stack.push(value1)?;
-        stack.push(value1)?;
     }
+    stack.push(value1)?;
     Ok(())
 }
 
 /// # References
 /// - [JVMS §6.5.dup2_x1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2_x1)
 pub(crate) fn dup2_x1(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value1 = stack.pop()?;
@@ -106,20 +103,18 @@ pub(crate) fn dup2_x1(
         stack.push(value2)?;
         stack.push(value1)?;
         stack.push(value3)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
     } else {
         stack.push(value1)?;
-        stack.push(value2)?;
-        stack.push(value1)?;
     }
+    stack.push(value2)?;
+    stack.push(value1)?;
     Ok(())
 }
 
 /// # References
 /// - [JVMS §6.5.dup2_x2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dup2_x2)
 pub(crate) fn dup2_x2(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value1 = stack.pop()?;
@@ -136,19 +131,15 @@ pub(crate) fn dup2_x2(
             stack.push(value1)?;
         }
         stack.push(value3)?;
-        stack.push(value2)?;
+    } else if is_category_1(function_builder, stack, value2) {
+        let value3 = stack.pop()?;
         stack.push(value1)?;
+        stack.push(value3)?;
     } else {
-        if is_category_1(function_builder, stack, value2) {
-            let value3 = stack.pop()?;
-            stack.push(value1)?;
-            stack.push(value3)?;
-        } else {
-            stack.push(value1)?;
-        }
-        stack.push(value2)?;
         stack.push(value1)?;
     }
+    stack.push(value2)?;
+    stack.push(value1)?;
     Ok(())
 }
 

@@ -32,7 +32,7 @@ impl<T: Send + Sync> ThreadHandle<T> {
 
 impl<T: Send + Sync> From<Arc<T>> for ThreadHandle<T> {
     fn from(thread: Arc<T>) -> Self {
-        ThreadHandle {
+        Self {
             thread,
             daemon: false,
             #[cfg(not(target_family = "wasm"))]
@@ -46,7 +46,7 @@ impl<T: Send + Sync> From<Arc<T>> for ThreadHandle<T> {
 #[cfg(not(target_family = "wasm"))]
 impl<T: Send + Sync> From<(Arc<T>, JoinHandle<()>, bool)> for ThreadHandle<T> {
     fn from((thread, join_handle, daemon): (Arc<T>, JoinHandle<()>, bool)) -> Self {
-        ThreadHandle {
+        Self {
             thread,
             daemon,
             join_handle: Some(join_handle),
@@ -58,7 +58,7 @@ impl<T: Send + Sync> TryInto<Arc<T>> for ThreadHandle<T> {
     type Error = crate::Error;
 
     fn try_into(self) -> Result<Arc<T>, Self::Error> {
-        let ThreadHandle { thread, .. } = self;
+        let Self { thread, .. } = self;
         Ok(thread)
     }
 }
@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn test_thread_handle_from_arc() {
         let thread = Arc::new(MockThread { id: 1 });
-        let handle: ThreadHandle<MockThread> = thread.clone().into();
+        let handle: ThreadHandle<MockThread> = thread.into();
         assert_eq!(handle.thread.id, 1);
         assert!(!handle.daemon);
         #[cfg(not(target_family = "wasm"))]

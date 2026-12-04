@@ -73,9 +73,10 @@ pub async fn default_class_loader() -> Result<(PathBuf, String, Arc<ClassLoader>
     version_class_loader(DEFAULT_JAVA_VERSION).await
 }
 
-/// `wasm32-unknown-unknown` implementation of `version_class_loader`. Networking and on-demand JDK
-/// downloads are not available, so the JDK must be supplied via one of the following environment
-/// variables (checked in order):
+/// `wasm32-unknown-unknown` implementation of `version_class_loader`.
+///
+/// Networking and on-demand JDK downloads are not available, so the JDK must be supplied via one of
+/// the following environment variables (checked in order):
 ///
 /// 1. `RISTRETTO_JDK_<MAJOR>_HOME` — points directly at the JDK home for the requested major
 ///    version (e.g. `RISTRETTO_JDK_25_HOME=/jdks/25`).
@@ -178,9 +179,11 @@ pub async fn prepend_bootstrap_class_path(
     Ok(class_loader)
 }
 
-/// Get a class loader for the given Java runtime version. If the version is not installed, the
-/// archive will be downloaded and extracted. A version can be a partial version, a major version,
-/// or a `*` to get the latest LTS release supported by the runtime.
+/// Get a class loader for the given Java runtime version.
+///
+/// If the version is not installed, the archive will be downloaded and extracted. A version can be
+/// a partial version, a major version, or a `*` to get the latest LTS release supported by the
+/// runtime.
 ///
 /// # Errors
 ///
@@ -208,9 +211,11 @@ fn cache_home_dir() -> PathBuf {
 }
 
 /// Get a class loader for the given Java runtime version, targeting the specified OS and
-/// architecture. The archive is downloaded (if not already cached) and extracted under
-/// `~/.ristretto/<os>-<arch>/<version>` so distributions for different platforms
-/// do not collide with each other or with the host install.
+/// architecture.
+///
+/// The archive is downloaded (if not already cached) and extracted under
+/// `~/.ristretto/<os>-<arch>/<version>` so distributions for different platforms do not collide
+/// with each other or with the host install.
 ///
 /// `os` accepts `"macos"`, `"linux"`, `"alpine-linux"`, or `"windows"`. `arch` accepts `"x64"`,
 /// `"x86"`, or `"aarch64"`. This is intended for tests / tooling that need to inspect the JDK
@@ -404,18 +409,13 @@ fn get_class_path(version: &str, installation_dir: &Path) -> Result<ClassPath> {
             vec![modules_path]
         } else {
             let jmods_path = installation_dir.join("jmods");
-            let jmod_files = std::fs::read_dir(jmods_path)?
+            let mut class_paths = std::fs::read_dir(jmods_path)?
                 .filter_map(|entry| {
                     let entry = entry.ok()?;
                     let path = entry.path();
-                    if path.extension()?.to_string_lossy() == "jmod" {
-                        Some(path)
-                    } else {
-                        None
-                    }
+                    (path.extension()?.to_string_lossy() == "jmod").then_some(path)
                 })
                 .collect::<Vec<_>>();
-            let mut class_paths = jmod_files.into_iter().collect::<Vec<_>>();
             class_paths.sort_by(Ord::cmp);
             class_paths
         }

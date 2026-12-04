@@ -1,4 +1,5 @@
 //! Monotonic elapsed-time source shared by Java `nanoTime` and runtime telemetry.
+//!
 //! Linux uses `CLOCK_MONOTONIC` directly; other clocked hosts use a process-local
 //! `Instant` origin. Bare wasm has no host clock and returns `None` without panicking.
 
@@ -67,14 +68,11 @@ fn linux_clock(resolution: bool) -> Option<u64> {
     }
     // SAFETY: a successful clock_gettime/clock_getres initialized both fields.
     let value = unsafe { value.assume_init() };
-    u64::try_from(value.tv_sec)
+    let seconds = u64::try_from(value.tv_sec)
         .ok()
-        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-        .and_then(|seconds| {
-            u64::try_from(value.tv_nsec)
-                .ok()
-                .and_then(|ns| seconds.checked_add(ns))
-        })
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))?;
+    let ns = u64::try_from(value.tv_nsec).ok()?;
+    seconds.checked_add(ns)
 }
 
 #[cfg(test)]

@@ -899,7 +899,7 @@ async fn preload_inline_provider<'a>(
     if !is_jdk_class_name(root_class.name()) {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
-        let mut worklist = vec![(root_class.clone(), root_method.clone(), 0_usize)];
+        let mut worklist = vec![(root_class.clone(), root_method.clone(), 0usize)];
 
         while let Some((cur_class, cur_method, depth)) = worklist.pop() {
             if depth > 2 {
@@ -1889,7 +1889,7 @@ mod tests {
         let root = ristretto_classloader::GcObject::try_from_primitive_slice(
             &heap,
             ristretto_gc::TYPE_ID_BYTE_ARRAY,
-            &[42_i8],
+            &[42i8],
         )?;
         let encoded = ristretto_jit::Value::Ptr(root.as_handle_i64());
         assert!(convert_to_vm(&GarbageCollector::new(), &encoded).is_err());

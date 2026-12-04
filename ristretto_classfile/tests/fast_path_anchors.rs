@@ -15,8 +15,8 @@ impl VerificationContext for Context {
         Ok(())
     }
 
-    fn is_subclass(&self, a: &JavaStr, b: &JavaStr) -> verifiers::Result<bool> {
-        Ok(a == b || b == "java/lang/Object")
+    fn is_subclass(&self, subclass: &JavaStr, superclass: &JavaStr) -> verifiers::Result<bool> {
+        Ok(subclass == superclass || superclass == "java/lang/Object")
     }
 
     fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> verifiers::Result<bool> {

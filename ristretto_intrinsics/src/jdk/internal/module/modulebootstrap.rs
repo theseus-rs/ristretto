@@ -218,12 +218,13 @@ async fn populate_module_edges<T: Thread + 'static>(
     // Populate reads sets
     for rm in resolved_config.modules() {
         if let Some(module_value) = module_map.get(rm.name()) {
-            let reads = rm
-                .reads()
-                .iter()
-                .filter_map(|read_name| module_map.get(read_name))
-                .collect::<Vec<_>>();
-            let reads_set = create_java_set_from_values(thread, reads.into_iter()).await?;
+            let reads_set = create_java_set_from_values(
+                thread,
+                rm.reads()
+                    .iter()
+                    .filter_map(|read_name| module_map.get(read_name)),
+            )
+            .await?;
             let mut module_ref = module_value.as_object_mut()?;
             module_ref.set_value_unchecked("reads", reads_set)?;
         }
@@ -514,9 +515,9 @@ async fn create_resolved_modules<T: Thread + 'static>(
 /// Creates a `HashSet` Java object from an iterator of Values.
 async fn create_java_set_from_values<'a, T: Thread + 'static>(
     thread: &Arc<T>,
-    values: impl ExactSizeIterator<Item = &'a Value>,
+    values: impl Iterator<Item = &'a Value>,
 ) -> Result<Value> {
-    let mut hashed_values = Vec::with_capacity(values.len());
+    let mut hashed_values = Vec::with_capacity(values.size_hint().0);
     for value in values {
         hashed_values.push((value_hash_code(thread, value).await?, value.clone()));
     }
@@ -532,12 +533,13 @@ async fn create_configuration_graph<T: Thread + 'static>(
     let mut entries = Vec::with_capacity(resolved_module_map.len());
     for rm in resolved_config.modules() {
         if let Some(rm_value) = resolved_module_map.get(rm.name()) {
-            let reads = rm
-                .reads()
-                .iter()
-                .filter_map(|read_name| resolved_module_map.get(read_name))
-                .collect::<Vec<_>>();
-            let reads_set = create_java_set_from_values(thread, reads.into_iter()).await?;
+            let reads_set = create_java_set_from_values(
+                thread,
+                rm.reads()
+                    .iter()
+                    .filter_map(|read_name| resolved_module_map.get(read_name)),
+            )
+            .await?;
             entries.push((
                 value_hash_code(thread, rm_value).await?,
                 rm_value.clone(),
@@ -681,7 +683,7 @@ async fn update_loaded_class_modules<T: Thread + 'static>(
     let Ok(vm) = thread.vm() else { return };
     let mut class_loader = vm.class_loader().read().await.clone();
     while let Some(parent) = class_loader.parent().await {
-        class_loader = parent.clone();
+        class_loader = parent;
     }
     let classes = class_loader.loaded_classes().await;
     for class in classes {
@@ -912,7 +914,7 @@ async fn create_module_descriptor_direct<T: Thread + 'static>(
     }
 
     // Set version
-    if let Some(ref ver) = desc.version {
+    if let Some(ver) = &desc.version {
         let ver_string = ver.clone();
         let ver_str = thread.intern_string(&ver_string).await?;
         if let Err(e) = md_object.set_value_unchecked("rawVersionString", ver_str) {
@@ -930,7 +932,7 @@ async fn create_module_descriptor_direct<T: Thread + 'static>(
                     &[ver_str_for_parse],
                 )
                 .await?;
-            if let Some(ref v) = parsed {
+            if let Some(v) = &parsed {
                 version_cache.insert(ver_string, v.clone());
             }
             parsed.unwrap_or(Value::Object(None))
@@ -943,7 +945,7 @@ async fn create_module_descriptor_direct<T: Thread + 'static>(
     }
 
     // Set main class (convert '/' to '.')
-    if let Some(ref mc) = desc.main_class {
+    if let Some(mc) = &desc.main_class {
         let mc_str = thread.intern_string(&to_dotted(mc)).await?;
         if let Err(e) = md_object.set_value_unchecked("mainClass", mc_str) {
             debug!("Failed to set ModuleDescriptor.mainClass: {e}");
@@ -985,7 +987,7 @@ async fn create_requires_direct<T: Thread + 'static>(
     }
 
     // Set compiled version
-    if let Some(ref ver) = req.version {
+    if let Some(ver) = &req.version {
         let ver_string = ver.clone();
         let ver_str = thread.intern_string(&ver_string).await?;
         if let Err(e) = obj.set_value_unchecked("rawCompiledVersion", ver_str) {
@@ -1003,7 +1005,7 @@ async fn create_requires_direct<T: Thread + 'static>(
                     &[ver_str_for_parse],
                 )
                 .await?;
-            if let Some(ref v) = parsed {
+            if let Some(v) = &parsed {
                 version_cache.insert(ver_string, v.clone());
             }
             parsed.unwrap_or(Value::Object(None))
@@ -1314,7 +1316,7 @@ async fn populate_hashed_map<T: Thread + 'static>(
 }
 
 fn string_hash_code(value: &str) -> i32 {
-    value.encode_utf16().fold(0_i32, |hash, character| {
+    value.encode_utf16().fold(0i32, |hash, character| {
         hash.wrapping_mul(31).wrapping_add(i32::from(character))
     })
 }
@@ -1324,19 +1326,19 @@ fn combine_hash_code(hash: i32, value: i32) -> i32 {
 }
 
 fn string_set_hash_code<'a>(values: impl IntoIterator<Item = &'a String>) -> i32 {
-    values.into_iter().fold(0_i32, |hash, value| {
+    values.into_iter().fold(0i32, |hash, value| {
         hash.wrapping_add(string_hash_code(value))
     })
 }
 
 fn dotted_string_set_hash_code<'a>(values: impl IntoIterator<Item = &'a String>) -> i32 {
-    values.into_iter().fold(0_i32, |hash, value| {
+    values.into_iter().fold(0i32, |hash, value| {
         hash.wrapping_add(string_hash_code(&to_dotted(value)))
     })
 }
 
 fn requires_modifiers_hash_code(flags: RequiresFlags) -> i32 {
-    let mut hash = 0_i32;
+    let mut hash = 0i32;
     if flags.contains(RequiresFlags::TRANSITIVE) {
         hash = hash.wrapping_add(string_hash_code("TRANSITIVE"));
     }
@@ -1381,7 +1383,7 @@ fn provides_hash_code(provides: &Provides) -> i32 {
     let providers_hash = provides
         .implementations
         .iter()
-        .fold(1_i32, |hash, provider| {
+        .fold(1i32, |hash, provider| {
             hash.wrapping_mul(31)
                 .wrapping_add(string_hash_code(&to_dotted(provider)))
         });
@@ -1392,16 +1394,16 @@ fn provides_hash_code(provides: &Provides) -> i32 {
 }
 
 fn module_descriptor_hash_code(descriptor: &ModuleDescriptor) -> i32 {
-    let requires_hash = descriptor.requires.iter().fold(0_i32, |hash, requires| {
+    let requires_hash = descriptor.requires.iter().fold(0i32, |hash, requires| {
         hash.wrapping_add(requires_hash_code(requires))
     });
-    let exports_hash = descriptor.exports.iter().fold(0_i32, |hash, exports| {
+    let exports_hash = descriptor.exports.iter().fold(0i32, |hash, exports| {
         hash.wrapping_add(exports_hash_code(exports))
     });
-    let opens_hash = descriptor.opens.iter().fold(0_i32, |hash, opens| {
+    let opens_hash = descriptor.opens.iter().fold(0i32, |hash, opens| {
         hash.wrapping_add(opens_hash_code(opens))
     });
-    let provides_hash = descriptor.provides.iter().fold(0_i32, |hash, provides| {
+    let provides_hash = descriptor.provides.iter().fold(0i32, |hash, provides| {
         hash.wrapping_add(provides_hash_code(provides))
     });
     let version_hash = descriptor.version.as_deref().map_or(0, string_hash_code);

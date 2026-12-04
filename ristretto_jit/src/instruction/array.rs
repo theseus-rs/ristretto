@@ -16,7 +16,7 @@ use ristretto_classfile::attributes::Instruction;
 ///
 /// - [JVMS §6.5.newarray](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.newarray)
 pub(crate) fn newarray(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     atype: &ArrayType,
     context_pointer: Value,
@@ -38,7 +38,7 @@ pub(crate) fn newarray(
     };
 
     let bci = emit_bci(function_builder, throw_context);
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(helper, &[context_pointer, bci, count]);
         single_inst_result(builder, call)
     };
@@ -73,7 +73,7 @@ pub(crate) fn array_access_metadata(instruction: &Instruction) -> Option<(ArrayA
 
 /// Save arguments before any lock wait or throwable allocation, preserving raw float bits.
 pub(crate) fn array_access(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context: Value,
@@ -123,7 +123,7 @@ pub(crate) fn array_access(
     let mut arguments = vec![context, bci, array];
     arguments.extend(index);
     arguments.extend(value);
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(helper, &arguments);
         if store {
             Ok(builder.ins().iconst(types::I64, 0))

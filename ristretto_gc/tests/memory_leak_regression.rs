@@ -618,7 +618,7 @@ fn test_cyclic_object_graph_collection() {
     #[derive(Debug)]
     struct Node {
         _name: String,
-        next: Option<Gc<RwLock<Node>>>,
+        next: Option<Gc<RwLock<Self>>>,
         dropped: Arc<AtomicBool>,
     }
 
@@ -629,7 +629,10 @@ fn test_cyclic_object_graph_collection() {
             self.next.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.next, owner) };
+            // SAFETY: `self.next` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.next, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.next.trace(collector);
@@ -719,7 +722,7 @@ fn test_rooted_cyclic_graph_partial_unroot() {
     #[derive(Debug)]
     struct CycleNode {
         _id: usize,
-        next: Option<Gc<RwLock<CycleNode>>>,
+        next: Option<Gc<RwLock<Self>>>,
         dropped: Arc<AtomicBool>,
     }
 
@@ -730,7 +733,10 @@ fn test_rooted_cyclic_graph_partial_unroot() {
             self.next.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.next, owner) };
+            // SAFETY: `self.next` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.next, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.next.trace(collector);

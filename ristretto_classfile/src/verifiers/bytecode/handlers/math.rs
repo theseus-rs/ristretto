@@ -251,7 +251,7 @@ pub fn handle_double_unary(frame: &mut Frame) -> Result<()> {
 /// # References
 ///
 /// - [JVMS §6.5.iinc](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iinc)
-pub fn handle_iinc(frame: &mut Frame, index: u16) -> Result<()> {
+pub fn handle_iinc(frame: &Frame, index: u16) -> Result<()> {
     let local_type = frame.get_local(index)?;
     if *local_type != VerificationType::Integer {
         return Err(VerifyError::VerifyError(format!(
@@ -588,7 +588,7 @@ mod tests {
         let mut frame = Frame::new(5, 10);
         frame.set_local(2, VerificationType::Integer).unwrap();
 
-        handle_iinc(&mut frame, 2).unwrap();
+        handle_iinc(&frame, 2).unwrap();
         // Stack should be unchanged
         assert!(frame.is_stack_empty());
     }
@@ -598,7 +598,7 @@ mod tests {
         let mut frame = Frame::new(5, 10);
         frame.set_local(2, VerificationType::Float).unwrap();
 
-        let result = handle_iinc(&mut frame, 2);
+        let result = handle_iinc(&frame, 2);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("expected int"));
     }

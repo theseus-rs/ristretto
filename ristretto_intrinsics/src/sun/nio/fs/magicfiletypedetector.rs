@@ -20,7 +20,10 @@ type MagicClose = unsafe extern "C" fn(*mut c_void);
 fn load_magic() -> Option<libloading::Library> {
     for candidate in ["libmagic.so", "libmagic.so.1"] {
         #[expect(unsafe_code)]
-        let Ok(library) = (unsafe { libloading::Library::new(candidate) }) else {
+        // SAFETY: Loading the system `libmagic` shared library by name; all required symbols are
+        // verified before any are invoked.
+        let library = unsafe { libloading::Library::new(candidate) };
+        let Ok(library) = library else {
             continue;
         };
         #[expect(unsafe_code)]
@@ -31,7 +34,10 @@ fn load_magic() -> Option<libloading::Library> {
             b"magic_close\0".as_slice(),
         ]
         .iter()
-        .all(|symbol| unsafe { library.get::<*const c_void>(*symbol).is_ok() });
+        .all(|symbol| {
+            // SAFETY: Checking symbol existence without dereferencing or invoking the symbol.
+            unsafe { library.get::<*const c_void>(*symbol).is_ok() }
+        });
         if valid {
             return Some(library);
         }
@@ -83,6 +89,8 @@ pub async fn probe0<T: Thread + 'static>(
             return Ok(Some(Value::Object(None)));
         };
         #[expect(unsafe_code)]
+        // SAFETY: `library` is a validated `libmagic` library matching the C ABI, `path` is a valid
+        // NUL-terminated CString, and any non-null `cookie` is closed via `magic_close`.
         unsafe {
             let Ok(open) = library.get::<MagicOpen>(b"magic_open\0") else {
                 return Ok(Some(Value::Object(None)));

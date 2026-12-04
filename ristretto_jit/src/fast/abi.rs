@@ -290,24 +290,24 @@ impl FastIcTable {
         call_count: usize,
     ) -> Self {
         Self {
-            allocs: (0..alloc_count)
-                .map(|_| AllocIc::default())
+            allocs: std::iter::repeat_with(AllocIc::default)
+                .take(alloc_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            fields: (0..field_count)
-                .map(|_| FieldIc::default())
+            fields: std::iter::repeat_with(FieldIc::default)
+                .take(field_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            statics: (0..static_count)
-                .map(|_| StaticIc::default())
+            statics: std::iter::repeat_with(StaticIc::default)
+                .take(static_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            type_checks: (0..type_check_count)
-                .map(|_| TypeCheckIc::default())
+            type_checks: std::iter::repeat_with(TypeCheckIc::default)
+                .take(type_check_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            calls: (0..call_count)
-                .map(|_| CallIc::default())
+            calls: std::iter::repeat_with(CallIc::default)
+                .take(call_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             owners: Mutex::new(Vec::new()),
@@ -375,7 +375,9 @@ impl Drop for FastModuleOwner {
         };
         if let Some(module) = module.take() {
             // SAFETY: this `Arc` is the final owner of the JIT code memory.
-            unsafe { module.free_memory() };
+            unsafe {
+                module.free_memory();
+            }
         }
     }
 }
@@ -445,48 +447,51 @@ impl FastFunction {
     /// `ctx` must be a properly initialized, attached [`FastJitContext`] and `args` must match
     /// `self.arg_kinds()` with valid live flat `HeapRef`s for object arguments.
     #[inline]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "arity dispatch matches exact argument count against slice length"
-    )]
     pub unsafe fn call_raw(&self, ctx: *mut FastJitContext, args: &[u64]) -> u64 {
         debug_assert_eq!(args.len(), self.arg_kinds.len());
         let addr = self.entry_point;
-        match args.len() {
-            0 => {
+        match args {
+            [] => {
                 // SAFETY: compiled with 0-arg register signature `(ctx) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext) -> u64 =
                     unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
                 unsafe { f(ctx) }
             }
-            1 => {
+            [a0] => {
                 // SAFETY: compiled with 1-arg register signature `(ctx, a0) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext, u64) -> u64 =
                     unsafe { std::mem::transmute(addr) };
-                unsafe { f(ctx, args[0]) }
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0) }
             }
-            2 => {
+            [a0, a1] => {
                 // SAFETY: compiled with 2-arg register signature `(ctx, a0, a1) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64) -> u64 =
                     unsafe { std::mem::transmute(addr) };
-                unsafe { f(ctx, args[0], args[1]) }
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1) }
             }
-            3 => {
+            [a0, a1, a2] => {
                 // SAFETY: compiled with 3-arg register signature `(ctx, a0, a1, a2) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64) -> u64 =
                     unsafe { std::mem::transmute(addr) };
-                unsafe { f(ctx, args[0], args[1], args[2]) }
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1, *a2) }
             }
-            4 => {
+            [a0, a1, a2, a3] => {
                 // SAFETY: compiled with 4-arg register signature `(ctx, a0, a1, a2, a3) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64, u64) -> u64 =
                     unsafe { std::mem::transmute(addr) };
-                unsafe { f(ctx, args[0], args[1], args[2], args[3]) }
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1, *a2, *a3) }
             }
             _ => {
                 // SAFETY: compiled with wide pointer signature `(ctx, args_ptr) -> u64`.
                 let f: unsafe extern "C" fn(*mut FastJitContext, *const u64) -> u64 =
                     unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`,
+                // and `args` has at least 5 elements matching the wide ABI pointer contract.
                 unsafe { f(ctx, args.as_ptr()) }
             }
         }

@@ -93,7 +93,7 @@ impl Annotation {
     /// }
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Annotation> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let type_index = bytes.read_u16()?;
         let elements_count = bytes.read_u16()? as usize;
         let mut elements = Vec::with_capacity(elements_count.min(bytes.remaining() / 3));
@@ -101,7 +101,7 @@ impl Annotation {
             let annotation_element = AnnotationValuePair::from_bytes(bytes)?;
             elements.push(annotation_element);
         }
-        let annotation = Annotation {
+        let annotation = Self {
             type_index,
             elements,
         };
@@ -186,7 +186,7 @@ impl fmt::Display for Annotation {
     ///     "type_index: 10, elements: [AnnotationValuePair { name_index: 5, value: Int { const_value_index: 12 } }]",
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "type_index: {}, elements: {:?}",
@@ -234,8 +234,8 @@ mod test {
         let expected_value = [0, 3, 0, 1, 0, 1, 66, 0, 42];
 
         let mut bytes = Vec::new();
-        annotation.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        annotation.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(annotation, Annotation::from_bytes(&mut bytes)?);

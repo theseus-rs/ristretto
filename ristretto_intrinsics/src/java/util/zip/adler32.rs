@@ -123,7 +123,7 @@ mod tests {
         parameters.push_int(1); // adler
         parameters.push_int(i32::from(b'a')); // byte 'a'
 
-        let result = update(thread.clone(), parameters)?;
+        let result = update(thread, parameters)?;
         let adler = result.expect("adler value").as_i32()?;
 
         // For byte 'a' (97): s1 = (1 + 97) % 65521 = 98, s2 = (0 + 98) % 65521 = 98

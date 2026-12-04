@@ -28,7 +28,7 @@ pub fn set0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let efd = parameters.pop_int()?;
-    let result = super::posix::write_descriptor(efd, &1_u64.to_ne_bytes())?;
+    let result = super::posix::write_descriptor(efd, &1u64.to_ne_bytes())?;
     Ok(Some(Value::Int(result)))
 }
 

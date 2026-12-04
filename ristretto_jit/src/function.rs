@@ -113,15 +113,16 @@ impl Drop for JitModuleOwner {
         if let Some(module) = module.take() {
             // Safety: dropping the final owner means no function pointer from this
             // one-function module can still be executing or called again.
-            unsafe { module.free_memory() };
+            unsafe {
+                module.free_memory();
+            }
         }
     }
 }
 
 impl Debug for Function {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Function")
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Function")
             .field("function", &(self.entry_point as *const ()))
             .field("native_stack_bytes", &self.native_stack_bytes)
             .field("argument_types", &self.argument_types)
@@ -506,7 +507,7 @@ mod tests {
         use crate::Error::InvalidArgumentCount;
         use crate::jit_value::I32;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for count in [0_usize, 1, 8, 9, 10, 255] {
+        for count in [0usize, 1, 8, 9, 10, 255] {
             let counter = AtomicUsize::new(0);
             let context = std::ptr::from_ref(&counter).cast::<u8>();
             let mut function = Function::new(count_entry, &vec![I32; count]);
@@ -590,7 +591,7 @@ mod tests {
         let cloned_function = {
             let function = Function::new(return_42, &[]);
             assert!(format!("{function:?}").contains("Function"));
-            function.clone()
+            function
         };
         let value = cloned_function
             .execute(&[], std::ptr::null())?

@@ -131,7 +131,7 @@ pub async fn poll0<T: Thread + 'static>(
                 return Err(error);
             }
 
-            let mut network_events = 0_u32;
+            let mut network_events = 0u32;
             if interests & JAVA_POLLIN != 0 {
                 network_events |= FD_READ | FD_ACCEPT | FD_CLOSE;
             }
@@ -154,7 +154,11 @@ pub async fn poll0<T: Thread + 'static>(
                     network_events,
                     "Windows selector event registration failed"
                 );
-                unsafe { WSACloseEvent(event) };
+                // SAFETY: `event` is a valid handle returned by `WSACreateEvent` that was not
+                // registered and is not closed elsewhere.
+                unsafe {
+                    WSACloseEvent(event);
+                }
                 return Err(error);
             }
             registered.push(RegisteredSocketEvent {

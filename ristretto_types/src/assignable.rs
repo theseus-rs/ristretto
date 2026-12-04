@@ -26,7 +26,7 @@ impl<T: Thread + 'static> Assignable<T> for Arc<Class> {
         let this = self.clone();
         let other = other.clone();
         Box::pin(async move {
-            if Arc::ptr_eq(&this, &other) {
+            if Self::ptr_eq(&this, &other) {
                 return Ok(true);
             }
 

@@ -17,7 +17,7 @@ use ristretto_classfile::{BaseType, Constant, ConstantPool, FieldType};
 #[expect(clippy::match_same_arms)]
 pub(crate) fn simulate(
     stack: &mut TypeStack,
-    constant_pool: &ConstantPool,
+    constant_pool: &ConstantPool<'_>,
     instruction: &Instruction,
 ) -> Result<()> {
     match instruction {
@@ -216,13 +216,11 @@ pub(crate) fn simulate(
                 let value3 = stack.pop()?;
                 stack.push(value1)?;
                 stack.push(value3)?;
-                stack.push(value2)?;
-                stack.push(value1)?;
             } else {
                 stack.push(value1)?;
-                stack.push(value2)?;
-                stack.push(value1)?;
             }
+            stack.push(value2)?;
+            stack.push(value1)?;
         }
         Instruction::Dup2 => {
             let value1 = stack.pop()?;
@@ -231,11 +229,10 @@ pub(crate) fn simulate(
                 stack.push(value2)?;
                 stack.push(value1)?;
                 stack.push(value2)?;
-                stack.push(value1)?;
             } else {
                 stack.push(value1)?;
-                stack.push(value1)?;
             }
+            stack.push(value1)?;
         }
         Instruction::Dup2_x1 => {
             let value1 = stack.pop()?;
@@ -245,13 +242,11 @@ pub(crate) fn simulate(
                 stack.push(value2)?;
                 stack.push(value1)?;
                 stack.push(value3)?;
-                stack.push(value2)?;
-                stack.push(value1)?;
             } else {
                 stack.push(value1)?;
-                stack.push(value2)?;
-                stack.push(value1)?;
             }
+            stack.push(value2)?;
+            stack.push(value1)?;
         }
         Instruction::Dup2_x2 => {
             let value1 = stack.pop()?;
@@ -268,19 +263,15 @@ pub(crate) fn simulate(
                     stack.push(value1)?;
                 }
                 stack.push(value3)?;
-                stack.push(value2)?;
+            } else if is_category_1(value2) {
+                let value3 = stack.pop()?;
                 stack.push(value1)?;
+                stack.push(value3)?;
             } else {
-                if is_category_1(value2) {
-                    let value3 = stack.pop()?;
-                    stack.push(value1)?;
-                    stack.push(value3)?;
-                } else {
-                    stack.push(value1)?;
-                }
-                stack.push(value2)?;
                 stack.push(value1)?;
             }
+            stack.push(value2)?;
+            stack.push(value1)?;
         }
         Instruction::Swap => {
             let value1 = stack.pop()?;
@@ -513,12 +504,12 @@ pub(crate) fn simulate(
         Instruction::Invokestatic(method_index) | Instruction::Invokespecial(method_index) => {
             let constant = constant_pool.try_get(*method_index)?;
             let (Constant::MethodRef {
-                class_index: _,
                 name_and_type_index,
+                ..
             }
             | Constant::InterfaceMethodRef {
-                class_index: _,
                 name_and_type_index,
+                ..
             }) = constant
             else {
                 return Err(InvalidConstantPoolIndexType(*method_index).into());
@@ -600,7 +591,7 @@ fn is_category_2(value_type: impl Into<StackType>) -> bool {
 ///
 /// This function handles the `ldc` and `ldc_w` instructions by retrieving a constant from the
 /// constant pool and pushing the appropriate type onto the stack.
-fn ldc(stack: &mut TypeStack, constant_pool: &ConstantPool, index: u16) -> Result<()> {
+fn ldc(stack: &mut TypeStack, constant_pool: &ConstantPool<'_>, index: u16) -> Result<()> {
     let constant = constant_pool
         .get(index)
         .ok_or_else(|| InvalidConstantIndex(index))?;
@@ -622,7 +613,7 @@ fn ldc(stack: &mut TypeStack, constant_pool: &ConstantPool, index: u16) -> Resul
 /// popping parameters from the stack and pushing a return value if applicable.
 fn invoke(
     stack: &mut TypeStack,
-    constant_pool: &ConstantPool,
+    constant_pool: &ConstantPool<'_>,
     name_and_type_index: u16,
     expects_object_reference: bool,
 ) -> Result<()> {

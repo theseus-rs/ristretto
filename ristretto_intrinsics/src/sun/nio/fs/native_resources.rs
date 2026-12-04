@@ -34,6 +34,7 @@ impl Drop for NativeResources {
     fn drop(&mut self) {
         if let Ok(files) = self.files.get_mut() {
             for pointer in files.drain().map(|(_, pointer)| pointer) {
+                // SAFETY: Every pointer in `self.files` is an owned `FILE*` drained once on drop.
                 unsafe {
                     libc::fclose(pointer as *mut libc::FILE);
                 }
@@ -41,6 +42,7 @@ impl Drop for NativeResources {
         }
         if let Ok(directories) = self.directories.get_mut() {
             for pointer in directories.drain().map(|(_, pointer)| pointer) {
+                // SAFETY: Every pointer in `self.directories` is an owned `DIR*` drained once on drop.
                 unsafe {
                     libc::closedir(pointer as *mut libc::DIR);
                 }
@@ -58,6 +60,7 @@ pub(crate) fn insert_file<V: VM + ?Sized>(vm: &V, pointer: *mut libc::FILE) -> R
         Ok(resources) => resources,
         Err(error) => {
             #[expect(unsafe_code)]
+            // SAFETY: Ownership of `pointer` was transferred to `insert_file`; close on error.
             unsafe {
                 libc::fclose(pointer);
             }
@@ -67,6 +70,7 @@ pub(crate) fn insert_file<V: VM + ?Sized>(vm: &V, pointer: *mut libc::FILE) -> R
     let handle = resources.next_handle();
     let Ok(mut files) = resources.files.lock() else {
         #[expect(unsafe_code)]
+        // SAFETY: Ownership of `pointer` was transferred to `insert_file`; close on poisoned lock.
         unsafe {
             libc::fclose(pointer);
         }
@@ -107,6 +111,7 @@ pub(crate) fn insert_directory<V: VM + ?Sized>(vm: &V, pointer: *mut libc::DIR) 
         Ok(resources) => resources,
         Err(error) => {
             #[expect(unsafe_code)]
+            // SAFETY: Ownership of `pointer` was transferred to `insert_directory`; close on error.
             unsafe {
                 libc::closedir(pointer);
             }
@@ -116,6 +121,7 @@ pub(crate) fn insert_directory<V: VM + ?Sized>(vm: &V, pointer: *mut libc::DIR) 
     let handle = resources.next_handle();
     let Ok(mut directories) = resources.directories.lock() else {
         #[expect(unsafe_code)]
+        // SAFETY: Ownership of `pointer` was transferred to `insert_directory`; close on poisoned lock.
         unsafe {
             libc::closedir(pointer);
         }

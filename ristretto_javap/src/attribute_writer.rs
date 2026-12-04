@@ -1,4 +1,4 @@
-//! Class, field, method, and record component attribute formatting matching `OpenJDK` 25 `javap`.
+//! Class, field, method, and record component attribute formatting matching `OpenJDK` `javap`.
 
 use crate::annotation_writer;
 use crate::constant_writer::{
@@ -18,7 +18,7 @@ use std::fmt::{self, Write};
 /// Write any non-`Code` attribute in verbose format.
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive dispatch across all 30 JVMS 25 attribute variants"
+    reason = "exhaustive dispatch across all 30 JVMS attribute variants"
 )]
 pub(crate) fn write_attribute<W: Write>(
     writer: &mut IndentWriter<W>,

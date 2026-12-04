@@ -83,15 +83,15 @@ impl VerificationType {
     #[must_use]
     pub fn tag(&self) -> u8 {
         match self {
-            VerificationType::Top => 0,
-            VerificationType::Integer => 1,
-            VerificationType::Float => 2,
-            VerificationType::Double => 3,
-            VerificationType::Long => 4,
-            VerificationType::Null => 5,
-            VerificationType::UninitializedThis => 6,
-            VerificationType::Object { .. } => 7,
-            VerificationType::Uninitialized { .. } => 8,
+            Self::Top => 0,
+            Self::Integer => 1,
+            Self::Float => 2,
+            Self::Double => 3,
+            Self::Long => 4,
+            Self::Null => 5,
+            Self::UninitializedThis => 6,
+            Self::Object { .. } => 7,
+            Self::Uninitialized { .. } => 8,
         }
     }
 
@@ -113,21 +113,21 @@ impl VerificationType {
     /// assert_eq!(verification_type, VerificationType::Object { cpool_index: 10 });
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<VerificationType> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let tag = bytes.read_u8()?;
 
         let verification_type = match tag {
-            0 => VerificationType::Top,
-            1 => VerificationType::Integer,
-            2 => VerificationType::Float,
-            3 => VerificationType::Double,
-            4 => VerificationType::Long,
-            5 => VerificationType::Null,
-            6 => VerificationType::UninitializedThis,
-            7 => VerificationType::Object {
+            0 => Self::Top,
+            1 => Self::Integer,
+            2 => Self::Float,
+            3 => Self::Double,
+            4 => Self::Long,
+            5 => Self::Null,
+            6 => Self::UninitializedThis,
+            7 => Self::Object {
                 cpool_index: bytes.read_u16()?,
             },
-            8 => VerificationType::Uninitialized {
+            8 => Self::Uninitialized {
                 offset: bytes.read_u16()?,
             },
             _ => return Err(InvalidVerificationTypeTag(tag)),
@@ -155,10 +155,10 @@ impl VerificationType {
     pub fn to_bytes(&self, bytes: &mut Vec<u8>) -> Result<()> {
         bytes.write_u8(self.tag())?;
         match self {
-            VerificationType::Object { cpool_index } => {
+            Self::Object { cpool_index } => {
                 bytes.write_u16::<BigEndian>(*cpool_index)?;
             }
-            VerificationType::Uninitialized { offset } => bytes.write_u16::<BigEndian>(*offset)?,
+            Self::Uninitialized { offset } => bytes.write_u16::<BigEndian>(*offset)?,
             _ => {}
         }
         Ok(())
@@ -179,17 +179,17 @@ impl fmt::Display for VerificationType {
     /// let output = VerificationType::Top.to_string();
     /// assert_eq!(output, "top");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerificationType::Top => write!(f, "top"),
-            VerificationType::Integer => write!(f, "int"),
-            VerificationType::Float => write!(f, "float"),
-            VerificationType::Double => write!(f, "double"),
-            VerificationType::Long => write!(f, "long"),
-            VerificationType::Null => write!(f, "null"),
-            VerificationType::UninitializedThis => write!(f, "uninitialized this"),
-            VerificationType::Object { cpool_index } => write!(f, "object #{cpool_index}"),
-            VerificationType::Uninitialized { offset } => write!(f, "uninitialized {offset}"),
+            Self::Top => write!(f, "top"),
+            Self::Integer => write!(f, "int"),
+            Self::Float => write!(f, "float"),
+            Self::Double => write!(f, "double"),
+            Self::Long => write!(f, "long"),
+            Self::Null => write!(f, "null"),
+            Self::UninitializedThis => write!(f, "uninitialized this"),
+            Self::Object { cpool_index } => write!(f, "object #{cpool_index}"),
+            Self::Uninitialized { offset } => write!(f, "uninitialized {offset}"),
         }
     }
 }
@@ -220,7 +220,7 @@ mod test {
 
         let mut bytes = Vec::new();
         verification_type.to_bytes(&mut bytes)?;
-        assert_eq!(expected_bytes, &bytes[..]);
+        assert_eq!(expected_bytes, &*bytes);
         let mut bytes = ByteReader::new(expected_bytes);
         assert_eq!(
             *verification_type,

@@ -28,13 +28,17 @@ type GnomeVfsProbe = unsafe extern "C" fn(*const c_char) -> *const c_char;
 fn load_library(candidates: &[&str], required_symbols: &[&[u8]]) -> Option<libloading::Library> {
     for candidate in candidates {
         #[expect(unsafe_code)]
-        let Ok(library) = (unsafe { libloading::Library::new(*candidate) }) else {
+        // SAFETY: Loading a system GIO/GNOME-VFS shared library by name; all required symbols are
+        // verified before any are invoked.
+        let library = unsafe { libloading::Library::new(*candidate) };
+        let Ok(library) = library else {
             continue;
         };
         #[expect(unsafe_code)]
-        let valid = required_symbols
-            .iter()
-            .all(|symbol| unsafe { library.get::<*const c_void>(*symbol).is_ok() });
+        let valid = required_symbols.iter().all(|symbol| {
+            // SAFETY: Checking symbol existence without dereferencing or invoking the symbol.
+            unsafe { library.get::<*const c_void>(*symbol).is_ok() }
+        });
         if valid {
             return Some(library);
         }
@@ -100,6 +104,7 @@ pub fn initialize_gnome_vfs<T: Thread + 'static>(
         if let Some(library) = guard.as_ref() {
             type Init = unsafe extern "C" fn() -> i32;
             #[expect(unsafe_code)]
+            // SAFETY: `gnome_vfs_init` takes no arguments and returns a `gboolean` (`i32`).
             let initialized = unsafe {
                 library
                     .get::<Init>(b"gnome_vfs_init\0")
@@ -138,6 +143,8 @@ pub async fn probe_using_gio<T: Thread + 'static>(
             return Ok(Some(Value::Object(None)));
         };
         #[expect(unsafe_code)]
+        // SAFETY: `library` is a validated `libgio-2.0` library matching the GIO C ABI, `path` is
+        // a valid NUL-terminated CString, and every returned GObject/GFileInfo is unref'd.
         unsafe {
             let Ok(new_file) = library.get::<GioNewFile>(b"g_file_new_for_path\0") else {
                 return Ok(Some(Value::Object(None)));
@@ -213,6 +220,8 @@ pub async fn probe_using_gnome_vfs<T: Thread + 'static>(
             return Ok(Some(Value::Object(None)));
         };
         #[expect(unsafe_code)]
+        // SAFETY: `library` is an initialized `libgnomevfs-2` library, `path` is a valid
+        // NUL-terminated CString, and any non-null return value points to a NUL-terminated string.
         unsafe {
             let Ok(probe) = library.get::<GnomeVfsProbe>(b"gnome_vfs_mime_type_from_name\0") else {
                 return Ok(Some(Value::Object(None)));

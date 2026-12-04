@@ -155,7 +155,9 @@ fn finish_mutation<T: ?Sized>(value: &mut T, hook: Option<&Hook<T>>) {
     };
     if !(hook.skip_unroot_fn)(value) {
         // SAFETY: `owner` describes this cell's enclosing managed object.
-        unsafe { (hook.unroot_fn)(value, owner) };
+        unsafe {
+            (hook.unroot_fn)(value, owner);
+        }
     }
     if let Some((gc, hdr)) = header_and_gc {
         gc.mark_owner_card_dirty(hdr);
@@ -508,7 +510,8 @@ unsafe impl<T: Trace> Trace for RwLock<T> {
     }
 
     fn heap_owner(&self) -> Option<sync::Arc<dyn crate::HeapOwner>> {
-        self.try_read().and_then(|guard| guard.heap_owner())
+        let guard = self.try_read()?;
+        guard.heap_owner()
     }
 
     fn trace(&self, collector: &GarbageCollector) {
@@ -557,7 +560,9 @@ unsafe impl<T: Trace> Trace for RwLock<T> {
         });
         let inner = self.get_mut();
         // SAFETY: exclusive `&mut self` during construction/attachment.
-        unsafe { inner.attach(owner) };
+        unsafe {
+            inner.attach(owner);
+        }
     }
 
     unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
@@ -572,7 +577,9 @@ unsafe impl<T: Trace> Trace for RwLock<T> {
         });
         let inner = self.get_mut();
         // SAFETY: exclusive `&mut self` owned by `owner`.
-        unsafe { inner.unroot(owner) };
+        unsafe {
+            inner.unroot(owner);
+        }
     }
 
     fn root(&mut self) {

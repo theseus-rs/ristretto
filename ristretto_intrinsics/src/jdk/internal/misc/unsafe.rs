@@ -2422,7 +2422,7 @@ mod tests {
             let FlatReference::ByteArray(bytes) = &*destination_guard else {
                 panic!("expected byte array");
             };
-            assert_eq!(&[2, 3, 4, 0], &bytes[..]);
+            assert_eq!(&[2, 3, 4, 0], *bytes);
         }
 
         let parameters = Parameters::new(vec![

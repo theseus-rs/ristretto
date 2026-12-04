@@ -84,15 +84,15 @@ async fn measure_frame_publication() -> Result<()> {
                 ));
             }
         };
-        let targets = (0..count * if changing { 2 } else { 1 })
-            .map(|_| {
-                Ok(GcObject::try_from_primitive_slice(
-                    &gc,
-                    TYPE_ID_INT_ARRAY,
-                    &[42],
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let targets = std::iter::repeat_with(|| {
+            Ok(GcObject::try_from_primitive_slice(
+                &gc,
+                TYPE_ID_INT_ARRAY,
+                &[42],
+            )?)
+        })
+        .take(count * if changing { 2 } else { 1 })
+        .collect::<Result<Vec<_>>>()?;
         let weak = targets.iter().map(GcObject::downgrade).collect::<Vec<_>>();
         let first = targets
             .iter()

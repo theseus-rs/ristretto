@@ -30,11 +30,11 @@ impl RequestContinuation<'_> {
     /// Integer dimension cells are copied into owning state before native return.
     pub fn emit(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         stack: &mut OperandStack,
         metadata: (RequestKind, u16),
         dimensions: &[Value],
-        synchronous: impl FnOnce(&mut FunctionBuilder) -> Result<Value>,
+        synchronous: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<Value>,
     ) -> Result<Value> {
         let bits = dimensions
             .iter()
@@ -47,11 +47,11 @@ impl RequestContinuation<'_> {
     /// and stable identities owned by the incoming frame snapshot.
     pub fn emit_bits(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         stack: &mut OperandStack,
         metadata: (RequestKind, u16),
         bits: &[Value],
-        synchronous: impl FnOnce(&mut FunctionBuilder) -> Result<Value>,
+        synchronous: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<Value>,
     ) -> Result<Value> {
         let pointer_type = builder.func.dfg.value_type(self.call.state);
         for (index, bits) in bits.iter().enumerate() {

@@ -7,6 +7,7 @@ use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
 /// Returns an array of indices into the lookup cache URLs that may contain the specified resource.
+///
 /// This is part of the CDS (Class Data Sharing) lookup cache optimization. Since Ristretto does
 /// not implement CDS, this returns null to indicate no cache is available, causing the caller to
 /// fall back to a full classpath search.
@@ -21,9 +22,11 @@ pub fn get_lookup_cache_for_class_loader<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
-/// Returns the lookup cache URLs for the specified class loader. This is part of the CDS (Class
-/// Data Sharing) shared lookup cache. Since Ristretto does not implement CDS, this returns null,
-/// causing `initLookupCache()` to call `disableAllLookupCaches()`.
+/// Returns the lookup cache URLs for the specified class loader.
+///
+/// This is part of the CDS (Class Data Sharing) shared lookup cache. Since Ristretto does not
+/// implement CDS, this returns null, causing `initLookupCache()` to call
+/// `disableAllLookupCaches()`.
 #[intrinsic_method(
     "sun/misc/URLClassPath.getLookupCacheURLs(Ljava/lang/ClassLoader;)[Ljava/net/URL;",
     LessThanOrEqual(JAVA_8)
@@ -35,10 +38,11 @@ pub fn get_lookup_cache_urls<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
-/// Returns whether a class is known to not exist in the class loader's classpath. This is a
-/// negative lookup optimization used with the CDS lookup cache. Since Ristretto does not implement
-/// CDS, this returns false to indicate we do not know whether the class exists, forcing a full
-/// classpath search.
+/// Returns whether a class is known to not exist in the class loader's classpath.
+///
+/// This is a negative lookup optimization used with the CDS lookup cache. Since Ristretto does not
+/// implement CDS, this returns false to indicate we do not know whether the class exists, forcing a
+/// full classpath search.
 #[intrinsic_method(
     "sun/misc/URLClassPath.knownToNotExist0(Ljava/lang/ClassLoader;Ljava/lang/String;)Z",
     LessThanOrEqual(JAVA_8)

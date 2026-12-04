@@ -101,19 +101,15 @@ async fn open_inner(
         {
             open_options.mode(mode.cast_unsigned());
         }
-        #[cfg(not(target_family = "unix"))]
-        let _ = mode;
     } else if create {
         open_options.create(true);
         #[cfg(target_family = "unix")]
         {
             open_options.mode(mode.cast_unsigned());
         }
-        #[cfg(not(target_family = "unix"))]
-        let _ = mode;
-    } else {
-        let _ = mode;
     }
+    #[cfg(not(target_family = "unix"))]
+    let _ = mode;
     if truncate {
         open_options.truncate(true);
     }
@@ -170,6 +166,13 @@ async fn open_inner(
     Ok(fd)
 }
 
+#[cfg_attr(
+    all(target_family = "wasm", not(target_os = "wasi")),
+    expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "shared cross-platform read signature takes &mut [u8] for non-wasm backends"
+    )
+)]
 pub(crate) async fn read(
     file_handles: &HandleManager<i64, FileHandle>,
     fd: i64,
@@ -316,6 +319,7 @@ pub(crate) async fn adopt_raw_fd(
         return Err(std::io::Error::from_raw_os_error(libc::EBADF));
     }
     #[expect(unsafe_code)]
+    // SAFETY: `fd` is non-negative and the caller transfers exclusive ownership to `File`.
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let file = tokio::fs::File::from_std(file);
     let access_mode = flags & libc::O_ACCMODE;
@@ -351,7 +355,10 @@ pub(crate) async fn adopt_raw_handle(
         return Err(std::io::Error::from_raw_os_error(6));
     }
     #[expect(unsafe_code)]
-    let file = unsafe { std::fs::File::from_raw_handle(raw_handle as _) };
+    // SAFETY: `raw_handle` is a non-null, valid owned Win32 file handle whose ownership transfers
+    // to `File`.
+    let file =
+        unsafe { std::fs::File::from_raw_handle(raw_handle as std::os::windows::io::RawHandle) };
     let file = tokio::fs::File::from_std(file);
     #[expect(
         clippy::cast_possible_wrap,
@@ -1091,7 +1098,10 @@ pub(crate) async fn lock_range(
         } else {
             libc::F_SETLK
         };
-        if unsafe { libc::fcntl(raw_fd, command, &raw mut lock) } == 0 {
+        // SAFETY: `lock` is a properly initialized `libc::flock` passed by valid mutable pointer;
+        // an invalid or closed `raw_fd` returns `-1` with `EBADF`.
+        let result = unsafe { libc::fcntl(raw_fd, command, &raw mut lock) };
+        if result == 0 {
             return Ok(0);
         }
         let error = std::io::Error::last_os_error();
@@ -1131,7 +1141,7 @@ pub(crate) async fn lock_range_file(
     blocking: bool,
 ) -> std::io::Result<i32> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     };
@@ -1154,9 +1164,11 @@ pub(crate) async fn lock_range_file(
             },
             hEvent: std::ptr::null_mut(),
         };
+        // SAFETY: `std_file` is a valid open file handle and `overlapped` is an initialized
+        // `OVERLAPPED` structure.
         let result = unsafe {
             LockFileEx(
-                std_file.as_raw_handle() as HANDLE,
+                std_file.as_raw_handle(),
                 flags,
                 0,
                 size as u32,
@@ -1218,7 +1230,10 @@ pub(crate) async fn unlock_range(
         lock.l_start = start;
         lock.l_len = length;
         lock.l_pid = 0;
-        if unsafe { libc::fcntl(raw_fd, libc::F_SETLK, &raw mut lock) } == 0 {
+        // SAFETY: `lock` is a properly initialized `libc::flock` passed by valid mutable pointer;
+        // an invalid or closed `raw_fd` returns `-1` with `EBADF`.
+        let result = unsafe { libc::fcntl(raw_fd, libc::F_SETLK, &raw mut lock) };
+        if result == 0 {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -1247,7 +1262,6 @@ pub(crate) async fn unlock_range_file(
     size: u64,
 ) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
     use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 
@@ -1264,9 +1278,11 @@ pub(crate) async fn unlock_range_file(
             },
             hEvent: std::ptr::null_mut(),
         };
+        // SAFETY: `std_file` is a valid open file handle and `overlapped` is an initialized
+        // `OVERLAPPED` structure.
         let result = unsafe {
             UnlockFileEx(
-                std_file.as_raw_handle() as HANDLE,
+                std_file.as_raw_handle(),
                 0,
                 size as u32,
                 (size >> 32) as u32,
@@ -1385,7 +1401,7 @@ mod tests {
         assert_eq!(&buf, data);
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1419,7 +1435,7 @@ mod tests {
         assert_eq!(&buf, data);
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1484,7 +1500,7 @@ mod tests {
         assert!(meta.len() > 0);
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1547,7 +1563,7 @@ mod tests {
         assert_eq!(meta.len(), 42);
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1573,7 +1589,7 @@ mod tests {
         sync_all(fh, fd).await.expect("sync_all");
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1601,7 +1617,7 @@ mod tests {
         sync_data(fh, fd).await.expect("sync_data");
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1627,7 +1643,7 @@ mod tests {
 
         close(fh, fd).await;
         close(fh, cloned_fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1661,7 +1677,7 @@ mod tests {
         assert_eq!(&buf, b"hello");
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1699,7 +1715,7 @@ mod tests {
         assert_eq!(filled.get(1).map(Vec::as_slice), Some(b"world".as_slice()));
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1835,7 +1851,7 @@ mod tests {
         unlock(fh, fd).await.expect("unlock");
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1857,7 +1873,7 @@ mod tests {
         unlock(fh, fd).await.expect("unlock");
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1891,7 +1907,7 @@ mod tests {
         assert!(result.is_err());
 
         close(fh, fd).await;
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1928,6 +1944,6 @@ mod tests {
         let content = std::fs::read(&path).unwrap();
         assert_eq!(content, b"initial appended");
 
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 }

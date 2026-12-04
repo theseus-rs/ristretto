@@ -517,7 +517,7 @@ fn validate_scans(
         if indices.is_empty()
             || indices.len() > 4
             || indices.iter().any(|&i| i >= components.len())
-            || !indices.windows(2).all(|w| w[0] < w[1])
+            || !indices.is_sorted_by(|a, b| a < b)
             || scan.se > 63
             || scan.ss > scan.se
             || scan.ah > 13

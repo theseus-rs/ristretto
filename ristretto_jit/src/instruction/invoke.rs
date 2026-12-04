@@ -40,7 +40,7 @@ impl CallTarget {
 }
 
 pub(crate) fn call_signature(
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
     target: CallTarget,
 ) -> Result<(Vec<FieldType>, Option<FieldType>)> {
     let index = target.metadata().0;
@@ -85,8 +85,8 @@ pub(crate) fn call_signature(
     reason = "instruction emission context plus the shared outgoing call buffer"
 )]
 pub(crate) fn invoke(
-    pool: &ConstantPool,
-    builder: &mut FunctionBuilder,
+    pool: &ConstantPool<'_>,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context: Value,
@@ -146,7 +146,7 @@ pub(crate) fn invoke(
         .iconst(types::I32, i64::try_from(parameters.len() + receiver)?);
     let index = builder.ins().iconst(types::I32, i64::from(index));
     let bci = emit_bci(builder, throw);
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder
             .ins()
             .call(helper, &[context, bci, index, pointer, count]);
@@ -174,7 +174,7 @@ pub(crate) fn invoke(
 }
 
 fn argument_bits(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: &FieldType,
 ) -> Result<Value> {
@@ -202,7 +202,7 @@ fn argument_bits(
 }
 
 fn push_result(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: &FieldType,
     bits: Value,

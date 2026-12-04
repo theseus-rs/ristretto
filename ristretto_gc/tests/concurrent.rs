@@ -158,14 +158,14 @@ fn test_concurrent_roots_management() -> Result<()> {
     #[derive(Debug)]
     struct RootObject {
         id: usize,
-        child: Option<Gc<RootObject>>,
+        child: Option<Gc<Self>>,
     }
 
     // SAFETY: outgoing fields remain independently rooted and are included in tracing.
     #[expect(unsafe_code, reason = "Trace requires an explicit ownership contract")]
     unsafe impl Trace for RootObject {
         fn trace(&self, collector: &GarbageCollector) {
-            if let Some(ref child) = self.child {
+            if let Some(child) = &self.child {
                 child.trace(collector);
             }
         }
@@ -224,7 +224,7 @@ fn test_concurrent_complex_graph() -> Result<()> {
     #[derive(Debug)]
     struct GraphNode {
         id: usize,
-        connections: Vec<Gc<ristretto_gc::cell::RwLock<GraphNode>>>,
+        connections: Vec<Gc<ristretto_gc::cell::RwLock<Self>>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -234,7 +234,10 @@ fn test_concurrent_complex_graph() -> Result<()> {
             self.connections.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.connections, owner) };
+            // SAFETY: `self.connections` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.connections, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.connections.trace(collector);

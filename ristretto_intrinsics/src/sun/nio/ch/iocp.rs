@@ -399,11 +399,14 @@ fn format_system_message<const BUFFER_LENGTH: usize>(
     ignore_inserts: bool,
     trim_suffix: bool,
 ) -> Option<String> {
-    let mut message = [0_u16; BUFFER_LENGTH];
+    let mut message = [0u16; BUFFER_LENGTH];
     let mut flags = FORMAT_MESSAGE_FROM_SYSTEM;
     if ignore_inserts {
         flags |= FORMAT_MESSAGE_IGNORE_INSERTS;
     }
+    // SAFETY: `message` is a valid mutable UTF-16 buffer of `message.len()` elements;
+    // `FormatMessageW` writes at most `message.len()` wide characters and ignores insert
+    // arguments because both `lpSource` and `Arguments` are null.
     let length = unsafe {
         FormatMessageW(
             flags,
@@ -656,7 +659,7 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await?;
         let result = get_error_message(thread, Parameters::new(vec![Value::Int(2)])).await?;
         let message = result.ok_or_else(|| InternalError("missing result".to_string()))?;
-        assert!(!message.as_string()?.is_empty());
+        assert_ne!(message.as_string()?, "");
         Ok(())
     }
 

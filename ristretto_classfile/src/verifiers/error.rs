@@ -13,7 +13,7 @@ pub type Result<T, E = VerifyError> = core::result::Result<T, E>;
 ///
 /// This enum represents all possible error conditions that may arise during class verification
 /// operations in the Ristretto JVM implementation.
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VerifyError {
     /// Indicates a class format error.
     #[error("ClassFormatError: {0}")]
@@ -120,42 +120,34 @@ impl From<crate::Error> for VerifyError {
     fn from(error: crate::Error) -> Self {
         match error {
             crate::Error::InvalidAnnotationElementTag(tag) => {
-                VerifyError::InvalidAnnotationElementTag(tag)
+                Self::InvalidAnnotationElementTag(tag)
             }
-            crate::Error::InvalidArrayTypeCode(code) => VerifyError::InvalidArrayTypeCode(code),
-            crate::Error::InvalidAttributeLength(len) => VerifyError::InvalidAttributeLength(len),
-            crate::Error::InvalidAttributeNameIndex(idx) => {
-                VerifyError::InvalidAttributeNameIndex(idx)
-            }
-            crate::Error::InvalidBaseTypeCode(code) => VerifyError::InvalidBaseTypeCode(code),
-            crate::Error::InvalidConstantPoolIndex(idx) => {
-                VerifyError::InvalidConstantPoolIndex(idx)
-            }
+            crate::Error::InvalidArrayTypeCode(code) => Self::InvalidArrayTypeCode(code),
+            crate::Error::InvalidAttributeLength(len) => Self::InvalidAttributeLength(len),
+            crate::Error::InvalidAttributeNameIndex(idx) => Self::InvalidAttributeNameIndex(idx),
+            crate::Error::InvalidBaseTypeCode(code) => Self::InvalidBaseTypeCode(code),
+            crate::Error::InvalidConstantPoolIndex(idx) => Self::InvalidConstantPoolIndex(idx),
             crate::Error::InvalidConstantPoolIndexType(idx) => {
-                VerifyError::InvalidConstantPoolIndexType(idx)
+                Self::InvalidConstantPoolIndexType(idx)
             }
-            crate::Error::InvalidConstantTag(tag) => VerifyError::InvalidConstantTag(tag),
-            crate::Error::InvalidFieldTypeCode(code) => VerifyError::InvalidFieldTypeCode(code),
+            crate::Error::InvalidConstantTag(tag) => Self::InvalidConstantTag(tag),
+            crate::Error::InvalidFieldTypeCode(code) => Self::InvalidFieldTypeCode(code),
             crate::Error::InvalidFieldTypeDescriptor(desc) => {
-                VerifyError::InvalidFieldTypeDescriptor(desc)
+                Self::InvalidFieldTypeDescriptor(desc)
             }
-            crate::Error::InvalidInstruction(code) => VerifyError::InvalidInstruction(code),
+            crate::Error::InvalidInstruction(code) => Self::InvalidInstruction(code),
             crate::Error::InvalidInstructionOffset(offset) => {
-                VerifyError::InvalidInstructionOffset(offset)
+                Self::InvalidInstructionOffset(offset)
             }
-            crate::Error::InvalidMethodDescriptor(desc) => {
-                VerifyError::InvalidMethodDescriptor(desc)
-            }
-            crate::Error::InvalidReferenceKind(kind) => VerifyError::InvalidReferenceKind(kind),
-            crate::Error::InvalidStackFrameType(tag) => VerifyError::InvalidStackFrameType(tag),
-            crate::Error::InvalidTargetTypeCode(code) => VerifyError::InvalidTargetTypeCode(code),
-            crate::Error::InvalidVerificationTypeTag(tag) => {
-                VerifyError::InvalidVerificationTypeTag(tag)
-            }
-            crate::Error::InvalidWideInstruction(code) => VerifyError::InvalidWideInstruction(code),
-            crate::Error::TryFromIntError(err) => VerifyError::TryFromIntError(err),
+            crate::Error::InvalidMethodDescriptor(desc) => Self::InvalidMethodDescriptor(desc),
+            crate::Error::InvalidReferenceKind(kind) => Self::InvalidReferenceKind(kind),
+            crate::Error::InvalidStackFrameType(tag) => Self::InvalidStackFrameType(tag),
+            crate::Error::InvalidTargetTypeCode(code) => Self::InvalidTargetTypeCode(code),
+            crate::Error::InvalidVerificationTypeTag(tag) => Self::InvalidVerificationTypeTag(tag),
+            crate::Error::InvalidWideInstruction(code) => Self::InvalidWideInstruction(code),
+            crate::Error::TryFromIntError(err) => Self::TryFromIntError(err),
             crate::Error::VerificationError(error) => error,
-            _ => VerifyError::VerifyError(error.to_string()),
+            _ => Self::VerifyError(error.to_string()),
         }
     }
 }

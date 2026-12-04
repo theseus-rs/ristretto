@@ -580,7 +580,7 @@ mod test {
         let reference = Reference::from(vec![42i8]);
         let object = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push(object.clone())?;
-        stack.push(object.clone())?;
+        stack.push(object)?;
         let result = if_acmpeq(stack)?;
         assert!(result);
         Ok(())
@@ -597,7 +597,7 @@ mod test {
         let result = if_acmpeq(stack)?;
         assert!(!result);
         stack.push(object.clone())?;
-        stack.push(object.clone())?;
+        stack.push(object)?;
         let result = if_acmpeq(stack)?;
         assert!(result);
         Ok(())
@@ -651,7 +651,7 @@ mod test {
         let reference = Reference::from(vec![42i8]);
         let object = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push(object.clone())?;
-        stack.push(object.clone())?;
+        stack.push(object)?;
         let result = if_acmpne(stack)?;
         assert!(!result);
         Ok(())
@@ -664,7 +664,7 @@ mod test {
         let reference = Reference::from(vec![42i8]);
         let object = Value::new_object(thread.vm()?.garbage_collector(), reference);
         stack.push_object(None)?;
-        stack.push(object.clone())?;
+        stack.push(object)?;
         let result = if_acmpne(stack)?;
         assert!(result);
         Ok(())

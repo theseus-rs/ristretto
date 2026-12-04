@@ -1094,224 +1094,224 @@ impl Instruction {
     #[must_use]
     pub fn code(&self) -> u8 {
         match self {
-            Instruction::Nop => 0,                   // 0x00
-            Instruction::Aconst_null => 1,           // 0x01
-            Instruction::Iconst_m1 => 2,             // 0x02
-            Instruction::Iconst_0 => 3,              // 0x03
-            Instruction::Iconst_1 => 4,              // 0x04
-            Instruction::Iconst_2 => 5,              // 0x05
-            Instruction::Iconst_3 => 6,              // 0x06
-            Instruction::Iconst_4 => 7,              // 0x07
-            Instruction::Iconst_5 => 8,              // 0x08
-            Instruction::Lconst_0 => 9,              // 0x09
-            Instruction::Lconst_1 => 10,             // 0x0a
-            Instruction::Fconst_0 => 11,             // 0x0b
-            Instruction::Fconst_1 => 12,             // 0x0c
-            Instruction::Fconst_2 => 13,             // 0x0d
-            Instruction::Dconst_0 => 14,             // 0x0e
-            Instruction::Dconst_1 => 15,             // 0x0f
-            Instruction::Bipush(..) => 16,           // 0x10
-            Instruction::Sipush(..) => 17,           // 0x11
-            Instruction::Ldc(..) => 18,              // 0x12
-            Instruction::Ldc_w(..) => 19,            // 0x13
-            Instruction::Ldc2_w(..) => 20,           // 0x14
-            Instruction::Iload(..) => 21,            // 0x15
-            Instruction::Lload(..) => 22,            // 0x16
-            Instruction::Fload(..) => 23,            // 0x17
-            Instruction::Dload(..) => 24,            // 0x18
-            Instruction::Aload(..) => 25,            // 0x19
-            Instruction::Iload_0 => 26,              // 0x1a
-            Instruction::Iload_1 => 27,              // 0x1b
-            Instruction::Iload_2 => 28,              // 0x1c
-            Instruction::Iload_3 => 29,              // 0x1d
-            Instruction::Lload_0 => 30,              // 0x1e
-            Instruction::Lload_1 => 31,              // 0x1f
-            Instruction::Lload_2 => 32,              // 0x20
-            Instruction::Lload_3 => 33,              // 0x21
-            Instruction::Fload_0 => 34,              // 0x22
-            Instruction::Fload_1 => 35,              // 0x23
-            Instruction::Fload_2 => 36,              // 0x24
-            Instruction::Fload_3 => 37,              // 0x25
-            Instruction::Dload_0 => 38,              // 0x26
-            Instruction::Dload_1 => 39,              // 0x27
-            Instruction::Dload_2 => 40,              // 0x28
-            Instruction::Dload_3 => 41,              // 0x29
-            Instruction::Aload_0 => 42,              // 0x2a
-            Instruction::Aload_1 => 43,              // 0x2b
-            Instruction::Aload_2 => 44,              // 0x2c
-            Instruction::Aload_3 => 45,              // 0x2d
-            Instruction::Iaload => 46,               // 0x2e
-            Instruction::Laload => 47,               // 0x2f
-            Instruction::Faload => 48,               // 0x30
-            Instruction::Daload => 49,               // 0x31
-            Instruction::Aaload => 50,               // 0x32
-            Instruction::Baload => 51,               // 0x33
-            Instruction::Caload => 52,               // 0x34
-            Instruction::Saload => 53,               // 0x35
-            Instruction::Istore(..) => 54,           // 0x36
-            Instruction::Lstore(..) => 55,           // 0x37
-            Instruction::Fstore(..) => 56,           // 0x38
-            Instruction::Dstore(..) => 57,           // 0x39
-            Instruction::Astore(..) => 58,           // 0x3a
-            Instruction::Istore_0 => 59,             // 0x3b
-            Instruction::Istore_1 => 60,             // 0x3c
-            Instruction::Istore_2 => 61,             // 0x3d
-            Instruction::Istore_3 => 62,             // 0x3e
-            Instruction::Lstore_0 => 63,             // 0x3f
-            Instruction::Lstore_1 => 64,             // 0x40
-            Instruction::Lstore_2 => 65,             // 0x41
-            Instruction::Lstore_3 => 66,             // 0x42
-            Instruction::Fstore_0 => 67,             // 0x43
-            Instruction::Fstore_1 => 68,             // 0x44
-            Instruction::Fstore_2 => 69,             // 0x45
-            Instruction::Fstore_3 => 70,             // 0x46
-            Instruction::Dstore_0 => 71,             // 0x47
-            Instruction::Dstore_1 => 72,             // 0x48
-            Instruction::Dstore_2 => 73,             // 0x49
-            Instruction::Dstore_3 => 74,             // 0x4a
-            Instruction::Astore_0 => 75,             // 0x4b
-            Instruction::Astore_1 => 76,             // 0x4c
-            Instruction::Astore_2 => 77,             // 0x4d
-            Instruction::Astore_3 => 78,             // 0x4e
-            Instruction::Iastore => 79,              // 0x4f
-            Instruction::Lastore => 80,              // 0x50
-            Instruction::Fastore => 81,              // 0x51
-            Instruction::Dastore => 82,              // 0x52
-            Instruction::Aastore => 83,              // 0x53
-            Instruction::Bastore => 84,              // 0x54
-            Instruction::Castore => 85,              // 0x55
-            Instruction::Sastore => 86,              // 0x56
-            Instruction::Pop => 87,                  // 0x57
-            Instruction::Pop2 => 88,                 // 0x58
-            Instruction::Dup => 89,                  // 0x59
-            Instruction::Dup_x1 => 90,               // 0x5a
-            Instruction::Dup_x2 => 91,               // 0x5b
-            Instruction::Dup2 => 92,                 // 0x5c
-            Instruction::Dup2_x1 => 93,              // 0x5d
-            Instruction::Dup2_x2 => 94,              // 0x5e
-            Instruction::Swap => 95,                 // 0x5f
-            Instruction::Iadd => 96,                 // 0x60
-            Instruction::Ladd => 97,                 // 0x61
-            Instruction::Fadd => 98,                 // 0x62
-            Instruction::Dadd => 99,                 // 0x63
-            Instruction::Isub => 100,                // 0x64
-            Instruction::Lsub => 101,                // 0x65
-            Instruction::Fsub => 102,                // 0x66
-            Instruction::Dsub => 103,                // 0x67
-            Instruction::Imul => 104,                // 0x68
-            Instruction::Lmul => 105,                // 0x69
-            Instruction::Fmul => 106,                // 0x6a
-            Instruction::Dmul => 107,                // 0x6b
-            Instruction::Idiv => 108,                // 0x6c
-            Instruction::Ldiv => 109,                // 0x6d
-            Instruction::Fdiv => 110,                // 0x6e
-            Instruction::Ddiv => 111,                // 0x6f
-            Instruction::Irem => 112,                // 0x70
-            Instruction::Lrem => 113,                // 0x71
-            Instruction::Frem => 114,                // 0x72
-            Instruction::Drem => 115,                // 0x73
-            Instruction::Ineg => 116,                // 0x74
-            Instruction::Lneg => 117,                // 0x75
-            Instruction::Fneg => 118,                // 0x76
-            Instruction::Dneg => 119,                // 0x77
-            Instruction::Ishl => 120,                // 0x78
-            Instruction::Lshl => 121,                // 0x79
-            Instruction::Ishr => 122,                // 0x7a
-            Instruction::Lshr => 123,                // 0x7b
-            Instruction::Iushr => 124,               // 0x7c
-            Instruction::Lushr => 125,               // 0x7d
-            Instruction::Iand => 126,                // 0x7e
-            Instruction::Land => 127,                // 0x7f
-            Instruction::Ior => 128,                 // 0x80
-            Instruction::Lor => 129,                 // 0x81
-            Instruction::Ixor => 130,                // 0x82
-            Instruction::Lxor => 131,                // 0x83
-            Instruction::Iinc(..) => 132,            // 0x84
-            Instruction::I2l => 133,                 // 0x85
-            Instruction::I2f => 134,                 // 0x86
-            Instruction::I2d => 135,                 // 0x87
-            Instruction::L2i => 136,                 // 0x88
-            Instruction::L2f => 137,                 // 0x89
-            Instruction::L2d => 138,                 // 0x8a
-            Instruction::F2i => 139,                 // 0x8b
-            Instruction::F2l => 140,                 // 0x8c
-            Instruction::F2d => 141,                 // 0x8d
-            Instruction::D2i => 142,                 // 0x8e
-            Instruction::D2l => 143,                 // 0x8f
-            Instruction::D2f => 144,                 // 0x90
-            Instruction::I2b => 145,                 // 0x91
-            Instruction::I2c => 146,                 // 0x92
-            Instruction::I2s => 147,                 // 0x93
-            Instruction::Lcmp => 148,                // 0x94
-            Instruction::Fcmpl => 149,               // 0x95
-            Instruction::Fcmpg => 150,               // 0x96
-            Instruction::Dcmpl => 151,               // 0x97
-            Instruction::Dcmpg => 152,               // 0x98
-            Instruction::Ifeq(..) => 153,            // 0x99
-            Instruction::Ifne(..) => 154,            // 0x9a
-            Instruction::Iflt(..) => 155,            // 0x9b
-            Instruction::Ifge(..) => 156,            // 0x9c
-            Instruction::Ifgt(..) => 157,            // 0x9d
-            Instruction::Ifle(..) => 158,            // 0x9e
-            Instruction::If_icmpeq(..) => 159,       // 0x9f
-            Instruction::If_icmpne(..) => 160,       // 0xa0
-            Instruction::If_icmplt(..) => 161,       // 0xa1
-            Instruction::If_icmpge(..) => 162,       // 0xa2
-            Instruction::If_icmpgt(..) => 163,       // 0xa3
-            Instruction::If_icmple(..) => 164,       // 0xa4
-            Instruction::If_acmpeq(..) => 165,       // 0xa5
-            Instruction::If_acmpne(..) => 166,       // 0xa6
-            Instruction::Goto(..) => 167,            // 0xa7
-            Instruction::Jsr(..) => 168,             // 0xa8
-            Instruction::Ret(..) => 169,             // 0xa9
-            Instruction::Tableswitch { .. } => 170,  // 0xaa
-            Instruction::Lookupswitch { .. } => 171, // 0xab
-            Instruction::Ireturn => 172,             // 0xac
-            Instruction::Lreturn => 173,             // 0xad
-            Instruction::Freturn => 174,             // 0xae
-            Instruction::Dreturn => 175,             // 0xaf
-            Instruction::Areturn => 176,             // 0xb0
-            Instruction::Return => 177,              // 0xb1
-            Instruction::Getstatic(..) => 178,       // 0xb2
-            Instruction::Putstatic(..) => 179,       // 0xb3
-            Instruction::Getfield(..) => 180,        // 0xb4
-            Instruction::Putfield(..) => 181,        // 0xb5
-            Instruction::Invokevirtual(..) => 182,   // 0xb6
-            Instruction::Invokespecial(..) => 183,   // 0xb7
-            Instruction::Invokestatic(..) => 184,    // 0xb8
-            Instruction::Invokeinterface(..) => 185, // 0xb9
-            Instruction::Invokedynamic(..) => 186,   // 0xba
-            Instruction::New(..) => 187,             // 0xbb
-            Instruction::Newarray(..) => 188,        // 0xbc
-            Instruction::Anewarray(..) => 189,       // 0xbd
-            Instruction::Arraylength => 190,         // 0xbe
-            Instruction::Athrow => 191,              // 0xbf
-            Instruction::Checkcast(..) => 192,       // 0xc0
-            Instruction::Instanceof(..) => 193,      // 0xc1
-            Instruction::Monitorenter => 194,        // 0xc2
-            Instruction::Monitorexit => 195,         // 0xc3
-            Instruction::Wide => 196,                // 0xc4
-            Instruction::Multianewarray(..) => 197,  // 0xc5
-            Instruction::Ifnull(..) => 198,          // 0xc6
-            Instruction::Ifnonnull(..) => 199,       // 0xc7
-            Instruction::Goto_w(..) => 200,          // 0xc8
-            Instruction::Jsr_w(..) => 201,           // 0xc9
-            Instruction::Breakpoint => 202,          // 0xca
-            Instruction::Impdep1 => 254,             // 0xfe
-            Instruction::Impdep2 => 255,             // 0xff
+            Self::Nop => 0,                   // 0x00
+            Self::Aconst_null => 1,           // 0x01
+            Self::Iconst_m1 => 2,             // 0x02
+            Self::Iconst_0 => 3,              // 0x03
+            Self::Iconst_1 => 4,              // 0x04
+            Self::Iconst_2 => 5,              // 0x05
+            Self::Iconst_3 => 6,              // 0x06
+            Self::Iconst_4 => 7,              // 0x07
+            Self::Iconst_5 => 8,              // 0x08
+            Self::Lconst_0 => 9,              // 0x09
+            Self::Lconst_1 => 10,             // 0x0a
+            Self::Fconst_0 => 11,             // 0x0b
+            Self::Fconst_1 => 12,             // 0x0c
+            Self::Fconst_2 => 13,             // 0x0d
+            Self::Dconst_0 => 14,             // 0x0e
+            Self::Dconst_1 => 15,             // 0x0f
+            Self::Bipush(..) => 16,           // 0x10
+            Self::Sipush(..) => 17,           // 0x11
+            Self::Ldc(..) => 18,              // 0x12
+            Self::Ldc_w(..) => 19,            // 0x13
+            Self::Ldc2_w(..) => 20,           // 0x14
+            Self::Iload(..) => 21,            // 0x15
+            Self::Lload(..) => 22,            // 0x16
+            Self::Fload(..) => 23,            // 0x17
+            Self::Dload(..) => 24,            // 0x18
+            Self::Aload(..) => 25,            // 0x19
+            Self::Iload_0 => 26,              // 0x1a
+            Self::Iload_1 => 27,              // 0x1b
+            Self::Iload_2 => 28,              // 0x1c
+            Self::Iload_3 => 29,              // 0x1d
+            Self::Lload_0 => 30,              // 0x1e
+            Self::Lload_1 => 31,              // 0x1f
+            Self::Lload_2 => 32,              // 0x20
+            Self::Lload_3 => 33,              // 0x21
+            Self::Fload_0 => 34,              // 0x22
+            Self::Fload_1 => 35,              // 0x23
+            Self::Fload_2 => 36,              // 0x24
+            Self::Fload_3 => 37,              // 0x25
+            Self::Dload_0 => 38,              // 0x26
+            Self::Dload_1 => 39,              // 0x27
+            Self::Dload_2 => 40,              // 0x28
+            Self::Dload_3 => 41,              // 0x29
+            Self::Aload_0 => 42,              // 0x2a
+            Self::Aload_1 => 43,              // 0x2b
+            Self::Aload_2 => 44,              // 0x2c
+            Self::Aload_3 => 45,              // 0x2d
+            Self::Iaload => 46,               // 0x2e
+            Self::Laload => 47,               // 0x2f
+            Self::Faload => 48,               // 0x30
+            Self::Daload => 49,               // 0x31
+            Self::Aaload => 50,               // 0x32
+            Self::Baload => 51,               // 0x33
+            Self::Caload => 52,               // 0x34
+            Self::Saload => 53,               // 0x35
+            Self::Istore(..) => 54,           // 0x36
+            Self::Lstore(..) => 55,           // 0x37
+            Self::Fstore(..) => 56,           // 0x38
+            Self::Dstore(..) => 57,           // 0x39
+            Self::Astore(..) => 58,           // 0x3a
+            Self::Istore_0 => 59,             // 0x3b
+            Self::Istore_1 => 60,             // 0x3c
+            Self::Istore_2 => 61,             // 0x3d
+            Self::Istore_3 => 62,             // 0x3e
+            Self::Lstore_0 => 63,             // 0x3f
+            Self::Lstore_1 => 64,             // 0x40
+            Self::Lstore_2 => 65,             // 0x41
+            Self::Lstore_3 => 66,             // 0x42
+            Self::Fstore_0 => 67,             // 0x43
+            Self::Fstore_1 => 68,             // 0x44
+            Self::Fstore_2 => 69,             // 0x45
+            Self::Fstore_3 => 70,             // 0x46
+            Self::Dstore_0 => 71,             // 0x47
+            Self::Dstore_1 => 72,             // 0x48
+            Self::Dstore_2 => 73,             // 0x49
+            Self::Dstore_3 => 74,             // 0x4a
+            Self::Astore_0 => 75,             // 0x4b
+            Self::Astore_1 => 76,             // 0x4c
+            Self::Astore_2 => 77,             // 0x4d
+            Self::Astore_3 => 78,             // 0x4e
+            Self::Iastore => 79,              // 0x4f
+            Self::Lastore => 80,              // 0x50
+            Self::Fastore => 81,              // 0x51
+            Self::Dastore => 82,              // 0x52
+            Self::Aastore => 83,              // 0x53
+            Self::Bastore => 84,              // 0x54
+            Self::Castore => 85,              // 0x55
+            Self::Sastore => 86,              // 0x56
+            Self::Pop => 87,                  // 0x57
+            Self::Pop2 => 88,                 // 0x58
+            Self::Dup => 89,                  // 0x59
+            Self::Dup_x1 => 90,               // 0x5a
+            Self::Dup_x2 => 91,               // 0x5b
+            Self::Dup2 => 92,                 // 0x5c
+            Self::Dup2_x1 => 93,              // 0x5d
+            Self::Dup2_x2 => 94,              // 0x5e
+            Self::Swap => 95,                 // 0x5f
+            Self::Iadd => 96,                 // 0x60
+            Self::Ladd => 97,                 // 0x61
+            Self::Fadd => 98,                 // 0x62
+            Self::Dadd => 99,                 // 0x63
+            Self::Isub => 100,                // 0x64
+            Self::Lsub => 101,                // 0x65
+            Self::Fsub => 102,                // 0x66
+            Self::Dsub => 103,                // 0x67
+            Self::Imul => 104,                // 0x68
+            Self::Lmul => 105,                // 0x69
+            Self::Fmul => 106,                // 0x6a
+            Self::Dmul => 107,                // 0x6b
+            Self::Idiv => 108,                // 0x6c
+            Self::Ldiv => 109,                // 0x6d
+            Self::Fdiv => 110,                // 0x6e
+            Self::Ddiv => 111,                // 0x6f
+            Self::Irem => 112,                // 0x70
+            Self::Lrem => 113,                // 0x71
+            Self::Frem => 114,                // 0x72
+            Self::Drem => 115,                // 0x73
+            Self::Ineg => 116,                // 0x74
+            Self::Lneg => 117,                // 0x75
+            Self::Fneg => 118,                // 0x76
+            Self::Dneg => 119,                // 0x77
+            Self::Ishl => 120,                // 0x78
+            Self::Lshl => 121,                // 0x79
+            Self::Ishr => 122,                // 0x7a
+            Self::Lshr => 123,                // 0x7b
+            Self::Iushr => 124,               // 0x7c
+            Self::Lushr => 125,               // 0x7d
+            Self::Iand => 126,                // 0x7e
+            Self::Land => 127,                // 0x7f
+            Self::Ior => 128,                 // 0x80
+            Self::Lor => 129,                 // 0x81
+            Self::Ixor => 130,                // 0x82
+            Self::Lxor => 131,                // 0x83
+            Self::Iinc(..) => 132,            // 0x84
+            Self::I2l => 133,                 // 0x85
+            Self::I2f => 134,                 // 0x86
+            Self::I2d => 135,                 // 0x87
+            Self::L2i => 136,                 // 0x88
+            Self::L2f => 137,                 // 0x89
+            Self::L2d => 138,                 // 0x8a
+            Self::F2i => 139,                 // 0x8b
+            Self::F2l => 140,                 // 0x8c
+            Self::F2d => 141,                 // 0x8d
+            Self::D2i => 142,                 // 0x8e
+            Self::D2l => 143,                 // 0x8f
+            Self::D2f => 144,                 // 0x90
+            Self::I2b => 145,                 // 0x91
+            Self::I2c => 146,                 // 0x92
+            Self::I2s => 147,                 // 0x93
+            Self::Lcmp => 148,                // 0x94
+            Self::Fcmpl => 149,               // 0x95
+            Self::Fcmpg => 150,               // 0x96
+            Self::Dcmpl => 151,               // 0x97
+            Self::Dcmpg => 152,               // 0x98
+            Self::Ifeq(..) => 153,            // 0x99
+            Self::Ifne(..) => 154,            // 0x9a
+            Self::Iflt(..) => 155,            // 0x9b
+            Self::Ifge(..) => 156,            // 0x9c
+            Self::Ifgt(..) => 157,            // 0x9d
+            Self::Ifle(..) => 158,            // 0x9e
+            Self::If_icmpeq(..) => 159,       // 0x9f
+            Self::If_icmpne(..) => 160,       // 0xa0
+            Self::If_icmplt(..) => 161,       // 0xa1
+            Self::If_icmpge(..) => 162,       // 0xa2
+            Self::If_icmpgt(..) => 163,       // 0xa3
+            Self::If_icmple(..) => 164,       // 0xa4
+            Self::If_acmpeq(..) => 165,       // 0xa5
+            Self::If_acmpne(..) => 166,       // 0xa6
+            Self::Goto(..) => 167,            // 0xa7
+            Self::Jsr(..) => 168,             // 0xa8
+            Self::Ret(..) => 169,             // 0xa9
+            Self::Tableswitch { .. } => 170,  // 0xaa
+            Self::Lookupswitch { .. } => 171, // 0xab
+            Self::Ireturn => 172,             // 0xac
+            Self::Lreturn => 173,             // 0xad
+            Self::Freturn => 174,             // 0xae
+            Self::Dreturn => 175,             // 0xaf
+            Self::Areturn => 176,             // 0xb0
+            Self::Return => 177,              // 0xb1
+            Self::Getstatic(..) => 178,       // 0xb2
+            Self::Putstatic(..) => 179,       // 0xb3
+            Self::Getfield(..) => 180,        // 0xb4
+            Self::Putfield(..) => 181,        // 0xb5
+            Self::Invokevirtual(..) => 182,   // 0xb6
+            Self::Invokespecial(..) => 183,   // 0xb7
+            Self::Invokestatic(..) => 184,    // 0xb8
+            Self::Invokeinterface(..) => 185, // 0xb9
+            Self::Invokedynamic(..) => 186,   // 0xba
+            Self::New(..) => 187,             // 0xbb
+            Self::Newarray(..) => 188,        // 0xbc
+            Self::Anewarray(..) => 189,       // 0xbd
+            Self::Arraylength => 190,         // 0xbe
+            Self::Athrow => 191,              // 0xbf
+            Self::Checkcast(..) => 192,       // 0xc0
+            Self::Instanceof(..) => 193,      // 0xc1
+            Self::Monitorenter => 194,        // 0xc2
+            Self::Monitorexit => 195,         // 0xc3
+            Self::Wide => 196,                // 0xc4
+            Self::Multianewarray(..) => 197,  // 0xc5
+            Self::Ifnull(..) => 198,          // 0xc6
+            Self::Ifnonnull(..) => 199,       // 0xc7
+            Self::Goto_w(..) => 200,          // 0xc8
+            Self::Jsr_w(..) => 201,           // 0xc9
+            Self::Breakpoint => 202,          // 0xca
+            Self::Impdep1 => 254,             // 0xfe
+            Self::Impdep2 => 255,             // 0xff
             // Wide instructions
-            Instruction::Iload_w(..) => 196,  // 0xc4
-            Instruction::Lload_w(..) => 196,  // 0xc4
-            Instruction::Fload_w(..) => 196,  // 0xc4
-            Instruction::Dload_w(..) => 196,  // 0xc4
-            Instruction::Aload_w(..) => 196,  // 0xc4
-            Instruction::Istore_w(..) => 196, // 0xc4
-            Instruction::Lstore_w(..) => 196, // 0xc4
-            Instruction::Fstore_w(..) => 196, // 0xc4
-            Instruction::Dstore_w(..) => 196, // 0xc4
-            Instruction::Astore_w(..) => 196, // 0xc4
-            Instruction::Iinc_w(..) => 196,   // 0xc4
-            Instruction::Ret_w(..) => 196,    // 0xc4
+            Self::Iload_w(..) => 196,  // 0xc4
+            Self::Lload_w(..) => 196,  // 0xc4
+            Self::Fload_w(..) => 196,  // 0xc4
+            Self::Dload_w(..) => 196,  // 0xc4
+            Self::Aload_w(..) => 196,  // 0xc4
+            Self::Istore_w(..) => 196, // 0xc4
+            Self::Lstore_w(..) => 196, // 0xc4
+            Self::Fstore_w(..) => 196, // 0xc4
+            Self::Dstore_w(..) => 196, // 0xc4
+            Self::Astore_w(..) => 196, // 0xc4
+            Self::Iinc_w(..) => 196,   // 0xc4
+            Self::Ret_w(..) => 196,    // 0xc4
         }
     }
 
@@ -1327,7 +1327,7 @@ impl Instruction {
     /// stack and transfers control, so it has no context-independent delta.
     /// Use [`super::MaxStack`] to analyze control flow and exception handlers.
     pub fn stack_delta(&self, constant_pool: &ConstantPool<'_>) -> Result<i16> {
-        if matches!(self, Instruction::Athrow) {
+        if matches!(self, Self::Athrow) {
             return Err(crate::Error::InvalidStackEffect(self.code()));
         }
         let (consumed, produced) = self.stack_effect(constant_pool)?;
@@ -1344,71 +1344,58 @@ impl Instruction {
     #[expect(clippy::match_same_arms)]
     pub fn max_locals_index(&self) -> Result<Option<u16>> {
         let index = match self {
-            Instruction::Iload(index)
-            | Instruction::Istore(index)
-            | Instruction::Fload(index)
-            | Instruction::Fstore(index)
-            | Instruction::Aload(index)
-            | Instruction::Astore(index)
-            | Instruction::Iinc(index, ..)
-            | Instruction::Ret(index) => Some(u16::from(*index)),
-            Instruction::Lload(index)
-            | Instruction::Lstore(index)
-            | Instruction::Dload(index)
-            | Instruction::Dstore(index) => Some(u16::from(*index) + 1),
-            Instruction::Iload_0
-            | Instruction::Istore_0
-            | Instruction::Fload_0
-            | Instruction::Fstore_0
-            | Instruction::Aload_0
-            | Instruction::Astore_0 => Some(0),
-            Instruction::Dload_0
-            | Instruction::Lload_0
-            | Instruction::Lstore_0
-            | Instruction::Dstore_0 => Some(1),
-            Instruction::Iload_1
-            | Instruction::Istore_1
-            | Instruction::Fload_1
-            | Instruction::Fstore_1
-            | Instruction::Aload_1
-            | Instruction::Astore_1 => Some(1),
-            Instruction::Lload_1
-            | Instruction::Lstore_1
-            | Instruction::Dload_1
-            | Instruction::Dstore_1 => Some(2),
-            Instruction::Iload_2
-            | Instruction::Istore_2
-            | Instruction::Fload_2
-            | Instruction::Fstore_2
-            | Instruction::Aload_2
-            | Instruction::Astore_2 => Some(2),
-            Instruction::Lload_2
-            | Instruction::Lstore_2
-            | Instruction::Dload_2
-            | Instruction::Dstore_2 => Some(3),
-            Instruction::Iload_3
-            | Instruction::Istore_3
-            | Instruction::Fload_3
-            | Instruction::Fstore_3
-            | Instruction::Aload_3
-            | Instruction::Astore_3 => Some(3),
-            Instruction::Lload_3
-            | Instruction::Lstore_3
-            | Instruction::Dload_3
-            | Instruction::Dstore_3 => Some(4),
+            Self::Iload(index)
+            | Self::Istore(index)
+            | Self::Fload(index)
+            | Self::Fstore(index)
+            | Self::Aload(index)
+            | Self::Astore(index)
+            | Self::Iinc(index, ..)
+            | Self::Ret(index) => Some(u16::from(*index)),
+            Self::Lload(index) | Self::Lstore(index) | Self::Dload(index) | Self::Dstore(index) => {
+                Some(u16::from(*index) + 1)
+            }
+            Self::Iload_0
+            | Self::Istore_0
+            | Self::Fload_0
+            | Self::Fstore_0
+            | Self::Aload_0
+            | Self::Astore_0 => Some(0),
+            Self::Dload_0 | Self::Lload_0 | Self::Lstore_0 | Self::Dstore_0 => Some(1),
+            Self::Iload_1
+            | Self::Istore_1
+            | Self::Fload_1
+            | Self::Fstore_1
+            | Self::Aload_1
+            | Self::Astore_1 => Some(1),
+            Self::Lload_1 | Self::Lstore_1 | Self::Dload_1 | Self::Dstore_1 => Some(2),
+            Self::Iload_2
+            | Self::Istore_2
+            | Self::Fload_2
+            | Self::Fstore_2
+            | Self::Aload_2
+            | Self::Astore_2 => Some(2),
+            Self::Lload_2 | Self::Lstore_2 | Self::Dload_2 | Self::Dstore_2 => Some(3),
+            Self::Iload_3
+            | Self::Istore_3
+            | Self::Fload_3
+            | Self::Fstore_3
+            | Self::Aload_3
+            | Self::Astore_3 => Some(3),
+            Self::Lload_3 | Self::Lstore_3 | Self::Dload_3 | Self::Dstore_3 => Some(4),
             // Wide instructions
-            Instruction::Iload_w(index)
-            | Instruction::Istore_w(index)
-            | Instruction::Fload_w(index)
-            | Instruction::Fstore_w(index)
-            | Instruction::Aload_w(index)
-            | Instruction::Astore_w(index)
-            | Instruction::Iinc_w(index, ..)
-            | Instruction::Ret_w(index) => Some(u16::try_from(u32::from(*index) + 1)? - 1),
-            Instruction::Lload_w(index)
-            | Instruction::Lstore_w(index)
-            | Instruction::Dload_w(index)
-            | Instruction::Dstore_w(index) => Some(u16::try_from(u32::from(*index) + 2)? - 1),
+            Self::Iload_w(index)
+            | Self::Istore_w(index)
+            | Self::Fload_w(index)
+            | Self::Fstore_w(index)
+            | Self::Aload_w(index)
+            | Self::Astore_w(index)
+            | Self::Iinc_w(index, ..)
+            | Self::Ret_w(index) => Some(u16::try_from(u32::from(*index) + 1)? - 1),
+            Self::Lload_w(index)
+            | Self::Lstore_w(index)
+            | Self::Dload_w(index)
+            | Self::Dstore_w(index) => Some(u16::try_from(u32::from(*index) + 2)? - 1),
             _ => None,
         };
         Ok(index)
@@ -1420,180 +1407,180 @@ impl Instruction {
     ///
     /// Returns an error if the instruction is invalid.
     #[expect(clippy::too_many_lines)]
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Instruction> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let code = bytes.read_u8()?;
 
         let instruction = match code {
-            0 => Instruction::Nop,
-            1 => Instruction::Aconst_null,
-            2 => Instruction::Iconst_m1,
-            3 => Instruction::Iconst_0,
-            4 => Instruction::Iconst_1,
-            5 => Instruction::Iconst_2,
-            6 => Instruction::Iconst_3,
-            7 => Instruction::Iconst_4,
-            8 => Instruction::Iconst_5,
-            9 => Instruction::Lconst_0,
-            10 => Instruction::Lconst_1,
-            11 => Instruction::Fconst_0,
-            12 => Instruction::Fconst_1,
-            13 => Instruction::Fconst_2,
-            14 => Instruction::Dconst_0,
-            15 => Instruction::Dconst_1,
-            16 => Instruction::Bipush(bytes.read_i8()?),
-            17 => Instruction::Sipush(bytes.read_i16()?),
-            18 => Instruction::Ldc(bytes.read_u8()?),
-            19 => Instruction::Ldc_w(bytes.read_u16()?),
-            20 => Instruction::Ldc2_w(bytes.read_u16()?),
-            21 => Instruction::Iload(bytes.read_u8()?),
-            22 => Instruction::Lload(bytes.read_u8()?),
-            23 => Instruction::Fload(bytes.read_u8()?),
-            24 => Instruction::Dload(bytes.read_u8()?),
-            25 => Instruction::Aload(bytes.read_u8()?),
-            26 => Instruction::Iload_0,
-            27 => Instruction::Iload_1,
-            28 => Instruction::Iload_2,
-            29 => Instruction::Iload_3,
-            30 => Instruction::Lload_0,
-            31 => Instruction::Lload_1,
-            32 => Instruction::Lload_2,
-            33 => Instruction::Lload_3,
-            34 => Instruction::Fload_0,
-            35 => Instruction::Fload_1,
-            36 => Instruction::Fload_2,
-            37 => Instruction::Fload_3,
-            38 => Instruction::Dload_0,
-            39 => Instruction::Dload_1,
-            40 => Instruction::Dload_2,
-            41 => Instruction::Dload_3,
-            42 => Instruction::Aload_0,
-            43 => Instruction::Aload_1,
-            44 => Instruction::Aload_2,
-            45 => Instruction::Aload_3,
-            46 => Instruction::Iaload,
-            47 => Instruction::Laload,
-            48 => Instruction::Faload,
-            49 => Instruction::Daload,
-            50 => Instruction::Aaload,
-            51 => Instruction::Baload,
-            52 => Instruction::Caload,
-            53 => Instruction::Saload,
-            54 => Instruction::Istore(bytes.read_u8()?),
-            55 => Instruction::Lstore(bytes.read_u8()?),
-            56 => Instruction::Fstore(bytes.read_u8()?),
-            57 => Instruction::Dstore(bytes.read_u8()?),
-            58 => Instruction::Astore(bytes.read_u8()?),
-            59 => Instruction::Istore_0,
-            60 => Instruction::Istore_1,
-            61 => Instruction::Istore_2,
-            62 => Instruction::Istore_3,
-            63 => Instruction::Lstore_0,
-            64 => Instruction::Lstore_1,
-            65 => Instruction::Lstore_2,
-            66 => Instruction::Lstore_3,
-            67 => Instruction::Fstore_0,
-            68 => Instruction::Fstore_1,
-            69 => Instruction::Fstore_2,
-            70 => Instruction::Fstore_3,
-            71 => Instruction::Dstore_0,
-            72 => Instruction::Dstore_1,
-            73 => Instruction::Dstore_2,
-            74 => Instruction::Dstore_3,
-            75 => Instruction::Astore_0,
-            76 => Instruction::Astore_1,
-            77 => Instruction::Astore_2,
-            78 => Instruction::Astore_3,
-            79 => Instruction::Iastore,
-            80 => Instruction::Lastore,
-            81 => Instruction::Fastore,
-            82 => Instruction::Dastore,
-            83 => Instruction::Aastore,
-            84 => Instruction::Bastore,
-            85 => Instruction::Castore,
-            86 => Instruction::Sastore,
-            87 => Instruction::Pop,
-            88 => Instruction::Pop2,
-            89 => Instruction::Dup,
-            90 => Instruction::Dup_x1,
-            91 => Instruction::Dup_x2,
-            92 => Instruction::Dup2,
-            93 => Instruction::Dup2_x1,
-            94 => Instruction::Dup2_x2,
-            95 => Instruction::Swap,
-            96 => Instruction::Iadd,
-            97 => Instruction::Ladd,
-            98 => Instruction::Fadd,
-            99 => Instruction::Dadd,
-            100 => Instruction::Isub,
-            101 => Instruction::Lsub,
-            102 => Instruction::Fsub,
-            103 => Instruction::Dsub,
-            104 => Instruction::Imul,
-            105 => Instruction::Lmul,
-            106 => Instruction::Fmul,
-            107 => Instruction::Dmul,
-            108 => Instruction::Idiv,
-            109 => Instruction::Ldiv,
-            110 => Instruction::Fdiv,
-            111 => Instruction::Ddiv,
-            112 => Instruction::Irem,
-            113 => Instruction::Lrem,
-            114 => Instruction::Frem,
-            115 => Instruction::Drem,
-            116 => Instruction::Ineg,
-            117 => Instruction::Lneg,
-            118 => Instruction::Fneg,
-            119 => Instruction::Dneg,
-            120 => Instruction::Ishl,
-            121 => Instruction::Lshl,
-            122 => Instruction::Ishr,
-            123 => Instruction::Lshr,
-            124 => Instruction::Iushr,
-            125 => Instruction::Lushr,
-            126 => Instruction::Iand,
-            127 => Instruction::Land,
-            128 => Instruction::Ior,
-            129 => Instruction::Lor,
-            130 => Instruction::Ixor,
-            131 => Instruction::Lxor,
-            132 => Instruction::Iinc(bytes.read_u8()?, bytes.read_i8()?),
-            133 => Instruction::I2l,
-            134 => Instruction::I2f,
-            135 => Instruction::I2d,
-            136 => Instruction::L2i,
-            137 => Instruction::L2f,
-            138 => Instruction::L2d,
-            139 => Instruction::F2i,
-            140 => Instruction::F2l,
-            141 => Instruction::F2d,
-            142 => Instruction::D2i,
-            143 => Instruction::D2l,
-            144 => Instruction::D2f,
-            145 => Instruction::I2b,
-            146 => Instruction::I2c,
-            147 => Instruction::I2s,
-            148 => Instruction::Lcmp,
-            149 => Instruction::Fcmpl,
-            150 => Instruction::Fcmpg,
-            151 => Instruction::Dcmpl,
-            152 => Instruction::Dcmpg,
-            153 => Instruction::Ifeq(bytes.read_i16()?),
-            154 => Instruction::Ifne(bytes.read_i16()?),
-            155 => Instruction::Iflt(bytes.read_i16()?),
-            156 => Instruction::Ifge(bytes.read_i16()?),
-            157 => Instruction::Ifgt(bytes.read_i16()?),
-            158 => Instruction::Ifle(bytes.read_i16()?),
-            159 => Instruction::If_icmpeq(bytes.read_i16()?),
-            160 => Instruction::If_icmpne(bytes.read_i16()?),
-            161 => Instruction::If_icmplt(bytes.read_i16()?),
-            162 => Instruction::If_icmpge(bytes.read_i16()?),
-            163 => Instruction::If_icmpgt(bytes.read_i16()?),
-            164 => Instruction::If_icmple(bytes.read_i16()?),
-            165 => Instruction::If_acmpeq(bytes.read_i16()?),
-            166 => Instruction::If_acmpne(bytes.read_i16()?),
-            167 => Instruction::Goto(bytes.read_i16()?),
-            168 => Instruction::Jsr(bytes.read_i16()?),
-            169 => Instruction::Ret(bytes.read_u8()?),
+            0 => Self::Nop,
+            1 => Self::Aconst_null,
+            2 => Self::Iconst_m1,
+            3 => Self::Iconst_0,
+            4 => Self::Iconst_1,
+            5 => Self::Iconst_2,
+            6 => Self::Iconst_3,
+            7 => Self::Iconst_4,
+            8 => Self::Iconst_5,
+            9 => Self::Lconst_0,
+            10 => Self::Lconst_1,
+            11 => Self::Fconst_0,
+            12 => Self::Fconst_1,
+            13 => Self::Fconst_2,
+            14 => Self::Dconst_0,
+            15 => Self::Dconst_1,
+            16 => Self::Bipush(bytes.read_i8()?),
+            17 => Self::Sipush(bytes.read_i16()?),
+            18 => Self::Ldc(bytes.read_u8()?),
+            19 => Self::Ldc_w(bytes.read_u16()?),
+            20 => Self::Ldc2_w(bytes.read_u16()?),
+            21 => Self::Iload(bytes.read_u8()?),
+            22 => Self::Lload(bytes.read_u8()?),
+            23 => Self::Fload(bytes.read_u8()?),
+            24 => Self::Dload(bytes.read_u8()?),
+            25 => Self::Aload(bytes.read_u8()?),
+            26 => Self::Iload_0,
+            27 => Self::Iload_1,
+            28 => Self::Iload_2,
+            29 => Self::Iload_3,
+            30 => Self::Lload_0,
+            31 => Self::Lload_1,
+            32 => Self::Lload_2,
+            33 => Self::Lload_3,
+            34 => Self::Fload_0,
+            35 => Self::Fload_1,
+            36 => Self::Fload_2,
+            37 => Self::Fload_3,
+            38 => Self::Dload_0,
+            39 => Self::Dload_1,
+            40 => Self::Dload_2,
+            41 => Self::Dload_3,
+            42 => Self::Aload_0,
+            43 => Self::Aload_1,
+            44 => Self::Aload_2,
+            45 => Self::Aload_3,
+            46 => Self::Iaload,
+            47 => Self::Laload,
+            48 => Self::Faload,
+            49 => Self::Daload,
+            50 => Self::Aaload,
+            51 => Self::Baload,
+            52 => Self::Caload,
+            53 => Self::Saload,
+            54 => Self::Istore(bytes.read_u8()?),
+            55 => Self::Lstore(bytes.read_u8()?),
+            56 => Self::Fstore(bytes.read_u8()?),
+            57 => Self::Dstore(bytes.read_u8()?),
+            58 => Self::Astore(bytes.read_u8()?),
+            59 => Self::Istore_0,
+            60 => Self::Istore_1,
+            61 => Self::Istore_2,
+            62 => Self::Istore_3,
+            63 => Self::Lstore_0,
+            64 => Self::Lstore_1,
+            65 => Self::Lstore_2,
+            66 => Self::Lstore_3,
+            67 => Self::Fstore_0,
+            68 => Self::Fstore_1,
+            69 => Self::Fstore_2,
+            70 => Self::Fstore_3,
+            71 => Self::Dstore_0,
+            72 => Self::Dstore_1,
+            73 => Self::Dstore_2,
+            74 => Self::Dstore_3,
+            75 => Self::Astore_0,
+            76 => Self::Astore_1,
+            77 => Self::Astore_2,
+            78 => Self::Astore_3,
+            79 => Self::Iastore,
+            80 => Self::Lastore,
+            81 => Self::Fastore,
+            82 => Self::Dastore,
+            83 => Self::Aastore,
+            84 => Self::Bastore,
+            85 => Self::Castore,
+            86 => Self::Sastore,
+            87 => Self::Pop,
+            88 => Self::Pop2,
+            89 => Self::Dup,
+            90 => Self::Dup_x1,
+            91 => Self::Dup_x2,
+            92 => Self::Dup2,
+            93 => Self::Dup2_x1,
+            94 => Self::Dup2_x2,
+            95 => Self::Swap,
+            96 => Self::Iadd,
+            97 => Self::Ladd,
+            98 => Self::Fadd,
+            99 => Self::Dadd,
+            100 => Self::Isub,
+            101 => Self::Lsub,
+            102 => Self::Fsub,
+            103 => Self::Dsub,
+            104 => Self::Imul,
+            105 => Self::Lmul,
+            106 => Self::Fmul,
+            107 => Self::Dmul,
+            108 => Self::Idiv,
+            109 => Self::Ldiv,
+            110 => Self::Fdiv,
+            111 => Self::Ddiv,
+            112 => Self::Irem,
+            113 => Self::Lrem,
+            114 => Self::Frem,
+            115 => Self::Drem,
+            116 => Self::Ineg,
+            117 => Self::Lneg,
+            118 => Self::Fneg,
+            119 => Self::Dneg,
+            120 => Self::Ishl,
+            121 => Self::Lshl,
+            122 => Self::Ishr,
+            123 => Self::Lshr,
+            124 => Self::Iushr,
+            125 => Self::Lushr,
+            126 => Self::Iand,
+            127 => Self::Land,
+            128 => Self::Ior,
+            129 => Self::Lor,
+            130 => Self::Ixor,
+            131 => Self::Lxor,
+            132 => Self::Iinc(bytes.read_u8()?, bytes.read_i8()?),
+            133 => Self::I2l,
+            134 => Self::I2f,
+            135 => Self::I2d,
+            136 => Self::L2i,
+            137 => Self::L2f,
+            138 => Self::L2d,
+            139 => Self::F2i,
+            140 => Self::F2l,
+            141 => Self::F2d,
+            142 => Self::D2i,
+            143 => Self::D2l,
+            144 => Self::D2f,
+            145 => Self::I2b,
+            146 => Self::I2c,
+            147 => Self::I2s,
+            148 => Self::Lcmp,
+            149 => Self::Fcmpl,
+            150 => Self::Fcmpg,
+            151 => Self::Dcmpl,
+            152 => Self::Dcmpg,
+            153 => Self::Ifeq(bytes.read_i16()?),
+            154 => Self::Ifne(bytes.read_i16()?),
+            155 => Self::Iflt(bytes.read_i16()?),
+            156 => Self::Ifge(bytes.read_i16()?),
+            157 => Self::Ifgt(bytes.read_i16()?),
+            158 => Self::Ifle(bytes.read_i16()?),
+            159 => Self::If_icmpeq(bytes.read_i16()?),
+            160 => Self::If_icmpne(bytes.read_i16()?),
+            161 => Self::If_icmplt(bytes.read_i16()?),
+            162 => Self::If_icmpge(bytes.read_i16()?),
+            163 => Self::If_icmpgt(bytes.read_i16()?),
+            164 => Self::If_icmple(bytes.read_i16()?),
+            165 => Self::If_acmpeq(bytes.read_i16()?),
+            166 => Self::If_acmpne(bytes.read_i16()?),
+            167 => Self::Goto(bytes.read_i16()?),
+            168 => Self::Jsr(bytes.read_i16()?),
+            169 => Self::Ret(bytes.read_u8()?),
             170 => {
                 let position = u32::try_from(bytes.position())?;
                 let padding = (4 - (position % 4)) % 4;
@@ -1617,7 +1604,7 @@ impl Instruction {
                     high,
                     offsets,
                 };
-                Instruction::Tableswitch(Box::new(table_switch))
+                Self::Tableswitch(Box::new(table_switch))
             }
             171 => {
                 let position = u32::try_from(bytes.position())?;
@@ -1642,21 +1629,21 @@ impl Instruction {
                     pairs.insert(match_, offset);
                 }
                 let lookup_switch = LookupSwitch { default, pairs };
-                Instruction::Lookupswitch(Box::new(lookup_switch))
+                Self::Lookupswitch(Box::new(lookup_switch))
             }
-            172 => Instruction::Ireturn,
-            173 => Instruction::Lreturn,
-            174 => Instruction::Freturn,
-            175 => Instruction::Dreturn,
-            176 => Instruction::Areturn,
-            177 => Instruction::Return,
-            178 => Instruction::Getstatic(bytes.read_u16()?),
-            179 => Instruction::Putstatic(bytes.read_u16()?),
-            180 => Instruction::Getfield(bytes.read_u16()?),
-            181 => Instruction::Putfield(bytes.read_u16()?),
-            182 => Instruction::Invokevirtual(bytes.read_u16()?),
-            183 => Instruction::Invokespecial(bytes.read_u16()?),
-            184 => Instruction::Invokestatic(bytes.read_u16()?),
+            172 => Self::Ireturn,
+            173 => Self::Lreturn,
+            174 => Self::Freturn,
+            175 => Self::Dreturn,
+            176 => Self::Areturn,
+            177 => Self::Return,
+            178 => Self::Getstatic(bytes.read_u16()?),
+            179 => Self::Putstatic(bytes.read_u16()?),
+            180 => Self::Getfield(bytes.read_u16()?),
+            181 => Self::Putfield(bytes.read_u16()?),
+            182 => Self::Invokevirtual(bytes.read_u16()?),
+            183 => Self::Invokespecial(bytes.read_u16()?),
+            184 => Self::Invokestatic(bytes.read_u16()?),
             185 => {
                 let constant_index = bytes.read_u16()?;
                 let count = bytes.read_u8()?;
@@ -1664,7 +1651,7 @@ impl Instruction {
                 if null != 0 {
                     return Err(InvalidInstruction(code));
                 }
-                Instruction::Invokeinterface(constant_index, count)
+                Self::Invokeinterface(constant_index, count)
             }
             186 => {
                 let constant_index = bytes.read_u16()?;
@@ -1672,48 +1659,48 @@ impl Instruction {
                 if null != 0 {
                     return Err(InvalidInstruction(code));
                 }
-                Instruction::Invokedynamic(constant_index)
+                Self::Invokedynamic(constant_index)
             }
-            187 => Instruction::New(bytes.read_u16()?),
+            187 => Self::New(bytes.read_u16()?),
             188 => {
                 let array_type = ArrayType::from_bytes(bytes)?;
-                Instruction::Newarray(array_type)
+                Self::Newarray(array_type)
             }
-            189 => Instruction::Anewarray(bytes.read_u16()?),
-            190 => Instruction::Arraylength,
-            191 => Instruction::Athrow,
-            192 => Instruction::Checkcast(bytes.read_u16()?),
-            193 => Instruction::Instanceof(bytes.read_u16()?),
-            194 => Instruction::Monitorenter,
-            195 => Instruction::Monitorexit,
+            189 => Self::Anewarray(bytes.read_u16()?),
+            190 => Self::Arraylength,
+            191 => Self::Athrow,
+            192 => Self::Checkcast(bytes.read_u16()?),
+            193 => Self::Instanceof(bytes.read_u16()?),
+            194 => Self::Monitorenter,
+            195 => Self::Monitorexit,
             196 => {
                 // Wide instructions
                 // Get the next byte to determine the wide instruction
                 let wide_code = bytes.read_u8()?;
                 match wide_code {
-                    21 => Instruction::Iload_w(bytes.read_u16()?),
-                    22 => Instruction::Lload_w(bytes.read_u16()?),
-                    23 => Instruction::Fload_w(bytes.read_u16()?),
-                    24 => Instruction::Dload_w(bytes.read_u16()?),
-                    25 => Instruction::Aload_w(bytes.read_u16()?),
-                    54 => Instruction::Istore_w(bytes.read_u16()?),
-                    55 => Instruction::Lstore_w(bytes.read_u16()?),
-                    56 => Instruction::Fstore_w(bytes.read_u16()?),
-                    57 => Instruction::Dstore_w(bytes.read_u16()?),
-                    58 => Instruction::Astore_w(bytes.read_u16()?),
-                    132 => Instruction::Iinc_w(bytes.read_u16()?, bytes.read_i16()?),
-                    169 => Instruction::Ret_w(bytes.read_u16()?),
+                    21 => Self::Iload_w(bytes.read_u16()?),
+                    22 => Self::Lload_w(bytes.read_u16()?),
+                    23 => Self::Fload_w(bytes.read_u16()?),
+                    24 => Self::Dload_w(bytes.read_u16()?),
+                    25 => Self::Aload_w(bytes.read_u16()?),
+                    54 => Self::Istore_w(bytes.read_u16()?),
+                    55 => Self::Lstore_w(bytes.read_u16()?),
+                    56 => Self::Fstore_w(bytes.read_u16()?),
+                    57 => Self::Dstore_w(bytes.read_u16()?),
+                    58 => Self::Astore_w(bytes.read_u16()?),
+                    132 => Self::Iinc_w(bytes.read_u16()?, bytes.read_i16()?),
+                    169 => Self::Ret_w(bytes.read_u16()?),
                     _ => return Err(InvalidWideInstruction(wide_code)),
                 }
             }
-            197 => Instruction::Multianewarray(bytes.read_u16()?, bytes.read_u8()?),
-            198 => Instruction::Ifnull(bytes.read_i16()?),
-            199 => Instruction::Ifnonnull(bytes.read_i16()?),
-            200 => Instruction::Goto_w(bytes.read_i32()?),
-            201 => Instruction::Jsr_w(bytes.read_i32()?),
-            202 => Instruction::Breakpoint,
-            254 => Instruction::Impdep1,
-            255 => Instruction::Impdep2,
+            197 => Self::Multianewarray(bytes.read_u16()?, bytes.read_u8()?),
+            198 => Self::Ifnull(bytes.read_i16()?),
+            199 => Self::Ifnonnull(bytes.read_i16()?),
+            200 => Self::Goto_w(bytes.read_i32()?),
+            201 => Self::Jsr_w(bytes.read_i32()?),
+            202 => Self::Breakpoint,
+            254 => Self::Impdep1,
+            255 => Self::Impdep2,
             _ => return Err(InvalidInstruction(code)),
         };
         Ok(instruction)
@@ -1759,43 +1746,43 @@ impl Instruction {
         bytes.write_u8(self.code())?;
 
         match self {
-            Instruction::Bipush(value) => bytes.write_i8(*value)?,
-            Instruction::Sipush(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ldc(value) => bytes.write_u8(*value)?,
-            Instruction::Ldc_w(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Ldc2_w(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Iload(value) => bytes.write_u8(*value)?,
-            Instruction::Lload(value) => bytes.write_u8(*value)?,
-            Instruction::Fload(value) => bytes.write_u8(*value)?,
-            Instruction::Dload(value) => bytes.write_u8(*value)?,
-            Instruction::Aload(value) => bytes.write_u8(*value)?,
-            Instruction::Istore(value) => bytes.write_u8(*value)?,
-            Instruction::Lstore(value) => bytes.write_u8(*value)?,
-            Instruction::Fstore(value) => bytes.write_u8(*value)?,
-            Instruction::Dstore(value) => bytes.write_u8(*value)?,
-            Instruction::Astore(value) => bytes.write_u8(*value)?,
-            Instruction::Iinc(value1, value2) => {
+            Self::Bipush(value) => bytes.write_i8(*value)?,
+            Self::Sipush(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ldc(value) => bytes.write_u8(*value)?,
+            Self::Ldc_w(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Ldc2_w(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Iload(value) => bytes.write_u8(*value)?,
+            Self::Lload(value) => bytes.write_u8(*value)?,
+            Self::Fload(value) => bytes.write_u8(*value)?,
+            Self::Dload(value) => bytes.write_u8(*value)?,
+            Self::Aload(value) => bytes.write_u8(*value)?,
+            Self::Istore(value) => bytes.write_u8(*value)?,
+            Self::Lstore(value) => bytes.write_u8(*value)?,
+            Self::Fstore(value) => bytes.write_u8(*value)?,
+            Self::Dstore(value) => bytes.write_u8(*value)?,
+            Self::Astore(value) => bytes.write_u8(*value)?,
+            Self::Iinc(value1, value2) => {
                 bytes.write_u8(*value1)?;
                 bytes.write_i8(*value2)?;
             }
-            Instruction::Ifeq(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ifne(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Iflt(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ifge(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ifgt(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ifle(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmpeq(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmpne(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmplt(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmpge(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmpgt(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_icmple(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_acmpeq(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::If_acmpne(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Goto(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Jsr(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ret(value) => bytes.write_u8(*value)?,
-            Instruction::Tableswitch(table_switch) => {
+            Self::Ifeq(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ifne(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Iflt(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ifge(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ifgt(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ifle(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmpeq(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmpne(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmplt(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmpge(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmpgt(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_icmple(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_acmpeq(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::If_acmpne(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Goto(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Jsr(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ret(value) => bytes.write_u8(*value)?,
+            Self::Tableswitch(table_switch) => {
                 let position = i32::try_from(bytes.position())?;
                 let padding = (4 - (position % 4)) % 4;
                 for _ in 0..padding {
@@ -1808,7 +1795,7 @@ impl Instruction {
                     bytes.write_i32::<BigEndian>(*offset)?;
                 }
             }
-            Instruction::Lookupswitch(lookup_switch) => {
+            Self::Lookupswitch(lookup_switch) => {
                 let position = i32::try_from(bytes.position())?;
                 let padding = (4 - (position % 4)) % 4;
                 for _ in 0..padding {
@@ -1822,82 +1809,82 @@ impl Instruction {
                     bytes.write_i32::<BigEndian>(*offset)?;
                 }
             }
-            Instruction::Getstatic(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Putstatic(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Getfield(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Putfield(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Invokevirtual(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Invokespecial(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Invokestatic(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Invokeinterface(value1, value2) => {
+            Self::Getstatic(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Putstatic(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Getfield(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Putfield(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Invokevirtual(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Invokespecial(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Invokestatic(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Invokeinterface(value1, value2) => {
                 bytes.write_u16::<BigEndian>(*value1)?;
                 bytes.write_u8(*value2)?;
                 bytes.write_u8(0)?;
             }
-            Instruction::Invokedynamic(value) => {
+            Self::Invokedynamic(value) => {
                 bytes.write_u16::<BigEndian>(*value)?;
                 bytes.write_u16::<BigEndian>(0)?;
             }
-            Instruction::New(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Newarray(array_type) => array_type.to_bytes(bytes)?,
-            Instruction::Anewarray(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Checkcast(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Instanceof(value) => bytes.write_u16::<BigEndian>(*value)?,
-            Instruction::Multianewarray(value1, value2) => {
+            Self::New(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Newarray(array_type) => array_type.to_bytes(bytes)?,
+            Self::Anewarray(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Checkcast(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Instanceof(value) => bytes.write_u16::<BigEndian>(*value)?,
+            Self::Multianewarray(value1, value2) => {
                 bytes.write_u16::<BigEndian>(*value1)?;
                 bytes.write_u8(*value2)?;
             }
-            Instruction::Ifnull(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Ifnonnull(value) => bytes.write_i16::<BigEndian>(*value)?,
-            Instruction::Goto_w(value) => bytes.write_i32::<BigEndian>(*value)?,
-            Instruction::Jsr_w(value) => bytes.write_i32::<BigEndian>(*value)?,
+            Self::Ifnull(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Ifnonnull(value) => bytes.write_i16::<BigEndian>(*value)?,
+            Self::Goto_w(value) => bytes.write_i32::<BigEndian>(*value)?,
+            Self::Jsr_w(value) => bytes.write_i32::<BigEndian>(*value)?,
             // Wide instructions
-            Instruction::Iload_w(value) => {
+            Self::Iload_w(value) => {
                 bytes.write_u8(21)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Lload_w(value) => {
+            Self::Lload_w(value) => {
                 bytes.write_u8(22)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Fload_w(value) => {
+            Self::Fload_w(value) => {
                 bytes.write_u8(23)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Dload_w(value) => {
+            Self::Dload_w(value) => {
                 bytes.write_u8(24)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Aload_w(value) => {
+            Self::Aload_w(value) => {
                 bytes.write_u8(25)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Istore_w(value) => {
+            Self::Istore_w(value) => {
                 bytes.write_u8(54)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Lstore_w(value) => {
+            Self::Lstore_w(value) => {
                 bytes.write_u8(55)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Fstore_w(value) => {
+            Self::Fstore_w(value) => {
                 bytes.write_u8(56)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Dstore_w(value) => {
+            Self::Dstore_w(value) => {
                 bytes.write_u8(57)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Astore_w(value) => {
+            Self::Astore_w(value) => {
                 bytes.write_u8(58)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
-            Instruction::Iinc_w(value1, value2) => {
+            Self::Iinc_w(value1, value2) => {
                 bytes.write_u8(132)?;
                 bytes.write_u16::<BigEndian>(*value1)?;
                 bytes.write_i16::<BigEndian>(*value2)?;
             }
-            Instruction::Ret_w(value) => {
+            Self::Ret_w(value) => {
                 bytes.write_u8(169)?;
                 bytes.write_u16::<BigEndian>(*value)?;
             }
@@ -1913,27 +1900,27 @@ impl Instruction {
     /// Returns an error if the constant pool index is invalid.
     pub fn to_formatted_string(&self, constant_pool: &ConstantPool<'_>) -> Result<String> {
         let value = match self {
-            Instruction::Ldc(index) => {
+            Self::Ldc(index) => {
                 let index = u16::from(*index);
                 let detail = constant_pool.try_get_formatted_string(index)?;
                 format!("{self} // {detail}")
             }
-            Instruction::Ldc_w(index)
-            | Instruction::Ldc2_w(index)
-            | Instruction::Getstatic(index)
-            | Instruction::Putstatic(index)
-            | Instruction::Getfield(index)
-            | Instruction::Putfield(index)
-            | Instruction::Invokevirtual(index)
-            | Instruction::Invokespecial(index)
-            | Instruction::Invokestatic(index)
-            | Instruction::Invokeinterface(index, _)
-            | Instruction::Invokedynamic(index)
-            | Instruction::New(index)
-            | Instruction::Anewarray(index)
-            | Instruction::Multianewarray(index, _)
-            | Instruction::Checkcast(index)
-            | Instruction::Instanceof(index) => {
+            Self::Ldc_w(index)
+            | Self::Ldc2_w(index)
+            | Self::Getstatic(index)
+            | Self::Putstatic(index)
+            | Self::Getfield(index)
+            | Self::Putfield(index)
+            | Self::Invokevirtual(index)
+            | Self::Invokespecial(index)
+            | Self::Invokestatic(index)
+            | Self::Invokeinterface(index, _)
+            | Self::Invokedynamic(index)
+            | Self::New(index)
+            | Self::Anewarray(index)
+            | Self::Multianewarray(index, _)
+            | Self::Checkcast(index)
+            | Self::Instanceof(index) => {
                 let detail = constant_pool.try_get_formatted_string(*index)?;
                 format!("{self} // {detail}")
             }

@@ -89,7 +89,7 @@ async fn test_compiler() -> TestResult {
 }
 
 async fn test_generated_classes(compiler: &Compiler) -> TestResult {
-    let source = r"
+    let source = "
         public class Generated {
             public static class Nested {}
 
@@ -114,7 +114,7 @@ async fn test_mutually_dependent_sources(compiler: &Compiler) -> TestResult {
     let sources = [
         JavaSource::new(
             "example.Main",
-            r"
+            "
                 package example;
                 public class Main {
                     public static int value() { return Helper.answer(); }
@@ -123,7 +123,7 @@ async fn test_mutually_dependent_sources(compiler: &Compiler) -> TestResult {
         ),
         JavaSource::new(
             "example.Helper",
-            r"
+            "
                 package example;
                 public class Helper {
                     public static int answer() { return 42; }

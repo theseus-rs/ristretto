@@ -2,7 +2,7 @@
 use super::*;
 
 fn declaration(
-    pool: &mut ConstantPool,
+    pool: &mut ConstantPool<'_>,
     name: &str,
     descriptor: &str,
 ) -> Result<ristretto_classfile::Method> {
@@ -185,7 +185,10 @@ async fn interface_dispatch_handles_inheritance_and_receiver_cache_overflow() ->
             }
         }
         #[cfg(not(feature = "execution-profile"))]
-        let _ = function;
+        {
+            let _ = function;
+            assert_eq!(functions.len(), if compiled { 6 } else { 0 });
+        }
     }
     Ok(())
 }

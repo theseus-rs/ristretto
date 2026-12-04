@@ -244,14 +244,12 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             let offset = self
                 .code_info
                 .offset_at(index)
-                .ok_or(VerifyError::VerifyError(
-                    "Invalid worklist index".to_string(),
-                ))?;
+                .ok_or_else(|| VerifyError::VerifyError("Invalid worklist index".to_string()))?;
 
             let frame = frames
                 .get(index)
                 .and_then(Clone::clone)
-                .ok_or(VerifyError::VerifyError("Missing frame".to_string()))?;
+                .ok_or_else(|| VerifyError::VerifyError("Missing frame".to_string()))?;
 
             let instruction = self.code.get(index).ok_or_else(|| {
                 VerifyError::VerifyError(format!("Invalid instruction index {index}"))
@@ -271,7 +269,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
                 let successor_index = self
                     .code_info
                     .index_at(successor_offset)
-                    .ok_or(VerifyError::VerifyError("Invalid successor".to_string()))?;
+                    .ok_or_else(|| VerifyError::VerifyError("Invalid successor".to_string()))?;
 
                 let successor_frame = frames.get_mut(successor_index).ok_or_else(|| {
                     VerifyError::VerifyError(format!("Invalid successor index {successor_index}"))
@@ -526,7 +524,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         let next_offset = if index + 1 < self.code_info.instruction_count() {
             self.code_info
                 .offset_at(index + 1)
-                .unwrap_or(self.code_info.code_length())
+                .unwrap_or_else(|| self.code_info.code_length())
         } else {
             self.code_info.code_length()
         };
@@ -535,9 +533,9 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         let handled = self.dispatch_standard_instruction(instruction, &mut next_frame)?
             || self.handle_reference_instruction(offset, instruction, &mut next_frame)?;
 
-        handled.then_some(()).ok_or(VerifyError::VerifyError(
-            "Unhandled instruction".to_string(),
-        ))?;
+        handled
+            .then_some(())
+            .ok_or_else(|| VerifyError::VerifyError("Unhandled instruction".to_string()))?;
 
         // Compute successors
         let (successors, falls_through) =
@@ -1016,7 +1014,7 @@ mod tests {
         bad_name.name_index = 999;
         assert!(TestInferenceVerifier::new(&class_file, &bad_name, &context, &config).is_err());
 
-        let mut bad_descriptor_index = method.clone();
+        let mut bad_descriptor_index = method;
         bad_descriptor_index.descriptor_index = 999;
         assert!(
             TestInferenceVerifier::new(&class_file, &bad_descriptor_index, &context, &config)
@@ -1164,7 +1162,7 @@ mod tests {
         let config = VerifierConfig::default();
         let context = MockContext::PERMISSIVE;
 
-        let mut constructor = method.clone();
+        let mut constructor = method;
         constructor.name_index = init_name;
         let verifier = inference_verifier(&class_file, &constructor, &context, &config);
         let frame = verifier.create_initial_frame().unwrap();

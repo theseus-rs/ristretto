@@ -1089,7 +1089,7 @@ mod project_tests {
 
     #[test]
     fn test_project_with_parent_serde() {
-        let xml = r"
+        let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <parent>

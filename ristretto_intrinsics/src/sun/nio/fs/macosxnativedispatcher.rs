@@ -36,6 +36,9 @@ pub async fn normalizepath<T: Thread + 'static>(
     })?;
 
     #[expect(unsafe_code)]
+    // SAFETY: `string` is checked non-null before use, `chars` is readable for `char_count` UTF-16
+    // code units, `result` has capacity for `cf_length` UTF-16 code units, and `string` is
+    // released on every exit path.
     let normalized = unsafe {
         let string = CFStringCreateMutable(std::ptr::null(), 0);
         if string.is_null() {
@@ -90,7 +93,7 @@ mod tests {
         let char_array = Value::new_object(vm.garbage_collector(), Reference::CharArray(chars));
 
         let mut params = Parameters::default();
-        params.push(char_array.clone());
+        params.push(char_array);
         params.push_int(0); // NFC form
 
         let result = normalizepath(thread, params).await;

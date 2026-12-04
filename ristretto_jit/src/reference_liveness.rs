@@ -99,8 +99,10 @@ impl ReferenceLiveness {
         let definitions = instructions
             .iter()
             .map(|instruction| {
-                local_definitions(instruction)
-                    .map(|local| local.and_then(|local| self.locals.binary_search(&local).ok()))
+                local_definitions(instruction).map(|local| {
+                    let local = local?;
+                    self.locals.binary_search(&local).ok()
+                })
             })
             .collect::<Vec<_>>();
         let mut pending: VecDeque<_> = (0..instructions.len()).rev().collect();

@@ -124,7 +124,7 @@ pub(crate) async fn wait_for_events<T: Thread + 'static>(
         let event_address = address
             .checked_add(i64::try_from(index).unwrap_or(i64::MAX) * i64::from(EVENT_SIZE))
             .ok_or_else(|| InternalError("epoll result address overflow".to_string()))?;
-        let mut bytes = [0_u8; EVENT_SIZE as usize];
+        let mut bytes = [0u8; EVENT_SIZE as usize];
         bytes[..4].copy_from_slice(&event.events.to_ne_bytes());
         bytes[4..12].copy_from_slice(&event.u64.to_ne_bytes());
         if !vm.native_memory().try_write_bytes(event_address, &bytes) {

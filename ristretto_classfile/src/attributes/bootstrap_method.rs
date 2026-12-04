@@ -69,14 +69,14 @@ impl BootstrapMethod {
     /// assert_eq!(bsm.arguments[1], 12);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<BootstrapMethod> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let bootstrap_method_ref = bytes.read_u16()?;
         let arguments_count = bytes.read_u16()? as usize;
         let mut arguments = Vec::with_capacity(arguments_count.min(bytes.remaining() / 2));
         for _ in 0..arguments_count {
             arguments.push(bytes.read_u16()?);
         }
-        let bootstrap_method = BootstrapMethod {
+        let bootstrap_method = Self {
             bootstrap_method_ref,
             arguments,
         };
@@ -138,7 +138,7 @@ impl fmt::Display for BootstrapMethod {
     /// let output = bootstrap_method.to_string();
     /// assert_eq!(output, "bootstrap_method_ref: 3, arguments: [10, 20, 30]");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "bootstrap_method_ref: {}, arguments: {:?}",
@@ -172,8 +172,8 @@ mod test {
         let expected_value = [0, 3, 0, 1, 0, 42];
 
         let mut bytes = Vec::new();
-        bootstrap_method.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        bootstrap_method.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(bootstrap_method, BootstrapMethod::from_bytes(&mut bytes)?);

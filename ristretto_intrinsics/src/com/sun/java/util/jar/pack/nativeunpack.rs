@@ -76,7 +76,7 @@ async fn byte_buffer_bytes<T: Thread + 'static>(
             "Cannot allocate Pack200 input ({remaining} bytes): {error}"
         ))
     })?;
-    byte_array.resize(remaining, 0_i8);
+    byte_array.resize(remaining, 0i8);
     let bytes = Value::try_new_object_async(collector, Reference::from(byte_array)).await?;
     thread
         .try_invoke(
@@ -107,7 +107,7 @@ async fn input_stream_bytes<T: Thread + 'static>(
     let vm = thread.vm()?;
     let collector = vm.garbage_collector();
     let buffer =
-        Value::try_new_object_async(collector, Reference::from(vec![0_i8; 16 * 1024])).await?;
+        Value::try_new_object_async(collector, Reference::from(vec![0i8; 16 * 1024])).await?;
     let mut result = Vec::new();
     loop {
         let count = thread
@@ -230,7 +230,7 @@ fn decode_pack200(java_home: &Path, packed: &[u8]) -> Result<VecDeque<UnpackedEn
     }
 
     let mut entries = VecDeque::with_capacity(archive.len());
-    let mut expanded_bytes = 0_usize;
+    let mut expanded_bytes = 0usize;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|error| {
             JavaError::IoException(format!("Could not read Pack200 entry {index}: {error}"))

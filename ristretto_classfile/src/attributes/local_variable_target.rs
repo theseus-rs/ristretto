@@ -80,12 +80,12 @@ impl LocalVariableTarget {
     /// assert_eq!(lv_target.index, 2);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<LocalVariableTarget> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let start_pc = bytes.read_u16()?;
         let length = bytes.read_u16()?;
         let index = bytes.read_u16()?;
 
-        let local_variable_target = LocalVariableTarget {
+        let local_variable_target = Self {
             start_pc,
             length,
             index,
@@ -146,7 +146,7 @@ impl fmt::Display for LocalVariableTarget {
     ///
     /// assert_eq!(target.to_string(), "start_pc: 15, length: 25, index: 2");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "start_pc: {}, length: {}, index: {}",
@@ -181,8 +181,8 @@ mod test {
         };
         let expected_value = [0, 1, 0, 2, 0, 3];
         let mut bytes = Vec::new();
-        local_variable_target.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        local_variable_target.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(

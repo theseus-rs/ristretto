@@ -60,6 +60,8 @@ extern "C" fn publish(pointer: *const u8, handles: *const i64, count: i32) -> i3
     let handles = if count == 0 {
         &[]
     } else {
+        // SAFETY: when `count > 0`, the generated root-publication helper passes a valid,
+        // aligned pointer to `count` initialized `i64` root cells live for this callback.
         unsafe { std::slice::from_raw_parts(handles, count) }
     };
     let rejected = context.rejected_token.load(Ordering::Relaxed);
@@ -82,7 +84,7 @@ extern "C" fn pending(pointer: *const u8) -> i64 {
     i64::from(context.failed.load(Ordering::Relaxed))
 }
 
-fn compile(class: &ClassFile, name: &str) -> Result<Function> {
+fn compile(class: &ClassFile<'_>, name: &str) -> Result<Function> {
     let method = class
         .methods
         .iter()

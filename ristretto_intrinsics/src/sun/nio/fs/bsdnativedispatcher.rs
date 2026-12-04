@@ -147,6 +147,7 @@ pub async fn clonefile_0<T: Thread + 'static>(
         let c_src = to_cstring(&src_path)?;
         let c_dst = to_cstring(&dst_path)?;
         #[expect(unsafe_code)]
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated CStrings.
         let result = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), flags) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
@@ -261,18 +262,21 @@ pub async fn fsstat_entry<T: Thread + 'static>(
 
             // Extract mount point name, device name, and fs type from statfs
             #[expect(unsafe_code)]
+            // SAFETY: `entry.f_mntonname` from `getmntinfo` is a NUL-terminated C string.
             let mntonname = unsafe {
                 std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr())
                     .to_bytes()
                     .to_vec()
             };
             #[expect(unsafe_code)]
+            // SAFETY: `entry.f_mntfromname` from `getmntinfo` is a NUL-terminated C string.
             let mntfromname = unsafe {
                 std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr())
                     .to_bytes()
                     .to_vec()
             };
             #[expect(unsafe_code)]
+            // SAFETY: `entry.f_fstypename` from `getmntinfo` is a NUL-terminated C string.
             let fstypename = unsafe {
                 std::ffi::CStr::from_ptr(entry.f_fstypename.as_ptr())
                     .to_bytes()
@@ -338,10 +342,9 @@ pub async fn getfsstat<T: Thread + 'static>(
     {
         let result: std::result::Result<Vec<libc::statfs>, i32> = {
             let mut mntbuf: *mut libc::statfs = std::ptr::null_mut();
-            // SAFETY: getmntinfo fills mntbuf with a pointer to a system-managed buffer
             #[expect(unsafe_code)]
-            let count =
-                unsafe { libc::getmntinfo(std::ptr::addr_of_mut!(mntbuf), libc::MNT_NOWAIT) };
+            // SAFETY: `getmntinfo` populates `mntbuf` with a pointer to a system-managed buffer.
+            let count = unsafe { libc::getmntinfo(&raw mut mntbuf, libc::MNT_NOWAIT) };
             if count <= 0 {
                 Err(last_errno())
             } else {
@@ -349,8 +352,10 @@ pub async fn getfsstat<T: Thread + 'static>(
                 match usize::try_from(count) {
                     Ok(count_usize) => {
                         #[expect(unsafe_code)]
+                        // SAFETY: `getmntinfo` succeeded with `count_usize` valid `libc::statfs`
+                        // entries at `mntbuf`.
                         let entries =
-                            unsafe { std::slice::from_raw_parts(mntbuf, count_usize).to_vec() };
+                            unsafe { std::slice::from_raw_parts(mntbuf, count_usize) }.to_vec();
                         Ok(entries)
                     }
                     Err(_) => Err(last_errno()),
@@ -387,13 +392,16 @@ pub async fn getmntonname_0<T: Thread + 'static>(
     {
         let c_path = to_cstring(&path)?;
         #[expect(unsafe_code)]
+        // SAFETY: `libc::statfs` is a plain C struct where an all-zero representation is valid.
         let mut stat_buf: libc::statfs = unsafe { std::mem::zeroed() };
         #[expect(unsafe_code)]
-        let result = unsafe { libc::statfs(c_path.as_ptr(), std::ptr::addr_of_mut!(stat_buf)) };
+        // SAFETY: `c_path` is a valid NUL-terminated CString and `stat_buf` is a writable `libc::statfs`.
+        let result = unsafe { libc::statfs(c_path.as_ptr(), &raw mut stat_buf) };
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
         }
         #[expect(unsafe_code)]
+        // SAFETY: `statfs` succeeded, so `stat_buf.f_mntonname` holds a NUL-terminated C string.
         let mount_name = unsafe {
             std::ffi::CStr::from_ptr(stat_buf.f_mntonname.as_ptr())
                 .to_bytes()
@@ -514,7 +522,7 @@ fn set_attrlist_by_path(
     options: i64,
 ) -> std::result::Result<(), i32> {
     let c_path = CString::new(path).map_err(|_| 22)?; // EINVAL
-    let (mut attr, buf) = build_attrlist_buf(commonattr, modtime, acctime, crtime, options);
+    let (mut attr, mut buf) = build_attrlist_buf(commonattr, modtime, acctime, crtime, options);
 
     if buf.is_empty() {
         return Ok(());
@@ -522,11 +530,13 @@ fn set_attrlist_by_path(
 
     let buf_size = buf.len() * size_of::<libc::timespec>();
     #[expect(unsafe_code)]
+    // SAFETY: `c_path` is a valid CString, `attr` is a valid `AttrList`, and `buf` has `buf_size`
+    // initialized bytes.
     let result = unsafe {
         setattrlist(
             c_path.as_ptr(),
             std::ptr::from_mut(&mut attr).cast::<libc::c_void>(),
-            buf.as_ptr() as *mut libc::c_void,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
             buf_size,
             options.cast_unsigned(),
         )
@@ -546,7 +556,7 @@ fn set_attrlist_by_fd(
     crtime: i64,
     options: i64,
 ) -> std::result::Result<(), i32> {
-    let (mut attr, buf) = build_attrlist_buf(commonattr, modtime, acctime, crtime, options);
+    let (mut attr, mut buf) = build_attrlist_buf(commonattr, modtime, acctime, crtime, options);
 
     if buf.is_empty() {
         return Ok(());
@@ -554,11 +564,13 @@ fn set_attrlist_by_fd(
 
     let buf_size = buf.len() * size_of::<libc::timespec>();
     #[expect(unsafe_code)]
+    // SAFETY: `attr` is a valid `AttrList`, `buf` has `buf_size` initialized bytes, and an invalid
+    // `fd` fails with errno.
     let result = unsafe {
         fsetattrlist(
             fd,
             std::ptr::from_mut(&mut attr).cast::<libc::c_void>(),
-            buf.as_ptr() as *mut libc::c_void,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
             buf_size,
             options.cast_unsigned(),
         )

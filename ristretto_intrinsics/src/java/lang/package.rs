@@ -23,7 +23,7 @@ pub async fn get_system_package_0<T: Thread + 'static>(
     // Walk to the boot class loader
     let mut current = class_loader;
     while let Some(parent) = current.parent().await {
-        current = parent.clone();
+        current = parent;
     }
     let boot_class_loader = current;
 
@@ -66,7 +66,7 @@ pub async fn get_system_packages_0<T: Thread + 'static>(
     // Walk to the boot class loader
     let mut current = class_loader;
     while let Some(parent) = current.parent().await {
-        current = parent.clone();
+        current = parent;
     }
     let boot_class_loader = current;
 
@@ -75,11 +75,10 @@ pub async fn get_system_packages_0<T: Thread + 'static>(
     for class_path_entry in boot_class_loader.class_path().iter() {
         let class_names = class_path_entry.class_names().await?;
         for class_name in class_names {
-            let Some(last_slash_index) = class_name.rfind('/') else {
+            let Some((package_path, _)) = class_name.rsplit_once('/') else {
                 continue;
             };
 
-            let package_path = &class_name[..last_slash_index];
             package_names.insert(package_path.to_string());
         }
     }

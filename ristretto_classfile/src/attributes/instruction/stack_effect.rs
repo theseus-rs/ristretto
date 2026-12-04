@@ -25,244 +25,236 @@ impl Instruction {
     pub(crate) fn stack_effect(&self, constant_pool: &ConstantPool<'_>) -> Result<(u16, u16)> {
         // Exhaustive match: new opcodes must explicitly define their stack effect.
         let effect = match self {
-            Instruction::Nop
-            | Instruction::Iinc(..)
-            | Instruction::Iinc_w(..)
-            | Instruction::Goto(..)
-            | Instruction::Goto_w(..)
-            | Instruction::Ret(..)
-            | Instruction::Ret_w(..)
-            | Instruction::Return => (0, 0),
-            Instruction::Aconst_null
-            | Instruction::Iconst_m1
-            | Instruction::Iconst_0
-            | Instruction::Iconst_1
-            | Instruction::Iconst_2
-            | Instruction::Iconst_3
-            | Instruction::Iconst_4
-            | Instruction::Iconst_5
-            | Instruction::Fconst_0
-            | Instruction::Fconst_1
-            | Instruction::Fconst_2
-            | Instruction::Bipush(..)
-            | Instruction::Sipush(..)
-            | Instruction::Ldc(..)
-            | Instruction::Ldc_w(..)
-            | Instruction::Iload(..)
-            | Instruction::Fload(..)
-            | Instruction::Aload(..)
-            | Instruction::Iload_0
-            | Instruction::Iload_1
-            | Instruction::Iload_2
-            | Instruction::Iload_3
-            | Instruction::Fload_0
-            | Instruction::Fload_1
-            | Instruction::Fload_2
-            | Instruction::Fload_3
-            | Instruction::Aload_0
-            | Instruction::Aload_1
-            | Instruction::Aload_2
-            | Instruction::Aload_3
-            | Instruction::Iload_w(..)
-            | Instruction::Fload_w(..)
-            | Instruction::Aload_w(..)
-            | Instruction::New(..)
-            | Instruction::Jsr(..)
-            | Instruction::Jsr_w(..) => (0, 1),
-            Instruction::Lconst_0
-            | Instruction::Lconst_1
-            | Instruction::Dconst_0
-            | Instruction::Dconst_1
-            | Instruction::Ldc2_w(..)
-            | Instruction::Lload(..)
-            | Instruction::Dload(..)
-            | Instruction::Lload_0
-            | Instruction::Lload_1
-            | Instruction::Lload_2
-            | Instruction::Lload_3
-            | Instruction::Dload_0
-            | Instruction::Dload_1
-            | Instruction::Dload_2
-            | Instruction::Dload_3
-            | Instruction::Lload_w(..)
-            | Instruction::Dload_w(..) => (0, 2),
-            Instruction::Istore(..)
-            | Instruction::Fstore(..)
-            | Instruction::Astore(..)
-            | Instruction::Istore_0
-            | Instruction::Istore_1
-            | Instruction::Istore_2
-            | Instruction::Istore_3
-            | Instruction::Fstore_0
-            | Instruction::Fstore_1
-            | Instruction::Fstore_2
-            | Instruction::Fstore_3
-            | Instruction::Astore_0
-            | Instruction::Astore_1
-            | Instruction::Astore_2
-            | Instruction::Astore_3
-            | Instruction::Istore_w(..)
-            | Instruction::Fstore_w(..)
-            | Instruction::Astore_w(..)
-            | Instruction::Pop
-            | Instruction::Ifeq(..)
-            | Instruction::Ifne(..)
-            | Instruction::Iflt(..)
-            | Instruction::Ifge(..)
-            | Instruction::Ifgt(..)
-            | Instruction::Ifle(..)
-            | Instruction::Ifnull(..)
-            | Instruction::Ifnonnull(..)
-            | Instruction::Tableswitch(..)
-            | Instruction::Lookupswitch(..)
-            | Instruction::Ireturn
-            | Instruction::Freturn
-            | Instruction::Areturn
-            | Instruction::Athrow
-            | Instruction::Monitorenter
-            | Instruction::Monitorexit => (1, 0),
-            Instruction::Lstore(..)
-            | Instruction::Dstore(..)
-            | Instruction::Lstore_0
-            | Instruction::Lstore_1
-            | Instruction::Lstore_2
-            | Instruction::Lstore_3
-            | Instruction::Dstore_0
-            | Instruction::Dstore_1
-            | Instruction::Dstore_2
-            | Instruction::Dstore_3
-            | Instruction::Lstore_w(..)
-            | Instruction::Dstore_w(..)
-            | Instruction::Pop2
-            | Instruction::Lreturn
-            | Instruction::Dreturn
-            | Instruction::If_icmpeq(..)
-            | Instruction::If_icmpne(..)
-            | Instruction::If_icmplt(..)
-            | Instruction::If_icmpge(..)
-            | Instruction::If_icmpgt(..)
-            | Instruction::If_icmple(..)
-            | Instruction::If_acmpeq(..)
-            | Instruction::If_acmpne(..) => (2, 0),
-            Instruction::Iaload
-            | Instruction::Faload
-            | Instruction::Aaload
-            | Instruction::Baload
-            | Instruction::Caload
-            | Instruction::Saload
-            | Instruction::Iadd
-            | Instruction::Fadd
-            | Instruction::Isub
-            | Instruction::Fsub
-            | Instruction::Imul
-            | Instruction::Fmul
-            | Instruction::Idiv
-            | Instruction::Fdiv
-            | Instruction::Irem
-            | Instruction::Frem
-            | Instruction::Ishl
-            | Instruction::Ishr
-            | Instruction::Iushr
-            | Instruction::Iand
-            | Instruction::Ior
-            | Instruction::Ixor
-            | Instruction::Fcmpl
-            | Instruction::Fcmpg
-            | Instruction::L2i
-            | Instruction::L2f
-            | Instruction::D2i
-            | Instruction::D2f => (2, 1),
-            Instruction::Laload
-            | Instruction::Daload
-            | Instruction::Lneg
-            | Instruction::Dneg
-            | Instruction::L2d
-            | Instruction::D2l
-            | Instruction::Swap => (2, 2),
-            Instruction::Iastore
-            | Instruction::Fastore
-            | Instruction::Aastore
-            | Instruction::Bastore
-            | Instruction::Castore
-            | Instruction::Sastore => (3, 0),
-            Instruction::Lastore | Instruction::Dastore => (4, 0),
-            Instruction::Ladd
-            | Instruction::Dadd
-            | Instruction::Lsub
-            | Instruction::Dsub
-            | Instruction::Lmul
-            | Instruction::Dmul
-            | Instruction::Ldiv
-            | Instruction::Ddiv
-            | Instruction::Lrem
-            | Instruction::Drem
-            | Instruction::Land
-            | Instruction::Lor
-            | Instruction::Lxor => (4, 2),
-            Instruction::Lshl | Instruction::Lshr | Instruction::Lushr => (3, 2),
-            Instruction::Lcmp | Instruction::Dcmpl | Instruction::Dcmpg => (4, 1),
-            Instruction::Ineg
-            | Instruction::Fneg
-            | Instruction::I2f
-            | Instruction::F2i
-            | Instruction::I2b
-            | Instruction::I2c
-            | Instruction::I2s
-            | Instruction::Newarray(..)
-            | Instruction::Anewarray(..)
-            | Instruction::Arraylength
-            | Instruction::Checkcast(..)
-            | Instruction::Instanceof(..) => (1, 1),
-            Instruction::I2l
-            | Instruction::I2d
-            | Instruction::F2l
-            | Instruction::F2d
-            | Instruction::Dup => (1, 2),
-            Instruction::Dup_x1 => (2, 3),
-            Instruction::Dup_x2 => (3, 4),
-            Instruction::Dup2 => (2, 4),
-            Instruction::Dup2_x1 => (3, 5),
-            Instruction::Dup2_x2 => (4, 6),
-            Instruction::Getstatic(index)
-            | Instruction::Putstatic(index)
-            | Instruction::Getfield(index)
-            | Instruction::Putfield(index) => {
+            Self::Nop
+            | Self::Iinc(..)
+            | Self::Iinc_w(..)
+            | Self::Goto(..)
+            | Self::Goto_w(..)
+            | Self::Ret(..)
+            | Self::Ret_w(..)
+            | Self::Return => (0, 0),
+            Self::Aconst_null
+            | Self::Iconst_m1
+            | Self::Iconst_0
+            | Self::Iconst_1
+            | Self::Iconst_2
+            | Self::Iconst_3
+            | Self::Iconst_4
+            | Self::Iconst_5
+            | Self::Fconst_0
+            | Self::Fconst_1
+            | Self::Fconst_2
+            | Self::Bipush(..)
+            | Self::Sipush(..)
+            | Self::Ldc(..)
+            | Self::Ldc_w(..)
+            | Self::Iload(..)
+            | Self::Fload(..)
+            | Self::Aload(..)
+            | Self::Iload_0
+            | Self::Iload_1
+            | Self::Iload_2
+            | Self::Iload_3
+            | Self::Fload_0
+            | Self::Fload_1
+            | Self::Fload_2
+            | Self::Fload_3
+            | Self::Aload_0
+            | Self::Aload_1
+            | Self::Aload_2
+            | Self::Aload_3
+            | Self::Iload_w(..)
+            | Self::Fload_w(..)
+            | Self::Aload_w(..)
+            | Self::New(..)
+            | Self::Jsr(..)
+            | Self::Jsr_w(..) => (0, 1),
+            Self::Lconst_0
+            | Self::Lconst_1
+            | Self::Dconst_0
+            | Self::Dconst_1
+            | Self::Ldc2_w(..)
+            | Self::Lload(..)
+            | Self::Dload(..)
+            | Self::Lload_0
+            | Self::Lload_1
+            | Self::Lload_2
+            | Self::Lload_3
+            | Self::Dload_0
+            | Self::Dload_1
+            | Self::Dload_2
+            | Self::Dload_3
+            | Self::Lload_w(..)
+            | Self::Dload_w(..) => (0, 2),
+            Self::Istore(..)
+            | Self::Fstore(..)
+            | Self::Astore(..)
+            | Self::Istore_0
+            | Self::Istore_1
+            | Self::Istore_2
+            | Self::Istore_3
+            | Self::Fstore_0
+            | Self::Fstore_1
+            | Self::Fstore_2
+            | Self::Fstore_3
+            | Self::Astore_0
+            | Self::Astore_1
+            | Self::Astore_2
+            | Self::Astore_3
+            | Self::Istore_w(..)
+            | Self::Fstore_w(..)
+            | Self::Astore_w(..)
+            | Self::Pop
+            | Self::Ifeq(..)
+            | Self::Ifne(..)
+            | Self::Iflt(..)
+            | Self::Ifge(..)
+            | Self::Ifgt(..)
+            | Self::Ifle(..)
+            | Self::Ifnull(..)
+            | Self::Ifnonnull(..)
+            | Self::Tableswitch(..)
+            | Self::Lookupswitch(..)
+            | Self::Ireturn
+            | Self::Freturn
+            | Self::Areturn
+            | Self::Athrow
+            | Self::Monitorenter
+            | Self::Monitorexit => (1, 0),
+            Self::Lstore(..)
+            | Self::Dstore(..)
+            | Self::Lstore_0
+            | Self::Lstore_1
+            | Self::Lstore_2
+            | Self::Lstore_3
+            | Self::Dstore_0
+            | Self::Dstore_1
+            | Self::Dstore_2
+            | Self::Dstore_3
+            | Self::Lstore_w(..)
+            | Self::Dstore_w(..)
+            | Self::Pop2
+            | Self::Lreturn
+            | Self::Dreturn
+            | Self::If_icmpeq(..)
+            | Self::If_icmpne(..)
+            | Self::If_icmplt(..)
+            | Self::If_icmpge(..)
+            | Self::If_icmpgt(..)
+            | Self::If_icmple(..)
+            | Self::If_acmpeq(..)
+            | Self::If_acmpne(..) => (2, 0),
+            Self::Iaload
+            | Self::Faload
+            | Self::Aaload
+            | Self::Baload
+            | Self::Caload
+            | Self::Saload
+            | Self::Iadd
+            | Self::Fadd
+            | Self::Isub
+            | Self::Fsub
+            | Self::Imul
+            | Self::Fmul
+            | Self::Idiv
+            | Self::Fdiv
+            | Self::Irem
+            | Self::Frem
+            | Self::Ishl
+            | Self::Ishr
+            | Self::Iushr
+            | Self::Iand
+            | Self::Ior
+            | Self::Ixor
+            | Self::Fcmpl
+            | Self::Fcmpg
+            | Self::L2i
+            | Self::L2f
+            | Self::D2i
+            | Self::D2f => (2, 1),
+            Self::Laload
+            | Self::Daload
+            | Self::Lneg
+            | Self::Dneg
+            | Self::L2d
+            | Self::D2l
+            | Self::Swap => (2, 2),
+            Self::Iastore
+            | Self::Fastore
+            | Self::Aastore
+            | Self::Bastore
+            | Self::Castore
+            | Self::Sastore => (3, 0),
+            Self::Lastore | Self::Dastore => (4, 0),
+            Self::Ladd
+            | Self::Dadd
+            | Self::Lsub
+            | Self::Dsub
+            | Self::Lmul
+            | Self::Dmul
+            | Self::Ldiv
+            | Self::Ddiv
+            | Self::Lrem
+            | Self::Drem
+            | Self::Land
+            | Self::Lor
+            | Self::Lxor => (4, 2),
+            Self::Lshl | Self::Lshr | Self::Lushr => (3, 2),
+            Self::Lcmp | Self::Dcmpl | Self::Dcmpg => (4, 1),
+            Self::Ineg
+            | Self::Fneg
+            | Self::I2f
+            | Self::F2i
+            | Self::I2b
+            | Self::I2c
+            | Self::I2s
+            | Self::Newarray(..)
+            | Self::Anewarray(..)
+            | Self::Arraylength
+            | Self::Checkcast(..)
+            | Self::Instanceof(..) => (1, 1),
+            Self::I2l | Self::I2d | Self::F2l | Self::F2d | Self::Dup => (1, 2),
+            Self::Dup_x1 => (2, 3),
+            Self::Dup_x2 => (3, 4),
+            Self::Dup2 => (2, 4),
+            Self::Dup2_x1 => (3, 5),
+            Self::Dup2_x2 => (4, 6),
+            Self::Getstatic(index)
+            | Self::Putstatic(index)
+            | Self::Getfield(index)
+            | Self::Putfield(index) => {
                 let (_, name_and_type) = constant_pool.try_get_field_ref(*index)?;
                 let descriptor = descriptor(constant_pool, *name_and_type)?;
                 let slots = u16::from(FieldType::parse_java_str(descriptor)?.slot_count());
                 match self {
-                    Instruction::Getstatic(..) => (0, slots),
-                    Instruction::Putstatic(..) => (slots, 0),
-                    Instruction::Getfield(..) => (1, slots),
+                    Self::Getstatic(..) => (0, slots),
+                    Self::Putstatic(..) => (slots, 0),
+                    Self::Getfield(..) => (1, slots),
                     _ => (1 + slots, 0),
                 }
             }
-            Instruction::Invokevirtual(index)
-            | Instruction::Invokespecial(index)
-            | Instruction::Invokestatic(index)
-            | Instruction::Invokeinterface(index, _)
-            | Instruction::Invokedynamic(index) => {
+            Self::Invokevirtual(index)
+            | Self::Invokespecial(index)
+            | Self::Invokestatic(index)
+            | Self::Invokeinterface(index, _)
+            | Self::Invokedynamic(index) => {
                 let name_and_type = match (self, constant_pool.try_get(*index)?) {
                     (
-                        Instruction::Invokevirtual(_)
-                        | Instruction::Invokespecial(_)
-                        | Instruction::Invokestatic(_),
+                        Self::Invokevirtual(_) | Self::Invokespecial(_) | Self::Invokestatic(_),
                         Constant::MethodRef {
                             name_and_type_index,
                             ..
                         },
                     )
                     | (
-                        Instruction::Invokespecial(_)
-                        | Instruction::Invokestatic(_)
-                        | Instruction::Invokeinterface(..),
+                        Self::Invokespecial(_) | Self::Invokestatic(_) | Self::Invokeinterface(..),
                         Constant::InterfaceMethodRef {
                             name_and_type_index,
                             ..
                         },
                     )
                     | (
-                        Instruction::Invokedynamic(_),
+                        Self::Invokedynamic(_),
                         Constant::InvokeDynamic {
                             name_and_type_index,
                             ..
@@ -270,20 +262,17 @@ impl Instruction {
                     ) => *name_and_type_index,
                     _ => return Err(Error::InvalidConstantPoolIndexType(*index)),
                 };
-                let has_receiver = !matches!(
-                    self,
-                    Instruction::Invokestatic(_) | Instruction::Invokedynamic(_)
-                );
+                let has_receiver = !matches!(self, Self::Invokestatic(_) | Self::Invokedynamic(_));
                 let effect =
                     invoke_effect(descriptor(constant_pool, name_and_type)?, has_receiver)?;
-                if let Instruction::Invokeinterface(_, count) = self
+                if let Self::Invokeinterface(_, count) = self
                     && u16::from(*count) != effect.0
                 {
                     return Err(Error::InvalidInstruction(self.code()));
                 }
                 effect
             }
-            Instruction::Multianewarray(index, dimensions) => {
+            Self::Multianewarray(index, dimensions) => {
                 let descriptor = constant_pool.try_get_class(*index)?;
                 FieldType::parse_java_str(descriptor)?;
                 let rank = descriptor
@@ -296,10 +285,7 @@ impl Instruction {
                 }
                 (u16::from(*dimensions), 1)
             }
-            Instruction::Wide
-            | Instruction::Breakpoint
-            | Instruction::Impdep1
-            | Instruction::Impdep2 => {
+            Self::Wide | Self::Breakpoint | Self::Impdep1 | Self::Impdep2 => {
                 return Err(Error::InvalidInstruction(self.code()));
             }
         };

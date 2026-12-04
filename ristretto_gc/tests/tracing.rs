@@ -37,7 +37,7 @@ fn test_option_trace() {
     #[derive(Debug)]
     struct TestNode {
         value: i32,
-        next: Option<Gc<TestNode>>,
+        next: Option<Gc<Self>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -47,7 +47,10 @@ fn test_option_trace() {
             self.next.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.next, owner) };
+            // SAFETY: `self.next` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.next, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.next.trace(collector);
@@ -92,7 +95,10 @@ fn test_vec_trace() {
             self.items.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.items, owner) };
+            // SAFETY: `self.items` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.items, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.items.trace(collector);
@@ -123,8 +129,8 @@ fn test_custom_trace_implementation() -> Result<()> {
     #[derive(Debug)]
     struct TreeNode {
         value: String,
-        children: Vec<Gc<RwLock<TreeNode>>>,
-        parent: Option<Gc<RwLock<TreeNode>>>,
+        children: Vec<Gc<RwLock<Self>>>,
+        parent: Option<Gc<RwLock<Self>>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -135,8 +141,11 @@ fn test_custom_trace_implementation() -> Result<()> {
             self.parent.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.children, owner) };
-            unsafe { Trace::unroot(&mut self.parent, owner) };
+            // SAFETY: `self.children` and `self.parent` are fields of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.children, owner);
+                Trace::unroot(&mut self.parent, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             // Trace all children
@@ -200,7 +209,7 @@ fn test_complex_nested_trace() -> Result<()> {
     #[derive(Debug)]
     struct GraphNode {
         id: usize,
-        neighbors: Vec<Gc<RwLock<GraphNode>>>,
+        neighbors: Vec<Gc<RwLock<Self>>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -210,7 +219,10 @@ fn test_complex_nested_trace() -> Result<()> {
             self.neighbors.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.neighbors, owner) };
+            // SAFETY: `self.neighbors` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.neighbors, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             for neighbor in &self.neighbors {
@@ -276,10 +288,13 @@ fn test_mixed_types_trace() {
             self.list.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.number, owner) };
-            unsafe { Trace::unroot(&mut self.text, owner) };
-            unsafe { Trace::unroot(&mut self.optional, owner) };
-            unsafe { Trace::unroot(&mut self.list, owner) };
+            // SAFETY: all fields are owned by the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.number, owner);
+                Trace::unroot(&mut self.text, owner);
+                Trace::unroot(&mut self.optional, owner);
+                Trace::unroot(&mut self.list, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.number.trace(collector);
@@ -318,7 +333,7 @@ fn test_deep_nesting_trace() {
     #[derive(Debug)]
     struct Nested {
         level: usize,
-        inner: Option<Gc<Nested>>,
+        inner: Option<Gc<Self>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -328,10 +343,13 @@ fn test_deep_nesting_trace() {
             self.inner.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.inner, owner) };
+            // SAFETY: `self.inner` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.inner, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
-            if let Some(ref inner) = self.inner {
+            if let Some(inner) = &self.inner {
                 inner.trace(collector);
             }
         }
@@ -357,7 +375,7 @@ fn test_deep_nesting_trace() {
     let mut current_node: &Nested = &root;
     for expected_level in 0..10 {
         assert_eq!(current_node.level, expected_level);
-        if let Some(ref inner) = current_node.inner {
+        if let Some(inner) = &current_node.inner {
             current_node = inner;
         } else {
             assert_eq!(expected_level, 9); // Should be the last level
@@ -416,7 +434,7 @@ fn test_circular_reference_trace() -> Result<()> {
     #[derive(Debug)]
     struct CircularNode {
         id: usize,
-        partner: Option<Gc<RwLock<CircularNode>>>,
+        partner: Option<Gc<RwLock<Self>>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -426,10 +444,13 @@ fn test_circular_reference_trace() -> Result<()> {
             self.partner.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.partner, owner) };
+            // SAFETY: `self.partner` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.partner, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
-            if let Some(ref partner) = self.partner {
+            if let Some(partner) = &self.partner {
                 partner.trace(collector);
             }
         }
@@ -475,7 +496,7 @@ fn test_trace_performance() {
     #[derive(Debug)]
     struct PerfNode {
         id: usize,
-        children: Vec<Gc<PerfNode>>,
+        children: Vec<Gc<Self>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -485,7 +506,10 @@ fn test_trace_performance() {
             self.children.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.children, owner) };
+            // SAFETY: `self.children` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.children, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             self.children.trace(collector);
@@ -556,7 +580,7 @@ fn reference_free_buffers_do_not_walk_primitive_elements_but_drop_values_in_batc
     assert_eq!(bytes.trace_step(&gc, 0, 1), TraceProgress::Complete);
     assert_eq!(bytes.clear_step(0, 1), TraceProgress::Complete);
     assert!(bytes.is_empty());
-    let mut words = vec![0_u64; 1024 * 1024];
+    let mut words = vec![0u64; 1024 * 1024];
     assert_eq!(words.trace_step(&gc, 0, 1), TraceProgress::Complete);
     assert_eq!(words.clear_step(0, 1), TraceProgress::Complete);
     assert_eq!(words, [] as [u64; 0]);
@@ -575,7 +599,9 @@ fn reference_free_buffers_do_not_walk_primitive_elements_but_drop_values_in_batc
         }
     }
     let drops = std::sync::Arc::new(AtomicUsize::new(0));
-    let mut values: HeapBuffer<_> = (0..10).map(|_| Dropped(drops.clone())).collect();
+    let mut values: HeapBuffer<_> = std::iter::repeat_with(|| Dropped(drops.clone()))
+        .take(10)
+        .collect();
     assert_eq!(values.trace_step(&gc, 0, 1), TraceProgress::Complete);
     assert_eq!(values.clear_step(0, 2), TraceProgress::Continue(0));
     assert_eq!(drops.load(Ordering::Relaxed), 2);

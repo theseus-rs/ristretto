@@ -44,17 +44,13 @@ pub use ristretto_classloader::module::AccessCheckResult;
 /// Get the package name from a fully-qualified class name.
 #[must_use]
 pub fn package_from_class_name(class_name: &str) -> &str {
-    let class_name = if let Some(pos) = class_name.find(';') {
-        &class_name[..pos]
-    } else {
-        class_name
-    };
+    let class_name = class_name
+        .split_once(';')
+        .map_or(class_name, |(prefix, _)| prefix);
     let class_name = class_name.trim_start_matches('[').trim_start_matches('L');
-    if let Some(pos) = class_name.rfind('/') {
-        &class_name[..pos]
-    } else {
-        ""
-    }
+    class_name
+        .rsplit_once('/')
+        .map_or("", |(package, _)| package)
 }
 
 /// Trait for module system access, used by intrinsic methods.
@@ -237,11 +233,7 @@ mod tests {
         }
 
         fn get_module_for_package(&self, package: &str) -> Option<Value> {
-            if package == "defined/package" {
-                Some(Value::Int(1))
-            } else {
-                None
-            }
+            (package == "defined/package").then(|| Value::Int(1))
         }
 
         fn resolved_configuration(&self) -> &ResolvedConfiguration {

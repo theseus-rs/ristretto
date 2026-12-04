@@ -76,7 +76,7 @@ impl Provides {
     /// assert_eq!(provides.with_index, vec![2]);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Provides> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let index = bytes.read_u16()?;
         let to_index_count = bytes.read_u16()?;
         let mut with_index =
@@ -84,7 +84,7 @@ impl Provides {
         for _ in 0..to_index_count {
             with_index.push(bytes.read_u16()?);
         }
-        let requires = Provides { index, with_index };
+        let requires = Self { index, with_index };
         Ok(requires)
     }
 
@@ -141,7 +141,7 @@ impl fmt::Display for Provides {
     /// let output = provides.to_string();
     /// assert_eq!(output, "Provides[index=1, with_index=[2, 3]]");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "Provides[index={}, with_index={:?}]",
@@ -171,8 +171,8 @@ mod test {
         };
         let expected_value = [0, 1, 0, 1, 0, 2];
         let mut bytes = Vec::new();
-        provides.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        provides.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(provides, Provides::from_bytes(&mut bytes)?);

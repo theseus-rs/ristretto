@@ -13,7 +13,7 @@ use ristretto_classfile::{Constant, ConstantPool, attributes::Instruction};
 /// remain immediate values; unsupported constant kinds still fail compilation.
 pub(crate) fn reference_constant_index(
     instruction: &Instruction,
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
 ) -> Option<u16> {
     let index = match instruction {
         Instruction::Ldc(index) => u16::from(*index),
@@ -34,8 +34,8 @@ pub(crate) fn reference_constant_index(
     reason = "constant metadata and runtime continuation state"
 )]
 pub(crate) fn ldc(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     index: u16,
     helpers: &RuntimeHelpers,
@@ -49,7 +49,7 @@ pub(crate) fn ldc(
     constant_pool.try_get_utf8(*name)?;
     let bci = emit_bci(function_builder, throw_context);
     let constant_index = function_builder.ins().iconst(types::I32, i64::from(index));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(
             helpers.load_constant,
             &[context_pointer, bci, constant_index],
@@ -83,8 +83,8 @@ pub(crate) fn ldc(
 ///
 /// if the constant is not an integer, float, string or class
 fn load_constant(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {
@@ -115,8 +115,8 @@ fn load_constant(
 /// # References
 /// - [JVMS §6.5.ldc2_w](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ldc2_w)
 pub(crate) fn ldc2_w(
-    constant_pool: &ConstantPool,
-    function_builder: &mut FunctionBuilder,
+    constant_pool: &ConstantPool<'_>,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {

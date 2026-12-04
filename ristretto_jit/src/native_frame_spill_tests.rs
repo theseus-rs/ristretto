@@ -76,8 +76,8 @@ fn primitive_local_count_does_not_define_native_frame_size() -> Result<()> {
     assert!(crate::Compiler::can_compile(method));
     let function = crate::Compiler::new()?.compile(&class, method, &[])?;
     assert!(function.native_stack_bytes() >= 16, "{function:?}");
-    for argument in [0_i64, 0x1234_5678_9876_5432, -1] {
-        let expected = (0..1024).fold(0_i64, |sum, index| {
+    for argument in [0i64, 0x1234_5678_9876_5432, -1] {
+        let expected = (0..1024).fold(0i64, |sum, index| {
             sum.wrapping_add(argument ^ (i64::from(index) * 0x1_0000_0001))
         });
         assert_eq!(
@@ -176,7 +176,7 @@ fn excessive_request_state_is_rejected_before_codegen() -> Result<()> {
     let result =
         crate::Compiler::new()?.compile(&class, class.methods.first().expect("spill method"), &[]);
     assert!(
-        matches!(result, Err(Error::UnsupportedMethod(ref message)) if message == "continuation state-transfer limit exceeded"),
+        matches!(&result, Err(Error::UnsupportedMethod(message)) if message == "continuation state-transfer limit exceeded"),
         "{result:?}"
     );
     Ok(())

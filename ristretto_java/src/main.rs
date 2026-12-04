@@ -3,6 +3,11 @@
 // The launcher resolves the VM thread/frame Send and Sync bounds at its call sites.
 #![recursion_limit = "256"]
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI prints version and error diagnostics"
+)]
 #![cfg_attr(
     test,
     expect(
@@ -54,6 +59,10 @@ fn main() -> Result<()> {
     target_arch = "mips64"
 ))]
 #[tokio::main(flavor = "current_thread")]
+#[expect(
+    clippy::exit,
+    reason = "CLI launcher terminates with the JVM exit code"
+)]
 async fn launch() -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
@@ -75,6 +84,10 @@ async fn launch() -> Result<()> {
     not(any(target_arch = "mips", target_arch = "mips64"))
 ))]
 #[tokio::main]
+#[expect(
+    clippy::exit,
+    reason = "CLI launcher terminates with the JVM exit code"
+)]
 async fn launch() -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
@@ -125,7 +138,7 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
 
     debug!("ristretto/{VERSION}/{OS}/{ARCH}");
     let mut configuration_builder = ConfigurationBuilder::new();
-    if let Some(ref class_path) = cli.classpath {
+    if let Some(class_path) = &cli.classpath {
         configuration_builder = configuration_builder.class_path(launcher_class_path(class_path));
     }
 
@@ -135,16 +148,16 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
 
     let source_file = source::file(&cli);
     let source_arguments = source::compiler_arguments(&cli);
-    if let Some(ref source_version) = cli.source {
+    if let Some(source_version) = &cli.source {
         configuration_builder =
             configuration_builder.add_system_property("jdk.internal.javac.source", source_version);
     }
 
-    if let Some(ref main_class) = cli.mainclass
+    if let Some(main_class) = &cli.mainclass
         && source_file.is_none()
     {
         configuration_builder = configuration_builder.main_class(main_class);
-    } else if let Some(ref jar) = cli.jar {
+    } else if let Some(jar) = &cli.jar {
         configuration_builder = configuration_builder.jar(PathBuf::from(jar));
     }
 
@@ -152,7 +165,7 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
     let garbage_collector = GarbageCollector::with_config(gc_config);
     configuration_builder = configuration_builder.garbage_collector(garbage_collector);
 
-    if let Some(ref properties) = cli.properties {
+    if let Some(properties) = &cli.properties {
         for property in properties {
             let mut parts = property.splitn(2, '=');
             let key = parts.next().ok_or(InternalError(
@@ -229,7 +242,7 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
 }
 
 fn process_error(error: Error) -> Result<()> {
-    let Throwable(ref throwable) = error else {
+    let Throwable(throwable) = &error else {
         eprintln!("{error}");
         return Err(error);
     };
@@ -269,7 +282,7 @@ fn process_error(error: Error) -> Result<()> {
 
             let mut source = String::new();
             let file = stack_trace_element.value("fileName")?;
-            if let Value::Object(Some(ref _file_object)) = file {
+            if let Value::Object(Some(_)) = &file {
                 source = file.as_string()?;
             }
             let line = stack_trace_element.value("lineNumber")?.as_i32()?;

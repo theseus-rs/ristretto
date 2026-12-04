@@ -291,7 +291,9 @@ async fn payload<T: Copy + Send>(
 ) -> Result<GcObject> {
     Ok(
         GcObject::try_from_primitive_iter_async(collector, type_id, length, |_| {
-            values.next().ok_or(ristretto_gc::Error::OutOfMemory.into())
+            values
+                .next()
+                .ok_or_else(|| ristretto_gc::Error::OutOfMemory.into())
         })
         .await?,
     )
@@ -433,13 +435,15 @@ mod tests {
     #[tokio::test]
     async fn encoding_counts_across_chunk_boundaries() {
         for offset in 0..4 {
-            let input = "a".repeat(64 * 1024 - offset) + "\u{1f600}\u{e9}\u{100}\0";
+            let mut input = "a".repeat(64 * 1024 - offset);
+            input.push_str("\u{1f600}\u{e9}\u{100}\0");
             let encoding = utf8_encoding(&input).await;
             assert_eq!(encoding.characters, input.chars().count());
             assert_eq!(encoding.units, input.encode_utf16().count());
             assert!(!encoding.latin1);
         }
-        let input = "\u{e9}".repeat(64 * 1024) + "\0";
+        let mut input = "\u{e9}".repeat(64 * 1024);
+        input.push('\0');
         let encoding = utf8_encoding(&input).await;
         assert!(encoding.latin1);
         assert_eq!(encoding.characters, input.chars().count());
@@ -509,7 +513,7 @@ mod tests {
                 let source = Value::Object(Some(GcObject::try_from_primitive_slice(
                     &gc,
                     TYPE_ID_BYTE_ARRAY,
-                    &vec![7_i8; 100 * 1024],
+                    &vec![7i8; 100 * 1024],
                 )?));
                 let factory = StringFactory::new(&version);
                 let result = factory
@@ -535,7 +539,7 @@ mod tests {
         let gc = collector(false, 1024 * 1024);
         let factory = StringFactory::new(&JAVA_17);
         let class = string_class(JAVA_17)?;
-        let source = ristretto_gc::Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(7_i8))?;
+        let source = ristretto_gc::Gc::try_new(&gc, ristretto_gc::cell::RwLock::new(7i8))?;
         let guard = source.read();
         let input = "a".repeat(128 * 1024);
         let mut cx = Context::from_waker(Waker::noop());
@@ -547,7 +551,7 @@ mod tests {
             )))
         ));
         let mut utf16 =
-            std::pin::pin!(factory.create_utf16_async(class, &gc, vec![0_u16; 128 * 1024]));
+            std::pin::pin!(factory.create_utf16_async(class, &gc, vec![0u16; 128 * 1024]));
         assert!(matches!(
             utf16.as_mut().poll(&mut cx),
             Poll::Ready(Err(Error::GcError(

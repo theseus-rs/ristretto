@@ -89,7 +89,7 @@ mod tests {
 
     fn socket_pair<T: Thread + 'static>(thread: Arc<T>) -> Result<(i32, i32)> {
         let vm = thread.vm()?;
-        let pair = Value::new_object(vm.garbage_collector(), Reference::from(vec![0_i32, 0_i32]));
+        let pair = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32, 0i32]));
         let result =
             super::super::kqueueport::socketpair(thread, Parameters::new(vec![pair.clone()]))?;
         assert_eq!(None, result);

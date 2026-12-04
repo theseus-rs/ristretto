@@ -88,7 +88,7 @@ impl Field {
     pub fn from_bytes(
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
-    ) -> Result<Field> {
+    ) -> Result<Self> {
         let access_flags = FieldAccessFlags::from_bits_truncate(bytes.read_u16()?);
         let name_index = bytes.read_u16()?;
         let descriptor_index = bytes.read_u16()?;
@@ -106,7 +106,7 @@ impl Field {
             attributes.push(attribute);
         }
 
-        Ok(Field {
+        Ok(Self {
             access_flags,
             name_index,
             descriptor_index,
@@ -234,7 +234,7 @@ mod test {
             attributes: vec![attribute],
         };
 
-        let expected = indoc! {r"
+        let expected = indoc! {"
             flags: (0x0001) ACC_PUBLIC
             name_index: #1
             descriptor_index: #2

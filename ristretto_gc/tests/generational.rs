@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct Node {
-    edges: Vec<Gc<RwLock<Node>>>,
+    edges: Vec<Gc<RwLock<Self>>>,
     drops: Arc<AtomicUsize>,
 }
 // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -17,11 +17,14 @@ unsafe impl Trace for Node {
     fn root(&mut self) {
         self.edges.root();
     }
-    fn trace(&self, gc: &GarbageCollector) {
-        self.edges.trace(gc);
+    fn trace(&self, collector: &GarbageCollector) {
+        self.edges.trace(collector);
     }
     unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-        unsafe { Trace::unroot(&mut self.edges, owner) };
+        // SAFETY: `self.edges` is a field of the live traced parent described by `owner`.
+        unsafe {
+            Trace::unroot(&mut self.edges, owner);
+        }
     }
 }
 impl Drop for Node {
@@ -89,7 +92,7 @@ fn periodic_full_collection_does_not_need_another_allocation_request() -> Result
 fn dead_before_first_collection_is_reclaimed() -> Result<()> {
     for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
         let gc = collector(concurrent, overlap);
-        drop(Gc::new(&gc, vec![0_u8; 1024 * 1024]));
+        drop(Gc::new(&gc, vec![0u8; 1024 * 1024]));
         assert!(gc.managed_bytes() >= 1024 * 1024);
         gc.collect_full()?;
         assert_eq!(gc.statistics()?.live_objects, 0);
@@ -102,7 +105,7 @@ fn dead_before_first_collection_is_reclaimed() -> Result<()> {
 fn live_bytes_are_not_allocation_debt() -> Result<()> {
     for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
         let gc = collector(concurrent, overlap);
-        let root = Gc::new(&gc, vec![1_u8; 1024 * 1024]).into_rooted();
+        let root = Gc::new(&gc, vec![1u8; 1024 * 1024]).into_rooted();
         let bytes = gc.managed_bytes();
         gc.collect_full()?;
         assert_eq!(gc.managed_bytes(), bytes);
@@ -119,7 +122,7 @@ fn live_bytes_are_not_allocation_debt() -> Result<()> {
 fn stop_preserves_escaped_owning_handles() -> Result<()> {
     for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
         let gc = collector(concurrent, overlap);
-        let root = Gc::new(&gc, 42_u64).into_rooted();
+        let root = Gc::new(&gc, 42u64).into_rooted();
         gc.stop()?;
         assert_eq!(*root, 42);
         drop(gc);
@@ -199,7 +202,7 @@ fn clean_old_objects_are_not_retraced_and_mutations_remember_them() -> Result<()
 fn integer_handles_validate_both_address_and_allocation_type() -> Result<()> {
     for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
         let gc = collector(concurrent, overlap);
-        let original = Gc::new(&gc, 42_u64).into_rooted();
+        let original = Gc::new(&gc, 42u64).into_rooted();
         assert!(Gc::<String>::from_raw_rooted(&gc, original.as_ptr_i64()).is_err());
         assert!(Gc::<u64>::from_raw_rooted(&gc, 1).is_err());
         let copy = Gc::<u64>::from_raw_rooted(&gc, original.as_ptr_i64())?;
@@ -215,7 +218,7 @@ fn object_identities_reject_expired_and_foreign_heap_handles() -> Result<()> {
     for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
         let gc = collector(concurrent, overlap);
         let other_heap = collector(concurrent, overlap);
-        let original = Gc::new(&gc, 42_u64);
+        let original = Gc::new(&gc, 42u64);
         let id = original.as_handle_i64();
         assert!(Gc::<u64>::from_handle_rooted(&other_heap, id).is_err());
         assert!(Gc::<String>::from_handle_rooted(&gc, id).is_err());
@@ -225,7 +228,7 @@ fn object_identities_reject_expired_and_foreign_heap_handles() -> Result<()> {
         assert_eq!(*copy, 42);
         drop(copy);
         gc.collect_full()?;
-        let replacement = Gc::new(&gc, 99_u64);
+        let replacement = Gc::new(&gc, 99u64);
         assert_ne!(replacement.as_handle_i64(), id);
         assert!(Gc::<u64>::from_handle_rooted(&gc, id).is_err());
     }
@@ -256,7 +259,7 @@ fn native_worker_collects_while_mutators_run() -> Result<()> {
         for _ in 0..4 {
             let gc = gc.clone();
             workers.push(std::thread::spawn(move || {
-                for i in 0..2000_u64 {
+                for i in 0..2000u64 {
                     let root = Gc::new(&gc, vec![i; 16]).into_rooted();
                     std::thread::yield_now();
                     assert_eq!(root.first(), Some(&i));
@@ -298,16 +301,16 @@ fn heap_limit_counts_payload_and_failed_allocations_do_not_charge_bytes() -> Res
                 .max_heap_bytes(2048)
                 .build(),
         );
-        let root = Gc::try_new(&gc, vec![0_u8; 1024])?.into_rooted();
+        let root = Gc::try_new(&gc, vec![0u8; 1024])?.into_rooted();
         let before = gc.managed_bytes();
         assert!(matches!(
-            Gc::try_new(&gc, vec![0_u8; 1024]),
+            Gc::try_new(&gc, vec![0u8; 1024]),
             Err(ristretto_gc::Error::OutOfMemory)
         ));
         assert_eq!(gc.managed_bytes(), before);
         drop(root);
         gc.make_room(2048)?;
-        let root = Gc::try_new(&gc, vec![0_u8; 1024])?;
+        let root = Gc::try_new(&gc, vec![0u8; 1024])?;
         assert_eq!(root.len(), 1024);
     }
     Ok(())
@@ -353,9 +356,11 @@ fn concurrent_old_to_young_stores_publish_roots_before_reclamation() -> Result<(
                 .full_collection_interval(8)
                 .build(),
         );
-        let parents: Vec<_> = (0..4)
-            .map(|_| Gc::new(&gc, RwLock::new(Vec::<Gc<Vec<u64>>>::new())).into_rooted())
-            .collect();
+        let parents: Vec<_> = std::iter::repeat_with(|| {
+            Gc::new(&gc, RwLock::new(Vec::<Gc<Vec<u64>>>::new())).into_rooted()
+        })
+        .take(4)
+        .collect();
         gc.collect_full()?;
         gc.collect_full()?;
         gc.start();
@@ -417,12 +422,12 @@ fn old_cadence_retains_precise_full_intervals() -> Result<()> {
 fn reused_small_slot_revokes_the_original_typed_identity() -> Result<()> {
     for counted in [false, true] {
         let gc = collector(counted, false);
-        let anchor = Gc::try_new(&gc, 7_u64)?;
-        let original = Gc::try_new(&gc, 11_u64)?.into_rooted();
+        let anchor = Gc::try_new(&gc, 7u64)?;
+        let original = Gc::try_new(&gc, 11u64)?.into_rooted();
         let handle = original.as_handle_i64();
         drop(original);
         gc.collect_full()?;
-        let replacement = Gc::try_new(&gc, 17_u64)?.into_rooted();
+        let replacement = Gc::try_new(&gc, 17u64)?.into_rooted();
         assert_ne!(replacement.as_handle_i64(), handle);
         assert!(Gc::<u64>::from_handle_rooted(&gc, handle).is_err());
         assert!(Gc::<i64>::from_handle_rooted(&gc, replacement.as_handle_i64()).is_err());
@@ -527,7 +532,7 @@ fn young_parent_promoted_before_younger_child_preserves_child() -> Result<()> {
     // Allocate enough inline Immix padding to ensure `child` lands in a fresh young block (age 0).
     let mut padding = Vec::new();
     for _ in 0..64 {
-        padding.push(Gc::new(&gc, BlockPadding([0_u64; 256])).into_rooted());
+        padding.push(Gc::new(&gc, BlockPadding([0u64; 256])).into_rooted());
     }
     let child = Gc::new(
         &gc,

@@ -12,7 +12,7 @@ pub struct ModuleLayer {
     /// The configuration for this layer.
     configuration: Arc<ResolvedConfiguration>,
     /// Parent layers (if any).
-    parents: Vec<Arc<ModuleLayer>>,
+    parents: Vec<Arc<Self>>,
     /// Name of this layer (for diagnostics).
     name: String,
 }
@@ -23,7 +23,7 @@ impl ModuleLayer {
     pub fn new(
         name: String,
         configuration: ResolvedConfiguration,
-        parents: Vec<Arc<ModuleLayer>>,
+        parents: Vec<Arc<Self>>,
     ) -> Self {
         Self {
             configuration: Arc::new(configuration),
@@ -52,7 +52,7 @@ impl ModuleLayer {
 
     /// Returns the parent layers.
     #[must_use]
-    pub fn parents(&self) -> &[Arc<ModuleLayer>] {
+    pub fn parents(&self) -> &[Arc<Self>] {
         &self.parents
     }
 

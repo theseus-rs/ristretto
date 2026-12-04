@@ -37,9 +37,8 @@ fn wait_windows_socket(
     let event = unsafe { WSACreateEvent() };
     if event == WSA_INVALID_EVENT {
         // SAFETY: WSAGetLastError has no pointer arguments.
-        return Err(std::io::Error::from_raw_os_error(unsafe {
-            WSAGetLastError()
-        }));
+        let code = unsafe { WSAGetLastError() };
+        return Err(std::io::Error::from_raw_os_error(code));
     }
 
     let network_events = if write {
@@ -50,10 +49,12 @@ fn wait_windows_socket(
     // SAFETY: raw_socket is live for this worker call and event is valid.
     let registration = unsafe { WSAEventSelect(raw_socket, event, network_events.cast_signed()) };
     if registration == SOCKET_ERROR {
-        // SAFETY: WSAGetLastError has no pointer arguments, and event is valid but
-        // was not successfully registered.
+        // SAFETY: WSAGetLastError has no pointer arguments.
         let code = unsafe { WSAGetLastError() };
-        unsafe { WSACloseEvent(event) };
+        // SAFETY: `event` is a valid event handle created by `WSACreateEvent`.
+        unsafe {
+            WSACloseEvent(event);
+        }
         return Err(std::io::Error::from_raw_os_error(code));
     }
 
@@ -68,16 +69,14 @@ fn wait_windows_socket(
             0,
         )
     };
-    let wait_error = if wait_result == WSA_WAIT_FAILED {
+    let wait_error = (wait_result == WSA_WAIT_FAILED).then(|| {
         // SAFETY: WSAGetLastError has no pointer arguments.
-        Some(unsafe { WSAGetLastError() })
-    } else {
-        None
-    };
+        unsafe { WSAGetLastError() }
+    });
 
     // WSAEventSelect switches the socket to non-blocking mode. Remove the
     // registration and restore blocking mode before the caller performs I/O.
-    let mut non_blocking = 0_u32;
+    let mut non_blocking = 0u32;
     // SAFETY: raw_socket and event are valid for cleanup; non_blocking is a
     // writable u32 consumed synchronously by ioctlsocket.
     unsafe {
@@ -460,7 +459,7 @@ pub async fn read_0<T: Thread + 'static>(
                     let n = i32::try_from(n).unwrap_or(i32::MAX);
                     return Ok(Some(Value::Int(n)));
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if is_nonblocking {
                         return Ok(Some(Value::Int(-2))); // IOS_UNAVAILABLE
                     }
@@ -555,7 +554,7 @@ pub async fn readv_0<T: Thread + 'static>(
         .await
         .is_some_and(|guard| guard.non_blocking);
     let iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
-    let total_len = iov_entries.iter().try_fold(0_usize, |total, (_, length)| {
+    let total_len = iov_entries.iter().try_fold(0usize, |total, (_, length)| {
         total
             .checked_add(*length)
             .ok_or_else(|| InternalError("iovec total length overflow".to_string()))
@@ -599,7 +598,7 @@ pub async fn readv_0<T: Thread + 'static>(
                     }
                     return Ok(Some(Value::Long(n as i64)));
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if is_nonblocking {
                         return Ok(Some(Value::Long(-2))); // IOS_UNAVAILABLE
                     }
@@ -735,7 +734,7 @@ pub async fn write_0<T: Thread + 'static>(
                     let n = i32::try_from(n).map_err(|e| InternalError(e.to_string()))?;
                     return Ok(Some(Value::Int(n)));
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if is_nonblocking {
                         return Ok(Some(Value::Int(-2))); // IOS_UNAVAILABLE
                     }
@@ -823,7 +822,7 @@ pub async fn writev_0<T: Thread + 'static>(
         .await
         .is_some_and(|guard| guard.non_blocking);
     let iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
-    let total_len = iov_entries.iter().try_fold(0_usize, |total, (_, length)| {
+    let total_len = iov_entries.iter().try_fold(0usize, |total, (_, length)| {
         total
             .checked_add(*length)
             .ok_or_else(|| InternalError("iovec total length overflow".to_string()))
@@ -849,7 +848,7 @@ pub async fn writev_0<T: Thread + 'static>(
             match stream.try_write(&data) {
                 #[expect(clippy::cast_possible_wrap)]
                 Ok(n) => return Ok(Some(Value::Long(n as i64))),
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if is_nonblocking {
                         return Ok(Some(Value::Long(-2))); // IOS_UNAVAILABLE
                     }

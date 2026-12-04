@@ -255,8 +255,8 @@ pub(crate) fn std_socket_address(
 pub(crate) fn inet_address_from_socket(address: SocketAddr) -> InetAddressValue {
     match address {
         SocketAddr::V4(address) => InetAddressValue::V4(*address.ip()),
-        SocketAddr::V6(address) => address.ip().to_ipv4_mapped().map_or(
-            InetAddressValue::V6(*address.ip(), address.scope_id()),
+        SocketAddr::V6(address) => address.ip().to_ipv4_mapped().map_or_else(
+            || InetAddressValue::V6(*address.ip(), address.scope_id()),
             InetAddressValue::V4,
         ),
     }
@@ -396,6 +396,8 @@ fn reverse_lookup_blocking(address: IpAddr) -> Result<String> {
     #[cfg(all(unix, not(any(target_os = "illumos", target_os = "solaris"))))]
     let name_required = libc::NI_NAMEREQD;
     #[cfg(unix)]
+    // SAFETY: `socket_address` is a valid `SockAddr` with matching length and `host` is a mutable
+    // buffer of `host_length` bytes; service buffer is null with length 0.
     let result = unsafe {
         libc::getnameinfo(
             socket_address.as_ptr().cast(),
@@ -408,6 +410,8 @@ fn reverse_lookup_blocking(address: IpAddr) -> Result<String> {
         )
     };
     #[cfg(windows)]
+    // SAFETY: `socket_address` is a valid `SockAddr` with matching length and `host` is a mutable
+    // buffer of `host.len()` bytes; service buffer is null with length 0.
     let result = unsafe {
         use windows_sys::Win32::Networking::WinSock::{NI_NAMEREQD, getnameinfo};
         getnameinfo(
@@ -423,6 +427,7 @@ fn reverse_lookup_blocking(address: IpAddr) -> Result<String> {
     if result != 0 {
         return Err(JavaError::UnknownHostException(address.to_string()).into());
     }
+    // SAFETY: `getnameinfo` succeeded (returned 0), so `host` holds a NUL-terminated C string.
     let host = unsafe { CStr::from_ptr(host.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -625,14 +630,18 @@ pub(crate) fn socket_from_type(
     #[cfg(unix)]
     {
         use std::os::fd::FromRawFd;
-        std::mem::ManuallyDrop::new(unsafe { socket2::Socket::from_raw_fd(socket_type.raw_fd()) })
+        // SAFETY: `socket_type` holds an open file descriptor owned by the VM socket handle, and
+        // `ManuallyDrop` prevents closing the descriptor when this view is dropped.
+        let socket = unsafe { socket2::Socket::from_raw_fd(socket_type.raw_fd()) };
+        std::mem::ManuallyDrop::new(socket)
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::FromRawSocket;
-        std::mem::ManuallyDrop::new(unsafe {
-            socket2::Socket::from_raw_socket(socket_type.raw_socket())
-        })
+        // SAFETY: `socket_type` holds an open socket owned by the VM socket handle, and
+        // `ManuallyDrop` prevents closing the socket when this view is dropped.
+        let socket = unsafe { socket2::Socket::from_raw_socket(socket_type.raw_socket()) };
+        std::mem::ManuallyDrop::new(socket)
     }
 }
 

@@ -84,7 +84,7 @@ impl Record {
     pub fn from_bytes(
         constant_pool: &ConstantPool<'_>,
         bytes: &mut ByteReader<'_>,
-    ) -> Result<Record> {
+    ) -> Result<Self> {
         let name_index = bytes.read_u16()?;
         let descriptor_index = bytes.read_u16()?;
         let attributes_count = bytes.read_u16()? as usize;
@@ -97,7 +97,7 @@ impl Record {
             )?;
             attributes.push(attribute);
         }
-        let record = Record {
+        let record = Self {
             name_index,
             descriptor_index,
             attributes,
@@ -176,7 +176,7 @@ impl fmt::Display for Record {
     /// assert_eq!(output, "Record[name_index=5, descriptor_index=10, attributes=[]]");
     /// # }
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "Record[name_index={}, descriptor_index={}, attributes={:?}]",
@@ -221,8 +221,8 @@ mod test {
         };
         let expected_value = [0, 1, 0, 2, 0, 1, 0, 1, 0, 0, 0, 2, 0, 42];
         let mut bytes = Vec::new();
-        record.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        record.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(record, Record::from_bytes(&constant_pool, &mut bytes)?);

@@ -22,6 +22,14 @@
 //! `ristretto_resolver` expects callers on WASM to register a custom transport.
 
 #![cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        reason = "CLI example outputs dependency trees and diagnostics"
+    )
+)]
+#![cfg_attr(
     all(test, not(target_family = "wasm")),
     expect(
         clippy::panic_in_result_fn,

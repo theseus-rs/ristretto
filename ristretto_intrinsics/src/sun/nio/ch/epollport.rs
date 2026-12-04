@@ -25,7 +25,7 @@ pub async fn drain1<T: Thread + 'static>(
     let fd = parameters.pop_int()?;
     let vm = thread.vm()?;
     let fd = super::posix::raw_descriptor(&*vm, fd).await;
-    let mut byte = [0_u8; 1];
+    let mut byte = [0u8; 1];
     let _ = super::posix::read_descriptor(fd, &mut byte)?;
     Ok(None)
 }
@@ -59,7 +59,7 @@ pub fn socketpair<T: Thread + 'static>(
             "EPollPort.socketpair: array too small".to_string(),
         ));
     }
-    let mut descriptors = [0_i32; 2];
+    let mut descriptors = [0i32; 2];
     #[expect(unsafe_code)]
     // SAFETY: descriptors points to two writable ints as required by socketpair.
     let result = unsafe {

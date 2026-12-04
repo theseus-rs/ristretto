@@ -25,7 +25,7 @@
 //! ## Examples
 //!
 //! Java byte code for `Integer.max(II)I`:
-//! ```rust
+//! ```text
 //! use ristretto_classfile::attributes::Instruction;
 //!
 //! let instructions = vec![

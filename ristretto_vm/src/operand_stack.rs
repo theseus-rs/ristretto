@@ -42,7 +42,7 @@ pub struct OperandStack {
 impl OperandStack {
     /// Create a new operand stack with a maximum size.
     pub fn with_max_size(max_size: usize) -> Self {
-        OperandStack {
+        Self {
             stack: Vec::with_capacity(max_size),
             max_size,
             gc: None,
@@ -448,7 +448,7 @@ impl OperandStack {
 
     /// Peek at the top value on the operand stack.
     #[inline]
-    pub fn peek(&mut self) -> Result<Value> {
+    pub fn peek(&self) -> Result<Value> {
         let len = self.stack.len();
         let Some(&value) = self.stack.last() else {
             return Err(OperandStackUnderflow);
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn test_peek_underflow() {
-        let mut stack = OperandStack::with_max_size(1);
+        let stack = OperandStack::with_max_size(1);
         let result = stack.peek();
         assert!(matches!(result, Err(OperandStackUnderflow)));
     }

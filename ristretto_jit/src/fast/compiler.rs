@@ -220,7 +220,7 @@ struct FastHelpers {
 }
 
 impl FastHelpers {
-    fn declare(module: &mut JITModule, builder: &mut FunctionBuilder) -> Result<Self> {
+    fn declare(module: &mut JITModule, builder: &mut FunctionBuilder<'_>) -> Result<Self> {
         let ptr = module.target_config().pointer_type();
         let mut decl = |name: &str, params: &[Type], returns: &[Type]| -> Result<FuncRef> {
             let mut sig = module.make_signature();
@@ -382,7 +382,7 @@ enum KnownIntrinsic {
 }
 
 fn classify_intrinsic(
-    pool: &ConstantPool,
+    pool: &ConstantPool<'_>,
     target: CallTarget,
     object_init_noop: bool,
 ) -> Option<KnownIntrinsic> {
@@ -443,7 +443,7 @@ struct ShadowState {
 impl ShadowState {
     fn spill(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         stack_refs: &[Value],
         extra_refs: &[Value],
@@ -452,7 +452,7 @@ impl ShadowState {
         let (Some(frame_slot), Some(roots_slot)) = (self.frame_slot, self.roots_slot) else {
             return Ok(());
         };
-        let mut idx = 0_usize;
+        let mut idx = 0usize;
         for &val in &self.inherited_roots {
             if idx >= self.capacity {
                 break;
@@ -574,8 +574,8 @@ fn precount_method(
 
     let constant_pool = &class_file.constant_pool;
     let base_self_roots = usize::from(max_locals) + usize::from(max_stack);
-    let mut self_max_call_args = 0_usize;
-    let mut max_child_shadow = 0_usize;
+    let mut self_max_call_args = 0usize;
+    let mut max_child_shadow = 0usize;
 
     for (bci, ins) in Instruction::with_offsets(instructions) {
         match ins {
@@ -598,8 +598,7 @@ fn precount_method(
                     .is_none()
                 {
                     let (cp_idx, has_recv, kind_code) = call_target_info(target);
-                    let mut inlined_shadow: Option<usize> = None;
-                    if depth < MAX_INLINE_DEPTH
+                    let inlined_shadow = if depth < MAX_INLINE_DEPTH
                         && let Some(child_budget) = remaining_shadow_budget
                             .checked_sub(base_self_roots + self_max_call_args)
                         && child_budget > 0
@@ -683,8 +682,10 @@ fn precount_method(
                             cp_idx,
                             &mut attempt,
                         );
-                        inlined_shadow = attempt_res?;
-                    }
+                        attempt_res?
+                    } else {
+                        None
+                    };
 
                     if let Some(child_shadow) = inlined_shadow {
                         max_child_shadow = max_child_shadow.max(child_shadow);
@@ -753,7 +754,7 @@ struct EmitCtx<'a> {
 }
 
 impl EmitCtx<'_> {
-    fn next_alloc_ic(&mut self, builder: &mut FunctionBuilder) -> Result<Value> {
+    fn next_alloc_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
         let ptr = self
             .ic_table
             .allocs
@@ -765,7 +766,7 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_field_ic(&mut self, builder: &mut FunctionBuilder) -> Result<Value> {
+    fn next_field_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
         let ptr = self
             .ic_table
             .fields
@@ -777,7 +778,7 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_static_ic(&mut self, builder: &mut FunctionBuilder) -> Result<Value> {
+    fn next_static_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
         let ptr = self
             .ic_table
             .statics
@@ -789,7 +790,7 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_type_check_ic(&mut self, builder: &mut FunctionBuilder) -> Result<Value> {
+    fn next_type_check_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
         let ptr = self
             .ic_table
             .type_checks
@@ -801,7 +802,7 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_call_ic(&mut self, builder: &mut FunctionBuilder) -> Result<Value> {
+    fn next_call_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
         let ptr = self
             .ic_table
             .calls
@@ -813,7 +814,7 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn throw_target(&mut self, builder: &mut FunctionBuilder, bci: usize) -> Block {
+    fn throw_target(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) -> Block {
         match &mut self.throw_policy {
             ThrowPolicy::Local => {
                 let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
@@ -837,7 +838,7 @@ impl EmitCtx<'_> {
         }
     }
 
-    fn jump_to_throw(&mut self, builder: &mut FunctionBuilder, bci: usize) {
+    fn jump_to_throw(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) {
         let target = self.throw_target(builder, bci);
         if target == self.epilogue_block {
             let zero = builder.ins().iconst(types::I64, 0);
@@ -847,7 +848,7 @@ impl EmitCtx<'_> {
         }
     }
 
-    fn emit_pending_exception_check(&mut self, builder: &mut FunctionBuilder, bci: usize) {
+    fn emit_pending_exception_check(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) {
         let exc = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
@@ -871,7 +872,7 @@ impl EmitCtx<'_> {
     /// dispatches to exception handler / epilogue.
     fn emit_null_check(
         &mut self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         stack_refs: &[Value],
         obj: Value,
@@ -896,7 +897,7 @@ impl EmitCtx<'_> {
     /// non-arena / External LOS fallback) surrounding `store_val` into `slot_addr` of `owner_obj`.
     fn emit_ref_store_with_barrier(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         stack_refs: &[Value],
         extra_refs: &[Value],
@@ -1014,7 +1015,7 @@ impl EmitCtx<'_> {
     /// Jumps to `slow_block` on refill/overflow; jumps to `done_block(obj_ptr)` on success.
     fn emit_inline_tlab_alloc(
         &self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         total_size: Value,
         const_size: Option<usize>,
         type_id: Value,
@@ -1089,7 +1090,6 @@ impl EmitCtx<'_> {
                     .store(MemFlagsData::trusted(), zero, cur, off as i32);
                 off += 8;
             }
-            builder.ins().jump(publish_block, &[]);
         } else {
             // Dynamic/large inline payload: 32-byte unrolled loop + 16-byte tail.
             let payload_start = builder
@@ -1136,8 +1136,8 @@ impl EmitCtx<'_> {
             builder.switch_to_block(tail16_body);
             builder.ins().store(MemFlagsData::trusted(), zero, tptr, 0);
             builder.ins().store(MemFlagsData::trusted(), zero, tptr, 8);
-            builder.ins().jump(publish_block, &[]);
         }
+        builder.ins().jump(publish_block, &[]);
 
         builder.switch_to_block(publish_block);
         // Initialize 16-byte ObjectHeader: mark_word (0), type_id (8), aux (12).
@@ -1207,7 +1207,7 @@ impl FastCompiler {
 
     /// Returns `true` if `method` is eligible for production flat-heap native compilation.
     #[must_use]
-    pub fn can_compile(class_file: &ClassFile, method: &Method) -> bool {
+    pub fn can_compile(class_file: &ClassFile<'_>, method: &Method) -> bool {
         if method.access_flags.intersects(
             MethodAccessFlags::NATIVE
                 | MethodAccessFlags::ABSTRACT
@@ -1273,7 +1273,7 @@ impl FastCompiler {
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
     pub fn compile(
         &self,
-        class_file: &ClassFile,
+        class_file: &ClassFile<'_>,
         method: &Method,
         declaring_class_ptr: usize,
         heap: FlatHeapAbi,
@@ -1296,7 +1296,7 @@ impl FastCompiler {
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
     pub fn compile_with_inliner(
         &self,
-        class_file: &ClassFile,
+        class_file: &ClassFile<'_>,
         method: &Method,
         declaring_class_ptr: usize,
         heap: FlatHeapAbi,
@@ -1462,7 +1462,7 @@ impl FastCompiler {
 
         // Declare and initialize Java local variables from incoming fast ABI parameters.
         let mut locals = LocalVariables::new();
-        let mut local_idx = 0_usize;
+        let mut local_idx = 0usize;
         let param_stack_types: Vec<StackType> = std::iter::once(StackType::Reference)
             .take(usize::from(!is_static))
             .chain(param_types.iter().map(field_type_to_stack_type))
@@ -1520,15 +1520,13 @@ impl FastCompiler {
             inherited_roots: Vec::new(),
         };
 
-        let call_args_slot = if max_call_args > 0 {
-            Some(builder.create_sized_stack_slot(StackSlotData::new(
+        let call_args_slot = (max_call_args > 0).then(|| {
+            builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 (max_call_args * 8) as u32,
                 3,
-            )))
-        } else {
-            None
-        };
+            ))
+        });
 
         // Load loop-invariant context fields once in prologue!
         let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
@@ -1687,7 +1685,7 @@ impl FastCompiler {
                 &mut builder,
                 &blocks,
                 &block_stack_params,
-                &mut locals,
+                &locals,
                 &mut stack,
                 instructions,
             )?;
@@ -1794,10 +1792,10 @@ impl FastCompiler {
 
 fn emit_bytecode_loop(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
     block_stack_params: &AHashMap<usize, Vec<(Type, bool)>>,
-    locals: &mut LocalVariables,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     instructions: &[Instruction],
 ) -> Result<()> {
@@ -1934,7 +1932,11 @@ fn field_type_to_stack_type(ft: &FieldType) -> StackType {
     }
 }
 
-fn decode_raw_to_stack_type(builder: &mut FunctionBuilder, kind: StackType, raw: Value) -> Value {
+fn decode_raw_to_stack_type(
+    builder: &mut FunctionBuilder<'_>,
+    kind: StackType,
+    raw: Value,
+) -> Value {
     match kind {
         StackType::Primitive(types::I32) => builder.ins().ireduce(types::I32, raw),
         StackType::Primitive(types::F32) => {
@@ -1949,7 +1951,7 @@ fn decode_raw_to_stack_type(builder: &mut FunctionBuilder, kind: StackType, raw:
 }
 
 fn encode_stack_value_to_u64(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     kind: FastValueKind,
     val: Value,
 ) -> Value {
@@ -1976,9 +1978,9 @@ fn stack_live_refs(stack: &OperandStack) -> Vec<Value> {
 
 fn emit_instruction(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     blocks: &AHashMap<usize, Block>,
-    locals: &mut LocalVariables,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
     instruction: &Instruction,
@@ -2343,7 +2345,7 @@ impl ArrayElemKind {
 
 fn emit_arraylength(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2362,7 +2364,7 @@ fn emit_arraylength(
 
 fn emit_array_load(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2457,7 +2459,7 @@ fn emit_array_load(
 
 fn emit_prim_array_store(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2552,7 +2554,7 @@ fn emit_prim_array_store(
 
 fn emit_aastore(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2652,7 +2654,7 @@ fn emit_aastore(
 
 fn emit_new(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2726,7 +2728,7 @@ fn emit_new(
 
 fn emit_newarray(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2735,14 +2737,14 @@ fn emit_newarray(
     let count = stack.pop_int(builder)?;
     let refs = stack_live_refs(stack);
     let (type_id_const, shift) = match atype {
-        ArrayType::Boolean => (emit.heap.type_id_boolean_array, 0_i64),
-        ArrayType::Byte => (emit.heap.type_id_byte_array, 0_i64),
-        ArrayType::Char => (emit.heap.type_id_char_array, 1_i64),
-        ArrayType::Short => (emit.heap.type_id_short_array, 1_i64),
-        ArrayType::Int => (emit.heap.type_id_int_array, 2_i64),
-        ArrayType::Float => (emit.heap.type_id_float_array, 2_i64),
-        ArrayType::Long => (emit.heap.type_id_long_array, 3_i64),
-        ArrayType::Double => (emit.heap.type_id_double_array, 3_i64),
+        ArrayType::Boolean => (emit.heap.type_id_boolean_array, 0i64),
+        ArrayType::Byte => (emit.heap.type_id_byte_array, 0i64),
+        ArrayType::Char => (emit.heap.type_id_char_array, 1i64),
+        ArrayType::Short => (emit.heap.type_id_short_array, 1i64),
+        ArrayType::Int => (emit.heap.type_id_int_array, 2i64),
+        ArrayType::Float => (emit.heap.type_id_float_array, 2i64),
+        ArrayType::Long => (emit.heap.type_id_long_array, 3i64),
+        ArrayType::Double => (emit.heap.type_id_double_array, 3i64),
     };
     let max_inline_elems =
         (emit.heap.max_immix_object_size - emit.heap.header_size) >> (shift as u32);
@@ -2772,7 +2774,7 @@ fn emit_newarray(
     let unaligned = builder
         .ins()
         .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
-    let total_size = builder.ins().band_imm_s(unaligned, !15_i64);
+    let total_size = builder.ins().band_imm_s(unaligned, !15i64);
     let tid = builder.ins().iconst(types::I32, i64::from(type_id_const));
     emit.emit_inline_tlab_alloc(
         builder, total_size, None, tid, count, slow_block, done_block,
@@ -2797,7 +2799,7 @@ fn emit_newarray(
 
 fn emit_anewarray(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2835,7 +2837,7 @@ fn emit_anewarray(
     let unaligned = builder
         .ins()
         .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
-    let total_size = builder.ins().band_imm_s(unaligned, !15_i64);
+    let total_size = builder.ins().band_imm_s(unaligned, !15i64);
     let tid = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -2873,7 +2875,7 @@ fn emit_anewarray(
 
 fn emit_multianewarray(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -2917,7 +2919,7 @@ fn emit_multianewarray(
 }
 
 fn emit_plain_field_load(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     base: Value,
     offset: i32,
     field_byte: u8,
@@ -2959,7 +2961,11 @@ fn emit_plain_field_load(
     }
 }
 
-fn emit_volatile_field_load(builder: &mut FunctionBuilder, addr: Value, field_byte: u8) -> Value {
+fn emit_volatile_field_load(
+    builder: &mut FunctionBuilder<'_>,
+    addr: Value,
+    field_byte: u8,
+) -> Value {
     match field_byte {
         b'Z' | b'B' => {
             let v = builder
@@ -2998,7 +3004,7 @@ fn emit_volatile_field_load(builder: &mut FunctionBuilder, addr: Value, field_by
 }
 
 fn emit_plain_field_store(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     base: Value,
     offset: i32,
     val: Value,
@@ -3030,7 +3036,7 @@ fn emit_plain_field_store(
 }
 
 fn emit_volatile_field_store(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     addr: Value,
     val: Value,
     field_byte: u8,
@@ -3076,7 +3082,7 @@ fn emit_volatile_field_store(
 }
 
 fn emit_normalize_static_primitive(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     field_byte: u8,
     kind: FieldKind,
     val: Value,
@@ -3104,7 +3110,7 @@ fn emit_normalize_static_primitive(
 
 fn emit_getfield(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3213,7 +3219,7 @@ fn emit_getfield(
 
 fn emit_putfield(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3343,7 +3349,6 @@ fn emit_putfield(
             true,
             false,
         )?;
-        builder.ins().jump(done_block, &[]);
     } else {
         let vol_store_block = builder.create_block();
         let plain_store_block = builder.create_block();
@@ -3357,8 +3362,8 @@ fn emit_putfield(
 
         builder.switch_to_block(vol_store_block);
         emit_volatile_field_store(builder, addr, val, field_byte);
-        builder.ins().jump(done_block, &[]);
     }
+    builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
     let extra_slow: &[Value] = if matches!(kind, FieldKind::Object) {
@@ -3394,7 +3399,7 @@ fn emit_putfield(
 
 fn emit_getstatic(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3496,7 +3501,7 @@ fn emit_getstatic(
 
 fn emit_putstatic(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3627,7 +3632,7 @@ fn emit_putstatic(
 
 fn emit_checkcast(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3704,7 +3709,7 @@ fn emit_checkcast(
 
 fn emit_instanceof(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3813,7 +3818,7 @@ fn emit_instanceof(
 
 fn emit_ldc(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -3854,7 +3859,7 @@ fn emit_ldc(
 
 fn emit_invoke(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -4164,15 +4169,6 @@ fn emit_invoke(
 
         builder.switch_to_block(direct_block);
         emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-        let fn_ptr = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ic_ptr,
-            CallIc::FN_PTR_OFFSET,
-        );
-        let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
-        emit.emit_pending_exception_check(builder, bci);
-        builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
     } else {
         let is_direct =
             builder
@@ -4183,16 +4179,16 @@ fn emit_invoke(
             .brif(is_direct, direct_block, &[], slow_block, &[]);
 
         builder.switch_to_block(direct_block);
-        let fn_ptr = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ic_ptr,
-            CallIc::FN_PTR_OFFSET,
-        );
-        let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
-        emit.emit_pending_exception_check(builder, bci);
-        builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
     }
+    let fn_ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ic_ptr,
+        CallIc::FN_PTR_OFFSET,
+    );
+    let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
 
     builder.switch_to_block(slow_block);
     let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
@@ -4259,7 +4255,7 @@ fn emit_inlined_callee<'a>(
     cursors: &'a mut IcCursors,
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), usize>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     callee_cf: &'a ClassFile<'a>,
     callee_method: &Method,
     callee_class_ptr: usize,
@@ -4306,7 +4302,7 @@ fn emit_inlined_callee<'a>(
     builder.switch_to_block(callee_entry);
 
     let mut callee_locals = LocalVariables::new();
-    let mut local_idx = 0_usize;
+    let mut local_idx = 0usize;
     for &(kind, val) in typed_args {
         let var = callee_locals.declare(builder, local_idx, kind);
         builder.def_var(var, val);
@@ -4382,7 +4378,7 @@ fn emit_inlined_callee<'a>(
         builder,
         &callee_blocks,
         &callee_block_stack_params,
-        &mut callee_locals,
+        &callee_locals,
         &mut callee_stack,
         instructions,
     )?;
@@ -4392,7 +4388,7 @@ fn emit_inlined_callee<'a>(
 
 fn emit_direct_call_indirect(
     emit: &EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     fn_ptr: Value,
     raw_args: &[Value],
 ) -> Result<Value> {
@@ -4427,7 +4423,7 @@ fn emit_direct_call_indirect(
 
 fn emit_int_div_rem(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -4487,7 +4483,7 @@ fn emit_int_div_rem(
 
 fn emit_long_div_rem(
     emit: &mut EmitCtx<'_>,
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     locals: &LocalVariables,
     stack: &mut OperandStack,
     bci: usize,
@@ -4545,7 +4541,7 @@ fn emit_long_div_rem(
 }
 
 fn pop_field_value(
-    builder: &mut FunctionBuilder,
+    builder: &FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: FieldKind,
 ) -> Result<Value> {
@@ -4559,7 +4555,7 @@ fn pop_field_value(
 }
 
 fn push_field_bits(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: FieldKind,
     bits: Value,
@@ -4575,7 +4571,7 @@ fn push_field_bits(
 }
 
 fn pop_value_by_kind(
-    builder: &mut FunctionBuilder,
+    builder: &FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: FastValueKind,
 ) -> Result<Value> {
@@ -4590,7 +4586,7 @@ fn pop_value_by_kind(
 }
 
 fn push_value_by_kind(
-    builder: &mut FunctionBuilder,
+    builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     kind: FastValueKind,
     bits: Value,

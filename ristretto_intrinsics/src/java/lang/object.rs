@@ -257,7 +257,7 @@ mod tests {
             Value::new_object(thread.vm()?.garbage_collector(), Reference::Object(object));
 
         // Acquire monitor
-        if let Value::Object(Some(ref reference)) = object_value {
+        if let Value::Object(Some(reference)) = &object_value {
             let monitor_id = get_monitor_id(reference).expect("monitor id");
             let vm = thread.vm()?;
             let monitor = vm.monitor_registry().monitor(monitor_id);

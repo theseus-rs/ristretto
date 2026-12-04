@@ -39,6 +39,8 @@ unsafe fn cstr_field_to_bytes(ptr: *const libc::c_char) -> Vec<u8> {
     if ptr.is_null() {
         Vec::new()
     } else {
+        // SAFETY: Caller guarantees `ptr` is either null (handled above) or points to a valid
+        // NUL-terminated C string for the duration of this call.
         unsafe { std::ffi::CStr::from_ptr(ptr).to_bytes().to_vec() }
     }
 }
@@ -83,6 +85,8 @@ pub async fn setmntent_0<T: Thread + 'static>(
     };
 
     #[expect(unsafe_code)]
+    // SAFETY: `path` and `mode` are valid NUL-terminated CStrings; `setmntent` returns a valid
+    // `FILE*` or null on failure.
     let fp = unsafe { libc::setmntent(path.as_ptr(), mode.as_ptr()) };
     if fp.is_null() {
         let errno = std::io::Error::last_os_error()
@@ -130,33 +134,37 @@ pub async fn getmntent_0<T: Thread + 'static>(
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     }
     let entry = {
-        let mut storage: libc::mntent = unsafe_zeroed_mntent();
+        let mut storage = unsafe_zeroed_mntent();
         let mut scratch = vec![0u8; scratch_len];
         #[expect(unsafe_code)]
-        native_resources::with_file(&*vm, fp, |fp_ptr| unsafe {
-            unsafe extern "C" {
-                fn getmntent_r(
-                    stream: *mut libc::FILE,
-                    mntbuf: *mut libc::mntent,
-                    buf: *mut libc::c_char,
-                    buflen: libc::c_int,
-                ) -> *mut libc::mntent;
-            }
-            let result = getmntent_r(
-                fp_ptr,
-                std::ptr::addr_of_mut!(storage),
-                scratch.as_mut_ptr().cast::<libc::c_char>(),
-                buf_len,
-            );
-            if result.is_null() {
-                None
-            } else {
-                Some((
-                    cstr_field_to_bytes(storage.mnt_fsname),
-                    cstr_field_to_bytes(storage.mnt_dir),
-                    cstr_field_to_bytes(storage.mnt_type),
-                    cstr_field_to_bytes(storage.mnt_opts),
-                ))
+        native_resources::with_file(&*vm, fp, |fp_ptr| {
+            // SAFETY: `fp_ptr` is an active `FILE*` owned by `native_resources`, `storage` is a
+            // valid `libc::mntent`, and `scratch` provides `buf_len` writable bytes.
+            unsafe {
+                unsafe extern "C" {
+                    fn getmntent_r(
+                        stream: *mut libc::FILE,
+                        mntbuf: *mut libc::mntent,
+                        buf: *mut libc::c_char,
+                        buflen: libc::c_int,
+                    ) -> *mut libc::mntent;
+                }
+                let result = getmntent_r(
+                    fp_ptr,
+                    std::ptr::addr_of_mut!(storage),
+                    scratch.as_mut_ptr().cast::<libc::c_char>(),
+                    buf_len,
+                );
+                if result.is_null() {
+                    None
+                } else {
+                    Some((
+                        cstr_field_to_bytes(storage.mnt_fsname),
+                        cstr_field_to_bytes(storage.mnt_dir),
+                        cstr_field_to_bytes(storage.mnt_type),
+                        cstr_field_to_bytes(storage.mnt_opts),
+                    ))
+                }
             }
         })?
     };
@@ -207,6 +215,7 @@ pub async fn getmntent_0<T: Thread + 'static>(
 /// implement `Default`, so we build it via `MaybeUninit::zeroed`.
 #[expect(unsafe_code)]
 fn unsafe_zeroed_mntent() -> libc::mntent {
+    // SAFETY: `libc::mntent` is a plain C struct of pointers and integers where all-zero is valid.
     unsafe { std::mem::MaybeUninit::<libc::mntent>::zeroed().assume_init() }
 }
 
@@ -226,6 +235,7 @@ pub async fn endmntent<T: Thread + 'static>(
         return Err(throw_unix_exception(&thread, libc::EBADF).await);
     };
     #[expect(unsafe_code)]
+    // SAFETY: `pointer` was removed from `native_resources`, giving exclusive ownership to close it.
     unsafe {
         libc::endmntent(pointer as *mut libc::FILE);
     }
@@ -257,7 +267,9 @@ pub fn posix_fadvise<T: Thread + 'static>(
     #[cfg(target_os = "linux")]
     {
         #[expect(unsafe_code)]
-        let result = unsafe { libc::posix_fadvise(fd, offset as _, len as _, advice) };
+        // SAFETY: `posix_fadvise` takes only scalar arguments and returns an error code on invalid
+        // descriptors or parameters.
+        let result = unsafe { libc::posix_fadvise(fd, offset, len, advice) };
         Ok(Some(Value::Int(result)))
     }
     #[cfg(not(target_os = "linux"))]
@@ -307,13 +319,15 @@ pub async fn direct_copy_0<T: Thread + 'static>(
             return Err(throw_unix_exception(&thread, libc::ECANCELED).await);
         }
         let count = if address_to_poll_for_cancel == 0 {
-            0x7fff_f000_usize
+            0x7fff_f000usize
         } else {
             1024 * 1024
         };
 
         loop {
             #[expect(unsafe_code)]
+            // SAFETY: `SYS_copy_file_range` is invoked with null offset pointers and valid scalar
+            // arguments; invalid descriptors fail with errno.
             let copied = unsafe {
                 libc::syscall(
                     libc::SYS_copy_file_range,
@@ -349,6 +363,8 @@ pub async fn direct_copy_0<T: Thread + 'static>(
 
         loop {
             #[expect(unsafe_code)]
+            // SAFETY: `sendfile` is invoked with a null offset pointer and scalar fd/count values;
+            // invalid descriptors fail with errno.
             let copied = unsafe { libc::sendfile(dst, src, std::ptr::null_mut(), count) };
             if copied > 0 {
                 if cancelled() {
@@ -439,14 +455,18 @@ pub async fn getlinelen<T: Thread + 'static>(
     }
     let vm = thread.vm()?;
     #[expect(unsafe_code)]
-    let outcome = native_resources::with_file(&*vm, stream, |pointer| unsafe {
-        let mut line = std::ptr::null_mut::<libc::c_char>();
-        let mut capacity = 0_usize;
-        let result = libc::getline(&raw mut line, &raw mut capacity, pointer);
-        let error = last_errno();
-        let eof = libc::feof(pointer) != 0;
-        libc::free(line.cast::<libc::c_void>());
-        (result, error, eof)
+    let outcome = native_resources::with_file(&*vm, stream, |pointer| {
+        // SAFETY: `pointer` is an active `FILE*` owned by `native_resources`; `getline` allocates
+        // `line` (or leaves it null), which is freed with `libc::free`.
+        unsafe {
+            let mut line = std::ptr::null_mut::<libc::c_char>();
+            let mut capacity = 0usize;
+            let result = libc::getline(&raw mut line, &raw mut capacity, pointer);
+            let error = last_errno();
+            let eof = libc::feof(pointer) != 0;
+            libc::free(line.cast::<libc::c_void>());
+            (result, error, eof)
+        }
     })?;
     let Some((result, error, eof)) = outcome else {
         return Err(throw_unix_exception(&thread, libc::EBADF).await);

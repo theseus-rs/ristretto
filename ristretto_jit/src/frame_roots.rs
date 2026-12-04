@@ -20,7 +20,7 @@ pub(super) struct FrameRoots {
 
 impl FrameRoots {
     pub(super) fn new(
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         max_stack: u16,
         instructions: &[Instruction],
@@ -52,7 +52,7 @@ impl FrameRoots {
 
     pub(super) fn publish(
         &mut self,
-        builder: &mut FunctionBuilder,
+        builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         operands: impl IntoIterator<Item = Value>,
         helpers: &RuntimeHelpers,

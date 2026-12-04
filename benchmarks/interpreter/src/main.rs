@@ -71,6 +71,10 @@ impl Cli {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[expect(
+    clippy::print_stderr,
+    reason = "CLI reports unsupported platform on stderr"
+)]
 fn main() -> std::process::ExitCode {
     eprintln!("This benchmark tool supports macOS and Linux");
     std::process::ExitCode::FAILURE

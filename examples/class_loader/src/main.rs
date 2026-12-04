@@ -9,6 +9,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stdout, reason = "Example prints the loaded class")]
 
 use ristretto_classloader::{Class, ClassLoader, ClassPath, JavaStr, Result};
 use std::sync::Arc;

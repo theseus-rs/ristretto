@@ -150,7 +150,7 @@ impl Resolver {
         while let Some(module_name) = queue.pop_front() {
             // Check limit-modules (java.base is always included per JEP 261 §2)
             if module_name != "java.base"
-                && let Some(ref limit) = self.limit_modules
+                && let Some(limit) = &self.limit_modules
                 && !limit.contains(&module_name)
             {
                 continue;
@@ -170,7 +170,7 @@ impl Resolver {
                         return Err(ModuleError::SplitPackage {
                             package: package.clone(),
                             module1: existing_module.clone(),
-                            module2: module_name.clone(),
+                            module2: module_name,
                         });
                     }
                 } else {
@@ -316,7 +316,7 @@ impl Resolver {
                         continue;
                     }
                     // Check limit-modules
-                    if let Some(ref limit) = self.limit_modules
+                    if let Some(limit) = &self.limit_modules
                         && !limit.contains(provider)
                     {
                         continue;
@@ -362,7 +362,7 @@ impl Resolver {
 
             // Check limit-modules for transitive dependencies (java.base always included)
             if module_name != "java.base"
-                && let Some(ref limit) = self.limit_modules
+                && let Some(limit) = &self.limit_modules
                 && !limit.contains(&module_name)
             {
                 continue;
@@ -381,7 +381,7 @@ impl Resolver {
                         return Err(ModuleError::SplitPackage {
                             package: package.clone(),
                             module1: existing_module.clone(),
-                            module2: module_name.clone(),
+                            module2: module_name,
                         });
                     }
                 } else {
@@ -575,13 +575,7 @@ impl ResolvedConfiguration {
     pub fn packages_for_module(&self, module_name: &str) -> Vec<&str> {
         self.package_to_module
             .iter()
-            .filter_map(|(package, module)| {
-                if module == module_name {
-                    Some(package.as_str())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(package, module)| (module == module_name).then_some(package.as_str()))
             .collect()
     }
 
@@ -835,9 +829,7 @@ mod tests {
 
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(
-            matches!(err, ModuleError::ModuleNotFound(ref name) if name == "nonexistent.module")
-        );
+        assert!(matches!(err, ModuleError::ModuleNotFound(name) if name == "nonexistent.module"));
     }
 
     // Split package tests

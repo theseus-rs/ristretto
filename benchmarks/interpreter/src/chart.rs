@@ -3,6 +3,7 @@
     clippy::cast_precision_loss,
     reason = "Small chart row counts fit floating-point coordinates"
 )]
+#![expect(clippy::print_stdout, reason = "CLI reports output chart directory")]
 
 use crate::statistics::{number, string};
 use anyhow::{Context, Result, ensure};
@@ -68,7 +69,7 @@ where
         .map(|r| {
             r["ratio_ci_high"]
                 .as_f64()
-                .unwrap_or(r["ratio"].as_f64().unwrap_or(1.0))
+                .unwrap_or_else(|| r["ratio"].as_f64().unwrap_or(1.0))
         })
         .fold(1.0, f64::max)
         * 1.5;
@@ -117,7 +118,10 @@ where
             ("sans-serif", 18).into_font(),
         )))?;
         let name = string(row, "benchmark")?;
-        let label = name.replace('_', " ") + if name == "exception_fresh" { "*" } else { "" };
+        let mut label = name.replace('_', " ");
+        if name == "exception_fresh" {
+            label.push('*');
+        }
         let (_, pixel_y) = chart.as_coord_spec().translate(&(minimum, y));
         area.draw(&Text::new(
             label,

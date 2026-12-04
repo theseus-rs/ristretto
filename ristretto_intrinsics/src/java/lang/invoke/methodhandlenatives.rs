@@ -192,10 +192,7 @@ async fn resolve_constant_to_value<T: Thread + 'static>(
             reference_kind,
             reference_index,
         } => resolve_method_handle(thread, constant_pool, reference_kind, *reference_index).await,
-        Constant::Dynamic {
-            bootstrap_method_attr_index: _,
-            name_and_type_index: _,
-        } => {
+        Constant::Dynamic { .. } => {
             // Dynamic constants are resolved lazily via bootstrap methods. For now, return null as
             // a placeholder; full implementation would require invoking the bootstrap method
             // similar to invokedynamic.
@@ -598,12 +595,12 @@ pub async fn get_members<T: Thread + 'static>(
     for class in classes_to_search {
         if match_flags.contains(MemberNameFlags::IS_FIELD) {
             for field in class.declared_fields() {
-                if let Some(ref name) = match_name
+                if let Some(name) = &match_name
                     && field.name() != name
                 {
                     continue;
                 }
-                if let Some(ref sig) = match_sig
+                if let Some(sig) = &match_sig
                     && field.field_type().to_string() != *sig
                 {
                     continue;
@@ -644,12 +641,12 @@ pub async fn get_members<T: Thread + 'static>(
                     MemberNameFlags::IS_METHOD
                 };
 
-                if let Some(ref name) = match_name
+                if let Some(name) = &match_name
                     && method_name != name
                 {
                     continue;
                 }
-                if let Some(ref sig) = match_sig
+                if let Some(sig) = &match_sig
                     && method.descriptor() != sig
                 {
                     continue;
@@ -1114,24 +1111,22 @@ async fn find_lambda_method_in_interfaces<T: Thread + 'static>(
     // Extract interface class names from parameter descriptors
     // Lambda methods typically capture 'this' as the first parameter
     for param_desc in parameter_descriptors {
-        // Check if this is an object type descriptor (L...;)
-        if param_desc.starts_with('L') && param_desc.ends_with(';') {
-            let class_name = &param_desc[1..param_desc.len() - 1];
+        // Check if this is an object type descriptor (L...;) and load the class
+        if let Some(class_name) = param_desc
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            && let Ok(candidate_class) = thread.class(class_name).await
+        {
+            // Check if this class has the lambda method
+            if let Ok(method) = candidate_class.try_get_method(method_name, method_descriptor) {
+                return Ok(Some((candidate_class, method)));
+            }
 
-            // Try to load the class and check if it has the lambda method
-            if let Ok(candidate_class) = thread.class(class_name).await {
-                // Check if this class has the lambda method
-                if let Ok(method) = candidate_class.try_get_method(method_name, method_descriptor) {
-                    return Ok(Some((candidate_class, method)));
-                }
-
-                // Also check interfaces of the class
-                if let Ok(interfaces) = candidate_class.interfaces() {
-                    for interface in interfaces {
-                        if let Ok(method) = interface.try_get_method(method_name, method_descriptor)
-                        {
-                            return Ok(Some((interface, method)));
-                        }
+            // Also check interfaces of the class
+            if let Ok(interfaces) = candidate_class.interfaces() {
+                for interface in interfaces {
+                    if let Ok(method) = interface.try_get_method(method_name, method_descriptor) {
+                        return Ok(Some((interface, method)));
                     }
                 }
             }
@@ -1223,32 +1218,31 @@ async fn find_interface_method_from_params<T: Thread + 'static>(
 ) -> Result<Option<(Arc<Class>, Arc<Method>)>> {
     // Search interfaces based on parameter types
     for param_desc in parameter_descriptors {
-        if param_desc.starts_with('L') && param_desc.ends_with(';') {
-            let class_name = &param_desc[1..param_desc.len() - 1];
+        if let Some(class_name) = param_desc
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            && let Ok(candidate_class) = thread.class(class_name).await
+        {
+            // Check if this class or its interfaces have the method
+            if let Ok(method) = candidate_class.try_get_method(method_name, method_descriptor) {
+                return Ok(Some((candidate_class, method)));
+            }
 
-            if let Ok(candidate_class) = thread.class(class_name).await {
-                // Check if this class or its interfaces have the method
-                if let Ok(method) = candidate_class.try_get_method(method_name, method_descriptor) {
-                    return Ok(Some((candidate_class, method)));
-                }
-
-                // Check interfaces of the class
-                if let Ok(interfaces) = candidate_class.interfaces() {
-                    for interface in interfaces {
-                        if let Ok(method) = interface.try_get_method(method_name, method_descriptor)
-                        {
-                            return Ok(Some((interface, method)));
-                        }
-                        // Also check super-interfaces
-                        if let Some(result) = search_interface_hierarchy_for_method(
-                            &interface,
-                            method_name,
-                            method_descriptor,
-                        )
-                        .await?
-                        {
-                            return Ok(Some(result));
-                        }
+            // Check interfaces of the class
+            if let Ok(interfaces) = candidate_class.interfaces() {
+                for interface in interfaces {
+                    if let Ok(method) = interface.try_get_method(method_name, method_descriptor) {
+                        return Ok(Some((interface, method)));
+                    }
+                    // Also check super-interfaces
+                    if let Some(result) = search_interface_hierarchy_for_method(
+                        &interface,
+                        method_name,
+                        method_descriptor,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(result));
                     }
                 }
             }
@@ -1956,7 +1950,7 @@ pub async fn check_field_access<T: Thread>(
         return Ok(true);
     }
 
-    let Some(ref caller) = caller else {
+    let Some(caller) = &caller else {
         return Ok(false);
     };
 

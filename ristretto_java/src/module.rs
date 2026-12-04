@@ -33,7 +33,7 @@ pub fn apply_module_configuration(
         builder = builder.upgrade_module_path(upgrade_module_path);
     }
 
-    if let Some(ref module_spec) = cli.module {
+    if let Some(module_spec) = &cli.module {
         let main_module = MainModule::parse(module_spec);
         builder = builder.main_module(main_module);
     }

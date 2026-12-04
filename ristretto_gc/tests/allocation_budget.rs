@@ -163,10 +163,10 @@ fn existing_constructor_uses_the_same_budget() -> ristretto_gc::Result<()> {
             .build(),
     );
     collector.start();
-    let root = Gc::new(&collector, 42_u64);
+    let root = Gc::new(&collector, 42u64);
     assert_eq!(**root, 42);
     assert!(matches!(
-        Gc::try_new(&collector, 7_u64),
+        Gc::try_new(&collector, 7u64),
         Err(Error::OutOfMemory)
     ));
     drop(root);

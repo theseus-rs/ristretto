@@ -10,7 +10,7 @@ const SHIFT_DISTANCE_MASK: i64 = (i32::BITS - 1) as i64;
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_m1(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, -1);
@@ -21,7 +21,7 @@ pub(crate) fn iconst_m1(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_0(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 0);
@@ -32,7 +32,7 @@ pub(crate) fn iconst_0(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_1(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 1);
@@ -43,7 +43,7 @@ pub(crate) fn iconst_1(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_2(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 2);
@@ -54,7 +54,7 @@ pub(crate) fn iconst_2(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_3(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 3);
@@ -65,7 +65,7 @@ pub(crate) fn iconst_3(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_4(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 4);
@@ -76,7 +76,7 @@ pub(crate) fn iconst_4(
 /// # References
 /// - [JVMS §6.5.iconst_i](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iconst_i)
 pub(crate) fn iconst_5(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let constant = function_builder.ins().iconst(types::I32, 5);
@@ -87,8 +87,8 @@ pub(crate) fn iconst_5(
 /// # References
 /// - [JVMS §6.5.iload](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload)
 pub(crate) fn iload(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u8,
 ) -> Result<()> {
@@ -102,8 +102,8 @@ pub(crate) fn iload(
 /// - [JVMS §6.5.iload](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn iload_w(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {
@@ -116,8 +116,8 @@ pub(crate) fn iload_w(
 /// # References
 /// - [JVMS §6.5.iload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload_n)
 pub(crate) fn iload_0(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_int(function_builder, 0)?;
@@ -128,8 +128,8 @@ pub(crate) fn iload_0(
 /// # References
 /// - [JVMS §6.5.iload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload_n)
 pub(crate) fn iload_1(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_int(function_builder, 1)?;
@@ -140,8 +140,8 @@ pub(crate) fn iload_1(
 /// # References
 /// - [JVMS §6.5.iload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload_n)
 pub(crate) fn iload_2(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_int(function_builder, 2)?;
@@ -152,8 +152,8 @@ pub(crate) fn iload_2(
 /// # References
 /// - [JVMS §6.5.iload_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iload_n)
 pub(crate) fn iload_3(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = locals.get_int(function_builder, 3)?;
@@ -164,8 +164,8 @@ pub(crate) fn iload_3(
 /// # References
 /// - [JVMS §6.5.istore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore)
 pub(crate) fn istore(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u8,
 ) -> Result<()> {
@@ -179,8 +179,8 @@ pub(crate) fn istore(
 /// - [JVMS §6.5.istore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn istore_w(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<()> {
@@ -193,8 +193,8 @@ pub(crate) fn istore_w(
 /// # References
 /// - [JVMS §6.5.istore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore_n)
 pub(crate) fn istore_0(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_int(function_builder)?;
@@ -205,8 +205,8 @@ pub(crate) fn istore_0(
 /// # References
 /// - [JVMS §6.5.istore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore_n)
 pub(crate) fn istore_1(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_int(function_builder)?;
@@ -217,8 +217,8 @@ pub(crate) fn istore_1(
 /// # References
 /// - [JVMS §6.5.istore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore_n)
 pub(crate) fn istore_2(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_int(function_builder)?;
@@ -229,8 +229,8 @@ pub(crate) fn istore_2(
 /// # References
 /// - [JVMS §6.5.istore_n](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.istore_n)
 pub(crate) fn istore_3(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value = stack.pop_int(function_builder)?;
@@ -240,7 +240,10 @@ pub(crate) fn istore_3(
 
 /// # References
 /// - [JVMS §6.5.iadd](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iadd)
-pub(crate) fn iadd(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn iadd(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().iadd(value1, value2);
@@ -250,7 +253,10 @@ pub(crate) fn iadd(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.isub](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.isub)
-pub(crate) fn isub(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn isub(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().isub(value1, value2);
@@ -260,7 +266,10 @@ pub(crate) fn isub(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.imul](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.imul)
-pub(crate) fn imul(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn imul(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().imul(value1, value2);
@@ -270,7 +279,10 @@ pub(crate) fn imul(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.idiv](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.idiv)
-pub(crate) fn idiv(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn idiv(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().sdiv(value1, value2);
@@ -286,7 +298,10 @@ pub(crate) fn idiv(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.irem](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.irem)
-pub(crate) fn irem(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn irem(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().srem(value1, value2);
@@ -302,7 +317,10 @@ pub(crate) fn irem(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.ineg](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ineg)
-pub(crate) fn ineg(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn ineg(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value = stack.pop_int(function_builder)?;
     let value = function_builder.ins().ineg(value);
     stack.push_int(function_builder, value)?;
@@ -311,7 +329,10 @@ pub(crate) fn ineg(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.ishl](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ishl)
-pub(crate) fn ishl(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn ishl(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let mask = function_builder
@@ -325,7 +346,10 @@ pub(crate) fn ishl(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.ishr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ishr)
-pub(crate) fn ishr(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn ishr(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let mask = function_builder
@@ -340,7 +364,7 @@ pub(crate) fn ishr(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 /// - [JVMS §6.5.iushr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iushr)
 pub(crate) fn iushr(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
@@ -356,7 +380,10 @@ pub(crate) fn iushr(
 
 /// # References
 /// - [JVMS §6.5.iand](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iand)
-pub(crate) fn iand(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn iand(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().band(value1, value2);
@@ -366,7 +393,10 @@ pub(crate) fn iand(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 
 /// # References
 /// - [JVMS §6.5.ior](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ior)
-pub(crate) fn ior(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn ior(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().bor(value1, value2);
@@ -376,7 +406,10 @@ pub(crate) fn ior(function_builder: &mut FunctionBuilder, stack: &mut OperandSta
 
 /// # References
 /// - [JVMS §6.5.ixor](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ixor)
-pub(crate) fn ixor(function_builder: &mut FunctionBuilder, stack: &mut OperandStack) -> Result<()> {
+pub(crate) fn ixor(
+    function_builder: &mut FunctionBuilder<'_>,
+    stack: &mut OperandStack,
+) -> Result<()> {
     let value2 = stack.pop_int(function_builder)?;
     let value1 = stack.pop_int(function_builder)?;
     let value = function_builder.ins().bxor(value1, value2);
@@ -387,8 +420,8 @@ pub(crate) fn ixor(function_builder: &mut FunctionBuilder, stack: &mut OperandSt
 /// # References
 /// - [JVMS §6.5.iinc](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iinc)
 pub(crate) fn iinc(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     index: u8,
     constant: i8,
 ) -> Result<()> {
@@ -404,8 +437,8 @@ pub(crate) fn iinc(
 /// - [JVMS §6.5.iinc](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iinc)
 /// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
 pub(crate) fn iinc_w(
-    function_builder: &mut FunctionBuilder,
-    locals: &mut LocalVariables,
+    function_builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
     index: u16,
     constant: i16,
 ) -> Result<()> {
@@ -420,7 +453,7 @@ pub(crate) fn iinc_w(
 /// # References
 /// - [JVMS §6.5.ireturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ireturn)
 pub(crate) fn ireturn(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     return_pointer: Value,
     return_type: Option<&FieldType>,

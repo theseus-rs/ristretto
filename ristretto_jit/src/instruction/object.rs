@@ -13,7 +13,7 @@ use cranelift::prelude::{InstBuilder, StackSlotData, StackSlotKind, types};
 ///
 /// - [JVMS §6.5.aastore](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.aastore)
 pub(crate) fn aastore(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -24,7 +24,7 @@ pub(crate) fn aastore(
     let index = stack.pop_int(function_builder)?;
     let array_ref = stack.pop_object(function_builder)?;
     let bci = emit_bci(function_builder, throw_context);
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         builder.ins().call(
             helpers.aastore,
             &[context_pointer, bci, array_ref, index, value],
@@ -59,7 +59,7 @@ pub(crate) fn aastore(
 ///
 /// - [JVMS §6.5.new](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.new)
 pub(crate) fn new_object(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -71,7 +71,7 @@ pub(crate) fn new_object(
     let class_index = function_builder
         .ins()
         .iconst(types::I32, i64::from(cp_class_index));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder
             .ins()
             .call(helpers.new_object, &[context_pointer, bci, class_index]);
@@ -102,7 +102,7 @@ pub(crate) fn new_object(
 ///
 /// - [JVMS §6.5.anewarray](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.anewarray)
 pub(crate) fn anewarray(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -115,7 +115,7 @@ pub(crate) fn anewarray(
     let class_index = function_builder
         .ins()
         .iconst(types::I32, i64::from(cp_class_index));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(
             helpers.anewarray,
             &[context_pointer, bci, class_index, count],
@@ -151,7 +151,7 @@ pub(crate) fn anewarray(
     reason = "allocation instruction and suspension context"
 )]
 pub(crate) fn multianewarray(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -194,7 +194,7 @@ pub(crate) fn multianewarray(
     let dims_len = function_builder
         .ins()
         .iconst(types::I32, i64::from(dimensions));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(
             helpers.multianewarray,
             &[context_pointer, bci, class_index, dims_ptr, dims_len],
@@ -241,7 +241,7 @@ pub(crate) fn multianewarray(
 ///
 /// - [JVMS §6.5.checkcast](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.checkcast)
 pub(crate) fn checkcast(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -254,7 +254,7 @@ pub(crate) fn checkcast(
     let class_index = function_builder
         .ins()
         .iconst(types::I32, i64::from(cp_class_index));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         builder
             .ins()
             .call(helpers.checkcast, &[context_pointer, bci, top, class_index]);
@@ -285,7 +285,7 @@ pub(crate) fn checkcast(
 ///
 /// - [JVMS §6.5.instanceof](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.instanceof)
 pub(crate) fn instanceof(
-    function_builder: &mut FunctionBuilder,
+    function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
     helpers: &RuntimeHelpers,
     context_pointer: Value,
@@ -298,7 +298,7 @@ pub(crate) fn instanceof(
     let class_index = function_builder
         .ins()
         .iconst(types::I32, i64::from(cp_class_index));
-    let synchronous = |builder: &mut FunctionBuilder| {
+    let synchronous = |builder: &mut FunctionBuilder<'_>| {
         let call = builder.ins().call(
             helpers.instanceof,
             &[context_pointer, bci, object, class_index],

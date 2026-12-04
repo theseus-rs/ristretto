@@ -67,6 +67,7 @@ pub fn allocation_granularity_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(target_family = "unix")]
     #[expect(unsafe_code)]
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is safe to call on Unix.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     #[cfg(target_os = "wasi")]
     let page_size = 65536;
@@ -101,7 +102,7 @@ pub async fn available_0<T: Thread + 'static>(
         let kind = value.file_type();
         kind.is_char_device() || kind.is_fifo() || kind.is_socket()
     }) {
-        let mut available = 0_i32;
+        let mut available = 0i32;
         #[expect(unsafe_code)]
         // SAFETY: available points to writable storage and fd is the descriptor supplied by NIO.
         let result = unsafe {

@@ -130,7 +130,7 @@ impl Image {
         if resource_name != name {
             return Err(Error::ResourceNameMismatch {
                 expected: name.to_string(),
-                actual: resource_name.clone(),
+                actual: resource_name,
             });
         }
 
@@ -457,11 +457,11 @@ mod tests {
     fn string_image_bytes(string_bytes: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&[0xCA, 0xFE, 0xDA, 0xDA]);
-        bytes.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
-        bytes.extend_from_slice(&0_u32.to_be_bytes());
-        bytes.extend_from_slice(&0_u32.to_be_bytes());
-        bytes.extend_from_slice(&0_u32.to_be_bytes());
-        bytes.extend_from_slice(&0_u32.to_be_bytes());
+        bytes.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
         let strings_size =
             u32::try_from(string_bytes.len()).expect("test string table length fits in u32");
         bytes.extend_from_slice(&strings_size.to_be_bytes());

@@ -560,6 +560,10 @@ fn conformance_isolated_worker() {
         }
     });
     if code != 0 {
+        #[expect(
+            clippy::exit,
+            reason = "isolated conformance child runner propagates non-zero Java exit code"
+        )]
         std::process::exit(code);
     }
 }
@@ -946,7 +950,7 @@ fn load_conformance_cases(
     let mut catalog_paths = Vec::new();
     for entry in walkdir::WalkDir::new(&docs_root) {
         let entry = entry.map_err(|e| InternalError(e.to_string()))?;
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "toml")
+        if !entry.file_type().is_dir() && entry.path().extension().is_some_and(|ext| ext == "toml")
         {
             catalog_paths.push(entry.into_path());
         }
@@ -1064,7 +1068,7 @@ fn latest_java_mtime(dir: &Path) -> Result<Option<SystemTime>> {
     let mut latest: Option<SystemTime> = None;
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry.map_err(|e| InternalError(e.to_string()))?;
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "java")
+        if !entry.file_type().is_dir() && entry.path().extension().is_some_and(|ext| ext == "java")
         {
             let mtime = entry
                 .metadata()
@@ -1084,7 +1088,7 @@ fn collect_java_sources(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut sources = Vec::new();
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry.map_err(|e| InternalError(e.to_string()))?;
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "java")
+        if !entry.file_type().is_dir() && entry.path().extension().is_some_and(|ext| ext == "java")
         {
             sources.push(entry.into_path());
         }
@@ -1461,7 +1465,6 @@ fn execute_ristretto(
                     ));
                 }
             }
-            Ok(())
         }
         OracleMode::Differential => {
             let Some(reference) = reference else {
@@ -1486,7 +1489,6 @@ fn execute_ristretto(
                 }
             }
             let _ = reference.duration;
-            Ok(())
         }
         OracleMode::ExitCode => {
             let Some(reference) = reference else {
@@ -1510,9 +1512,9 @@ fn execute_ristretto(
                     ));
                 }
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1700,7 +1702,7 @@ async fn run_vm_invocation(
         }
         Err(err) => {
             exit_code = Some(1);
-            if let ristretto_vm::Error::Throwable(ref throwable) = err {
+            if let ristretto_vm::Error::Throwable(throwable) = &err {
                 let _ = vm
                     .invoke(
                         "java.lang.Throwable",
@@ -1739,7 +1741,8 @@ async fn run_vm_invocation(
 #[cfg(not(target_family = "wasm"))]
 fn strip_verbatim(path: &Path) -> String {
     let s = path.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+    s.strip_prefix(r"\\?\")
+        .map_or_else(|| s.clone(), str::to_string)
 }
 
 #[cfg(not(target_family = "wasm"))]

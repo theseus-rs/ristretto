@@ -45,13 +45,28 @@ use tracing::{Level, debug, event_enabled};
 pub(crate) const INSTRUCTION_BATCH_SIZE: usize = 256;
 
 /// Whether a call target has already been bound to its VM's intrinsic registry.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum IntrinsicBinding {
     /// Host calls and other uncached paths still require a lookup.
     #[default]
     Unresolved,
     /// Cached implementation or a cached miss for the actual target.
     Resolved(Option<crate::intrinsic_methods::IntrinsicMethod>),
+}
+
+impl std::fmt::Debug for IntrinsicBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unresolved => f.write_str("Unresolved"),
+            Self::Resolved(None) => f.write_str("Resolved(None)"),
+            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Sync(_))) => {
+                f.write_str("Resolved(Some(Sync(..)))")
+            }
+            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Async(_))) => {
+                f.write_str("Resolved(Some(Async(..)))")
+            }
+        }
+    }
 }
 
 /// A resolved Java method invocation that the thread trampoline must dispatch.
@@ -363,7 +378,7 @@ impl Frame {
     /// JIT execution uses this frame for stack walking without allocating interpreter locals or an
     /// operand stack. The thread owns interpreter storage separately.
     pub fn new(thread: &Weak<Thread>, class: &Arc<Class>, method: &Arc<Method>) -> Self {
-        Frame {
+        Self {
             thread: thread.clone(),
             class: class.clone(),
             method: method.clone(),
@@ -2021,7 +2036,7 @@ impl Frame {
     }
 
     async fn handle_error_with_stack(
-        frame: &Frame,
+        frame: &Self,
         stack: &mut OperandStack,
         error: crate::Error,
     ) -> Result<()> {
@@ -2236,7 +2251,7 @@ impl ristretto_types::Frame for Frame {
     }
 
     fn program_counter(&self) -> usize {
-        Frame::program_counter(self)
+        Self::program_counter(self)
     }
 }
 

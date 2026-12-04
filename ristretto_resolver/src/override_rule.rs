@@ -95,7 +95,7 @@ mod tests {
         assert!(broad.matches(&key));
         assert_eq!(broad.specificity(), 0);
 
-        let mut exact = broad.clone();
+        let mut exact = broad;
         exact.extension = Some("zip".to_string());
         exact.classifier = Some(Some("tests".to_string()));
         assert!(exact.matches(&key));

@@ -61,9 +61,8 @@ struct LoadedLibrary {
 }
 
 impl fmt::Debug for LoadedLibrary {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LoadedLibrary")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedLibrary")
             .field("name", &self.name)
             .field(
                 "kind",
@@ -85,9 +84,8 @@ pub struct NativeLibraries {
 }
 
 impl fmt::Debug for NativeLibraries {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("NativeLibraries")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeLibraries")
             .field("next_handle", &self.next_handle.load(Ordering::Relaxed))
             .field("library_count", &self.libraries.read().len())
             .field("initialized_count", &self.initialized.read().len())
@@ -164,7 +162,7 @@ impl NativeLibraries {
             // SAFETY: the symbol is not invoked here. Its address is valid while the Library is
             // retained in this manager.
             let symbol = unsafe { library.get::<unsafe extern "C" fn()>(name.as_bytes()) }.ok()?;
-            let address = *symbol as usize;
+            let address = (*symbol as *const ()).addr();
             i64::try_from(address).ok()
         }
         #[cfg(target_family = "wasm")]
@@ -192,10 +190,9 @@ impl NativeLibraries {
                 };
                 for name in names {
                     // SAFETY: the symbol is not invoked here and the library remains loaded.
-                    if let Ok(symbol) =
-                        unsafe { dynamic.get::<unsafe extern "C" fn()>(name.as_bytes()) }
-                    {
-                        let address = *symbol as usize;
+                    let symbol = unsafe { dynamic.get::<unsafe extern "C" fn()>(name.as_bytes()) };
+                    if let Ok(symbol) = symbol {
+                        let address = (*symbol as *const ()).addr();
                         if let Ok(address) = i64::try_from(address) {
                             return Some((*handle, address));
                         }

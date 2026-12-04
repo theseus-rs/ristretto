@@ -115,14 +115,14 @@ pub fn bootstrap_ratio(left: &[f64], right: &[f64]) -> Result<(Option<f64>, Opti
     let mut ratios = Vec::with_capacity(10_000);
     for _ in 0..10_000 {
         let mut resample = |values: &[f64]| -> Result<f64> {
-            let draws = (0..values.len())
-                .map(|_| {
-                    values
-                        .get(rng.index(values.len())?)
-                        .copied()
-                        .context("Invalid random index")
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let draws = std::iter::repeat_with(|| {
+                values
+                    .get(rng.index(values.len())?)
+                    .copied()
+                    .context("Invalid random index")
+            })
+            .take(values.len())
+            .collect::<Result<Vec<_>>>()?;
             median(&draws)
         };
         ratios.push(resample(left)? / resample(right)?);
@@ -174,17 +174,13 @@ pub fn summarize(records: &[Value], selected: &[Workload], forks: usize) -> Resu
             ensure!(center > 0.0, "Zero elapsed time");
             centers.push(center);
             let mean = medians.iter().sum::<f64>() / medians.len() as f64;
-            let cv = if medians.len() > 1 {
-                Some(
-                    (medians.iter().map(|n| (n - mean).powi(2)).sum::<f64>()
-                        / (medians.len() - 1) as f64)
-                        .sqrt()
-                        / mean
-                        * 100.0,
-                )
-            } else {
-                None
-            };
+            let cv = (medians.len() > 1).then(|| {
+                (medians.iter().map(|n| (n - mean).powi(2)).sum::<f64>()
+                    / (medians.len() - 1) as f64)
+                    .sqrt()
+                    / mean
+                    * 100.0
+            });
             let rss = group
                 .iter()
                 .map(|r| number(r, "peak_rss_bytes"))

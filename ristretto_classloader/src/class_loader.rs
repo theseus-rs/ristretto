@@ -55,12 +55,12 @@ static ARRAY_CLASS_TEMPLATE: LazyLock<Result<ClassFile<'static>>> = LazyLock::ne
 /// - [JVMS §5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html)
 #[derive(Debug)]
 pub struct ClassLoader {
-    this: Weak<ClassLoader>,
+    this: Weak<Self>,
     bindings: Arc<crate::loading_constraints::LoaderBindings>,
     name: String,
     loader_type: Option<ClassLoaderType>,
     class_path: ClassPath,
-    parent: Arc<RwLock<Option<Arc<ClassLoader>>>>,
+    parent: Arc<RwLock<Option<Arc<Self>>>>,
     classes: Arc<RwLock<AHashMap<JavaString, Arc<Class>>>>,
     object: Arc<RwLock<Option<Value>>>,
     /// Module configuration for JPMS support.
@@ -88,7 +88,7 @@ impl ClassLoader {
         loader_type: Option<ClassLoaderType>,
         class_path: ClassPath,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak_self| ClassLoader {
+        Arc::new_cyclic(|weak_self| Self {
             this: weak_self.clone(),
             bindings: Arc::default(),
             name: name.to_string(),
@@ -121,7 +121,7 @@ impl ClassLoader {
     }
 
     /// Get the parent class loader.
-    pub async fn parent(&self) -> Option<Arc<ClassLoader>> {
+    pub async fn parent(&self) -> Option<Arc<Self>> {
         let parent_guard = self.parent.read().await;
         if let Some(parent) = parent_guard.as_ref() {
             return Some(parent.clone());
@@ -130,7 +130,7 @@ impl ClassLoader {
     }
 
     /// Set the parent class loader.
-    pub async fn set_parent(&self, parent: Option<Arc<ClassLoader>>) {
+    pub async fn set_parent(&self, parent: Option<Arc<Self>>) {
         let mut parent_guard = self.parent.write().await;
         *parent_guard = parent;
     }
@@ -233,7 +233,7 @@ impl ClassLoader {
     /// (if any) the class belongs to. Uses a synchronous lock to avoid async overhead.
     fn set_class_module_name(&self, class: &Arc<Class>, class_name: &str) -> Result<()> {
         let config_guard = self.module_configuration.read();
-        if let Some(ref config) = *config_guard {
+        if let Some(config) = config_guard.as_ref() {
             // Extract package from class name (e.g., "java/lang/String" -> "java/lang")
             let package = Self::package_from_class_name(class_name);
             if let Some(module_name) = config.find_module_for_package(package) {
@@ -252,12 +252,9 @@ impl ClassLoader {
     /// - `MyClass` -> empty string (default package)
     #[must_use]
     pub fn package_from_class_name(class_name: &str) -> &str {
-        if let Some(last_slash) = class_name.rfind('/') {
-            &class_name[..last_slash]
-        } else {
-            // Default package
-            ""
-        }
+        class_name
+            .rsplit_once('/')
+            .map_or("", |(package, _)| package)
     }
 
     /// Impose equality of a reference type in two initiating loader namespaces without loading it.
@@ -425,7 +422,8 @@ impl ClassLoader {
         name: &JavaStr,
         array_base_class: Option<Arc<Class>>,
     ) -> Result<(Arc<Class>, bool)> {
-        if let Some(class) = self.classes.read().await.get(name).cloned() {
+        let cached = self.classes.read().await.get(name).cloned();
+        if let Some(class) = cached {
             return Ok((class, true));
         }
         let mut class_file = ARRAY_CLASS_TEMPLATE
@@ -573,7 +571,7 @@ impl ClassLoader {
     /// # Errors
     ///
     /// Returns an error if the classloader has already been dropped.
-    pub async fn bootstrap(&self) -> Result<Arc<ClassLoader>> {
+    pub async fn bootstrap(&self) -> Result<Arc<Self>> {
         let mut current = self.this.upgrade().ok_or_else(|| {
             InternalError("classloader self reference has already been dropped".to_string())
         })?;

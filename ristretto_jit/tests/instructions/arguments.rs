@@ -18,7 +18,7 @@ fn missing_argument_is_rejected_before_generated_entry() -> Result<()> {
 
 #[test]
 fn generated_signatures_cover_inline_heap_and_cloned_entries() -> Result<()> {
-    for count in [0_usize, 1, 8, 9, 10, 127] {
+    for count in [0usize, 1, 8, 9, 10, 127] {
         let descriptor = format!("({})I", "I".repeat(count));
         let code = if count == 0 {
             vec![Instruction::Bipush(42), Instruction::Ireturn]

@@ -47,7 +47,7 @@ impl AttributeContext<'_> {
 pub(crate) fn verify(
     class_file: &ClassFile<'_>,
     attributes: &[Attribute],
-    context: AttributeContext,
+    context: AttributeContext<'_>,
 ) -> Result<()> {
     verify_with_code_info(class_file, attributes, context, None)
 }
@@ -55,7 +55,7 @@ pub(crate) fn verify(
 pub(crate) fn verify_with_code_info(
     class_file: &ClassFile<'_>,
     attributes: &[Attribute],
-    context: AttributeContext,
+    context: AttributeContext<'_>,
     code_info: Option<&CodeInfo>,
 ) -> Result<()> {
     let location = context.location();
@@ -73,7 +73,7 @@ fn verify_attribute(
     class_file: &ClassFile<'_>,
     attribute: &Attribute,
     previous: &[Attribute],
-    context: AttributeContext,
+    context: AttributeContext<'_>,
     code_info: Option<&CodeInfo>,
 ) -> Result<()> {
     match (attribute, context) {
@@ -566,7 +566,7 @@ fn verify_parameter_annotations(
 
 fn verify_annotation_target(
     class_file: &ClassFile<'_>,
-    context: AttributeContext,
+    context: AttributeContext<'_>,
     target: &TargetType,
 ) -> Result<()> {
     let tag = target.target_type();
@@ -650,7 +650,7 @@ fn verify_annotation_target(
 
 fn verify_type_annotations(
     class_file: &ClassFile<'_>,
-    context: AttributeContext,
+    context: AttributeContext<'_>,
     type_annotations: &[TypeAnnotation],
 ) -> Result<()> {
     for type_annotation in type_annotations {
@@ -844,7 +844,7 @@ mod tests {
     fn verify(
         class_file: &ClassFile<'_>,
         attributes: &[Attribute],
-        context: AttributeContext,
+        context: AttributeContext<'_>,
     ) -> Result<()> {
         let location = context.location();
         for (index, attribute) in attributes.iter().enumerate() {
@@ -1078,7 +1078,7 @@ mod tests {
         // Invalid class_info_index
         let inner_class_invalid_class = InnerClass {
             class_info_index: 5,
-            ..inner_class.clone()
+            ..inner_class
         };
         let attribute_invalid_class = Attribute::InnerClasses {
             name_index: 0,
@@ -1092,7 +1092,7 @@ mod tests {
         // Invalid outer_class_info_index
         let inner_class_invalid_outer = InnerClass {
             outer_class_info_index: 5,
-            ..inner_class.clone()
+            ..inner_class
         };
         let attribute_invalid_outer = Attribute::InnerClasses {
             name_index: 0,
@@ -1106,7 +1106,7 @@ mod tests {
         // Invalid name_index
         let inner_class_invalid_name = InnerClass {
             name_index: 1,
-            ..inner_class.clone()
+            ..inner_class
         };
         let attribute_invalid_name = Attribute::InnerClasses {
             name_index: 0,
@@ -1589,7 +1589,7 @@ mod tests {
                     const_value_index: 3,
                 },
             }],
-            ..annotation.clone()
+            ..annotation
         };
         let attribute_invalid_name = Attribute::RuntimeVisibleAnnotations {
             name_index: 0,
@@ -1607,7 +1607,7 @@ mod tests {
                     const_value_index: 1,
                 },
             }],
-            ..annotation.clone()
+            ..annotation
         };
         let attribute_invalid_value = Attribute::RuntimeVisibleAnnotations {
             name_index: 0,
@@ -1641,7 +1641,7 @@ mod tests {
                     },
                 },
             }],
-            ..annotation.clone()
+            ..annotation
         };
         assert!(matches!(
             verify(

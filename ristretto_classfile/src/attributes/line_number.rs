@@ -67,7 +67,7 @@ impl fmt::Display for LineNumber {
     ///
     /// assert_eq!(ln_entry.to_string(), "5: 42");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.start_pc, self.line_number)
     }
 }
@@ -97,8 +97,8 @@ impl LineNumber {
     /// assert_eq!(ln_entry.line_number, 20);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<LineNumber> {
-        let line_number = LineNumber {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
+        let line_number = Self {
             start_pc: bytes.read_u16()?,
             line_number: bytes.read_u16()?,
         };
@@ -152,8 +152,8 @@ mod test {
 
         assert_eq!("1: 42", line_number.to_string());
 
-        line_number.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        line_number.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(line_number, LineNumber::from_bytes(&mut bytes)?);

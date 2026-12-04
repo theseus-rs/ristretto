@@ -46,7 +46,7 @@ fn run() -> Result<()> {
     gc.start();
     #[cfg(target_family = "wasm")]
     assert_eq!(gc.registered_workers(), 0);
-    let root = Gc::try_new(&gc, vec![7_u8; 1024 * 1024])?.into_rooted();
+    let root = Gc::try_new(&gc, vec![7u8; 1024 * 1024])?.into_rooted();
     let weak = GcWeak::new(&root, ReferenceKind::Weak, 0);
     gc.collect_full()?;
     assert_eq!(root.first(), Some(&7));
@@ -55,14 +55,14 @@ fn run() -> Result<()> {
     gc.collect_full()?;
     assert!(weak.upgrade().is_none());
     assert_eq!(gc.managed_bytes(), 0);
-    assert!(Gc::try_new(&gc, vec![0_u8; 4 * 1024 * 1024]).is_err());
+    assert!(Gc::try_new(&gc, vec![0u8; 4 * 1024 * 1024]).is_err());
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     assert_clock_free_statistics(&gc)?;
     // Exercise the same old-to-young barrier and weak decisions without OS threads.
     let parent = Gc::try_new(&gc, RwLock::new(Vec::<Gc<Vec<u8>>>::new()))?.into_rooted();
     gc.collect_full()?;
     gc.collect_full()?;
-    let child = Gc::try_new(&gc, vec![9_u8; 128])?.into_rooted();
+    let child = Gc::try_new(&gc, vec![9u8; 128])?.into_rooted();
     let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);
     parent.write().push(child);
     gc.collect_young();
@@ -95,7 +95,7 @@ fn run() -> Result<()> {
             .build(),
     );
     let mut live = Vec::new();
-    for i in 0..32_u64 {
+    for i in 0..32u64 {
         let values: HeapBuffer<_> = vec![i; 64].into();
         live.push(Some(Gc::try_new(&compact, RwLock::new(values))?));
     }
@@ -125,10 +125,10 @@ fn locked_leaf_smoke() -> Result<()> {
                 .allocation_threshold(usize::MAX)
                 .build(),
         );
-        let root = Gc::try_new(&gc, RwLock::new(42_u64))?;
+        let root = Gc::try_new(&gc, RwLock::new(42u64))?;
         let mut guard = root.write();
         for cycle in 1..=3 {
-            drop(Gc::try_new(&gc, 7_u64)?);
+            drop(Gc::try_new(&gc, 7u64)?);
             gc.collect();
             for _ in 0..10_000 {
                 if gc.step() {
@@ -189,10 +189,10 @@ fn reference_construction_smoke() -> Result<()> {
                     .allocation_threshold(usize::MAX)
                     .build(),
             );
-            let target = Gc::try_new(&gc, 42_u64)?;
+            let target = Gc::try_new(&gc, 42u64)?;
             let weak = GcWeak::new(&target, kind, 0);
             drop(target);
-            drop(Gc::try_new(&gc, 7_u64)?);
+            drop(Gc::try_new(&gc, 7u64)?);
             let owner = Gc::try_new(&gc, Reference(weak))?;
             drop(owner);
             gc.stop()?;
@@ -228,7 +228,7 @@ fn recovery() -> Result<()> {
     finish(async {
         for _ in 0..12 {
             let buffer =
-                HeapBuffer::try_with_fn_in_async(&cooperative, 128 * 1024, |_| Ok(9_u8)).await?;
+                HeapBuffer::try_with_fn_in_async(&cooperative, 128 * 1024, |_| Ok(9u8)).await?;
             let root = Gc::try_new_async(&cooperative, RwLock::new(buffer)).await?;
             assert_eq!(root.read().last(), Some(&9));
         }
@@ -280,7 +280,7 @@ fn context_smoke() -> Result<()> {
             .build(),
     );
     let context = gc.register_context();
-    let root = context.with(|| Gc::try_new(&gc, 42_u64))?;
+    let root = context.with(|| Gc::try_new(&gc, 42u64))?;
     gc.collect();
     let _ = gc.step();
     context.with(|| drop(root));

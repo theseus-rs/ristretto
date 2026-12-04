@@ -7,7 +7,7 @@
 /// This allows for custom cleanup logic such as closing file handles, releasing
 /// system resources, or performing other cleanup operations.
 ///
-/// # Safety
+/// # Contract
 ///
 /// The `finalize` method should not:
 /// - Access other garbage-collected objects (they may already be finalized)
@@ -31,5 +31,7 @@ pub(crate) type FinalizerFn = unsafe fn(*const ());
 /// `ptr` must point to a live T whose finalizer has not previously run.
 pub(crate) unsafe fn finalize<T: Finalize>(ptr: *const ()) {
     // SAFETY: the caller retains the original typed allocation until this returns.
-    unsafe { (&*ptr.cast::<T>()).finalize() };
+    unsafe {
+        (&*ptr.cast::<T>()).finalize();
+    }
 }

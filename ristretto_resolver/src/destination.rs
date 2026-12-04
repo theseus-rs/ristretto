@@ -106,9 +106,8 @@ pub struct FileTransaction {
 
 #[cfg(not(target_family = "wasm"))]
 impl fmt::Debug for FileTransaction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("FileTransaction")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileTransaction")
             .field("temporary_path", &self.temporary_path)
             .field("final_path", &self.final_path)
             .finish_non_exhaustive()

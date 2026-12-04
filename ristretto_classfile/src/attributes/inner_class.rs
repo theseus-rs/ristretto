@@ -98,13 +98,13 @@ impl InnerClass {
     /// assert_eq!(inner_class.access_flags, NestedClassAccessFlags::PUBLIC);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<InnerClass> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let class_info_index = bytes.read_u16()?;
         let outer_class_info_index = bytes.read_u16()?;
         let name_index = bytes.read_u16()?;
         let access_flags = NestedClassAccessFlags::from_bytes(bytes)?;
 
-        let inner_class = InnerClass {
+        let inner_class = Self {
             class_info_index,
             outer_class_info_index,
             name_index,
@@ -172,7 +172,7 @@ impl fmt::Display for InnerClass {
     ///     "class_info_index: 10, outer_class_info_index: 5, name_index: 12, access_flags: (0x0009) ACC_PUBLIC, ACC_STATIC",
     /// );
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "class_info_index: {}, outer_class_info_index: {}, name_index: {}, access_flags: {}",
@@ -210,8 +210,8 @@ mod test {
         let expected_value = [0, 1, 0, 2, 0, 3, 0, 1];
 
         let mut bytes = Vec::new();
-        inner_class.clone().to_bytes(&mut bytes)?;
-        assert_eq!(expected_value, &bytes[..]);
+        inner_class.to_bytes(&mut bytes)?;
+        assert_eq!(expected_value, &*bytes);
 
         let mut bytes = ByteReader::new(&expected_value);
         assert_eq!(inner_class, InnerClass::from_bytes(&mut bytes)?);

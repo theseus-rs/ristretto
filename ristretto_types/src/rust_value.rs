@@ -22,20 +22,20 @@ pub enum ValueConversion<'a> {
 }
 
 impl Debug for ValueConversion<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Ready(future) => formatter.debug_tuple("Ready").field(future).finish(),
-            Self::Async(_) => formatter.write_str("Async(..)"),
+            Self::Ready(future) => f.debug_tuple("Ready").field(future).finish(),
+            Self::Async(_) => f.write_str("Async(..)"),
         }
     }
 }
 
 impl Future for ValueConversion<'_> {
     type Output = crate::Result<Value>;
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.get_mut() {
-            Self::Ready(future) => Pin::new(future).poll(context),
-            Self::Async(future) => future.as_mut().poll(context),
+            Self::Ready(future) => Pin::new(future).poll(cx),
+            Self::Async(future) => future.as_mut().poll(cx),
         }
     }
 }
@@ -501,17 +501,17 @@ mod tests {
             Box::new(vec![false, true]),
             Box::new(vec!['a', '\u{1f600}']),
             Box::new(vec![i8::MIN, i8::MAX]),
-            Box::new(vec![0_u8, u8::MAX]),
+            Box::new(vec![0u8, u8::MAX]),
             Box::new(vec![i16::MIN, i16::MAX]),
-            Box::new(vec![0_u16, u16::MAX]),
+            Box::new(vec![0u16, u16::MAX]),
             Box::new(vec![i32::MIN, i32::MAX]),
-            Box::new(vec![0_u32, u32::MAX]),
+            Box::new(vec![0u32, u32::MAX]),
             Box::new(vec![i64::MIN, i64::MAX]),
-            Box::new(vec![0_u64, u64::MAX]),
+            Box::new(vec![0u64, u64::MAX]),
             Box::new(vec![isize::MIN, isize::MAX]),
-            Box::new(vec![0_usize, usize::MAX]),
-            Box::new(vec![-0.0_f32, f32::from_bits(0x7f80_0001)]),
-            Box::new(vec![-0.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)]),
+            Box::new(vec![0usize, usize::MAX]),
+            Box::new(vec![-0.0f32, f32::from_bits(0x7f80_0001)]),
+            Box::new(vec![-0.0f64, f64::from_bits(0x7ff0_0000_0000_0001)]),
         ];
         for compact in [false, true] {
             let gc = GarbageCollector::with_config(
@@ -542,7 +542,7 @@ mod tests {
         }
         let gc = GarbageCollector::new();
         let custom = Custom(std::rc::Rc::new(42));
-        let inputs: [&dyn RustValue; 2] = [&7_i32, &custom];
+        let inputs: [&dyn RustValue; 2] = [&7i32, &custom];
         for (input, expected) in inputs.into_iter().zip([7, 42]) {
             let future = input.try_to_value_async(&gc);
             assert!(matches!(&future, ValueConversion::Ready(_)));
@@ -568,8 +568,8 @@ mod tests {
                     .max_pause_time_us(0)
                     .build(),
             );
-            let live = Gc::try_new(&gc, vec![1_u8; 400 * 1024])?;
-            let input = vec![9_u8; 200 * 1024];
+            let live = Gc::try_new(&gc, vec![1u8; 400 * 1024])?;
+            let input = vec![9u8; 200 * 1024];
             let done = Cell::new(false);
             let ticks = Cell::new(0);
             let allocation = async {

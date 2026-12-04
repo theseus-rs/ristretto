@@ -17,7 +17,7 @@
 //!
 //! # Examples
 //!
-//! ```rust
+//! ```text
 //! use ristretto_classfile::{JavaStr, JavaString};
 //!
 //! // Create from a Rust string (converts UTF-8 -> MUTF-8)
@@ -31,7 +31,6 @@
 //!
 //! // Convert back to Rust string
 //! assert_eq!(java_str.to_rust_string(), "Hello, World!");
-//! # Ok::<(), ristretto_classfile::Error>(())
 //! ```
 
 use crate::Result;
@@ -78,11 +77,11 @@ impl JavaStr {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[inline]
-    pub fn from_mutf8(bytes: &[u8]) -> Result<&JavaStr> {
+    pub fn from_mutf8(bytes: &[u8]) -> Result<&Self> {
         mutf8::validate(bytes)?;
         // SAFETY: JavaStr is #[repr(transparent)] over [u8], and we just validated the bytes.
         #[expect(unsafe_code)]
-        Ok(unsafe { JavaStr::from_mutf8_unchecked(bytes) })
+        Ok(unsafe { Self::from_mutf8_unchecked(bytes) })
     }
 
     /// Creates a `&JavaStr` from a byte slice without validation.
@@ -93,9 +92,9 @@ impl JavaStr {
     #[must_use]
     #[inline]
     #[expect(unsafe_code, clippy::ref_as_ptr)]
-    pub unsafe fn from_mutf8_unchecked(bytes: &[u8]) -> &JavaStr {
+    pub unsafe fn from_mutf8_unchecked(bytes: &[u8]) -> &Self {
         // SAFETY: caller guarantees bytes are valid MUTF-8
-        unsafe { &*(bytes as *const [u8] as *const JavaStr) }
+        unsafe { &*(bytes as *const [u8] as *const Self) }
     }
 
     /// Creates a `&JavaStr` from a Rust `&str`.
@@ -110,7 +109,7 @@ impl JavaStr {
     ///
     /// Returns an error if the string contains characters that require different encoding in
     /// MUTF-8 (null bytes or supplementary characters). In such cases, use [`JavaString::from`].
-    pub fn try_from_str(s: &str) -> Result<&JavaStr> {
+    pub fn try_from_str(s: &str) -> Result<&Self> {
         let bytes = s.as_bytes();
         if mutf8::conversion(s) != mutf8::Conversion::None {
             return Err(FromUtf8Error(
@@ -120,7 +119,7 @@ impl JavaStr {
         // The bytes are identical in UTF-8 and MUTF-8
         // SAFETY: JavaStr is #[repr(transparent)] over [u8]
         #[expect(unsafe_code, clippy::ref_as_ptr)]
-        Ok(unsafe { &*(bytes as *const [u8] as *const JavaStr) })
+        Ok(unsafe { &*(bytes as *const [u8] as *const Self) })
     }
 
     /// Returns the raw MUTF-8 bytes.
@@ -142,7 +141,7 @@ impl JavaStr {
     /// let constant = Constant::Utf8(JavaStr::cow_from_str("(IDJ)V"));
     /// ```
     #[must_use]
-    pub fn cow_from_str(s: &str) -> Cow<'_, JavaStr> {
+    pub fn cow_from_str(s: &str) -> Cow<'_, Self> {
         let conversion = mutf8::conversion(s);
         if conversion == mutf8::Conversion::None {
             // SAFETY: UTF-8 without NUL or supplementary characters is valid MUTF-8.
@@ -311,7 +310,7 @@ impl fmt::Display for JavaStr {
 }
 
 impl PartialEq for JavaStr {
-    fn eq(&self, other: &JavaStr) -> bool {
+    fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
@@ -383,7 +382,7 @@ impl Iterator for Mutf8CharIter<'_> {
                     return Some('\u{FFFD}');
                 }
                 let byte2 = self.bytes.get(self.pos + 1).copied().unwrap_or(0);
-                let code = u32::from(byte1 & 0x1F) << 6 | u32::from(byte2 & 0x3F);
+                let code = (u32::from(byte1 & 0x1F) << 6) | u32::from(byte2 & 0x3F);
                 self.pos += 2;
                 Some(char::from_u32(code).unwrap_or('\u{FFFD}'))
             }
@@ -394,8 +393,8 @@ impl Iterator for Mutf8CharIter<'_> {
                 }
                 let byte2 = self.bytes.get(self.pos + 1).copied().unwrap_or(0);
                 let byte3 = self.bytes.get(self.pos + 2).copied().unwrap_or(0);
-                let ch = u32::from(byte1 & 0x0F) << 12
-                    | u32::from(byte2 & 0x3F) << 6
+                let ch = (u32::from(byte1 & 0x0F) << 12)
+                    | (u32::from(byte2 & 0x3F) << 6)
                     | u32::from(byte3 & 0x3F);
 
                 let mut decoded = None;
@@ -406,8 +405,8 @@ impl Iterator for Mutf8CharIter<'_> {
                     if next1 == 0xED {
                         let next2 = self.bytes.get(self.pos + 4).copied().unwrap_or(0);
                         let next3 = self.bytes.get(self.pos + 5).copied().unwrap_or(0);
-                        let low = u32::from(next1 & 0x0F) << 12
-                            | u32::from(next2 & 0x3F) << 6
+                        let low = (u32::from(next1 & 0x0F) << 12)
+                            | (u32::from(next2 & 0x3F) << 6)
                             | u32::from(next3 & 0x3F);
                         if (0xDC00..=0xDFFF).contains(&low) {
                             let code = 0x1_0000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
@@ -452,13 +451,13 @@ impl PartialEq<JavaStr> for str {
 }
 
 impl PartialOrd for JavaStr {
-    fn partial_cmp(&self, other: &JavaStr) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for JavaStr {
-    fn cmp(&self, other: &JavaStr) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
     }
 }
@@ -475,8 +474,8 @@ impl AsRef<[u8]> for JavaStr {
     }
 }
 
-impl AsRef<JavaStr> for JavaStr {
-    fn as_ref(&self) -> &JavaStr {
+impl AsRef<Self> for JavaStr {
+    fn as_ref(&self) -> &Self {
         self
     }
 }
@@ -514,8 +513,8 @@ pub struct JavaString(Vec<u8>);
 impl JavaString {
     /// Creates a new empty `JavaString`.
     #[must_use]
-    pub const fn new() -> JavaString {
-        JavaString(Vec::new())
+    pub const fn new() -> Self {
+        Self(Vec::new())
     }
 
     /// Creates a `JavaString` from raw MUTF-8 bytes, validating the encoding.
@@ -534,9 +533,9 @@ impl JavaString {
     /// assert_eq!(java_string.len(), 2);
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
-    pub fn from_mutf8(bytes: Vec<u8>) -> Result<JavaString> {
+    pub fn from_mutf8(bytes: Vec<u8>) -> Result<Self> {
         mutf8::validate(&bytes)?;
-        Ok(JavaString(bytes))
+        Ok(Self(bytes))
     }
 
     /// Creates a `JavaString` from raw MUTF-8 bytes without validation.
@@ -546,8 +545,8 @@ impl JavaString {
     /// The caller must ensure that the bytes are valid Modified UTF-8.
     #[must_use]
     #[expect(unsafe_code)]
-    pub unsafe fn from_mutf8_unchecked(bytes: Vec<u8>) -> JavaString {
-        JavaString(bytes)
+    pub unsafe fn from_mutf8_unchecked(bytes: Vec<u8>) -> Self {
+        Self(bytes)
     }
 
     /// Returns a reference to the underlying bytes as a `JavaStr`.
@@ -569,7 +568,7 @@ impl JavaString {
 
 impl Default for JavaString {
     fn default() -> Self {
-        JavaString::new()
+        Self::new()
     }
 }
 
@@ -600,40 +599,40 @@ impl AsRef<[u8]> for JavaString {
 }
 
 impl From<&str> for JavaString {
-    fn from(s: &str) -> JavaString {
-        JavaString(mutf8::to_bytes_lossless(s))
+    fn from(s: &str) -> Self {
+        Self(mutf8::to_bytes_lossless(s))
     }
 }
 
 impl From<String> for JavaString {
-    fn from(s: String) -> JavaString {
+    fn from(s: String) -> Self {
         // Reuse the owned buffer when UTF-8 and MUTF-8 have identical bytes.
         let conversion = mutf8::conversion(&s);
         if conversion == mutf8::Conversion::None {
-            JavaString(s.into_bytes())
+            Self(s.into_bytes())
         } else {
-            JavaString(mutf8::encode_mutf8(&s, conversion))
+            Self(mutf8::encode_mutf8(&s, conversion))
         }
     }
 }
 
 impl From<&JavaStr> for JavaString {
-    fn from(s: &JavaStr) -> JavaString {
+    fn from(s: &JavaStr) -> Self {
         s.to_java_string()
     }
 }
 
 impl From<Cow<'_, str>> for JavaString {
-    fn from(cow: Cow<'_, str>) -> JavaString {
+    fn from(cow: Cow<'_, str>) -> Self {
         match cow {
-            Cow::Borrowed(s) => JavaString::from(s),
-            Cow::Owned(s) => JavaString::from(s),
+            Cow::Borrowed(s) => Self::from(s),
+            Cow::Owned(s) => Self::from(s),
         }
     }
 }
 
 impl From<JavaString> for Cow<'static, JavaStr> {
-    fn from(s: JavaString) -> Cow<'static, JavaStr> {
+    fn from(s: JavaString) -> Self {
         Cow::Owned(s)
     }
 }
@@ -651,7 +650,7 @@ impl fmt::Display for JavaString {
 }
 
 impl PartialEq for JavaString {
-    fn eq(&self, other: &JavaString) -> bool {
+    fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
@@ -693,13 +692,13 @@ impl PartialEq<JavaString> for &str {
 }
 
 impl PartialOrd for JavaString {
-    fn partial_cmp(&self, other: &JavaString) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for JavaString {
-    fn cmp(&self, other: &JavaString) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
     }
 }
@@ -1025,9 +1024,16 @@ mod tests {
     #[test]
     #[expect(unsafe_code)]
     fn test_unchecked_invalid_bytes_use_lossy_fallbacks() {
+        // SAFETY: `JavaStr` is `#[repr(transparent)]` over `[u8]`, and `0xFF` is classified as a
+        // special sequence by `mutf8::has_mutf8_specials`, so `as_str()` returns `None` without
+        // invoking `std::str::from_utf8_unchecked`. This test intentionally exercises the lossy
+        // fallback path in `to_rust_string()`.
         let invalid = unsafe { JavaStr::from_mutf8_unchecked(&[0xFF]) };
         assert_eq!(invalid.to_rust_string(), "\u{FFFD}");
 
+        // SAFETY: `JavaString` wraps `Vec<u8>`, and `0xFF` causes `as_str()` to return `None`
+        // without invoking `std::str::from_utf8_unchecked`. This test intentionally exercises the
+        // lossy fallback paths in `Debug` and `Display`.
         let java_string = unsafe { JavaString::from_mutf8_unchecked(vec![0xFF]) };
         assert_eq!(format!("{java_string:?}"), "\"�\"");
         assert_eq!(format!("{java_string}"), "�");

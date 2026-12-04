@@ -512,14 +512,18 @@ unsafe impl<T: Trace> Trace for HeapBuffer<T> {
     unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
         for item in &mut self.data {
             // SAFETY: elements belong to `owner`.
-            unsafe { item.unroot(owner) };
+            unsafe {
+                item.unroot(owner);
+            }
         }
     }
 
     unsafe fn attach(&mut self, owner: crate::TraceOwner<'_>) {
         for item in &mut self.data {
             // SAFETY: elements belong to `owner`.
-            unsafe { item.attach(owner) };
+            unsafe {
+                item.attach(owner);
+            }
         }
     }
 }

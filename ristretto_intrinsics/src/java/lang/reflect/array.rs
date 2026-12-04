@@ -150,9 +150,9 @@ fn not_an_array() -> ristretto_types::Error {
 fn set_array_element<T>(array: &mut [T], index: i32, value: T) -> Result<()> {
     let len = array.len();
     let idx = to_array_index(index, len)?;
-    let element = array.get_mut(idx).ok_or(ristretto_types::Error::from(
-        ArrayIndexOutOfBoundsException { index, length: len },
-    ))?;
+    let element = array.get_mut(idx).ok_or_else(|| {
+        ristretto_types::Error::from(ArrayIndexOutOfBoundsException { index, length: len })
+    })?;
     *element = value;
     Ok(())
 }

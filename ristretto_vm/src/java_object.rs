@@ -183,14 +183,14 @@ impl JavaObject for String {
 }
 
 impl JavaObject for Value {
-    async fn to_object(&self, thread: &Thread) -> Result<Value> {
+    async fn to_object(&self, thread: &Thread) -> Result<Self> {
         match self {
-            Value::Int(value) => value.to_object(thread).await,
-            Value::Long(value) => value.to_object(thread).await,
-            Value::Float(value) => value.to_object(thread).await,
-            Value::Double(value) => value.to_object(thread).await,
-            Value::Object(_) => Ok(self.clone()),
-            Value::Unused => Err(InternalError(
+            Self::Int(value) => value.to_object(thread).await,
+            Self::Long(value) => value.to_object(thread).await,
+            Self::Float(value) => value.to_object(thread).await,
+            Self::Double(value) => value.to_object(thread).await,
+            Self::Object(_) => Ok(self.clone()),
+            Self::Unused => Err(InternalError(
                 "Cannot convert unused value to object".to_string(),
             )),
         }
@@ -992,7 +992,7 @@ mod tests {
         let object = value.as_object_ref()?;
         assert_eq!(Value::Int(1), object.value("coder")?);
         let array = object.value("value")?;
-        let expected: Vec<i8> = [0xd800_u16, 0x0061, 0xdfff]
+        let expected: Vec<i8> = [0xd800u16, 0x0061, 0xdfff]
             .into_iter()
             .flat_map(|unit| unit.to_ne_bytes().map(u8::cast_signed))
             .collect();

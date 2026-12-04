@@ -304,6 +304,7 @@ fn native_encoding() -> Cow<'static, str> {
         unsafe extern "system" {
             fn GetACP() -> u32;
         }
+        // SAFETY: `GetACP` takes no arguments and returns the current ANSI code page.
         let cp = unsafe { GetACP() };
         code_page_to_charset(cp)
     }
@@ -321,6 +322,7 @@ fn console_output_encoding() -> Cow<'static, str> {
         unsafe extern "system" {
             fn GetConsoleOutputCP() -> u32;
         }
+        // SAFETY: `GetConsoleOutputCP` takes no arguments and returns the console output code page.
         let cp = unsafe { GetConsoleOutputCP() };
         code_page_to_charset(cp)
     }
@@ -338,12 +340,22 @@ fn console_input_encoding() -> Cow<'static, str> {
         unsafe extern "system" {
             fn GetConsoleCP() -> u32;
         }
+        // SAFETY: `GetConsoleCP` takes no arguments and returns the console input code page.
         let cp = unsafe { GetConsoleCP() };
         code_page_to_charset(cp)
     }
     #[cfg(not(target_os = "windows"))]
     {
         Cow::Borrowed("UTF-8")
+    }
+}
+
+/// Converts a Windows code page number to a Java charset name.
+#[cfg(target_os = "windows")]
+fn code_page_to_charset(code_page: u32) -> Cow<'static, str> {
+    match code_page {
+        65001 => Cow::Borrowed("UTF-8"),
+        _ => Cow::Owned(format!("Cp{code_page}")),
     }
 }
 
@@ -390,14 +402,5 @@ mod tests {
             properties.get("java.home").expect("java.home").as_ref()
         );
         Ok(())
-    }
-}
-
-/// Converts a Windows code page number to a Java charset name.
-#[cfg(target_os = "windows")]
-fn code_page_to_charset(code_page: u32) -> Cow<'static, str> {
-    match code_page {
-        65001 => Cow::Borrowed("UTF-8"),
-        _ => Cow::Owned(format!("Cp{code_page}")),
     }
 }

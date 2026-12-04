@@ -57,13 +57,11 @@ pub(crate) fn dup_x2(stack: &mut OperandStack) -> Result<()> {
         let value3 = stack.pop_frame_value()?;
         stack.push_frame_value(value1)?;
         stack.push_frame_value(value3)?;
-        stack.push_frame_value(value2)?;
-        stack.push_frame_value(value1)?;
     } else {
         stack.push_frame_value(value1)?;
-        stack.push_frame_value(value2)?;
-        stack.push_frame_value(value1)?;
     }
+    stack.push_frame_value(value2)?;
+    stack.push_frame_value(value1)?;
     Ok(())
 }
 
@@ -78,11 +76,10 @@ pub(crate) fn dup2(stack: &mut OperandStack) -> Result<()> {
         stack.push_frame_value(value2)?;
         stack.push_frame_value(value1)?;
         stack.push_frame_value(value2)?;
-        stack.push_frame_value(value1)?;
     } else {
         stack.push_frame_value(value1)?;
-        stack.push_frame_value(value1)?;
     }
+    stack.push_frame_value(value1)?;
     Ok(())
 }
 
@@ -98,13 +95,11 @@ pub(crate) fn dup2_x1(stack: &mut OperandStack) -> Result<()> {
         stack.push_frame_value(value2)?;
         stack.push_frame_value(value1)?;
         stack.push_frame_value(value3)?;
-        stack.push_frame_value(value2)?;
-        stack.push_frame_value(value1)?;
     } else {
         stack.push_frame_value(value1)?;
-        stack.push_frame_value(value2)?;
-        stack.push_frame_value(value1)?;
     }
+    stack.push_frame_value(value2)?;
+    stack.push_frame_value(value1)?;
     Ok(())
 }
 
@@ -126,19 +121,15 @@ pub(crate) fn dup2_x2(stack: &mut OperandStack) -> Result<()> {
             stack.push_frame_value(value1)?;
         }
         stack.push_frame_value(value3)?;
-        stack.push_frame_value(value2)?;
+    } else if value2.is_category_1() {
+        let value3 = stack.pop_frame_value()?;
         stack.push_frame_value(value1)?;
+        stack.push_frame_value(value3)?;
     } else {
-        if value2.is_category_1() {
-            let value3 = stack.pop_frame_value()?;
-            stack.push_frame_value(value1)?;
-            stack.push_frame_value(value3)?;
-        } else {
-            stack.push_frame_value(value1)?;
-        }
-        stack.push_frame_value(value2)?;
         stack.push_frame_value(value1)?;
     }
+    stack.push_frame_value(value2)?;
+    stack.push_frame_value(value1)?;
     Ok(())
 }
 

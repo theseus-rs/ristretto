@@ -148,7 +148,7 @@ impl LocalVariables {
             };
             pinned.push(obj);
         }
-        LocalVariables {
+        Self {
             locals: frame_locals,
             gc,
             pinned: Some(pinned),
@@ -157,7 +157,7 @@ impl LocalVariables {
 
     /// Create a new local variables with a maximum size.
     pub fn with_max_size(max_size: usize) -> Self {
-        LocalVariables {
+        Self {
             locals: vec![FrameValue::Unused; max_size],
             gc: None,
             pinned: Some(vec![None; max_size]),

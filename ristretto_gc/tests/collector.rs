@@ -35,8 +35,8 @@ fn test_live_bytes_track_survivors_reclamation_and_cleanup() -> Result<()> {
     collector.start();
     assert_eq!(collector.statistics()?.bytes_live, 0);
 
-    let rooted = Gc::new(&collector, 42_u64);
-    let retained = Gc::new(&collector, 7_u64).into_retained();
+    let rooted = Gc::new(&collector, 42u64);
+    let retained = Gc::new(&collector, 7u64).into_retained();
     let size = size_of::<u64>();
     assert_eq!(collector.statistics()?.bytes_live, 2 * size);
 
@@ -56,7 +56,7 @@ fn test_live_bytes_track_survivors_reclamation_and_cleanup() -> Result<()> {
     assert_eq!(statistics.bytes_freed, size);
     assert_eq!(*retained, 7);
 
-    let another = Gc::new(&collector, 99_u64);
+    let another = Gc::new(&collector, 99u64);
     assert_eq!(collector.statistics()?.bytes_live, 2 * size);
     let statistics = collect_and_wait(&collector)?;
     assert_eq!(statistics.bytes_live, 2 * size);
@@ -83,7 +83,7 @@ fn test_custom_gc_config() {
         ..Configuration::default()
     };
 
-    let collector = GarbageCollector::with_config(config.clone());
+    let collector = GarbageCollector::with_config(config);
     collector.start();
 
     // Test that collector works with custom config
@@ -300,7 +300,7 @@ fn test_reachability_analysis() -> Result<()> {
     #[derive(Debug)]
     struct Node {
         id: usize,
-        children: Vec<Gc<Node>>,
+        children: Vec<Gc<Self>>,
     }
 
     // SAFETY: all strong fields are traced and paired root/demotion hooks forward the owner.
@@ -310,7 +310,10 @@ fn test_reachability_analysis() -> Result<()> {
             self.children.root();
         }
         unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-            unsafe { Trace::unroot(&mut self.children, owner) };
+            // SAFETY: `self.children` is a field of the live traced parent described by `owner`.
+            unsafe {
+                Trace::unroot(&mut self.children, owner);
+            }
         }
         fn trace(&self, collector: &GarbageCollector) {
             for child in &self.children {

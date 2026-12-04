@@ -118,12 +118,12 @@ async fn uncaught_exceptions_are_reported_once_and_remain_failures() -> Result<(
             output(&response.events, "stderr")?.replace("\r\n", "\n")
         );
         assert_eq!("", output(&response.events, "stdout")?);
-        let errors = response
+        let error_count = response
             .events
             .iter()
             .filter(|event| event["type"] == "error")
-            .collect::<Vec<_>>();
-        assert_eq!(1, errors.len());
+            .count();
+        assert_eq!(1, error_count);
         let result = response.events.last().ok_or("missing error")?;
         assert_eq!("error", result["type"]);
         assert_eq!(42, result["id"]);

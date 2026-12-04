@@ -20,7 +20,7 @@ struct Arguments {
 }
 
 impl Parse for Arguments {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let signature = input.parse()?;
         input.parse::<Token![,]>()?;
         let version = input.parse()?;
@@ -67,6 +67,7 @@ fn scan_file(
     inherited: &[Meta],
     entries: &mut Vec<Entry>,
 ) -> Result<()> {
+    #[cfg(not(test))]
     println!("cargo::rerun-if-changed={}", file.display());
     let source = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let parsed = syn::parse_file(&source).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -434,8 +435,8 @@ fn coverage_slices(entries: &[Entry]) -> Result<TokenStream> {
         }
     }
     Ok(quote! {
-        /// Signature lists used by cross-OS registration coverage tests.
-        /// Non-OS configuration predicates are assumed true.
+        #[doc = "Signature lists used by cross-OS registration coverage tests."]
+        #[doc = "Non-OS configuration predicates are assumed true."]
         #[doc(hidden)]
         #[must_use]
         pub fn signatures_for_os(version: &ristretto_classfile::Version, os: &str) -> &'static [&'static str] {
@@ -491,10 +492,10 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
         use ristretto_types::{IntrinsicMetadata, IntrinsicMethod, IntrinsicRegistry, Result, Thread};
         #(#checks)*
         #coverage
-        /// Register compiler-enabled implementations for the selected Java release.
-        ///
-        /// # Errors
-        /// Returns an error if two active implementations have the same signature.
+        #[doc = "Register compiler-enabled implementations for the selected Java release."]
+        #[doc = ""]
+        #[doc = "# Errors"]
+        #[doc = "Returns an error if two active implementations have the same signature."]
         pub fn register<T: Thread + 'static>(registry: &mut IntrinsicRegistry<T>) -> Result<()> {
             #(#registrations)*
             Ok(())

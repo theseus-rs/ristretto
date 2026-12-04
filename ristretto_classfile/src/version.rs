@@ -191,33 +191,33 @@ impl Version {
         }
 
         let version = match major {
-            45 => Version::Java1_0_2 { minor },
-            46 => Version::Java1_2 { minor },
-            47 => Version::Java1_3 { minor },
-            48 => Version::Java1_4 { minor },
-            49 => Version::Java5 { minor },
-            50 => Version::Java6 { minor },
-            51 => Version::Java7 { minor },
-            52 => Version::Java8 { minor },
-            53 => Version::Java9 { minor },
-            54 => Version::Java10 { minor },
-            55 => Version::Java11 { minor },
-            56 => Version::Java12 { minor },
-            57 => Version::Java13 { minor },
-            58 => Version::Java14 { minor },
-            59 => Version::Java15 { minor },
-            60 => Version::Java16 { minor },
-            61 => Version::Java17 { minor },
-            62 => Version::Java18 { minor },
-            63 => Version::Java19 { minor },
-            64 => Version::Java20 { minor },
-            65 => Version::Java21 { minor },
-            66 => Version::Java22 { minor },
-            67 => Version::Java23 { minor },
-            68 => Version::Java24 { minor },
-            69 => Version::Java25 { minor },
-            70 => Version::Java26 { minor },
-            71 => Version::Java27 { minor },
+            45 => Self::Java1_0_2 { minor },
+            46 => Self::Java1_2 { minor },
+            47 => Self::Java1_3 { minor },
+            48 => Self::Java1_4 { minor },
+            49 => Self::Java5 { minor },
+            50 => Self::Java6 { minor },
+            51 => Self::Java7 { minor },
+            52 => Self::Java8 { minor },
+            53 => Self::Java9 { minor },
+            54 => Self::Java10 { minor },
+            55 => Self::Java11 { minor },
+            56 => Self::Java12 { minor },
+            57 => Self::Java13 { minor },
+            58 => Self::Java14 { minor },
+            59 => Self::Java15 { minor },
+            60 => Self::Java16 { minor },
+            61 => Self::Java17 { minor },
+            62 => Self::Java18 { minor },
+            63 => Self::Java19 { minor },
+            64 => Self::Java20 { minor },
+            65 => Self::Java21 { minor },
+            66 => Self::Java22 { minor },
+            67 => Self::Java23 { minor },
+            68 => Self::Java24 { minor },
+            69 => Self::Java25 { minor },
+            70 => Self::Java26 { minor },
+            71 => Self::Java27 { minor },
             _ => return Err(InvalidVersion { major, minor }),
         };
 
@@ -241,33 +241,33 @@ impl Version {
     #[must_use]
     pub fn major(&self) -> u16 {
         match self {
-            Version::Java1_0_2 { .. } | Version::Java1_1 { .. } => 45,
-            Version::Java1_2 { .. } => 46,
-            Version::Java1_3 { .. } => 47,
-            Version::Java1_4 { .. } => 48,
-            Version::Java5 { .. } => 49,
-            Version::Java6 { .. } => 50,
-            Version::Java7 { .. } => 51,
-            Version::Java8 { .. } => 52,
-            Version::Java9 { .. } => 53,
-            Version::Java10 { .. } => 54,
-            Version::Java11 { .. } => 55,
-            Version::Java12 { .. } => 56,
-            Version::Java13 { .. } => 57,
-            Version::Java14 { .. } => 58,
-            Version::Java15 { .. } => 59,
-            Version::Java16 { .. } => 60,
-            Version::Java17 { .. } => 61,
-            Version::Java18 { .. } => 62,
-            Version::Java19 { .. } => 63,
-            Version::Java20 { .. } => 64,
-            Version::Java21 { .. } => 65,
-            Version::Java22 { .. } => 66,
-            Version::Java23 { .. } => 67,
-            Version::Java24 { .. } => 68,
-            Version::Java25 { .. } => 69,
-            Version::Java26 { .. } => 70,
-            Version::Java27 { .. } => 71,
+            Self::Java1_0_2 { .. } | Self::Java1_1 { .. } => 45,
+            Self::Java1_2 { .. } => 46,
+            Self::Java1_3 { .. } => 47,
+            Self::Java1_4 { .. } => 48,
+            Self::Java5 { .. } => 49,
+            Self::Java6 { .. } => 50,
+            Self::Java7 { .. } => 51,
+            Self::Java8 { .. } => 52,
+            Self::Java9 { .. } => 53,
+            Self::Java10 { .. } => 54,
+            Self::Java11 { .. } => 55,
+            Self::Java12 { .. } => 56,
+            Self::Java13 { .. } => 57,
+            Self::Java14 { .. } => 58,
+            Self::Java15 { .. } => 59,
+            Self::Java16 { .. } => 60,
+            Self::Java17 { .. } => 61,
+            Self::Java18 { .. } => 62,
+            Self::Java19 { .. } => 63,
+            Self::Java20 { .. } => 64,
+            Self::Java21 { .. } => 65,
+            Self::Java22 { .. } => 66,
+            Self::Java23 { .. } => 67,
+            Self::Java24 { .. } => 68,
+            Self::Java25 { .. } => 69,
+            Self::Java26 { .. } => 70,
+            Self::Java27 { .. } => 71,
         }
     }
 
@@ -290,34 +290,34 @@ impl Version {
     #[must_use]
     pub fn minor(&self) -> u16 {
         match self {
-            Version::Java1_0_2 { minor, .. }
-            | Version::Java1_1 { minor, .. }
-            | Version::Java1_2 { minor, .. }
-            | Version::Java1_3 { minor, .. }
-            | Version::Java1_4 { minor, .. }
-            | Version::Java5 { minor, .. }
-            | Version::Java6 { minor, .. }
-            | Version::Java7 { minor, .. }
-            | Version::Java8 { minor, .. }
-            | Version::Java9 { minor, .. }
-            | Version::Java10 { minor, .. }
-            | Version::Java11 { minor, .. }
-            | Version::Java12 { minor, .. }
-            | Version::Java13 { minor, .. }
-            | Version::Java14 { minor, .. }
-            | Version::Java15 { minor, .. }
-            | Version::Java16 { minor, .. }
-            | Version::Java17 { minor, .. }
-            | Version::Java18 { minor, .. }
-            | Version::Java19 { minor, .. }
-            | Version::Java20 { minor, .. }
-            | Version::Java21 { minor, .. }
-            | Version::Java22 { minor, .. }
-            | Version::Java23 { minor, .. }
-            | Version::Java24 { minor, .. }
-            | Version::Java25 { minor, .. }
-            | Version::Java26 { minor, .. }
-            | Version::Java27 { minor, .. } => *minor,
+            Self::Java1_0_2 { minor }
+            | Self::Java1_1 { minor }
+            | Self::Java1_2 { minor }
+            | Self::Java1_3 { minor }
+            | Self::Java1_4 { minor }
+            | Self::Java5 { minor }
+            | Self::Java6 { minor }
+            | Self::Java7 { minor }
+            | Self::Java8 { minor }
+            | Self::Java9 { minor }
+            | Self::Java10 { minor }
+            | Self::Java11 { minor }
+            | Self::Java12 { minor }
+            | Self::Java13 { minor }
+            | Self::Java14 { minor }
+            | Self::Java15 { minor }
+            | Self::Java16 { minor }
+            | Self::Java17 { minor }
+            | Self::Java18 { minor }
+            | Self::Java19 { minor }
+            | Self::Java20 { minor }
+            | Self::Java21 { minor }
+            | Self::Java22 { minor }
+            | Self::Java23 { minor }
+            | Self::Java24 { minor }
+            | Self::Java25 { minor }
+            | Self::Java26 { minor }
+            | Self::Java27 { minor } => *minor,
         }
     }
 
@@ -364,7 +364,7 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn supports(&self, version: &Version) -> bool {
+    pub fn supports(&self, version: &Self) -> bool {
         self.major() >= version.major()
     }
 
@@ -425,10 +425,10 @@ impl Version {
     /// # Errors
     /// Returns an error if reading from the byte reader fails or if the version is invalid.
     #[inline]
-    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Version> {
+    pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
         let minor = bytes.read_u16()?;
         let major = bytes.read_u16()?;
-        Version::from(major, minor)
+        Self::from(major, minor)
     }
 
     /// Serialize the major and minor version to bytes.
@@ -490,7 +490,7 @@ impl Default for Version {
     /// assert_eq!(version.minor(), 0);
     /// ```
     fn default() -> Self {
-        Version::Java1_0_2 { minor: 0 }
+        Self::Java1_0_2 { minor: 0 }
     }
 }
 
@@ -519,34 +519,34 @@ impl fmt::Display for Version {
     /// ```
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Version::Java1_0_2 { .. } => write!(f, "Java 1.0.2"),
-            Version::Java1_1 { .. } => write!(f, "Java 1.1"),
-            Version::Java1_2 { .. } => write!(f, "Java 1.2"),
-            Version::Java1_3 { .. } => write!(f, "Java 1.3"),
-            Version::Java1_4 { .. } => write!(f, "Java 1.4"),
-            Version::Java5 { .. } => write!(f, "Java 5"),
-            Version::Java6 { .. } => write!(f, "Java 6"),
-            Version::Java7 { .. } => write!(f, "Java 7"),
-            Version::Java8 { .. } => write!(f, "Java 8"),
-            Version::Java9 { .. } => write!(f, "Java 9"),
-            Version::Java10 { .. } => write!(f, "Java 10"),
-            Version::Java11 { .. } => write!(f, "Java 11"),
-            Version::Java12 { .. } => write!(f, "Java 12"),
-            Version::Java13 { .. } => write!(f, "Java 13"),
-            Version::Java14 { .. } => write!(f, "Java 14"),
-            Version::Java15 { .. } => write!(f, "Java 15"),
-            Version::Java16 { .. } => write!(f, "Java 16"),
-            Version::Java17 { .. } => write!(f, "Java 17"),
-            Version::Java18 { .. } => write!(f, "Java 18"),
-            Version::Java19 { .. } => write!(f, "Java 19"),
-            Version::Java20 { .. } => write!(f, "Java 20"),
-            Version::Java21 { .. } => write!(f, "Java 21"),
-            Version::Java22 { .. } => write!(f, "Java 22"),
-            Version::Java23 { .. } => write!(f, "Java 23"),
-            Version::Java24 { .. } => write!(f, "Java 24"),
-            Version::Java25 { .. } => write!(f, "Java 25"),
-            Version::Java26 { .. } => write!(f, "Java 26"),
-            Version::Java27 { .. } => write!(f, "Java 27"),
+            Self::Java1_0_2 { .. } => write!(f, "Java 1.0.2"),
+            Self::Java1_1 { .. } => write!(f, "Java 1.1"),
+            Self::Java1_2 { .. } => write!(f, "Java 1.2"),
+            Self::Java1_3 { .. } => write!(f, "Java 1.3"),
+            Self::Java1_4 { .. } => write!(f, "Java 1.4"),
+            Self::Java5 { .. } => write!(f, "Java 5"),
+            Self::Java6 { .. } => write!(f, "Java 6"),
+            Self::Java7 { .. } => write!(f, "Java 7"),
+            Self::Java8 { .. } => write!(f, "Java 8"),
+            Self::Java9 { .. } => write!(f, "Java 9"),
+            Self::Java10 { .. } => write!(f, "Java 10"),
+            Self::Java11 { .. } => write!(f, "Java 11"),
+            Self::Java12 { .. } => write!(f, "Java 12"),
+            Self::Java13 { .. } => write!(f, "Java 13"),
+            Self::Java14 { .. } => write!(f, "Java 14"),
+            Self::Java15 { .. } => write!(f, "Java 15"),
+            Self::Java16 { .. } => write!(f, "Java 16"),
+            Self::Java17 { .. } => write!(f, "Java 17"),
+            Self::Java18 { .. } => write!(f, "Java 18"),
+            Self::Java19 { .. } => write!(f, "Java 19"),
+            Self::Java20 { .. } => write!(f, "Java 20"),
+            Self::Java21 { .. } => write!(f, "Java 21"),
+            Self::Java22 { .. } => write!(f, "Java 22"),
+            Self::Java23 { .. } => write!(f, "Java 23"),
+            Self::Java24 { .. } => write!(f, "Java 24"),
+            Self::Java25 { .. } => write!(f, "Java 25"),
+            Self::Java26 { .. } => write!(f, "Java 26"),
+            Self::Java27 { .. } => write!(f, "Java 27"),
         }
     }
 }
@@ -570,7 +570,7 @@ impl fmt::Display for Version {
 /// // Matches if the runtime Java version's major is less than 21
 /// assert!(VersionSpecification::LessThan(JAVA_21.clone()).matches(&JAVA_17));
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VersionSpecification {
     /// Matches any Java version.
     Any,
@@ -618,19 +618,17 @@ impl VersionSpecification {
     pub fn matches(&self, version: &Version) -> bool {
         let major = version.major();
         match self {
-            VersionSpecification::Any => true,
-            VersionSpecification::Equal(specification) => major == specification.major(),
-            VersionSpecification::NotEqual(specification) => major != specification.major(),
-            VersionSpecification::LessThan(specification) => major < specification.major(),
-            VersionSpecification::LessThanOrEqual(specification) => major <= specification.major(),
-            VersionSpecification::GreaterThan(specification) => major > specification.major(),
-            VersionSpecification::GreaterThanOrEqual(specification) => {
-                major >= specification.major()
-            }
-            VersionSpecification::Between(start_version, end_version) => {
+            Self::Any => true,
+            Self::Equal(specification) => major == specification.major(),
+            Self::NotEqual(specification) => major != specification.major(),
+            Self::LessThan(specification) => major < specification.major(),
+            Self::LessThanOrEqual(specification) => major <= specification.major(),
+            Self::GreaterThan(specification) => major > specification.major(),
+            Self::GreaterThanOrEqual(specification) => major >= specification.major(),
+            Self::Between(start_version, end_version) => {
                 major >= start_version.major() && major <= end_version.major()
             }
-            VersionSpecification::In(versions) => versions.iter().any(|v| v.major() == major),
+            Self::In(versions) => versions.iter().any(|v| v.major() == major),
         }
     }
 }

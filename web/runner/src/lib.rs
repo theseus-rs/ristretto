@@ -117,21 +117,21 @@ struct EventWriter {
 }
 
 impl Write for EventWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let previous = self.written.fetch_add(bytes.len(), Ordering::Relaxed);
-        if previous.saturating_add(bytes.len()) > OUTPUT_LIMIT {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let previous = self.written.fetch_add(buf.len(), Ordering::Relaxed);
+        if previous.saturating_add(buf.len()) > OUTPUT_LIMIT {
             emit(
                 &json!({"id": self.id.load(Ordering::Relaxed), "type": "error", "message": "Output exceeded 1 MiB; execution stopped."}),
             )?;
             shutdown();
             std::process::exit(1);
         }
-        if !bytes.is_empty() {
+        if !buf.is_empty() {
             emit(
-                &json!({"id": self.id.load(Ordering::Relaxed), "type": "output", "stream": self.stream, "bytes": bytes}),
+                &json!({"id": self.id.load(Ordering::Relaxed), "type": "output", "stream": self.stream, "bytes": buf}),
             )?;
         }
-        Ok(bytes.len())
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -506,9 +506,14 @@ thread_local! {
 /// `JoinHandle::join()` during `VM::drop` to panic if sessions remain in TLS
 /// when `main` returns.
 pub fn shutdown() {
-    let compiler =
-        COMPILER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
-    let shell = SHELL.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    let compiler = COMPILER.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take()
+    });
+    let shell = SHELL.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take()
+    });
     drop(compiler);
     drop(shell);
 }

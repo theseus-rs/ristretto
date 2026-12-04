@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Node {
     id: usize,
-    children: Vec<Gc<RwLock<Node>>>,
-    parent: Option<Gc<RwLock<Node>>>,
+    children: Vec<Gc<RwLock<Self>>>,
+    parent: Option<Gc<RwLock<Self>>>,
     drops: Arc<AtomicUsize>,
 }
 
@@ -26,8 +26,11 @@ unsafe impl Trace for Node {
         self.parent.root();
     }
     unsafe fn unroot(&mut self, owner: ristretto_gc::TraceOwner<'_>) {
-        unsafe { Trace::unroot(&mut self.children, owner) };
-        unsafe { Trace::unroot(&mut self.parent, owner) };
+        // SAFETY: `self.children` and `self.parent` are fields of the live traced parent described by `owner`.
+        unsafe {
+            Trace::unroot(&mut self.children, owner);
+            Trace::unroot(&mut self.parent, owner);
+        }
     }
 }
 

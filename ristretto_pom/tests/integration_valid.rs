@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 
 #[test]
 fn test_valid_pom_parsing() -> Result<()> {
-    let xml = r"
+    let xml = "
 <project>
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.example</groupId>

@@ -228,7 +228,7 @@ mod tests {
             )
             .await?;
         let mut parameters = Parameters::default();
-        parameters.push(weak_reference.clone());
+        parameters.push(weak_reference);
         parameters.push(value);
         let value = refers_to_0(thread, parameters)?.expect("refers to");
         let refers_to = value.as_bool()?;

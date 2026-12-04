@@ -31,34 +31,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[expect(clippy::too_many_lines, reason = "self-contained comparison driver")]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let seconds = argument(1, 10_u64);
-    let workers = argument(2, 1_usize);
-    let heap_mib = argument(3, 16_usize);
+    let seconds = argument(1, 10u64);
+    let workers = argument(2, 1usize);
+    let heap_mib = argument(3, 16usize);
     let compact = argument(4, true);
     let mode = argument(5, "async".to_owned());
-    let batch_size = argument(6, 8_u64).max(1);
+    let batch_size = argument(6, 8u64).max(1);
     let predictive = argument(7, false);
     let root_slots = argument(8, false);
-    let mark_batch_size = argument(9, 1_usize);
+    let mark_batch_size = argument(9, 1usize);
     let independent_marking = argument(10, false);
-    let metadata_shards = argument(11, 1_usize);
+    let metadata_shards = argument(11, 1usize);
     let work_stealing = argument(12, false);
     if !matches!(mode.as_str(), "sync" | "async") {
         return Err("mode must be sync or async".into());
     }
     let context_roots = argument(13, false);
-    let barrier_records = argument(14, 0_usize);
+    let barrier_records = argument(14, 0usize);
     let local_allocation = argument(15, false);
     let adaptive_workers = argument(17, false);
     let independent_relocation = argument(18, false);
     let cost_aware_relocation = argument(19, false);
-    let relocation_reserve_bytes = argument(20, 0_usize);
+    let relocation_reserve_bytes = argument(20, 0usize);
     let diagnostics_enabled = argument(21, true);
-    let payload_bytes = argument(16, 4096_usize).max(1);
+    let payload_bytes = argument(16, 4096usize).max(1);
     let concurrent_publication = argument(22, false);
     let overlapping_generations = argument(23, false);
-    let region_shards = argument(24, 1_usize);
-    let old_collection_interval = argument(26, 0_usize);
+    let region_shards = argument(24, 1usize);
+    let old_collection_interval = argument(26, 0usize);
     let independent_phases = argument(25, false);
     let configuration = Configuration::builder()
         .concurrent_publication(concurrent_publication)
@@ -105,7 +105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut timer_delay = Histogram::default();
     let end = Cell::new(None);
     let started = Instant::now();
-    let mut count = 0_u64;
+    let mut count = 0u64;
     // The only long-lived roots are this fixed ring. Both modes yield every batch;
     // debt collection is disabled to compare recovery with optional prediction.
     {
@@ -120,12 +120,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 &gc,
                                 TYPE_ID_BYTE_ARRAY,
                                 payload_bytes,
-                                |_| Ok(7_i8),
+                                |_| Ok(7i8),
                             )
                             .await?,
                         ))
                     } else {
-                        let data = vec![7_i8; payload_bytes];
+                        let data = vec![7i8; payload_bytes];
                         Value::Object(Some(GcObject::try_from_primitive_slice(
                             &gc,
                             TYPE_ID_BYTE_ARRAY,

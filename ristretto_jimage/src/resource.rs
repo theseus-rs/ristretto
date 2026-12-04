@@ -88,14 +88,8 @@ impl<'a> Resource<'a> {
     pub fn name(&self) -> String {
         let capacity = self.parent.len() + self.base.len() + self.extension.len() + 2;
         let mut name = String::with_capacity(capacity);
-        let mut needs_separator = false;
-
         if !self.parent.is_empty() {
             name.push_str(&self.parent);
-            needs_separator = true;
-        }
-
-        if needs_separator {
             name.push('/');
         }
         name.push_str(&self.base);

@@ -97,10 +97,10 @@ impl MainModule {
     /// ```
     #[must_use]
     pub fn parse(spec: &str) -> Self {
-        if let Some(idx) = spec.find('/') {
+        if let Some((name, main_class)) = spec.split_once('/') {
             Self {
-                name: spec[..idx].to_string(),
-                main_class: Some(spec[idx + 1..].to_string()),
+                name: name.to_string(),
+                main_class: Some(main_class.to_string()),
             }
         } else {
             Self {

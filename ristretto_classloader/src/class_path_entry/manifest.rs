@@ -123,20 +123,20 @@ fn write_wrapped_line(out: &mut impl Write, key: &str, value: &str) -> fmt::Resu
         // First line: key + ": " + as much value as fits within MAX_LINE_BYTES
         let max_first_value = MAX_LINE_BYTES.saturating_sub(prefix_len);
         let first_end = find_utf8_split(value.as_bytes(), max_first_value);
+        let (first, mut rest) = value.split_at_checked(first_end).unwrap_or((value, ""));
         out.write_str(key)?;
         out.write_str(": ")?;
-        out.write_str(&value[..first_end])?;
+        out.write_str(first)?;
         out.write_char('\n')?;
 
         // Continuation lines: " " prefix + up to (MAX_LINE_BYTES - 1) bytes of value
-        let mut pos = first_end;
-        let value_bytes = value.as_bytes();
-        while pos < value.len() {
-            let chunk_end = find_utf8_split(value_bytes, pos + MAX_LINE_BYTES - 1);
+        while !rest.is_empty() {
+            let chunk_end = find_utf8_split(rest.as_bytes(), MAX_LINE_BYTES - 1);
+            let (chunk, remaining) = rest.split_at_checked(chunk_end).unwrap_or((rest, ""));
             out.write_char(' ')?;
-            out.write_str(&value[pos..chunk_end])?;
+            out.write_str(chunk)?;
             out.write_char('\n')?;
-            pos = chunk_end;
+            rest = remaining;
         }
         Ok(())
     }
@@ -173,8 +173,8 @@ fn flush_header(
         let name = value.to_string();
         sections.entry(name.clone()).or_default();
         *current_section = Some(name);
-    } else if let Some(ref section) = *current_section {
-        if let Some(section_map) = sections.get_mut(section.as_str()) {
+    } else if let Some(section) = current_section.as_deref() {
+        if let Some(section_map) = sections.get_mut(section) {
             section_map.insert(key.to_string(), value.to_string());
         }
     } else {
@@ -284,7 +284,7 @@ mod tests {
     use super::*;
     use indoc::indoc;
 
-    const EXPECTED: &str = indoc! {r"
+    const EXPECTED: &str = indoc! {"
         Manifest-Version: 1.0
         Created-By: 0.0.0 (ristretto)
         Main-Class: com.example.Main
@@ -848,12 +848,12 @@ mod tests {
 
     #[test]
     fn test_find_utf8_split_ascii() {
-        assert_eq!(5, find_utf8_split("Hello, World!".as_bytes(), 5));
+        assert_eq!(5, find_utf8_split(b"Hello, World!", 5));
     }
 
     #[test]
     fn test_find_utf8_split_at_end() {
-        assert_eq!(5, find_utf8_split("Hello".as_bytes(), 10));
+        assert_eq!(5, find_utf8_split(b"Hello", 10));
     }
 
     #[test]
