@@ -1,7 +1,44 @@
 //! # Ristretto `ClassLoader`
 //!
-//! Implementation of a [JVM Class Loader](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html)
+//! [![Code Coverage](https://codecov.io/gh/theseus-rs/ristretto/branch/main/graph/badge.svg)](https://codecov.io/gh/theseus-rs/ristretto)
+//! [![Benchmarks](https://img.shields.io/badge/%F0%9F%90%B0_bencher-enabled-6ec241)](https://bencher.dev/perf/theseus-rs-ristretto)
+//! [![License](https://img.shields.io/crates/l/ristretto_classloader)](https://github.com/theseus-rs/ristretto#license)
+//! [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
+//!
+//! Implementation of a [JVM Class Loader](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html)
 //! backed by flat Immix-allocated JVM objects and arrays.
+//!
+//! ## Features
+//!
+//! - Load classes from directories, JARs, JMODs, `JImage` files, in-memory buffers, and URLs.
+//! - Automatic bootstrap of AWS Corretto LTS runtimes (Java 8, 11, 17, 21, and 25).
+//! - Flat packed JVM object and array layouts allocated directly on `ristretto_gc`'s Immix heap.
+//! - JPMS module graph configuration and class-loading constraint enforcement.
+//!
+//! ## Example
+//!
+//! ```rust,no_run
+//! use ristretto_classloader::{JavaStr, Result, runtime};
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<()> {
+//!     let (_java_home, java_version, class_loader) = runtime::version_class_loader("21").await?;
+//!     let class = class_loader
+//!         .load(JavaStr::try_from_str("java.util.HashMap")?)
+//!         .await?;
+//!     println!("Loaded {} on Java {java_version}", class.name());
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Cargo Features
+//!
+//! | Feature | Default | Description |
+//! |---|---|---|
+//! | `tls-rustls-ring` | Yes | HTTPS runtime downloads using `rustls` with the `ring` provider. |
+//! | `tls-rustls-aws-lc-rs` | No | HTTPS runtime downloads using `rustls` with `aws-lc-rs`. |
+//! | `tls-native-tls` | No | HTTPS runtime downloads using the platform native TLS stack. |
+//! | `url` | No | Support loading class path entries from HTTP(S) URLs. |
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -20,6 +57,7 @@ mod class_path;
 mod class_path_entry;
 mod error;
 mod field;
+#[doc(hidden)]
 pub mod gc_object;
 mod loading_constraints;
 mod method;
@@ -45,12 +83,7 @@ pub use field::Field;
 pub use gc_object::{
     FastArrayAccess, FastRefStore, FlatGuard, FlatObjectArray, FlatObjectView,
     FlatRefArrayWriteGuard, FlatReference, FlatReferenceMut, FlatSliceMut, FlatSliceRef, GcObject,
-    GcObjectWeak, RawFieldValue, flat_array_alloc_size, flat_array_length_raw, flat_header_class,
-    flat_header_class_ref, flat_heap_ref_class_name, flat_read_byte_elem_raw, flat_read_field_raw,
-    flat_read_prim_elem_raw, flat_read_ref_elem, flat_read_ref_elem_checked,
-    flat_try_write_ref_elem_fast, flat_write_byte_elem_raw, flat_write_field_raw,
-    flat_write_prim_elem_raw, flat_write_ref_elem, primitive_array_class_name,
-    primitive_array_element_size, primitive_array_type_info,
+    GcObjectWeak, RawFieldValue,
 };
 pub use method::Method;
 pub use object::Object;

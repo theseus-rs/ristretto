@@ -1,10 +1,7 @@
 //! Managed `cell::RwLock<T>` compatibility facade for Rust `Gc<RwLock<T>>` payloads.
 //!
 //! Write guards demote newly stored `Gc` edges and trigger generational card-marking +
-//! SATB barriers on release. (Milestone 2 replaces `Gc<RwLock<Reference>>` on the JVM
-//! hot path with lock-free flat inline objects and JMM atomics.)
-
-#![expect(clippy::missing_errors_doc, missing_docs)]
+//! SATB barriers on release.
 
 use crate::collector::{GarbageCollector, Trace, TraceProgress};
 use std::cell::Cell;
@@ -536,14 +533,6 @@ unsafe impl<T: Trace> Trace for RwLock<T> {
             Err(sync::TryLockError::Poisoned(err)) => {
                 err.into_inner().trace_step(collector, offset, budget)
             }
-            Err(sync::TryLockError::WouldBlock) => TraceProgress::Busy,
-        }
-    }
-
-    fn compact_guarded(&self, heap: &crate::region::RegionHeap, bytes: usize) -> TraceProgress {
-        match self.value.try_write() {
-            Ok(mut guard) => guard.compact_step(heap, bytes),
-            Err(sync::TryLockError::Poisoned(err)) => err.into_inner().compact_step(heap, bytes),
             Err(sync::TryLockError::WouldBlock) => TraceProgress::Busy,
         }
     }

@@ -21,10 +21,8 @@ fn main() -> Result<()> {
         }
     };
     let config = Configuration::builder()
-        .concurrent_publication(true)
         .allocation_threshold(usize::MAX)
-        .incremental_step_size(1)
-        .max_pause_time_us(0);
+        .incremental_step_size(1);
     let config = if young {
         config.promotion_age(1).full_collection_interval(usize::MAX)
     } else {

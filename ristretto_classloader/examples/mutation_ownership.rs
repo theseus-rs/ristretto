@@ -6,7 +6,7 @@ use ristretto_classfile::{ClassFile, ConstantPool, Field, FieldAccessFlags, Fiel
 use ristretto_classloader::{
     Class, FlatReference, FlatReferenceMut, GcObject, Object, ObjectArray, Reference, Value,
 };
-use ristretto_gc::{Configuration, GarbageCollector, RootStorage};
+use ristretto_gc::{Configuration, GarbageCollector};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -40,14 +40,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let gc = GarbageCollector::with_config(
         Configuration::builder()
-            .concurrent_publication(counted)
-            .compact_heap(compact)
-            .root_storage(if contexts {
-                RootStorage::Contexts
-            } else {
-                RootStorage::Tree
-            })
-            .barrier_buffer_size(usize::from(contexts))
             .allocation_threshold(usize::MAX)
             .full_collection_interval(usize::MAX)
             .build(),

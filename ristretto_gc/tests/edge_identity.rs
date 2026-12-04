@@ -1,8 +1,7 @@
 //! Heap-edge identity survives reclamation without retaining payloads or the heap.
 #![expect(clippy::panic_in_result_fn)]
 use ristretto_gc::{
-    Configuration, Finalize, GarbageCollector, Gc, GcWeak, ReferenceKind, Result, RootStorage,
-    Trace,
+    Configuration, Finalize, GarbageCollector, Gc, GcWeak, ReferenceKind, Result, Trace,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,11 +32,9 @@ impl Drop for Probe {
 
 #[test]
 fn retired_edge_identity_does_not_retain_storage_or_resurrect() -> Result<()> {
-    for concurrent in [false, true] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
-                .root_storage(RootStorage::Contexts)
                 .allocation_threshold(usize::MAX)
                 .build(),
         );
@@ -113,10 +110,9 @@ impl Drop for Node {
 
 #[test]
 fn heap_edges_do_not_turn_payload_cycles_into_reference_count_cycles() -> Result<()> {
-    for concurrent in [false, true] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
                 .allocation_threshold(usize::MAX)
                 .build(),
         );

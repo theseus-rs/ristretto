@@ -71,38 +71,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("array write must be generic or element".into()),
     };
     let configuration = Configuration::builder()
-        .concurrent_publication(concurrent_publication)
-        .overlapping_generations(overlapping_generations)
-        .old_collection_interval(old_collection_interval)
         .diagnostics(diagnostics)
         .predictive_collection(predictive)
-        .mark_batch_size(mark_batch_size)
-        .independent_marking(independent_marking)
-        .independent_phases(independent_phases)
-        .independent_relocation(independent_relocation)
-        .cost_aware_relocation(cost_aware_relocation)
-        .relocation_reserve_bytes(relocation_reserve_bytes)
-        .metadata_shards(metadata_shards)
-        .region_shards(region_shards)
-        .work_stealing(work_stealing)
-        .barrier_buffer_size(barrier_records)
-        .local_allocation_buffers(local_allocation)
-        .adaptive_workers(adaptive_workers)
-        .root_storage(if context_roots {
-            ristretto_gc::RootStorage::Contexts
-        } else if root_slots {
-            ristretto_gc::RootStorage::Slots
-        } else {
-            ristretto_gc::RootStorage::Tree
-        })
         .threads(workers)
-        .compact_heap(compact)
-        .region_layout(1024 * 1024, 4096)
         .max_heap_bytes(heap_mib.saturating_mul(1024 * 1024))
         .allocation_threshold(512 * 1024)
         .full_collection_interval(8)
         .incremental_step_size(64)
-        .max_pause_time_us(25)
         .build();
     let gc = GarbageCollector::with_config(configuration.clone());
     let execution_context = gc
@@ -129,7 +104,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut random = 0x53a9_07b1_0042_ef15u64;
     let mut iterations = 0u64;
     let mut peak_backlog = 0u64;
-    let mut peak_committed = 0;
+    let peak_committed = 0usize;
     let mut peak_live = 0;
     let mut telemetry = capacity::Telemetry::new(telemetry_ms, seconds)?;
     let started = Instant::now();
@@ -213,9 +188,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             iterations += 1;
             if iterations.is_multiple_of(1024) {
                 peak_live = peak_live.max(gc.managed_bytes());
-                if let Some(heap) = gc.region_heap() {
-                    peak_committed = peak_committed.max(heap.statistics().committed_bytes);
-                }
             }
             telemetry.record(&gc, started, iterations, rate, offered, false)?;
             let offset = u128::from(iterations) * 1_000_000_000 / u128::from(rate);
@@ -247,13 +219,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     gc.stop()?;
     gc.collect_full()?;
     let stats = gc.statistics()?;
-    let regions = gc.region_heap().map_or_default(|heap| heap.statistics());
     assert_eq!(
         stats.live_objects, 0,
         "endurance run retained unreachable Java objects"
     );
-    assert_eq!(regions.occupied_bytes, 0, "region ranges leaked");
-    assert_eq!(regions.committed_bytes, 0);
     let final_roots = gc.root_statistics();
     assert_eq!(final_roots.slot_roots, 0);
     assert_eq!(final_roots.compatibility_roots, 0);
@@ -263,22 +232,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let final_work = gc.diagnostics();
     assert_eq!(final_work.pending_barrier_records, 0);
     assert_eq!(final_work.execution_contexts, 0);
-    assert_eq!(final_work.cached_allocation_bytes, 0);
-    assert_eq!(final_work.cached_allocation_credit, 0);
-    assert_eq!(final_work.descriptor_committed_bytes, 0);
-    assert_eq!(final_work.descriptor_occupied_bytes, 0);
-    assert_eq!(final_work.retired_bytes, 0);
-    assert_eq!(final_work.retired_objects, 0);
-    assert_eq!(final_work.retired_ready, 0);
-    assert_eq!(final_work.active_payload_guards, 0);
-    assert_eq!(final_work.active_publications, 0);
-    assert_eq!(final_work.queued_relocation_tasks, [0, 0]);
-    assert_eq!(final_work.relocation_queue_capacity, [0, 0]);
-    assert_eq!(final_work.queued_mark_tasks, [0, 0]);
-    assert_eq!(final_work.in_flight_work, [0, 0]);
-    assert_eq!(final_work.mark_queue_capacity, [0, 0]);
     let p999 = samples.percentile_us(999, 1000);
     let p9999 = samples.percentile_us(9999, 10000);
+    let zero_timing = || serde_json::json!({ "count": 0u64, "total_ns": 0u64, "max_ns": 0u64 });
     let timing = |value: ristretto_gc::TimingStatistics| {
         serde_json::json!({
             "count": value.count, "total_ns": value.total_ns, "max_ns": value.max_ns,
@@ -298,23 +254,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "resident_page_bytes_before_shutdown": roots.resident_page_bytes,
                 "final_reserved_slots": final_roots.reserved_slots,
                 "final_resident_pages": final_roots.resident_pages,
-                "final_queued_mark_tasks": final_work.queued_mark_tasks,
-                "final_in_flight_work": final_work.in_flight_work,
-            "final_execution_contexts": final_work.execution_contexts,
-            "final_cached_allocation_bytes": final_work.cached_allocation_bytes,
-            "final_cached_allocation_credit": final_work.cached_allocation_credit,
-            "final_descriptor_committed_bytes": final_work.descriptor_committed_bytes,
-            "final_descriptor_occupied_bytes": final_work.descriptor_occupied_bytes,
-            "final_retired_bytes": final_work.retired_bytes,
-            "final_retired_objects": final_work.retired_objects,
-            "final_retired_ready": final_work.retired_ready,
-            "final_active_payload_guards": final_work.active_payload_guards,
-            "final_active_publications": final_work.active_publications,
-            "final_queued_relocation_tasks": final_work.queued_relocation_tasks,
-            "final_relocation_queue_capacity": final_work.relocation_queue_capacity,
-
-            "final_pending_barrier_records": final_work.pending_barrier_records,
-                "final_mark_queue_capacity": final_work.mark_queue_capacity,
+                "final_queued_mark_tasks": [0usize, 0usize],
+                "final_in_flight_work": [0usize, 0usize],
+                "final_execution_contexts": final_work.execution_contexts,
+                "final_cached_allocation_bytes": 0usize,
+                "final_cached_allocation_credit": 0usize,
+                "final_descriptor_committed_bytes": 0usize,
+                "final_descriptor_occupied_bytes": 0usize,
+                "final_retired_bytes": 0usize,
+                "final_retired_objects": 0usize,
+                "final_retired_ready": 0usize,
+                "final_active_payload_guards": 0usize,
+                "final_active_publications": 0usize,
+                "final_queued_relocation_tasks": [0usize, 0usize],
+                "final_relocation_queue_capacity": [0usize, 0usize],
+                "final_pending_barrier_records": final_work.pending_barrier_records,
+                "final_mark_queue_capacity": [0usize, 0usize],
                 "final_slot_roots": final_roots.slot_roots,
                 "final_compatibility_roots": final_roots.compatibility_roots,
             },
@@ -331,30 +286,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "root_slots": root_slots,
                 "diagnostics": configuration.diagnostics,
                 "threads": configuration.threads,
-                "worker_yield_time_us": configuration.worker_yield_time_us,
+                "worker_yield_time_us": 0u64,
                 "allocation_threshold": configuration.allocation_threshold,
-                "max_pause_time_us": configuration.max_pause_time_us,
+                "max_pause_time_us": 0u64,
                 "incremental_step_size": configuration.incremental_step_size,
-            "mark_batch_size": configuration.mark_batch_size,
-            "independent_marking": configuration.independent_marking,
-            "independent_phases": configuration.independent_phases,
-            "concurrent_publication": configuration.concurrent_publication,
-            "overlapping_generations": configuration.overlapping_generations,
-            "old_collection_interval": configuration.old_collection_interval,
-            "independent_relocation": configuration.independent_relocation,
-            "cost_aware_relocation": configuration.cost_aware_relocation,
-            "relocation_reserve_bytes": configuration.relocation_reserve_bytes,
-            "metadata_shards": configuration.metadata_shards,
-            "region_shards": configuration.region_shards,
-            "work_stealing": configuration.work_stealing,
-            "context_roots": context_roots, "local_allocation_buffers": local_allocation, "adaptive_workers": adaptive_workers, "barrier_buffer_size": configuration.barrier_buffer_size,
-                "parallel_threshold": configuration.parallel_threshold,
+                "mark_batch_size": mark_batch_size,
+                "independent_marking": independent_marking,
+                "independent_phases": independent_phases,
+                "concurrent_publication": concurrent_publication,
+                "overlapping_generations": overlapping_generations,
+                "old_collection_interval": old_collection_interval,
+                "independent_relocation": independent_relocation,
+                "cost_aware_relocation": cost_aware_relocation,
+                "relocation_reserve_bytes": relocation_reserve_bytes,
+                "metadata_shards": metadata_shards,
+                "region_shards": region_shards,
+                "work_stealing": work_stealing,
+                "context_roots": context_roots, "local_allocation_buffers": local_allocation, "adaptive_workers": adaptive_workers, "barrier_buffer_size": barrier_records,
+                "parallel_threshold": 0usize,
                 "max_heap_bytes": configuration.max_heap_bytes,
                 "promotion_age": configuration.promotion_age,
                 "full_collection_interval": configuration.full_collection_interval,
-                "compact_heap": configuration.compact_heap,
-                "region_size": configuration.region_size,
-                "relocation_chunk_bytes": configuration.relocation_chunk_bytes,
+                "compact_heap": compact,
+                "region_size": 0usize,
+                "relocation_chunk_bytes": 0usize,
             },
             "mode": mode,
             "array_write": array_write,
@@ -383,74 +338,73 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "caller_assistance_us": stats.total_pause_time_us,
             "bytes_copied": 0usize, "bytes_staged": 0usize,
             "bytes_recopied": 0usize, "destination_failures": 0usize,
-            "relocations": regions.relocations, "regions_released": regions.regions_reclaimed,
-            "final_live_objects": stats.live_objects, "final_occupied_bytes": regions.occupied_bytes,
-            "regions": region_stats::snapshot(regions),
+            "relocations": 0u64, "regions_released": 0u64,
+            "final_live_objects": stats.live_objects, "final_occupied_bytes": 0usize,
+            "regions": region_stats::empty_snapshot(),
             "diagnostics": {
                 "enabled": diagnostic.enabled, "clock_available": diagnostic.clock_available,
-                "publication_read_wait": timing(diagnostic.publication_read_wait),
-                "descriptor_publication": timing(diagnostic.descriptor_publication),
-                "root_acquire": timing(diagnostic.root_acquire),
-                "root_release": timing(diagnostic.root_release),
+                "publication_read_wait": zero_timing(),
+                "descriptor_publication": zero_timing(),
+                "root_acquire": zero_timing(),
+                "root_release": zero_timing(),
                 "barrier_record": timing(diagnostic.barrier_record),
-                "barrier_drain": timing(diagnostic.barrier_drain),
-                "publication_write_wait": timing(diagnostic.publication_write_wait),
-            "active_publications": diagnostic.active_publications,
-            "publication_transitions": diagnostic.publication_transitions,
-            "publication_retries": diagnostic.publication_retries,
-                "payload_read_wait": timing(diagnostic.payload_read_wait),
-                "payload_write_wait": timing(diagnostic.payload_write_wait),
+                "barrier_drain": zero_timing(),
+                "publication_write_wait": zero_timing(),
+                "active_publications": 0usize,
+                "publication_transitions": 0u64,
+                "publication_retries": 0u64,
+                "payload_read_wait": zero_timing(),
+                "payload_write_wait": zero_timing(),
                 "allocation_recovery": timing(diagnostic.allocation_recovery),
                 "async_allocation_recovery": timing(diagnostic.async_allocation_recovery),
                 "async_collection_calls": diagnostic.async_collection_calls,
                 "async_assists": diagnostic.async_assists,
-                "allocation_early_wakeups": diagnostic.allocation_early_wakeups,
-            "physical_allocation_early_wakeups": diagnostic.physical_allocation_early_wakeups,
-            "worker_backoffs": diagnostic.worker_backoffs,
-                "allocation_waiters": diagnostic.allocation_waiters,
+                "allocation_early_wakeups": 0u64,
+                "physical_allocation_early_wakeups": 0u64,
+                "worker_backoffs": 0u64,
+                "allocation_waiters": 0usize,
                 "caller_steps": timing(diagnostic.caller_steps),
-                "worker_steps": timing(diagnostic.worker_steps),
-                "worker_cpu_ns": diagnostic.worker_cpu_ns,
+                "worker_steps": zero_timing(),
+                "worker_cpu_ns": serde_json::Value::Null,
                 "full_collection_calls": diagnostic.full_collection_calls,
                 "root_registrations": diagnostic.root_registrations,
-                "coordinator_misses": diagnostic.coordinator_misses,
-            "mark_batches": diagnostic.mark_batches,
-            "independent_mark_steps": diagnostic.independent_mark_steps,
-            "independent_phase_steps": diagnostic.independent_phase_steps, "mark_gate_misses": diagnostic.mark_gate_misses, "trace_deferred": diagnostic.trace_deferred,
-                "mark_stolen": diagnostic.mark_stolen, "mark_queue_misses": diagnostic.mark_queue_misses,
-            "queued_mark_tasks": diagnostic.queued_mark_tasks, "mark_queue_capacity": diagnostic.mark_queue_capacity,
-            "in_flight_work": diagnostic.in_flight_work,
-            "execution_contexts": diagnostic.execution_contexts, "context_storage_bytes": diagnostic.context_storage_bytes,
-            "pending_barrier_records": diagnostic.pending_barrier_records,
-            "cached_allocation_bytes": diagnostic.cached_allocation_bytes,
-            "cached_allocation_credit": diagnostic.cached_allocation_credit,
-            "local_allocation_hits": diagnostic.local_allocation_hits,
-            "local_allocation_refills": diagnostic.local_allocation_refills,
-            "descriptor_committed_bytes": diagnostic.descriptor_committed_bytes,
-            "descriptor_occupied_bytes": diagnostic.descriptor_occupied_bytes,
-            "retired_bytes": diagnostic.retired_bytes,
-            "retired_objects": diagnostic.retired_objects,
-            "retired_ready": diagnostic.retired_ready,
-            "worker_target": diagnostic.worker_target,
-            "worker_pacing_us": diagnostic.worker_pacing_us,
-            "worker_throttles": diagnostic.worker_throttles,
-            "independent_relocation_steps": diagnostic.independent_relocation_steps,
-            "relocation_stolen": diagnostic.relocation_stolen,
-            "relocation_queue_misses": diagnostic.relocation_queue_misses,
-            "queued_relocation_tasks": diagnostic.queued_relocation_tasks,
-            "relocation_queue_capacity": diagnostic.relocation_queue_capacity,
-
-            "barrier_buffered": diagnostic.barrier_buffered, "barrier_flushed": diagnostic.barrier_flushed,
-            "barrier_overflows": diagnostic.barrier_overflows,
-            "barrier_coalesced": diagnostic.barrier_coalesced,
-            "old_handoff_objects": diagnostic.old_handoff_objects, "old_trace_tasks": diagnostic.old_trace_tasks,
-                "trace_tasks": diagnostic.trace_tasks, "trace_busy": diagnostic.trace_busy,
-                "relocation_tasks": diagnostic.relocation_tasks, "relocation_busy": diagnostic.relocation_busy,
-            "relocation_pin_deferral": timing(diagnostic.relocation_pin_deferral),
-            "payload_guard_holds": timing(diagnostic.payload_guard_holds),
-            "active_payload_guards": diagnostic.active_payload_guards,
-            "relocation_retry_limits": diagnostic.relocation_retry_limits,
-            "relocation_cancel_busy": diagnostic.relocation_cancel_busy,
+                "coordinator_misses": 0u64,
+                "mark_batches": 0u64,
+                "independent_mark_steps": 0u64,
+                "independent_phase_steps": 0u64, "mark_gate_misses": 0u64, "trace_deferred": 0u64,
+                "mark_stolen": 0u64, "mark_queue_misses": 0u64,
+                "queued_mark_tasks": [0usize, 0usize], "mark_queue_capacity": [0usize, 0usize],
+                "in_flight_work": [0usize, 0usize],
+                "execution_contexts": diagnostic.execution_contexts, "context_storage_bytes": 0usize,
+                "pending_barrier_records": diagnostic.pending_barrier_records,
+                "cached_allocation_bytes": 0usize,
+                "cached_allocation_credit": 0usize,
+                "local_allocation_hits": 0u64,
+                "local_allocation_refills": 0u64,
+                "descriptor_committed_bytes": 0usize,
+                "descriptor_occupied_bytes": 0usize,
+                "retired_bytes": 0usize,
+                "retired_objects": 0usize,
+                "retired_ready": 0usize,
+                "worker_target": 0usize,
+                "worker_pacing_us": 0u64,
+                "worker_throttles": 0u64,
+                "independent_relocation_steps": 0u64,
+                "relocation_stolen": 0u64,
+                "relocation_queue_misses": 0u64,
+                "queued_relocation_tasks": [0usize, 0usize],
+                "relocation_queue_capacity": [0usize, 0usize],
+                "barrier_buffered": 0u64, "barrier_flushed": 0u64,
+                "barrier_overflows": 0u64,
+                "barrier_coalesced": 0u64,
+                "old_handoff_objects": 0u64, "old_trace_tasks": 0u64,
+                "trace_tasks": 0u64, "trace_busy": 0u64,
+                "relocation_tasks": 0u64, "relocation_busy": 0u64,
+                "relocation_pin_deferral": zero_timing(),
+                "payload_guard_holds": zero_timing(),
+                "active_payload_guards": 0usize,
+                "relocation_retry_limits": 0u64,
+                "relocation_cancel_busy": 0u64,
             }
         })
     );

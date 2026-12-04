@@ -11,12 +11,12 @@
 use crate::Result;
 use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
-use ristretto_classloader::{
-    Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue, flat_array_length_raw,
-    flat_header_class_ref, flat_read_byte_elem_raw, flat_read_field_raw, flat_read_prim_elem_raw,
-    flat_read_ref_elem_checked, flat_try_write_ref_elem_fast, flat_write_byte_elem_raw,
-    flat_write_field_raw, flat_write_prim_elem_raw,
+use ristretto_classloader::gc_object::{
+    flat_array_length_raw, flat_header_class_ref, flat_read_byte_elem_raw, flat_read_field_raw,
+    flat_read_prim_elem_raw, flat_read_ref_elem_checked, flat_try_write_ref_elem_fast,
+    flat_write_byte_elem_raw, flat_write_field_raw, flat_write_prim_elem_raw,
 };
+use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue};
 use ristretto_gc::{GarbageCollector, HeapRef};
 use std::sync::{Arc, OnceLock};
 

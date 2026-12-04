@@ -103,147 +103,96 @@ fn hidden_strong_referent_survives_reference_native_calls() -> Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one reference lifecycle across library and publication policies"
-)]
 fn reference_ordering_resurrection_and_finalization_once() -> Result<()> {
     let output = compile_reference_fixture("gc-reference-fixtures")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
-            for compact in [false, true] {
-                for version in [
-                    JAVA_8_VERSION,
-                    JAVA_11_VERSION,
-                    JAVA_17_VERSION,
-                    JAVA_21_VERSION,
-                    JAVA_25_VERSION,
-                ] {
-                    let gc = ristretto_gc::GarbageCollector::with_config(
-                        ristretto_gc::Configuration::builder()
-                            .concurrent_publication(concurrent)
-                            .overlapping_generations(overlap)
-                            .old_collection_interval(if overlap { 4 } else { 0 })
-                            .independent_phases(overlap)
-                            .region_shards(if overlap { 16 } else { 1 })
-                            .compact_heap(compact)
-                            .cost_aware_relocation(compact)
-                            .relocation_reserve_bytes(1024 * 1024)
-                            .threads(4)
-                            .work_stealing(true)
-                            .root_storage(ristretto_gc::RootStorage::Contexts)
-                            .barrier_buffer_size(4)
-                            .local_allocation_buffers(true)
-                            .adaptive_workers(true)
-                            .independent_relocation(true)
-                            .independent_marking(true)
-                            .metadata_shards(16)
-                            .mark_batch_size(8)
-                            .build(),
-                    );
-                    let config = ConfigurationBuilder::new()
-                        .garbage_collector(gc)
-                        .java_version(version)
-                        .class_path(ClassPath::from(std::slice::from_ref(&output)))
-                        .build()?;
-                    let vm = VM::new(config).await?;
-                    assert_eq!(
-                        vm.invoke("Test", "cloneCopies()Z", &[] as &[Value]).await?,
-                        Some(Value::from(true))
-                    );
-                    vm.invoke("Test", "allocate()V", &[] as &[Value]).await?;
-                    let class = vm.class("Test").await?;
-                    vm.garbage_collector().collect_full()?;
-                    vm.garbage_collector().collect_full()?;
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    while class.static_value("finalized")?.as_i32()? == 0 {
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "finalizer did not run on {version}"
-                        );
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    assert_eq!(class.static_value("finalized")?.as_i32()?, 1, "{version}");
-                    assert!(!class.static_value("resurrected")?.is_null(), "{version}");
-                    assert!(
-                        class
-                            .static_value("weak")?
-                            .as_object_ref()?
-                            .value("referent")?
-                            .is_null(),
-                        "{version}"
-                    );
-                    vm.invoke("Test", "release()V", &[] as &[Value]).await?;
-                    vm.garbage_collector().collect_full()?;
-                    vm.garbage_collector().collect_full()?;
-                    assert_eq!(class.static_value("finalized")?.as_i32()?, 1, "{version}");
-                    let mut queued = 0;
-                    while queued != 3 {
-                        if let Some(value) = vm.invoke("Test", "poll()I", &[] as &[Value]).await? {
-                            queued |= value.as_i32()?;
-                        }
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "references not enqueued on {version}: {queued}"
-                        );
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    vm.invoke("Test", "allocateFinalizableReference()V", &[] as &[Value])
-                        .await?;
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    while class.static_value("referenceOwnerFinalized")?.as_i32()? == 0 {
-                        vm.garbage_collector().collect_full()?;
-                        assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "Reference subclass finalizer did not run on {version}"
-                        );
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    assert_eq!(
-                        class.static_value("referenceOwnerCleared")?.as_i32()?,
-                        1,
-                        "weak clearing must include finalizable Reference objects on {version}"
-                    );
-                }
-                check_allocation_pressure(output.clone(), compact, concurrent, overlap).await?;
+        for version in [
+            JAVA_8_VERSION,
+            JAVA_11_VERSION,
+            JAVA_17_VERSION,
+            JAVA_21_VERSION,
+            JAVA_25_VERSION,
+        ] {
+            let gc = ristretto_gc::GarbageCollector::with_config(
+                ristretto_gc::Configuration::builder().threads(4).build(),
+            );
+            let config = ConfigurationBuilder::new()
+                .garbage_collector(gc)
+                .java_version(version)
+                .class_path(ClassPath::from(std::slice::from_ref(&output)))
+                .build()?;
+            let vm = VM::new(config).await?;
+            assert_eq!(
+                vm.invoke("Test", "cloneCopies()Z", &[] as &[Value]).await?,
+                Some(Value::from(true))
+            );
+            vm.invoke("Test", "allocate()V", &[] as &[Value]).await?;
+            let class = vm.class("Test").await?;
+            vm.garbage_collector().collect_full()?;
+            vm.garbage_collector().collect_full()?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while class.static_value("finalized")?.as_i32()? == 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "finalizer did not run on {version}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            assert_eq!(class.static_value("finalized")?.as_i32()?, 1, "{version}");
+            assert!(!class.static_value("resurrected")?.is_null(), "{version}");
+            assert!(
+                class
+                    .static_value("weak")?
+                    .as_object_ref()?
+                    .value("referent")?
+                    .is_null(),
+                "{version}"
+            );
+            vm.invoke("Test", "release()V", &[] as &[Value]).await?;
+            vm.garbage_collector().collect_full()?;
+            vm.garbage_collector().collect_full()?;
+            assert_eq!(class.static_value("finalized")?.as_i32()?, 1, "{version}");
+            let mut queued = 0;
+            while queued != 3 {
+                if let Some(value) = vm.invoke("Test", "poll()I", &[] as &[Value]).await? {
+                    queued |= value.as_i32()?;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "references not enqueued on {version}: {queued}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            vm.invoke("Test", "allocateFinalizableReference()V", &[] as &[Value])
+                .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while class.static_value("referenceOwnerFinalized")?.as_i32()? == 0 {
+                vm.garbage_collector().collect_full()?;
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Reference subclass finalizer did not run on {version}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(
+                class.static_value("referenceOwnerCleared")?.as_i32()?,
+                1,
+                "weak clearing must include finalizable Reference objects on {version}"
+            );
         }
+        check_allocation_pressure(output.clone()).await?;
         Ok(())
     })
 }
 
-async fn check_allocation_pressure(
-    output: PathBuf,
-    compact: bool,
-    concurrent: bool,
-    overlap: bool,
-) -> Result<()> {
+async fn check_allocation_pressure(output: PathBuf) -> Result<()> {
     let gc = ristretto_gc::GarbageCollector::with_config(
         ristretto_gc::Configuration::builder()
-            .concurrent_publication(concurrent)
-            .overlapping_generations(overlap)
-            .old_collection_interval(if overlap { 4 } else { 0 })
-            .independent_phases(overlap)
-            .region_shards(if overlap { 16 } else { 1 })
-            .compact_heap(compact)
-            .cost_aware_relocation(compact)
-            // This fixture needs the full ordinary cap for its 9 MiB source.
-            // Reserved backing is exercised by the reference matrix above.
-            .relocation_reserve_bytes(0)
             .diagnostics(true)
             .threads(4)
-            .work_stealing(true)
-            .root_storage(ristretto_gc::RootStorage::Contexts)
-            .barrier_buffer_size(4)
-            .local_allocation_buffers(true)
-            .adaptive_workers(true)
-            .independent_relocation(true)
-            .independent_marking(true)
-            .metadata_shards(16)
-            .mark_batch_size(8)
             .max_heap_bytes(16 * 1024 * 1024)
             .allocation_threshold(1024 * 1024)
             .build(),
@@ -273,7 +222,6 @@ async fn check_allocation_pressure(
     assert!(
         after_clone.async_allocation_recovery.count > before_clone.async_allocation_recovery.count
     );
-    assert_eq!(after_clone.allocation_waiters, 0);
     check_string_pressure(&vm).await?;
     check_runtime_object_pressure(&vm).await?;
     Ok(())
@@ -300,7 +248,6 @@ async fn check_string_pressure(vm: &Arc<VM>) -> Result<()> {
         "String conversion ran full recovery cycles on its requesting task"
     );
     assert!(after.async_allocation_recovery.count > before.async_allocation_recovery.count);
-    assert_eq!(after.allocation_waiters, 0);
     assert!(source.as_byte_vec_ref()?.iter().all(|&byte| byte == 7));
     Ok(())
 }
@@ -341,7 +288,6 @@ async fn check_runtime_object_pressure(vm: &Arc<VM>) -> Result<()> {
         before.allocation_recovery.count
     );
     assert!(after.async_allocation_recovery.count > before.async_allocation_recovery.count);
-    assert_eq!(after.allocation_waiters, 0);
     assert!(gc.managed_bytes() <= limit);
     assert!(live.0.iter().all(|&byte| byte == 7));
     Ok(())

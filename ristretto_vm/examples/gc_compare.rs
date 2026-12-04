@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "benchmark machine-readable output")]
 
-use ristretto_gc::{Configuration, GarbageCollector, RootStorage};
+use ristretto_gc::{Configuration, GarbageCollector};
 use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 use std::path::PathBuf;
 
 #[cfg(all(
-    feature = "experimental-pause-recorder",
+    feature = "pause-recorder",
     target_os = "linux",
     target_has_atomic = "64"
 ))]
@@ -18,7 +18,7 @@ mod pause_capture;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -41,13 +41,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = runtime.enable_all().build()?;
     let result = runtime.block_on(run(
         #[cfg(all(
-            feature = "experimental-pause-recorder",
+            feature = "pause-recorder",
             target_os = "linux",
             target_has_atomic = "64"
         ))]
         capture.recorder(),
         #[cfg(all(
-            feature = "experimental-execution-measurement",
+            feature = "execution-measurement",
             target_os = "linux",
             target_has_atomic = "64"
         ))]
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     drop(runtime);
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -69,13 +69,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 )]
 async fn run(
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
     recorder: std::sync::Arc<ristretto_gc::pause_recorder::PauseRecorder>,
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -112,22 +112,16 @@ async fn run(
         return Err("JIT comparison is native only".into());
     }
     let gc_configuration = match policy {
-        "stock" | "stock-counted" => {
-            let stock = Configuration::builder()
-                .max_heap_bytes(heap)
-                .threads(workers);
-            if policy == "stock-counted" {
-                stock.concurrent_publication(true).build()
-            } else {
-                stock.build()
-            }
-        }
+        "stock" | "stock-counted" => Configuration::builder()
+            .max_heap_bytes(heap)
+            .threads(workers)
+            .build(),
         "baseline" | "candidate" => collector_configuration(heap, workers, policy == "candidate"),
         _ => return Err("unknown collector policy".into()),
     };
-    let counted = gc_configuration.concurrent_publication;
+    let counted = matches!(policy, "stock-counted" | "candidate");
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -153,7 +147,7 @@ async fn run(
         gc.stop()?;
     }
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -176,7 +170,7 @@ async fn run(
     );
     let result = Box::pin(context.scope(vm.invoke_main(&parameters))).await;
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -211,7 +205,7 @@ async fn run(
     );
     vm.wait_for_non_daemon_threads().await?;
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -220,33 +214,9 @@ async fn run(
 }
 
 fn collector_configuration(heap: usize, workers: usize, candidate: bool) -> Configuration {
-    // Threadless Wasm drives collection cooperatively. Keep its publication and
-    // memory policies, without worker queues, claim gates or distributed shards.
-    let distributed = candidate && !cfg!(target_family = "wasm");
     Configuration::builder()
         .max_heap_bytes(heap)
         .threads(workers)
-        .compact_heap(candidate)
-        .root_storage(if candidate {
-            RootStorage::Contexts
-        } else {
-            RootStorage::Tree
-        })
-        .barrier_buffer_size(if candidate { 32 } else { 0 })
-        .local_allocation_buffers(candidate)
         .predictive_collection(candidate)
-        .adaptive_workers(distributed)
-        .concurrent_publication(candidate)
-        .independent_marking(distributed)
-        .independent_phases(distributed)
-        .independent_relocation(distributed)
-        .work_stealing(distributed)
-        .metadata_shards(if distributed { 16 } else { 1 })
-        .region_shards(if distributed { 16 } else { 1 })
-        .mark_batch_size(if candidate { 8 } else { 1 })
-        .overlapping_generations(candidate)
-        .old_collection_interval(if candidate { 4 } else { 0 })
-        .cost_aware_relocation(candidate)
-        .relocation_reserve_bytes(if candidate { heap / 64 } else { 0 })
         .build()
 }

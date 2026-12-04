@@ -77,9 +77,7 @@ fn test_custom_gc_config() {
     let config = Configuration {
         threads: 1,
         allocation_threshold: 16 * 1024 * 1024, // 16MB
-        max_pause_time_us: 50,
         incremental_step_size: 2000,
-        parallel_threshold: 10_000_000,
         ..Configuration::default()
     };
 
@@ -551,14 +549,14 @@ fn test_collector_stress() {
 #[test_log::test]
 fn test_parallel_garbage_collection() -> Result<()> {
     let configuration = Configuration {
-        parallel_threshold: 1_000, // Set a low threshold for parallel collection
+        threads: 2,
         ..Default::default()
     };
-    let collector = GarbageCollector::with_config(configuration.clone());
+    let collector = GarbageCollector::with_config(configuration);
     collector.start();
 
     // Allocate enough objects to trigger parallel collection
-    let number_of_objects = configuration.parallel_threshold * 10;
+    let number_of_objects = 10_000;
     for _ in 0..number_of_objects {
         let _gc = Gc::with_collector(&collector, 42);
     }

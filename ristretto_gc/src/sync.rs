@@ -13,7 +13,6 @@ mod imp {
 }
 
 #[cfg(target_family = "wasm")]
-#[expect(missing_docs)]
 mod imp {
     use std::fmt;
     use std::marker::PhantomData;

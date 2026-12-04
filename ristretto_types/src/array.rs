@@ -2,7 +2,8 @@
 
 use crate::{JavaError, Result};
 use ristretto_classfile::BaseType;
-use ristretto_classloader::{Class, GcObject, Reference, flat_array_alloc_size};
+use ristretto_classloader::gc_object::flat_array_alloc_size;
+use ristretto_classloader::{Class, GcObject, Reference};
 use std::sync::Arc;
 
 /// Shares the cooperative work allowance across every level of a Java
@@ -57,35 +58,6 @@ pub fn allocate_array<T: Clone>(length: usize, value: T) -> Result<Vec<T>> {
         .map_err(|_| JavaError::OutOfMemoryError("Java heap space".to_string()))?;
     elements.resize(length, value);
     Ok(elements)
-}
-
-/// Allocates array storage directly in the collector's selected backing heap.
-/// # Errors
-/// Returns `OutOfMemoryError` if storage or the managed budget is exhausted.
-pub fn allocate_array_in<T: Clone>(
-    gc: &ristretto_gc::GarbageCollector,
-    length: usize,
-    value: T,
-) -> Result<ristretto_gc::HeapBuffer<T>> {
-    check_array_allocation(gc, length, size_of::<T>())?;
-    Ok(ristretto_gc::HeapBuffer::try_with_fn_in(
-        gc,
-        length,
-        |_| Ok(value.clone()),
-    )?)
-}
-
-/// Allocates direct array storage with asynchronous recovery and bounded initialization batches.
-/// # Errors
-/// Returns `OutOfMemoryError` when bounded recovery cannot satisfy the request.
-pub async fn allocate_array_in_async<T: Clone>(
-    gc: &ristretto_gc::GarbageCollector,
-    length: usize,
-    value: T,
-) -> Result<ristretto_gc::HeapBuffer<T>> {
-    gc.make_room_async(array_allocation_size(length, size_of::<T>())?)
-        .await?;
-    Ok(ristretto_gc::HeapBuffer::try_with_fn_in_async(gc, length, |_| Ok(value.clone())).await?)
 }
 
 /// Creates an all-null reference array, including room for its managed header.
@@ -219,13 +191,10 @@ mod tests {
         use std::cell::Cell;
         let gc = ristretto_gc::GarbageCollector::with_config(
             ristretto_gc::Configuration::builder()
-                .compact_heap(true)
                 .diagnostics(true)
-                .region_layout(128 * 1024, 4096)
                 .max_heap_bytes(512 * 1024)
                 .allocation_threshold(usize::MAX)
                 .incremental_step_size(1)
-                .max_pause_time_us(0)
                 .build(),
         );
         let done = Cell::new(false);
@@ -261,22 +230,13 @@ mod tests {
         gc.collect_full_async().await?;
         gc.collect_full_async().await?;
         assert_eq!(gc.managed_bytes(), 0);
-        assert_eq!(
-            gc.region_heap()
-                .expect("region heap")
-                .statistics()
-                .occupied_bytes,
-            0
-        );
         Ok(())
     }
 
     #[test]
     fn direct_arrays_use_the_collector_heap_without_staging() -> Result<()> {
         let gc = ristretto_gc::GarbageCollector::with_config(
-            ristretto_gc::Configuration::builder()
-                .compact_heap(true)
-                .build(),
+            ristretto_gc::Configuration::builder().build(),
         );
         for base_type in [
             BaseType::Boolean,

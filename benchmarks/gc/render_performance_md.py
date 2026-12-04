@@ -218,7 +218,7 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "---",
         "",
-        "## 2. Zero-STW Pause Audit (`--features experimental-pause-recorder`)",
+        "## 2. Zero-STW Pause Audit (`--features pause-recorder`)",
         "",
         "Measured directly on this host (`Intel Core i9-14900`, pinned CPUs `[0, 2]`, 64 MiB heap, 2 GC workers, 2s warmup + 5s measured window, saturation) with the preallocated Linux `CLOCK_MONOTONIC` pause recorder compiled in (`target/pause-audit/release/examples/gc_compare`):",
         "",

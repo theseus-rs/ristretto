@@ -9,17 +9,24 @@ name = "ristretto_gc"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
+exclude = [
+    "/validation",
+    "/examples/allocation_counts.rs",
+    "/examples/identities.rs",
+    "/examples/latency.rs",
+    "/examples/mark_cycles.rs",
+    "/examples/marking_births.rs",
+    "/examples/mechanisms.rs",
+    "/examples/reclamation_contention.rs",
+    "/examples/support",
+]
 
 [lints]
 workspace = true
 
 [features]
-# Linux-only bounded publication-gate evidence; not complete pause qualification.
-experimental-pause-recorder = []
-# Alternative ordinary identity index; measured overhead currently rejects default use.
-experimental-identity-index = []
-# Compatibility alias: complete-graph projection coverage is always enabled.
-experimental-trace-projections = []
+# Linux-only bounded pause telemetry recorder for zero-STW verification.
+pause-recorder = []
 
 [dependencies]
 portable-atomic = { workspace = true }

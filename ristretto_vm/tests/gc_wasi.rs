@@ -6,10 +6,7 @@ use ristretto_vm::{ConfigurationBuilder, Result, VM};
 
 fn compact_builder() -> ConfigurationBuilder {
     ConfigurationBuilder::new().garbage_collector(ristretto_gc::GarbageCollector::with_config(
-        ristretto_gc::Configuration::builder()
-            .compact_heap(true)
-            .region_layout(1024 * 1024, 4096)
-            .build(),
+        ristretto_gc::Configuration::builder().build(),
     ))
 }
 

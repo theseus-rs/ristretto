@@ -63,7 +63,7 @@
 mod call_site_cache;
 mod configuration;
 #[cfg(all(
-    feature = "experimental-execution-measurement",
+    feature = "execution-measurement",
     target_os = "linux",
     target_has_atomic = "64"
 ))]
@@ -87,7 +87,7 @@ mod frame;
 mod instruction;
 mod intrinsic_methods;
 #[cfg(all(
-    feature = "experimental-pause-recorder",
+    feature = "pause-recorder",
     target_os = "linux",
     target_has_atomic = "64"
 ))]

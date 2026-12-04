@@ -32,22 +32,12 @@ impl Drop for Node {
         self.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
-fn collector(concurrent: bool, overlap: bool) -> Arc<GarbageCollector> {
+fn collector(_concurrent: bool, _overlap: bool) -> Arc<GarbageCollector> {
     GarbageCollector::with_config(
         Configuration::builder()
-            .concurrent_publication(concurrent)
-            .overlapping_generations(overlap)
-            .old_collection_interval(if overlap { usize::MAX } else { 0 })
-            .independent_phases(overlap)
-            .region_shards(if overlap { 16 } else { 1 })
-            .metadata_shards(16)
-            .work_stealing(true)
-            .independent_marking(true)
-            .mark_batch_size(8)
             .allocation_threshold(usize::MAX)
             .full_collection_interval(usize::MAX)
             .incremental_step_size(8)
-            .max_pause_time_us(0)
             .build(),
     )
 }
@@ -58,18 +48,9 @@ fn young(gc: &GarbageCollector) {
 
 #[test]
 fn periodic_full_collection_does_not_need_another_allocation_request() -> Result<()> {
-    for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
-                .overlapping_generations(overlap)
-                .old_collection_interval(if overlap { usize::MAX } else { 0 })
-                .independent_phases(overlap)
-                .region_shards(if overlap { 16 } else { 1 })
-                .metadata_shards(16)
-                .work_stealing(true)
-                .independent_marking(true)
-                .mark_batch_size(8)
                 .allocation_threshold(usize::MAX)
                 .full_collection_interval(2)
                 .build(),
@@ -238,18 +219,9 @@ fn object_identities_reject_expired_and_foreign_heap_handles() -> Result<()> {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn native_worker_collects_while_mutators_run() -> Result<()> {
-    for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
-                .overlapping_generations(overlap)
-                .old_collection_interval(if overlap { usize::MAX } else { 0 })
-                .independent_phases(overlap)
-                .region_shards(if overlap { 16 } else { 1 })
-                .metadata_shards(16)
-                .work_stealing(true)
-                .independent_marking(true)
-                .mark_batch_size(8)
                 .allocation_threshold(4096)
                 .incremental_step_size(32)
                 .build(),
@@ -274,7 +246,7 @@ fn native_worker_collects_while_mutators_run() -> Result<()> {
         assert_eq!(
             gc.statistics()?.live_objects,
             0,
-            "concurrent={concurrent} overlap={overlap} stats={:?} roots={:?}",
+            "stats={:?} roots={:?}",
             gc.statistics()?,
             gc.root_statistics()
         );
@@ -286,21 +258,9 @@ fn native_worker_collects_while_mutators_run() -> Result<()> {
 
 #[test]
 fn heap_limit_counts_payload_and_failed_allocations_do_not_charge_bytes() -> Result<()> {
-    for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
-        let gc = GarbageCollector::with_config(
-            Configuration::builder()
-                .concurrent_publication(concurrent)
-                .overlapping_generations(overlap)
-                .old_collection_interval(if overlap { usize::MAX } else { 0 })
-                .independent_phases(overlap)
-                .region_shards(if overlap { 16 } else { 1 })
-                .metadata_shards(16)
-                .work_stealing(true)
-                .independent_marking(true)
-                .mark_batch_size(8)
-                .max_heap_bytes(2048)
-                .build(),
-        );
+    {
+        let gc =
+            GarbageCollector::with_config(Configuration::builder().max_heap_bytes(2048).build());
         let root = Gc::try_new(&gc, vec![0u8; 1024])?.into_rooted();
         let before = gc.managed_bytes();
         assert!(matches!(
@@ -338,18 +298,9 @@ fn zero_sized_objects_have_distinct_identities() -> Result<()> {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn concurrent_old_to_young_stores_publish_roots_before_reclamation() -> Result<()> {
-    for (concurrent, overlap) in [(false, false), (true, false), (false, true), (true, true)] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
-                .overlapping_generations(overlap)
-                .old_collection_interval(if overlap { usize::MAX } else { 0 })
-                .independent_phases(overlap)
-                .region_shards(if overlap { 16 } else { 1 })
-                .metadata_shards(16)
-                .work_stealing(true)
-                .independent_marking(true)
-                .mark_batch_size(8)
                 .allocation_threshold(4096)
                 .threads(4)
                 .incremental_step_size(8)
@@ -398,10 +349,9 @@ fn concurrent_old_to_young_stores_publish_roots_before_reclamation() -> Result<(
 
 #[test]
 fn old_cadence_retains_precise_full_intervals() -> Result<()> {
-    for concurrent in [false, true] {
+    {
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(concurrent)
                 .full_collection_interval(4)
                 .allocation_threshold(usize::MAX)
                 .build(),

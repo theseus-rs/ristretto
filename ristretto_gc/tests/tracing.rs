@@ -572,14 +572,13 @@ fn test_trace_performance() {
 
 #[test]
 fn reference_free_buffers_do_not_walk_primitive_elements_but_drop_values_in_batches() {
-    use ristretto_gc::{GarbageCollector, HeapBuffer, TraceProgress};
+    use ristretto_gc::{GarbageCollector, TraceProgress};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let gc = GarbageCollector::new();
-    let mut bytes: HeapBuffer<u8> = vec![0; 1024 * 1024].into();
-    assert_eq!(bytes.trace_work(), 1);
+    let mut bytes = vec![0u8; 1024 * 1024];
     assert_eq!(bytes.trace_step(&gc, 0, 1), TraceProgress::Complete);
     assert_eq!(bytes.clear_step(0, 1), TraceProgress::Complete);
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, [] as [u8; 0]);
     let mut words = vec![0u64; 1024 * 1024];
     assert_eq!(words.trace_step(&gc, 0, 1), TraceProgress::Complete);
     assert_eq!(words.clear_step(0, 1), TraceProgress::Complete);
@@ -599,7 +598,7 @@ fn reference_free_buffers_do_not_walk_primitive_elements_but_drop_values_in_batc
         }
     }
     let drops = std::sync::Arc::new(AtomicUsize::new(0));
-    let mut values: HeapBuffer<_> = std::iter::repeat_with(|| Dropped(drops.clone()))
+    let mut values: Vec<_> = std::iter::repeat_with(|| Dropped(drops.clone()))
         .take(10)
         .collect();
     assert_eq!(values.trace_step(&gc, 0, 1), TraceProgress::Complete);

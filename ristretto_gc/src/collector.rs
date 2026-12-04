@@ -163,42 +163,6 @@ pub unsafe trait Trace {
         32
     }
 
-    /// Compatibility prepare hook.
-    ///
-    /// # Errors
-    /// Returns an allocation error if preparation fails.
-    fn prepare(&mut self, _heap: &crate::region::RegionHeap) -> Result<()> {
-        Ok(())
-    }
-
-    /// Compatibility incremental prepare hook.
-    ///
-    /// # Errors
-    /// Returns an allocation error if preparation fails.
-    fn prepare_step(
-        &mut self,
-        heap: &crate::region::RegionHeap,
-        _bytes: usize,
-    ) -> Result<TraceProgress> {
-        self.prepare(heap)?;
-        Ok(TraceProgress::Complete)
-    }
-
-    /// Compatibility incremental compaction hook.
-    fn compact_step(&mut self, _heap: &crate::region::RegionHeap, _bytes: usize) -> TraceProgress {
-        TraceProgress::Complete
-    }
-
-    /// Compatibility guarded compaction hook.
-    fn compact_guarded(&self, _heap: &crate::region::RegionHeap, _bytes: usize) -> TraceProgress {
-        TraceProgress::Complete
-    }
-
-    /// Compatibility relocation region query.
-    fn relocation_region(&self, _heap: &crate::region::RegionHeap) -> Option<u64> {
-        None
-    }
-
     /// Visit outgoing references using `Gc::trace`.
     fn trace(&self, collector: &GarbageCollector);
 
@@ -571,8 +535,6 @@ pub struct GarbageCollector {
     pub(crate) diagnostics: Arc<Counters>,
     /// Adaptive EWMA pacing state.
     pacing: Mutex<PacingState>,
-    /// Compatibility region heap handle (present when `config.compact_heap` is enabled).
-    compat_region_heap: Option<Arc<crate::region::RegionHeap>>,
     /// Worker shutdown flag.
     shutdown: AtomicBool,
     /// Native background collector worker join handles.
@@ -580,7 +542,7 @@ pub struct GarbageCollector {
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     /// Optional Linux pause recorder (feature-gated).
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -618,15 +580,8 @@ impl GarbageCollector {
     pub fn with_config(configuration: Configuration) -> Arc<Self> {
         let arena =
             Arena::new(configuration.max_heap_bytes).expect("failed to initialize Immix GC arena");
-        let compat_region_heap = configuration.compact_heap.then(|| {
-            crate::region::RegionHeap::new(
-                configuration.region_size.max(64 * 1024),
-                configuration.max_heap_bytes,
-                configuration.relocation_reserve_bytes,
-            )
-        });
         #[cfg(all(
-            feature = "experimental-pause-recorder",
+            feature = "pause-recorder",
             target_os = "linux",
             target_has_atomic = "64"
         ))]
@@ -668,12 +623,11 @@ impl GarbageCollector {
             stats: Mutex::new(Statistics::default()),
             diagnostics: Arc::new(Counters::default()),
             pacing: Mutex::new(pacing),
-            compat_region_heap,
             shutdown: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             workers: Mutex::new(Vec::new()),
             #[cfg(all(
-                feature = "experimental-pause-recorder",
+                feature = "pause-recorder",
                 target_os = "linux",
                 target_has_atomic = "64"
             ))]
@@ -761,15 +715,9 @@ impl GarbageCollector {
         self.tams_cycle_id.load(Ordering::Acquire)
     }
 
-    /// Returns the compatibility `RegionHeap` if `compact_heap` was enabled.
-    #[must_use]
-    pub fn region_heap(&self) -> Option<&Arc<crate::region::RegionHeap>> {
-        self.compat_region_heap.as_ref()
-    }
-
     /// Returns the optional Linux pause recorder when the feature is enabled.
     #[cfg(all(
-        feature = "experimental-pause-recorder",
+        feature = "pause-recorder",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -3464,7 +3412,7 @@ impl GarbageCollector {
         };
 
         #[cfg(all(
-            feature = "experimental-pause-recorder",
+            feature = "pause-recorder",
             target_os = "linux",
             target_has_atomic = "64"
         ))]

@@ -1,29 +1,16 @@
 //! Escaping clones own their graphs; guard clones share one registration.
 #![expect(clippy::panic_in_result_fn)]
 use ristretto_gc::cell::RwLock;
-use ristretto_gc::{
-    Configuration, GarbageCollector, Gc, GcWeak, ReferenceKind, Result, RootStorage,
-};
+use ristretto_gc::{Configuration, GarbageCollector, Gc, GcWeak, ReferenceKind, Result};
 use std::sync::Arc;
 
 fn collectors() -> impl Iterator<Item = Arc<GarbageCollector>> {
-    [false, true].into_iter().flat_map(|concurrent| {
-        [false, true].into_iter().flat_map(move |independent| {
-            [RootStorage::Tree, RootStorage::Slots, RootStorage::Contexts]
-                .into_iter()
-                .map(move |storage| {
-                    GarbageCollector::with_config(
-                        Configuration::builder()
-                            .concurrent_publication(concurrent)
-                            .independent_marking(independent)
-                            .root_storage(storage)
-                            .diagnostics(true)
-                            .allocation_threshold(usize::MAX)
-                            .build(),
-                    )
-                })
-        })
-    })
+    std::iter::once(GarbageCollector::with_config(
+        Configuration::builder()
+            .diagnostics(true)
+            .allocation_threshold(usize::MAX)
+            .build(),
+    ))
 }
 
 #[test]

@@ -513,21 +513,18 @@ mod tests {
             Box::new(vec![-0.0f32, f32::from_bits(0x7f80_0001)]),
             Box::new(vec![-0.0f64, f64::from_bits(0x7ff0_0000_0000_0001)]),
         ];
-        for compact in [false, true] {
-            let gc = GarbageCollector::with_config(
-                ristretto_gc::Configuration::builder()
-                    .compact_heap(compact)
-                    .allocation_threshold(usize::MAX)
-                    .build(),
-            );
-            for input in &inputs {
-                let value = input.try_to_value_async(&gc).await?;
-                let legacy = input.try_to_value(&gc)?;
-                assert_eq!(value, legacy, "conversion changed for {input:?}");
-            }
-            gc.stop()?;
-            assert_eq!(gc.managed_bytes(), 0);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::Configuration::builder()
+                .allocation_threshold(usize::MAX)
+                .build(),
+        );
+        for input in &inputs {
+            let value = input.try_to_value_async(&gc).await?;
+            let legacy = input.try_to_value(&gc)?;
+            assert_eq!(value, legacy, "conversion changed for {input:?}");
         }
+        gc.stop()?;
+        assert_eq!(gc.managed_bytes(), 0);
         Ok(())
     }
 
@@ -557,62 +554,54 @@ mod tests {
     -> crate::Result<()> {
         use ristretto_gc::Gc;
         use std::cell::Cell;
-        for compact in [false, true] {
-            let gc = GarbageCollector::with_config(
-                ristretto_gc::Configuration::builder()
-                    .compact_heap(compact)
-                    .diagnostics(true)
-                    .max_heap_bytes(512 * 1024)
-                    .allocation_threshold(usize::MAX)
-                    .incremental_step_size(1)
-                    .max_pause_time_us(0)
-                    .build(),
-            );
-            let live = Gc::try_new(&gc, vec![1u8; 400 * 1024])?;
-            let input = vec![9u8; 200 * 1024];
-            let done = Cell::new(false);
-            let ticks = Cell::new(0);
-            let allocation = async {
-                let result = input.try_to_value_async(&gc).await;
-                done.set(true);
-                result
-            };
-            let companion = async {
-                while !done.get() {
-                    ticks.set(ticks.get() + 1);
-                    tokio::task::yield_now().await;
-                }
-            };
-            let (result, ()) = tokio::join!(allocation, companion);
-            assert!(matches!(
-                result,
-                Err(crate::Error::JavaError(crate::JavaError::OutOfMemoryError(
-                    _
-                )))
-            ));
-            assert!(ticks.get() > 0);
-            assert_eq!(gc.diagnostics().allocation_recovery.count, 0);
-            assert!(gc.diagnostics().async_allocation_recovery.count > 0);
-            assert_eq!(gc.diagnostics().allocation_waiters, 0);
-            drop(live);
-            gc.collect_full_async().await?;
-            gc.collect_full_async().await?;
-            // The first pending poll owns partially initialized flat Immix storage that is
-            // unrooted on drop and reclaimed by collection.
-            let mut future = Box::pin(input.try_to_value_async(&gc));
-            let waker = std::task::Waker::noop();
-            let mut context = Context::from_waker(waker);
-            assert!(future.as_mut().poll(&mut context).is_pending());
-            drop(future);
-            gc.collect_full_async().await?;
-            gc.collect_full_async().await?;
-            assert_eq!(gc.managed_bytes(), 0);
-            assert!(input.iter().all(|&byte| byte == 9));
-            if let Some(heap) = gc.region_heap() {
-                assert_eq!(heap.statistics().occupied_bytes, 0);
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::Configuration::builder()
+                .diagnostics(true)
+                .max_heap_bytes(512 * 1024)
+                .allocation_threshold(usize::MAX)
+                .incremental_step_size(1)
+                .build(),
+        );
+        let live = Gc::try_new(&gc, vec![1u8; 400 * 1024])?;
+        let input = vec![9u8; 200 * 1024];
+        let done = Cell::new(false);
+        let ticks = Cell::new(0);
+        let allocation = async {
+            let result = input.try_to_value_async(&gc).await;
+            done.set(true);
+            result
+        };
+        let companion = async {
+            while !done.get() {
+                ticks.set(ticks.get() + 1);
+                tokio::task::yield_now().await;
             }
-            gc.stop()?;
-        }
+        };
+        let (result, ()) = tokio::join!(allocation, companion);
+        assert!(matches!(
+            result,
+            Err(crate::Error::JavaError(crate::JavaError::OutOfMemoryError(
+                _
+            )))
+        ));
+        assert!(ticks.get() > 0);
+        assert_eq!(gc.diagnostics().allocation_recovery.count, 0);
+        assert!(gc.diagnostics().async_allocation_recovery.count > 0);
+        drop(live);
+        gc.collect_full_async().await?;
+        gc.collect_full_async().await?;
+        // The first pending poll owns partially initialized flat Immix storage that is
+        // unrooted on drop and reclaimed by collection.
+        let mut future = Box::pin(input.try_to_value_async(&gc));
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        drop(future);
+        gc.collect_full_async().await?;
+        gc.collect_full_async().await?;
+        assert_eq!(gc.managed_bytes(), 0);
+        assert!(input.iter().all(|&byte| byte == 9));
+        gc.stop()?;
         Ok(())
     }
 

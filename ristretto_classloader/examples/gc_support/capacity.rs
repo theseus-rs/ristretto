@@ -75,7 +75,6 @@ impl Telemetry {
         }
         let statistics = gc.statistics()?;
         let diagnostic = gc.diagnostics();
-        let regions = gc.region_heap().map_or_default(|heap| heap.statistics());
         let due = (elapsed.as_nanos().saturating_mul(u128::from(rate)) / 1_000_000_000 + 1)
             .min(u128::from(offered));
         let due = u64::try_from(due).unwrap_or(offered);
@@ -85,20 +84,12 @@ impl Telemetry {
             offered_operations: due,
             backlog_operations: due.saturating_sub(completed),
             logical_bytes: statistics.bytes_managed,
-            retired_bytes: diagnostic.enabled.then_some(diagnostic.retired_bytes),
-            shared_committed_bytes: regions.committed_bytes,
-            descriptor_committed_bytes: diagnostic
-                .enabled
-                .then_some(diagnostic.descriptor_committed_bytes),
-            cached_allocation_bytes: diagnostic
-                .enabled
-                .then_some(diagnostic.cached_allocation_bytes),
-            cached_allocation_credit: diagnostic
-                .enabled
-                .then_some(diagnostic.cached_allocation_credit),
-            context_storage_bytes: diagnostic
-                .enabled
-                .then_some(diagnostic.context_storage_bytes),
+            retired_bytes: diagnostic.enabled.then_some(0),
+            shared_committed_bytes: 0,
+            descriptor_committed_bytes: diagnostic.enabled.then_some(0),
+            cached_allocation_bytes: diagnostic.enabled.then_some(0),
+            cached_allocation_credit: diagnostic.enabled.then_some(0),
+            context_storage_bytes: diagnostic.enabled.then_some(0),
             young_cycles: statistics.young_collections,
             full_cycles: statistics.full_collections,
             old_cycles: statistics.old_collections,

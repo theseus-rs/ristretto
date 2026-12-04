@@ -4,9 +4,7 @@
     reason = "exported smoke test asserts collector invariants"
 )]
 use ristretto_gc::sync::RwLock;
-use ristretto_gc::{
-    Configuration, GarbageCollector, Gc, GcWeak, HeapBuffer, ReferenceKind, Result,
-};
+use ristretto_gc::{Configuration, GarbageCollector, Gc, GcWeak, ReferenceKind, Result};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
@@ -26,18 +24,8 @@ fn run() -> Result<()> {
     locked_leaf_smoke()?;
     let gc = GarbageCollector::with_config(
         Configuration::builder()
-            .metadata_shards(16)
-            .region_shards(16)
-            .concurrent_publication(true)
-            .overlapping_generations(true)
-            .old_collection_interval(4)
-            .independent_phases(true)
-            .work_stealing(true)
-            .independent_marking(true)
-            .mark_batch_size(8)
             .diagnostics(true)
             .predictive_collection(true)
-            .root_storage(ristretto_gc::RootStorage::Slots)
             .incremental_step_size(4)
             .allocation_threshold(1024)
             .max_heap_bytes(4 * 1024 * 1024)
@@ -78,25 +66,12 @@ fn run() -> Result<()> {
     assert_eq!(gc.root_statistics().slot_roots, 0);
     let compact = GarbageCollector::with_config(
         Configuration::builder()
-            .metadata_shards(16)
-            .region_shards(16)
-            .concurrent_publication(true)
-            .overlapping_generations(true)
-            .old_collection_interval(4)
-            .independent_phases(true)
-            .work_stealing(true)
-            .independent_marking(true)
-            .mark_batch_size(8)
-            .compact_heap(true)
-            .cost_aware_relocation(true)
-            .relocation_reserve_bytes(64 * 1024)
-            .region_layout(4096, 128)
             .allocation_threshold(usize::MAX)
             .build(),
     );
     let mut live = Vec::new();
     for i in 0..32u64 {
-        let values: HeapBuffer<_> = vec![i; 64].into();
+        let values = vec![i; 64];
         live.push(Some(Gc::try_new(&compact, RwLock::new(values))?));
     }
     for item in live.iter_mut().step_by(2) {
@@ -117,34 +92,30 @@ fn run() -> Result<()> {
 }
 
 fn locked_leaf_smoke() -> Result<()> {
-    for independent in [false, true] {
-        let gc = GarbageCollector::with_config(
-            Configuration::builder()
-                .concurrent_publication(true)
-                .independent_phases(independent)
-                .allocation_threshold(usize::MAX)
-                .build(),
-        );
-        let root = Gc::try_new(&gc, RwLock::new(42u64))?;
-        let mut guard = root.write();
-        for cycle in 1..=3 {
-            drop(Gc::try_new(&gc, 7u64)?);
-            gc.collect();
-            for _ in 0..10_000 {
-                if gc.step() {
-                    break;
-                }
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let root = Gc::try_new(&gc, RwLock::new(42u64))?;
+    let mut guard = root.write();
+    for cycle in 1..=3 {
+        drop(Gc::try_new(&gc, 7u64)?);
+        gc.collect();
+        for _ in 0..10_000 {
+            if gc.step() {
+                break;
             }
-            assert_eq!(gc.statistics()?.full_collections, cycle);
-            assert_eq!(gc.statistics()?.live_objects, 1);
         }
-        *guard = 43;
-        drop(guard);
-        assert_eq!(*root.read(), 43);
-        drop(root);
-        gc.stop()?;
-        assert_eq!(gc.managed_bytes(), 0);
+        assert_eq!(gc.statistics()?.full_collections, cycle);
+        assert_eq!(gc.statistics()?.live_objects, 1);
     }
+    *guard = 43;
+    drop(guard);
+    assert_eq!(*root.read(), 43);
+    drop(root);
+    gc.stop()?;
+    assert_eq!(gc.managed_bytes(), 0);
     Ok(())
 }
 
@@ -169,36 +140,31 @@ fn reference_construction_smoke() -> Result<()> {
                 // G1-TAMS protects objects sharing the active `BLOCK_STATE_ALLOCATING` TLAB
                 // block until construction completes and the TLAB retires before `gc.stop()`.
                 assert!(gc.statistics().expect("statistics").live_objects >= 1);
-                assert_eq!(gc.diagnostics().active_publications, 0);
             }
         }
     }
-    for concurrent in [false, true] {
-        for kind in [
-            ReferenceKind::Soft,
-            ReferenceKind::Weak,
-            ReferenceKind::Final,
-            ReferenceKind::Phantom,
-            ReferenceKind::PhantomRetained,
-        ] {
-            let gc = GarbageCollector::with_config(
-                Configuration::builder()
-                    .concurrent_publication(concurrent)
-                    .independent_phases(true)
-                    .diagnostics(true)
-                    .allocation_threshold(usize::MAX)
-                    .build(),
-            );
-            let target = Gc::try_new(&gc, 42u64)?;
-            let weak = GcWeak::new(&target, kind, 0);
-            drop(target);
-            drop(Gc::try_new(&gc, 7u64)?);
-            let owner = Gc::try_new(&gc, Reference(weak))?;
-            drop(owner);
-            gc.stop()?;
-            assert_eq!(gc.managed_bytes(), 0);
-            assert_eq!(gc.root_statistics().compatibility_roots, 0);
-        }
+    for kind in [
+        ReferenceKind::Soft,
+        ReferenceKind::Weak,
+        ReferenceKind::Final,
+        ReferenceKind::Phantom,
+        ReferenceKind::PhantomRetained,
+    ] {
+        let gc = GarbageCollector::with_config(
+            Configuration::builder()
+                .diagnostics(true)
+                .allocation_threshold(usize::MAX)
+                .build(),
+        );
+        let target = Gc::try_new(&gc, 42u64)?;
+        let weak = GcWeak::new(&target, kind, 0);
+        drop(target);
+        drop(Gc::try_new(&gc, 7u64)?);
+        let owner = Gc::try_new(&gc, Reference(weak))?;
+        drop(owner);
+        gc.stop()?;
+        assert_eq!(gc.managed_bytes(), 0);
+        assert_eq!(gc.root_statistics().compatibility_roots, 0);
     }
     Ok(())
 }
@@ -207,19 +173,7 @@ fn recovery() -> Result<()> {
     // Force pressure recovery and multi-poll initialization without a runtime or clock.
     let cooperative = GarbageCollector::with_config(
         Configuration::builder()
-            .metadata_shards(16)
-            .region_shards(16)
-            .concurrent_publication(true)
-            .overlapping_generations(true)
-            .old_collection_interval(4)
-            .independent_phases(true)
-            .work_stealing(true)
-            .independent_marking(true)
-            .mark_batch_size(8)
             .diagnostics(true)
-            .compact_heap(true)
-            .cost_aware_relocation(true)
-            .relocation_reserve_bytes(64 * 1024)
             .max_heap_bytes(512 * 1024)
             .allocation_threshold(usize::MAX)
             .incremental_step_size(1)
@@ -227,8 +181,7 @@ fn recovery() -> Result<()> {
     );
     finish(async {
         for _ in 0..12 {
-            let buffer =
-                HeapBuffer::try_with_fn_in_async(&cooperative, 128 * 1024, |_| Ok(9u8)).await?;
+            let buffer = vec![9u8; 128 * 1024];
             let root = Gc::try_new_async(&cooperative, RwLock::new(buffer)).await?;
             assert_eq!(root.read().last(), Some(&9));
         }
@@ -236,9 +189,6 @@ fn recovery() -> Result<()> {
     })?;
     assert_eq!(cooperative.managed_bytes(), 0);
     assert_eq!(cooperative.diagnostics().allocation_recovery.count, 0);
-    assert_eq!(cooperative.diagnostics().active_payload_guards, 0);
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    assert_eq!(cooperative.diagnostics().payload_guard_holds.total_ns, 0);
     Ok(())
 }
 
@@ -271,11 +221,8 @@ fn assert_clock_free_statistics(gc: &GarbageCollector) -> Result<()> {
 fn context_smoke() -> Result<()> {
     let gc = GarbageCollector::with_config(
         Configuration::builder()
-            .root_storage(ristretto_gc::RootStorage::Contexts)
-            .barrier_buffer_size(2)
             .diagnostics(true)
             .incremental_step_size(1)
-            .max_pause_time_us(0)
             .allocation_threshold(usize::MAX)
             .build(),
     );

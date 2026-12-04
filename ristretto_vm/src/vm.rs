@@ -627,7 +627,7 @@ impl VM {
     /// # Errors
     /// Rejects rearming, invalid limits, or an existing profile beyond the limits.
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -640,7 +640,7 @@ impl VM {
 
     /// Takes the terminal or incomplete measurement packet once, without invoking Java.
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]

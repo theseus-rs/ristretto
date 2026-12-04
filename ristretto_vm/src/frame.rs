@@ -31,9 +31,8 @@ use crate::reference_cache::ClassReferences;
 use crate::{LocalVariables, OperandStack, Result, Thread};
 use ristretto_classfile::BaseType;
 use ristretto_classfile::attributes::{ArrayType, Instruction, LookupSwitch, TableSwitch};
-use ristretto_classloader::{
-    Class, FastRefStore, GcObject, Method, Value, flat_array_alloc_size, primitive_array_type_info,
-};
+use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
+use ristretto_classloader::{Class, FastRefStore, GcObject, Method, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_types::JavaError::StackOverflowError;
 use std::borrow::Cow;
