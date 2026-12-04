@@ -84,12 +84,75 @@ const ENTRY_RED_ZONE: usize = ristretto_jit::Function::STACK_RESERVE_BYTES;
 const EXCEPTION_RED_ZONE: usize = 2 * ENTRY_RED_ZONE;
 #[cfg(not(target_family = "wasm"))]
 const EXCEPTION_STACK_BYTES: usize = 1024 * 1024;
+#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+const INTERPRETER_RED_ZONE: usize = 768 * 1024;
+#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+const INTERPRETER_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// A boxed interpreter execution future that grows temporary native stack segments on demand when
+/// polled or dropped outside synchronous compiled code.
+///
+/// This allows deep re-entrant Java/reflection/DI call chains on small worker threads (such as
+/// default 2 MiB Tokio or test threads) to stay bounded by Java's logical `max_java_stack_size`
+/// rather than tripping the Rust native stack red zone prematurely.
+pub(crate) struct InterpreterFuture<F> {
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F> InterpreterFuture<F> {
+    pub(crate) fn new(future: F) -> Self {
+        Self {
+            future: Some(Box::pin(future)),
+        }
+    }
+}
+
+impl<F: Future<Output = T>, T> Future for InterpreterFuture<F> {
+    type Output = T;
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the private future is taken only during Drop"
+    )]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let future = self
+            .get_mut()
+            .future
+            .as_mut()
+            .expect("interpreter future remains owned until drop");
+        #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+        if COMPILED_DEPTH.get() == 0 {
+            return stacker::maybe_grow(INTERPRETER_RED_ZONE, INTERPRETER_STACK_BYTES, || {
+                future.as_mut().poll(cx)
+            });
+        }
+        future.as_mut().poll(cx)
+    }
+}
+
+impl<F> Drop for InterpreterFuture<F> {
+    fn drop(&mut self) {
+        let future = self.future.take();
+        #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+        stacker::maybe_grow(INTERPRETER_RED_ZONE, INTERPRETER_STACK_BYTES, || {
+            drop(future);
+        });
+        #[cfg(any(target_family = "wasm", target_os = "solaris"))]
+        drop(future);
+    }
+}
 
 /// Returns whether the current OS thread is nested inside synchronous compiled execution.
 #[inline]
-#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
 pub(crate) fn in_compiled_stack() -> bool {
-    COMPILED_DEPTH.get() != 0
+    #[cfg(not(target_family = "wasm"))]
+    {
+        COMPILED_DEPTH.get() != 0
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        false
+    }
 }
 
 /// Check before resolving/entering another method or acquiring its monitor.

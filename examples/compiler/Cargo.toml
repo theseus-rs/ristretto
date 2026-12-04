@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to compile a Java source file and execute it in an embedded JVM."
 edition.workspace = true
+license.workspace = true
 name = "compiler"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

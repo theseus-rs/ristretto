@@ -858,4 +858,56 @@ mod tests {
         assert_eq!(gc.managed_bytes(), 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_gc_object_safe_after_collector_drop() -> Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+
+        let gc = GarbageCollector::new();
+        let weak_gc = Arc::downgrade(&gc);
+        let int_class = load_class("java.lang.Integer").await?;
+        let mut obj = Object::new_in_async(&gc, int_class).await?;
+        obj.set_value("value", Value::Int(7))?;
+        let object_val = Value::try_from_object_async(&gc, obj).await?;
+        let array_val = test_ref(&gc, vec![1_i8, 2, 3]);
+        drop(gc);
+
+        // Escaped `GcObject` handles keep the owning collector alive so formatting, equality,
+        // hashing, and all accessors remain valid until the last handle drops.
+        assert_eq!(object_val.as_i32()?, 7);
+        assert_eq!(format!("{object_val}"), "Integer(7)");
+        assert!(format!("{object_val:?}").contains("java/lang/Integer"));
+        assert_eq!(format!("{array_val}"), "byte[1, 2, 3]");
+        assert_eq!(&*array_val.as_byte_vec_ref()?, &[1_i8, 2, 3]);
+        assert_eq!(&*array_val.as_bytes()?, &[1_u8, 2, 3]);
+        assert_eq!(object_val, object_val);
+        assert_ne!(object_val, array_val);
+
+        let mut hasher = DefaultHasher::new();
+        object_val.hash(&mut hasher);
+        array_val.hash(&mut hasher);
+
+        {
+            let Value::Object(Some(ref object_handle)) = object_val else {
+                panic!("expected flat object");
+            };
+            let Value::Object(Some(ref array_handle)) = array_val else {
+                panic!("expected flat array");
+            };
+            assert_eq!(object_handle.class_name()?, "java/lang/Integer");
+            assert_eq!(array_handle.array_len(), Some(3));
+            assert_eq!(
+                array_handle.array_get_ordered(1, std::sync::atomic::Ordering::Acquire)?,
+                Value::Int(2)
+            );
+        }
+
+        drop(object_val);
+        drop(array_val);
+        assert!(
+            weak_gc.upgrade().is_none(),
+            "dropping escaped handles must release the collector"
+        );
+        Ok(())
+    }
 }

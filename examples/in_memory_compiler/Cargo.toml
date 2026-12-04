@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to compile Java source and execute the resulting classes entirely in memory."
 edition.workspace = true
+license.workspace = true
 name = "in_memory_compiler"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

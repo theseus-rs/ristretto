@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating MIDI playback via javax.sound.midi in an embedded JVM."
 edition.workspace = true
+license.workspace = true
 name = "sound_midi"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

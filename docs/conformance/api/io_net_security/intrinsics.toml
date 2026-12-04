@@ -32,6 +32,13 @@ evidence = ["Test.java#main"]
 expect = "Files and FileChannel support positional read/write, truncate, and round-trip byte arrays."
 
 [[case]]
+id = "API.STDLIB.NIO_FILES_DIRECTORIES_ACCESS"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileSystemProvider.checkAccess throws NoSuchFileException for missing paths and Files.createDirectories creates multi-level nested directories idempotently."
+
+[[case]]
 id = "API.STDLIB.ZIP_DEFLATE"
 spec = ["io"]
 java = "$all"

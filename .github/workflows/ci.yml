@@ -312,6 +312,7 @@ jobs:
           cargo test --profile release-tests --all-features -p ristretto_classloader --test runtime -- --ignored --test-threads=1
           cargo test --profile release-tests --all-features -p runtime_class_loader -- --ignored --test-threads=1
           cargo test --profile release-tests --all-features -p resolver -- --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p spring_boot -- --ignored --test-threads=1
 
   compatibility:
     name: compatibility (${{ matrix.platform }})

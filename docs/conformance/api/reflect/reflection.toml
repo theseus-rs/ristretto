@@ -30,6 +30,13 @@ evidence = ["Test.java#main"]
 expect = "Method.invoke and Constructor.newInstance unbox/box primitives, wrap target exceptions in InvocationTargetException, and reject abstract classes."
 
 [[case]]
+id = "API.REFLECT.DEEP_REENTRANT_INVOKE"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Deep nested reflective Method.invoke and MethodHandle.invokeWithArguments re-entry completes accurately without premature StackOverflowError."
+
+[[case]]
 id = "API.REFLECT.ARRAY_API"
 spec = ["reflect"]
 java = "$all"

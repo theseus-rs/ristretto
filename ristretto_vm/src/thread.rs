@@ -51,6 +51,15 @@ use explicit_monitors::ExplicitMonitors;
 
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
+/// Maximum nested native-to-Java `Thread::execute` re-entries allowed outside compiled frames.
+///
+/// Bounds recursive reflective/method-handle chains (JVMS §2.5.6) consistently across OS thread
+/// stack sizes while leaving ample headroom for deep reflection/DI graphs such as Spring Boot.
+const MAX_NATIVE_REENTRY_DEPTH: usize = 512;
+
+/// Additional native re-entry depth reserved while constructing and unwinding `StackOverflowError`.
+const NATIVE_REENTRY_RESERVE_DEPTH: usize = 64;
+
 /// Number of bytecodes to dispatch before yielding to the Tokio runtime.
 const INSTRUCTION_YIELD_COUNT: u32 = 4096;
 
@@ -462,6 +471,7 @@ struct JavaStack {
     used_slots: usize,
     max_slots: usize,
     overflow_reserve_depth: usize,
+    native_reentry_depth: usize,
     interpreted_targets: [Option<InterpretedTarget>; 64],
 }
 
@@ -476,6 +486,7 @@ impl JavaStack {
             used_slots: 0,
             max_slots,
             overflow_reserve_depth: 0,
+            native_reentry_depth: 0,
             interpreted_targets: std::array::from_fn(|_| None),
         }
     }
@@ -765,6 +776,17 @@ impl Drop for StackOverflowReserve<'_> {
     fn drop(&mut self) {
         let mut stack = self.thread.stack.write();
         stack.overflow_reserve_depth = stack.overflow_reserve_depth.saturating_sub(1);
+    }
+}
+
+struct NativeReentryGuard<'a> {
+    thread: &'a Thread,
+}
+
+impl Drop for NativeReentryGuard<'_> {
+    fn drop(&mut self) {
+        let mut stack = self.thread.stack.write();
+        stack.native_reentry_depth = stack.native_reentry_depth.saturating_sub(1);
     }
 }
 
@@ -2145,16 +2167,45 @@ impl Thread {
         parameters: &[impl RustValue],
         call_site_type: Option<&Value>,
     ) -> Result<Option<Value>> {
-        let mut execution =
-            std::pin::pin!(self.execute_in_context(class, method, parameters, call_site_type));
-        std::future::poll_fn(|cx| {
-            if let Some(context) = &self.gc_context {
-                context.with(|| execution.as_mut().poll(cx))
-            } else {
-                execution.as_mut().poll(cx)
-            }
+        crate::native_stack::InterpreterFuture::new(async {
+            let mut execution =
+                std::pin::pin!(self.execute_in_context(class, method, parameters, call_site_type));
+            std::future::poll_fn(|cx| {
+                if let Some(context) = &self.gc_context {
+                    context.with(|| execution.as_mut().poll(cx))
+                } else {
+                    execution.as_mut().poll(cx)
+                }
+            })
+            .await
         })
         .await
+    }
+
+    fn enter_native_reentry(
+        &self,
+        class: &Class,
+        method: &Method,
+    ) -> Result<NativeReentryGuard<'_>> {
+        let mut stack = self.stack.write();
+        let limit = if stack.overflow_reserve_depth == 0 {
+            MAX_NATIVE_REENTRY_DEPTH
+        } else {
+            MAX_NATIVE_REENTRY_DEPTH + NATIVE_REENTRY_RESERVE_DEPTH
+        };
+        if stack.native_reentry_depth >= limit {
+            if stack.overflow_reserve_depth == 0 {
+                return Err(StackOverflowError(
+                    [class.name(), ".", method.name(), method.descriptor()].concat(),
+                )
+                .into());
+            }
+            return Err(InternalError(
+                "StackOverflowError emergency reserve exhausted".to_string(),
+            ));
+        }
+        stack.native_reentry_depth += 1;
+        Ok(NativeReentryGuard { thread: self })
     }
 
     async fn execute_in_context(
@@ -2164,6 +2215,11 @@ impl Thread {
         parameters: &[impl RustValue],
         call_site_type: Option<&Value>,
     ) -> Result<Option<Value>> {
+        let _native_reentry = if crate::native_stack::in_compiled_stack() {
+            None
+        } else {
+            Some(self.enter_native_reentry(class, method)?)
+        };
         #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
         if !crate::native_stack::in_compiled_stack() {
             self.check_native_stack(class, method)?;
@@ -3909,6 +3965,68 @@ mod tests {
     async fn test_print_stack_trace() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         thread.print_stack_trace().await;
+        Ok(())
+    }
+
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+    #[test]
+    fn test_execute_grows_native_stack_on_small_thread() -> Result<()> {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| -> Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| InternalError(error.to_string()))?;
+                let (_vm, thread, class, method) = runtime.block_on(async {
+                    let (vm, thread) = interpreted_test_thread().await?;
+                    let class = thread.class("java.lang.Integer").await?;
+                    let method = class.try_get_method("valueOf", "(I)Ljava/lang/Integer;")?;
+                    Ok::<_, crate::Error>((vm, thread, class, method))
+                })?;
+                // Run on a 384 KiB segment (below `NATIVE_STACK_RED_ZONE`); `InterpreterFuture`
+                // must grow a fresh segment instead of throwing a spurious `StackOverflowError`.
+                stacker::grow(384 * 1024, || {
+                    let result =
+                        runtime.block_on(thread.try_execute(&class, &method, &[Value::Int(42)]))?;
+                    assert_eq!(42, result.as_i32()?);
+                    Ok(())
+                })
+            })
+            .map_err(|error| InternalError(error.to_string()))?
+            .join()
+            .map_err(|_| InternalError("small-stack test thread panicked".to_string()))?
+    }
+
+    #[tokio::test]
+    async fn test_throwable_error_formatting_after_vm_drop() -> Result<()> {
+        let error = {
+            let configuration = ConfigurationBuilder::new().interpreted(true).build()?;
+            let vm = VM::new(configuration).await?;
+            let result = vm
+                .invoke(
+                    "java.lang.Integer",
+                    "parseInt(Ljava/lang/String;)I",
+                    &["not-a-number"],
+                )
+                .await;
+            drop(vm);
+            match result {
+                Err(error @ crate::Error::Throwable(_)) => error,
+                other => {
+                    return Err(InternalError(format!(
+                        "expected Throwable error, got {other:?}"
+                    )));
+                }
+            }
+        };
+        let display = format!("{error}");
+        let debug = format!("{error:?}");
+        assert!(
+            display.contains("Throwable"),
+            "unexpected display: {display}"
+        );
+        assert!(debug.contains("Throwable"), "unexpected debug: {debug}");
         Ok(())
     }
 }

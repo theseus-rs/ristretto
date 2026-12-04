@@ -1,3 +1,20 @@
+//! Programmatically construct, verify, and serialize a Java 21 `HelloWorld.class` file using
+//! `ristretto_classfile`.
+//!
+//! Run from `examples/write_class` to write `HelloWorld.class` (ignored by `.gitignore`):
+//!
+//! ```text
+//! cd examples/write_class
+//! cargo run
+//! ```
+//!
+//! The generated class can then be inspected with `read_class` or executed with `ristretto_java`:
+//!
+//! ```text
+//! cargo run -p read_class -- examples/write_class/HelloWorld.class
+//! cargo run -p ristretto_java -- -cp examples/write_class HelloWorld
+//! ```
+
 #![forbid(unsafe_code)]
 
 use ristretto_classfile::attributes::{Attribute, Instruction, LineNumber, MaxLocals, MaxStack};
@@ -6,7 +23,7 @@ use ristretto_classfile::{
 };
 use std::fs;
 
-/// Creates a class file equivalent to the following Java code:
+/// Generates and writes a `HelloWorld.class` file equivalent to the following Java code:
 ///
 /// ```java
 /// public class HelloWorld {
@@ -21,7 +38,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Builds, verifies, and serializes a Java 21 `HelloWorld` [`ClassFile`] into raw `.class` bytes.
 fn generate_class() -> Result<Vec<u8>> {
+    // 1. Populate the constant pool with class, field, method, string, and UTF-8 entries.
     let mut constant_pool = ConstantPool::default();
     let super_class = constant_pool.add_class("java/lang/Object")?;
     let object_init = constant_pool.add_method_ref(super_class, CONSTRUCTOR_NAME, "()V")?;
@@ -38,6 +57,7 @@ fn generate_class() -> Result<Vec<u8>> {
     let main_name_index = constant_pool.add_utf8("main")?;
     let main_descriptor_index = constant_pool.add_utf8("([Ljava/lang/String;)V")?;
 
+    // 2. Build the default public constructor: `public HelloWorld() { super(); }`.
     let mut methods = Vec::new();
     let (_class_index, name_and_type_index) = constant_pool.try_get_method_ref(object_init)?;
     let (name_index, descriptor_index) =
@@ -65,6 +85,8 @@ fn generate_class() -> Result<Vec<u8>> {
     });
     methods.push(init_method);
 
+    // 3. Build `public static void main(String[] args)` with a `LineNumberTable` mapping exact
+    //    JVM bytecode offsets to Java source lines.
     let mut main_method = ristretto_classfile::Method {
         access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
         name_index: main_name_index,
@@ -101,6 +123,7 @@ fn generate_class() -> Result<Vec<u8>> {
     });
     methods.push(main_method);
 
+    // 4. Assemble the `ClassFile`, verify its structure and bytecode, and serialize to bytes.
     let class_file = ClassFile {
         version: JAVA_21,
         access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,

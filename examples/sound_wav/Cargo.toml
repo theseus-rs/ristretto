@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating WAV audio playback via javax.sound.sampled in an embedded JVM."
 edition.workspace = true
+license.workspace = true
 name = "sound_wav"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

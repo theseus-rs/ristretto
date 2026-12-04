@@ -175,6 +175,13 @@ async fn main() -> Result<(), CompilerError> {
 }
 ```
 
+### More Examples
+
+See [`examples/`](examples/README.md) for runnable Rust examples covering class file reading and
+writing, class loading, embedded JVM execution, file and in-memory Java compilation, Maven
+dependency resolution, a Spring Boot + embedded PostgreSQL showcase, and `javax.sound` audio/MIDI
+playback.
+
 ## Features
 
 - Standard runtime classes backed by LTS versions of [AWS Corretto](https://github.com/corretto)

@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to load a Java class from a local directory class path."
 edition.workspace = true
+license.workspace = true
 name = "class_loader"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

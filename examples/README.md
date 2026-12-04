@@ -1,0 +1,106 @@
+# Ristretto Examples
+
+Runnable workspace examples demonstrating how to use Ristretto's crates for class file inspection
+and generation, class loading, embedded JVM execution, Java compilation, Maven dependency
+resolution, and `javax.sound` audio/MIDI playback.
+
+## Examples
+
+### Class Files & Bytecode (`ristretto_classfile`)
+
+| Example | Description | Quick Run |
+|---|---|---|
+| [`read_class`](read_class/README.md) | Parse, verify, and disassemble a `.class` file | `cargo run -p read_class -- examples/read_class/classes/HelloWorld.class` |
+| [`write_class`](write_class/README.md) | Programmatically assemble, verify, and write a Java 21 `HelloWorld.class` | `cd examples/write_class && cargo run` |
+
+### Class Loading (`ristretto_classloader`)
+
+| Example | Description | Quick Run |
+|---|---|---|
+| [`class_loader`](class_loader/README.md) | Load a compiled class from a local directory class path | `cd examples/class_loader && cargo run` |
+| [`runtime_class_loader`](runtime_class_loader/README.md) | Load `java.util.HashMap` from an AWS Corretto Java 21 runtime | `cargo run -p runtime_class_loader` |
+
+### Embedded JVM & Java Compiler (`ristretto_vm`)
+
+| Example | Description | Quick Run |
+|---|---|---|
+| [`embedded_jvm`](embedded_jvm/README.md) | Embed a JVM in Rust and execute `HelloWorld.main` | `cargo run -p embedded_jvm` |
+| [`compiler`](compiler/README.md) | Compile `HelloWorld.java` with `javac` flags and execute it in a VM | `cargo run --release -p compiler` |
+| [`in_memory_compiler`](in_memory_compiler/README.md) | Compile a Java source string and execute it entirely in memory | `cargo run --release -p in_memory_compiler` |
+| [`spring_boot`](spring_boot/README.md) | Run a Spring Boot 4.2.0 REST CRUD API + Java `HttpClient` in two isolated Ristretto VMs backed by embedded PostgreSQL 19.0.0 | `cargo run --release -p spring_boot` |
+
+### Audio & MIDI (`ristretto_vm` + `java.desktop`)
+
+| Example | Description | Quick Run |
+|---|---|---|
+| [`sound_midi`](sound_midi/README.md) | Play a MIDI file (`entertainer.mid`) via `javax.sound.midi` | `cargo run -p sound_midi` |
+| [`sound_wav`](sound_wav/README.md) | Play a WAV file (`test.wav`) via `javax.sound.sampled` | `cargo run -p sound_wav` |
+
+### Dependency Resolution (`ristretto_resolver`)
+
+| Example | Description | Quick Run |
+|---|---|---|
+| [`resolver`](resolver/README.md) | Resolve a Maven dependency tree (Spring Boot) and optionally download JARs | `cargo run -p resolver` |
+
+## Running the Examples
+
+All examples are members of the root Cargo workspace and can be run with `cargo run -p <name>` or
+from inside each example's directory with `cargo run`.
+
+Keep these notes in mind:
+
+- **Working directory:** [`class_loader`](class_loader/README.md) resolves `"classes"` relative to
+  the current working directory, and [`write_class`](write_class/README.md) writes
+  `HelloWorld.class` into the current working directory. Run both from inside their own directory
+  so paths resolve cleanly (and generated files stay ignored by `.gitignore`).
+- **Compiler performance:** [`compiler`](compiler/README.md) and
+  [`in_memory_compiler`](in_memory_compiler/README.md) run the JDK `javac` compiler inside the
+  embedded JVM; pass `--release` (or `--profile release-tests`) for faster execution and lower
+  stack usage.
+- **Audio hardware:** [`sound_midi`](sound_midi/README.md) and [`sound_wav`](sound_wav/README.md)
+  require `ristretto_vm`'s `audio` feature (enabled by default) and host audio/MIDI support.
+
+## Running Example Tests
+
+Run all non-network example tests:
+
+```shell
+cargo test --profile release-tests \
+  -p class_loader \
+  -p compiler \
+  -p embedded_jvm \
+  -p in_memory_compiler \
+  -p read_class \
+  -p write_class
+```
+
+Run the network-dependent tests (`runtime_class_loader`, `resolver`, and `spring_boot`), which are marked
+`#[ignore = "requires network access"]`:
+
+```shell
+cargo test --profile release-tests -p runtime_class_loader -p resolver -p spring_boot -- --ignored
+```
+
+## Runtime Caching and Pre-Installed JDKs
+
+Examples backed by `ristretto_classloader::runtime` or `ristretto_vm` automatically download and
+extract the required [AWS Corretto](https://github.com/corretto) distribution on first run
+(Java 25 by default; Java 21 for [`runtime_class_loader`](runtime_class_loader/README.md)):
+
+- **Unix (Linux / macOS):** `$HOME/.ristretto/<os>-<arch>/<version>`
+- **Windows:** `%USERPROFILE%\.ristretto\<os>-<arch>\<version>`
+
+To use a pre-installed local JDK instead of downloading over the network, set one of these
+environment variables (checked in order):
+
+1. `RISTRETTO_JDK_<MAJOR>_HOME` (for example, `RISTRETTO_JDK_25_HOME` or `RISTRETTO_JDK_21_HOME`)
+2. `RISTRETTO_JDKS_DIR` (directory containing `<version>` subdirectories)
+3. `RISTRETTO_JDK_HOME` (fallback path to any JDK home)
+
+## WebAssembly Compatibility
+
+All example crates compile under workspace checks for both native targets and WebAssembly
+(`wasm32-unknown-unknown` and `wasm32-wasip2`). The `ristretto_vm` examples automatically switch to
+a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
+[`resolver`](resolver/README.md) and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because `ristretto_resolver`
+expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` targets native hosts).

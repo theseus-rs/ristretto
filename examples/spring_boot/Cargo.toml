@@ -1,0 +1,19 @@
+[package]
+description = "Example demonstrating a Spring Boot REST API backed by PostgreSQL and a Java HTTP client in embedded JVMs."
+edition.workspace = true
+license.workspace = true
+name = "spring_boot"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = { workspace = true }
+postgresql_embedded = { workspace = true, features = ["theseus", "tls-rustls-ring", "tokio"] }
+ristretto_resolver = { path = "../../ristretto_resolver", version = "0.35.0" }
+ristretto_vm = { path = "../../ristretto_vm", version = "0.35.0" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+url = { workspace = true }
