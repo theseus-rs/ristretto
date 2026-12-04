@@ -1,9 +1,20 @@
+//! Load a compiled Java class from a local directory class path using `ristretto_classloader`.
+//!
+//! Run from the `examples/class_loader` directory so the relative `"classes"` path resolves to
+//! `examples/class_loader/classes/HelloWorld.class`:
+//!
+//! ```text
+//! cd examples/class_loader
+//! cargo run
+//! ```
+
 #![forbid(unsafe_code)]
 
 use ristretto_classloader::{Class, ClassLoader, ClassPath, JavaStr, Result};
 use std::sync::Arc;
 
-/// Example that uses a class loader to load a class.
+/// Entry point that loads `HelloWorld` from the local `classes` directory and prints its debug
+/// representation.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let class = load_class().await?;
@@ -11,6 +22,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Builds a [`ClassLoader`] backed by the relative `classes` directory and loads `HelloWorld`.
 async fn load_class() -> Result<Arc<Class>> {
     let class_path = ClassPath::from(&["classes"]);
     let class_loader = ClassLoader::new("example", class_path);

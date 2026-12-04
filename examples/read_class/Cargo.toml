@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to read, verify, and print a Java class file."
 edition.workspace = true
+license.workspace = true
 name = "read_class"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

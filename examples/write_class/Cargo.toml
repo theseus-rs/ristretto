@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to programmatically generate, verify, and write a Java class file."
 edition.workspace = true
+license.workspace = true
 name = "write_class"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

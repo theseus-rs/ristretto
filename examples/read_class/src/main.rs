@@ -1,3 +1,11 @@
+//! Read, parse, verify, and print a Java `.class` file using `ristretto_classfile`.
+//!
+//! Pass the path to any `.class` file as a command-line argument:
+//!
+//! ```text
+//! cargo run -p read_class -- examples/read_class/classes/HelloWorld.class
+//! ```
+
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, bail};
@@ -5,7 +13,7 @@ use ristretto_classfile::ClassFile;
 use std::env;
 use std::fs;
 
-/// Example that reads a class file and verifies it.
+/// Entry point that parses, verifies, and prints the `.class` file passed on the command line.
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let class_file = read_class(&args)?;
@@ -13,6 +21,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Parses and verifies the `.class` file specified by `args[1]`.
+///
+/// Expects `args` to contain `[program_name, file_name]` and returns a usage error otherwise.
 fn read_class(args: &[String]) -> Result<ClassFile<'static>> {
     let [_, file_name] = args else {
         let program = args.first().map_or("read_class", String::as_str);

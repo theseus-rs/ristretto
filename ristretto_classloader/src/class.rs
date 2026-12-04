@@ -1770,6 +1770,7 @@ impl Class {
             }
         };
         let id = collector.register_type(descriptor);
+        collector.register_heap_owner(self);
         entries.push((gc_addr, id));
         if self.cached_collector.load(Ordering::Relaxed) == 0 {
             self.cached_type_id.store(id, Ordering::Relaxed);

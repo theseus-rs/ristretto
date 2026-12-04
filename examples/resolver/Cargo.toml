@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to resolve Maven dependency graphs and download selected artifacts."
 edition.workspace = true
+license.workspace = true
 name = "resolver"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

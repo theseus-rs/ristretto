@@ -597,7 +597,8 @@ pub fn access_0_1<T: Thread + 'static>(
     let path = to_cstring(&path_bytes)?;
     #[expect(unsafe_code)]
     let result = unsafe { libc::access(path.as_ptr(), mode) };
-    Ok(Some(Value::Int(result)))
+    let errno = if result == 0 { 0 } else { last_errno() };
+    Ok(Some(Value::Int(errno)))
 }
 
 #[cfg(target_os = "wasi")]
@@ -609,11 +610,10 @@ pub async fn access_0_0<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let result = access_0_1(thread.clone(), parameters)?;
-    if result == Some(Value::Int(0)) {
-        Ok(None)
-    } else {
-        Err(throw_unix_exception(&thread, 13 /* EACCES */).await)
+    match access_0_1(thread.clone(), parameters)? {
+        Some(Value::Int(0)) => Ok(None),
+        Some(Value::Int(errno)) => Err(throw_unix_exception(&thread, errno).await),
+        _ => Err(InternalError("access0: invalid result".to_string())),
     }
 }
 
@@ -630,11 +630,11 @@ pub fn access_0_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     let path = path_from_bytes(&read_native_path(&*vm, address)?);
-    let accessible = (|| -> std::io::Result<bool> {
+    let check = (|| -> std::io::Result<i32> {
         let metadata = std::fs::metadata(&path)?;
         // WASI exposes file capabilities, but cannot execute a native file.
         if mode & 1 != 0 || mode & !7 != 0 {
-            return Ok(false);
+            return Ok(13 /* EACCES */);
         }
         if mode & 4 != 0 {
             if metadata.is_dir() {
@@ -645,17 +645,21 @@ pub fn access_0_1<T: Thread + 'static>(
         }
         if mode & 2 != 0 {
             if metadata.is_dir() {
-                return Ok(!metadata.permissions().readonly());
+                return Ok(if metadata.permissions().readonly() {
+                    13 /* EACCES */
+                } else {
+                    0
+                });
             }
             let _file = std::fs::OpenOptions::new().write(true).open(&path)?;
         }
-        Ok(true)
+        Ok(0)
     })();
-    Ok(Some(Value::Int(if accessible.unwrap_or(false) {
-        0
-    } else {
-        -1
-    })))
+    let errno = match check {
+        Ok(code) => code,
+        Err(error) => wasm_linux_errno(&error),
+    };
+    Ok(Some(Value::Int(errno)))
 }
 
 #[cfg(target_family = "unix")]
@@ -3147,7 +3151,11 @@ mod tests {
         params.push_long(path_addr);
         params.push_int(0);
         let result = access_0_1(thread, params)?;
-        assert_eq!(result, Some(Value::Int(-1)));
+        #[cfg(target_family = "unix")]
+        let expected_errno = libc::ENOENT;
+        #[cfg(not(target_family = "unix"))]
+        let expected_errno = 2; // ENOENT
+        assert_eq!(result, Some(Value::Int(expected_errno)));
         Ok(())
     }
 

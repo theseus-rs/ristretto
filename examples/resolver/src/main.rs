@@ -1,4 +1,5 @@
-//! Resolve Spring Boot's web starter and print its complete annotated dependency tree.
+//! Resolve Spring Boot's web starter and print its complete annotated dependency tree using
+//! `ristretto_resolver`.
 //!
 //! Resolve from Maven Central:
 //!
@@ -6,15 +7,19 @@
 //! cargo run -p resolver
 //! ```
 //!
-//! Prefer artifacts already present in the standard local Maven repository, falling back to
-//! Maven Central for anything missing:
+//! Prefer artifacts already present in the standard local Maven repository (`~/.m2/repository`),
+//! falling back to Maven Central for anything missing:
 //!
 //! ```text
 //! cargo run -p resolver -- --local-m2
 //! ```
 //!
-//! Add `--local-m2-only` for an offline, local-only resolution, or `--download-to <DIRECTORY>` to
-//! materialize every selected JAR after printing the tree.
+//! Pass `--local-m2-only` for an offline, local-only resolution, `--spring-boot-version <VERSION>`
+//! to select another Spring Boot release, or `--download-to <DIRECTORY>` to materialize every
+//! selected JAR after printing the tree.
+//!
+//! On WebAssembly (`wasm`) targets this example compiles to a no-op stub because
+//! `ristretto_resolver` expects callers on WASM to register a custom transport.
 
 #![cfg_attr(
     all(test, not(target_family = "wasm")),
@@ -24,6 +29,7 @@
     )
 )]
 
+/// No-op WebAssembly entry point; native builds perform Maven dependency resolution.
 #[cfg(target_family = "wasm")]
 fn main() {}
 
@@ -41,17 +47,24 @@ use std::path::PathBuf;
 #[cfg(not(target_family = "wasm"))]
 use url::Url;
 
+/// Default `org.springframework.boot:spring-boot-starter-web` version resolved when
+/// `--spring-boot-version` is omitted.
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_SPRING_BOOT_VERSION: &str = "3.5.4";
 
+/// Controls whether `~/.m2/repository` is consulted during dependency resolution.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalM2Mode {
+    /// Resolve directly from the default remote repository (Maven Central).
     Disabled,
+    /// Check `~/.m2/repository` first, then fall back to Maven Central.
     Preferred,
+    /// Resolve exclusively from `~/.m2/repository` in offline mode.
     Only,
 }
 
+/// Parsed command-line options for the resolver example.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Options {
@@ -62,6 +75,7 @@ struct Options {
 
 #[cfg(not(target_family = "wasm"))]
 impl Options {
+    /// Parses CLI arguments from [`env::args`], returning `Ok(None)` when `--help` is requested.
     fn parse() -> Result<Option<Self>> {
         let mut options = Self {
             spring_boot_version: DEFAULT_SPRING_BOOT_VERSION.to_string(),
@@ -104,6 +118,8 @@ impl Options {
     }
 }
 
+/// Entry point that parses CLI options, resolves Spring Boot's web starter, prints its
+/// annotated dependency tree, and optionally downloads selected artifacts.
 #[cfg(not(target_family = "wasm"))]
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -136,6 +152,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Builds a [`Resolver`] and resolves `org.springframework.boot:spring-boot-starter-web` for the
+/// configured options.
 #[cfg(not(target_family = "wasm"))]
 async fn resolve(options: &Options) -> Result<(Resolver, Resolution)> {
     let resolver = build_resolver(options.local_m2)?;
@@ -148,6 +166,7 @@ async fn resolve(options: &Options) -> Result<(Resolver, Resolution)> {
     Ok((resolver, resolution))
 }
 
+/// Configures a [`Resolver`] for the selected [`LocalM2Mode`].
 #[cfg(not(target_family = "wasm"))]
 fn build_resolver(local_m2: LocalM2Mode) -> Result<Resolver> {
     let builder = Resolver::builder();
@@ -163,6 +182,7 @@ fn build_resolver(local_m2: LocalM2Mode) -> Result<Resolver> {
     }
 }
 
+/// Builds a `file://` [`RemoteRepository`] pointing at `$HOME/.m2/repository`.
 #[cfg(not(target_family = "wasm"))]
 fn local_maven_repository() -> Result<RemoteRepository> {
     let home = env::var_os("HOME").ok_or_else(|| {
@@ -184,6 +204,7 @@ fn local_maven_repository() -> Result<RemoteRepository> {
     RemoteRepository::new("maven-local", url.as_str())
 }
 
+/// Prints the full resolved dependency graph rooted at [`Resolution::roots`].
 #[cfg(not(target_family = "wasm"))]
 fn print_tree(resolution: &Resolution) {
     let mut children = BTreeMap::<NodeId, Vec<NodeId>>::new();
@@ -201,6 +222,7 @@ fn print_tree(resolution: &Resolution) {
     }
 }
 
+/// Recursively prints a single dependency node and its children while guarding against cycles.
 #[cfg(not(target_family = "wasm"))]
 fn print_node(
     resolution: &Resolution,
@@ -246,6 +268,7 @@ fn print_node(
     ancestors.remove(&id);
 }
 
+/// Prints command-line usage instructions to `stdout`.
 #[cfg(not(target_family = "wasm"))]
 fn print_usage() {
     println!(

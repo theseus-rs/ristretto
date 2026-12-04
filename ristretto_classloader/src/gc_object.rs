@@ -748,7 +748,7 @@ impl RawFieldValue {
 /// `aload`/`astore`/`dup` perform zero atomic operations.
 pub struct GcObject {
     header: *mut ObjectHeader,
-    collector: Weak<GarbageCollector>,
+    collector: Arc<GarbageCollector>,
     root_slot: GlobalRootSlot,
 }
 
@@ -767,9 +767,8 @@ impl Clone for GcObject {
 impl Drop for GcObject {
     #[inline]
     fn drop(&mut self) {
-        if let Some(gc) = self.collector.upgrade() {
-            gc.unroot_flat_header(self.root_slot, self.header);
-        }
+        self.collector
+            .unroot_flat_header(self.root_slot, self.header);
     }
 }
 
@@ -799,7 +798,7 @@ impl GcObject {
         let root_slot = gc.root_flat_header(header);
         Self {
             header,
-            collector: Arc::downgrade(gc),
+            collector: Arc::clone(gc),
             root_slot,
         }
     }
@@ -825,7 +824,7 @@ impl GcObject {
     ) -> Self {
         Self {
             header,
-            collector: Arc::downgrade(gc),
+            collector: Arc::clone(gc),
             root_slot,
         }
     }
@@ -835,8 +834,13 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn into_raw_root(self) -> (*mut ObjectHeader, GlobalRootSlot) {
-        let this = ManuallyDrop::new(self);
-        (this.header, this.root_slot)
+        let mut this = ManuallyDrop::new(self);
+        let header = this.header;
+        let root_slot = this.root_slot;
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `GcObject::drop` does not unroot
+        // `root_slot`; dropping `collector` releases this handle's strong `Arc` refcount.
+        unsafe { std::ptr::drop_in_place(&raw mut this.collector) };
+        (header, root_slot)
     }
 
     /// Allocates a new zero-initialized flat Java class instance synchronously.
@@ -1156,27 +1160,25 @@ impl GcObject {
     /// # Errors
     /// Returns an error if the collector is unavailable or heap memory is exhausted.
     pub async fn try_clone_async(&self) -> Result<Self> {
-        let gc = self.require_collector()?;
-        // SAFETY: `self` keeps `self.header` rooted across the async clone.
-        let (dst, slot) = unsafe { gc.alloc_flat_clone_rooted_async(self.heap_ref()).await? };
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted across the clone.
+        let (dst, slot) = unsafe {
+            self.collector
+                .alloc_flat_clone_rooted_async(self.heap_ref())
+                .await?
+        };
         #[cfg(target_family = "wasm")]
-        gc.step();
-        Ok(Self::from_owned_root(&gc, dst, slot))
+        self.collector.step();
+        Ok(Self::from_owned_root(&self.collector, dst, slot))
     }
 
     /// Creates a new independently rooted handle pointing to the same flat Immix object.
     #[inline]
     #[must_use]
     pub fn rooted_clone(&self) -> Self {
-        let root_slot = self
-            .collector
-            .upgrade()
-            .map_or(GlobalRootSlot::from_usize(0), |gc| {
-                gc.root_flat_header(self.header)
-            });
+        let root_slot = self.collector.root_flat_header(self.header);
         Self {
             header: self.header,
-            collector: self.collector.clone(),
+            collector: Arc::clone(&self.collector),
             root_slot,
         }
     }
@@ -1199,14 +1201,7 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn collector(&self) -> Weak<GarbageCollector> {
-        self.collector.clone()
-    }
-
-    #[inline]
-    fn require_collector(&self) -> Result<Arc<GarbageCollector>> {
-        self.collector
-            .upgrade()
-            .ok_or_else(|| InvalidValueType("Garbage collector has been dropped".to_owned()))
+        Arc::downgrade(&self.collector)
     }
 
     /// Returns true if `self` and `other` point to the exact same Java object identity.
@@ -1220,7 +1215,7 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn belongs_to(&self, gc: &Arc<GarbageCollector>) -> bool {
-        std::ptr::eq(self.collector.as_ptr(), Arc::as_ptr(gc))
+        Arc::ptr_eq(&self.collector, gc)
     }
 
     /// Creates a host-side weak witness pointing to this flat Immix object.
@@ -1230,7 +1225,7 @@ impl GcObject {
         // SAFETY: `self` keeps `self.header` rooted and live in `self.collector`.
         let inner = unsafe {
             ristretto_gc::FlatWeak::new(
-                self.collector.clone(),
+                Arc::downgrade(&self.collector),
                 self.header,
                 ristretto_gc::ReferenceKind::Weak,
             )
@@ -1242,23 +1237,15 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn identity(&self) -> ObjectId {
-        if let Some(gc) = self.collector.upgrade() {
-            // SAFETY: `self` keeps `self.header` rooted and live.
-            unsafe { gc.flat_object_identity(self.header) }
-        } else {
-            ObjectId::from_i64((self.header as usize).cast_signed() as i64)
-        }
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
+        unsafe { self.collector.flat_object_identity(self.header) }
     }
 
     /// Registers this object in the cold numeric handle table and returns its stable `i64` handle.
     #[must_use]
     pub fn as_handle_i64(&self) -> i64 {
-        if let Some(gc) = self.collector.upgrade() {
-            // SAFETY: `self` keeps `self.header` rooted and live.
-            unsafe { gc.register_flat_handle(self.header) }
-        } else {
-            self.identity().to_i64()
-        }
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
+        unsafe { self.collector.register_flat_handle(self.header) }
     }
 
     /// Resolves a numeric handle created by [`Self::as_handle_i64`] back into a rooted `GcObject`.
@@ -1272,7 +1259,7 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn type_id(&self) -> u32 {
-        // SAFETY: `self` keeps `self.header` rooted and live.
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
         unsafe { (&*self.header).type_id }
     }
 
@@ -1280,7 +1267,7 @@ impl GcObject {
     #[inline]
     #[must_use]
     pub fn array_length(&self) -> usize {
-        // SAFETY: `self` keeps `self.header` rooted and live.
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
         unsafe { (&*self.header).aux as usize }
     }
 
@@ -1295,16 +1282,15 @@ impl GcObject {
     /// Returns the JVM class name (`[B`, `[Ljava/lang/Object;`, `java/lang/String`, etc.).
     ///
     /// # Errors
-    /// Returns an error if the collector is unavailable or the type descriptor is missing.
+    /// Returns an error if the type descriptor is missing.
     #[inline]
     pub fn class_name(&self) -> Result<String> {
         let type_id = self.type_id();
         if let Some(name) = primitive_array_class_name(type_id) {
             return Ok(name.to_owned());
         }
-        let gc = self.require_collector()?;
-        // SAFETY: `self` keeps `self.header` rooted in `gc`.
-        let class = unsafe { flat_header_class_ref(&gc, self.header) }
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
+        let class = unsafe { flat_header_class_ref(&self.collector, self.header) }
             .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {type_id}")))?;
         Ok(class.name().to_owned())
     }
@@ -1312,12 +1298,11 @@ impl GcObject {
     /// Returns the `Arc<Class>` for a Java class instance or reference array.
     ///
     /// # Errors
-    /// Returns an error if this is a primitive array or the collector is unavailable.
+    /// Returns an error if this is a primitive array.
     #[inline]
     pub fn object_class(&self) -> Result<Arc<Class>> {
-        let gc = self.require_collector()?;
-        // SAFETY: `self` keeps `self.header` rooted in `gc`.
-        unsafe { flat_header_class(&gc, self.header) }.ok_or_else(|| {
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
+        unsafe { flat_header_class(&self.collector, self.header) }.ok_or_else(|| {
             InvalidValueType("Expected class instance or reference array".to_owned())
         })
     }
@@ -1325,7 +1310,7 @@ impl GcObject {
     /// Lock-free read view classifying this flat object as a [`FlatReference`].
     ///
     /// # Errors
-    /// Returns an error if the collector is unavailable or the type ID is unregistered.
+    /// Returns an error if the type ID is unregistered.
     #[inline]
     pub fn as_reference(&self) -> Result<FlatReference<'_>> {
         let type_id = self.type_id();
@@ -1381,11 +1366,10 @@ impl GcObject {
                 }))
             }
             _ => {
-                let gc = self.require_collector()?;
-                let desc = gc
-                    .types()
-                    .get(type_id)
-                    .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {type_id}")))?;
+                let desc =
+                    self.collector.types().get(type_id).ok_or_else(|| {
+                        InvalidValueType(format!("Unknown flat type id {type_id}"))
+                    })?;
                 let class = desc
                     .klass_owner
                     .as_ref()
@@ -1394,14 +1378,14 @@ impl GcObject {
                 match desc.kind {
                     FlatObjectKind::Instance => Ok(FlatReference::Object(FlatObjectView {
                         header: self.header,
-                        gc,
+                        gc: Arc::clone(&self.collector),
                         class,
                         _marker: PhantomData,
                     })),
                     FlatObjectKind::ReferenceArray => Ok(FlatReference::Array(FlatObjectArray {
                         header: self.header,
                         len,
-                        gc,
+                        gc: Arc::clone(&self.collector),
                         class,
                         _marker: PhantomData,
                     })),
@@ -1416,7 +1400,7 @@ impl GcObject {
     /// Lock-free mutable view classifying this flat object as a [`FlatReferenceMut`].
     ///
     /// # Errors
-    /// Returns an error if the collector is unavailable or the type ID is unregistered.
+    /// Returns an error if the type ID is unregistered.
     #[inline]
     pub fn as_reference_mut(&self) -> Result<FlatReferenceMut<'_>> {
         let type_id = self.type_id();
@@ -1472,11 +1456,10 @@ impl GcObject {
                 }))
             }
             _ => {
-                let gc = self.require_collector()?;
-                let desc = gc
-                    .types()
-                    .get(type_id)
-                    .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {type_id}")))?;
+                let desc =
+                    self.collector.types().get(type_id).ok_or_else(|| {
+                        InvalidValueType(format!("Unknown flat type id {type_id}"))
+                    })?;
                 let class = desc
                     .klass_owner
                     .as_ref()
@@ -1485,7 +1468,7 @@ impl GcObject {
                 match desc.kind {
                     FlatObjectKind::Instance => Ok(FlatReferenceMut::Object(FlatObjectView {
                         header: self.header,
-                        gc,
+                        gc: Arc::clone(&self.collector),
                         class,
                         _marker: PhantomData,
                     })),
@@ -1493,7 +1476,7 @@ impl GcObject {
                         Ok(FlatReferenceMut::Array(FlatObjectArray {
                             header: self.header,
                             len,
-                            gc,
+                            gc: Arc::clone(&self.collector),
                             class,
                             _marker: PhantomData,
                         }))
@@ -1681,8 +1664,8 @@ impl GcObject {
         }
 
         // Reference arrays (`FlatObjectKind::ReferenceArray`).
-        let gc = dst.require_collector()?;
-        let src_desc = gc.types().get(src_type);
+        let gc = &dst.collector;
+        let src_desc = self.collector.types().get(src_type);
         let dst_desc = gc.types().get(dst_type);
         if !matches!(
             (src_desc.map(|d| d.kind), dst_desc.map(|d| d.kind)),
@@ -1884,8 +1867,7 @@ impl GcObject {
         if (TYPE_ID_BOOLEAN_ARRAY..=TYPE_ID_DOUBLE_ARRAY).contains(&type_id) {
             return Some(self.array_length());
         }
-        let gc = self.collector.upgrade()?;
-        let desc = gc.types().get(type_id)?;
+        let desc = self.collector.types().get(type_id)?;
         matches!(desc.kind, FlatObjectKind::ReferenceArray).then(|| self.array_length())
     }
 
@@ -1940,9 +1922,6 @@ impl GcObject {
                 Ok(Value::Double(f64::from_bits(bits.cast_unsigned())))
             }
             _ => {
-                let gc = self.collector.upgrade().ok_or_else(|| {
-                    InvalidValueType("Garbage collector has been dropped".to_owned())
-                })?;
                 let ref_ord = if matches!(ordering, Ordering::SeqCst) {
                     Ordering::SeqCst
                 } else {
@@ -1951,16 +1930,16 @@ impl GcObject {
                 // SAFETY: pointer-aligned inside live rooted reference array payload.
                 let raw =
                     unsafe { (&*base.cast::<AtomicPtr<ObjectHeader>>().add(index)).load(ref_ord) };
-                if raw.is_null() && gc.has_foreign_slots() {
+                if raw.is_null() && self.collector.has_foreign_slots() {
                     let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
-                    if let Some(any) = gc.get_foreign_slot(self.header, byte_offset)
+                    if let Some(any) = self.collector.get_foreign_slot(self.header, byte_offset)
                         && let Some(obj) = any.downcast_ref::<Self>()
                     {
                         return Ok(Value::Object(Some(obj.rooted_clone())));
                     }
                 }
                 Ok(Value::Object(Self::from_heap_ref_rooted(
-                    &gc,
+                    &self.collector,
                     HeapRef::from_header(raw),
                 )))
             }
@@ -2037,9 +2016,6 @@ impl GcObject {
                 Ok(())
             }
             _ => {
-                let gc = self.collector.upgrade().ok_or_else(|| {
-                    InvalidValueType("Garbage collector has been dropped".to_owned())
-                })?;
                 let Value::Object(opt) = value else {
                     return Err(InvalidValueType(
                         "Reference array element must be an object".to_owned(),
@@ -2047,7 +2023,7 @@ impl GcObject {
                 };
                 // SAFETY: `index < len` inside live rooted reference array.
                 unsafe {
-                    write_ref_elem_with_foreign(&gc, self.header, index, opt.as_ref());
+                    write_ref_elem_with_foreign(&self.collector, self.header, index, opt.as_ref());
                 }
                 if matches!(ordering, Ordering::SeqCst) {
                     std::sync::atomic::fence(Ordering::SeqCst);
@@ -2229,8 +2205,9 @@ impl GcObjectWeak {
     #[must_use]
     pub fn new(target: &GcObject, kind: ristretto_gc::ReferenceKind) -> Self {
         // SAFETY: `target` keeps `target.header` rooted and live in `target.collector`.
-        let inner =
-            unsafe { ristretto_gc::FlatWeak::new(target.collector.clone(), target.header, kind) };
+        let inner = unsafe {
+            ristretto_gc::FlatWeak::new(Arc::downgrade(&target.collector), target.header, kind)
+        };
         Self { inner }
     }
 

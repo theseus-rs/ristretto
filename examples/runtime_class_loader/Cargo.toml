@@ -1,8 +1,9 @@
 [package]
+description = "Example demonstrating how to load classes from an AWS Corretto Java runtime."
 edition.workspace = true
+license.workspace = true
 name = "runtime_class_loader"
 publish = false
-license.workspace = true
 version.workspace = true
 
 [lints]

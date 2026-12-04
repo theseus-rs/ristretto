@@ -1,9 +1,22 @@
+//! Load a standard library class (`java.util.HashMap`) from an AWS Corretto Java 21 runtime using
+//! `ristretto_classloader`.
+//!
+//! On the first run, Ristretto downloads and caches the requested AWS Corretto archive under
+//! `$HOME/.ristretto/<os>-<arch>/<version>` (or `%USERPROFILE%\.ristretto\<os>-<arch>\<version>`
+//! on Windows) unless overridden via `RISTRETTO_JDK_21_HOME`, `RISTRETTO_JDKS_DIR`, or
+//! `RISTRETTO_JDK_HOME`.
+//!
+//! ```text
+//! cargo run -p runtime_class_loader
+//! ```
+
 #![forbid(unsafe_code)]
 
 use ristretto_classloader::{Class, JavaStr, Result, runtime};
 use std::sync::Arc;
 
-/// Example that loads a class from the Java runtime.
+/// Entry point that loads `java.util.HashMap` from Java 21 and prints the resolved runtime version
+/// and class metadata.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (java_version, class) = load_class().await?;
@@ -13,6 +26,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Bootstraps a Java 21 runtime class loader and loads `java.util.HashMap`.
 async fn load_class() -> Result<(String, Arc<Class>)> {
     let (_java_home, java_version, class_loader) = runtime::version_class_loader("21").await?;
     let class = class_loader

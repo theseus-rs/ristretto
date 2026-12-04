@@ -40,6 +40,35 @@ async fn test_compiler() -> TestResult {
         .await?;
     assert!(class_directory.join("Compiled.class").is_file());
 
+    let packaged_classes_directory = temporary_directory.path().join("packaged_classes");
+    fs::create_dir_all(&packaged_classes_directory)?;
+    let packaged_source = source_directory.join("Packaged.java");
+    fs::write(
+        &packaged_source,
+        "package nested.pkg; public class Packaged { public record Inner(int value) {} }",
+    )?;
+    compiler
+        .compile(&[
+            OsString::from("-d"),
+            packaged_classes_directory.as_os_str().to_owned(),
+            packaged_source.into_os_string(),
+        ])
+        .await?;
+    assert!(
+        packaged_classes_directory
+            .join("nested")
+            .join("pkg")
+            .join("Packaged.class")
+            .is_file()
+    );
+    assert!(
+        packaged_classes_directory
+            .join("nested")
+            .join("pkg")
+            .join("Packaged$Inner.class")
+            .is_file()
+    );
+
     let invalid_result = compiler.compile(&[invalid_source.into_os_string()]).await;
     assert!(matches!(
         invalid_result,

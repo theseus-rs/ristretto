@@ -86,6 +86,7 @@ os_pipe = "1.2.3"
 parking_lot = "0.13.0"
 plotters = { version = "0.3.7", default-features = false }
 portable-atomic = "1.15.0"
+postgresql_embedded = { version = "0.22.0", default-features = false }
 proc-macro2 = "1.0.107"
 quick-xml = "0.42.0"
 quote = "1.0.47"
