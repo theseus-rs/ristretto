@@ -396,7 +396,7 @@ fn parse_multi_release(value: &str) -> MultiRelease {
     if value.eq_ignore_ascii_case("base") {
         MultiRelease::Base
     } else if value.eq_ignore_ascii_case("runtime") {
-        MultiRelease::Version(25)
+        MultiRelease::Runtime
     } else if let Ok(ver) = value.parse::<u16>() {
         if ver >= 9 {
             MultiRelease::Version(ver)

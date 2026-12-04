@@ -17,7 +17,7 @@ use crate::writer::IndentWriter;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ristretto_classfile::attributes::{
-    Attribute, ExportsFlags, ModuleAccessFlags, ModuleAttribute, OpensFlags, RequiresFlags,
+    Attribute, ModuleAccessFlags, ModuleAttribute, RequiresFlags,
 };
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, Field, FieldAccessFlags, Method,
@@ -37,13 +37,14 @@ pub(crate) fn write_class_file<W: Write>(
     let cp = &class_file.constant_pool;
 
     let show_sysinfo = options.effective_sysinfo();
+    let has_classfile_header = show_sysinfo && metadata.is_some_and(|meta| meta.source.is_some());
     if show_sysinfo {
-        write_sysinfo(&mut writer, metadata)?;
+        write_sysinfo(&mut writer, metadata, has_classfile_header)?;
     }
 
     // Compiled from "<SourceFile>"
     if let Some(source_file) = find_source_file(&class_file.attributes, cp) {
-        if show_sysinfo {
+        if has_classfile_header {
             writer.indent(1);
             writer.println_fmt(format_args!("Compiled from \"{source_file}\""))?;
             writer.indent(-1);
@@ -95,6 +96,7 @@ pub(crate) fn write_class_file<W: Write>(
 fn write_sysinfo<W: Write>(
     writer: &mut IndentWriter<W>,
     metadata: Option<&ClassMetadata>,
+    indent_details: bool,
 ) -> fmt::Result {
     let Some(meta) = metadata else {
         return Ok(());
@@ -102,7 +104,9 @@ fn write_sysinfo<W: Write>(
     if let Some(source) = &meta.source {
         writer.println_fmt(format_args!("Classfile {source}"))?;
     }
-    writer.indent(1);
+    if indent_details {
+        writer.indent(1);
+    }
     match (meta.last_modified, meta.size) {
         (Some(modified), Some(size)) => {
             if let Some(date) = format_last_modified(modified) {
@@ -124,7 +128,9 @@ fn write_sysinfo<W: Write>(
     if let Some(sha256) = &meta.sha256 {
         writer.println_fmt(format_args!("SHA-256 checksum {sha256}"))?;
     }
-    writer.indent(-1);
+    if indent_details {
+        writer.indent(-1);
+    }
     Ok(())
 }
 
@@ -949,6 +955,3 @@ fn format_flags_line(bits: u16, names: &[&str]) -> String {
         format!("(0x{bits:04x}) {}", names.join(", "))
     }
 }
-
-/// Suppress unused-import warnings for `ExportsFlags` / `OpensFlags` if not directly checked above.
-const _: fn(ExportsFlags, OpensFlags) = |_, _| {};
