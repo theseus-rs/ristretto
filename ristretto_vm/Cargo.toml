@@ -41,13 +41,8 @@ zerocopy = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rayon = { workspace = true }
 stacker = { workspace = true }
-sysinfo = { workspace = true }
 tokio = { workspace = true, features = ["fs", "time"] }
-
-[target.'cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))'.dependencies]
-stacker = { workspace = true }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
@@ -62,8 +57,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 walkdir = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-ristretto_test_util = { path = "../ristretto_test_util", version = "0.35.0" }
 rayon = { workspace = true }
+ristretto_test_util = { path = "../ristretto_test_util", version = "0.35.0" }
 ristretto_resolver = { path = "../ristretto_resolver", version = "0.35.0" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -87,8 +82,7 @@ startup-trace = []
 # Linux-only bounded pause telemetry recorder for zero-STW verification.
 pause-recorder = ["ristretto_gc/pause-recorder"]
 execution-measurement = ["execution-profile", "pause-recorder"]
-execution-profile = ["dep:serde", "dep:serde_json", "ristretto_jit/execution-profile"]
-experimental-reference-dispatch = ["ristretto_jit/experimental-reference-dispatch"]
+execution-profile = ["dep:serde", "dep:serde_json"]
 url = [
     "ristretto_classloader/url",
 ]

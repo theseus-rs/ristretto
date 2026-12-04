@@ -21,7 +21,7 @@ pub async fn halt_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let code = parameters.pop_int()?;
     let vm = thread.vm()?;
-    let exit_code = VmExitState::for_vm(&*vm)?.record_exit(code);
+    let exit_code = VmExitState::for_vm(&*vm)?.record_exit_from(code, thread.id());
 
     // Abort all other VM threads immediately so halted code cannot continue running.
     #[cfg(not(target_family = "wasm"))]

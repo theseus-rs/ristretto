@@ -21,16 +21,14 @@ use crate::JavaError::{
 use crate::instruction::method_resolver::resolve_method_ref_for_class;
 use crate::instruction::{
     check_new_target, convert_error_to_throwable, create_multidimensional_array, is_instance_of,
-    resolve_reference_constant, select_interface_target_for_thread,
+    resolve_reference_constant, resolve_symbolic_class, select_interface_target_for_thread,
     select_virtual_target_for_thread, store_reference_array,
 };
 use crate::method_ref_cache::InvokeKind;
 use crate::{Result, Thread, VM};
 use ristretto_classfile::{BaseType, ClassAccessFlags, FieldType, JavaStr};
-use ristretto_classloader::{
-    Class, FlatFieldKind, FlatReference, GcObject, Value, flat_array_alloc_size,
-    primitive_array_type_info,
-};
+use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
+use ristretto_classloader::{Class, FlatFieldKind, FlatReference, GcObject, Value};
 use ristretto_gc::{
     ExecutionContext, GarbageCollector, HeapRef, IS_REFERENCE_BIT, ObjectHeader, ShadowFrame,
     TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
@@ -48,7 +46,10 @@ use std::sync::atomic::Ordering;
 use tokio::runtime::Handle;
 
 // Compile-time ABI contract checks between `ristretto_gc::ShadowFrame` and `FastShadowFrame`.
-const _: () = assert!(size_of::<FastShadowFrame>() == size_of::<ShadowFrame>());
+// `FastShadowFrame` shares the exact leading 3-field prefix of `ShadowFrame` (`prev`, `count`,
+// `slots`) followed by call-frame metadata (`class_ptr`, `method_ptr`, `ic_table_ptr`, `current_bci`,
+// `inline_frame_id`).
+const _: () = assert!(size_of::<FastShadowFrame>() >= size_of::<ShadowFrame>());
 const _: () = assert!(FastShadowFrame::PREV_OFFSET as usize == offset_of!(ShadowFrame, prev));
 const _: () = assert!(FastShadowFrame::COUNT_OFFSET as usize == offset_of!(ShadowFrame, count));
 const _: () = assert!(FastShadowFrame::SLOTS_OFFSET as usize == offset_of!(ShadowFrame, slots));
@@ -66,7 +67,7 @@ pub(crate) const fn flat_heap_abi() -> FlatHeapAbi {
         max_immix_object_size: ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE as u32,
         card_shift: ristretto_gc::arena::CARD_SHIFT as u32,
         card_dirty: ristretto_gc::arena::CARD_DIRTY,
-        arena_always_contiguous: cfg!(all(unix, not(miri))),
+        arena_always_contiguous: cfg!(all(unix, target_pointer_width = "64", not(miri))),
         type_id_boolean_array: TYPE_ID_BOOLEAN_ARRAY,
         type_id_byte_array: TYPE_ID_BYTE_ARRAY,
         type_id_char_array: TYPE_ID_CHAR_ARRAY,
@@ -151,6 +152,7 @@ struct FastVmContext<'a> {
     gc_ctx: &'a ExecutionContext,
     vm: &'a Arc<VM>,
     thread: &'a Arc<Thread>,
+    entry_shadow_frame_top: *const u8,
     pending_exception_root: Option<GcObject>,
     pending_host_error: Option<crate::Error>,
 }
@@ -207,17 +209,17 @@ pub(crate) async fn execute_fast(
     let satb_active = gc.satb_active_flag_ptr().cast::<u8>();
     let safepoint_flag = gc_ctx.safepoint_flag_ptr().cast::<u8>();
 
+    let (cursor, limit, alloc_mark_word) = gc_ctx.jit_tlab_sync_in();
+    let prev_shadow_frame_top = gc_ctx.shadow_frame_top();
     let mut vm_ctx = FastVmContext {
         gc,
         gc_ctx,
         vm,
         thread,
+        entry_shadow_frame_top: prev_shadow_frame_top.cast(),
         pending_exception_root: None,
         pending_host_error: None,
     };
-
-    let (cursor, limit, alloc_mark_word) = gc_ctx.jit_tlab_sync_in();
-    let prev_shadow_frame_top = gc_ctx.shadow_frame_top();
     let mut jit_ctx = FastJitContext {
         tlab_cursor: cursor,
         tlab_limit: limit,
@@ -278,8 +280,12 @@ pub(crate) async fn execute_fast(
         if let Some(exc_obj) = vm_ctx.pending_exception_root.take() {
             return Err(crate::Error::Throwable(Value::Object(Some(exc_obj))));
         }
-        let ptr = jit_ctx.pending_exception as usize as *mut ObjectHeader;
-        if let Some(exc_obj) = GcObject::from_heap_ref_rooted(gc, HeapRef(ptr)) {
+        let ptr_addr = jit_ctx.pending_exception as usize;
+        let ptr = ptr_addr as *mut ObjectHeader;
+        if ptr_addr >= align_of::<ObjectHeader>()
+            && ptr_addr.is_multiple_of(align_of::<ObjectHeader>())
+            && let Some(exc_obj) = GcObject::from_heap_ref_rooted(gc, HeapRef(ptr))
+        {
             return Err(crate::Error::Throwable(Value::Object(Some(exc_obj))));
         }
         return Err(InternalError(
@@ -369,16 +375,49 @@ fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
 }
 
 /// Runs an async VM slow-path future while detached from the outer `ExecutionContext` scope
-/// so any `.await` (e.g. `Thread.sleep`, class loading, monitor wait) never stalls zero-STW GC!
-fn run_async_gc_safe<F, T>(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>, future: F) -> T
+/// so any `.await` (e.g. `Thread.sleep`, class loading, monitor wait) never stalls zero-STW GC,
+/// mirrors all active direct-JIT / inlined [`FastShadowFrame`]s onto `thread`'s Java call
+/// stack so `Throwable.fillInStackTrace()`, `StackWalker`, and `@CallerSensitive` observe exact
+/// frames, and cooperatively cancels when the VM halts or tears down daemon threads.
+fn run_async_gc_safe<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+) -> Result<T>
 where
-    F: Future<Output = T> + Send,
+    F: Future<Output = Result<T>> + Send,
     T: Send,
 {
+    let exit_state = vm_ctx
+        .thread
+        .vm()
+        .ok()
+        .and_then(|vm| ristretto_types::VmExitState::for_vm(&*vm).ok());
+    let thread_id = vm_ctx.thread.id();
+    if let Some(state) = &exit_state
+        && state.is_shutting_down_for(thread_id)
+    {
+        return Err(crate::Error::Exit(state.exit_code().unwrap_or(0)));
+    }
+    let _stack_sync = FastStackSyncGuard::enter(jit_ctx, vm_ctx);
     tlab_sync_out(jit_ctx, vm_ctx);
     let gc_ctx = vm_ctx.gc_ctx;
     let out = gc_ctx.detach_while(|| {
-        tokio::task::block_in_place(|| Handle::current().block_on(gc_ctx.scope(future)))
+        tokio::task::block_in_place(|| {
+            Handle::current().block_on(gc_ctx.scope(async move {
+                if let Some(state) = exit_state {
+                    tokio::select! {
+                        biased;
+                        () = state.notified_shutdown_for(thread_id) => {
+                            Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+                        }
+                        res = future => res,
+                    }
+                } else {
+                    future.await
+                }
+            }))
+        })
     });
     tlab_sync_in(jit_ctx, vm_ctx);
     out
@@ -395,6 +434,116 @@ unsafe fn arc_class_from_ptr(class_ptr: *const u8) -> Arc<Class> {
     }
 }
 
+/// Reconstructs a cloned `Arc<Method>` from a pinned `method_ptr` retained in `FastIcTable`.
+#[inline]
+unsafe fn arc_method_from_ptr(method_ptr: usize) -> Arc<ristretto_classloader::Method> {
+    let raw = method_ptr as *const ristretto_classloader::Method;
+    // SAFETY: `method_ptr` came from `Arc::as_ptr(&method)` and is kept alive by `FastIcTable`.
+    unsafe {
+        Arc::increment_strong_count(raw);
+        Arc::from_raw(raw)
+    }
+}
+
+type SyncedFastFrame = (Arc<Class>, Arc<ristretto_classloader::Method>, usize);
+
+fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
+    let cur_bci = sf.current_bci as usize;
+    if sf.inline_frame_id == 0 || sf.ic_table_ptr == 0 {
+        return (cur_bci, Vec::new());
+    }
+    // SAFETY: `ic_table_ptr` points to the pinned `FastIcTable` owned by the active `FastFunction`.
+    let ic_table = unsafe { &*(sf.ic_table_ptr as *const FastIcTable) };
+    let mut chain = Vec::new();
+    let mut id = sf.inline_frame_id;
+    let mut depth = 0usize;
+    while id != 0 && depth < 16 {
+        let Some(entry) = ic_table.inline_frames.get((id - 1) as usize) else {
+            break;
+        };
+        chain.push(*entry);
+        id = entry.parent;
+        depth += 1;
+    }
+    chain.reverse();
+    let Some(first) = chain.first() else {
+        return (cur_bci, Vec::new());
+    };
+    let outer_bci = first.caller_bci as usize;
+    let mut frames = Vec::with_capacity(chain.len());
+    for (i, entry) in chain.iter().enumerate() {
+        if entry.class_ptr == 0 || entry.method_ptr == 0 {
+            continue;
+        }
+        let next_bci = chain
+            .get(i + 1)
+            .map_or(cur_bci, |child| child.caller_bci as usize);
+        // SAFETY: `class_ptr` is retained in `ic_table.owners`.
+        let class = unsafe { arc_class_from_ptr(entry.class_ptr as *const u8) };
+        // SAFETY: `method_ptr` is retained in `ic_table.owners`.
+        let method = unsafe { arc_method_from_ptr(entry.method_ptr) };
+        frames.push((class, method, next_bci));
+    }
+    (outer_bci, frames)
+}
+
+/// RAII guard mirroring active direct-JIT and inlined `FastShadowFrame`s onto `thread.stack`
+/// for the duration of an async VM slow-path call, popping them cleanly on drop.
+struct FastStackSyncGuard<'a> {
+    thread: &'a Thread,
+    pushed: usize,
+}
+
+impl<'a> FastStackSyncGuard<'a> {
+    fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
+        let mut raw_frames: Vec<&FastShadowFrame> = Vec::new();
+        let mut cur = jit_ctx.shadow_frame_top;
+        let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
+        while !cur.is_null() && cur != vm_ctx.entry_shadow_frame_top && raw_frames.len() < cap {
+            // SAFETY: every node between `shadow_frame_top` and `entry_shadow_frame_top` is a
+            // live stack-allocated `FastShadowFrame` on this thread's native call stack.
+            let sf = unsafe { &*cur.cast::<FastShadowFrame>() };
+            raw_frames.push(sf);
+            cur = sf.prev;
+        }
+        raw_frames.reverse();
+
+        let mut entry_bci: Option<usize> = None;
+        let mut extra_frames: Vec<(Arc<Class>, Arc<ristretto_classloader::Method>, usize)> =
+            Vec::new();
+        for (idx, sf) in raw_frames.into_iter().enumerate() {
+            if sf.class_ptr == 0 || sf.method_ptr == 0 {
+                continue;
+            }
+            let (outer_bci, inlined) = expand_inline_frames(sf);
+            if idx == 0 {
+                entry_bci = Some(outer_bci);
+            } else {
+                // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+                let class = unsafe { arc_class_from_ptr(sf.class_ptr as *const u8) };
+                // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+                let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
+                extra_frames.push((class, method, outer_bci));
+            }
+            extra_frames.extend(inlined);
+        }
+
+        let pushed = vm_ctx
+            .thread
+            .sync_fast_shadow_frames(entry_bci, &extra_frames);
+        Self {
+            thread: vm_ctx.thread,
+            pushed,
+        }
+    }
+}
+
+impl Drop for FastStackSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.thread.unsync_fast_shadow_frames(self.pushed);
+    }
+}
+
 /// Converts a VM error into a rooted Java throwable and installs it in `jit_ctx.pending_exception`.
 fn record_error(
     jit_ctx: &mut FastJitContext,
@@ -402,9 +551,20 @@ fn record_error(
     bci: i32,
     err: crate::Error,
 ) {
-    let raw_bci = usize::try_from(bci & 0x1FFF_FFFF).unwrap_or(0);
-    if let Ok(frame) = vm_ctx.thread.current_frame() {
-        frame.set_program_counter(raw_bci);
+    if matches!(err, crate::Error::Exit(_)) {
+        jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
+        vm_ctx.pending_exception_root = None;
+        vm_ctx.pending_host_error = Some(err);
+        return;
+    }
+    // Only set the entry frame PC directly if no FastShadowFrame has been linked yet (e.g. early
+    // prologue failure); otherwise `FastStackSyncGuard` inside `run_async_gc_safe` syncs exact
+    // PCs for the entire direct-JIT and inlined call chain.
+    if jit_ctx.shadow_frame_top == vm_ctx.entry_shadow_frame_top {
+        let raw_bci = usize::try_from(bci & 0x1FFF_FFFF).unwrap_or(0);
+        if let Ok(frame) = vm_ctx.thread.current_frame() {
+            frame.set_program_counter(raw_bci);
+        }
     }
     let thread = vm_ctx.thread.clone();
     let throwable_res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
@@ -418,13 +578,15 @@ fn record_error(
             vm_ctx.pending_host_error = None;
         }
         Ok(_) => {
-            jit_ctx.pending_exception = 1;
+            jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
+            vm_ctx.pending_exception_root = None;
             vm_ctx.pending_host_error = Some(InternalError(
                 "throwable conversion returned non-object".to_owned(),
             ));
         }
         Err(host_err) => {
-            jit_ctx.pending_exception = 1;
+            jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
+            vm_ctx.pending_exception_root = None;
             vm_ctx.pending_host_error = Some(host_err);
         }
     }
@@ -443,7 +605,8 @@ fn guard_ffi<R: Default>(
             // Force immediate unwind out of native code so loops never spin on a panicked runtime.
             // SAFETY: `ctx` is non-null and points to the live `FastJitContext` from `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            jit_ctx.pending_exception = 1;
+            jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
+            vm_ctx.pending_exception_root = None;
             vm_ctx.pending_host_error = Some(InternalError(format!(
                 "panic caught at fast JIT FFI boundary: {name}"
             )));
@@ -577,9 +740,7 @@ extern "C" fn jit_fast_alloc_object_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
-                let target = thread
-                    .load_referenced_class(&caller_class, class_name)
-                    .await?;
+                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 check_new_target(&target)?;
                 if !target.is_initialized()? {
                     thread.initialize_class(&target).await?;
@@ -735,10 +896,6 @@ extern "C" fn jit_fast_newarray_slow(
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "FFI slow path handles IC resolution, bounds check, LOS allocation, and TLAB refill inline"
-)]
 extern "C" fn jit_fast_anewarray_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -774,15 +931,9 @@ extern "C" fn jit_fast_anewarray_slow(
                 let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                     let cp_index = u16::try_from(cp_idx)?;
                     let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
-                    let component = thread
-                        .load_referenced_class(&caller_class, class_name)
-                        .await?;
-                    let array_name = if component.is_array() {
-                        format!("[{}", component.name())
-                    } else {
-                        format!("[L{};", component.name())
-                    };
-                    let array_class = thread.class(&array_name).await?;
+                    let component =
+                        resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let array_class = thread.array_class(&component, 1).await?;
                     let tid = array_class.gc_type_id(&gc)?;
                     Ok::<_, crate::Error>((array_class, tid))
                 });
@@ -881,9 +1032,8 @@ extern "C" fn jit_fast_multianewarray_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
-                let array_class = thread
-                    .load_referenced_class(&caller_class, class_name)
-                    .await?;
+                let array_class =
+                    resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 let mut sizes = Vec::with_capacity(dims.len());
                 for d in dims {
                     if d < 0 {
@@ -1293,9 +1443,7 @@ extern "C" fn jit_fast_checkcast_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
-                let target = thread
-                    .load_referenced_class(&caller_class, class_name)
-                    .await?;
+                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 populate_type_check_ic(ic, ic_table, &target, &gc);
                 if !is_instance_of(&thread, &obj_rooted, &target).await? {
                     let source_class_name = obj_rooted.class_name()?.replace('/', ".");
@@ -1346,9 +1494,7 @@ extern "C" fn jit_fast_instanceof_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
-                let target = thread
-                    .load_referenced_class(&caller_class, class_name)
-                    .await?;
+                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 populate_type_check_ic(ic, ic_table, &target, &gc);
                 let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
                 Ok::<_, crate::Error>(i32::from(ok))
@@ -1597,25 +1743,17 @@ extern "C" fn jit_fast_invoke_slow(
                 }
 
                 // Otherwise execute via normal VM dispatch (intrinsics, native, synchronized,
-                // `@CallerSensitive`, etc.). Ensure `caller_class` is on top of `thread`'s Java
-                // call stack so `Reflection.getCallerClass()` and stack walks observe the true
-                // immediate caller even when entered through a direct `CallIc` or inlining.
-                let raw_bci = usize::try_from(bci & 0x1FFF_FFFF).unwrap_or(0);
-                let pushed_caller =
-                    thread.push_fast_caller_frame_if_needed(&caller_class, raw_bci)?;
-                let caller_guard = FastCallerFramePop {
-                    thread: &thread,
-                    pushed: pushed_caller,
-                };
+                // `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by `run_async_gc_safe`)
+                // has already mirrored the full active Fast-JIT / inlined frame chain onto
+                // `thread.stack`.
                 let result = thread
-                    .execute_with_call_site_type(
+                    .execute_from_fast_jit(
                         &target_class,
                         &target_method,
                         &parameters,
                         resolved.call_site_type.as_ref(),
                     )
                     .await?;
-                drop(caller_guard);
                 Ok(InvokeSlowOutcome::Executed {
                     result,
                     ret_type,
@@ -1633,26 +1771,40 @@ extern "C" fn jit_fast_invoke_slow(
                     target_method,
                     recv_tid,
                 }) => {
-                    // Populate CallIc for ALL future iterations at this call site!
-                    if ic.state.load(Ordering::Acquire) == CallIc::UNRESOLVED {
-                        if invoke_kind == InvokeKind::Special
+                    // Populate CallIc atomically via CAS (`UNRESOLVED -> POPULATING -> target`)
+                    // so concurrent threads calling the same site with different receiver types
+                    // never publish a torn `(expected_type_id, fn_ptr)` pair.
+                    if ic
+                        .state
+                        .compare_exchange(
+                            CallIc::UNRESOLVED,
+                            CallIc::POPULATING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let next_state = if invoke_kind == InvokeKind::Special
                             && target_class.name() == "java/lang/Object"
                             && target_method.name() == "<init>"
                             && caller_final_non_finalizable
                         {
-                            ic.state.store(CallIc::NOOP_INIT, Ordering::Release);
+                            CallIc::NOOP_INIT
                         } else if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
                             ic_table.retain_owner(callee_fn.clone());
                             ic.fn_ptr
                                 .store(callee_fn.entry_point_addr(), Ordering::Relaxed);
-                            ic.state.store(CallIc::DIRECT_FAST, Ordering::Release);
+                            CallIc::DIRECT_FAST
                         } else if recv_tid != 0 {
                             ic_table.retain_owner(callee_fn.clone());
                             ic.expected_type_id.store(recv_tid, Ordering::Relaxed);
                             ic.fn_ptr
                                 .store(callee_fn.entry_point_addr(), Ordering::Relaxed);
-                            ic.state.store(CallIc::MONOMORPHIC_FAST, Ordering::Release);
-                        }
+                            CallIc::MONOMORPHIC_FAST
+                        } else {
+                            CallIc::UNRESOLVED
+                        };
+                        ic.state.store(next_state, Ordering::Release);
                     }
                     // Immediately invoke the freshly compiled callee directly on this thread!
                     // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
@@ -1664,10 +1816,13 @@ extern "C" fn jit_fast_invoke_slow(
                     ret_type,
                     is_static_or_special,
                 }) => {
-                    if is_static_or_special
-                        && ic.state.load(Ordering::Acquire) == CallIc::UNRESOLVED
-                    {
-                        ic.state.store(CallIc::SLOW_ONLY, Ordering::Release);
+                    if is_static_or_special {
+                        let _ = ic.state.compare_exchange(
+                            CallIc::UNRESOLVED,
+                            CallIc::SLOW_ONLY,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                     encode_opt_value(result, ret_type.as_ref()) as i64
                 }
@@ -1678,19 +1833,6 @@ extern "C" fn jit_fast_invoke_slow(
             }
         }),
     )
-}
-
-struct FastCallerFramePop<'a> {
-    thread: &'a Thread,
-    pushed: bool,
-}
-
-impl Drop for FastCallerFramePop<'_> {
-    fn drop(&mut self) {
-        if self.pushed {
-            self.thread.pop_fast_caller_frame();
-        }
-    }
 }
 
 enum InvokeSlowOutcome {
@@ -1782,8 +1924,11 @@ extern "C" fn jit_fast_athrow(ctx: *mut FastJitContext, bci: i32, exc: i64) {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
-            if let Some(exc_obj) =
-                GcObject::from_heap_ref_rooted(&gc, HeapRef(exc as usize as *mut ObjectHeader))
+            let exc_addr = exc as usize;
+            if exc_addr >= align_of::<ObjectHeader>()
+                && exc_addr.is_multiple_of(align_of::<ObjectHeader>())
+                && let Some(exc_obj) =
+                    GcObject::from_heap_ref_rooted(&gc, HeapRef(exc_addr as *mut ObjectHeader))
             {
                 jit_ctx.pending_exception = exc as u64;
                 vm_ctx.pending_exception_root = Some(exc_obj);
@@ -1836,6 +1981,11 @@ extern "C" fn jit_fast_take_exception(ctx: *mut FastJitContext) -> i64 {
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            if vm_ctx.pending_host_error.is_some()
+                || jit_ctx.pending_exception == FastJitContext::HOST_ERROR_SENTINEL
+            {
+                return 0;
+            }
             let exc = jit_ctx.pending_exception as i64;
             jit_ctx.pending_exception = 0;
             let _ = vm_ctx.pending_exception_root.take();

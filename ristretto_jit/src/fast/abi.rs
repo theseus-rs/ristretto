@@ -96,6 +96,10 @@ pub struct FastJitContext {
 }
 
 impl FastJitContext {
+    /// Sentinel value stored in [`Self::pending_exception`] when a non-Java host error (such as
+    /// `System.exit` or runtime shutdown) must unwind straight out of JIT frames without being
+    /// intercepted by Java `catch` or `finally` (`catch_type == 0`) handlers.
+    pub const HOST_ERROR_SENTINEL: u64 = 1;
     pub const TLAB_CURSOR_OFFSET: i32 = offset_of!(Self, tlab_cursor) as i32;
     pub const TLAB_LIMIT_OFFSET: i32 = offset_of!(Self, tlab_limit) as i32;
     pub const ALLOC_MARK_WORD_OFFSET: i32 = offset_of!(Self, alloc_mark_word) as i32;
@@ -111,13 +115,22 @@ impl FastJitContext {
     pub const CALL_DEPTH_OFFSET: i32 = offset_of!(Self, call_depth) as i32;
 }
 
-/// Native stack-allocated shadow frame matching `ristretto_gc::ShadowFrame` byte-for-byte.
+/// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
+///
+/// Its leading three fields (`prev`, `count`, `slots`) match `ristretto_gc::ShadowFrame`
+/// byte-for-byte, followed by lightweight call-frame metadata for exact exception stack traces
+/// and `StackWalker` / `@CallerSensitive` resolution.
 #[repr(C)]
 #[derive(Debug)]
 pub struct FastShadowFrame {
     pub prev: *const u8,
     pub count: usize,
     pub slots: *mut u64,
+    pub class_ptr: usize,
+    pub method_ptr: usize,
+    pub ic_table_ptr: usize,
+    pub current_bci: u32,
+    pub inline_frame_id: u32,
 }
 
 impl FastShadowFrame {
@@ -125,6 +138,27 @@ impl FastShadowFrame {
     pub const PREV_OFFSET: i32 = offset_of!(Self, prev) as i32;
     pub const COUNT_OFFSET: i32 = offset_of!(Self, count) as i32;
     pub const SLOTS_OFFSET: i32 = offset_of!(Self, slots) as i32;
+    pub const CLASS_PTR_OFFSET: i32 = offset_of!(Self, class_ptr) as i32;
+    pub const METHOD_PTR_OFFSET: i32 = offset_of!(Self, method_ptr) as i32;
+    pub const IC_TABLE_PTR_OFFSET: i32 = offset_of!(Self, ic_table_ptr) as i32;
+    pub const CURRENT_BCI_OFFSET: i32 = offset_of!(Self, current_bci) as i32;
+    pub const INLINE_FRAME_ID_OFFSET: i32 = offset_of!(Self, inline_frame_id) as i32;
+}
+
+/// Metadata for a single inlined callee frame inside a [`FastFunction`].
+///
+/// An `inline_frame_id` of `0` in [`FastShadowFrame`] refers to the outer compiled method itself;
+/// values `id >= 1` index `FastIcTable::inline_frames[id - 1]`.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineFrameEntry {
+    /// Parent inline-frame index (`0` = outer compiled method, `>= 1` = enclosing inlined frame).
+    pub parent: u32,
+    /// Bytecode offset (`bci`) in the parent frame where this callee was invoked.
+    pub caller_bci: u32,
+    /// Raw `Arc<Class>` pointer for this inlined callee's declaring class (retained in `owners`).
+    pub class_ptr: usize,
+    /// Raw `Arc<Method>` pointer for this inlined callee (retained in `owners`).
+    pub method_ptr: usize,
 }
 
 /// Inline cache slot for `new` and `anewarray`.
@@ -226,6 +260,7 @@ impl TypeCheckIc {
 /// - `2` = monomorphic virtual/interface `FastFunction` guarded by `expected_type_id`
 /// - `3` = `java/lang/Object.<init>()V` no-op
 /// - `4` = slow VM dispatch fallback
+/// - `5` = populating (claimed via CAS by one thread while publishing target fields)
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct CallIc {
@@ -240,6 +275,7 @@ impl CallIc {
     pub const MONOMORPHIC_FAST: u32 = 2;
     pub const NOOP_INIT: u32 = 3;
     pub const SLOW_ONLY: u32 = 4;
+    pub const POPULATING: u32 = 5;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const EXPECTED_TYPE_ID_OFFSET: i32 = offset_of!(Self, expected_type_id) as i32;
@@ -259,6 +295,7 @@ pub struct FastIcTable {
     pub statics: Box<[StaticIc]>,
     pub type_checks: Box<[TypeCheckIc]>,
     pub calls: Box<[CallIc]>,
+    pub inline_frames: Box<[InlineFrameEntry]>,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -270,6 +307,7 @@ impl Debug for FastIcTable {
             .field("statics", &self.statics.len())
             .field("type_checks", &self.type_checks.len())
             .field("calls", &self.calls.len())
+            .field("inline_frames", &self.inline_frames.len())
             .finish_non_exhaustive()
     }
 }
@@ -280,7 +318,7 @@ unsafe impl Send for FastIcTable {}
 unsafe impl Sync for FastIcTable {}
 
 impl FastIcTable {
-    /// Creates a new pinned IC table with the given per-kind site counts.
+    /// Creates a new pinned IC table with the given per-kind site counts and inline-frame entries.
     #[must_use]
     pub fn new(
         alloc_count: usize,
@@ -288,6 +326,7 @@ impl FastIcTable {
         static_count: usize,
         type_check_count: usize,
         call_count: usize,
+        inline_frames: Vec<InlineFrameEntry>,
     ) -> Self {
         Self {
             allocs: std::iter::repeat_with(AllocIc::default)
@@ -310,6 +349,7 @@ impl FastIcTable {
                 .take(call_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            inline_frames: inline_frames.into_boxed_slice(),
             owners: Mutex::new(Vec::new()),
         }
     }
@@ -351,12 +391,15 @@ pub mod symbols {
     pub const EXCEPTION_MATCHES: &str = "jit_fast_exception_matches";
     pub const TAKE_EXCEPTION: &str = "jit_fast_take_exception";
     pub const NANO_TIME: &str = "jit_fast_nano_time";
+    pub const FREM: &str = "__ristretto_frem";
+    pub const DREM: &str = "__ristretto_drem";
 }
 
 /// Owning handle to a compiled flat-heap fast native function.
 #[derive(Clone)]
 pub struct FastFunction {
     entry_point: usize,
+    code_bytes: usize,
     arg_kinds: Arc<[FastValueKind]>,
     return_kind: FastValueKind,
     ic_table: Arc<FastIcTable>,
@@ -397,6 +440,7 @@ impl FastFunction {
     #[must_use]
     pub(crate) fn new(
         entry_point: *const u8,
+        code_bytes: usize,
         arg_kinds: Vec<FastValueKind>,
         return_kind: FastValueKind,
         ic_table: Arc<FastIcTable>,
@@ -404,6 +448,7 @@ impl FastFunction {
     ) -> Self {
         Self {
             entry_point: entry_point as usize,
+            code_bytes,
             arg_kinds: Arc::from(arg_kinds),
             return_kind,
             ic_table,
@@ -411,6 +456,13 @@ impl FastFunction {
                 module: Mutex::new(Some(module)),
             }),
         }
+    }
+
+    /// Size in bytes of the emitted native machine code for this function.
+    #[inline]
+    #[must_use]
+    pub const fn code_bytes(&self) -> usize {
+        self.code_bytes
     }
 
     /// Raw native function pointer for direct JIT-to-JIT `call_indirect`.

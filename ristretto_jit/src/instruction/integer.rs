@@ -1,9 +1,7 @@
+use crate::Result;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use crate::{Result, jit_value};
-use cranelift::codegen::ir::Value;
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
-use ristretto_classfile::{BaseType, FieldType};
 
 const SHIFT_DISTANCE_MASK: i64 = (i32::BITS - 1) as i64;
 
@@ -278,44 +276,6 @@ pub(crate) fn imul(
 }
 
 /// # References
-/// - [JVMS §6.5.idiv](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.idiv)
-pub(crate) fn idiv(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-) -> Result<()> {
-    let value2 = stack.pop_int(function_builder)?;
-    let value1 = stack.pop_int(function_builder)?;
-    let value = function_builder.ins().sdiv(value1, value2);
-    // TODO: Handle division by zero
-    // stack.push_int(
-    //     value1
-    //         .checked_div(value2)
-    //         .ok_or(ArithmeticException("/ by zero".to_string()))?,
-    // )?;
-    stack.push_int(function_builder, value)?;
-    Ok(())
-}
-
-/// # References
-/// - [JVMS §6.5.irem](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.irem)
-pub(crate) fn irem(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-) -> Result<()> {
-    let value2 = stack.pop_int(function_builder)?;
-    let value1 = stack.pop_int(function_builder)?;
-    let value = function_builder.ins().srem(value1, value2);
-    // TODO: Handle division by zero
-    // stack.push_int(
-    //     value1
-    //         .checked_rem(value2)
-    //         .ok_or(ArithmeticException("/ by zero".to_string()))?,
-    // )?;
-    stack.push_int(function_builder, value)?;
-    Ok(())
-}
-
-/// # References
 /// - [JVMS §6.5.ineg](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ineg)
 pub(crate) fn ineg(
     function_builder: &mut FunctionBuilder<'_>,
@@ -448,35 +408,4 @@ pub(crate) fn iinc_w(
     let value = function_builder.ins().iadd_imm_s(value, constant);
     locals.set_int(function_builder, index, value)?;
     Ok(())
-}
-
-/// # References
-/// - [JVMS §6.5.ireturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ireturn)
-pub(crate) fn ireturn(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-    return_pointer: Value,
-    return_type: Option<&FieldType>,
-) -> Result<()> {
-    let value = stack.pop_int(function_builder)?;
-    // A valid ireturn stack value is always an int. The method descriptor
-    // determines the implicit narrowing before the caller receives that value.
-    let value = match return_type {
-        Some(FieldType::Base(BaseType::Boolean)) => function_builder.ins().band_imm_u(value, 1),
-        Some(FieldType::Base(BaseType::Byte)) => {
-            let value = function_builder.ins().ireduce(types::I8, value);
-            function_builder.ins().sextend(types::I32, value)
-        }
-        Some(FieldType::Base(BaseType::Char)) => {
-            let value = function_builder.ins().ireduce(types::I16, value);
-            function_builder.ins().uextend(types::I32, value)
-        }
-        Some(FieldType::Base(BaseType::Short)) => {
-            let value = function_builder.ins().ireduce(types::I16, value);
-            function_builder.ins().sextend(types::I32, value)
-        }
-        _ => value,
-    };
-    let value = function_builder.ins().sextend(types::I64, value);
-    super::emit_value_return(function_builder, return_pointer, jit_value::I32, value)
 }

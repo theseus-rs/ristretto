@@ -4,11 +4,9 @@
 use ahash::AHashMap;
 use ristretto_classloader::{Class, Method};
 use ristretto_gc::sync::Mutex;
-use ristretto_jit::Function;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 
@@ -93,14 +91,14 @@ struct Record {
     // Retention prevents pointer-key ABA, without retaining VM/thread owners.
     _method: Arc<Method>,
     data: MethodExecutionProfile,
-    functions: Vec<Arc<Function>>,
+    compiled_code_sizes: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct Recorder {
     records: Mutex<AHashMap<usize, Record>>,
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -221,7 +219,7 @@ impl Recorder {
     fn update(&self, class: &Class, method: &Arc<Method>, update: impl FnOnce(&mut Record)) {
         let mut records = self.records.lock();
         #[cfg(all(
-            feature = "experimental-execution-measurement",
+            feature = "execution-measurement",
             target_os = "linux",
             target_has_atomic = "64"
         ))]
@@ -239,7 +237,7 @@ impl Recorder {
             .entry(Arc::as_ptr(method) as usize)
             .or_insert_with(|| {
                 let rejection =
-                    ristretto_jit::Compiler::rejection_in(class.class_file(), method.definition());
+                    ristretto_jit::rejection_in(class.class_file(), method.definition());
                 Record {
                     _method: method.clone(),
                     data: MethodExecutionProfile {
@@ -264,7 +262,7 @@ impl Recorder {
                         compiled_resumes: 0,
                         generated_code_bytes: 0,
                     },
-                    functions: Vec::new(),
+                    compiled_code_sizes: Vec::new(),
                 }
             });
         update(record);
@@ -278,18 +276,47 @@ impl Recorder {
         self.update(class, method, |r| r.data.intrinsic_entries += 1);
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn queued(&self, class: &Class, method: &Arc<Method>) {
-        self.update(class, method, |r| {
-            r.data.queued_requests += 1;
-            r.data.compilation_state = "queued";
-        });
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn compiled(&self, class: &Class, method: &Arc<Method>) {
+        self.update(class, method, |r| r.data.compiled_entries += 1);
     }
 
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
     pub(crate) fn rejected(&self, class: &Class, method: &Arc<Method>) {
         self.update(class, method, |r| r.data.compilation_state = "rejected");
     }
 
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
     pub(crate) fn starting(&self, class: &Class, method: &Arc<Method>) {
         self.update(class, method, |r| {
             r.data.compilation_attempts += 1;
@@ -297,43 +324,48 @@ impl Recorder {
         });
     }
 
-    #[cfg(feature = "experimental-reference-dispatch")]
-    pub(crate) fn starting_experimental(&self, class: &Class, method: &Arc<Method>) {
-        self.starting(class, method);
-        self.update(class, method, |r| r.data.experimental_preparation = true);
-    }
-
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
     pub(crate) fn finished(
         &self,
         class: &Class,
         method: &Arc<Method>,
-        result: Result<&Arc<Function>, String>,
-        duration: Duration,
+        result: Result<usize, String>,
+        duration: std::time::Duration,
     ) {
         self.update(class, method, |r| {
             r.data.compilation_ns += duration.as_nanos();
             match result {
-                Ok(function) => {
+                Ok(code_bytes) => {
                     r.data.compilation_successes += 1;
                     r.data.compilation_state = "compiled";
                     #[cfg(all(
-                        feature = "experimental-execution-measurement",
+                        feature = "execution-measurement",
                         target_os = "linux",
                         target_has_atomic = "64"
                     ))]
                     if !self
                         .measurement
-                        .admit_function(r.functions.len(), function.code_bytes())
+                        .admit_function(r.compiled_code_sizes.len(), code_bytes)
                     {
                         return;
                     }
-                    r.functions.push(function.clone());
+                    r.compiled_code_sizes.push(code_bytes);
                 }
                 Err(error) => {
                     r.data.compilation_failures += 1;
                     r.data.compilation_state = "failed";
                     #[cfg(all(
-                        feature = "experimental-execution-measurement",
+                        feature = "execution-measurement",
                         target_os = "linux",
                         target_has_atomic = "64"
                     ))]
@@ -347,7 +379,7 @@ impl Recorder {
     }
 
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -365,11 +397,11 @@ impl Recorder {
                 &record.data.name,
                 &record.data.descriptor,
             );
-            if record.functions.len() > limits.functions_per_method {
+            if record.compiled_code_sizes.len() > limits.functions_per_method {
                 self.measurement.lose();
             }
-            for function in &record.functions {
-                self.measurement.retain_code(function.code_bytes());
+            for &code_bytes in &record.compiled_code_sizes {
+                self.measurement.retain_code(code_bytes);
             }
             if let Some(error) = &record.data.last_error {
                 self.measurement.admit_error(error.len());
@@ -404,10 +436,10 @@ impl Recorder {
                 last_error: r.data.last_error.clone(),
                 interpreter_entries: r.data.interpreter_entries,
                 intrinsic_entries: r.data.intrinsic_entries,
-                compiled_entries: r.functions.iter().map(|f| f.execution_count()).sum(),
-                compiled_backedges: r.functions.iter().map(|f| f.backedge_count()).sum(),
-                compiled_resumes: r.functions.iter().map(|f| f.resume_count()).sum(),
-                generated_code_bytes: r.functions.iter().map(|f| f.code_bytes()).sum(),
+                compiled_entries: r.data.compiled_entries,
+                compiled_backedges: r.data.compiled_backedges,
+                compiled_resumes: r.data.compiled_resumes,
+                generated_code_bytes: r.compiled_code_sizes.iter().copied().sum(),
             })
             .collect();
         methods.sort_by(|a, b| {
@@ -472,7 +504,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -582,22 +614,42 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
+    ))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compilation_is_not_execution_and_failure_is_not_pending() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let compiler = vm.compiler().expect("native compiler");
         let class = fixture(vec![Instruction::Bipush(42), Instruction::Ireturn], "()I")?;
         let method = class.try_get_method("run", "()I")?;
-        let compiler = crate::jit::Compiler::new(false, false).expect("native compiler");
-        let function = compiler.compile(&class, &method).await?.expect("compiled");
+        let function = compiler
+            .compile_fast_eager(&vm, &thread, &class, &method)
+            .await;
+        assert!(function.is_some());
         let before = compiler.execution_recorder.snapshot();
-        let record = before.methods.first().expect("record");
+        let record = before
+            .methods
+            .iter()
+            .find(|r| r.class == "ExecutionProfileFixture")
+            .expect("record");
         assert_eq!(record.compilation_state, "compiled");
         assert_eq!(record.compilation_successes, 1);
         assert_eq!(record.compiled_entries, 0);
         assert!(record.generated_code_bytes > 0);
         for _ in 0..3 {
             assert_eq!(
-                function.execute(&[], std::ptr::null())?,
-                Some(ristretto_jit::Value::I32(42))
+                thread.execute(&class, &method, &[] as &[Value]).await?,
+                Some(Value::Int(42))
             );
         }
         assert_eq!(
@@ -605,7 +657,8 @@ mod tests {
                 .execution_recorder
                 .snapshot()
                 .methods
-                .first()
+                .iter()
+                .find(|r| r.class == "ExecutionProfileFixture")
                 .expect("record")
                 .compiled_entries,
             3
@@ -613,15 +666,24 @@ mod tests {
 
         let invalid = fixture(vec![Instruction::Ireturn], "()I")?;
         let invalid_method = invalid.try_get_method("run", "()I")?;
-        assert!(compiler.compile(&invalid, &invalid_method).await?.is_none());
+        assert!(
+            compiler
+                .compile_fast_eager(&vm, &thread, &invalid, &invalid_method)
+                .await
+                .is_none()
+        );
         let snapshot = compiler.execution_recorder.snapshot();
+        let fixture_records: Vec<_> = snapshot
+            .methods
+            .iter()
+            .filter(|r| r.class == "ExecutionProfileFixture")
+            .collect();
         assert_eq!(
-            snapshot.methods.len(),
+            fixture_records.len(),
             2,
             "same names must not merge method instances"
         );
-        let failed = snapshot
-            .methods
+        let failed = fixture_records
             .iter()
             .find(|r| r.compilation_state == "failed")
             .expect("failed record");
@@ -632,32 +694,18 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn queued_methods_finish_without_being_counted_as_executed() -> Result<()> {
-        let class = fixture(vec![Instruction::Bipush(42), Instruction::Ireturn], "()I")?;
-        let method = class.try_get_method("run", "()I")?;
-        let compiler = crate::jit::Compiler::new(true, false).expect("native compiler");
-        assert!(compiler.compile(&class, &method).await?.is_none());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if compiler.compile(&class, &method).await?.is_some() {
-                    return Ok::<_, crate::Error>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("compilation completes")?;
-        let snapshot = compiler.execution_recorder.snapshot();
-        let record = snapshot.methods.first().expect("record");
-        assert_eq!(record.queued_requests, 1);
-        assert_eq!(record.compilation_successes, 1);
-        assert_eq!(record.compilation_state, "compiled");
-        assert_eq!(record.compiled_entries, 0);
-        Ok(())
-    }
-
-    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
+    ))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_vm_records_compiled_and_interpreted_entries() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
@@ -675,15 +723,13 @@ mod tests {
                 Instruction::Bipush(7),
                 Instruction::Pop,
                 Instruction::Aconst_null,
-                Instruction::Areturn,
+                Instruction::Monitorenter,
+                Instruction::Return,
             ],
-            "()Ljava/lang/Object;",
+            "()V",
         )?;
-        let method = fallback.try_get_method("run", "()Ljava/lang/Object;")?;
-        assert_eq!(
-            thread.execute(&fallback, &method, &[] as &[Value]).await?,
-            Some(Value::Object(None))
-        );
+        let method = fallback.try_get_method("run", "()V")?;
+        let _ = thread.execute(&fallback, &method, &[] as &[Value]).await;
         let report = vm.execution_profile();
         let methods: Vec<_> = report
             .methods
@@ -703,17 +749,28 @@ mod tests {
             .expect("fallback record");
         assert_eq!(fallback.compiled_entries, 0);
         assert_eq!(fallback.interpreter_entries, 1);
-        assert_eq!(fallback.rejection_reason, Some("unqualified_instruction"));
+        assert_eq!(fallback.rejection_reason, Some("unsupported_instruction"));
         assert_eq!(
             fallback.rejected_bytecode,
-            Some((3, Instruction::Aconst_null.code()))
+            Some((4, Instruction::Monitorenter.code()))
         );
         assert_eq!(compiled.rejected_bytecode, None);
         assert!(report.methods.iter().any(|r| r.intrinsic_entries > 0));
         Ok(())
     }
 
-    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris",
+            all(target_os = "windows", target_arch = "aarch64")
+        ))
+    ))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn intervals_exclude_prior_calls_and_preserve_start_compilation_state() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;

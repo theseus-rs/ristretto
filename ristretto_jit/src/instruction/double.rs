@@ -1,8 +1,8 @@
+use crate::Result;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use crate::{Result, jit_value};
 use cranelift::frontend::FunctionBuilder;
-use cranelift::prelude::{FloatCC, InstBuilder, Value, types};
+use cranelift::prelude::{FloatCC, InstBuilder, types};
 
 /// # References
 ///
@@ -245,29 +245,8 @@ pub(crate) fn ddiv(
 ) -> Result<()> {
     let value2 = stack.pop_double(function_builder)?;
     let value1 = stack.pop_double(function_builder)?;
+    // IEEE-754 floating-point division produces ±Infinity or NaN on zero divisor (never throws).
     let value = function_builder.ins().fdiv(value1, value2);
-    // TODO: Handle division by zero
-    // if value2 == 0.0 {
-    //     return Err(ArithmeticException("/ by zero".to_string()).into());
-    // };
-    stack.push_double(function_builder, value)?;
-    Ok(())
-}
-
-/// # References
-///
-/// - [JVMS §6.5.drem](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.drem)
-pub(crate) fn drem(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-) -> Result<()> {
-    let value2 = stack.pop_double(function_builder)?;
-    let value1 = stack.pop_double(function_builder)?;
-    // TODO: optimize this if/when cranelift supports frem
-    let div = function_builder.ins().fdiv(value1, value2);
-    let trunc = function_builder.ins().trunc(div);
-    let mul = function_builder.ins().fmul(value2, trunc);
-    let value = function_builder.ins().fsub(value1, mul);
     stack.push_double(function_builder, value)?;
     Ok(())
 }
@@ -341,16 +320,4 @@ pub(crate) fn dcmpg(
     let result = function_builder.ins().select(is_greater, one, result);
     stack.push_int(function_builder, result)?;
     Ok(())
-}
-
-/// # References
-///
-/// - [JVMS §6.5.dreturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.dreturn)
-pub(crate) fn dreturn(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-    return_pointer: Value,
-) -> Result<()> {
-    let value = stack.pop_double(function_builder)?;
-    super::emit_value_return(function_builder, return_pointer, jit_value::F64, value)
 }

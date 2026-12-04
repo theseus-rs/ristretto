@@ -12,10 +12,24 @@
 //!
 //! - Bytecode interpretation with no dependencies on existing JVM implementations
 //! - Pure Rust implementation for memory safety and performance
-//! - Support for Java class loading and execution
-//! - Configurable VM parameters
-//! - Basic JIT compilation capabilities
-//! - Type safe concurrent, mark-sweep garbage collector
+//! - Support for Java class loading and execution (Java 8 through 25)
+//! - Configurable VM parameters and JPMS module system
+//! - Fast-path Cranelift JIT compilation (`x86_64`, `aarch64`, `riscv64`) with inline TLAB
+//!   allocation, write barriers, inline caches, and bounded callee inlining
+//! - Generational Immix garbage collector with zero-STW concurrent mark-sweep
+//!
+//! ## Cargo Features
+//!
+//! - `audio` (default): enables `javax.sound` audio support.
+//! - `tls-rustls-ring` (default): TLS backed by `rustls` + `ring`.
+//! - `tls-rustls-aws-lc-rs`: TLS backed by `rustls` + `aws-lc-rs`.
+//! - `tls-native-tls`: TLS backed by the platform's native TLS stack.
+//! - `url`: enables URL-based classpath loading.
+//! - `startup-trace`: enables startup phase tracing diagnostics.
+//! - `execution-profile`: enables opt-in JIT/interpreter method execution profiling.
+//! - `pause-recorder`: Linux-only bounded pause telemetry recorder for zero-STW audits.
+//! - `execution-measurement`: combines `execution-profile` and `pause-recorder` for bounded
+//!   measurement windows.
 //!
 //! ## Runtime requirements
 //!
@@ -30,20 +44,20 @@
 //! ## Examples
 //!
 //! ```rust,no_run
-//! use ristretto_vm::{VM, Configuration, ConfigurationBuilder};
-//! use ristretto_classloader::ClassPath;
+//! use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 //!
 //! # #[tokio::main]
 //! # async fn main() -> ristretto_vm::Result<()> {
 //! // Create a VM configuration
 //! let configuration = ConfigurationBuilder::new()
 //!     .class_path(ClassPath::from(&["/path/to/classes"]))
+//!     .main_class("HelloWorld")
 //!     .build()?;
 //!
 //! // Create the VM instance
-//! let mut vm = VM::new(configuration).await?;
+//! let vm = VM::new(configuration).await?;
 //!
-//! // Execute main method of a class
+//! // Execute main method of HelloWorld
 //! let _ = vm.invoke_main(&[] as &[&str]).await?;
 //! # Ok(())
 //! # }
@@ -73,6 +87,7 @@ pub mod execution_profile;
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
+    target_pointer_width = "64",
     not(any(
         target_arch = "mips",
         target_arch = "mips64",
@@ -98,7 +113,6 @@ pub use intrinsic_methods::{
 };
 mod java_object;
 mod jit;
-mod jit_runtime_helpers;
 mod local_scheduler;
 mod local_variables;
 mod method_ref_cache;

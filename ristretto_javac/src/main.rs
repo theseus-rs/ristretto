@@ -39,11 +39,6 @@ async fn common_main() -> ExitCode {
     }
 
     let mut builder = Compiler::builder();
-    // Javac's complex diagnostic paths currently expose JIT state corruption on Windows. Keep
-    // the CLI on the interpreter there until the Cranelift ABI boundary is reliable.
-    if cfg!(target_os = "windows") {
-        builder = builder.interpreted(true);
-    }
     if let Ok(java_version) = env::var("JAVA_VERSION") {
         builder = builder.java_version(java_version);
     }

@@ -1,7 +1,6 @@
+use crate::Result;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use crate::{Result, jit_value};
-use cranelift::codegen::ir::Value;
 use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
 
 /// # References
@@ -167,15 +166,4 @@ pub(crate) fn astore_ref_3(
     let value = stack.pop_object(function_builder)?;
     locals.set_object(function_builder, 3, value)?;
     Ok(())
-}
-
-/// # References
-/// - [JVMS §6.5.areturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.areturn)
-pub(crate) fn areturn(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-    return_pointer: Value,
-) -> Result<()> {
-    let value = stack.pop_object(function_builder)?;
-    super::emit_value_return(function_builder, return_pointer, jit_value::PTR, value)
 }

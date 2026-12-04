@@ -35,7 +35,7 @@ fn compile_fast_jit_fixture() -> Result<PathBuf> {
         &home,
         &source,
         &output,
-        Some("8"),
+        None,
         false,
         Duration::from_secs(30),
     )?;
@@ -88,6 +88,81 @@ fn fast_jit_tlab_shadow_frames_inlining_exceptions_and_barriers() -> Result<()> 
             .as_i32()?;
         assert_eq!(store_caught, 32);
 
+        let rem_ok = vm
+            .try_invoke("Test", "runFloatDoubleRemainder()I", &[] as &[Value])
+            .await?
+            .as_i32()?;
+        assert_eq!(rem_ok, 64);
+
+        let trace = vm
+            .try_invoke(
+                "Test",
+                "runDirectAndInlinedStackTrace()Ljava/lang/String;",
+                &[] as &[Value],
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(
+            trace,
+            "inlinedLeaf,directMid,directMid,directMid,throwChain,runDirectAndInlinedStackTrace"
+        );
+
+        let walked = vm
+            .try_invoke(
+                "Test",
+                "runStackWalkerFromDirectAndInlinedJit()Ljava/lang/String;",
+                &[] as &[Value],
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(
+            walked,
+            "inlinedWalkerLeaf,walkMid,walkMid,walkMid,walkChain,runStackWalkerFromDirectAndInlinedJit"
+        );
+
+        let poly_errors = vm
+            .try_invoke("Test", "runConcurrentPolymorphicCallIc()I", &[] as &[Value])
+            .await?
+            .as_i32()?;
+        assert_eq!(poly_errors, 0);
+
+        Ok(())
+    })
+}
+
+#[test]
+fn fast_jit_xbatch_compiles_synchronously_on_first_call() -> Result<()> {
+    let output = compile_fast_jit_fixture()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&output)))
+            .batch_compilation(false)
+            .interpreted(false)
+            .build()?;
+        let vm = VM::new(config).await?;
+        assert!(
+            vm.is_jit_enabled(),
+            "fast JIT must be enabled under -Xbatch"
+        );
+        let val = vm
+            .try_invoke("Test", "simpleNoLoop(I)I", &[Value::Int(20)])
+            .await?
+            .as_i32()?;
+        assert_eq!(val, 43);
+
+        // Host errors (`Error::Exit`) use sentinel `HOST_ERROR_SENTINEL` (0x1) and must unwind
+        // past Java `finally` (`catch_type == 0`) blocks rather than passing 0x1 into Java code.
+        let exit_res = vm
+            .try_invoke("Test", "runHostErrorThroughFinally()I", &[] as &[Value])
+            .await;
+        assert!(
+            matches!(exit_res, Err(ristretto_vm::Error::Exit(42))),
+            "expected Error::Exit(42) to unwind past finally, got {exit_res:?}"
+        );
         Ok(())
     })
 }

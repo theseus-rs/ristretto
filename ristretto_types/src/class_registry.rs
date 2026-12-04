@@ -4,14 +4,21 @@ use ristretto_classfile::{JAVA_8, JavaStr};
 use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, GcObject, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_gc::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
-/// Per-VM exit state recorded by `Shutdown.halt0(I)V` so embedded VMs terminate
-/// cleanly without calling `std::process::exit`.
+/// Per-VM exit state and cooperative shutdown notifier.
+///
+/// Records exit status from `Shutdown.halt0(I)V` so embedded VMs terminate cleanly without calling
+/// `std::process::exit`, and wakes threads executing synchronous JIT slow paths so they unwind
+/// promptly on halt or teardown.
 #[derive(Debug, Default)]
 pub struct VmExitState {
     exit_code: OnceLock<i32>,
+    shutting_down: AtomicBool,
+    shutdown_exempt_thread: AtomicU64,
+    shutdown_notify: Notify,
 }
 
 impl VmExitState {
@@ -23,10 +30,61 @@ impl VmExitState {
         vm.resource_manager().get_or_init(Self::default)
     }
 
-    /// Record the VM's exit code on first halt, returning the winning exit code.
+    /// Record the VM's exit code on first halt, signal shutdown for all threads,
+    /// and return the winning exit code.
     #[must_use]
     pub fn record_exit(&self, code: i32) -> i32 {
-        *self.exit_code.get_or_init(|| code)
+        let exit_code = *self.exit_code.get_or_init(|| code);
+        self.begin_shutdown();
+        exit_code
+    }
+
+    /// Record the VM's exit code on first halt and signal shutdown for all threads
+    /// except `exempt_thread_id` (the thread performing `Shutdown.halt0` while it awaits
+    /// abort of all other VM threads).
+    #[must_use]
+    pub fn record_exit_from(&self, code: i32, exempt_thread_id: u64) -> i32 {
+        let exit_code = *self.exit_code.get_or_init(|| code);
+        // Publish the exempt thread before setting `shutting_down` (Release) so other threads
+        // observing `shutting_down == true` (Acquire) also observe the exempt ID.
+        let _ = self.shutdown_exempt_thread.compare_exchange(
+            0,
+            exempt_thread_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.shutting_down.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+        exit_code
+    }
+
+    /// Signal that the VM is tearing down remaining (daemon or halted) threads so
+    /// cooperative callers wake and unwind promptly.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_exempt_thread.store(0, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+    }
+
+    /// Return whether `thread_id` should unwind immediately because the VM is halting
+    /// or tearing down daemon threads.
+    #[must_use]
+    pub fn is_shutting_down_for(&self, thread_id: u64) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+            && self.shutdown_exempt_thread.load(Ordering::Acquire) != thread_id
+    }
+
+    /// Wait until the VM begins shutting down for `thread_id`.
+    pub async fn notified_shutdown_for(&self, thread_id: u64) {
+        loop {
+            let notified = self.shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_shutting_down_for(thread_id) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Return the recorded exit code if the VM has halted.

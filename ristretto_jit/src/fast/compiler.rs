@@ -10,43 +10,47 @@
     reason = "low-level Cranelift IR codegen manipulates byte offsets, single-result calls, and fixed block params"
 )]
 
-use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedInstruction, UnsupportedMethod};
+use crate::Error::{
+    InternalError, InvalidBlockAddress, UnsupportedInstruction, UnsupportedMethod,
+    UnsupportedTargetISA,
+};
 use crate::Result;
-use crate::compiler::Compiler;
-use crate::compiler::reference_liveness::ReferenceLiveness;
 use crate::control_flow_graph::{self, InstructionControlFlow, StackType};
 use crate::fast::abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
     FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, FastShadowFrame, FastValueKind,
-    FieldIc, FlatHeapAbi, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, StaticIc, TypeCheckIc, symbols,
+    FieldIc, FlatHeapAbi, InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, StaticIc,
+    TypeCheckIc, symbols,
 };
 use crate::instruction::{
     CallTarget, FieldKind, aconst_null, aload_ref, aload_ref_0, aload_ref_1, aload_ref_2,
     aload_ref_3, aload_ref_w, astore_ref, astore_ref_0, astore_ref_1, astore_ref_2, astore_ref_3,
     astore_ref_w, bipush, breakpoint, call_signature, d2f, d2i, d2l, dadd, dcmpg, dcmpl, dconst_0,
-    dconst_1, ddiv, dload, dload_0, dload_1, dload_2, dload_3, dload_w, dmul, dneg, drem, dstore,
+    dconst_1, ddiv, dload, dload_0, dload_1, dload_2, dload_3, dload_w, dmul, dneg, dstore,
     dstore_0, dstore_1, dstore_2, dstore_3, dstore_w, dsub, dup, dup_x1, dup_x2, dup2, dup2_x1,
     dup2_x2, f2d, f2i, f2l, fadd, fcmpg, fcmpl, fconst_0, fconst_1, fconst_2, fdiv, fload, fload_0,
-    fload_1, fload_2, fload_3, fload_w, fmul, fneg, frem, fstore, fstore_0, fstore_1, fstore_2,
-    fstore_3, fstore_w, fsub, goto, goto_w, i2b, i2c, i2d, i2f, i2l, i2s, iadd, iand, iconst_0,
-    iconst_1, iconst_2, iconst_3, iconst_4, iconst_5, iconst_m1, if_acmpeq, if_acmpne, if_icmpeq,
-    if_icmpge, if_icmpgt, if_icmple, if_icmplt, if_icmpne, ifeq, ifge, ifgt, ifle, iflt, ifne,
-    ifnonnull, ifnull, iinc, iinc_w, iload, iload_0, iload_1, iload_2, iload_3, iload_w, impdep1,
-    impdep2, imul, ineg, ior, ishl, ishr, istore, istore_0, istore_1, istore_2, istore_3, istore_w,
-    isub, iushr, ixor, l2d, l2f, l2i, ladd, land, lcmp, lconst_0, lconst_1, lload, lload_0,
-    lload_1, lload_2, lload_3, lload_w, lmul, lneg, lookupswitch, lor, lshl, lshr, lstore,
-    lstore_0, lstore_1, lstore_2, lstore_3, lstore_w, lsub, lushr, lxor, nop, pop, pop2,
+    fload_1, fload_2, fload_3, fload_w, fmul, fneg, fstore, fstore_0, fstore_1, fstore_2, fstore_3,
+    fstore_w, fsub, goto, goto_w, i2b, i2c, i2d, i2f, i2l, i2s, iadd, iand, iconst_0, iconst_1,
+    iconst_2, iconst_3, iconst_4, iconst_5, iconst_m1, if_acmpeq, if_acmpne, if_icmpeq, if_icmpge,
+    if_icmpgt, if_icmple, if_icmplt, if_icmpne, ifeq, ifge, ifgt, ifle, iflt, ifne, ifnonnull,
+    ifnull, iinc, iinc_w, iload, iload_0, iload_1, iload_2, iload_3, iload_w, impdep1, impdep2,
+    imul, ineg, ior, ishl, ishr, istore, istore_0, istore_1, istore_2, istore_3, istore_w, isub,
+    iushr, ixor, l2d, l2f, l2i, ladd, land, lcmp, lconst_0, lconst_1, lload, lload_0, lload_1,
+    lload_2, lload_3, lload_w, lmul, lneg, lookupswitch, lor, lshl, lshr, lstore, lstore_0,
+    lstore_1, lstore_2, lstore_3, lstore_w, lsub, lushr, lxor, nop, pop, pop2,
     resolve_field_descriptor, sipush, swap, tableswitch, wide,
 };
 use crate::local_type::LocalType;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
+use crate::reference_liveness::ReferenceLiveness;
 use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::ir::{
     AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot, StackSlotData, StackSlotKind,
     UserFuncName,
 };
 use cranelift::codegen::isa::OwnedTargetIsa;
+use cranelift::codegen::settings::Flags;
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{Linkage, Module, default_libcall_names};
 use cranelift::prelude::*;
@@ -57,14 +61,31 @@ use ristretto_classfile::{
 use std::any::Any;
 use std::sync::Arc;
 
+#[cfg(debug_assertions)]
+const ENABLE_VERIFIER: &str = "true";
+#[cfg(not(debug_assertions))]
+const ENABLE_VERIFIER: &str = "false";
+
+/// Exact IEEE-754 single-precision remainder matching JVMS §6.5.frem.
+extern "C" fn jit_frem(a: f32, b: f32) -> f32 {
+    a % b
+}
+
+/// Exact IEEE-754 double-precision remainder matching JVMS §6.5.drem.
+extern "C" fn jit_drem(a: f64, b: f64) -> f64 {
+    a % b
+}
+
 /// Maximum recursive bytecode inlining depth for small hot callees.
 const MAX_INLINE_DEPTH: usize = 2;
 /// Maximum instruction count of an inlinable callee (covers constructors, accessors, and hot helpers).
 const MAX_INLINE_INSTRUCTIONS: usize = 260;
 
 /// Callback signature passed to [`InlineProvider::with_inline_callee`].
+///
+/// Arguments are `(class_file, method, declaring_class_ptr, method_ptr, lifetime_owner)`.
 pub type InlineCalleeCallback<'a> =
-    dyn FnMut(&ClassFile<'_>, &Method, usize, Option<Arc<dyn Any + Send + Sync>>) + 'a;
+    dyn FnMut(&ClassFile<'_>, &Method, usize, usize, Option<Arc<dyn Any + Send + Sync>>) + 'a;
 
 /// Compile-time resolved instance field metadata supplied by [`InlineProvider`].
 pub struct ResolvedInstanceField {
@@ -114,7 +135,7 @@ pub trait InlineProvider {
     /// If the call at `(caller_class_ptr, invoke_kind, cp_index)` can be legally inlined under JVMS
     /// semantics (e.g. same-class/initialized `invokestatic`, concrete `invokespecial`, or `final`/
     /// `private` `invokevirtual`, and not a VM intrinsic), invokes `f` with the callee's
-    /// `(class_file, method, declaring_class_ptr, lifetime_owner)` and returns `true`.
+    /// `(class_file, method, declaring_class_ptr, method_ptr, lifetime_owner)` and returns `true`.
     fn with_inline_callee(
         &self,
         caller_class_ptr: usize,
@@ -217,6 +238,8 @@ struct FastHelpers {
     exception_matches: FuncRef,
     take_exception: FuncRef,
     nano_time: FuncRef,
+    frem: FuncRef,
+    drem: FuncRef,
 }
 
 impl FastHelpers {
@@ -364,6 +387,10 @@ impl FastHelpers {
             take_exception: decl(symbols::TAKE_EXCEPTION, &[ptr], &[types::I64])?,
             // () -> i64
             nano_time: decl(symbols::NANO_TIME, &[], &[types::I64])?,
+            // (a: f32, b: f32) -> f32
+            frem: decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?,
+            // (a: f64, b: f64) -> f64
+            drem: decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?,
         })
     }
 }
@@ -386,7 +413,7 @@ fn classify_intrinsic(
     target: CallTarget,
     object_init_noop: bool,
 ) -> Option<KnownIntrinsic> {
-    let index = target.metadata().0;
+    let index = target.constant_pool_index();
     let (class_idx, nat_idx) = match pool.get(index)? {
         Constant::MethodRef {
             class_index,
@@ -434,10 +461,11 @@ fn classify_intrinsic(
 
 struct ShadowState {
     liveness: ReferenceLiveness,
-    frame_slot: Option<StackSlot>,
+    frame_slot: StackSlot,
     roots_slot: Option<StackSlot>,
     capacity: usize,
     inherited_roots: Vec<Value>,
+    inline_frame_id: u32,
 }
 
 impl ShadowState {
@@ -449,7 +477,25 @@ impl ShadowState {
         extra_refs: &[Value],
         bci: usize,
     ) -> Result<()> {
-        let (Some(frame_slot), Some(roots_slot)) = (self.frame_slot, self.roots_slot) else {
+        // Always record exact bytecode offset and inline-frame index so slow helpers,
+        // `Throwable.fillInStackTrace()`, and `StackWalker` observe exact Java frames.
+        let bci_val = builder.ins().iconst(types::I32, i64::from(bci as u32));
+        builder.ins().stack_store(
+            types::I64,
+            bci_val,
+            self.frame_slot,
+            FastShadowFrame::CURRENT_BCI_OFFSET,
+        );
+        let inline_val = builder
+            .ins()
+            .iconst(types::I32, i64::from(self.inline_frame_id));
+        builder.ins().stack_store(
+            types::I64,
+            inline_val,
+            self.frame_slot,
+            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+        );
+        let Some(roots_slot) = self.roots_slot else {
             return Ok(());
         };
         let mut idx = 0usize;
@@ -485,7 +531,7 @@ impl ShadowState {
         builder.ins().stack_store(
             types::I64,
             count_val,
-            frame_slot,
+            self.frame_slot,
             FastShadowFrame::COUNT_OFFSET,
         );
         Ok(())
@@ -509,7 +555,8 @@ struct PrecountState {
     call_count: usize,
     max_call_args: usize,
     next_scope_id: usize,
-    inline_plan: AHashMap<(usize, usize), usize>,
+    inline_plan: AHashMap<(usize, usize), (usize, u32)>,
+    inline_frames: Vec<InlineFrameEntry>,
     retained_owners: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -524,6 +571,7 @@ impl PrecountState {
             max_call_args: 0,
             next_scope_id: 1,
             inline_plan: AHashMap::default(),
+            inline_frames: Vec::new(),
             retained_owners: Vec::new(),
         }
     }
@@ -550,6 +598,7 @@ fn precount_method(
     inliner: &dyn InlineProvider,
     active_methods: &mut AHashSet<(usize, usize)>,
     scope_id: usize,
+    parent_inline_frame_id: u32,
     depth: usize,
     remaining_shadow_budget: usize,
     class_file: &ClassFile<'_>,
@@ -607,6 +656,7 @@ fn precount_method(
                         let mut attempt = |callee_cf: &ClassFile<'_>,
                                            callee_method: &Method,
                                            callee_class_ptr: usize,
+                                           callee_method_ptr: usize,
                                            owner: Option<Arc<dyn Any + Send + Sync>>| {
                             let callee_key = method_inline_key(callee_class_ptr, callee_method);
                             if active_methods.contains(&callee_key)
@@ -651,12 +701,21 @@ fn precount_method(
                             }
                             let child_scope_id = state.next_scope_id;
                             state.next_scope_id += 1;
+                            let saved_inline_frames = state.inline_frames.len();
+                            let child_inline_frame_id = (saved_inline_frames + 1) as u32;
+                            state.inline_frames.push(InlineFrameEntry {
+                                parent: parent_inline_frame_id,
+                                caller_bci: bci as u32,
+                                class_ptr: callee_class_ptr,
+                                method_ptr: callee_method_ptr,
+                            });
                             active_methods.insert(callee_key);
                             let res = precount_method(
                                 state,
                                 inliner,
                                 active_methods,
                                 child_scope_id,
+                                child_inline_frame_id,
                                 depth + 1,
                                 child_budget,
                                 callee_cf,
@@ -666,14 +725,22 @@ fn precount_method(
                             active_methods.remove(&callee_key);
                             match res {
                                 Ok(child_shadow) if child_shadow <= child_budget => {
-                                    state.inline_plan.insert((scope_id, bci), child_scope_id);
+                                    state.inline_plan.insert(
+                                        (scope_id, bci),
+                                        (child_scope_id, child_inline_frame_id),
+                                    );
                                     if let Some(o) = owner {
                                         state.retained_owners.push(o);
                                     }
                                     attempt_res = Ok(Some(child_shadow));
                                 }
-                                Ok(_) => {}
-                                Err(err) => attempt_res = Err(err),
+                                Ok(_) => {
+                                    state.inline_frames.truncate(saved_inline_frames);
+                                }
+                                Err(err) => {
+                                    state.inline_frames.truncate(saved_inline_frames);
+                                    attempt_res = Err(err);
+                                }
                             }
                         };
                         let _ = inliner.with_inline_callee(
@@ -747,10 +814,11 @@ struct EmitCtx<'a> {
     throw_policy: ThrowPolicy<'a>,
     ic_table: &'a FastIcTable,
     method_kind_flags: i32,
+    return_base_type: Option<BaseType>,
     scope_id: usize,
     cursors: &'a mut IcCursors,
     inliner: &'a dyn InlineProvider,
-    inline_plan: &'a AHashMap<(usize, usize), usize>,
+    inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
 }
 
 impl EmitCtx<'_> {
@@ -1197,61 +1265,54 @@ impl EmitCtx<'_> {
 }
 
 impl FastCompiler {
-    /// Creates a [`FastCompiler`] sharing the target ISA of `compiler`.
-    #[must_use]
-    pub fn from_compiler(compiler: &Compiler) -> Self {
-        Self {
-            target_isa: compiler.target_isa(),
+    /// Creates a new native [`FastCompiler`] for the host ISA.
+    ///
+    /// Enables inline stack probing (`enable_probestack = true`, `probestack_strategy = inline`)
+    /// so frames with large stack slots (e.g. shadow root buffers) probe Windows guard pages
+    /// safely without requiring an external `__chkstk` runtime symbol.
+    ///
+    /// # Errors
+    /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
+    pub fn new() -> Result<Self> {
+        let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
+        let mut flag_builder = settings::builder();
+        let settings = [
+            ("opt_level", "speed"),
+            ("enable_verifier", ENABLE_VERIFIER),
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
+        ];
+        for (name, value) in &settings {
+            if flag_builder.set(name, value).is_err() {
+                return Err(InternalError(
+                    ["unable to set jit compiler flag '", name, "'='", value, "'"].concat(),
+                ));
+            }
         }
+        let flags = Flags::new(flag_builder);
+        let target_isa = isa_builder.finish(flags)?;
+        if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
+            return Err(UnsupportedTargetISA(
+                "fast JIT compilation is only supported on x64, aarch64, and riscv64",
+            ));
+        }
+        Ok(Self { target_isa })
+    }
+
+    /// Returns the first reason `method` is ineligible for fast JIT compilation, or `None` if it
+    /// is eligible.
+    #[must_use]
+    pub fn rejection_in(
+        class_file: &ClassFile<'_>,
+        method: &Method,
+    ) -> Option<crate::CompilationRejection> {
+        crate::rejection_in(class_file, method)
     }
 
     /// Returns `true` if `method` is eligible for production flat-heap native compilation.
     #[must_use]
     pub fn can_compile(class_file: &ClassFile<'_>, method: &Method) -> bool {
-        if method.access_flags.intersects(
-            MethodAccessFlags::NATIVE
-                | MethodAccessFlags::ABSTRACT
-                | MethodAccessFlags::SYNCHRONIZED,
-        ) {
-            return false;
-        }
-        let Some(instructions) = method.attributes.iter().find_map(|attr| {
-            if let Attribute::Code { code, .. } = attr {
-                Some(code)
-            } else {
-                None
-            }
-        }) else {
-            return false;
-        };
-        if instructions.is_empty() {
-            return false;
-        }
-        let Ok(desc) = class_file
-            .constant_pool
-            .try_get_utf8(method.descriptor_index)
-        else {
-            return false;
-        };
-        let Ok((params, _)) = FieldType::parse_method_descriptor(desc) else {
-            return false;
-        };
-        let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
-        if params.len() + usize::from(!is_static) > crate::CALL_ARGUMENT_CAPACITY {
-            return false;
-        }
-        instructions.iter().all(|ins| {
-            !matches!(
-                ins,
-                Instruction::Invokedynamic(_)
-                    | Instruction::Jsr(_)
-                    | Instruction::Jsr_w(_)
-                    | Instruction::Ret(_)
-                    | Instruction::Ret_w(_)
-                    | Instruction::Monitorenter
-                    | Instruction::Monitorexit
-            )
-        })
+        Self::rejection_in(class_file, method).is_none()
     }
 
     /// Returns `true` if `method` contains at least one backward branch (loop).
@@ -1276,6 +1337,7 @@ impl FastCompiler {
         class_file: &ClassFile<'_>,
         method: &Method,
         declaring_class_ptr: usize,
+        method_ptr: usize,
         heap: FlatHeapAbi,
         helper_symbols: &[(&str, *const u8)],
     ) -> Result<FastFunction> {
@@ -1283,6 +1345,7 @@ impl FastCompiler {
             class_file,
             method,
             declaring_class_ptr,
+            method_ptr,
             heap,
             helper_symbols,
             &NoInline,
@@ -1299,6 +1362,7 @@ impl FastCompiler {
         class_file: &ClassFile<'_>,
         method: &Method,
         declaring_class_ptr: usize,
+        method_ptr: usize,
         heap: FlatHeapAbi,
         helper_symbols: &[(&str, *const u8)],
         inliner: &dyn InlineProvider,
@@ -1342,6 +1406,10 @@ impl FastCompiler {
         let return_kind = ret_type
             .as_ref()
             .map_or(FastValueKind::Void, field_type_to_value_kind);
+        let return_base_type = match ret_type {
+            Some(FieldType::Base(bt)) => Some(bt),
+            _ => None,
+        };
 
         // Pass 1: recursively plan eligible inline sites and pre-count pinned IC slots + shadow budget.
         let mut precount = PrecountState::new();
@@ -1351,6 +1419,7 @@ impl FastCompiler {
             &mut precount,
             inliner,
             &mut active_methods,
+            0,
             0,
             0,
             crate::FRAME_ROOT_CAPACITY,
@@ -1370,6 +1439,7 @@ impl FastCompiler {
             precount.static_count,
             precount.type_check_count,
             precount.call_count,
+            precount.inline_frames,
         ));
         for owner in precount.retained_owners {
             ic_table.retain_owner(owner);
@@ -1379,6 +1449,8 @@ impl FastCompiler {
 
         let mut jit_builder =
             JITBuilder::with_isa(Arc::clone(&self.target_isa), default_libcall_names());
+        jit_builder.symbol(symbols::FREM, jit_frem as *const u8);
+        jit_builder.symbol(symbols::DREM, jit_drem as *const u8);
         for &(name, ptr) in helper_symbols {
             jit_builder.symbol(name, ptr);
         }
@@ -1494,30 +1566,30 @@ impl FastCompiler {
             }
         }
 
-        // Compute backward reference liveness and allocate ShadowFrame on native stack if needed.
+        // Compute backward reference liveness and allocate ShadowFrame on native stack.
+        // `frame_slot` is always linked so direct JIT calls and inlined callees carry exact
+        // class/method/bci metadata; `roots_slot` is only allocated when `shadow_capacity > 0`.
         let ref_local_indices = locals.reference_indices();
         let liveness = ReferenceLiveness::new(instructions, exception_table, ref_local_indices)?;
-        let (frame_slot, roots_slot) = if shadow_capacity > 0 {
-            let sf = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                FastShadowFrame::SIZE,
-                3,
-            ));
-            let rs = builder.create_sized_stack_slot(StackSlotData::new(
+        let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            FastShadowFrame::SIZE,
+            3,
+        ));
+        let roots_slot = (shadow_capacity > 0).then(|| {
+            builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 (shadow_capacity * 8) as u32,
                 3,
-            ));
-            (Some(sf), Some(rs))
-        } else {
-            (None, None)
-        };
+            ))
+        });
         let shadow = ShadowState {
             liveness,
             frame_slot,
             roots_slot,
             capacity: shadow_capacity,
             inherited_roots: Vec::new(),
+            inline_frame_id: 0,
         };
 
         let call_args_slot = (max_call_args > 0).then(|| {
@@ -1530,6 +1602,7 @@ impl FastCompiler {
 
         // Load loop-invariant context fields once in prologue!
         let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
+        let method_ptr_val = builder.ins().iconst(ptr_type, method_ptr as i64);
         let ic_table_ptr = builder
             .ins()
             .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
@@ -1604,8 +1677,9 @@ impl FastCompiler {
             FastJitContext::CALL_DEPTH_OFFSET,
         );
 
-        // Link ShadowFrame onto thread's chain (2 stores on entry, 1 store on epilogue).
-        let prev_shadow = if let (Some(sf), Some(rs)) = (shadow.frame_slot, shadow.roots_slot) {
+        // Link ShadowFrame onto thread's chain (always linked for exact call-frame metadata).
+        let prev_shadow = {
+            let sf = shadow.frame_slot;
             let prev = builder.ins().load(
                 ptr_type,
                 MemFlagsData::trusted(),
@@ -1613,7 +1687,12 @@ impl FastCompiler {
                 FastJitContext::SHADOW_FRAME_TOP_OFFSET,
             );
             let zero_cnt = builder.ins().iconst(types::I64, 0);
-            let slots_addr = builder.ins().stack_addr(ptr_type, rs, 0);
+            let zero_u32 = builder.ins().iconst(types::I32, 0);
+            let slots_addr = if let Some(rs) = shadow.roots_slot {
+                builder.ins().stack_addr(ptr_type, rs, 0)
+            } else {
+                builder.ins().iconst(ptr_type, 0)
+            };
             let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
             builder
                 .ins()
@@ -1624,15 +1703,37 @@ impl FastCompiler {
             builder
                 .ins()
                 .stack_store(ptr_type, slots_addr, sf, FastShadowFrame::SLOTS_OFFSET);
+            builder
+                .ins()
+                .stack_store(ptr_type, class_ptr, sf, FastShadowFrame::CLASS_PTR_OFFSET);
+            builder.ins().stack_store(
+                ptr_type,
+                method_ptr_val,
+                sf,
+                FastShadowFrame::METHOD_PTR_OFFSET,
+            );
+            builder.ins().stack_store(
+                ptr_type,
+                ic_table_ptr,
+                sf,
+                FastShadowFrame::IC_TABLE_PTR_OFFSET,
+            );
+            builder
+                .ins()
+                .stack_store(ptr_type, zero_u32, sf, FastShadowFrame::CURRENT_BCI_OFFSET);
+            builder.ins().stack_store(
+                ptr_type,
+                zero_u32,
+                sf,
+                FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+            );
             builder.ins().store(
                 MemFlagsData::trusted(),
                 sf_addr,
                 ctx_ptr,
                 FastJitContext::SHADOW_FRAME_TOP_OFFSET,
             );
-            Some(prev)
-        } else {
-            None
+            prev
         };
 
         let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
@@ -1675,6 +1776,7 @@ impl FastCompiler {
                 throw_policy: ThrowPolicy::Local,
                 ic_table: &ic_table,
                 method_kind_flags,
+                return_base_type,
                 scope_id: 0,
                 cursors: &mut cursors,
                 inliner,
@@ -1695,6 +1797,35 @@ impl FastCompiler {
         for disp in pending_dispatches {
             builder.switch_to_block(disp.dispatch_block);
             builder.set_cold_block(disp.dispatch_block);
+            // Host errors (`Error::Exit`, runtime shutdown, etc.) store `HOST_ERROR_SENTINEL`
+            // rather than a Java Throwable pointer and must unwind past all Java handlers,
+            // including `finally` (`catch_type == 0`).
+            let pending = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::PENDING_EXCEPTION_OFFSET,
+            );
+            let is_host_error = builder.ins().icmp_imm_u(
+                IntCC::Equal,
+                pending,
+                i64::try_from(FastJitContext::HOST_ERROR_SENTINEL).unwrap_or(1),
+            );
+            let host_unwind_block = builder.create_block();
+            let java_dispatch_block = builder.create_block();
+            builder.ins().brif(
+                is_host_error,
+                host_unwind_block,
+                &[],
+                java_dispatch_block,
+                &[],
+            );
+
+            builder.switch_to_block(host_unwind_block);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
+
+            builder.switch_to_block(java_dispatch_block);
             let pc_u16 = u16::try_from(disp.bci).unwrap_or(u16::MAX);
             let mut matched_catch_all = false;
             for entry in exception_table {
@@ -1743,14 +1874,12 @@ impl FastCompiler {
         // Emit shared epilogue block.
         builder.switch_to_block(epilogue_block);
         let ret_val = builder.block_params(epilogue_block)[0];
-        if let Some(prev) = prev_shadow {
-            builder.ins().store(
-                MemFlagsData::trusted(),
-                prev,
-                ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
-            );
-        }
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            prev_shadow,
+            ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
         let cur_depth = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -1776,12 +1905,16 @@ impl FastCompiler {
         }
 
         jit_module.define_function(func_id, &mut module_ctx)?;
+        let code_bytes = module_ctx
+            .compiled_code()
+            .map_or(0, |code| code.code_buffer().len());
         jit_module.clear_context(&mut module_ctx);
         jit_module.finalize_definitions()?;
         let code = jit_module.get_finalized_function(func_id);
 
         Ok(FastFunction::new(
             code,
+            code_bytes,
             arg_kinds,
             return_kind,
             ic_table,
@@ -2148,8 +2281,20 @@ fn emit_instruction(
         Instruction::Lrem => emit_long_div_rem(emit, builder, locals, stack, bci, true)?,
         Instruction::Fdiv => fdiv(builder, stack)?,
         Instruction::Ddiv => ddiv(builder, stack)?,
-        Instruction::Frem => frem(builder, stack)?,
-        Instruction::Drem => drem(builder, stack)?,
+        Instruction::Frem => {
+            let rhs = stack.pop_float(builder)?;
+            let lhs = stack.pop_float(builder)?;
+            let call = builder.ins().call(emit.helpers.frem, &[lhs, rhs]);
+            let res = builder.inst_results(call)[0];
+            stack.push_float(builder, res)?;
+        }
+        Instruction::Drem => {
+            let rhs = stack.pop_double(builder)?;
+            let lhs = stack.pop_double(builder)?;
+            let call = builder.ins().call(emit.helpers.drem, &[lhs, rhs]);
+            let res = builder.inst_results(call)[0];
+            stack.push_double(builder, res)?;
+        }
         Instruction::Ineg => ineg(builder, stack)?,
         Instruction::Lneg => lneg(builder, stack)?,
         Instruction::Fneg => fneg(builder, stack)?,
@@ -2214,7 +2359,24 @@ fn emit_instruction(
 
         Instruction::Ireturn => {
             let v = stack.pop_int(builder)?;
-            let raw = builder.ins().sextend(types::I64, v);
+            // JVMS §6.5.ireturn: narrow sub-int return values according to method descriptor.
+            let narrowed = match emit.return_base_type {
+                Some(BaseType::Boolean) => builder.ins().band_imm_s(v, 1),
+                Some(BaseType::Byte) => {
+                    let b = builder.ins().ireduce(types::I8, v);
+                    builder.ins().sextend(types::I32, b)
+                }
+                Some(BaseType::Char) => {
+                    let c = builder.ins().ireduce(types::I16, v);
+                    builder.ins().uextend(types::I32, c)
+                }
+                Some(BaseType::Short) => {
+                    let s = builder.ins().ireduce(types::I16, v);
+                    builder.ins().sextend(types::I32, s)
+                }
+                _ => v,
+            };
+            let raw = builder.ins().sextend(types::I64, narrowed);
             emit.return_emitted = true;
             builder
                 .ins()
@@ -2890,14 +3052,14 @@ fn emit_multianewarray(
         popped.push(stack.pop_int(builder)?);
     }
     popped.reverse();
+    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
     for (i, d) in popped.iter().enumerate() {
         builder
             .ins()
-            .stack_store(types::I32, *d, slot, (i * 4) as i32);
+            .stack_store(ptr_type, *d, slot, (i * 4) as i32);
     }
     let refs = stack_live_refs(stack);
     emit.shadow.spill(builder, locals, &refs, &[], bci)?;
-    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
     let dims_ptr = builder.ins().stack_addr(ptr_type, slot, 0);
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
@@ -3925,7 +4087,9 @@ fn emit_invoke(
     let (cp_idx, has_recv, kind_code) = call_target_info(target);
     let (param_types, ret_type) = call_signature(emit.constant_pool, target)?;
 
-    if let Some(&child_scope_id) = emit.inline_plan.get(&(emit.scope_id, bci)) {
+    if let Some(&(child_scope_id, child_inline_frame_id)) =
+        emit.inline_plan.get(&(emit.scope_id, bci))
+    {
         let mut typed_args: Vec<(StackType, Value)> =
             Vec::with_capacity(param_types.len() + usize::from(has_recv));
         for ft in param_types.iter().rev() {
@@ -3983,6 +4147,7 @@ fn emit_invoke(
                 |callee_cf: &ClassFile<'_>,
                  callee_method: &Method,
                  callee_class_ptr: usize,
+                 _callee_method_ptr: usize,
                  _owner: Option<Arc<dyn Any + Send + Sync>>| {
                     let child_policy = match &mut emit.throw_policy {
                         ThrowPolicy::LazyDispatch(parent_slot) => {
@@ -4014,6 +4179,7 @@ fn emit_invoke(
                         child_policy,
                         emit.ic_table,
                         child_scope_id,
+                        child_inline_frame_id,
                         emit.cursors,
                         inliner,
                         inline_plan,
@@ -4252,9 +4418,10 @@ fn emit_inlined_callee<'a>(
     throw_policy: ThrowPolicy<'a>,
     ic_table: &'a FastIcTable,
     child_scope_id: usize,
+    child_inline_frame_id: u32,
     cursors: &'a mut IcCursors,
     inliner: &'a dyn InlineProvider,
-    inline_plan: &'a AHashMap<(usize, usize), usize>,
+    inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
     builder: &mut FunctionBuilder<'_>,
     callee_cf: &'a ClassFile<'a>,
     callee_method: &Method,
@@ -4323,6 +4490,7 @@ fn emit_inlined_callee<'a>(
         roots_slot: parent_shadow.roots_slot,
         capacity: parent_shadow.capacity,
         inherited_roots: caller_live_roots,
+        inline_frame_id: child_inline_frame_id,
     };
 
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
@@ -4330,6 +4498,12 @@ fn emit_inlined_callee<'a>(
     let callee_method_name = callee_pool
         .try_get_utf8(callee_method.name_index)?
         .to_str_lossy();
+    let callee_descriptor = callee_pool.try_get_utf8(callee_method.descriptor_index)?;
+    let (_, callee_ret_type) = FieldType::parse_method_descriptor(callee_descriptor)?;
+    let callee_return_base_type = match callee_ret_type {
+        Some(FieldType::Base(bt)) => Some(bt),
+        _ => None,
+    };
     let callee_method_kind_flags: i32 = match callee_method_name.as_ref() {
         "<init>" => 1 << 30,
         "<clinit>" => 1 << 29,
@@ -4367,6 +4541,7 @@ fn emit_inlined_callee<'a>(
         throw_policy,
         ic_table,
         method_kind_flags: callee_method_kind_flags,
+        return_base_type: callee_return_base_type,
         scope_id: child_scope_id,
         cursors,
         inliner,
