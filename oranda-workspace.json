@@ -17,6 +17,10 @@
       {
         "slug": "ristretto_javap",
         "path": "./ristretto_javap"
+      },
+      {
+        "slug": "ristretto_jmod",
+        "path": "./ristretto_jmod"
       }
     ]
   }

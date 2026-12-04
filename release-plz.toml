@@ -17,6 +17,7 @@ changelog_include = [
     "ristretto_javac",
     "ristretto_javap",
     "ristretto_jit",
+    "ristretto_jmod",
     "ristretto_macros",
     "ristretto_pom",
     "ristretto_resolver",
