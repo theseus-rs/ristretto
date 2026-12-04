@@ -5,7 +5,7 @@
 
 mod logging;
 
-use ristretto_vm::{Compiler, CompilerError, ConfigurationBuilder};
+use ristretto_javac::{Compiler, Error};
 use std::env;
 use std::process::ExitCode;
 
@@ -38,27 +38,19 @@ async fn common_main() -> ExitCode {
         return ExitCode::from(3);
     }
 
-    let mut configuration = ConfigurationBuilder::new();
+    let mut builder = Compiler::builder();
     // Javac's complex diagnostic paths currently expose JIT state corruption on Windows. Keep
     // the CLI on the interpreter there until the Cranelift ABI boundary is reliable.
     if cfg!(target_os = "windows") {
-        configuration = configuration.interpreted(true);
+        builder = builder.interpreted(true);
     }
     if let Ok(java_version) = env::var("JAVA_VERSION") {
-        configuration = configuration.java_version(java_version);
+        builder = builder.java_version(java_version);
     }
     if let Some(class_path) = env::var_os("CLASSPATH") {
-        configuration =
-            configuration.add_system_property("env.class.path", class_path.to_string_lossy());
+        builder = builder.add_system_property("env.class.path", class_path.to_string_lossy());
     }
-    let configuration = match configuration.build() {
-        Ok(configuration) => configuration,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::from(3);
-        }
-    };
-    let compiler = match Compiler::new(configuration).await {
+    let compiler = match builder.build().await {
         Ok(compiler) => compiler,
         Err(error) => return compiler_error_exit_code(&error),
     };
@@ -69,11 +61,8 @@ async fn common_main() -> ExitCode {
     }
 }
 
-fn compiler_error_exit_code(error: &CompilerError) -> ExitCode {
-    if matches!(
-        error,
-        CompilerError::Vm(_) | CompilerError::UnknownExitCode(_)
-    ) {
+fn compiler_error_exit_code(error: &Error) -> ExitCode {
+    if matches!(error, Error::Vm(_) | Error::UnknownExitCode(_)) {
         eprintln!("{error}");
     }
     u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(3), ExitCode::from)

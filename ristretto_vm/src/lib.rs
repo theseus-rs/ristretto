@@ -13,7 +13,6 @@
 //! - Bytecode interpretation with no dependencies on existing JVM implementations
 //! - Pure Rust implementation for memory safety and performance
 //! - Support for Java class loading and execution
-//! - File-oriented and memory-only Java source compilation
 //! - Configurable VM parameters
 //! - Basic JIT compilation capabilities
 //! - Type safe concurrent, mark-sweep garbage collector
@@ -62,7 +61,6 @@
 )]
 
 mod call_site_cache;
-mod compiler;
 mod configuration;
 #[cfg(all(
     feature = "experimental-execution-measurement",
@@ -117,7 +115,6 @@ pub(crate) mod test;
 mod thread;
 mod vm;
 
-pub use compiler::{CompiledClasses, Compiler, CompilerError, JavaSource};
 pub use configuration::{
     Configuration, ConfigurationBuilder, MainModule, ModuleExport, ModuleOpens, ModulePatch,
     ModuleRead, VerifyMode,

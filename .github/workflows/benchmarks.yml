@@ -29,7 +29,7 @@ jobs:
           - shard: core
             args: "-p ristretto_classfile -p ristretto_classloader"
           - shard: vm
-            args: "-p ristretto_vm"
+            args: "-p ristretto_vm -p ristretto_javac"
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7

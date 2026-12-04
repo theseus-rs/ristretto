@@ -4,13 +4,11 @@
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_javac::{CompiledClasses, Compiler, Error as CompilerError, JavaSource};
 use ristretto_javap::{
     ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
 };
-use ristretto_vm::{
-    ClassPath, ClassPathEntry, CompiledClasses, Compiler, CompilerError, ConfigurationBuilder,
-    JavaSource, Memory, VM,
-};
+use ristretto_vm::{ClassPath, ClassPathEntry, ConfigurationBuilder, Memory, VM};
 use serde::Deserialize;
 use serde_json::json;
 use std::cell::RefCell;
@@ -188,7 +186,7 @@ fn disassemble_classes(classes: &CompiledClasses) -> Vec<serde_json::Value> {
     let options = JavapOptions::verbose().with_visibility(Visibility::Private);
     let mut entries = Vec::with_capacity(classes.len());
     let mut total_bytes = 0usize;
-    for (name, bytes) in classes.iter() {
+    for (name, bytes) in classes {
         let source = format!("{}.class", name.replace('.', "/"));
         let metadata = ClassMetadata::from_bytes(bytes).with_source(source);
         let mut disassembly = match format_bytes_with_metadata(bytes, Some(&metadata), &options) {

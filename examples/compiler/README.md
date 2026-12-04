@@ -1,7 +1,7 @@
 # Java Compiler Example
 
 Demonstrates compiling a `.java` source file on disk and running the resulting `.class` file inside
-an embedded JVM using [`ristretto_vm`](../../ristretto_vm).
+an embedded JVM using [`ristretto_javac`](../../ristretto_javac) and [`ristretto_vm`](../../ristretto_vm).
 
 ## What It Demonstrates
 

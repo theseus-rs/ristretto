@@ -39,6 +39,7 @@ use tokio::sync::Mutex;
 #[expect(clippy::struct_excessive_bools)]
 pub struct ConfigurationBuilder {
     class_path: Option<ClassPath>,
+    bootstrap_class_path: Option<ClassPath>,
     main_class: Option<String>,
     jar: Option<PathBuf>,
     java_home: Option<PathBuf>,
@@ -88,6 +89,7 @@ impl ConfigurationBuilder {
     pub fn new() -> Self {
         Self {
             class_path: None,
+            bootstrap_class_path: None,
             main_class: None,
             jar: None,
             java_home: None,
@@ -119,6 +121,13 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn class_path(mut self, class_path: ClassPath) -> Self {
         self.class_path = Some(class_path);
+        self
+    }
+
+    /// Set the bootstrap class path entries prepended before the runtime's standard libraries
+    #[must_use]
+    pub fn bootstrap_class_path(mut self, bootstrap_class_path: ClassPath) -> Self {
+        self.bootstrap_class_path = Some(bootstrap_class_path);
         self
     }
 
@@ -398,7 +407,9 @@ impl ConfigurationBuilder {
 
         Ok(Configuration {
             class_path,
-            bootstrap_class_path: ClassPath::new(Vec::new()),
+            bootstrap_class_path: self
+                .bootstrap_class_path
+                .unwrap_or_else(|| ClassPath::new(Vec::new())),
             main_class: self.main_class,
             jar: self.jar,
             java_home,
@@ -445,6 +456,7 @@ impl Debug for ConfigurationBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigurationBuilder")
             .field("class_path", &self.class_path)
+            .field("bootstrap_class_path", &self.bootstrap_class_path)
             .field("main_class", &self.main_class)
             .field("jar", &self.jar)
             .field("java_home", &self.java_home)
@@ -835,6 +847,23 @@ mod tests {
         let debug_str = format!("{builder:?}");
         assert!(debug_str.contains("ConfigurationBuilder"));
         assert!(debug_str.contains("com.example.Main"));
+    }
+
+    #[test]
+    fn test_bootstrap_class_path() {
+        let mut config = ConfigurationBuilder::new()
+            .bootstrap_class_path(ClassPath::from(&["boot.jar"]))
+            .build()
+            .unwrap();
+        assert_eq!(
+            &ClassPath::from(&["boot.jar"]),
+            config.bootstrap_class_path()
+        );
+        config.prepend_bootstrap_class_path("tools.jar");
+        assert_eq!(
+            &ClassPath::from(&["tools.jar", "boot.jar"]),
+            config.bootstrap_class_path()
+        );
     }
 
     #[test]

@@ -24,7 +24,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "javap"
 path = "src/main.rs"
-required-features = ["cli"]
 
 [lints]
 workspace = true
@@ -32,16 +31,12 @@ workspace = true
 [dependencies]
 jiff = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
-ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", optional = true }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0" }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-zip = { workspace = true, features = ["deflate"], optional = true }
+zip = { workspace = true, features = ["deflate"] }
 
 [dev-dependencies]
 indexmap = { workspace = true }
 indoc = { workspace = true }
 tempfile = { workspace = true }
-
-[features]
-default = ["cli"]
-cli = ["dep:ristretto_jimage", "dep:zip"]

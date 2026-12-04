@@ -2,7 +2,7 @@
 //!
 //! This example starts an embedded PostgreSQL 19.0.0 database with `postgresql_embedded`,
 //! resolves Spring Boot dependencies directly from `pom.xml` with `ristretto_resolver`,
-//! compiles both the server and client Java sources with `ristretto_vm::Compiler`, runs
+//! compiles both the server and client Java sources with `ristretto_javac::Compiler`, runs
 //! Spring Boot and a Java `HttpClient` concurrently in two isolated `ristretto_vm::VM`
 //! instances inside the same Tokio process, streams `[server]` and `[client]` output to
 //! stdout/stderr, and shuts down cleanly.
@@ -30,12 +30,13 @@ use options::{Options, ParseOutcome};
 #[cfg(not(target_family = "wasm"))]
 use postgresql_embedded::{PostgreSQL, SettingsBuilder, VersionReq};
 #[cfg(not(target_family = "wasm"))]
+use ristretto_javac::Compiler;
+#[cfg(not(target_family = "wasm"))]
 use ristretto_resolver::{
     Error as ResolverError, FileCache, FileDestination, RemoteRepository, ResolutionRequest,
     Resolver,
 };
-#[cfg(not(target_family = "wasm"))]
-use ristretto_vm::{ClassPath, Compiler, ConfigurationBuilder, VM};
+use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 #[cfg(not(target_family = "wasm"))]
 use std::env;
 #[cfg(not(target_family = "wasm"))]
@@ -239,11 +240,10 @@ async fn compile_java_sources(
     client_classes_dir: &Path,
     interpreted: bool,
 ) -> ShowcaseResult {
-    println!("[setup] Compiling Spring Boot server and Java client with ristretto_vm::Compiler...");
-    let compiler_config = ConfigurationBuilder::new()
-        .interpreted(interpreted)
-        .build()?;
-    let compiler = Compiler::new(compiler_config).await?;
+    println!(
+        "[setup] Compiling Spring Boot server and Java client with ristretto_javac::Compiler..."
+    );
+    let compiler = Compiler::builder().interpreted(interpreted).build().await?;
 
     let java_root = example_dir
         .join("src")

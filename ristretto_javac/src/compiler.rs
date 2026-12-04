@@ -1,11 +1,13 @@
-use super::bridge::{
+use crate::bridge::{
     BRIDGE_CLASS, BRIDGE_COMPILE_METHOD, parse_bridge_result, register_bridge_classes,
     validate_memory_arguments,
 };
-use super::runtime::java8_tools_jar;
-use super::{CompiledClasses, CompilerError, JavaSource};
-use crate::{Configuration, ConfigurationBuilder, Error, VM};
-use ristretto_types::JavaObject;
+use crate::runtime::java8_tools_jar;
+use crate::{
+    CompiledClasses, CompilerBuilder, Configuration, ConfigurationBuilder, Error, JavaSource,
+    Result, VM,
+};
+use ristretto_vm::Error as VmError;
 use std::ffi::OsStr;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use tokio::sync::Mutex;
 const JAVAC_MAIN_CLASS: &str = "com.sun.tools.javac.Main";
 const JAVAC_COMPILE_METHOD: &str = "compile([Ljava/lang/String;)I";
 
-/// An embedded Java compiler.
+/// An embedded Java compiler backed by [`VM`].
 ///
 /// Call [`Self::shutdown`] when finished to stop Java daemon threads and release the VM
 /// before the surrounding Tokio runtime exits.
@@ -24,12 +26,18 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    /// Create a compiler with the supplied VM configuration.
+    /// Return a fluent [`CompilerBuilder`] for configuring and initializing a [`Compiler`].
+    #[must_use]
+    pub fn builder() -> CompilerBuilder {
+        CompilerBuilder::new()
+    }
+
+    /// Create a compiler with the supplied VM [`Configuration`].
     ///
     /// # Errors
     ///
-    /// if the compiler VM or its embedded bridge classes cannot be initialized
-    pub async fn new(mut configuration: Configuration) -> Result<Self, CompilerError> {
+    /// Returns an error if the compiler VM or its embedded bridge classes cannot be initialized.
+    pub async fn new(mut configuration: Configuration) -> Result<Self> {
         if let Some(tools_jar) = java8_tools_jar(&configuration).await? {
             configuration.prepend_bootstrap_class_path(tools_jar);
         }
@@ -45,10 +53,16 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// if the default configuration or compiler VM cannot be initialized
-    pub async fn default() -> Result<Self, CompilerError> {
+    /// Returns an error if the default configuration or compiler VM cannot be initialized.
+    pub async fn default() -> Result<Self> {
         let configuration = ConfigurationBuilder::new().build()?;
         Self::new(configuration).await
+    }
+
+    /// Return a reference to the underlying [`VM`] hosting `javac`.
+    #[must_use]
+    pub fn vm(&self) -> &Arc<VM> {
+        &self.vm
     }
 
     /// Shut down the compiler and release its VM.
@@ -58,8 +72,8 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// if waiting for the VM's threads fails
-    pub async fn shutdown(self) -> Result<(), CompilerError> {
+    /// Returns an error if waiting for the VM's threads fails.
+    pub async fn shutdown(self) -> Result<()> {
         self.vm.wait_for_non_daemon_threads().await?;
         Ok(())
     }
@@ -70,14 +84,13 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// returns a typed [`CompilerError`] for every nonzero `javac` status or VM failure
-    pub async fn compile<S>(&self, arguments: &[S]) -> Result<(), CompilerError>
+    /// Returns a typed [`Error`] for every nonzero `javac` status or VM failure.
+    pub async fn compile<S>(&self, arguments: &[S]) -> Result<()>
     where
         S: AsRef<OsStr> + Debug,
     {
         let _guard = self.compile_lock.lock().await;
-        let thread = self.vm.primordial_thread().await?;
-        let arguments = arguments.to_object(&*thread).await?;
+        let arguments = self.vm.to_object(arguments).await?;
         let result = self
             .vm
             .try_invoke(
@@ -86,20 +99,16 @@ impl Compiler {
                 std::slice::from_ref(&arguments),
             )
             .await?;
-        let exit_code = result.as_i32().map_err(Error::from)?;
-        CompilerError::from_exit_code(exit_code)
+        let exit_code = result.as_i32().map_err(VmError::from)?;
+        Error::from_exit_code(exit_code)
     }
 
     /// Compile one Java source from memory with default compiler options.
     ///
     /// # Errors
     ///
-    /// if the source does not compile or the compiler cannot be invoked
-    pub async fn compile_source<N, S>(
-        &self,
-        class_name: N,
-        source: S,
-    ) -> Result<CompiledClasses, CompilerError>
+    /// Returns an error if the source does not compile or the compiler cannot be invoked.
+    pub async fn compile_source<N, S>(&self, class_name: N, source: S) -> Result<CompiledClasses>
     where
         N: AsRef<str>,
         S: AsRef<str>,
@@ -115,14 +124,14 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// if the arguments are invalid, the source does not compile, or the compiler cannot be
-    /// invoked
+    /// Returns an error if the arguments are invalid, the source does not compile, or the
+    /// compiler cannot be invoked.
     pub async fn compile_source_with_options<N, S, O>(
         &self,
         class_name: N,
         source: S,
         options: &[O],
-    ) -> Result<CompiledClasses, CompilerError>
+    ) -> Result<CompiledClasses>
     where
         N: AsRef<str>,
         S: AsRef<str>,
@@ -140,12 +149,13 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// if the arguments are invalid, a source does not compile, or the compiler cannot be invoked
+    /// Returns an error if the arguments are invalid, a source does not compile, or the compiler
+    /// cannot be invoked.
     pub async fn compile_sources<O>(
         &self,
         sources: &[JavaSource],
         options: &[O],
-    ) -> Result<CompiledClasses, CompilerError>
+    ) -> Result<CompiledClasses>
     where
         O: AsRef<OsStr> + Debug,
     {
@@ -160,10 +170,9 @@ impl Compiler {
             .iter()
             .map(|source| source.source.as_str())
             .collect::<Vec<_>>();
-        let thread = self.vm.primordial_thread().await?;
-        let class_names = class_names.as_slice().to_object(&*thread).await?;
-        let source_text = source_text.as_slice().to_object(&*thread).await?;
-        let options = options.to_object(&*thread).await?;
+        let class_names = self.vm.to_object(class_names.as_slice()).await?;
+        let source_text = self.vm.to_object(source_text.as_slice()).await?;
+        let options = self.vm.to_object(options).await?;
         let result = self
             .vm
             .try_invoke(
@@ -191,16 +200,13 @@ mod tests {
         clippy::panic_in_result_fn,
         reason = "test asserts compiler VM cleanup"
     )]
-    async fn test_shutdown_releases_compiler_vm() -> Result<(), CompilerError> {
+    async fn test_shutdown_releases_compiler_vm() -> Result<()> {
         for interpreted in [true, false] {
-            let configuration = ConfigurationBuilder::new()
-                .interpreted(interpreted)
-                .build()?;
-            let compiler = Compiler::new(configuration).await?;
+            let compiler = Compiler::builder().interpreted(interpreted).build().await?;
             compiler
                 .compile_source("Shutdown", "public class Shutdown {}")
                 .await?;
-            let vm = Arc::downgrade(&compiler.vm);
+            let vm = Arc::downgrade(compiler.vm());
             compiler.shutdown().await?;
             assert!(vm.upgrade().is_none(), "compiler VM survived shutdown");
         }

@@ -1,8 +1,6 @@
 //! Integration tests for the `ristretto_javap` `OpenJDK`-compatible CLI and differential parity
 //! checks against `OpenJDK` `javap` when installed locally.
 
-#![cfg(feature = "cli")]
-
 use ristretto_classfile::attributes::{Attribute, ModuleAccessFlags, ModuleAttribute};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, Constant, ConstantPool, JAVA_25};
 use ristretto_javap::cli::{EXIT_CMDERR, EXIT_ERROR, EXIT_OK, EXIT_SYSERR, run};

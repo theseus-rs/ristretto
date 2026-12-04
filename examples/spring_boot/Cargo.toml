@@ -12,6 +12,7 @@ workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 dirs = { workspace = true }
 postgresql_embedded = { workspace = true, features = ["theseus", "tls-rustls-ring", "tokio"] }
+ristretto_javac = { path = "../../ristretto_javac", version = "0.35.0" }
 ristretto_resolver = { path = "../../ristretto_resolver", version = "0.35.0" }
 ristretto_vm = { path = "../../ristretto_vm", version = "0.35.0" }
 tempfile = { workspace = true }
