@@ -87,6 +87,15 @@ public class Test {
                 postExitDrainOk = (drainCode == 0) && "DRAINED_AFTER_EXIT".equals(drainOut.toString());
             }
             System.out.println("post_exit_drain_ok=" + postExitDrainOk);
+
+            // 5. Reading from a child pipe before the child writes blocks cleanly (no EAGAIN).
+            boolean delayedPipeOk = true;
+            if (!isWindows) {
+                ProcessBuilder pbDelay = new ProcessBuilder("/bin/sh", "-c", "sleep 0.1; echo DELAYED_PIPE_OK");
+                String delayOut = runProcess(pbDelay).trim();
+                delayedPipeOk = "DELAYED_PIPE_OK".equals(delayOut);
+            }
+            System.out.println("delayed_pipe_ok=" + delayedPipeOk);
         } finally {
             Files.deleteIfExists(marker);
             Files.deleteIfExists(tmpDir);

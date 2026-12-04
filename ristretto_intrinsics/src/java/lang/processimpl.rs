@@ -71,8 +71,10 @@ pub async fn fork_and_exec<T: Thread + 'static>(
         // Extract arguments from the arg block (arg_count null-terminated entries, preserving empty args)
         let args = extract_arg_block(arg_block_ref.as_ref(), arg_count);
 
-        // Build the command using tokio's async Command
-        let mut command = tokio::process::Command::new(&program);
+        // Build the command with std::process::Command so child pipes remain blocking;
+        // tokio::process::Command marks pipes O_NONBLOCK, which causes tokio::fs::File
+        // blocking reads to fail with EAGAIN when the child has not written yet.
+        let mut command = std::process::Command::new(&program);
 
         // Skip the first argument only when caller did not provide arg_count and argv[0] was duplicated.
         if arg_count < 0 && args.first().is_some_and(|arg| *arg == program) {
@@ -116,7 +118,7 @@ pub async fn fork_and_exec<T: Thread + 'static>(
             .spawn()
             .map_err(|e| ristretto_types::JavaError::IoException(e.to_string()))?;
 
-        let child_pid = child.id().unwrap_or(0);
+        let child_pid = child.id();
 
         // Take ownership of child pipes, store fd numbers in the Java fds array,
         // and register them with the VM's file handle system.
@@ -149,9 +151,9 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 async fn register_child_pipes<T: Thread + 'static>(
     thread: &Arc<T>,
     fds_ref: Option<&GcObject>,
-    child: &mut tokio::process::Child,
+    child: &mut std::process::Child,
 ) -> Result<()> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
 
     use ristretto_types::VM;
     use ristretto_types::handles::FileHandle;
@@ -159,23 +161,17 @@ async fn register_child_pipes<T: Thread + 'static>(
     let vm = thread.vm()?;
     let file_handles = vm.file_handles();
 
-    // Take pipes and clone their fds using dup (safe)
+    // Take ownership of the blocking child pipe descriptors directly.
     let mut pipe_data = Vec::new();
 
     if let Some(stdin) = child.stdin.take() {
-        let owned_fd = stdin.as_fd().try_clone_to_owned()?;
-        drop(stdin);
-        pipe_data.push((0usize, owned_fd));
+        pipe_data.push((0usize, OwnedFd::from(stdin)));
     }
     if let Some(stdout) = child.stdout.take() {
-        let owned_fd = stdout.as_fd().try_clone_to_owned()?;
-        drop(stdout);
-        pipe_data.push((1usize, owned_fd));
+        pipe_data.push((1usize, OwnedFd::from(stdout)));
     }
     if let Some(stderr) = child.stderr.take() {
-        let owned_fd = stderr.as_fd().try_clone_to_owned()?;
-        drop(stderr);
-        pipe_data.push((2usize, owned_fd));
+        pipe_data.push((2usize, OwnedFd::from(stderr)));
     }
 
     // Store fd numbers in the Java fds array (no await)
@@ -208,7 +204,7 @@ async fn register_child_pipes<T: Thread + 'static>(
 async fn register_child_pipes<T: Thread + 'static>(
     _thread: &Arc<T>,
     fds_ref: Option<&GcObject>,
-    _child: &mut tokio::process::Child,
+    _child: &mut std::process::Child,
 ) -> Result<()> {
     if let Some(fds_r) = fds_ref {
         let mut fds_guard = fds_r.as_reference_mut()?;
