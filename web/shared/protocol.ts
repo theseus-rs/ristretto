@@ -60,6 +60,7 @@ export type Event =
       id: number;
       type: 'done';
       exitCode?: number;
+      fatal?: boolean;
       gc?: {
         completed: number;
         objectsSwept: number;
@@ -80,7 +81,23 @@ export type Event =
     }
   | { id: number; type: 'completions'; anchor: number; suggestions: string[] }
   // A reported error has already been handled by Java; only update the failure state.
-  | { id: number; type: 'error'; message: string; reported?: boolean };
+  | { id: number; type: 'error'; message: string; reported?: boolean; fatal?: boolean };
+
+/** Decide whether a warm Java worker can safely be reused after a terminal event. */
+export function shouldKeepWorker(
+  language: Language,
+  event: Extract<Event, { type: 'done' | 'error' }>,
+): boolean {
+  if (language !== 'java' || event.fatal) return false;
+  if (event.type === 'done') return true;
+  return !(
+    event.message.includes('Output exceeded') ||
+    event.message.includes('already running') ||
+    event.message.includes('Missing Java runtime assets') ||
+    event.message.includes('Java session stopped') ||
+    event.message.includes('Java exited without a result')
+  );
+}
 
 export const LOAD_TIMEOUT = 120_000;
 export const COMPILE_TIMEOUT = 600_000;

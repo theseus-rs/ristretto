@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventDecoder, type Event } from '../shared/protocol.ts';
+import { EventDecoder, shouldKeepWorker, type Event } from '../shared/protocol.ts';
 
 test('decodes fragmented records and UTF-8 independently across stdout and stderr', () => {
   const events: Event[] = [];
@@ -64,4 +64,48 @@ test('flushes each shell response before accepting output for the next request',
     completions,
     { id: 3, type: 'output', stream: 'stdout', text: 'A' },
   ]);
+});
+
+test('discards warm Java workers after fatal traps, host exits, or shutdown errors', () => {
+  assert.equal(shouldKeepWorker('java', { id: 1, type: 'done' }), true);
+  assert.equal(shouldKeepWorker('java', { id: 1, type: 'done', exitCode: 0 }), true);
+  assert.equal(shouldKeepWorker('java', { id: 1, type: 'done', exitCode: 0, fatal: true }), false);
+  assert.equal(shouldKeepWorker('kotlin', { id: 1, type: 'done' }), false);
+
+  assert.equal(
+    shouldKeepWorker('java', {
+      id: 2,
+      type: 'error',
+      message: 'Compilation failed',
+      reported: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldKeepWorker('java', {
+      id: 2,
+      type: 'error',
+      message: 'Java exited unsuccessfully (code 7).',
+      reported: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldKeepWorker('java', {
+      id: 3,
+      type: 'error',
+      message: 'unreachable',
+      fatal: true,
+    }),
+    false,
+  );
+  for (const message of [
+    'Output exceeded 1 MiB; session stopped.',
+    'A Java request is already running.',
+    'Missing Java runtime assets. Restart the session.',
+    'Java session stopped. Restart the session.',
+    'Java exited without a result.',
+  ]) {
+    assert.equal(shouldKeepWorker('java', { id: 4, type: 'error', message }), false);
+  }
 });

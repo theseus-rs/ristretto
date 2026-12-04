@@ -35,12 +35,14 @@ test('compiles and runs Java 25 locally, including examples and cached offline e
   });
   await page.getByRole('button', { name: 'Clear output' }).click();
   await expect(elapsed).toHaveText(completedTiming!);
+  await expect(page.locator('#bytecode-count')).toHaveText('1');
 
   for (const [example, output] of [
     ['collections', 'RISTRETTO'],
     ['records', 'Ristretto with 2 shots'],
   ]) {
     await page.getByLabel('Start with').selectOption(example);
+    await expect(page.locator('#bytecode-count')).toBeHidden();
     await page.getByRole('button', { name: 'Run', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeDisabled({
       timeout: 755_000,
