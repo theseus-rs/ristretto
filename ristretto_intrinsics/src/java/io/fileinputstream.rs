@@ -56,6 +56,49 @@ fn resolve_path<T: Thread + 'static>(thread: &Arc<T>, path: &str) -> Result<Path
     }
 }
 
+#[cfg(unix)]
+fn non_regular_available(file: &tokio::fs::File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+
+    let mut available: libc::c_int = 0;
+    #[expect(unsafe_code)]
+    // SAFETY: `file` owns the open file descriptor for the duration of the call,
+    // and `available` is a valid writable `c_int` output parameter for `FIONREAD`.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut available) };
+    if result >= 0 {
+        Some(u64::try_from(available).unwrap_or(0))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn file_available(file: &mut tokio::fs::File) -> u64 {
+    if let Ok(metadata) = file.metadata().await
+        && metadata.is_file()
+    {
+        return match file.stream_position().await {
+            Ok(current_position) => metadata.len().saturating_sub(current_position),
+            Err(_) => 0,
+        };
+    }
+
+    #[cfg(unix)]
+    if let Some(bytes) = non_regular_available(file) {
+        return bytes;
+    }
+
+    let Ok(current_position) = file.stream_position().await else {
+        return 0;
+    };
+    let Ok(end_position) = file.seek(SeekFrom::End(0)).await else {
+        return 0;
+    };
+    let remaining = end_position.saturating_sub(current_position);
+    let _ = file.seek(SeekFrom::Start(current_position)).await;
+    remaining
+}
+
 #[intrinsic_method("java/io/FileInputStream.available0()I", Any)]
 pub async fn available_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -105,20 +148,7 @@ pub async fn available_0<T: Thread + 'static>(
 
     #[cfg(not(target_family = "wasm"))]
     {
-        available_bytes = match (file.stream_position().await, file.metadata().await) {
-            (Ok(current_position), Ok(metadata)) if metadata.is_file() => {
-                metadata.len().saturating_sub(current_position)
-            }
-            (Ok(current_position), _) => match file.seek(SeekFrom::End(0)).await {
-                Ok(end_position) => {
-                    let remaining = end_position.saturating_sub(current_position);
-                    let _ = file.seek(SeekFrom::Start(current_position)).await;
-                    remaining
-                }
-                Err(_) => 0,
-            },
-            _ => 0,
-        };
+        available_bytes = file_available(file).await;
     }
 
     let available_bytes = i32::try_from(available_bytes).unwrap_or(i32::MAX);
@@ -580,6 +610,40 @@ mod tests {
 
         let parameters = Parameters::new(vec![Value::Float(1.0), Value::Long(1)]);
         assert!(skip_0(thread, parameters).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_available_0_pipe_reports_buffered_bytes() -> Result<()> {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let (reader, mut writer) = std::io::pipe()?;
+        writer.write_all(b"hello pipe\n")?;
+        drop(writer);
+
+        let reader_fd: OwnedFd = reader.into();
+        let std_file = std::fs::File::from(reader_fd);
+        let tokio_file = tokio::fs::File::from_std(std_file);
+        let fd = 4201;
+        vm.file_handles()
+            .insert(i64::from(fd), FileHandle::from((tokio_file, false)))
+            .await?;
+
+        let fd_class = thread.class("java/io/FileDescriptor").await?;
+        let mut descriptor = Object::new(fd_class)?;
+        descriptor.set_value("fd", Value::Int(fd))?;
+        let descriptor = Value::new_object(vm.garbage_collector(), Reference::Object(descriptor));
+
+        let fis_class = thread.class("java/io/FileInputStream").await?;
+        let mut fis = Object::new(fis_class)?;
+        fis.set_value("fd", descriptor)?;
+        let fis = Value::new_object(vm.garbage_collector(), Reference::Object(fis));
+
+        let available = available_0(thread, Parameters::new(vec![fis])).await?;
+        assert_eq!(Some(Value::Int(11)), available);
         Ok(())
     }
 }

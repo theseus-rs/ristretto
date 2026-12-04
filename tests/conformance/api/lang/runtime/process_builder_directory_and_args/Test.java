@@ -68,6 +68,25 @@ public class Test {
                 missingIoe = true;
             }
             System.out.println("missing_ioe=" + missingIoe);
+
+            // 4. Child stdout buffered in pipe is drained and readable even after process exit.
+            boolean postExitDrainOk = true;
+            if (!isWindows) {
+                ProcessBuilder pbDrain = new ProcessBuilder("/bin/sh", "-c", "echo DRAINED_AFTER_EXIT");
+                Process pDrain = pbDrain.start();
+                int drainCode = pDrain.waitFor();
+                Thread.sleep(50);
+                StringBuilder drainOut = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(pDrain.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        drainOut.append(line);
+                    }
+                }
+                postExitDrainOk = (drainCode == 0) && "DRAINED_AFTER_EXIT".equals(drainOut.toString());
+            }
+            System.out.println("post_exit_drain_ok=" + postExitDrainOk);
         } finally {
             Files.deleteIfExists(marker);
             Files.deleteIfExists(tmpDir);

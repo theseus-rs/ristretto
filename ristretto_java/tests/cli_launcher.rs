@@ -7,9 +7,12 @@
 use ristretto_classloader::{JAVA_25_VERSION, runtime};
 use std::error::Error;
 use std::fs;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
