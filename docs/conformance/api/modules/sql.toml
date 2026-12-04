@@ -1,0 +1,22 @@
+# Java SE 8-25 java.sql conformance catalog (api/modules/sql).
+version = 2
+suite = "api/modules/sql"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+sql = "https://docs.oracle.com/en/java/javase/25/docs/api/java.sql/java/sql/package-summary.html"
+
+[[case]]
+id = "API.MODULES.SQL_TEMPORAL_TYPES"
+spec = ["sql"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "java.sql.Date, Time, Timestamp (nanos, valueOf, java.time conversions), Types, and JDBCType match spec."
+
+[[case]]
+id = "API.MODULES.SQL_DRIVER_MANAGER"
+spec = ["sql"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DriverManager custom Driver register/getDriver/deregister and SQLException chaining obey spec."

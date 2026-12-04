@@ -22,7 +22,10 @@ use regex::Regex;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_gc::GarbageCollector;
 use ristretto_vm::Error::InternalError;
-use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM, VerifyMode};
+use ristretto_vm::{
+    ClassPath, ConfigurationBuilder, MainModule, ModuleExport, ModuleOpens, ModuleRead, Result, VM,
+    VerifyMode,
+};
 #[cfg(not(target_family = "wasm"))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_family = "wasm"))]
@@ -107,7 +110,9 @@ struct ConformanceCase {
     java_version: String,
     java_release: Option<String>,
     java_home: PathBuf,
+    javac_args: Vec<String>,
     jvm_args: Vec<String>,
+    main_module: Option<String>,
     system_properties: Vec<(String, String)>,
     argument_sets: Vec<Vec<String>>,
     oracle: OracleMode,
@@ -166,6 +171,8 @@ struct ConformanceReport {
 #[derive(Debug, Serialize, Deserialize)]
 struct IsolatedRequest {
     class_paths: Vec<PathBuf>,
+    module_path: Option<PathBuf>,
+    main_module: Option<String>,
     source_dir: PathBuf,
     java_version: String,
     jvm_args: Vec<String>,
@@ -177,13 +184,101 @@ struct IsolatedRequest {
 
 #[cfg(not(target_family = "wasm"))]
 fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> ConfigurationBuilder {
-    for arg in jvm_args {
-        match arg.as_str() {
+    let mut idx = 0;
+    while let Some(arg) = jvm_args.get(idx).map(String::as_str) {
+        let next_value = |i: &mut usize| -> Option<&str> {
+            let next = jvm_args.get(*i + 1).map(String::as_str)?;
+            *i += 1;
+            Some(next)
+        };
+        match arg {
             "--enable-preview" => builder = builder.preview_features(),
+            "--finalization=disabled" => builder = builder.finalization_enabled(false),
+            "--finalization=enabled" => builder = builder.finalization_enabled(true),
             "-Xverify:all" => builder = builder.verify_mode(VerifyMode::All),
             "-Xverify:remote" => builder = builder.verify_mode(VerifyMode::Remote),
             "-Xverify:none" => builder = builder.verify_mode(VerifyMode::None),
-            _ => {}
+            "--add-opens" => {
+                if let Some(spec) = next_value(&mut idx) {
+                    builder = apply_add_opens(builder, spec);
+                }
+            }
+            "--add-exports" => {
+                if let Some(spec) = next_value(&mut idx) {
+                    builder = apply_add_exports(builder, spec);
+                }
+            }
+            "--add-reads" => {
+                if let Some(spec) = next_value(&mut idx) {
+                    builder = apply_add_reads(builder, spec);
+                }
+            }
+            "--add-modules" => {
+                if let Some(spec) = next_value(&mut idx) {
+                    for module in spec.split(',') {
+                        builder = builder.add_module(module);
+                    }
+                }
+            }
+            "--limit-modules" => {
+                if let Some(spec) = next_value(&mut idx) {
+                    for module in spec.split(',') {
+                        builder = builder.limit_module(module);
+                    }
+                }
+            }
+            _ => {
+                if let Some(spec) = arg.strip_prefix("--add-opens=") {
+                    builder = apply_add_opens(builder, spec);
+                } else if let Some(spec) = arg.strip_prefix("--add-exports=") {
+                    builder = apply_add_exports(builder, spec);
+                } else if let Some(spec) = arg.strip_prefix("--add-reads=") {
+                    builder = apply_add_reads(builder, spec);
+                } else if let Some(spec) = arg.strip_prefix("--add-modules=") {
+                    for module in spec.split(',') {
+                        builder = builder.add_module(module);
+                    }
+                } else if let Some(spec) = arg.strip_prefix("--limit-modules=") {
+                    for module in spec.split(',') {
+                        builder = builder.limit_module(module);
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    builder
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_add_opens(mut builder: ConfigurationBuilder, spec: &str) -> ConfigurationBuilder {
+    if let Some((source, targets)) = spec.split_once('=')
+        && let Some((module, package)) = source.split_once('/')
+    {
+        for target in targets.split(',') {
+            builder = builder.add_opens(ModuleOpens::new(module, package, target));
+        }
+    }
+    builder
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_add_exports(mut builder: ConfigurationBuilder, spec: &str) -> ConfigurationBuilder {
+    if let Some((source, targets)) = spec.split_once('=')
+        && let Some((module, package)) = source.split_once('/')
+    {
+        for target in targets.split(',') {
+            builder = builder.add_export(ModuleExport::new(module, package, target));
+        }
+    }
+    builder
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_add_reads(mut builder: ConfigurationBuilder, spec: &str) -> ConfigurationBuilder {
+    if let Some((source, targets)) = spec.split_once('=') {
+        for target in targets.split(',') {
+            builder = builder.add_read(ModuleRead::new(source, target));
         }
     }
     builder
@@ -421,10 +516,17 @@ fn conformance_isolated_worker() {
         let mut builder = ConfigurationBuilder::new()
             .class_path(class_path)
             .java_version(&request.java_version)
-            .main_class(TEST_CLASS_NAME)
             .garbage_collector(gc)
             .add_system_property("user.dir", user_dir)
             .interpreted(request.interpreted);
+        if let Some(module_path) = &request.module_path {
+            builder = builder.add_module_path(module_path);
+        }
+        if let Some(main_module) = &request.main_module {
+            builder = builder.main_module(MainModule::parse(main_module));
+        } else {
+            builder = builder.main_class(TEST_CLASS_NAME);
+        }
         builder = apply_jvm_args(builder, &request.jvm_args);
         if !request.interpreted {
             builder = builder.batch_compilation(false);
@@ -611,7 +713,9 @@ struct RawCaseSpec {
     source_dir: PathBuf,
     java_version: String,
     java_release: Option<String>,
+    javac_args: Vec<String>,
     jvm_args: Vec<String>,
+    main_module: Option<String>,
     system_properties: Vec<(String, String)>,
     argument_sets: Vec<Vec<String>>,
     oracle: OracleMode,
@@ -693,7 +797,11 @@ fn parse_oracle(case: &toml::Value, id: &str) -> Result<OracleMode> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[expect(clippy::too_many_arguments, reason = "catalog case expansion context")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "catalog case expansion context"
+)]
 fn parse_single_case(
     case: &toml::Value,
     catalog_path: &Path,
@@ -736,6 +844,14 @@ fn parse_single_case(
         .get("release")
         .and_then(toml::Value::as_str)
         .map(str::to_string);
+    let javac_args: Vec<String> = case
+        .get("javac_args")
+        .and_then(toml::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
     let jvm_args: Vec<String> = case
         .get("jvm_args")
         .and_then(toml::Value::as_array)
@@ -744,6 +860,10 @@ fn parse_single_case(
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         });
+    let main_module = case
+        .get("main_module")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
     let system_properties: Vec<(String, String)> = case
         .get("system_properties")
         .and_then(toml::Value::as_table)
@@ -794,7 +914,9 @@ fn parse_single_case(
             source_dir: source_dir.clone(),
             java_version,
             java_release: java_release.clone(),
+            javac_args: javac_args.clone(),
             jvm_args: jvm_args.clone(),
+            main_module: main_module.clone(),
             system_properties: system_properties.clone(),
             argument_sets: arg_sets.clone(),
             oracle,
@@ -868,7 +990,9 @@ fn load_conformance_cases(
             java_version: item.java_version,
             java_release: item.java_release,
             java_home,
+            javac_args: item.javac_args,
             jvm_args: item.jvm_args,
+            main_module: item.main_module,
             system_properties: item.system_properties,
             argument_sets: item.argument_sets,
             oracle: item.oracle,
@@ -1123,16 +1247,34 @@ fn compile_support_and_cases(
             extra_cp.push(suite_cp.clone());
         }
         let java8_bytecode = case.java_release.is_none() && case.java_version == "8";
-        let output = java::compile_sources(
-            &case.java_home,
-            &case.source_dir,
-            &case.class_dir,
-            &[case.source_dir.join("Test.java")],
-            &extra_cp,
-            case.java_release.as_deref(),
-            java8_bytecode,
-            Duration::from_secs(120),
-        )?;
+        let output = if case.main_module.is_some() {
+            let module_src_dir = case.source_dir.join("modules");
+            let module_out_dir = case.class_dir.join("modules");
+            let sources = collect_java_sources(&module_src_dir)?;
+            java::compile_modules(
+                &case.java_home,
+                &case.source_dir,
+                &module_src_dir,
+                &module_out_dir,
+                &sources,
+                &case.javac_args,
+                case.java_release.as_deref(),
+                Duration::from_secs(120),
+            )?
+        } else {
+            let sources = collect_java_sources(&case.source_dir)?;
+            java::compile_sources_with_args(
+                &case.java_home,
+                &case.source_dir,
+                &case.class_dir,
+                &sources,
+                &extra_cp,
+                &case.javac_args,
+                case.java_release.as_deref(),
+                java8_bytecode,
+                Duration::from_secs(120),
+            )?
+        };
         trace!("Compiled {}: {}", case.display_name(), output.stdout);
         write_stamp(&stamp)?;
         Ok(())
@@ -1257,9 +1399,17 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
             .iter()
             .map(|(k, v)| format!("-D{k}={v}")),
     );
-    base_args.push("-cp".to_string());
-    base_args.push(cp_str.to_string_lossy().into_owned());
-    base_args.push(TEST_CLASS_NAME.to_string());
+    if let Some(main_module) = &case.main_module {
+        let module_out_dir = case.class_dir.join("modules");
+        base_args.push("--module-path".to_string());
+        base_args.push(module_out_dir.to_string_lossy().into_owned());
+        base_args.push("-m".to_string());
+        base_args.push(main_module.clone());
+    } else {
+        base_args.push("-cp".to_string());
+        base_args.push(cp_str.to_string_lossy().into_owned());
+        base_args.push(TEST_CLASS_NAME.to_string());
+    }
 
     let mut runs = Vec::with_capacity(case.argument_sets.len());
     for main_args in &case.argument_sets {
@@ -1377,6 +1527,11 @@ fn run_isolated(
     for args in &case.argument_sets {
         let req = IsolatedRequest {
             class_paths: class_paths.clone(),
+            module_path: case
+                .main_module
+                .as_ref()
+                .map(|_| case.class_dir.join("modules")),
+            main_module: case.main_module.clone(),
             source_dir: case.source_dir.clone(),
             java_version: case.java_version.clone(),
             jvm_args: case.jvm_args.clone(),
@@ -1514,12 +1669,18 @@ async fn run_vm_invocation(
     let mut builder = ConfigurationBuilder::new()
         .class_path(class_path)
         .java_version(&case.java_version)
-        .main_class(TEST_CLASS_NAME)
         .stdout(stdout.clone())
         .stderr(stderr.clone())
         .garbage_collector(gc)
         .add_system_property("user.dir", user_dir)
         .interpreted(interpreted);
+    if let Some(main_module) = &case.main_module {
+        builder = builder
+            .add_module_path(case.class_dir.join("modules"))
+            .main_module(MainModule::parse(main_module));
+    } else {
+        builder = builder.main_class(TEST_CLASS_NAME);
+    }
     builder = apply_jvm_args(builder, &case.jvm_args);
     if !interpreted {
         builder = builder.batch_compilation(false);

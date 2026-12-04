@@ -1,10 +1,8 @@
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classfile::{JAVA_8, JAVA_21};
-use ristretto_classloader::Value;
+use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Frame, JavaError, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -68,14 +66,29 @@ pub fn current_loaded_class_0<T: Thread + 'static>(
     "java/lang/SecurityManager.getClassContext()[Ljava/lang/Class;",
     LessThanOrEqual(JAVA_21)
 )]
-pub fn get_class_context<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_class_context<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.SecurityManager.getClassContext()[Ljava/lang/Class;".to_string(),
-    )
-    .into())
+    let frames = thread.frames().await?;
+    let mut classes = Vec::with_capacity(frames.len());
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        let class_name = class.name();
+        if (class_name == "java/lang/SecurityManager" && frame.method().name() == "getClassContext")
+            || class_name.starts_with("jdk/internal/reflect/")
+            || class_name.starts_with("sun/reflect/")
+        {
+            continue;
+        }
+        let class_object = class.to_object(&thread).await?;
+        classes.push(class_object);
+    }
+    let class_array_class = thread.class("[Ljava/lang/Class;").await?;
+    let vm = thread.vm()?;
+    let reference = Reference::try_from((class_array_class, classes))?;
+    let value = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
+    Ok(Some(value))
 }
 
 #[cfg(test)]
@@ -123,12 +136,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_class_context() {
-        let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
-        let result = get_class_context(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.SecurityManager.getClassContext()[Ljava/lang/Class;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_class_context() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let result = get_class_context(thread, Parameters::default()).await?;
+        let array = result.expect("class array");
+        let guard = array.as_reference()?;
+        let (_class, elements) = guard.as_class_vec_ref()?;
+        assert_eq!(elements, [] as [Value; 0]);
+        Ok(())
     }
 }

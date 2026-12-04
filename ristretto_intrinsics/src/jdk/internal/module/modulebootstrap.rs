@@ -242,24 +242,35 @@ async fn populate_module_edges<T: Thread + 'static>(
         );
     }
 
+    let all_unnamed_module = module_class
+        .static_value("ALL_UNNAMED_MODULE")
+        .ok()
+        .filter(|v| !matches!(v, Value::Object(None)));
+
     // Populate exportedPackages and openPackages maps
     for rm in resolved_config.modules() {
         if let Some(module_value) = module_map.get(rm.name()) {
             let desc = rm.descriptor();
+            let extra_exports = resolved_config.add_exports().get(rm.name());
+            let extra_opens = resolved_config.add_opens().get(rm.name());
             populate_exported_packages(
                 thread,
                 module_value,
                 desc,
+                extra_exports,
                 module_map,
                 everyone_module.as_ref(),
+                all_unnamed_module.as_ref(),
             )
             .await?;
             populate_open_packages(
                 thread,
                 module_value,
                 desc,
+                extra_opens,
                 module_map,
                 everyone_module.as_ref(),
+                all_unnamed_module.as_ref(),
             )
             .await?;
         }
@@ -276,15 +287,49 @@ async fn populate_exported_packages<T: Thread + 'static>(
     thread: &Arc<T>,
     module_value: &Value,
     desc: &ModuleDescriptor,
+    extra_exports: Option<&ahash::AHashMap<String, ahash::AHashSet<String>>>,
     module_map: &HashMap<String, Value>,
     everyone_module: Option<&Value>,
+    all_unnamed_module: Option<&Value>,
 ) -> Result<()> {
-    let mut entries = Vec::with_capacity(desc.exports.len());
+    let mut pkg_targets: HashMap<String, Vec<Value>> = HashMap::new();
     for export in &desc.exports {
         let package_name = to_dotted(&export.package);
+        let targets = pkg_targets.entry(package_name).or_default();
+        match export.targets.as_ref() {
+            None => {
+                if let Some(everyone) = everyone_module {
+                    targets.push(everyone.clone());
+                }
+            }
+            Some(names) => {
+                for target in names {
+                    if let Some(m) = module_map.get(target) {
+                        targets.push(m.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(extras) = extra_exports {
+        for (pkg, target_names) in extras {
+            let package_name = to_dotted(pkg);
+            let targets = pkg_targets.entry(package_name).or_default();
+            for target in target_names {
+                if target == "ALL-UNNAMED" {
+                    if let Some(unnamed) = all_unnamed_module {
+                        targets.push(unnamed.clone());
+                    }
+                } else if let Some(m) = module_map.get(target) {
+                    targets.push(m.clone());
+                }
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(pkg_targets.len());
+    for (package_name, target_values) in pkg_targets {
         let package = thread.intern_string(&package_name).await?;
-        let target_set =
-            build_target_set(thread, export.targets.as_ref(), module_map, everyone_module).await?;
+        let target_set = create_java_set_from_values(thread, target_values.iter()).await?;
         entries.push((string_hash_code(&package_name), package, target_set));
     }
     let exports_map = create_hashed_map(thread, entries).await?;
@@ -301,45 +346,55 @@ async fn populate_open_packages<T: Thread + 'static>(
     thread: &Arc<T>,
     module_value: &Value,
     desc: &ModuleDescriptor,
+    extra_opens: Option<&ahash::AHashMap<String, ahash::AHashSet<String>>>,
     module_map: &HashMap<String, Value>,
     everyone_module: Option<&Value>,
+    all_unnamed_module: Option<&Value>,
 ) -> Result<()> {
-    let mut entries = Vec::with_capacity(desc.opens.len());
+    let mut pkg_targets: HashMap<String, Vec<Value>> = HashMap::new();
     for open in &desc.opens {
         let package_name = to_dotted(&open.package);
+        let targets = pkg_targets.entry(package_name).or_default();
+        match open.targets.as_ref() {
+            None => {
+                if let Some(everyone) = everyone_module {
+                    targets.push(everyone.clone());
+                }
+            }
+            Some(names) => {
+                for target in names {
+                    if let Some(m) = module_map.get(target) {
+                        targets.push(m.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(extras) = extra_opens {
+        for (pkg, target_names) in extras {
+            let package_name = to_dotted(pkg);
+            let targets = pkg_targets.entry(package_name).or_default();
+            for target in target_names {
+                if target == "ALL-UNNAMED" {
+                    if let Some(unnamed) = all_unnamed_module {
+                        targets.push(unnamed.clone());
+                    }
+                } else if let Some(m) = module_map.get(target) {
+                    targets.push(m.clone());
+                }
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(pkg_targets.len());
+    for (package_name, target_values) in pkg_targets {
         let package = thread.intern_string(&package_name).await?;
-        let target_set =
-            build_target_set(thread, open.targets.as_ref(), module_map, everyone_module).await?;
+        let target_set = create_java_set_from_values(thread, target_values.iter()).await?;
         entries.push((string_hash_code(&package_name), package, target_set));
     }
     let opens_map = create_hashed_map(thread, entries).await?;
     let mut module_ref = module_value.as_object_mut()?;
     module_ref.set_value_unchecked("openPackages", opens_map)?;
     Ok(())
-}
-
-/// Builds a `HashSet<Module>` of target modules for an export or opens directive.
-///
-/// For unqualified directives (`targets` is `None`), adds `EVERYONE_MODULE` to indicate
-/// the package is exported/opened to all modules per JVM spec §5.4.4.
-/// For qualified directives, adds each named target module found in the module map.
-async fn build_target_set<T: Thread + 'static>(
-    thread: &Arc<T>,
-    targets: Option<&Vec<String>>,
-    module_map: &HashMap<String, Value>,
-    everyone_module: Option<&Value>,
-) -> Result<Value> {
-    let values = match targets {
-        None => {
-            // Unqualified: add EVERYONE_MODULE sentinel.
-            everyone_module.into_iter().collect::<Vec<_>>()
-        }
-        Some(targets) => targets
-            .iter()
-            .filter_map(|target| module_map.get(target))
-            .collect(),
-    };
-    create_java_set_from_values(thread, values.into_iter()).await
 }
 
 /// Creates the `java.lang.module.Configuration` Java object with `ResolvedModule` entries.

@@ -63,3 +63,31 @@ spec = ["reflect"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "AccessibleObject.trySetAccessible() and canAccess() enforce JPMS module accessibility on non-opened java.base members."
+
+[[case]]
+id = "API.REFLECT.PARAMETERS_AND_ANNOTATED_TYPES"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Executable.getParameters() exposes -parameters names and modifiers, and AnnotatedType/AnnotatedParameterizedType expose type-use annotations."
+
+[[case]]
+id = "API.REFLECT.GENERIC_SIGNATURES_DEEP"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ParameterizedType, TypeVariable bounds, WildcardType upper/lower bounds, and GenericArrayType accurately reflect generic declarations."
+
+[[case]]
+id = "API.REFLECT.PROXY_DEFAULT_AND_ERRORS"
+spec = ["reflect"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "InvocationHandler.invokeDefault dispatches interface default methods on dynamic Proxies, and undeclared checked exceptions wrap in UndeclaredThrowableException."
+
+[[case]]
+id = "API.REFLECT.SERVICE_LOADER"
+spec = ["cls"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ServiceLoader discovers and instantiates service providers from META-INF/services resources via a custom ClassLoader."

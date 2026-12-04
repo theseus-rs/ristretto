@@ -221,9 +221,14 @@ pub fn fd_limit<T: Thread + 'static>(
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == -1 {
             return Err(super::posix::last_io_exception("getrlimit"));
         }
-        Ok(Some(Value::Int(
-            i32::try_from(limit.rlim_max).unwrap_or(i32::MAX),
-        )))
+        // Ristretto assigns synthetic NIO descriptors starting at `FIRST_NIO_FD` (1 << 30).
+        // Ensure `IOUtil.fdLimit()` reports at least `FIRST_NIO_FD` so JDK 8's
+        // `EPollArrayWrapper` always initializes `eventsHigh` even when the host's
+        // `RLIMIT_NOFILE` is `<= 65536` (`MAX_UPDATE_ARRAY_SIZE`).
+        let fd_limit = i32::try_from(limit.rlim_max)
+            .unwrap_or(i32::MAX)
+            .max(ristretto_types::FIRST_NIO_FD);
+        Ok(Some(Value::Int(fd_limit)))
     }
     #[cfg(windows)]
     Ok(Some(Value::Int(1024)))

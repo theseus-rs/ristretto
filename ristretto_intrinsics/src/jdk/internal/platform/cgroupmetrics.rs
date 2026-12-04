@@ -1,4 +1,4 @@
-use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual};
+use ristretto_classfile::VersionSpecification::{Any, Equal, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_21};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
@@ -91,6 +91,17 @@ pub fn is_use_container_support<T: Thread + 'static>(
     {
         unsupported_operation_error(IS_USE_CONTAINER_SUPPORT)
     }
+}
+
+#[intrinsic_method(
+    "jdk/internal/platform/cgroupv1/Metrics.isUseContainerSupport()Z",
+    Equal(JAVA_11)
+)]
+pub fn cgroupv1_is_use_container_support<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    is_use_container_support(thread, parameters)
 }
 
 #[cfg(target_os = "linux")]

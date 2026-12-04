@@ -120,6 +120,7 @@ impl Write for EventWriter {
             emit(
                 &json!({"id": self.id.load(Ordering::Relaxed), "type": "error", "message": "Output exceeded 1 MiB; execution stopped."}),
             )?;
+            shutdown();
             std::process::exit(1);
         }
         if !bytes.is_empty() {
@@ -490,6 +491,20 @@ struct ReloadEntry {
 thread_local! {
     static SHELL: RefCell<Option<ShellSession>> = const { RefCell::new(None) };
     static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
+}
+
+/// Drops any cached VM sessions before process teardown.
+///
+/// On Windows, `ExitProcess` terminates background OS threads (such as the GC
+/// collector thread) before running `thread_local!` destructors, causing
+/// `JoinHandle::join()` during `VM::drop` to panic if sessions remain in TLS
+/// when `main` returns.
+pub fn shutdown() {
+    let compiler =
+        COMPILER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    let shell = SHELL.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    drop(compiler);
+    drop(shell);
 }
 
 async fn new_shell(

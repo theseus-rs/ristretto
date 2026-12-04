@@ -1,0 +1,40 @@
+# Java SE 8-25 java.net Networking conformance catalog (api/io_net_security/net).
+version = 2
+suite = "api/io_net_security/net"
+id_prefix = "API.NET."
+inventory = true
+
+[spec]
+net = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/package-summary.html"
+
+[[case]]
+id = "API.NET.URI_URL_CODING"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "URI parsing/resolve/relativize/normalize, URL components, URLEncoder/URLDecoder, and IDN obey RFC and Java SE specs."
+
+[[case]]
+id = "API.NET.INET_AND_INTERFACES"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "InetAddress loopback/IPv4/IPv6 parsing, InetSocketAddress, and NetworkInterface enumeration behave per spec."
+
+[[case]]
+id = "API.NET.HTTP_URL_CONNECTION"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "HttpURLConnection performs GET and POST requests with headers, status codes, and response bodies over loopback."
+
+[[case]]
+id = "API.NET.SOCKET_OPTIONS_TIMEOUT"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Socket and ServerSocket honor SO_TIMEOUT (SocketTimeoutException), TCP_NODELAY, SO_REUSEADDR, and TCP half-close."

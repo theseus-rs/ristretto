@@ -303,12 +303,40 @@ impl VM {
         configuration: &Configuration,
         bootstrap_class_loader: &Arc<ClassLoader>,
     ) -> Result<(Arc<ClassLoader>, Option<String>)> {
-        let class_path = configuration.class_path().clone();
+        let mut class_path_entries: Vec<ClassPathEntry> =
+            configuration.class_path().iter().cloned().collect();
+        let mut module_cp_paths: Vec<PathBuf> = Vec::new();
+        for module_dir in configuration.module_path() {
+            if module_dir.is_file() || module_dir.join("module-info.class").is_file() {
+                module_cp_paths.push(module_dir.clone());
+            } else if module_dir.is_dir()
+                && let Ok(read_dir) = std::fs::read_dir(module_dir)
+            {
+                let mut child_paths: Vec<PathBuf> = read_dir
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_dir()
+                            || p.extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                    })
+                    .collect();
+                child_paths.sort();
+                module_cp_paths.extend(child_paths);
+            }
+        }
+        if !module_cp_paths.is_empty() {
+            let module_cp = ClassPath::from(&module_cp_paths);
+            class_path_entries.extend(module_cp.iter().cloned());
+        }
+        let class_path = ClassPath::new(class_path_entries);
         let system_class_loader = ClassLoader::new_builtin(ClassLoaderType::System, class_path);
         system_class_loader
             .set_parent(Some(bootstrap_class_loader.clone()))
             .await;
-        let mut main_class_name = configuration.main_class().cloned();
+        let mut main_class_name = configuration
+            .main_class()
+            .cloned()
+            .or_else(|| configuration.main_module_class().map(str::to_string));
 
         let class_loader = if let Some(jar) = configuration.jar() {
             let jar_class_path = ClassPath::from(&[jar]);
@@ -750,6 +778,11 @@ impl VM {
                 .await?;
             startup_trace!("[vm] init phase 3");
 
+            if !self.configuration.module_path().is_empty() {
+                self.bind_module_path_modules().await?;
+                startup_trace!("[vm] bind module path modules");
+            }
+
             if !self.module_system.resolved_configuration().is_empty() {
                 self.register_boot_layer_with_loaders().await;
                 startup_trace!("[vm] boot layer registered with loaders");
@@ -893,7 +926,14 @@ impl VM {
         let resolved_config = self.module_system.resolved_configuration();
         let modules_with_provides: Vec<String> = resolved_config
             .modules()
-            .filter(|rm| !rm.descriptor().provides.is_empty())
+            .filter(|rm| {
+                !rm.descriptor().provides.is_empty()
+                    && !matches!(
+                        rm.reference().source(),
+                        ristretto_classloader::module::ModuleSource::ModulePath
+                            | ristretto_classloader::module::ModuleSource::Automatic
+                    )
+            })
             .map(|rm| rm.name().to_string())
             .collect();
 
@@ -929,6 +969,126 @@ impl VM {
                         .await
                 {
                     warn!("Failed to register services for module {module_name}: {error}");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Associates resolved `--module-path` modules with the application class loader and registers
+    /// them with `BuiltinClassLoader.loadModule()` so `Class.forName(Module, String)` and
+    /// `ServiceLoader` can load classes from `--module-path` modules.
+    #[expect(clippy::too_many_lines)]
+    async fn bind_module_path_modules(&self) -> Result<()> {
+        let Some(app_loader) = self
+            .invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        if app_loader.is_null() {
+            return Ok(());
+        }
+
+        let resolved = self.module_system.resolved_configuration_arc();
+        let mut module_path_names: Vec<String> = Vec::new();
+        for rm in resolved.modules() {
+            if !matches!(
+                rm.reference().source(),
+                ristretto_classloader::module::ModuleSource::ModulePath
+                    | ristretto_classloader::module::ModuleSource::Automatic
+            ) {
+                continue;
+            }
+            let Some(defined) = self.module_system.get_module(rm.name()) else {
+                continue;
+            };
+            let Some(module_value) = defined.module_object else {
+                continue;
+            };
+            {
+                let mut module_obj = module_value.as_object_mut()?;
+                module_obj.set_value_unchecked("loader", app_loader.clone())?;
+            }
+            module_path_names.push(rm.name().to_string());
+        }
+
+        // Register module references with BuiltinClassLoader so Class.forName(Module, String)
+        // and ServiceLoader can load classes from --module-path modules.
+        if !module_path_names.is_empty() {
+            let thread = self.primordial_thread().await?;
+            let string_array_class = self.class("[Ljava/lang/String;").await?;
+            let empty_strings = Value::try_new_object_async(
+                &self.garbage_collector,
+                ristretto_classloader::Reference::try_from((
+                    string_array_class,
+                    Vec::<Value>::new(),
+                ))?,
+            )
+            .await?;
+            let mut java_paths: Vec<Value> =
+                Vec::with_capacity(self.configuration.module_path().len());
+            for path in self.configuration.module_path() {
+                let path_str = path.to_string_lossy().into_owned();
+                let path_str_val =
+                    ristretto_types::JavaObject::to_object(&path_str, &*thread).await?;
+                if let Some(java_path) = self
+                    .invoke(
+                        "java.nio.file.Paths",
+                        "get(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+                        &[path_str_val, empty_strings.clone()],
+                    )
+                    .await?
+                {
+                    java_paths.push(java_path);
+                }
+            }
+            let path_array_class = self.class("[Ljava/nio/file/Path;").await?;
+            let paths_array = Value::try_new_object_async(
+                &self.garbage_collector,
+                ristretto_classloader::Reference::try_from((path_array_class, java_paths))?,
+            )
+            .await?;
+            if let Some(finder) = self
+                .invoke(
+                    "java.lang.module.ModuleFinder",
+                    "of([Ljava/nio/file/Path;)Ljava/lang/module/ModuleFinder;",
+                    &[paths_array],
+                )
+                .await?
+                && !finder.is_null()
+            {
+                let finder_class_name = finder.as_object_ref()?.class().name().to_string();
+                for name in &module_path_names {
+                    let name_val = ristretto_types::JavaObject::to_object(name, &*thread).await?;
+                    if let Some(opt_ref) = self
+                        .invoke(
+                            &finder_class_name,
+                            "find(Ljava/lang/String;)Ljava/util/Optional;",
+                            &[finder.clone(), name_val],
+                        )
+                        .await?
+                        && let Some(mref) = self
+                            .invoke(
+                                "java.util.Optional",
+                                "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
+                                &[opt_ref, Value::Object(None)],
+                            )
+                            .await?
+                        && !mref.is_null()
+                    {
+                        self.invoke(
+                            "jdk.internal.loader.BuiltinClassLoader",
+                            "loadModule(Ljava/lang/module/ModuleReference;)V",
+                            &[app_loader.clone(), mref],
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -1411,6 +1571,10 @@ impl ristretto_types::VM for VM {
 
     fn preview_features(&self) -> bool {
         self.configuration.preview_features()
+    }
+
+    fn finalization_enabled(&self) -> bool {
+        self.configuration.finalization_enabled()
     }
 
     fn stdin(&self) -> Arc<Mutex<dyn Read + Send + Sync>> {

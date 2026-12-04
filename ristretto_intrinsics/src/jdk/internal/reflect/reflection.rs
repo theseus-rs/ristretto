@@ -96,7 +96,8 @@ pub async fn get_caller_class<T: Thread + 'static>(
     // getCallerClass to get their own class (e.g., StringConcatFactory calling
     // MethodHandles.lookup() should get a lookup for StringConcatFactory, not the user class).
     if frames.iter().rev().any(|frame| {
-        frame.class().name() == "java/lang/Class" && frame.method().name() == "getResourceAsStream"
+        matches!(frame.class().name(), "java/lang/Class" | "java/lang/Module")
+            && frame.method().name() == "getResourceAsStream"
     }) {
         ensure_java_base_module_reference(&thread).await?;
     }

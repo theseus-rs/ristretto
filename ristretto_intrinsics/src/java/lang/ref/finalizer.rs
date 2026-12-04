@@ -3,6 +3,7 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
+use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
@@ -11,10 +12,11 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_21)
 )]
 pub fn is_finalization_enabled<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(true)))
+    let enabled = thread.vm()?.finalization_enabled();
+    Ok(Some(Value::from(enabled)))
 }
 
 #[intrinsic_method(

@@ -394,14 +394,15 @@ mod tests {
     }
 
     #[test]
-    fn test_get_resource_reports_name_mismatch() -> Result<()> {
+    fn test_get_resource_extensionless() -> Result<()> {
         let temp_file = write_extensionless_big_endian_image()?;
         let image = Image::from_file(temp_file.path())?;
 
+        let resource = image.get_resource("/java.base/README")?;
+        assert_eq!(resource.full_name(), "/java.base/README");
         assert!(matches!(
             image.get_resource("/java.base/README."),
-            Err(Error::ResourceNameMismatch { expected, actual })
-                if expected == "/java.base/README." && actual == "/java.base/README"
+            Err(Error::InvalidIndex(_))
         ));
         Ok(())
     }

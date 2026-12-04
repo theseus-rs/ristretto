@@ -1231,9 +1231,29 @@ pub async fn get_nest_host_0<T: Thread + 'static>(
         {
             let constant_pool = &class_file.constant_pool;
             let host_class_name = constant_pool.try_get_class(*host_class_index)?;
-            let host_class = thread
-                .load_referenced_class(&class, host_class_name)
-                .await?;
+            let Ok(host_class) = thread.load_referenced_class(&class, host_class_name).await else {
+                return Ok(Some(object));
+            };
+            if !class.same_runtime_package(&host_class)? {
+                return Ok(Some(object));
+            }
+            let host_file = host_class.class_file();
+            let listed = Arc::ptr_eq(&class, &host_class)
+                || host_file.attributes.iter().any(|attr| {
+                    if let Attribute::NestMembers { class_indexes, .. } = attr {
+                        class_indexes.iter().any(|&idx| {
+                            host_file
+                                .constant_pool
+                                .try_get_class(idx)
+                                .is_ok_and(|member_name| member_name == class.name())
+                        })
+                    } else {
+                        false
+                    }
+                });
+            if !listed {
+                return Ok(Some(object));
+            }
             let host_class_object = host_class.to_object(&thread).await?;
             return Ok(Some(host_class_object));
         }

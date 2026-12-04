@@ -1,0 +1,52 @@
+# Java SE 8-25 java.util.regex, java.text, Base64, UUID, Scanner & Random conformance catalog (api/util/regex_text).
+version = 2
+suite = "api/util/regex_text"
+id_prefix = "API.TEXT."
+inventory = true
+
+[spec]
+regex = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/regex/package-summary.html"
+text = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/text/package-summary.html"
+util = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/package-summary.html"
+
+[[case]]
+id = "API.TEXT.REGEX_PATTERN_MATCHER"
+spec = ["regex"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Pattern and Matcher handle named groups, lookahead/lookbehind, backreferences, possessive/reluctant quantifiers, flags, and replacement."
+
+[[case]]
+id = "API.TEXT.FORMATTERS"
+spec = ["text", "util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Formatter/String.format, DecimalFormat, SimpleDateFormat, MessageFormat, and ChoiceFormat format and parse accurately."
+
+[[case]]
+id = "API.TEXT.UNICODE_COLLATION"
+spec = ["text", "util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Normalizer (NFC/NFD/NFKC/NFKD), Collator strength, BreakIterator word/sentence boundaries, and BCP-47 Locale tags work accurately."
+
+[[case]]
+id = "API.TEXT.SCANNER_BASE64_UUID"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Scanner tokenization, Base64 Basic/URL/MIME codecs, and UUID v3/v4 parsing and ordering obey spec."
+
+[[case]]
+id = "API.TEXT.RANDOM_AND_SPLITTABLE"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Seeded Random and SplittableRandom produce deterministic sequences and ThreadLocalRandom enforces bounds."
+
+[[case]]
+id = "API.TEXT.RANDOM_GENERATOR_FACTORY"
+spec = ["util"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "JDK 17+ RandomGeneratorFactory discovers and instantiates L64X128MixRandom, Xoshiro256PlusPlus, and Splittable/Jumpable generators."

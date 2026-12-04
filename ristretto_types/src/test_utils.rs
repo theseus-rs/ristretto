@@ -473,6 +473,10 @@ impl VM for MockVm {
         false
     }
 
+    fn finalization_enabled(&self) -> bool {
+        true
+    }
+
     fn stdin(&self) -> Arc<sync::Mutex<dyn Read + Send + Sync>> {
         self.stdin.clone()
     }

@@ -81,3 +81,31 @@ spec = ["jls15_27"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Functional interfaces declaring checked exceptions propagate both checked and unchecked exceptions cleanly."
+
+[[case]]
+id = "JLS.15.13.METHOD_REF_EVAL_AND_NPE"
+spec = ["jls15_13"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Bound method references evaluate the receiver expression eagerly at capture time (throwing NPE if null), and array constructor refs allocate arrays."
+
+[[case]]
+id = "JLS.15.27.SERIALIZABLE_LAMBDA_ROUNDTRIP"
+spec = ["jls15_27"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Capturing serializable lambdas preserve captured arguments through ObjectOutputStream/ObjectInputStream round-trip via SerializedLambda."
+
+[[case]]
+id = "JLS.8.4.8.DIAMOND_DEFAULT_AND_SUPER"
+spec = ["jls8_4", "jls9_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Diamond default inheritance disambiguates via Interface.super.m() and gives superclass methods precedence over interface defaults."
+
+[[case]]
+id = "JLS.15.12.GENERIC_METHOD_INFERENCE_RUNTIME"
+spec = ["jls15_12"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Explicit type witnesses, chained generic inference, and generic varargs/bridge dispatch execute accurately."

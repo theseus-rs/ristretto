@@ -36,14 +36,12 @@ pub fn free_memory<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        let sys = System::new_all()
+        let mut sys = System::new()
             .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-        let free_memory = sys.total_memory() - sys.used_memory();
-        let free_memory = if free_memory > u64::try_from(i64::MAX)? {
-            i64::MAX
-        } else {
-            i64::try_from(free_memory)?
-        };
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let free_memory = sys.total_memory().saturating_sub(sys.used_memory());
+        let free_memory = min(free_memory, u64::try_from(i64::MAX)?);
+        let free_memory = i64::try_from(free_memory)?;
         Ok(Some(Value::Long(free_memory)))
     }
     #[cfg(target_family = "wasm")]
@@ -80,10 +78,19 @@ pub fn max_memory<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Runtime.runFinalization0()V", LessThanOrEqual(JAVA_8))]
-pub fn run_finalization_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn run_finalization_0<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    if thread.vm()?.finalization_enabled() {
+        thread
+            .invoke(
+                "java/lang/ref/Finalizer",
+                "runFinalization()V",
+                &[] as &[Value],
+            )
+            .await?;
+    }
     Ok(None)
 }
 
@@ -118,16 +125,12 @@ pub fn total_memory<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        // TODO: This is not the correct implementation; should be the total memory of the JVM
-        let sys = System::new_all()
+        let mut sys = System::new()
             .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-        let used_memory = sys.used_memory();
-        let free_memory = if used_memory > u64::try_from(i64::MAX)? {
-            i64::MAX
-        } else {
-            i64::try_from(used_memory)?
-        };
-        Ok(Some(Value::Long(free_memory)))
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let total_memory = min(sys.total_memory(), u64::try_from(i64::MAX)?);
+        let total_memory = i64::try_from(total_memory)?;
+        Ok(Some(Value::Long(total_memory)))
     }
     #[cfg(target_family = "wasm")]
     {
@@ -177,12 +180,30 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_run_finalization_0() -> Result<()> {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = run_finalization_0(thread, Parameters::default())?;
-        assert_eq!(result, None);
-        Ok(())
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_run_finalization_0() {
+        let result: Result<()> = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    let (vm, _thread) = crate::test::java8_thread().await.expect("thread");
+                    let result = vm
+                        .invoke("java.lang.System", "runFinalization()V", &[] as &[Value])
+                        .await?;
+                    assert_eq!(result, None);
+                    Ok(())
+                })
+            })
+            .expect("spawn thread")
+            .join()
+            .expect("join thread");
+        assert!(result.is_ok(), "runFinalization failed: {result:?}");
     }
 
     #[tokio::test]

@@ -302,10 +302,20 @@ pub async fn lock_0_windows<T: Thread + 'static>(
     "sun/nio/ch/FileDispatcherImpl.preClose0(Ljava/io/FileDescriptor;)V",
     LessThanOrEqual(JAVA_17)
 )]
-pub fn pre_close_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn pre_close_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    if let Ok(fd_value) = parameters.pop() {
+        let vm = thread.vm()?;
+        if let Ok(fd) = file_descriptor_from_java_object(&vm, &fd_value)
+            && let Ok(socket_fd) = i32::try_from(fd)
+            && let Some(guard) = vm.socket_handles().get(&socket_fd).await
+        {
+            let socket = crate::net_helpers::socket_from_type(&guard.socket_type);
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
     Ok(None)
 }
 
@@ -1298,7 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn test_pre_close_0() {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let result = pre_close_0(thread, Parameters::default());
+        let result = pre_close_0(thread, Parameters::default()).await;
         assert!(result.is_ok());
     }
 

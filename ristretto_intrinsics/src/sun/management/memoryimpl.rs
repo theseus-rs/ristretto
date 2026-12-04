@@ -36,15 +36,16 @@ pub async fn get_memory_managers_0<T: Thread + 'static>(
     "sun/management/MemoryImpl.getMemoryPools0()[Ljava/lang/management/MemoryPoolMXBean;",
     Any
 )]
-pub fn get_memory_pools_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_memory_pools_0<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.MemoryImpl.getMemoryPools0()[Ljava/lang/management/MemoryPoolMXBean;"
-            .to_string(),
-    )
-    .into())
+    let array_class = thread
+        .class("[Ljava/lang/management/MemoryPoolMXBean;")
+        .await?;
+    let reference = Reference::try_from((array_class, Vec::<Value>::new()))?;
+    let pools = Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
+    Ok(Some(pools))
 }
 
 #[intrinsic_method(
@@ -125,10 +126,17 @@ mod tests {
     #[tokio::test]
     async fn test_get_memory_pools_0() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_memory_pools_0(thread, Parameters::default());
+        let result = get_memory_pools_0(thread, Parameters::default())
+            .await
+            .expect("get memory pools")
+            .expect("memory pools");
+        let reference = result.as_reference().expect("memory pools reference");
+        let FlatReference::Array(pools) = &*reference else {
+            panic!("expected an object array");
+        };
         assert_eq!(
-            "sun.management.MemoryImpl.getMemoryPools0()[Ljava/lang/management/MemoryPoolMXBean;",
-            result.unwrap_err().to_string()
+            "[Ljava/lang/management/MemoryPoolMXBean;",
+            pools.class.name()
         );
     }
 

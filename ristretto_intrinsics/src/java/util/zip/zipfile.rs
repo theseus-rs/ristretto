@@ -684,10 +684,12 @@ pub fn open<T: Thread + 'static>(
     // Extract comment
     let comment = archive.comment().to_vec();
 
-    // Pre-parse all entries
+    // Pre-parse all entries using raw (un-decompressed) streams so ZipFile.read() returns
+    // raw deflate bytes for DEFLATED entries (which JDK 8's ZipFileInflaterInputStream
+    // feeds into Inflater) and literal bytes for STORED entries.
     let mut entries = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| {
+        let mut file = archive.by_index_raw(i).map_err(|e| {
             ristretto_types::JavaError::IoException(format!(
                 "Error reading zip entry {i} from '{path}': {e}"
             ))
@@ -712,9 +714,9 @@ pub fn open<T: Thread + 'static>(
         };
         let last_modified_time = file.last_modified().map_or(0, dos_datetime_to_long);
 
-        // Read the entry data (decompressed)
+        // Read the raw entry payload (compressed bytes for DEFLATED, stored bytes for STORED)
         #[expect(clippy::cast_possible_truncation)]
-        let mut data = Vec::with_capacity(uncompressed_size as usize);
+        let mut data = Vec::with_capacity(compressed_size as usize);
         file.read_to_end(&mut data).map_err(|e| {
             ristretto_types::JavaError::IoException(format!(
                 "Error reading zip entry data from '{path}': {e}"
@@ -1686,8 +1688,8 @@ mod tests {
         parameters.push_int(100);
 
         let result = read(thread.clone(), parameters)?;
-        let bytes_read = result.expect("expected bytes read").as_i32()?;
-        assert_eq!(45, bytes_read);
+        let bytes_read = usize::try_from(result.expect("expected bytes read").as_i32()?)?;
+        assert!(bytes_read > 0);
 
         {
             let guard = wrapped_output
@@ -1695,10 +1697,18 @@ mod tests {
                 .expect("output ref")
                 .as_reference()?;
             let bytes = guard.as_byte_vec_ref()?;
-            let data: Vec<u8> = bytes.iter().take(45).map(|&b| b.cast_unsigned()).collect();
+            let raw_data: Vec<u8> = bytes
+                .iter()
+                .take(bytes_read)
+                .map(|&b| b.cast_unsigned())
+                .collect();
+            let mut decoder = flate2::read::DeflateDecoder::new(raw_data.as_slice());
+            let mut decompressed = Vec::new();
+            Read::read_to_end(&mut decoder, &mut decompressed)
+                .expect("failed to inflate raw deflate stream");
             assert_eq!(
                 b"This is compressed data for testing purposes.",
-                data.as_slice()
+                decompressed.as_slice()
             );
         }
 

@@ -2783,3 +2783,31 @@ spec = ["s6_5_wide"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "In a legacy class, wide ret reads the returnAddress from the 16-bit local index and transfers control there."
+
+[[case]]
+id = "JVMS.6.5.ARITH_EDGE_JIT_PARITY"
+spec = ["s6_5_idiv"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot-loop JIT and interpreter match on MIN_VALUE/-1, shift masking, IEEE-754 NaN/signed-zero comparisons, and FP-to-int saturation."
+
+[[case]]
+id = "JVMS.6.5.EXCEPTION_TABLE_ORDER_OSR"
+spec = ["s6_5_athrow"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot-loop exception dispatch honors exception table ordering, athrow null -> NPE, nested finally blocks, and abrupt finally overrides."
+
+[[case]]
+id = "JVMS.6.5.MULTIANEWARRAY_AND_CHECKCAST_MATRIX"
+spec = ["s6_5_multianewarray"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Multidimensional arrays enforce zero-length dimensions, NegativeArraySizeException, covariant ArrayStoreException, and array supertype casts."
+
+[[case]]
+id = "JVMS.6.5.MONITOR_REENTRANT_UNWIND"
+spec = ["s6_5_monitorenter"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Deep reentrant monitors unwind cleanly on normal and exceptional exits, throw NPE on null, and throw IllegalMonitorStateException when unowned."

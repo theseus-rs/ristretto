@@ -84,3 +84,38 @@ spec = ["jls8_8"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "Flexible constructor bodies (JEP 513) execute prologue validation and field initialization before super()."
+
+[[case]]
+id = "JLS.8.10.RECORDS_DEEP"
+spec = ["jls8_10"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Generic, local, and serializable records obey canonical-constructor deserialization, NaN/-0.0 equality, and reflection metadata."
+
+[[case]]
+id = "JLS.8.1.SEALED_HIERARCHIES_DEEP"
+spec = ["jls8_1"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Sealed interfaces with record and non-sealed subtypes report accurate isSealed() and getPermittedSubclasses() across the hierarchy."
+
+[[case]]
+id = "JLS.14.30.PATTERN_SWITCH_EXHAUSTIVE_GUARDS"
+spec = ["jls14_30", "jls14_11"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Pattern switch handles guarded when evaluation order, case null/default, generic record deconstruction, and MatchException on accessor throw."
+
+[[case]]
+id = "JLS.14.4.UNNAMED_PATTERNS_AND_VARS"
+spec = ["jls14_4", "jls14_30"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Unnamed variables (_) and unnamed patterns (JEP 456) evaluate side effects properly in loops, catch, try-with-resources, lambdas, and switch."
+
+[[case]]
+id = "JLS.8.8.FLEXIBLE_CTORS_DEEP"
+spec = ["jls8_8"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Flexible constructor bodies (JEP 513) initialize subclass fields before super() so superclass virtual calls observe them, and support prologue validation before this()/super()."

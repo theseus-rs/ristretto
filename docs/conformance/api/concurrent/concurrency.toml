@@ -74,3 +74,66 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 10
 expect = "ExecutorService and ForkJoinPool RecursiveTask execute submitted tasks and return exact results."
+
+[[case]]
+id = "API.CONCURRENT.STAMPED_AND_RW_LOCKS"
+spec = ["locks"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ReentrantReadWriteLock downgrade/exclusivity and StampedLock optimistic read, write lock, and conversion obey lock contracts."
+
+[[case]]
+id = "API.CONCURRENT.PHASER_EXCHANGER_LOCKSUPPORT"
+spec = ["juc", "locks"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Phaser dynamic registration/advance, Exchanger bilateral swap, and LockSupport park/unpark permit semantics behave accurately."
+
+[[case]]
+id = "API.CONCURRENT.BLOCKING_QUEUES"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ArrayBlockingQueue, LinkedBlockingQueue, PriorityBlockingQueue, DelayQueue, SynchronousQueue, and LinkedTransferQueue obey blocking/transfer contracts."
+
+[[case]]
+id = "API.CONCURRENT.CONCURRENT_COLLECTIONS"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ConcurrentSkipListMap/Set, ConcurrentLinkedQueue/Deque, CopyOnWriteArraySet, and ConcurrentHashMap bulk ops work accurately."
+
+[[case]]
+id = "API.CONCURRENT.ADDERS_ACCUMULATORS"
+spec = ["atomic"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "LongAdder, DoubleAdder, LongAccumulator, DoubleAccumulator, and AtomicMarkableReference preserve exact concurrent results."
+
+[[case]]
+id = "API.CONCURRENT.SCHEDULED_AND_POOLS"
+spec = ["juc"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ScheduledThreadPoolExecutor, ThreadPoolExecutor rejection policies, and FutureTask cancellation behave per spec."
+
+[[case]]
+id = "API.CONCURRENT.FLOW_PUBLISHER"
+spec = ["juc"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "SubmissionPublisher and Flow.Subscriber honor demand-driven backpressure, onNext ordering, and onComplete delivery."

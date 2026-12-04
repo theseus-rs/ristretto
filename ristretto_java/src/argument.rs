@@ -36,6 +36,16 @@ pub enum VerifyMode {
     None,
 }
 
+/// Finalization mode (JEP 421 `--finalization=enabled|disabled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum FinalizationMode {
+    /// Enable object finalization (default).
+    #[default]
+    Enabled,
+    /// Disable object finalization.
+    Disabled,
+}
+
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 pub struct XOptions {
@@ -168,6 +178,14 @@ pub struct Arguments {
         help = "allow classes to depend on preview features of this release"
     )]
     pub enable_preview: bool,
+
+    #[arg(
+        long = "finalization",
+        default_value = "enabled",
+        value_enum,
+        help = "enable or disable object finalization (JEP 421)"
+    )]
+    pub finalization: FinalizationMode,
 
     #[arg(long = "version", help = "display the version of this tool")]
     pub version: bool,

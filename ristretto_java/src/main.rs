@@ -180,6 +180,9 @@ async fn common_main(mut cli: Arguments) -> Result<()> {
         configuration_builder = configuration_builder.preview_features();
     }
 
+    configuration_builder = configuration_builder
+        .finalization_enabled(cli.finalization == argument::FinalizationMode::Enabled);
+
     configuration_builder = module::apply_module_configuration(&mut cli, configuration_builder);
 
     let configuration = configuration_builder.build()?;

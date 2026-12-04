@@ -18,30 +18,56 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/jvms/ch7_opcodes.toml` ↔ `tests/conformance/jvms/ch7_opcodes/`
 
 **JLS Layer (`jls/`)**
+- `docs/conformance/jls/execution.toml` ↔ `tests/conformance/jls/execution/`
+- `docs/conformance/jls/expressions_statements.toml` ↔ `tests/conformance/jls/expressions_statements/`
+- `docs/conformance/jls/finalization.toml` ↔ `tests/conformance/jls/finalization/`
 - `docs/conformance/jls/jmm.toml` ↔ `tests/conformance/jls/jmm/`
 - `docs/conformance/jls/types_generics.toml` ↔ `tests/conformance/jls/types_generics/`
 - `docs/conformance/jls/lambdas_methods.toml` ↔ `tests/conformance/jls/lambdas_methods/`
 - `docs/conformance/jls/modern_features.toml` ↔ `tests/conformance/jls/modern_features/`
 
 **Core SE API Layer (`api/`)**
+- `docs/conformance/api/lang/runtime.toml` ↔ `tests/conformance/api/lang/runtime/`
+- `docs/conformance/api/lang/object_wrappers.toml` ↔ `tests/conformance/api/lang/object_wrappers/`
+- `docs/conformance/api/lang/references.toml` ↔ `tests/conformance/api/lang/references/`
+- `docs/conformance/api/lang/classfile.toml` ↔ `tests/conformance/api/lang/classfile/`
+- `docs/conformance/api/math/bignum.toml` ↔ `tests/conformance/api/math/bignum/`
+- `docs/conformance/api/util/collections.toml` ↔ `tests/conformance/api/util/collections/`
+- `docs/conformance/api/util/streams.toml` ↔ `tests/conformance/api/util/streams/`
+- `docs/conformance/api/util/time.toml` ↔ `tests/conformance/api/util/time/`
+- `docs/conformance/api/util/regex_text.toml` ↔ `tests/conformance/api/util/regex_text/`
+- `docs/conformance/api/concurrent/concurrency.toml` ↔ `tests/conformance/api/concurrent/concurrency/`
 - `docs/conformance/api/invoke/varhandle.toml` ↔ `tests/conformance/api/invoke/varhandle/`
 - `docs/conformance/api/invoke/methodhandle.toml` ↔ `tests/conformance/api/invoke/methodhandle/`
 - `docs/conformance/api/reflect/reflection.toml` ↔ `tests/conformance/api/reflect/reflection/`
-- `docs/conformance/api/lang/runtime.toml` ↔ `tests/conformance/api/lang/runtime/`
 - `docs/conformance/api/foreign/ffm.toml` ↔ `tests/conformance/api/foreign/ffm/`
-- `docs/conformance/api/concurrent/concurrency.toml` ↔ `tests/conformance/api/concurrent/concurrency/`
 - `docs/conformance/api/io_net_security/intrinsics.toml` ↔ `tests/conformance/api/io_net_security/intrinsics/`
+- `docs/conformance/api/io_net_security/io_nio.toml` ↔ `tests/conformance/api/io_net_security/io_nio/`
+- `docs/conformance/api/io_net_security/net.toml` ↔ `tests/conformance/api/io_net_security/net/`
+- `docs/conformance/api/io_net_security/security_crypto.toml` ↔ `tests/conformance/api/io_net_security/security_crypto/`
+
+**Headless Standard Modules & JPMS (`api/modules/`)**
+- `docs/conformance/api/modules/jpms.toml` ↔ `tests/conformance/api/modules/jpms/`
+- `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
+- `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`
+- `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
+- `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
+- `docs/conformance/api/modules/http_client.toml` ↔ `tests/conformance/api/modules/http_client/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 
 1. **Single source of truth**: Every catalog (`version = 2`) declares its `suite`, `id_prefix`,
    applicable `java` versions (`$all`, `$jdk11_plus`, `$jdk17_plus`, `$jdk21_plus`, `$jdk25`),
-   optional compilation/runtime settings (`release`, `jvm_args`, `system_properties`,
-   `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `timeout_secs`), and scoped
-   `[[case.xfail]]` entries. No per-directory `runtime.properties` files are used.
+   optional compilation/runtime settings (`release`, `javac_args`, `jvm_args`, `main_module`,
+   `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `timeout_secs`),
+   and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
+   (JEP 421) and JPMS flags (`--add-opens`, `--add-exports`, `--add-reads`, `--add-modules`,
+   `--limit-modules`). No per-directory `runtime.properties` files are used.
 2. **Strict 1:1 directory per requirement ID**: Every implemented `[[case]]` maps deterministically
    from its `id` (stripping `id_prefix`, normalizing `.`/`-` to `_`, lowercasing, prefixing `s` if
-   starting with a digit) to `<suite>/<dir>/Test.java`. Every catalog enforces `inventory = true`.
+   starting with a digit) to `<suite>/<dir>/Test.java` (with optional sibling `.java` files compiled
+   together) or, for JPMS named-module cases declaring `main_module`, to
+   `<suite>/<dir>/modules/*/module-info.java`. Every catalog enforces `inventory = true`.
 3. **Shared Java 8+ bytecode support**: `tests/conformance/support/` provides zero-dependency
    `support.ClassBuilder`, `support.CodeBuilder`, `support.MemoryLoader`, and `support.Checks`
    compiled once per JDK so bytecode/class-file/linking tests run uniformly on Java 8–25. Optional

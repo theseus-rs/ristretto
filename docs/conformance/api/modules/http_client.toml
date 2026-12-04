@@ -1,0 +1,24 @@
+# Java SE 11-25 java.net.http conformance catalog (api/modules/http_client).
+version = 2
+suite = "api/modules/http_client"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+http = "https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/package-summary.html"
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_SYNC_ASYNC"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient sync send() and async sendAsync() GET/POST requests verify status, headers, and body against a loopback server."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_REDIRECT_TIMEOUT"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient Redirect.NORMAL follows 302 redirects and request timeout raises HttpTimeoutException."

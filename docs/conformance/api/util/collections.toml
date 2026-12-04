@@ -1,0 +1,71 @@
+# Java SE 8-25 java.util Collections, Maps, Sets, Queues & Arrays conformance catalog (api/util/collections).
+version = 2
+suite = "api/util/collections"
+id_prefix = "API.UTIL."
+inventory = true
+
+[spec]
+util = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/package-summary.html"
+
+[[case]]
+id = "API.UTIL.LIST_IMPLEMENTATIONS"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ArrayList and LinkedList support subList views, ListIterator mutations, sort, replaceAll, removeIf, and fail-fast CME."
+
+[[case]]
+id = "API.UTIL.MAP_HASH_TREE_LINKED"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "HashMap (including hash-collision treeification), LinkedHashMap (LRU accessOrder), TreeMap (NavigableMap), and Map default methods obey spec."
+
+[[case]]
+id = "API.UTIL.MAP_SPECIALIZED"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "IdentityHashMap, EnumMap, WeakHashMap, and Properties (defaults + load/store) obey their specialized contracts."
+
+[[case]]
+id = "API.UTIL.SET_AND_QUEUE"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "HashSet, LinkedHashSet, TreeSet, EnumSet, ArrayDeque, and PriorityQueue honor ordering, null policies, and navigation."
+
+[[case]]
+id = "API.UTIL.COLLECTIONS_ALGORITHMS"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Collections sort/binarySearch/reverse/rotate/frequency/disjoint and unmodifiable/synchronized/checked/singleton/empty wrappers obey spec."
+
+[[case]]
+id = "API.UTIL.ARRAYS_AND_COMPARATOR"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Arrays sort/parallelSort/binarySearch/copyOf/deepEquals/parallelPrefix and Comparator chaining/nullsFirst/reversed work accurately."
+
+[[case]]
+id = "API.UTIL.BITSET_AND_SPLITERATOR"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "BitSet logical operations, cardinality, scanning, byte-array round-trip, and Spliterator splitting behave accurately."
+
+[[case]]
+id = "API.UTIL.IMMUTABLE_FACTORIES"
+spec = ["util"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "List.of, Set.of, Map.of, Map.copyOf reject nulls/duplicates and mutations; Arrays.mismatch and compareUnsigned match spec."
+
+[[case]]
+id = "API.UTIL.SEQUENCED_COLLECTIONS"
+spec = ["util"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "SequencedCollection, SequencedSet, and SequencedMap support first/last ops, live reversed() views, and unmodifiable wrappers."

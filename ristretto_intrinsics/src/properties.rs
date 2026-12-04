@@ -108,8 +108,20 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
         format!("{major_class_version}.{minor_class_version}").into(),
     );
     properties.insert("java.compiler", "no JIT".into());
-    // TODO: implement java.ext.dirs
-    properties.insert("java.ext.dirs", Cow::Borrowed(""));
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+    let ext_dirs: Cow<'static, str> = if class_file_version == &JAVA_8 {
+        let ext_path = vm.java_home().join("jre").join("lib").join("ext");
+        if ext_path.exists() {
+            Cow::Owned(ext_path.to_string_lossy().into_owned())
+        } else {
+            Cow::Borrowed("")
+        }
+    } else {
+        Cow::Borrowed("")
+    };
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    let ext_dirs: Cow<'static, str> = Cow::Borrowed("");
+    properties.insert("java.ext.dirs", ext_dirs);
     properties.insert("java.home", java_home.into());
 
     #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]

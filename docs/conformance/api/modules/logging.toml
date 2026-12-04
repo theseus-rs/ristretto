@@ -1,0 +1,22 @@
+# Java SE 8-25 java.logging conformance catalog (api/modules/logging).
+version = 2
+suite = "api/modules/logging"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+log = "https://docs.oracle.com/en/java/javase/25/docs/api/java.logging/java/util/logging/package-summary.html"
+
+[[case]]
+id = "API.MODULES.LOGGING_HIERARCHY_LEVELS"
+spec = ["log"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Logger parent hierarchy, Level inheritance/filtering, custom Handler, Filter, SimpleFormatter, and LogRecord work per spec."
+
+[[case]]
+id = "API.MODULES.LOGGING_LOG_MANAGER"
+spec = ["log"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "LogManager.getLogManager(), readConfiguration(InputStream), getProperty(), and getLoggerNames() obey spec."

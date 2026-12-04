@@ -1,0 +1,60 @@
+# Java SE 8-25 java.lang.ref conformance catalog (api/lang/references).
+version = 2
+suite = "api/lang/references"
+id_prefix = "API.REF."
+inventory = true
+
+[spec]
+ref = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html"
+
+[[case]]
+id = "API.REF.WEAK_REFERENCE_LIFECYCLE"
+spec = ["ref"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "WeakReference clears and enqueues upon GC, supports manual clear()/enqueue(), and WeakHashMap evicts unreachable keys."
+
+[[case]]
+id = "API.REF.PHANTOM_REFERENCE_LIFECYCLE"
+spec = ["ref"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "PhantomReference.get() always returns null, enqueues after referent becomes phantom-reachable, and manual clear() prevents enqueue."
+
+[[case]]
+id = "API.REF.SOFT_REFERENCE_CONTRACT"
+spec = ["ref"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "SoftReference returns strongly reachable referents, supports explicit clear() and enqueue() into a ReferenceQueue."
+
+[[case]]
+id = "API.REF.REFERS_TO"
+spec = ["ref"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Reference.refersTo checks referent identity on Weak, Soft, and Phantom references (including null after clear/GC) without strengthening."
+
+[[case]]
+id = "API.REF.CLEANER_AND_THREAD_FACTORY"
+spec = ["ref"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Cleaner.create(ThreadFactory) invokes custom factory, runs registered cleaning actions on GC or explicit clean(), and isolates multiple Cleaners."
+
+[[case]]
+id = "API.REF.REFERENCE_QUEUE_BLOCKING"
+spec = ["ref"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ReferenceQueue.remove(timeout) returns null on timeout, wakes immediately on enqueue, and throws InterruptedException when interrupted."

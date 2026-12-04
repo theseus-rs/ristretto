@@ -1,0 +1,36 @@
+# Java SE 25 java.lang.classfile (JEP 484) conformance catalog (api/lang/classfile).
+version = 2
+suite = "api/lang/classfile"
+id_prefix = "API.CLASSFILE."
+inventory = true
+
+[spec]
+cf = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/classfile/package-summary.html"
+
+[[case]]
+id = "API.CLASSFILE.BUILD_AND_LOAD"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile.of().build synthesizes a valid class with fields, constructor, and methods that loads and executes accurately."
+
+[[case]]
+id = "API.CLASSFILE.PARSE_AND_INSPECT"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile.of().parse inspects class version, flags, fields, methods, constant pool, and CodeModel instructions accurately."
+
+[[case]]
+id = "API.CLASSFILE.TRANSFORM_BYTECODE"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile.of().transformClass rewrites method bytecode via CodeTransform and produces an executable transformed class."
+
+[[case]]
+id = "API.CLASSFILE.VERIFY_API"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile.of().verify accepts valid class bytes with zero errors and reports VerifyError diagnostics for malformed bytecode."

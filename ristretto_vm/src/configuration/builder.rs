@@ -36,6 +36,7 @@ use tokio::sync::Mutex;
 ///     .build()
 ///     .unwrap();
 /// ```
+#[expect(clippy::struct_excessive_bools)]
 pub struct ConfigurationBuilder {
     class_path: Option<ClassPath>,
     main_class: Option<String>,
@@ -46,6 +47,7 @@ pub struct ConfigurationBuilder {
     interpreted: bool,
     batch_compilation: bool,
     preview_features: bool,
+    finalization_enabled: bool,
     verify_mode: VerifyMode,
     max_java_stack_size: usize,
     // Garbage collector
@@ -94,6 +96,7 @@ impl ConfigurationBuilder {
             interpreted: false,
             batch_compilation: true,
             preview_features: false,
+            finalization_enabled: true,
             verify_mode: VerifyMode::default(),
             max_java_stack_size: DEFAULT_MAX_JAVA_STACK_SIZE,
             garbage_collector: None,
@@ -185,6 +188,13 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn preview_features(mut self) -> Self {
         self.preview_features = true;
+        self
+    }
+
+    /// Configure whether object finalization is enabled (JEP 421 `--finalization=enabled|disabled`)
+    #[must_use]
+    pub fn finalization_enabled(mut self, finalization_enabled: bool) -> Self {
+        self.finalization_enabled = finalization_enabled;
         self
     }
 
@@ -410,6 +420,7 @@ impl ConfigurationBuilder {
             interpreted: self.interpreted,
             batch_compilation: self.batch_compilation,
             preview_features: self.preview_features,
+            finalization_enabled: self.finalization_enabled,
             verify_mode: self.verify_mode,
             max_java_stack_size,
             garbage_collector: self.garbage_collector,
@@ -442,6 +453,7 @@ impl Debug for ConfigurationBuilder {
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)
+            .field("finalization_enabled", &self.finalization_enabled)
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("module_path", &self.module_path)
