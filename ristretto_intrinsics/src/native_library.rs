@@ -248,6 +248,8 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
         stem,
         "awt"
             | "extnet"
+            | "fontmanager"
+            | "freetype"
             | "javajpeg"
             | "jpeg"
             | "jimage"
@@ -420,6 +422,11 @@ mod tests {
             r"C:\Java\bin\extnet.dll",
             "libextnet.jnilib",
             "libextnet.a",
+            "fontmanager",
+            "libfontmanager.so",
+            "fontmanager.dll",
+            "freetype",
+            "freetype.dll",
             "javajpeg",
             "jpeg",
             "libjavajpeg.so",

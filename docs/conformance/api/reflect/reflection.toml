@@ -65,6 +65,13 @@ evidence = ["Test.java#main"]
 expect = "@Inherited annotations appear in subclass getAnnotations() but not getDeclaredAnnotations()."
 
 [[case]]
+id = "API.REFLECT.ANNOTATION_NO_CLINIT"
+spec = ["cls", "reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Inspecting runtime-visible annotations on an uninitialized class does not trigger its static initializer."
+
+[[case]]
 id = "API.REFLECT.MODULE_ACCESSIBILITY"
 spec = ["reflect"]
 java = "$jdk11_plus"

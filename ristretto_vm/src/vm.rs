@@ -21,7 +21,7 @@ use portable_atomic::AtomicU64;
 use ristretto_classfile::{
     ClassAccessFlags, JAVA_8, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version,
 };
-use ristretto_classloader::manifest::MAIN_CLASS;
+use ristretto_classloader::manifest::{ADD_EXPORTS, ADD_OPENS, MAIN_CLASS};
 use ristretto_classloader::{
     Class, ClassLoader, ClassLoaderType, ClassPath, ClassPathEntry, Object, Value, runtime,
 };
@@ -152,7 +152,7 @@ impl VM {
     ///
     /// if the configured class loader already belongs to another hierarchy or the VM cannot be
     /// created
-    pub async fn new(configuration: Configuration) -> Result<Arc<Self>> {
+    pub async fn new(mut configuration: Configuration) -> Result<Arc<Self>> {
         let local_scheduler = crate::local_scheduler::LocalScheduler::new();
         let result = local_scheduler
             // Keep the bootstrap state off callers' future stacks on every target.
@@ -174,7 +174,7 @@ impl VM {
                 debug!("Class file version {java_class_file_version}");
 
                 let (class_loader, main_class) =
-                    Self::create_class_loader(&configuration, &bootstrap_class_loader).await?;
+                    Self::create_class_loader(&mut configuration, &bootstrap_class_loader).await?;
                 startup_trace!("[vm] system class loader");
 
                 let method_registry = MethodRegistry::new(&java_class_file_version)?;
@@ -300,7 +300,7 @@ impl VM {
 
     /// Creates the class loader hierarchy.
     async fn create_class_loader(
-        configuration: &Configuration,
+        configuration: &mut Configuration,
         bootstrap_class_loader: &Arc<ClassLoader>,
     ) -> Result<(Arc<ClassLoader>, Option<String>)> {
         let mut class_path_entries: Vec<ClassPathEntry> =
@@ -345,9 +345,12 @@ impl VM {
                 .set_parent(Some(system_class_loader.clone()))
                 .await;
 
-            // If the main class is not specified, try to get it from the jar manifest file
+            // Extract Main-Class, Add-Exports, and Add-Opens from the executable JAR manifest
+            // per the JAR File Specification and JEP 261.
+            let jar_main_class =
+                Self::apply_jar_manifest_attributes(&jar_class_loader, configuration).await?;
             if main_class_name.is_none() {
-                main_class_name = Self::extract_main_class_from_jar(&jar_class_loader).await?;
+                main_class_name = jar_main_class;
             }
 
             jar_class_loader
@@ -365,19 +368,51 @@ impl VM {
         Ok((class_loader, main_class))
     }
 
-    /// Extracts main class from JAR manifest.
-    async fn extract_main_class_from_jar(
+    /// Extracts `Main-Class`, `Add-Exports`, and `Add-Opens` from an executable JAR manifest.
+    async fn apply_jar_manifest_attributes(
         class_loader: &Arc<ClassLoader>,
+        configuration: &mut Configuration,
     ) -> Result<Option<String>> {
+        let mut main_class = None;
         for class_path_entry in class_loader.class_path().iter() {
             if let ClassPathEntry::Jar(jar) = class_path_entry {
                 let manifest = jar.manifest().await?;
-                if let Some(jar_main_class) = manifest.attribute(MAIN_CLASS) {
-                    return Ok(Some(jar_main_class.to_string()));
+                if main_class.is_none()
+                    && let Some(jar_main_class) = manifest.attribute(MAIN_CLASS)
+                {
+                    main_class = Some(jar_main_class.to_string());
+                }
+                if let Some(exports) = manifest.attribute(ADD_EXPORTS) {
+                    for entry in exports.split_whitespace() {
+                        if let Some((module, package)) = entry.split_once('/')
+                            && !module.is_empty()
+                            && !package.is_empty()
+                        {
+                            configuration.push_add_export(crate::ModuleExport::new(
+                                module,
+                                package,
+                                crate::ALL_UNNAMED,
+                            ));
+                        }
+                    }
+                }
+                if let Some(opens) = manifest.attribute(ADD_OPENS) {
+                    for entry in opens.split_whitespace() {
+                        if let Some((module, package)) = entry.split_once('/')
+                            && !module.is_empty()
+                            && !package.is_empty()
+                        {
+                            configuration.push_add_opens(crate::ModuleOpens::new(
+                                module,
+                                package,
+                                crate::ALL_UNNAMED,
+                            ));
+                        }
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(main_class)
     }
 
     /// Creates the JIT compiler.
@@ -1374,52 +1409,73 @@ impl VM {
     /// if waiting for threads fails
     #[cfg(not(target_family = "wasm"))]
     pub async fn wait_for_non_daemon_threads(&self) -> Result<()> {
+        enum NextNonDaemon {
+            Watch(u64, tokio::sync::watch::Receiver<bool>),
+            Join(u64, tokio::task::JoinHandle<()>),
+            Pending,
+            Done,
+        }
+
         // Poll until all spawned non-daemon threads have completed (or the VM halts)
         // We check for threads other than the primordial thread (id=1) and skip daemon threads
         loop {
             if self.exit_code().is_some() {
                 break;
             }
-            // Collect join handles from non-daemon threads
-            let mut handles_to_await = Vec::new();
 
-            {
+            // Observe live non-daemon threads without removing their ThreadHandle or
+            // taking their JoinHandle while they are still running. Keeping both intact
+            // allows LockSupport.unpark(), Thread.interrupt(), stack dumps, and
+            // Shutdown.halt0() to operate cleanly on running threads.
+            let next = {
                 let mut handles = self.thread_handles.write().await;
-                // Find all non-daemon thread handles with join handles (excluding primordial thread)
-                let thread_ids: Vec<u64> = handles
-                    .iter()
-                    .filter(|(id, handle)| {
-                        **id != 1 && handle.join_handle.is_some() && !handle.daemon
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-
-                for id in thread_ids {
-                    if let Some(mut handle) = handles.remove(&id)
-                        && let Some(join_handle) = handle.join_handle.take()
-                    {
-                        handles_to_await.push(join_handle);
+                let mut next = NextNonDaemon::Done;
+                let mut target_join_id = None;
+                for (&id, handle) in handles.iter() {
+                    if id != 1 && !handle.daemon {
+                        if let Some(ref completed) = handle.completed {
+                            next = NextNonDaemon::Watch(id, completed.clone());
+                            break;
+                        }
+                        if handle.join_handle.is_some() {
+                            target_join_id = Some(id);
+                            break;
+                        }
+                        next = NextNonDaemon::Pending;
                     }
                 }
-            }
-
-            if handles_to_await.is_empty() {
-                // No more non-daemon threads with join handles, check if there are any remaining
-                let handles = self.thread_handles.read().await;
-                let remaining_non_daemon = handles
-                    .iter()
-                    .filter(|(id, handle)| **id != 1 && !handle.daemon)
-                    .count();
-                if remaining_non_daemon == 0 {
-                    break;
+                if let Some(id) = target_join_id
+                    && let Some(mut handle) = handles.remove(&id)
+                    && let Some(join_handle) = handle.join_handle.take()
+                {
+                    next = NextNonDaemon::Join(id, join_handle);
                 }
-                // Some non-daemon threads still exist but don't have join handles
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            } else {
-                // Await all collected join handles
-                for join_handle in handles_to_await {
+                next
+            };
+
+            match next {
+                NextNonDaemon::Watch(id, mut completed) => {
+                    let _ = completed.wait_for(|&done| done).await;
+                    if self.exit_code().is_some() {
+                        break;
+                    }
+                    let join_handle = {
+                        let mut handles = self.thread_handles.write().await;
+                        handles
+                            .remove(&id)
+                            .and_then(|mut handle| handle.join_handle.take())
+                    };
+                    if let Some(join_handle) = join_handle {
+                        let _ = join_handle.await;
+                    }
+                }
+                NextNonDaemon::Join(_id, join_handle) => {
                     let _ = join_handle.await;
                 }
+                NextNonDaemon::Pending => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                NextNonDaemon::Done => break,
             }
         }
 
@@ -1451,11 +1507,11 @@ impl VM {
         {
             let mut handles = self.thread_handles.write().await;
             for (id, handle) in handles.iter_mut() {
-                if (handle.daemon || halted)
-                    && let Some(join_handle) = handle.join_handle.take()
-                {
-                    join_handle.abort();
-                    remaining_handles.push((*id, join_handle));
+                if handle.daemon || halted {
+                    handle.abort();
+                    if let Some(join_handle) = handle.join_handle.take() {
+                        remaining_handles.push((*id, join_handle));
+                    }
                 }
             }
         }
@@ -1465,6 +1521,56 @@ impl VM {
         }
 
         Ok(())
+    }
+
+    /// Initiates JVM shutdown (e.g. in response to `SIGINT` or `SIGTERM`), invoking registered
+    /// `Runtime.addShutdownHook` hooks via `java.lang.Shutdown.exit(status)` before halting
+    /// remaining VM threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Error::Exit(code))` when shutdown completes, or an error if invoking
+    /// `java.lang.Shutdown.exit(int)` fails unexpectedly.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn shutdown(&self, status: i32) -> Result<()> {
+        if let Some(code) = self.exit_code() {
+            return Err(crate::Error::Exit(code));
+        }
+
+        let class_loader = self.class_loader.read().await.clone();
+        if class_loader
+            .find_loaded(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/Shutdown",
+            )?)
+            .await
+            .is_some()
+        {
+            let thread = self.primordial_thread().await?;
+            match thread
+                .invoke("java/lang/Shutdown", "exit(I)V", &[Value::Int(status)])
+                .await
+            {
+                Ok(_) => {}
+                Err(crate::Error::Exit(code)) => return Err(crate::Error::Exit(code)),
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Fallback if java.lang.Shutdown was not loaded or exited without calling halt0.
+        let mut remaining_handles = Vec::new();
+        {
+            let mut handles = self.thread_handles.write().await;
+            for handle in handles.values_mut() {
+                handle.abort();
+                if let Some(join_handle) = handle.join_handle.take() {
+                    remaining_handles.push(join_handle);
+                }
+            }
+        }
+        for join_handle in remaining_handles {
+            let _ = join_handle.await;
+        }
+        Err(crate::Error::Exit(status))
     }
 
     /// Drives cooperative non-daemon tasks to completion, then cancels daemon tasks.

@@ -69,53 +69,59 @@ pub async fn available_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    if fd == 0 && file_handles.get(&fd).await.is_none() {
+        return Ok(Some(Value::Int(0)));
+    }
     let mut file_handle = file_handles
         .get_mut(&fd)
         .await
         .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
     let file = &mut file_handle.file;
-    let position: u64;
-    let current_position: u64;
     let available_bytes: u64;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
         let _ = file;
-        position = 0;
-        current_position = 0;
         available_bytes = 0;
     }
 
     #[cfg(target_os = "wasi")]
     {
-        current_position = file.stream_position()?;
-        let end_position = file.seek(SeekFrom::End(0))?;
-        available_bytes = end_position.saturating_sub(current_position);
-        position = file.seek(SeekFrom::Start(current_position))?;
+        available_bytes = match (file.stream_position(), file.metadata()) {
+            (Ok(current_position), Ok(metadata)) if metadata.is_file() => {
+                metadata.len().saturating_sub(current_position)
+            }
+            (Ok(current_position), _) => match file.seek(SeekFrom::End(0)) {
+                Ok(end_position) => {
+                    let remaining = end_position.saturating_sub(current_position);
+                    let _ = file.seek(SeekFrom::Start(current_position));
+                    remaining
+                }
+                Err(_) => 0,
+            },
+            _ => 0,
+        };
     }
 
     #[cfg(not(target_family = "wasm"))]
     {
-        if let Ok(pos) = file.stream_position().await {
-            current_position = pos;
-            let end_position = file.seek(SeekFrom::End(0)).await?;
-            available_bytes = end_position.saturating_sub(current_position);
-            position = file.seek(SeekFrom::Start(current_position)).await?;
-        } else {
-            // Pipes and special files don't support seek; report 0 available bytes.
-            current_position = 0;
-            available_bytes = 0;
-            position = 0;
-        }
+        available_bytes = match (file.stream_position().await, file.metadata().await) {
+            (Ok(current_position), Ok(metadata)) if metadata.is_file() => {
+                metadata.len().saturating_sub(current_position)
+            }
+            (Ok(current_position), _) => match file.seek(SeekFrom::End(0)).await {
+                Ok(end_position) => {
+                    let remaining = end_position.saturating_sub(current_position);
+                    let _ = file.seek(SeekFrom::Start(current_position)).await;
+                    remaining
+                }
+                Err(_) => 0,
+            },
+            _ => 0,
+        };
     }
 
-    if position != current_position {
-        return Err(IoException(format!(
-            "Failed to seek back to original position: {current_position} != {position}"
-        ))
-        .into());
-    }
-    let available_bytes = i32::try_from(available_bytes)?;
+    let available_bytes = i32::try_from(available_bytes).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(available_bytes)))
 }
 
@@ -493,14 +499,24 @@ pub async fn skip_0<T: Thread + 'static>(
 
     #[cfg(target_os = "wasi")]
     {
-        original_position = file.stream_position()?;
-        current_position = file.seek(SeekFrom::Current(skip_bytes))?;
+        original_position = file
+            .stream_position()
+            .map_err(|error| IoException(error.to_string()))?;
+        current_position = file
+            .seek(SeekFrom::Current(skip_bytes))
+            .map_err(|error| IoException(error.to_string()))?;
     }
 
     #[cfg(not(target_family = "wasm"))]
     {
-        original_position = file.stream_position().await?;
-        current_position = file.seek(SeekFrom::Current(skip_bytes)).await?;
+        original_position = file
+            .stream_position()
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+        current_position = file
+            .seek(SeekFrom::Current(skip_bytes))
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
     }
 
     let skipped_bytes = current_position.saturating_sub(original_position);

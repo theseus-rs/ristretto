@@ -264,9 +264,11 @@ impl<'a> AccessCheck<'a> {
                 return AccessCheckResult::Allowed;
             }
 
-            // Check --add-exports for ALL-UNNAMED
+            // Check --add-exports for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
             if let Some(module_exports) = self.config.add_exports().get(to_module)
-                && let Some(targets) = module_exports.get(package)
+                && let Some(targets) = module_exports
+                    .get(package)
+                    .or_else(|| module_exports.get(&package.replace('/', ".")))
                 && targets.contains(UNNAMED_MODULE)
             {
                 return AccessCheckResult::Allowed;
@@ -306,9 +308,11 @@ impl<'a> AccessCheck<'a> {
                 return AccessCheckResult::Allowed;
             }
 
-            // Check --add-opens for ALL-UNNAMED
+            // Check --add-opens for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
             if let Some(module_opens) = self.config.add_opens().get(to_module)
-                && let Some(targets) = module_opens.get(package)
+                && let Some(targets) = module_opens
+                    .get(package)
+                    .or_else(|| module_opens.get(&package.replace('/', ".")))
                 && targets.contains(UNNAMED_MODULE)
             {
                 return AccessCheckResult::Allowed;

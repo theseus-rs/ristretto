@@ -36,16 +36,21 @@ pub async fn halt_0<T: Thread + 'static>(
                 .filter(|id| *id != current_id)
                 .collect();
             for id in ids {
-                if let Some(mut handle) = handles.remove(&id)
-                    && let Some(join_handle) = handle.join_handle.take()
-                {
-                    join_handle.abort();
-                    join_handles.push(join_handle);
+                if let Some(mut handle) = handles.remove(&id) {
+                    handle.abort();
+                    if let Some(join_handle) = handle.join_handle.take() {
+                        join_handles.push(join_handle);
+                    }
                 }
             }
         }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
         for join_handle in join_handles {
-            let _ = join_handle.await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, join_handle).await;
         }
     }
 

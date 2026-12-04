@@ -59,7 +59,7 @@ pub async fn fork_and_exec<T: Thread + 'static>(
         let dir_ref = parameters.pop_reference()?;
         let _envc = parameters.pop_int()?;
         let env_block_ref = parameters.pop_reference()?;
-        let _argc = parameters.pop_int()?;
+        let arg_count = parameters.pop_int()?;
         let arg_block_ref = parameters.pop_reference()?;
         let file_ref = parameters.pop_reference()?;
         let _helper_method_ref = parameters.pop_reference()?;
@@ -68,15 +68,14 @@ pub async fn fork_and_exec<T: Thread + 'static>(
         // Extract the program/file name from the byte array
         let program = extract_null_terminated_string(file_ref.as_ref());
 
-        // Extract arguments from the arg block (null-separated byte sequences)
-        let args = extract_null_separated_strings(arg_block_ref.as_ref());
+        // Extract arguments from the arg block (arg_count null-terminated entries, preserving empty args)
+        let args = extract_arg_block(arg_block_ref.as_ref(), arg_count);
 
         // Build the command using tokio's async Command
         let mut command = tokio::process::Command::new(&program);
 
-        // Skip the first argument if it matches the program name (it's the argv[0])
-        let skip_first = args.first().is_some_and(|arg| *arg == program);
-        if skip_first {
+        // Skip the first argument only when caller did not provide arg_count and argv[0] was duplicated.
+        if arg_count < 0 && args.first().is_some_and(|arg| *arg == program) {
             command.args(args.iter().skip(1));
         } else {
             command.args(&args);
@@ -98,13 +97,10 @@ pub async fn fork_and_exec<T: Thread + 'static>(
             }
         }
 
-        // Set working directory
+        // Set working directory (dir_ref is a NUL-terminated C string from ProcessImpl.toCString)
         if let Some(dir_r) = &dir_ref {
-            let dir_guard = dir_r.as_reference()?;
-            if let FlatReference::ByteArray(dir_bytes) = dir_guard
-                && !dir_bytes.is_empty()
-            {
-                let dir_str = bytes_to_string(dir_bytes);
+            let dir_str = extract_null_terminated_string(Some(dir_r));
+            if !dir_str.is_empty() {
                 command.current_dir(&dir_str);
             }
         }
@@ -118,7 +114,7 @@ pub async fn fork_and_exec<T: Thread + 'static>(
         // Spawn the process
         let mut child = command
             .spawn()
-            .map_err(|e| ristretto_types::Error::InternalError(e.to_string()))?;
+            .map_err(|e| ristretto_types::JavaError::IoException(e.to_string()))?;
 
         let child_pid = child.id().unwrap_or(0);
 
@@ -243,6 +239,55 @@ fn extract_null_terminated_string(reference: Option<&GcObject>) -> String {
     bytes_to_string_null_terminated(bytes)
 }
 
+/// Extract `arg_count` null-terminated arguments from an optional byte array reference,
+/// preserving empty string arguments (`""`).
+#[cfg(not(target_family = "wasm"))]
+#[expect(clippy::cast_sign_loss)]
+fn extract_arg_block(reference: Option<&GcObject>, arg_count: i32) -> Vec<String> {
+    if arg_count < 0 {
+        return extract_null_separated_strings(reference);
+    }
+    let Ok(expected) = usize::try_from(arg_count) else {
+        return Vec::new();
+    };
+    if expected == 0 {
+        return Vec::new();
+    }
+    let Some(r) = reference else {
+        return Vec::new();
+    };
+    let Ok(FlatReference::ByteArray(bytes)) = r.as_reference() else {
+        return Vec::new();
+    };
+    let mut args = Vec::with_capacity(expected);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 {
+            let u8_bytes: Vec<u8> = bytes
+                .get(start..i)
+                .unwrap_or_default()
+                .iter()
+                .map(|&v| v as u8)
+                .collect();
+            args.push(String::from_utf8_lossy(&u8_bytes).into_owned());
+            start = i + 1;
+            if args.len() == expected {
+                break;
+            }
+        }
+    }
+    if args.len() < expected && start < bytes.len() {
+        let u8_bytes: Vec<u8> = bytes
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .map(|&v| v as u8)
+            .collect();
+        args.push(String::from_utf8_lossy(&u8_bytes).into_owned());
+    }
+    args
+}
+
 /// Extract null-separated strings from an optional byte array reference.
 #[cfg(not(target_family = "wasm"))]
 fn extract_null_separated_strings(reference: Option<&GcObject>) -> Vec<String> {
@@ -265,7 +310,7 @@ fn bytes_to_string_null_terminated(bytes: &[i8]) -> String {
 }
 
 /// Convert a byte array (i8 values) to a string.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[expect(clippy::cast_sign_loss)]
 fn bytes_to_string(bytes: &[i8]) -> String {
     let u8_bytes: Vec<u8> = bytes.iter().map(|&b| b as u8).collect();
@@ -381,7 +426,7 @@ pub fn create<T: Thread + 'static>(
 
     let child = command
         .spawn()
-        .map_err(|e| ristretto_types::Error::InternalError(e.to_string()))?;
+        .map_err(|e| ristretto_types::JavaError::IoException(e.to_string()))?;
 
     // Extract the raw handle, transferring ownership away from Child.
     // The handle must be closed later via closeHandle.

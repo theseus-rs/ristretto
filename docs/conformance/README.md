@@ -53,6 +53,7 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
 - `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
 - `docs/conformance/api/modules/http_client.toml` ↔ `tests/conformance/api/modules/http_client/`
+- `docs/conformance/api/modules/desktop.toml` ↔ `tests/conformance/api/modules/desktop/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 

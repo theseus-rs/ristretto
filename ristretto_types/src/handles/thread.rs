@@ -11,6 +11,12 @@ pub struct ThreadHandle<T: Send + Sync> {
     /// The join handle for the thread, if it exists.
     #[cfg(not(target_family = "wasm"))]
     pub join_handle: Option<JoinHandle<()>>,
+    /// Cancels the spawned task even while its `JoinHandle` is being awaited.
+    #[cfg(not(target_family = "wasm"))]
+    pub abort_handle: Option<tokio::task::AbortHandle>,
+    /// Watch receiver that transitions to `true` when the spawned task exits.
+    #[cfg(not(target_family = "wasm"))]
+    pub completed: Option<tokio::sync::watch::Receiver<bool>>,
     /// Cancels a cooperatively scheduled wasm task during VM shutdown.
     #[cfg(target_family = "wasm")]
     pub abort_handle: Option<futures_util::future::AbortHandle>,
@@ -20,7 +26,9 @@ impl<T: Send + Sync> ThreadHandle<T> {
     /// Requests task cancellation without invalidating its owning GC handles.
     pub fn abort(&self) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(handle) = &self.join_handle {
+        if let Some(handle) = &self.abort_handle {
+            handle.abort();
+        } else if let Some(handle) = &self.join_handle {
             handle.abort();
         }
         #[cfg(target_family = "wasm")]
@@ -37,6 +45,10 @@ impl<T: Send + Sync> From<Arc<T>> for ThreadHandle<T> {
             daemon: false,
             #[cfg(not(target_family = "wasm"))]
             join_handle: None,
+            #[cfg(not(target_family = "wasm"))]
+            abort_handle: None,
+            #[cfg(not(target_family = "wasm"))]
+            completed: None,
             #[cfg(target_family = "wasm")]
             abort_handle: None,
         }
@@ -46,10 +58,13 @@ impl<T: Send + Sync> From<Arc<T>> for ThreadHandle<T> {
 #[cfg(not(target_family = "wasm"))]
 impl<T: Send + Sync> From<(Arc<T>, JoinHandle<()>, bool)> for ThreadHandle<T> {
     fn from((thread, join_handle, daemon): (Arc<T>, JoinHandle<()>, bool)) -> Self {
+        let abort_handle = join_handle.abort_handle();
         Self {
             thread,
             daemon,
             join_handle: Some(join_handle),
+            abort_handle: Some(abort_handle),
+            completed: None,
         }
     }
 }

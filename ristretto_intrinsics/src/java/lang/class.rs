@@ -1349,6 +1349,9 @@ pub async fn get_protection_domain_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    if let Some(protection_domain) = class.protection_domain()? {
+        return Ok(Some(protection_domain));
+    }
     // Classes loaded by the bootstrap class loader have no ProtectionDomain
     let Some(url_str) = class.class_file().code_source_url.as_deref() else {
         return Ok(Some(Value::Object(None)));
@@ -1372,6 +1375,7 @@ pub async fn get_protection_domain_0<T: Thread + 'static>(
             &[code_source, Value::Object(None)],
         )
         .await?;
+    class.set_protection_domain(Some(protection_domain.clone()))?;
     Ok(Some(protection_domain))
 }
 

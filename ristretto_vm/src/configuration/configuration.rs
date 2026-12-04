@@ -265,10 +265,20 @@ impl Configuration {
         &self.add_exports
     }
 
+    /// Adds an export directive (e.g. from an executable JAR manifest's `Add-Exports`).
+    pub(crate) fn push_add_export(&mut self, export: ModuleExport) {
+        self.add_exports.push(export);
+    }
+
     /// Returns the opens to add (--add-opens).
     #[must_use]
     pub fn add_opens(&self) -> &[ModuleOpens] {
         &self.add_opens
+    }
+
+    /// Adds an opens directive (e.g. from an executable JAR manifest's `Add-Opens`).
+    pub(crate) fn push_add_opens(&mut self, opens: ModuleOpens) {
+        self.add_opens.push(opens);
     }
 
     /// Returns the patch modules (--patch-module).

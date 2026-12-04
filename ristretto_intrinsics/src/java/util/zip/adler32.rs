@@ -3,7 +3,7 @@ use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, VM};
 use std::sync::Arc;
 
 /// Adler-32 modulo constant
@@ -34,17 +34,41 @@ pub fn update<T: Thread + 'static>(
     Ok(Some(Value::Int(result as i32)))
 }
 
+fn update_adler32_slice(adler: u32, data: &[u8]) -> u32 {
+    let mut s1 = adler & 0xffff;
+    let mut s2 = (adler >> 16) & 0xffff;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % ADLER32_MOD;
+        s2 = (s2 + s1) % ADLER32_MOD;
+    }
+    (s2 << 16) | s1
+}
+
 /// Update Adler-32 checksum from a direct byte buffer.
 #[intrinsic_method("java/util/zip/Adler32.updateByteBuffer(IJII)I", Any)]
 pub fn update_byte_buffer<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _len = parameters.pop_int()?;
-    let _off = parameters.pop_int()?;
-    let _addr = parameters.pop_long()?;
-    let adler = parameters.pop_int()?;
-    Ok(Some(Value::Int(adler)))
+    let len = parameters.pop_int()?;
+    let off = parameters.pop_int()?;
+    let addr = parameters.pop_long()?;
+    #[expect(clippy::cast_sign_loss)]
+    let adler = parameters.pop_int()? as u32;
+
+    if len <= 0 {
+        #[expect(clippy::cast_possible_wrap)]
+        return Ok(Some(Value::Int(adler as i32)));
+    }
+
+    let vm = thread.vm()?;
+    let len = usize::try_from(len)?;
+    let start = addr.wrapping_add(i64::from(off));
+    let data = vm.native_memory().read_bytes(start, len);
+    let result = update_adler32_slice(adler, &data);
+
+    #[expect(clippy::cast_possible_wrap)]
+    Ok(Some(Value::Int(result as i32)))
 }
 
 /// Update Adler-32 checksum from a byte array.
@@ -255,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_byte_buffer() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        let (vm, thread) = crate::test::thread().await?;
 
         // Test with zero length; should return unchanged adler
         let mut parameters = Parameters::default();
@@ -264,11 +288,26 @@ mod tests {
         parameters.push_int(0); // offset
         parameters.push_int(0); // length = 0
 
+        let result = update_byte_buffer(thread.clone(), parameters)?;
+        let adler = result.expect("adler value").as_i32()?;
+        assert_eq!(adler, 1);
+
+        // Test with native memory data at non-zero offset ("Wikipedia" -> 0x11e60398)
+        let payload = b"zzWikipediazz";
+        let addr = vm
+            .native_memory()
+            .allocate(payload.len())
+            .expect("allocate native memory");
+        vm.native_memory().write_bytes(addr, payload);
+        let mut parameters = Parameters::default();
+        parameters.push_int(1); // initial adler
+        parameters.push_long(addr);
+        parameters.push_int(2); // offset
+        parameters.push_int(9); // "Wikipedia"
         let result = update_byte_buffer(thread, parameters)?;
         let adler = result.expect("adler value").as_i32()?;
-
-        // Adler unchanged with zero length
-        assert_eq!(adler, 1);
+        assert_eq!(adler, 0x11e6_0398);
+        vm.native_memory().free(addr);
         Ok(())
     }
 }

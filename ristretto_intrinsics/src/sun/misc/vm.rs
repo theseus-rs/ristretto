@@ -19,11 +19,11 @@ pub fn initialize<T: Thread + 'static>(
     "sun/misc/VM.latestUserDefinedLoader0()Ljava/lang/ClassLoader;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn latest_user_defined_loader_0<T: Thread + 'static>(
+pub async fn latest_user_defined_loader_0<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    jdk::internal::misc::vm::latest_user_defined_loader_0(thread, parameters)
+    jdk::internal::misc::vm::latest_user_defined_loader_0(thread, parameters).await
 }
 
 #[cfg(test)]
@@ -41,7 +41,7 @@ mod tests {
     #[tokio::test]
     async fn test_latest_user_defined_loader_0() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = latest_user_defined_loader_0(thread, Parameters::default())?;
+        let result = latest_user_defined_loader_0(thread, Parameters::default()).await?;
         assert_eq!(result, Some(Value::Object(None)));
         Ok(())
     }
