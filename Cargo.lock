@@ -3677,8 +3677,11 @@ name = "ristretto_jimage"
 version = "0.35.0"
 dependencies = [
  "byteorder",
+ "flate2",
  "memchr",
  "memmap2",
+ "regex",
+ "ristretto_classfile",
  "ristretto_test_util",
  "tempfile",
  "thiserror 2.0.21",

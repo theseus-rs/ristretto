@@ -20,19 +20,40 @@
 
 use crate::attribute::Attributes;
 use crate::byte_source::ByteSource;
-use crate::header::{Header, IMAGE_MAGIC, IMAGE_MAGIC_INVERTED};
-use crate::index::Index;
+#[cfg(feature = "cli")]
+use crate::filter::IncludeFilter;
+use crate::header::{HEADER_SIZE, Header, IMAGE_MAGIC, IMAGE_MAGIC_INVERTED};
+use crate::index::{Index, build_full_name};
+use crate::operations::{
+    EntryInfo, ExtractReport, ImageInfo, extract_entries, is_tree_info_resource,
+};
+#[cfg(feature = "cli")]
+use crate::operations::{VerifyReport, verify_entries};
 use crate::{Error, Resource, Result};
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::path::Path;
 
-/// Endian detected from the magic number.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Byte order of a `JImage` file, detected from its magic number (`0xCAFEDADA`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Endian {
+    /// Little-endian byte order (`[0xDA, 0xDA, 0xFE, 0xCA]`).
     Little,
+    /// Big-endian byte order (`[0xCA, 0xFE, 0xDA, 0xDA]`).
     Big,
+}
+
+impl Endian {
+    /// Returns the native byte order of the current target platform.
+    #[must_use]
+    pub fn native() -> Self {
+        if cfg!(target_endian = "little") {
+            Self::Little
+        } else {
+            Self::Big
+        }
+    }
 }
 
 /// A representation of an Image file.
@@ -44,11 +65,11 @@ pub struct Image {
 }
 
 impl Image {
-    /// Creates a new `Image` instance from the given path.
+    /// Creates a new `Image` instance from the given file path.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path cannot be read or if it is not a valid Image path.
+    /// Returns an error if the path cannot be read or if it is not a valid Image file.
     ///
     /// # Examples
     ///
@@ -65,7 +86,20 @@ impl Image {
     /// ```
     pub fn from_file(path: &Path) -> Result<Self> {
         let byte_source = ByteSource::from(path)?;
-        let bytes = byte_source.get_bytes(0..28)?;
+        Self::from_byte_source(byte_source)
+    }
+
+    /// Creates a new `Image` instance from an in-memory `JImage` byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bytes` does not contain a valid `JImage` header.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_byte_source(ByteSource::Bytes(bytes))
+    }
+
+    fn from_byte_source(byte_source: ByteSource) -> Result<Self> {
+        let bytes = byte_source.get_bytes(0..HEADER_SIZE)?;
         let header_bytes = bytes.as_ref();
         let magic = header_bytes.get(..4).ok_or(Error::InvalidIndex(0))?;
         let endian = endian_from_magic(magic)?;
@@ -74,12 +108,23 @@ impl Image {
             Endian::Big => Header::from_bytes::<BigEndian>(header_bytes)?,
         };
 
-        let image = Self {
+        Ok(Self {
             endian,
             byte_source,
             header,
-        };
-        Ok(image)
+        })
+    }
+
+    /// Returns the byte order of this `JImage` file.
+    #[must_use]
+    pub fn endian(&self) -> Endian {
+        self.endian
+    }
+
+    /// Returns detailed header metadata for this `JImage` file (matching `jimage info`).
+    #[must_use]
+    pub fn info(&self) -> ImageInfo {
+        ImageInfo::from_header(&self.header)
     }
 
     /// Returns a reference to the underlying byte source.
@@ -92,11 +137,20 @@ impl Image {
         &self.header
     }
 
-    /// Retrieves a resource by name.
+    /// Loads the [`Resource`] at the given table slot index.
+    pub(crate) fn resource_at_slot(&'_ self, slot_index: usize) -> Result<Resource<'_>> {
+        match self.endian {
+            Endian::Little => Resource::from_bytes::<LittleEndian>(self, slot_index),
+            Endian::Big => Resource::from_bytes::<BigEndian>(self, slot_index),
+        }
+    }
+
+    /// Retrieves a resource by name, transparently decompressing compressed resources.
     ///
     /// # Errors
     ///
-    /// Returns an error if the resource cannot be found or if there is an issue reading it.
+    /// Returns an error if the resource cannot be found or if there is an issue reading or
+    /// decompressing it.
     ///
     /// # Examples
     ///
@@ -174,6 +228,9 @@ impl Image {
                 .ok_or(Error::InvalidIndex(offset_index))?;
             let attribute_offset = usize::try_from(T::read_u32(offset_bytes))?;
             let attributes = Attributes::from_slice(&attribute_data, attribute_offset)?;
+            if attributes.is_empty() {
+                continue;
+            }
             if string_from_table(&strings, attributes.parent_offset())? != b""
                 || string_from_table(&strings, attributes.base_offset())? != b"module-info"
                 || string_from_table(&strings, attributes.extension_offset())? != b"class"
@@ -189,7 +246,203 @@ impl Image {
         Ok(module_names)
     }
 
-    /// Returns an iterator over all resources in the Image file.
+    /// Returns all occupied entry full names in the image, sorted lexicographically (matching
+    /// `OpenJDK` `BasicImageReader.getEntryNames()`, including `/modules` and `/packages` entries).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    pub fn entry_names(&self) -> Result<Vec<String>> {
+        let entries = self.collect_entries(true, |_| true)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| entry.full_name().to_string())
+            .collect())
+    }
+
+    /// Lists all non-tree-info resource entries (excluding `/modules*` and `/packages*`) sorted by
+    /// full name, reading index metadata only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    pub fn list_entries(&self) -> Result<Vec<EntryInfo>> {
+        self.collect_entries(false, |_| true)
+    }
+
+    /// Lists non-tree-info resource entries matching `predicate`, sorted by full name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    pub fn list_entries_matching(
+        &self,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<Vec<EntryInfo>> {
+        self.collect_entries(false, predicate)
+    }
+
+    /// Lists non-tree-info resource entries matching an optional [`IncludeFilter`], sorted by full
+    /// name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    #[cfg(feature = "cli")]
+    pub fn list(&self, filter: Option<&IncludeFilter>) -> Result<Vec<EntryInfo>> {
+        match filter {
+            Some(filter) => self.collect_entries(false, |path| filter.matches(path)),
+            None => self.list_entries(),
+        }
+    }
+
+    /// Extracts all non-tree-info resources into `target_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, decompressing, directory creation, path-traversal validation,
+    /// or file writing fails.
+    pub fn extract_to(&self, target_dir: &Path) -> Result<ExtractReport> {
+        let entries = self.list_entries()?;
+        extract_entries(self, target_dir, &entries)
+    }
+
+    /// Extracts all non-tree-info resources matching `predicate` into `target_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, decompressing, directory creation, path-traversal validation,
+    /// or file writing fails.
+    pub fn extract_to_matching(
+        &self,
+        target_dir: &Path,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<ExtractReport> {
+        let entries = self.list_entries_matching(predicate)?;
+        extract_entries(self, target_dir, &entries)
+    }
+
+    /// Extracts non-tree-info resources matching an optional [`IncludeFilter`] into `target_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, decompressing, directory creation, path-traversal validation,
+    /// or file writing fails.
+    #[cfg(feature = "cli")]
+    pub fn extract(
+        &self,
+        target_dir: &Path,
+        filter: Option<&IncludeFilter>,
+    ) -> Result<ExtractReport> {
+        let entries = self.list(filter)?;
+        extract_entries(self, target_dir, &entries)
+    }
+
+    /// Verifies every `.class` entry (excluding `module-info.class`) matching an optional
+    /// [`IncludeFilter`] using `ristretto_classfile`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read. Individual `.class` verification
+    /// errors are collected inside the returned [`VerifyReport`].
+    #[cfg(feature = "cli")]
+    pub fn verify(&self, filter: Option<&IncludeFilter>) -> Result<VerifyReport> {
+        let entries = self.list(filter)?;
+        Ok(verify_entries(self, &entries))
+    }
+
+    fn collect_entries(
+        &self,
+        include_tree_info: bool,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<Vec<EntryInfo>> {
+        match self.endian {
+            Endian::Little => {
+                self.collect_entries_with_endian::<LittleEndian>(include_tree_info, predicate)
+            }
+            Endian::Big => {
+                self.collect_entries_with_endian::<BigEndian>(include_tree_info, predicate)
+            }
+        }
+    }
+
+    fn collect_entries_with_endian<T: ByteOrder>(
+        &self,
+        include_tree_info: bool,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<Vec<EntryInfo>> {
+        let attribute_offsets = self
+            .byte_source
+            .get_bytes(self.header.attribute_offsets()..self.header.attribute_data_offset())?;
+        let attribute_data = self
+            .byte_source
+            .get_bytes(self.header.attribute_data_offset()..self.header.strings_offset())?;
+        let strings = self
+            .byte_source
+            .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
+
+        let mut entries = Vec::with_capacity(self.header.resources_count());
+        for slot_index in 0..self.header.table_length() {
+            let offset_index = slot_index
+                .checked_mul(size_of::<u32>())
+                .ok_or(Error::InvalidIndex(slot_index))?;
+            let offset_end = offset_index
+                .checked_add(size_of::<u32>())
+                .ok_or(Error::InvalidIndex(offset_index))?;
+            let offset_bytes = attribute_offsets
+                .get(offset_index..offset_end)
+                .ok_or(Error::InvalidIndex(offset_index))?;
+            let attribute_offset = usize::try_from(T::read_u32(offset_bytes))?;
+            let attributes = Attributes::from_slice(&attribute_data, attribute_offset)?;
+            if attributes.is_empty() {
+                continue;
+            }
+
+            let module = optional_string_from_table(&strings, attributes.module_offset())?;
+            let parent = optional_string_from_table(&strings, attributes.parent_offset())?;
+            let base = optional_string_from_table(&strings, attributes.base_offset())?;
+            let extension = optional_string_from_table(&strings, attributes.extension_offset())?;
+            let full_name = build_full_name(&module, &parent, &base, &extension);
+
+            if !include_tree_info && is_tree_info_resource(&full_name) {
+                continue;
+            }
+            if !predicate(&full_name) {
+                continue;
+            }
+
+            entries.push(EntryInfo::new(
+                full_name,
+                attributes.offset(),
+                attributes.uncompressed_size(),
+                attributes.compressed_size(),
+                slot_index,
+            ));
+        }
+
+        entries.sort_by(|a, b| a.full_name().cmp(b.full_name()));
+        Ok(entries)
+    }
+
+    fn slot_is_empty(&self, slot_index: usize) -> bool {
+        let attr_offset = match self.endian {
+            Endian::Little => Index::get_attribute_offset::<LittleEndian>(self, slot_index),
+            Endian::Big => Index::get_attribute_offset::<BigEndian>(self, slot_index),
+        };
+        let Ok(attr_offset) = attr_offset else {
+            return false;
+        };
+        if attr_offset != 0 {
+            return false;
+        }
+        // Offset 0 is empty iff byte 0 of attribute data is ATTRIBUTE_END (0x00).
+        let pos = self.header.attribute_data_offset();
+        self.byte_source
+            .get_bytes(pos..(pos + 1))
+            .is_ok_and(|bytes| bytes.first() == Some(&0))
+    }
+
+    /// Returns an iterator over all occupied resources in the Image file.
     ///
     /// # Examples
     ///
@@ -209,10 +462,19 @@ impl Image {
     /// }
     /// ```
     pub fn iter(&self) -> ImageIterator<'_> {
+        let table_length = self.header.table_length();
+        let remaining = if table_length == self.header.resources_count() {
+            table_length
+        } else {
+            (0..table_length)
+                .filter(|&slot| !self.slot_is_empty(slot))
+                .count()
+        };
         ImageIterator {
             image: self,
             current_index: 0,
-            total_resources: self.header.table_length(),
+            total_slots: table_length,
+            remaining,
         }
     }
 }
@@ -221,6 +483,14 @@ fn string_from_table(strings: &[u8], offset: usize) -> Result<&[u8]> {
     let bytes = strings.get(offset..).ok_or(Error::InvalidIndex(offset))?;
     let length = memchr::memchr(0, bytes).ok_or(Error::InvalidIndex(offset))?;
     bytes.get(..length).ok_or(Error::InvalidIndex(offset))
+}
+
+fn optional_string_from_table(strings: &[u8], offset: usize) -> Result<std::borrow::Cow<'_, str>> {
+    if offset == 0 {
+        return Ok(std::borrow::Cow::Borrowed(""));
+    }
+    let bytes = string_from_table(strings, offset)?;
+    Ok(String::from_utf8_lossy(bytes))
 }
 
 /// Determines the endian from the magic bytes.
@@ -241,27 +511,32 @@ fn endian_from_magic(bytes: &[u8]) -> Result<Endian> {
 pub struct ImageIterator<'a> {
     image: &'a Image,
     current_index: usize,
-    total_resources: usize,
+    total_slots: usize,
+    remaining: usize,
 }
 
 impl<'a> Iterator for ImageIterator<'a> {
     type Item = Result<Resource<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current_index >= self.total_resources {
-            return None;
+        while self.current_index < self.total_slots {
+            let slot = self.current_index;
+            self.current_index += 1;
+            if self.image.slot_is_empty(slot) {
+                continue;
+            }
+            self.remaining = self.remaining.saturating_sub(1);
+            let resource_result = match self.image.endian {
+                Endian::Little => Resource::from_bytes::<LittleEndian>(self.image, slot),
+                Endian::Big => Resource::from_bytes::<BigEndian>(self.image, slot),
+            };
+            return Some(resource_result);
         }
-        let resource_result = match self.image.endian {
-            Endian::Little => Resource::from_bytes::<LittleEndian>(self.image, self.current_index),
-            Endian::Big => Resource::from_bytes::<BigEndian>(self.image, self.current_index),
-        };
-        self.current_index += 1;
-        Some(resource_result)
+        None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.total_resources.saturating_sub(self.current_index);
-        (remaining, Some(remaining))
+        (self.remaining, Some(self.remaining))
     }
 }
 
@@ -276,7 +551,7 @@ impl<'a> IntoIterator for &'a Image {
 
 impl ExactSizeIterator for ImageIterator<'_> {
     fn len(&self) -> usize {
-        self.total_resources.saturating_sub(self.current_index)
+        self.remaining
     }
 }
 
@@ -324,6 +599,7 @@ mod tests {
     fn test_big_endian_get_resource_and_iter() -> Result<()> {
         let temp_file = write_standard_big_endian_image()?;
         let image = Image::from_file(temp_file.path())?;
+        assert_eq!(image.endian(), Endian::Big);
 
         let module_info = image.get_resource(MODULE_INFO_NAME)?;
         assert_eq!(module_info.module(), "java.base");
@@ -376,6 +652,7 @@ mod tests {
     fn test_little_endian_get_resource_and_iter() -> Result<()> {
         let temp_file = write_standard_little_endian_image()?;
         let image = Image::from_file(temp_file.path())?;
+        assert_eq!(image.endian(), Endian::Little);
 
         let class = image.get_resource(STRING_NAME)?;
         assert_eq!(class.full_name(), STRING_NAME);

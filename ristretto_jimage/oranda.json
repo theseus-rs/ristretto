@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jimage"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jimage",
+          "binstall": "cargo binstall ristretto_jimage"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

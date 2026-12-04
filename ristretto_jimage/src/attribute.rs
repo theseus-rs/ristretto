@@ -61,6 +61,63 @@ pub(crate) struct Attributes {
 }
 
 impl Attributes {
+    /// Creates a new `Attributes` record with explicit field values.
+    #[must_use]
+    pub(crate) fn new(
+        module_offset: usize,
+        parent_offset: usize,
+        base_offset: usize,
+        extension_offset: usize,
+        offset: usize,
+        compressed_size: usize,
+        uncompressed_size: usize,
+    ) -> Self {
+        Self {
+            module_offset,
+            parent_offset,
+            base_offset,
+            extension_offset,
+            offset,
+            compressed_size,
+            uncompressed_size,
+        }
+    }
+
+    /// Encodes attributes into the compact `OpenJDK` `ImageLocation` wire format.
+    ///
+    /// Zero-valued attributes are omitted; each non-zero attribute is written as a 1-byte
+    /// `(kind << 3) | (byte_len - 1)` tag followed by `byte_len` big-endian value bytes,
+    /// terminated by a single `0x00` (`ATTRIBUTE_END`) byte.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        let fields: [(u8, u64); 7] = [
+            (1, self.module_offset as u64),
+            (2, self.parent_offset as u64),
+            (3, self.base_offset as u64),
+            (4, self.extension_offset as u64),
+            (5, self.offset as u64),
+            (6, self.compressed_size as u64),
+            (7, self.uncompressed_size as u64),
+        ];
+
+        for (kind, value) in fields {
+            if value == 0 {
+                continue;
+            }
+            let leading_zeros = value.leading_zeros();
+            let byte_index = (63 - leading_zeros) >> 3;
+            #[expect(clippy::cast_possible_truncation)]
+            let header = (kind << 3) | (byte_index as u8);
+            bytes.push(header);
+            for shift in (0..=byte_index).rev() {
+                let byte = ((value >> (shift * 8)) & 0xFF) as u8;
+                bytes.push(byte);
+            }
+        }
+        bytes.push(0);
+        bytes
+    }
+
     /// Parses attributes directly from an encoded attributes slice.
     pub(crate) fn from_slice(bytes: &[u8], mut offset: usize) -> Result<Self> {
         let mut attributes = Self::default();
@@ -178,6 +235,15 @@ impl Attributes {
         }
     }
 
+    /// Returns `true` if all location identity attributes are zero (an empty sentinel entry).
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.module_offset == 0
+            && self.parent_offset == 0
+            && self.base_offset == 0
+            && self.extension_offset == 0
+    }
+
     /// Returns the module offset.
     pub fn module_offset(&self) -> usize {
         self.module_offset
@@ -241,7 +307,9 @@ mod tests {
         let bytes = vec![
             9, 1, 191, 18, 7, 214, 127, 26, 7, 215, 162, 32, 1, 43, 6, 224, 205, 170, 57, 3, 160, 0,
         ];
-        assert_eq!(Attributes::from_slice(&bytes, 0)?.module_offset(), 447);
+        let parsed = Attributes::from_slice(&bytes, 0)?;
+        assert_eq!(parsed.module_offset(), 447);
+        assert_eq!(parsed.to_bytes(), bytes);
         let byte_source = ByteSource::Bytes(bytes);
         let attributes = Attributes::from_bytes(&byte_source, 0, byte_source.len()?)?;
         assert_eq!(attributes.module_offset(), 447);
@@ -251,6 +319,19 @@ mod tests {
         assert_eq!(attributes.offset(), 115_396_010);
         assert_eq!(attributes.compressed_size(), 0);
         assert_eq!(attributes.uncompressed_size(), 928);
+        Ok(())
+    }
+
+    #[test]
+    fn test_attributes_to_bytes_round_trip() -> Result<()> {
+        let attrs = Attributes::new(7, 0, 42, 1, 1024, 546, 1094);
+        let encoded = attrs.to_bytes();
+        let decoded = Attributes::from_slice(&encoded, 0)?;
+        assert_eq!(attrs, decoded);
+
+        let empty = Attributes::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_bytes(), vec![0]);
         Ok(())
     }
 

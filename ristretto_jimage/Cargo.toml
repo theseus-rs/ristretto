@@ -1,21 +1,40 @@
 [package]
 authors.workspace = true
 categories.workspace = true
-description = "JVM JImage Reader"
+description = "A Java compliant JImage reader, writer, library, and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jimage/"
 edition.workspace = true
-keywords = ["java", "jimage"]
+keywords = ["java", "jimage", "modules", "cli"]
 license.workspace = true
 name = "ristretto_jimage"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[package.metadata.wix]
+upgrade-guid = "36F5588A-56FF-4592-8982-1443B43BD2FA"
+path-guid = "94980218-2330-4729-ADC9-13285A04E197"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jimage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jimage"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [lints]
 workspace = true
 
 [dependencies]
 byteorder = { workspace = true }
+flate2 = { workspace = true }
 memchr = { workspace = true }
+regex = { workspace = true, optional = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0", optional = true }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -24,3 +43,7 @@ memmap2 = { workspace = true }
 [dev-dependencies]
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:regex", "dep:ristretto_classfile"]
