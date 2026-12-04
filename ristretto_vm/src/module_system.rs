@@ -2118,4 +2118,95 @@ mod tests {
         );
         assert!(result.is_ok());
     }
+
+    #[tokio::test]
+    async fn test_boot_layer_add_reads_all_unnamed() -> Result<()> {
+        let configuration = ConfigurationBuilder::new()
+            .java_version(ristretto_classloader::JAVA_21_VERSION)
+            .add_read(ModuleRead::new("java.base", "ALL-UNNAMED"))
+            .build()?;
+        let vm = crate::VM::new(configuration).await?;
+        let boot_layer = vm
+            .try_invoke(
+                "java.lang.ModuleLayer",
+                "boot()Ljava/lang/ModuleLayer;",
+                &[] as &[Value],
+            )
+            .await?;
+        let system_loader = vm
+            .try_invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?;
+        let unnamed = vm
+            .try_invoke(
+                "java.lang.ClassLoader",
+                "getUnnamedModule()Ljava/lang/Module;",
+                std::slice::from_ref(&system_loader),
+            )
+            .await?;
+
+        let java_base_name = vm
+            .object("java.lang.String", "Ljava/lang/String;", &["java.base"])
+            .await?;
+        let java_base_opt = vm
+            .try_invoke(
+                "java.lang.ModuleLayer",
+                "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                &[boot_layer.clone(), java_base_name],
+            )
+            .await?;
+        let java_base = vm
+            .try_invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                std::slice::from_ref(&java_base_opt),
+            )
+            .await?;
+        let base_can_read_unnamed = vm
+            .try_invoke(
+                "java.lang.Module",
+                "canRead(Ljava/lang/Module;)Z",
+                &[java_base, unnamed.clone()],
+            )
+            .await?
+            .as_bool()?;
+        assert!(
+            base_can_read_unnamed,
+            "java.base should read unnamed module when configured with --add-reads java.base=ALL-UNNAMED"
+        );
+
+        let java_logging_name = vm
+            .object("java.lang.String", "Ljava/lang/String;", &["java.logging"])
+            .await?;
+        let java_logging_opt = vm
+            .try_invoke(
+                "java.lang.ModuleLayer",
+                "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                &[boot_layer, java_logging_name],
+            )
+            .await?;
+        let java_logging = vm
+            .try_invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                std::slice::from_ref(&java_logging_opt),
+            )
+            .await?;
+        let logging_can_read_unnamed = vm
+            .try_invoke(
+                "java.lang.Module",
+                "canRead(Ljava/lang/Module;)Z",
+                &[java_logging, unnamed],
+            )
+            .await?
+            .as_bool()?;
+        assert!(
+            !logging_can_read_unnamed,
+            "java.logging should not read unnamed module without --add-reads"
+        );
+        Ok(())
+    }
 }

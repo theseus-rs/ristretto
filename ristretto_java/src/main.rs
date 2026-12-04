@@ -179,12 +179,7 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
 
     if let Some(properties) = &cli.properties {
         for property in properties {
-            let (key, value) = property.split_once('=').unwrap_or((property.as_str(), ""));
-            if key.is_empty() {
-                return Err(InternalError(
-                    ["Invalid system property key: ", property].concat(),
-                ));
-            }
+            let (key, value) = parse_system_property(property)?;
             configuration_builder = configuration_builder.add_system_property(key, value);
         }
     }
@@ -349,6 +344,19 @@ async fn run_signal_shutdown(
     }
 }
 
+fn parse_system_property(property: &str) -> Result<(&str, &str)> {
+    let (key, value) = match property.split_once('=') {
+        Some((key, value)) => (key, value),
+        None => (property, ""),
+    };
+    if key.is_empty() {
+        return Err(InternalError(format!(
+            "Invalid system property: -D{property}"
+        )));
+    }
+    Ok((key, value))
+}
+
 fn process_error(error: Error) -> Result<()> {
     let Throwable(throwable) = &error else {
         eprintln!("{error}");
@@ -439,5 +447,25 @@ mod tests {
         let result = common_main(cli, &mut vm_holder).await;
         assert!(result.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_system_property_key_value() -> Result<()> {
+        assert_eq!(parse_system_property("foo=bar")?, ("foo", "bar"));
+        assert_eq!(parse_system_property("foo=a=b")?, ("foo", "a=b"));
+        assert_eq!(parse_system_property("foo=")?, ("foo", ""));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_system_property_key_only() -> Result<()> {
+        assert_eq!(parse_system_property("foo")?, ("foo", ""));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_system_property_empty_key_rejected() {
+        assert!(parse_system_property("").is_err());
+        assert!(parse_system_property("=value").is_err());
     }
 }

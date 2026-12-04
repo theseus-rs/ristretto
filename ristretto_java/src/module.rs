@@ -50,7 +50,9 @@ pub fn apply_module_configuration(
     if let Some(read_arguments) = cli.add_reads.take() {
         for read_argument in read_arguments {
             if let Some(read) = parse_read(&read_argument) {
-                builder = builder.add_read(read);
+                for target in read.target.split(',').filter(|t| !t.is_empty()) {
+                    builder = builder.add_read(ModuleRead::new(&read.source, target));
+                }
             }
         }
     }
@@ -58,7 +60,7 @@ pub fn apply_module_configuration(
     if let Some(export_arguments) = cli.add_exports.take() {
         for export_argument in export_arguments {
             if let Some(export) = parse_export(&export_argument) {
-                for target in export.target.split(',') {
+                for target in export.target.split(',').filter(|t| !t.is_empty()) {
                     builder = builder.add_export(ModuleExport::new(
                         &export.source,
                         &export.package,
@@ -72,7 +74,10 @@ pub fn apply_module_configuration(
     if let Some(opens_arguments) = cli.add_opens.take() {
         for opens_argument in opens_arguments {
             if let Some(opens) = parse_opens(&opens_argument) {
-                builder = builder.add_opens(opens);
+                for target in opens.target.split(',').filter(|t| !t.is_empty()) {
+                    builder =
+                        builder.add_opens(ModuleOpens::new(&opens.source, &opens.package, target));
+                }
             }
         }
     }
@@ -261,7 +266,9 @@ mod tests {
         let args = vec![
             "java",
             "--add-reads",
-            "valid=read,invalid",
+            "valid=read",
+            "--add-reads",
+            "invalid",
             "--add-exports",
             "valid/pkg=target",
             "--add-exports",
@@ -293,5 +300,33 @@ mod tests {
         let patch = &config.patch_modules()[0];
         assert_eq!("valid", patch.module);
         assert_eq!(PathBuf::from("/path"), patch.path);
+    }
+
+    #[test]
+    fn test_multi_target_add_reads_and_add_opens() {
+        let args = vec![
+            "java",
+            "--add-reads",
+            "my.mod=java.sql,ALL-UNNAMED",
+            "--add-opens",
+            "java.base/java.lang=my.mod,ALL-UNNAMED",
+        ];
+        let mut cli = Arguments::parse_from(args);
+        let builder = apply_module_configuration(&mut cli, ConfigurationBuilder::new());
+        let config = builder.build().unwrap();
+
+        assert_eq!(2, config.add_reads().len());
+        assert_eq!("my.mod", config.add_reads()[0].source);
+        assert_eq!("java.sql", config.add_reads()[0].target);
+        assert_eq!("my.mod", config.add_reads()[1].source);
+        assert_eq!("ALL-UNNAMED", config.add_reads()[1].target);
+
+        assert_eq!(2, config.add_opens().len());
+        assert_eq!("java.base", config.add_opens()[0].source);
+        assert_eq!("java.lang", config.add_opens()[0].package);
+        assert_eq!("my.mod", config.add_opens()[0].target);
+        assert_eq!("java.base", config.add_opens()[1].source);
+        assert_eq!("java.lang", config.add_opens()[1].package);
+        assert_eq!("ALL-UNNAMED", config.add_opens()[1].target);
     }
 }
