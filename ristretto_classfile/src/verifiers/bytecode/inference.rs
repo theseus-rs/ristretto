@@ -189,18 +189,8 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
     ///
     /// Returns an error if verification fails.
     pub fn verify(&mut self) -> Result<()> {
-        // Validate exception table
-        validate_exception_table(self.exception_table, &self.code_info)?;
-
-        if self.code.iter().any(|i| {
-            matches!(
-                i,
-                Instruction::Jsr(_)
-                    | Instruction::Jsr_w(_)
-                    | Instruction::Ret(_)
-                    | Instruction::Ret_w(_)
-            )
-        }) {
+        if self.has_subroutines() {
+            validate_exception_table(self.exception_table, &self.code_info)?;
             if self.major_version >= 51
                 || !self
                     .config
@@ -213,6 +203,28 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             }
             return self.verify_subroutines();
         }
+
+        self.infer_frames()?;
+        Ok(())
+    }
+
+    /// Runs type-inference dataflow analysis and returns the initial frame and
+    /// the inferred entry frame for each instruction index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verification fails or the method uses legacy
+    /// `jsr`/`ret` subroutines.
+    pub(crate) fn infer_frames(&mut self) -> Result<(Frame, Vec<Option<Frame>>)> {
+        // Validate exception table
+        validate_exception_table(self.exception_table, &self.code_info)?;
+
+        if self.has_subroutines() {
+            return Err(VerifyError::VerifyError(
+                "Legacy subroutines (jsr/ret) are not supported in StackMapTable".to_string(),
+            ));
+        }
+
         // Create initial frame
         let initial_frame = self.create_initial_frame()?;
 
@@ -221,7 +233,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         let initial = frames
             .get_mut(0)
             .ok_or_else(|| VerifyError::VerifyError("Missing initial instruction".to_string()))?;
-        *initial = Some(initial_frame);
+        *initial = Some(initial_frame.clone());
 
         // Worklist-based dataflow analysis
         let mut worklist = Worklist::new(self.code_info.instruction_count());
@@ -292,7 +304,24 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             self.process_exception_handlers(offset, &frame, &mut frames, &mut worklist)?;
         }
 
-        Ok(())
+        Ok((initial_frame, frames))
+    }
+
+    /// Consumes the verifier and returns its validated instruction boundary table.
+    pub(crate) fn into_code_info(self) -> CodeInfo {
+        self.code_info
+    }
+
+    fn has_subroutines(&self) -> bool {
+        self.code.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Jsr(_)
+                    | Instruction::Jsr_w(_)
+                    | Instruction::Ret(_)
+                    | Instruction::Ret_w(_)
+            )
+        })
     }
 
     /// Analyze each legacy subroutine in its calling context, keeping return addresses distinct.
