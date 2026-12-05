@@ -229,6 +229,10 @@ mod native {
         i32::try_from(bits).unwrap_or(0)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles both CNG and legacy CryptoAPI private key acquisition"
+    )]
     fn acquire_private_key_for_cert(p_cert: *const CERT_CONTEXT) -> Option<OwnedKeyHandles> {
         let mut h_prov_or_key: usize = 0;
         let mut key_spec: u32 = 0;
@@ -406,6 +410,10 @@ mod native {
         KeyStore(String),
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Windows certificate store import, friendly name, and private key binding"
+    )]
     pub(super) fn store_certificate_native(
         store_name: &str,
         location: i32,

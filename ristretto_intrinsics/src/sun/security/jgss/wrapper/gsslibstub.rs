@@ -1686,6 +1686,7 @@ mod ops {
     ) -> Result<Vec<Vec<u8>>, GssErrorInfo> {
         Err(GssErrorInfo::simple(JAVA_GSS_FAILURE))
     }
+    #[expect(clippy::unnecessary_wraps, reason = "matches native module signature")]
     pub(super) fn release_name(
         _gss: &GssState,
         _p_mech: i64,
@@ -1745,6 +1746,7 @@ mod ops {
     ) -> Result<i64, GssErrorInfo> {
         Err(GssErrorInfo::simple(JAVA_GSS_FAILURE))
     }
+    #[expect(clippy::unnecessary_wraps, reason = "matches native module signature")]
     pub(super) fn release_cred(
         _gss: &GssState,
         _p_mech: i64,
@@ -1845,6 +1847,7 @@ mod ops {
         }
         Err(GssErrorInfo::simple(JAVA_GSS_FAILURE))
     }
+    #[expect(clippy::unnecessary_wraps, reason = "matches native module signature")]
     pub(super) fn delete_context(
         _gss: &GssState,
         _p_mech: i64,

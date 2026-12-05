@@ -328,7 +328,8 @@ mod macos_ffi {
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[async_recursion::async_recursion]
+#[cfg_attr(target_family = "wasm", async_recursion::async_recursion(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_recursion::async_recursion)]
 async fn node_to_java_jdk8<T: Thread + 'static>(
     thread: &Arc<T>,
     node: &ConfigNode,

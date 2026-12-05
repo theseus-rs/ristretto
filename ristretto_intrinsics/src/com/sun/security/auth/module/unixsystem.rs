@@ -183,7 +183,7 @@ pub fn get_unix_info_windows_ge_v11<T: Thread + 'static>(
     .into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests {
     use super::*;
 

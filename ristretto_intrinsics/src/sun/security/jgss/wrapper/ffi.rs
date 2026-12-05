@@ -733,9 +733,12 @@ impl fmt::Debug for GssInner {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Releasing native GSS-API contexts, credentials, names, and OID sets on VM drop"
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        unsafe_code,
+        reason = "Releasing native GSS-API contexts, credentials, names, and OID sets on VM drop"
+    )
 )]
 impl GssInner {
     pub(crate) fn cleanup_native(&mut self) {

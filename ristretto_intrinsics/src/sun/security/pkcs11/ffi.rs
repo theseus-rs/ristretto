@@ -1,16 +1,21 @@
 //! PKCS#11 Cryptoki v2.40 / v3.0 C ABI structures, function tables, NSS Secmod structures,
 //! and per-VM native module handle tables.
 
-#![expect(
-    unsafe_code,
-    reason = "PKCS#11 and NSS Secmod intrinsics load and invoke native C libraries via FFI"
+#![cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        unsafe_code,
+        reason = "PKCS#11 and NSS Secmod intrinsics load and invoke native C libraries via FFI"
+    )
 )]
 
 #[cfg(not(target_family = "wasm"))]
 use libloading::Library;
+#[cfg(not(target_family = "wasm"))]
 use parking_lot::RwLock;
 use portable_atomic::{AtomicBool, AtomicI64, Ordering};
 use ristretto_types::{Result, Thread, VM};
+#[cfg(not(target_family = "wasm"))]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::fmt;

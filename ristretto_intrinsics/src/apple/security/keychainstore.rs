@@ -1392,7 +1392,7 @@ mod tests {
             "expected macOS SystemRootCertificates.keychain to contain trusted roots"
         );
         for entry in &scanned.trusted_certs {
-            assert_ne!(entry.alias, "");
+            assert!(!entry.alias.is_empty());
             assert_eq!(entry.der.first(), Some(&0x30));
             if !entry.trust_tokens.is_empty() {
                 assert_eq!(entry.trust_tokens.last(), Some(&None));

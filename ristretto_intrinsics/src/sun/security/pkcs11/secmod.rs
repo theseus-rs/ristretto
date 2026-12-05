@@ -448,6 +448,8 @@ pub fn nss_version_check<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_family = "wasm")]
+    use ristretto_types::JavaObject;
 
     #[tokio::test]
     async fn test_nss_error_and_null_paths() -> Result<()> {

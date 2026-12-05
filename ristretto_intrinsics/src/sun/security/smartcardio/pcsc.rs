@@ -52,9 +52,20 @@ fn context_to_jlong(value: PcscContext) -> i64 {
     {
         u64::try_from(value).unwrap_or(0).cast_signed()
     }
-    #[cfg(not(target_family = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         i64::from(value)
+    }
+    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    {
+        #[cfg(target_pointer_width = "64")]
+        {
+            value
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            i64::from(value)
+        }
     }
 }
 
@@ -64,9 +75,20 @@ fn handle_to_jlong(value: PcscHandle) -> i64 {
     {
         u64::try_from(value).unwrap_or(0).cast_signed()
     }
-    #[cfg(not(target_family = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         i64::from(value)
+    }
+    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    {
+        #[cfg(target_pointer_width = "64")]
+        {
+            value
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            i64::from(value)
+        }
     }
 }
 
@@ -533,6 +555,8 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     use crate::sun::security::smartcardio::platformpcsc;
+    #[cfg(target_family = "wasm")]
+    use ristretto_classloader::Reference;
 
     #[tokio::test]
     async fn test_null_and_bounds_checks() -> Result<()> {

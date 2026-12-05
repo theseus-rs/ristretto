@@ -6,37 +6,45 @@
     )
 )]
 
+#[cfg(not(target_family = "wasm"))]
 use crate::sun::security::pkcs11::convert::{
     NativeMechanism, NativeTemplate, ck_attr_bytes_to_java, ck_ulong_to_jlong, ck_ulong_to_u64,
     ck_ulong_to_usize, deserialize_native_key_info, jlong_to_ck_ulong, new_byte_array, new_ck_info,
     new_ck_mechanism_info, new_ck_session_info, new_ck_slot_info, new_ck_token_info,
-    new_ck_version, new_long_array, read_input_bytes, serialize_native_key_info, signed_to_bytes,
-    throw_pkcs11_exception, throw_pkcs11_runtime_exception, u64_to_ck_ulong, usize_to_ck_ulong,
-    validate_output_bounds, write_output_bytes,
+    new_long_array, read_input_bytes, serialize_native_key_info, signed_to_bytes,
+    throw_pkcs11_runtime_exception, u64_to_ck_ulong, usize_to_ck_ulong, validate_output_bounds,
+    write_output_bytes,
+};
+use crate::sun::security::pkcs11::convert::{new_ck_version, throw_pkcs11_exception};
+use crate::sun::security::pkcs11::ffi::{
+    CK_UNAVAILABLE_INFORMATION, CKR_OK, CkAttribute, CkRv, pkcs11_state,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::sun::security::pkcs11::ffi::Pkcs11Module;
 use crate::sun::security::pkcs11::ffi::{
-    CK_UNAVAILABLE_INFORMATION, CKA_ALWAYS_SENSITIVE, CKA_BASE, CKA_CLASS, CKA_COEFFICIENT,
-    CKA_DECRYPT, CKA_DERIVE, CKA_EC_PARAMS, CKA_EC_POINT, CKA_ENCRYPT, CKA_EXPONENT_1,
-    CKA_EXPONENT_2, CKA_EXTRACTABLE, CKA_KEY_TYPE, CKA_LOCAL, CKA_MODIFIABLE, CKA_MODULUS,
-    CKA_NEVER_EXTRACTABLE, CKA_PRIME, CKA_PRIME_1, CKA_PRIME_2, CKA_PRIVATE, CKA_PRIVATE_EXPONENT,
-    CKA_PUBLIC_EXPONENT, CKA_SENSITIVE, CKA_SIGN, CKA_SUBPRIME, CKA_TOKEN, CKA_UNWRAP, CKA_VALUE,
-    CKA_VALUE_BITS, CKA_VALUE_LEN, CKA_VERIFY, CKA_WRAP, CKK_DH, CKK_DSA, CKK_EC, CKK_RSA,
+    CKA_ALWAYS_SENSITIVE, CKA_BASE, CKA_CLASS, CKA_COEFFICIENT, CKA_DECRYPT, CKA_DERIVE,
+    CKA_EC_PARAMS, CKA_EC_POINT, CKA_ENCRYPT, CKA_EXPONENT_1, CKA_EXPONENT_2, CKA_EXTRACTABLE,
+    CKA_KEY_TYPE, CKA_LOCAL, CKA_MODIFIABLE, CKA_MODULUS, CKA_NEVER_EXTRACTABLE, CKA_PRIME,
+    CKA_PRIME_1, CKA_PRIME_2, CKA_PRIVATE, CKA_PRIVATE_EXPONENT, CKA_PUBLIC_EXPONENT,
+    CKA_SENSITIVE, CKA_SIGN, CKA_SUBPRIME, CKA_TOKEN, CKA_UNWRAP, CKA_VALUE, CKA_VALUE_BITS,
+    CKA_VALUE_LEN, CKA_VERIFY, CKA_WRAP, CKK_DH, CKK_DSA, CKK_EC, CKK_RSA,
     CKM_SSL3_KEY_AND_MAC_DERIVE, CKM_TLS_KEY_AND_MAC_DERIVE, CKM_TLS_PRF,
     CKM_TLS12_KEY_AND_MAC_DERIVE, CKO_PRIVATE_KEY, CKO_PUBLIC_KEY, CKO_SECRET_KEY,
     CKR_ARGUMENTS_BAD, CKR_ATTRIBUTE_SENSITIVE, CKR_ATTRIBUTE_TYPE_INVALID, CKR_BUFFER_TOO_SMALL,
-    CKR_FUNCTION_FAILED, CKR_MECHANISM_PARAM_INVALID, CKR_OK, CkAttribute, CkAttributeType,
-    CkBbool, CkCInitializeArgs, CkInfo, CkMechanismInfo, CkObjectHandle, CkRv, CkSessionHandle,
-    CkSessionInfo, CkSlotId, CkSlotInfo, CkTokenInfo, CkUlong, pkcs11_state,
+    CKR_FUNCTION_FAILED, CKR_MECHANISM_PARAM_INVALID, CkAttributeType, CkBbool, CkCInitializeArgs,
+    CkInfo, CkMechanismInfo, CkObjectHandle, CkSessionHandle, CkSessionInfo, CkSlotId, CkSlotInfo,
+    CkTokenInfo, CkUlong, Pkcs11Module,
 };
 use ristretto_classfile::VersionSpecification::{Between, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21};
-use ristretto_classloader::{FlatReference, Value};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_classloader::FlatReference;
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::{IoException, NullPointerException};
 use ristretto_types::{Parameters, Result, Thread};
+#[cfg(not(target_family = "wasm"))]
 use std::ffi::c_void;
+#[cfg(not(target_family = "wasm"))]
 use std::ptr;
 use std::sync::Arc;
 
@@ -127,6 +135,10 @@ async fn get_module<T: Thread + 'static>(
 }
 
 #[cfg(target_family = "wasm")]
+#[expect(
+    clippy::unused_async,
+    reason = "matches async error-constructor helpers used by PKCS#11 intrinsics"
+)]
 async fn wasm_unsupported<T: Thread + 'static>(thread: &Arc<T>) -> ristretto_types::Error {
     let _ = thread;
     IoException("PKCS#11 native libraries are not supported on WebAssembly".to_string()).into()

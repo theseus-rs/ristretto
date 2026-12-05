@@ -18,6 +18,10 @@ use windows_sys::Win32::Security::Cryptography::{
     unsafe_code,
     reason = "CPublicKey.getPublicKeyBlob exports public keys via CryptoAPI or CNG"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exports both CryptoAPI and CNG RSA/EC public key blobs"
+)]
 fn export_public_key_blob_native(
     h_crypt_prov: usize,
     h_crypt_key: usize,
