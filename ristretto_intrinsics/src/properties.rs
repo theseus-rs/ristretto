@@ -85,6 +85,33 @@ fn join_boot_class_path(paths: &[std::path::PathBuf]) -> Result<String> {
     }
 }
 
+/// Returns all standard Java system properties merged with VM-configured `-D` overrides and
+/// essential VM metadata properties (`java.home`, `java.vm.*`, `sun.boot.library.path`).
+pub(crate) fn merged_system_properties<V: VM>(vm: &V) -> Result<AHashMap<String, String>> {
+    let base = system_properties(vm)?;
+    let mut merged: AHashMap<String, String> = base
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_owned()))
+        .collect();
+
+    #[cfg(target_os = "windows")]
+    let boot_library_path = vm.java_home().join("bin");
+    #[cfg(not(target_os = "windows"))]
+    let boot_library_path = vm.java_home().join("lib");
+    merged
+        .entry("sun.boot.library.path".to_string())
+        .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
+    merged
+        .entry("jdk.module.illegal.native.access".to_string())
+        .or_insert_with(|| "allow".to_string());
+
+    for (key, value) in vm.system_properties() {
+        merged.insert(key.clone(), value.clone());
+    }
+
+    Ok(merged)
+}
+
 /// Creates a map of all standard Java system properties.
 ///
 /// This function initializes a collection of system properties that should be available in a Java

@@ -594,6 +594,26 @@ impl NativeMemory {
     pub fn contains_range(&self, address: i64, len: usize) -> bool {
         self.read_with(address, len, |_| ()).is_some()
     }
+
+    /// Invokes `f` with the raw host pointer and byte length of the live allocation slice
+    /// `[address, address + len)` while holding the allocation's read lock so the backing
+    /// buffer remains pinned and cannot be freed concurrently.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_host_range<F, R>(&self, address: i64, len: usize, f: F) -> Option<R>
+    where
+        F: FnOnce(*const u8, usize) -> R,
+    {
+        let guard = self.memory.read();
+        let (&base, buf_lock) = guard.range(..=address).next_back()?;
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        let end = offset.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        let ptr = buf.blocks.as_ptr().cast::<u8>().wrapping_add(offset);
+        Some(f(ptr, len))
+    }
 }
 
 fn offset_from_base(address: i64, base: i64) -> usize {
@@ -795,6 +815,17 @@ mod tests {
         let mem = NativeMemory::new();
         let addr = allocate(&mem, 4);
         assert_eq!(mem.try_read_bytes(addr + 2, 4), None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_with_host_range() {
+        let mem = NativeMemory::new();
+        let addr = allocate(&mem, 64);
+        let res = mem.with_host_range(addr + 8, 16, |ptr, len| (ptr.expose_provenance(), len));
+        let expected_addr = usize::try_from(addr + 8).expect("valid address");
+        assert_eq!(res, Some((expected_addr, 16)));
+        assert_eq!(mem.with_host_range(addr + 56, 16, |_, len| len), None);
     }
 
     #[test]
