@@ -72,7 +72,7 @@ id = "API.INVOKE.UNREFLECT_ACCESS"
 spec = ["mhs"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Lookup.unreflect and revealDirect preserve member metadata, and publicLookup rejects private members."
+expect = "Unreflect preserves virtual and special dispatch, field access, and constructor identity. Direct handles reveal their original members, and publicLookup rejects private members."
 
 [[case]]
 id = "API.INVOKE.CONSTANT_BOOTSTRAPS"
@@ -125,3 +125,10 @@ isolated = true
 test_arguments = "method_invoke;mh_invoke_exact;bmh_insert_args;constructor_exit"
 evidence = ["Test.java#main"]
 expect = "System.exit invoked through Method.invoke, MethodHandle.invokeExact, BoundMethodHandle insertArguments, or findConstructor propagates the exit code directly and executes the target exactly once."
+
+[[case]]
+id = "API.INVOKE.LOOP_AND_CLEANUP"
+spec = ["mhs"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "countedLoop and iteratedLoop carry a long accumulator, and tryFinally runs cleanup on normal and exceptional exits."

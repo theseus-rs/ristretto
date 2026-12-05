@@ -5,6 +5,7 @@ id_prefix = "API.MODULES."
 inventory = true
 
 [spec]
+sound = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/javax/sound/sampled/AudioSystem.html"
 awt = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/package-summary.html"
 java2d = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/Graphics2D.html"
 image = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/image/package-summary.html"
@@ -35,7 +36,7 @@ spec = ["java2d", "image"]
 java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
-expect = "Headless Graphics2D renders shapes, paths, clips, AlphaComposite/XOR compositing, blits, scaling, transforms, and copyArea across standard BufferedImage types."
+expect = "Headless Graphics2D renders centered antialiased strokes, fractional fills, paths, clips, AlphaComposite/XOR compositing, transparent image blits over a supplied background, scaling, transforms, and copyArea across standard BufferedImage types."
 
 [[case]]
 id = "API.MODULES.JAVA2D_IMAGING_AND_IMAGEIO"
@@ -43,7 +44,7 @@ spec = ["image", "imageio"]
 java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
-expect = "ConvolveOp, AffineTransformOp, LookupOp, and ImageIO PNG/GIF/JPEG encode/decode roundtrip accurately in headless mode."
+expect = "ConvolveOp, AffineTransformOp, and LookupOp operate on images and interleaved byte and unsigned-short raster samples. Convolution and reflection honor the channel masks and offsets of packed RGB and ARGB child rasters. ImageIO encodes and decodes PNG, GIF, and JPEG in headless mode."
 
 [[case]]
 id = "API.MODULES.JAVA2D_COLOR_MANAGEMENT"
@@ -60,3 +61,69 @@ java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
 expect = "Font.createFont, FontMetrics, GlyphVector outlines/shaping, TextLayout, and Graphics2D.drawString rasterization work consistently in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_ICC_RASTER_CHAIN"
+spec = ["color", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "A ColorConvertOp profile chain converts unsigned-short gray samples to sRGB and preserves the neutral axis across raster precisions. Serialized 8-bit and 16-bit ICC lookup tables permute color channels and invert the mapping through PCS XYZ."
+
+[[case]]
+id = "API.MODULES.JAVA2D_COMPOSITES_AND_RASTER_VIEWS"
+spec = ["java2d", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "All Porter-Duff rules select the expected opaque or transparent pixel, and clipped draws into translated raster views leave the parent border intact across standard image formats."
+
+[[case]]
+id = "API.MODULES.JAVA2D_CUSTOM_COLOR_MODELS"
+spec = ["java2d", "image", "color"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Graphics2D blits preserve primary colors and transparency in packed and unsigned-short palettes and custom direct color models, without modifying adjacent packed indices. Animated indexed images preserve colors across palette changes and negative scanline strides."
+
+[[case]]
+id = "API.MODULES.JAVA2D_NATIVE_RASTER_ELEMENTS"
+spec = ["java2d", "image"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+jvm_args = ["--add-exports=java.desktop/sun.awt.image=ALL-UNNAMED"]
+expect = "Raw native pixel access in a translated subimage matches OpenJDK for byte, short, int, interleaved and bit-packed storage. Writes preserve the surrounding parent raster."
+
+[[case]]
+id = "API.MODULES.JAVA2D_NATIVE_RENDER_LOOPS"
+spec = ["java2d", "image"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+jvm_args = ["--add-exports=java.desktop/sun.java2d=ALL-UNNAMED", "--add-exports=java.desktop/sun.java2d.loops=ALL-UNNAMED", "--add-exports=java.desktop/sun.java2d.pipe=ALL-UNNAMED"]
+expect = "Native drawing loops match OpenJDK pixel for pixel for clipped, translated open and closed polygon contours, filled sheared parallelograms and centered parallelogram outlines. Alpha tiles intersect a multi-rectangle clip without overwriting scanline padding."
+
+[[case]]
+id = "API.MODULES.JAVA2D_TOOLKIT_IMAGE_DECODERS"
+spec = ["java2d", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+timeout_secs = 120
+expect = "Toolkit image decoding preserves GIF palette, transparency and interlaced row order, and decodes baseline and progressive grayscale and color JPEG scans with the expected dimensions and pixel colors."
+
+[[case]]
+id = "API.MODULES.JAVA2D_COMPOSITING_RULES"
+spec = ["java2d", "image"]
+java = "$all"
+system_properties = { "java.awt.headless" = "true" }
+evidence = ["Test.java#main"]
+expect = "All twelve AlphaComposite rules preserve premultiplied channel and alpha values. Blitting translated subimages respects offsets for all standard BufferedImage types."
+
+[[case]]
+id = "API.MODULES.SAMPLED_AUDIO_FRAMES"
+spec = ["sound"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "WAVE and AIFF preserve PCM frames and channel order. An available output line accepts complete frames and releases its resources on close."

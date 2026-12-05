@@ -1,6 +1,6 @@
 use super::*;
 use crate::jdk::jfr::internal::state::TICKS_PER_SECOND;
-use ristretto_types::{JavaObject, Parameters};
+use ristretto_types::{JavaObject, Parameters, VM};
 
 #[tokio::test]
 async fn test_lifecycle_and_clocks() -> Result<()> {
@@ -286,4 +286,77 @@ async fn test_abort_throws_internal_error() {
     let msg = "disk full".to_object(&thread).await.expect("string");
     let err = abort(thread, Parameters::new(vec![msg])).unwrap_err();
     assert!(err.to_string().contains("disk full"));
+}
+
+#[tokio::test]
+async fn flushing_writers_preserves_committed_and_unfinished_events() -> Result<()> {
+    for version in [
+        ristretto_classloader::JAVA_17_VERSION,
+        ristretto_classloader::JAVA_25_VERSION,
+    ] {
+        let (vm, _) = crate::test::version_thread(version).await?;
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("primordial thread")
+            .thread
+            .clone();
+        begin_recording(thread.clone(), Parameters::default())?;
+        let legacy = version == ristretto_classloader::JAVA_17_VERSION;
+        let writer = if legacy {
+            new_event_writer_0(thread.clone(), Parameters::default()).await?
+        } else {
+            new_event_writer_1(thread.clone(), Parameters::default()).await?
+        }
+        .expect("writer");
+        let field = |name| -> Result<i64> { Ok(writer.as_object_ref()?.value(name)?.as_i64()?) };
+        let base = field("startPosition")?;
+        let capacity = field("maxPosition")? - base;
+        let memory = vm.native_memory();
+        memory.write_bytes(base, b"abcdefgh");
+        writer
+            .as_object_mut()?
+            .set_value("startPosition", Value::Long(base + 3))?;
+        let args =
+            |requested| Parameters::new(vec![writer.clone(), Value::Int(5), Value::Int(requested)]);
+        let requested = i32::try_from(capacity)?;
+        if legacy {
+            assert_eq!(
+                flush_1(thread.clone(), args(requested))?,
+                Some(Value::from(false))
+            );
+        } else {
+            assert_eq!(flush_2(thread.clone(), args(requested))?, None);
+        }
+        let new_base = field("startPosition")?;
+        assert_ne!(new_base, base);
+        assert_eq!(field("currentPosition")?, new_base + 5);
+        assert!(field("maxPosition")? - new_base >= capacity + 5);
+        assert_eq!(memory.read_bytes(new_base, 5), b"defgh");
+        let state = jfr_state(&thread)?;
+        assert_eq!(state.lock()?.chunk.pending_events, b"abc");
+        if legacy {
+            let slot = field("startPositionAddress")?;
+            assert_eq!(memory.read_i64(slot), Some(new_base));
+        } else {
+            let params = || Parameters::new(vec![Value::Long(new_base + 5)]);
+            assert_eq!(
+                commit(thread.clone(), params())?,
+                Some(Value::Long(new_base + 5))
+            );
+            assert_eq!(
+                commit(thread.clone(), params())?,
+                Some(Value::Long(new_base + 5))
+            );
+            assert_eq!(state.lock()?.chunk.pending_events, b"abcdefgh");
+            flush_2(thread.clone(), args(i32::MAX))?;
+            assert!(!writer.as_object_ref()?.value("valid")?.as_bool()?);
+            assert_eq!(state.lock()?.chunk.pending_events, b"abcdefgh");
+        }
+        mark_chunk_final(thread.clone(), Parameters::default())?;
+        assert!(state.lock()?.final_chunk);
+        destroy_jfr(thread, Parameters::default())?;
+    }
+    Ok(())
 }

@@ -80,6 +80,7 @@ fn decode_utf16_tokens(text: &[u16], offset: usize, limit: usize) -> Vec<Token> 
     while i < end {
         let code = text.get(i).copied().unwrap_or(0);
         let (ch, len) = if (0xD800..=0xDBFF).contains(&code)
+            && i + 1 < end
             && let Some(&low) = text.get(i + 1)
             && (0xDC00..=0xDFFF).contains(&low)
         {
@@ -199,4 +200,52 @@ pub(crate) fn shape_run(
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_shaping_script_ids_select_the_unicode_script_of_the_run() {
+        use swash::text::Codepoint;
+
+        // One representative per sun.font.Script ID, in ID order. ScriptRunData
+        // supplied the same representatives on OpenJDK 8 and 25, except for
+        // Coptic (ID 7), which its legacy table does not emit.
+        let points = [
+            0x0020, 0x0300, 0x0621, 0x0531, 0x0985, 0x3105, 0x13a0, 0x03e2, 0x0400, 0x10400,
+            0x0905, 0x1200, 0x10a0, 0x10330, 0x037a, 0x0a85, 0x0a05, 0x3005, 0x1100, 0x05d0,
+            0x3041, 0x0c85, 0x30a1, 0x1780, 0x0e81, 0x0041, 0x0d05, 0x1820, 0x1000, 0x1681,
+            0x10300, 0x0b05, 0x16a0, 0x0d85, 0x0710, 0x0b83, 0x0c05, 0x0780, 0x0e01, 0x0f00,
+            0x1401, 0xa000, 0x1700, 0x1720, 0x1740, 0x1760,
+        ];
+        for (id, point) in (0..).zip(points) {
+            let character = char::from_u32(point).expect("Unicode scalar");
+            assert_eq!(
+                java_script_to_swash(id),
+                character.script(),
+                "U+{point:04X}, Java script {id}"
+            );
+        }
+        assert_eq!(java_script_to_swash(-1), Script::Common);
+    }
+
+    #[test]
+    fn shaping_tokens_respect_utf16_run_boundaries() {
+        let text = [0x41, 0xd83d, 0xde00, 0xdc00, 0x42];
+        let tokens = |start, end| {
+            decode_utf16_tokens(&text, start, end)
+                .into_iter()
+                .map(|t| (t.ch, t.offset, t.len))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tokens(0, 5),
+            [('A', 0, 1), ('😀', 1, 2), ('�', 3, 1), ('B', 4, 1)]
+        );
+        assert_eq!(tokens(1, 2), [('�', 1, 1)]);
+        assert_eq!(tokens(2, 3), [('�', 2, 1)]);
+        assert_eq!(tokens(5, 9), []);
+    }
 }

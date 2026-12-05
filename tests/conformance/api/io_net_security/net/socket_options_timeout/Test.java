@@ -29,6 +29,14 @@ public class Test {
             srv.start();
 
             try (Socket client = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                for (boolean enabled : new boolean[]{true, false}) {
+                    client.setKeepAlive(enabled);
+                    client.setTcpNoDelay(enabled);
+                    client.setReuseAddress(enabled);
+                    Checks.assertEquals(enabled, client.getKeepAlive(), "keep-alive option");
+                    Checks.assertEquals(enabled, client.getTcpNoDelay(), "no-delay option");
+                    Checks.assertEquals(enabled, client.getReuseAddress(), "reuse-address option");
+                }
                 client.setTcpNoDelay(true);
                 client.setSoTimeout(5000);
                 client.getOutputStream().write("PING".getBytes(StandardCharsets.US_ASCII));

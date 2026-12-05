@@ -2057,6 +2057,7 @@ checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
@@ -3787,6 +3788,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
  "zip",
 ]
 
@@ -3852,6 +3854,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
  "zip",
 ]
 
@@ -3872,10 +3875,12 @@ dependencies = [
  "indoc",
  "regex",
  "ristretto_classfile",
+ "ristretto_jar",
  "ristretto_jimage",
  "ristretto_test_util",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
  "zip",
 ]
 
@@ -3925,6 +3930,7 @@ dependencies = [
  "indexmap",
  "regex",
  "ristretto_classfile",
+ "ristretto_jar",
  "ristretto_jimage",
  "ristretto_jmod",
  "ristretto_test_util",
@@ -3932,6 +3938,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "walkdir",
  "zip",
 ]
@@ -3987,6 +3994,7 @@ dependencies = [
  "ristretto_javac",
  "ristretto_javap",
  "ristretto_jdeps",
+ "ristretto_test_util",
  "ristretto_vm",
  "serde",
  "serde_json",

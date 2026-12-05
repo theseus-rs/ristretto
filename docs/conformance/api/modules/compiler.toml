@@ -1,0 +1,26 @@
+version = 2
+suite = "api/modules/compiler"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+tool_provider = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/spi/ToolProvider.html"
+compiler = "https://docs.oracle.com/en/java/javase/25/docs/api/java.compiler/javax/tools/JavaCompiler.html"
+processor = "https://docs.oracle.com/en/java/javase/25/docs/api/java.compiler/javax/annotation/processing/Processor.html"
+
+[[case]]
+id = "API.MODULES.COMPILER_TASKS_AND_PROCESSING"
+spec = ["compiler", "processor"]
+java = "$jdk11_plus"
+# The JIT compiles javac and its annotation-processing implementation before the fixture runs.
+timeout_secs = 120
+evidence = ["Test.java#main"]
+expect = "The system Java compiler accepts in-memory sources, runs annotation-processing rounds for generated types, writes classes for the requested release, and reports the location of a type error."
+
+[[case]]
+id = "API.MODULES.JDK_TOOL_PROVIDERS"
+spec = ["tool_provider"]
+java = "$jdk11_plus"
+timeout_secs = 600
+evidence = ["Test.java#main"]
+expect = "The JDK tool service locates javac, jar, javap and jdeps and uses them in-process to compile, package, inspect and resolve the module dependencies of the same class."

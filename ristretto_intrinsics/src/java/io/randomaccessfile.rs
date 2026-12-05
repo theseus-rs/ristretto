@@ -3,8 +3,6 @@ use crate::java::io::filedescriptor;
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
-#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
-use ristretto_classfile::JAVA_11;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17};
@@ -245,10 +243,7 @@ pub async fn open_0<T: Thread + 'static>(
 
                 {
                     let mut file_descriptor = file_descriptor.as_object_mut()?;
-                    file_descriptor.set_value("fd", Value::Int(i32::try_from(fd)?))?;
-                    if vm.java_class_file_version() >= &JAVA_11 {
-                        file_descriptor.set_value("handle", Value::Long(fd))?;
-                    }
+                    filedescriptor::set_file_descriptor(vm.as_ref(), &mut file_descriptor, fd)?;
                 }
                 {
                     let mut random_access_file = random_access_file.as_object_mut()?;
@@ -447,7 +442,8 @@ pub async fn set_length_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = u64::try_from(parameters.pop_long()?)?;
+    let length = u64::try_from(parameters.pop_long()?)
+        .map_err(|_| IoException("Negative file length".to_string()))?;
     let random_access_file = parameters.pop()?;
     let file_descriptor = {
         let random_access_file = random_access_file.as_object_ref()?;
@@ -459,11 +455,11 @@ pub async fn set_length_0<T: Thread + 'static>(
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
     }
-    let file_handle = file_handles
+    let mut file_handle = file_handles
         .get_mut(&fd)
         .await
         .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &file_handle.file;
+    let file = &mut file_handle.file;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
@@ -472,13 +468,35 @@ pub async fn set_length_0<T: Thread + 'static>(
     }
 
     #[cfg(target_os = "wasi")]
-    file.set_len(length)
-        .map_err(|error| IoException(error.to_string()))?;
+    {
+        file.set_len(length)
+            .map_err(|error| IoException(error.to_string()))?;
+        if file
+            .stream_position()
+            .map_err(|error| IoException(error.to_string()))?
+            > length
+        {
+            file.seek(SeekFrom::Start(length))
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+    }
 
     #[cfg(not(target_family = "wasm"))]
-    file.set_len(length)
-        .await
-        .map_err(|error| IoException(error.to_string()))?;
+    {
+        file.set_len(length)
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+        if file
+            .stream_position()
+            .await
+            .map_err(|error| IoException(error.to_string()))?
+            > length
+        {
+            file.seek(SeekFrom::Start(length))
+                .await
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+    }
 
     Ok(None)
 }

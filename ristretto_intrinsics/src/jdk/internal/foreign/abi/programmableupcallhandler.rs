@@ -78,7 +78,7 @@ pub fn allocate_optimized_upcall_stub<T: Thread + 'static>(
         ));
     };
     let target_type = decode_method_type(&target_type_gc)?;
-    let _jdk17_abi = decode_jdk17_abi(&abi_obj)?;
+    let abi = decode_jdk17_abi(&abi_obj)?;
 
     let (arg_regs_val, ret_regs_val) = {
         let call_regs = call_regs_obj.as_object_view()?;
@@ -94,6 +94,7 @@ pub fn allocate_optimized_upcall_stub<T: Thread + 'static>(
             target_type,
             arg_regs,
             ret_regs,
+            shadow_space: usize::try_from(abi.shadow_space)?,
             needs_return_buffer: false,
             return_buffer_size: 0,
         },
@@ -110,7 +111,11 @@ fn copy_upcall_inputs_to_buffer(
 ) {
     let stack_off = usize::try_from(layout.stack_args.max(0)).unwrap_or(0);
     if let Some(dst) = buffer.get_mut(stack_off..stack_off + 8) {
-        let caller_sp_word = frame.caller_sp.expose_provenance() as u64;
+        let shadow_space = usize::try_from(abi.shadow_space).unwrap_or(0);
+        let caller_sp_word = frame
+            .caller_sp
+            .wrapping_add(shadow_space)
+            .expose_provenance() as u64;
         dst.copy_from_slice(&caller_sp_word.to_ne_bytes());
     }
     for (class_idx, storages) in abi.input_storage.iter().enumerate() {

@@ -52,7 +52,20 @@ pub(crate) fn find_signal_number(name: &str) -> i32 {
         "WINCH" => libc::SIGWINCH,
         "IO" => libc::SIGIO,
         "SYS" => libc::SIGSYS,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "android",
+            all(
+                target_os = "linux",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "mips32r6",
+                    target_arch = "mips64r6",
+                    target_arch = "sparc",
+                    target_arch = "sparc64",
+                ))
+            )
+        ))]
         "STKFLT" => libc::SIGSTKFLT,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         "PWR" => libc::SIGPWR,
@@ -151,7 +164,8 @@ const fn is_reserved_signal(signal: i32) -> bool {
 
     #[cfg(windows)]
     {
-        matches!(signal, 4 | 8 | 11)
+        // Windows HotSpot reserves FPE for the VM and BREAK for its console handler.
+        matches!(signal, 8 | 21)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -277,10 +291,10 @@ mod tests {
             assert_eq!(prev, Some(Value::Long(1)));
         }
 
-        let segv = find_signal_number("SEGV");
+        let fpe = find_signal_number("FPE");
         let reserved = handle_0(
             thread,
-            Parameters::new(vec![Value::Int(segv), Value::Long(JAVA_SIGNAL_HANDLER)]),
+            Parameters::new(vec![Value::Int(fpe), Value::Long(JAVA_SIGNAL_HANDLER)]),
         )?;
         assert_eq!(reserved, Some(Value::Long(-1)));
         Ok(())

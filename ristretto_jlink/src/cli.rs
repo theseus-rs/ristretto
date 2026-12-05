@@ -9,6 +9,7 @@ use crate::pattern::PatternList;
 use crate::plugin::format_plugin_list;
 use crate::resolver::suggest_providers;
 use crate::source::discover_modules;
+use std::collections::BTreeSet;
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;
@@ -214,6 +215,20 @@ fn execute_suggest_providers<W1: Write, W2: Write>(
     };
 
     let suggestions = suggest_providers(&discovery, services, add_modules, limit_modules);
+    let mut missing: BTreeSet<_> = services.iter().map(String::as_str).collect();
+    for provider in &suggestions {
+        missing.remove(provider.service.as_str());
+    }
+    if !missing.is_empty() {
+        let names = missing.into_iter().collect::<Vec<_>>().join(",");
+        let _ = writeln!(
+            stdout,
+            "No provider found for service specified to --suggest-providers: {names}"
+        );
+        if suggestions.is_empty() {
+            return EXIT_OK;
+        }
+    }
     let _ = writeln!(stdout, "\nSuggested providers:");
     for item in suggestions {
         if item.used_by.is_empty() {

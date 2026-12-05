@@ -1,5 +1,8 @@
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import jdk.jfr.Category;
 import jdk.jfr.Description;
@@ -42,6 +45,36 @@ public class Test {
         Thread targetThread;
     }
 
+    @Name("conformance.BufferedEvent")
+    @StackTrace(false)
+    static class BufferedEvent extends Event {
+        int sequence;
+        String payload;
+        long trailer;
+    }
+
+    private static final int BUFFERED_COUNT = 24;
+
+    private static String payload(int seq) {
+        char[] data = new char[seq == BUFFERED_COUNT / 2 ? 12000 : 512 + seq];
+        Arrays.fill(data, (char) ((seq % 2 == 0 ? 'a' : 0x03a0) + seq));
+        return new String(data);
+    }
+
+    private static long trailer(int seq) {
+        return 0x0123456789abcdefL ^ seq;
+    }
+
+    private static void emitBufferedEvents() {
+        for (int i = 0; i < BUFFERED_COUNT; i++) {
+            BufferedEvent event = new BufferedEvent();
+            event.sequence = i;
+            event.payload = payload(i);
+            event.trailer = trailer(i);
+            event.commit();
+        }
+    }
+
     private static void emitCustomEvent(int seq) {
         CustomEvent ev = new CustomEvent();
         ev.begin();
@@ -71,19 +104,39 @@ public class Test {
                 recording.setName("custom-test");
                 recording.setToDisk(true);
                 recording.enable(CustomEvent.class).withStackTrace();
+                recording.enable(BufferedEvent.class).withoutStackTrace();
                 recording.start();
                 emitCustomEvent(0);
+                emitBufferedEvents();
                 emitCustomEvent(1);
                 recording.stop();
                 recording.dump(jfrPath);
             }
 
             List<RecordedEvent> allEvents = RecordingFile.readAllEvents(jfrPath);
-            int customCount = 0;
+            List<RecordedEvent> customEvents = new ArrayList<>();
+            boolean[] seen = new boolean[BUFFERED_COUNT];
+            int bufferedCount = 0;
             for (RecordedEvent ev : allEvents) {
-                if (!"conformance.CustomEvent".equals(ev.getEventType().getName())) {
+                if ("conformance.BufferedEvent".equals(ev.getEventType().getName())) {
+                    int seq = ev.getInt("sequence");
+                    if (seq < 0 || seq >= seen.length || seen[seq]
+                            || !payload(seq).equals(ev.getString("payload"))
+                            || ev.getLong("trailer") != trailer(seq)) {
+                        throw new AssertionError("corrupt buffered event " + seq);
+                    }
+                    seen[seq] = true;
+                    bufferedCount++;
                     continue;
                 }
+                if ("conformance.CustomEvent".equals(ev.getEventType().getName())) {
+                    customEvents.add(ev);
+                }
+            }
+            // The consumer exposes physical buffer order. Compare the same logical records.
+            customEvents.sort(Comparator.comparingInt(ev -> ev.getInt("i")));
+            int customCount = 0;
+            for (RecordedEvent ev : customEvents) {
                 customCount++;
                 RecordedClass rc = ev.getClass("targetClass");
                 RecordedThread rt = ev.getThread("targetThread");
@@ -119,6 +172,7 @@ public class Test {
                         + " durationNonNeg=" + (!ev.getDuration().isNegative())
                 );
             }
+            if (bufferedCount != BUFFERED_COUNT) throw new AssertionError("buffered count=" + bufferedCount);
             System.out.println("customCount=" + customCount);
         } finally {
             Files.deleteIfExists(jfrPath);

@@ -439,23 +439,13 @@ pub async fn readv_0<T: Thread + 'static>(
     let file_handles = vm.file_handles();
     flush_writable_mappings(&*vm, fd).await;
 
-    let count = usize::try_from(count)?;
-    let mut chunks = Vec::with_capacity(count);
-    let mut iov_bases = Vec::with_capacity(count);
-
-    for i in 0..count {
-        let iov_offset = i64::try_from(i)? * 16;
-        let iov_base = native_memory
-            .read_i64(address + iov_offset)
-            .ok_or_else(|| InternalError("readv0: bad iov_base".to_string()))?;
-        let iov_len = native_memory
-            .read_i64(address + iov_offset + 8)
-            .ok_or_else(|| InternalError("readv0: bad iov_len".to_string()))?;
-        let len = usize::try_from(iov_len)?;
-
+    let entries = super::iovec::parse_iovecs(native_memory, address, count)?;
+    let mut chunks = Vec::with_capacity(entries.len());
+    let mut iov_bases = Vec::with_capacity(entries.len());
+    for (base, len) in entries {
         if len > 0 {
             chunks.push(vec![0u8; len]);
-            iov_bases.push(iov_base);
+            iov_bases.push(base);
         }
     }
 
@@ -667,21 +657,11 @@ pub async fn writev_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let native_memory = vm.native_memory();
     let file_handles = vm.file_handles();
-    let mut chunks = Vec::new();
-
-    for i in 0..count {
-        let iov_offset = i64::from(i) * 16;
-        let iov_base = native_memory
-            .read_i64(address + iov_offset)
-            .ok_or_else(|| InternalError("writev0: bad iov_base".to_string()))?;
-        let iov_len = native_memory
-            .read_i64(address + iov_offset + 8)
-            .ok_or_else(|| InternalError("writev0: bad iov_len".to_string()))?;
-        let len = usize::try_from(iov_len)?;
-        if len > 0 {
-            chunks.push(native_memory.read_bytes(iov_base, len));
-        }
-    }
+    let chunks: Vec<_> = super::iovec::parse_iovecs(native_memory, address, count)?
+        .into_iter()
+        .filter(|(_, len)| *len != 0)
+        .map(|(base, len)| native_memory.read_bytes(base, len))
+        .collect();
 
     if chunks.is_empty() {
         return Ok(Some(Value::Long(0)));

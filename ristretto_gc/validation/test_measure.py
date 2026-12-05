@@ -55,6 +55,9 @@ class DriverTests(unittest.TestCase):
                  "final_live_objects": 0, "final_occupied_bytes": 0, "roots": {"final_pages": 0},
                  "operation_histogram_us": {"1": 2}, "arrival_histogram_us": {"2": 2}}
         validate(clean, "endurance")
+        validate({**clean, "roots": {"initial_pages": 16, "final_pages": 16}}, "endurance")
+        with self.assertRaises(ValueError):
+            validate({**clean, "roots": {"initial_pages": 16, "final_pages": 17}}, "endurance")
         validate({**clean, "array_write": "element"}, "endurance", "element")
         with self.assertRaisesRegex(ValueError, "array write"):
             validate(clean, "endurance", "element")

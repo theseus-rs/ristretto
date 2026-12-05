@@ -14,7 +14,7 @@ use ristretto_types::Assignable;
 pub(crate) fn athrow(stack: &mut OperandStack) -> Result<()> {
     let throwable = stack.pop()?;
     if throwable.is_null() {
-        return Err(NullPointerException(Some("Cannot throw null".to_string())).into());
+        return Err(NullPointerException(None).into());
     }
     // Return the exception to the caller and let the frame error handler deal with it
     Err(Throwable(throwable))

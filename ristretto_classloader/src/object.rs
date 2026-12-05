@@ -651,6 +651,219 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn boxed_values_keep_equality_and_hash_across_storage_representations() -> Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+
+        let gc = GarbageCollector::new();
+        let (_, _, loader) = runtime::default_class_loader().await?;
+        for (name, field, display) in [
+            ("Boolean", Value::Int(1), "Boolean(true)"),
+            ("Character", Value::Int(0x03a9), "Character('Ω')"),
+            ("Byte", Value::Int(-128), "Byte(-128)"),
+            ("Short", Value::Int(-32768), "Short(-32768)"),
+            ("Integer", Value::Int(-42), "Integer(-42)"),
+            ("Long", Value::Long(i64::MIN), "Long(-9223372036854775808)"),
+            ("Float", Value::Float(-1.25), "Float(-1.25)"),
+            ("Double", Value::Double(2.5), "Double(2.5)"),
+        ] {
+            let name = format!("java/lang/{name}");
+            let class = loader.load(JavaStr::try_from_str(&name)?).await?;
+            let mut detached = Object::new(class.clone())?;
+            let mut managed = Object::new_in(&gc, class)?;
+            detached.set_value("value", field.clone())?;
+            assert_ne!(detached, managed);
+            managed.set_value("value", field)?;
+            assert_eq!(detached, managed);
+            assert_eq!(managed, detached);
+            assert!(!detached.ptr_eq(&managed));
+            assert!(managed.ptr_eq(&managed.try_clone()?));
+            let hash = |object: &Object| {
+                let mut state = DefaultHasher::new();
+                object.hash(&mut state);
+                state.finish()
+            };
+            assert_eq!(hash(&detached), hash(&managed));
+            assert_eq!(managed.to_string(), display);
+            assert_eq!(detached.to_string(), display);
+            assert_eq!(format!("{managed:?}"), format!("{detached:?}"));
+            assert_eq!(Value::try_from_object(&gc, detached)?.to_string(), display);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publishing_a_weak_reference_preserves_referent_identity() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let (_, _, loader) = runtime::default_class_loader().await?;
+        let reference = loader
+            .load(JavaStr::try_from_str("java/lang/ref/Reference")?)
+            .await?;
+        let weak = loader
+            .load(JavaStr::try_from_str("java/lang/ref/WeakReference")?)
+            .await?;
+        let object = loader
+            .load(JavaStr::try_from_str("java/lang/Object")?)
+            .await?;
+        object.finalize_field_layout()?;
+        reference.set_parent(Some(object))?;
+        reference.finalize_field_layout()?;
+        weak.set_parent(Some(reference.clone()))?;
+        weak.finalize_field_layout()?;
+        let first = test_ref(&gc, vec![42i8]);
+        let equal_contents = test_ref(&gc, vec![42i8]);
+        let mut detached = Object::new(weak)?;
+        assert!(detached.referent_refers_to(&Value::Object(None))?);
+        detached.set_value_in_class(&reference, "referent", first.clone())?;
+        assert!(detached.referent_refers_to(&first)?);
+        assert!(!detached.referent_refers_to(&equal_contents)?);
+        let published = detached.into_flat_async(&gc).await?;
+        {
+            let mut view = published.as_object_view()?;
+            assert!(view.referent_refers_to(&first)?);
+            assert!(!view.referent_refers_to(&equal_contents)?);
+            view.set_value_in_class(&reference, "referent", Value::Object(None))?;
+            assert!(!view.referent_refers_to(&first)?);
+            assert!(view.referent_refers_to(&Value::Object(None))?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_strings_decode_identically_before_and_after_publication() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let class = load_class("java/lang/String").await?;
+        let utf16_bytes = |text: &str| {
+            text.encode_utf16()
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>()
+        };
+        for (coder, bytes, expected) in [
+            (0, vec![0x00, 0x80, 0xff], Some("\0\u{80}ÿ")),
+            (1, utf16_bytes("水🦀"), Some("水🦀")),
+            (1, vec![0x61], None),
+            (1, 0xd800u16.to_ne_bytes().to_vec(), None),
+        ] {
+            let mut detached = Object::new(class.clone())?;
+            detached.set_value("value", test_ref(&gc, bytes))?;
+            detached.set_value("coder", Value::Int(coder))?;
+            let before = detached.as_string();
+            let after = Value::try_from_object_async(&gc, detached)
+                .await?
+                .as_string();
+            if let Some(text) = expected {
+                assert_eq!(before?, text);
+                assert_eq!(after?, text);
+            } else {
+                assert!(matches!(before, Err(ParseError(_))));
+                assert!(matches!(after, Err(ParseError(_))));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn primitive_field_cas_provides_the_witness_for_every_storage_width() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let gc = GarbageCollector::new();
+        let (_, _, loader) = runtime::default_class_loader().await?;
+        for (name, initial, replacement, stored) in [
+            ("Boolean", Value::Int(0), Value::Int(3), Value::Int(1)),
+            ("Byte", Value::Int(-1), Value::Int(0x80), Value::Int(-128)),
+            (
+                "Character",
+                Value::Int(0xffff),
+                Value::Int(-1),
+                Value::Int(0xffff),
+            ),
+            (
+                "Short",
+                Value::Int(-77),
+                Value::Int(0x8001),
+                Value::Int(-32767),
+            ),
+            (
+                "Integer",
+                Value::Int(-9),
+                Value::Int(i32::MAX),
+                Value::Int(i32::MAX),
+            ),
+            (
+                "Long",
+                Value::Long(i64::MIN),
+                Value::Long(-8),
+                Value::Long(-8),
+            ),
+            (
+                "Float",
+                Value::Float(-0.0),
+                Value::Float(4.5),
+                Value::Float(4.5),
+            ),
+            (
+                "Double",
+                Value::Double(-0.0),
+                Value::Double(-8.25),
+                Value::Double(-8.25),
+            ),
+        ] {
+            let name = format!("java/lang/{name}");
+            let class = loader.load(JavaStr::try_from_str(&name)?).await?;
+            let slot = class.field_storage_slot(&class.declared_field("value")?)?;
+            let value = Value::try_from_object(&gc, Object::new_in(&gc, class)?)?;
+            let mut object = value.as_object_mut()?;
+            object.set_value_ordered("value", initial.clone(), Ordering::Release)?;
+            let (witness, changed) =
+                object.compare_exchange_slot(slot, &Value::Object(None), replacement.clone())?;
+            assert!(!changed, "{name}");
+            assert_eq!(witness, initial);
+            if matches!(initial, Value::Float(_) | Value::Double(_)) {
+                let positive_zero = if matches!(initial, Value::Float(_)) {
+                    Value::Float(0.0)
+                } else {
+                    Value::Double(0.0)
+                };
+                assert!(
+                    !object
+                        .compare_exchange_slot(slot, &positive_zero, replacement.clone())?
+                        .1
+                );
+            }
+            let (witness, changed) = object.compare_exchange_slot(slot, &initial, replacement)?;
+            assert!(changed, "{name}");
+            assert_eq!(witness, initial);
+            assert_eq!(object.value_ordered("value", Ordering::Acquire)?, stored);
+            assert!(
+                object
+                    .compare_exchange_slot(usize::MAX, &stored, stored.clone())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reference_field_cas_uses_object_identity() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let class = load_class("java/util/concurrent/atomic/AtomicReference").await?;
+        let slot = class.field_storage_slot(&class.declared_field("value")?)?;
+        let boxed = Value::try_from_object(&gc, Object::new_in(&gc, class)?)?;
+        let object = boxed.as_object_ref()?;
+        let first = test_ref(&gc, vec![4i32, 7]);
+        let copy = test_ref(&gc, vec![4i32, 7]);
+        let null = Value::Object(None);
+        assert!(object.compare_exchange_slot(slot, &null, first.clone())?.1);
+        let (actual, changed) = object.compare_exchange_slot(slot, &copy, null.clone())?;
+        assert!(!changed);
+        assert_eq!(actual.as_int_vec_ref()?.as_ref(), &[4, 7]);
+        assert!(object.compare_exchange_slot(slot, &actual, copy.clone())?.1);
+        assert!(!object.compare_exchange_slot(slot, &first, null.clone())?.1);
+        assert!(object.compare_exchange_slot(slot, &copy, null)?.1);
+        assert!(object.value("value")?.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_string_object_conversion() -> Result<()> {
         let gc = GarbageCollector::new();
         let string_class = load_class("java.lang.String").await?;
@@ -660,6 +873,27 @@ mod tests {
         assert_eq!(obj.as_string()?, "hello");
         let val = Value::try_from_object_async(&gc, obj).await?;
         assert_eq!(val.as_string()?, "hello");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_family = "wasm"))]
+    #[ignore = "requires the Java 8 runtime"]
+    async fn test_as_string_java8() -> Result<()> {
+        let (_, _, loader) = runtime::version_class_loader(crate::JAVA_8_VERSION).await?;
+        let class = loader
+            .load(JavaStr::try_from_str("java/lang/String")?)
+            .await?;
+        let gc = GarbageCollector::new();
+        for mut object in [Object::new(class.clone())?, Object::new_in(&gc, class)?] {
+            for text in ["", "é\0😀"] {
+                let chars: Vec<u16> = text.encode_utf16().collect();
+                object.set_value("value", test_ref(&gc, Reference::CharArray(chars)))?;
+                assert_eq!(object.as_string()?, text);
+            }
+            object.set_value("value", test_ref(&gc, Reference::CharArray(vec![0xd800])))?;
+            assert!(matches!(object.as_string(), Err(ParseError(_))));
+        }
         Ok(())
     }
 }

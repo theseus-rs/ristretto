@@ -8,6 +8,7 @@ inventory = true
 jpms = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Module.html"
 layer = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ModuleLayer.html"
 sl = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html"
+finder = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html"
 
 [[case]]
 id = "API.MODULES.JPMS_REQUIRES_EXPORTS"
@@ -48,3 +49,10 @@ spec = ["layer", "jpms"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "ModuleLayer.boot() introspection and ModuleLayer.defineModulesWithOneLoader child layer resolution behave per spec."
+
+[[case]]
+id = "API.MODULES.JPMS_MODULE_PATH_ORDER"
+spec = ["finder"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Automatic modules use main manifest attributes and the first matching module path entry. Duplicate names within a single directory fail discovery."

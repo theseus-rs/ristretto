@@ -301,52 +301,61 @@ fn translate_char_class(
     out: &mut String,
     glob: &str,
 ) -> Result<()> {
-    out.push('[');
-    let negated = if chars.get(*idx) == Some(&'!') {
+    // A path component class must exclude the separator even when a range spans it.
+    out.push_str("[[^/]&&[");
+    if chars.get(*idx) == Some(&'!') {
         *idx += 1;
         out.push('^');
-        out.push('/');
-        true
-    } else {
-        false
-    };
-
-    let mut closed = false;
-    let mut first = true;
+    }
+    let mut has_member = chars.get(*idx) == Some(&'-');
+    if has_member {
+        *idx += 1;
+        out.push_str("\\-");
+    }
+    let mut range_start = None;
     while let Some(&ch) = chars.get(*idx) {
         *idx += 1;
-        if ch == ']' && !first {
-            closed = true;
-            break;
-        }
-        first = false;
-        if ch == '/' && !negated {
-            return Err(Error::InvalidPattern(format!(
-                "explicit '/' in character class in glob: {glob}"
-            )));
-        }
-        if ch == '\\' {
-            let Some(&escaped) = chars.get(*idx) else {
+        match ch {
+            ']' if has_member => {
+                out.push_str("]]");
+                return Ok(());
+            }
+            ']' => break,
+            '/' => {
                 return Err(Error::InvalidPattern(format!(
-                    "unterminated escape in character class in glob: {glob}"
+                    "name separator in glob class: {glob}"
                 )));
-            };
-            *idx += 1;
-            push_escaped_class_char(out, escaped);
-        } else if ch == '^' && !negated && out.ends_with('[') {
-            out.push_str("\\^");
-        } else {
-            out.push(ch);
+            }
+            '-' => {
+                let Some(start) = range_start.take() else {
+                    return Err(Error::InvalidPattern(format!(
+                        "invalid range in glob: {glob}"
+                    )));
+                };
+                match chars.get(*idx).copied() {
+                    Some(']') => out.push_str("\\-"),
+                    Some(end) if end != '/' && start <= end => {
+                        *idx += 1;
+                        out.push('-');
+                        push_escaped_class_char(out, end);
+                    }
+                    _ => {
+                        return Err(Error::InvalidPattern(format!(
+                            "invalid range in glob: {glob}"
+                        )));
+                    }
+                }
+            }
+            member => {
+                range_start = Some(member);
+                push_escaped_class_char(out, member);
+            }
         }
+        has_member = true;
     }
-
-    if !closed {
-        return Err(Error::InvalidPattern(format!(
-            "unclosed '[' in glob: {glob}"
-        )));
-    }
-    out.push(']');
-    Ok(())
+    Err(Error::InvalidPattern(format!(
+        "empty or unclosed class in glob: {glob}"
+    )))
 }
 
 fn push_escaped_regex_char(out: &mut String, ch: char) {
@@ -360,7 +369,7 @@ fn push_escaped_regex_char(out: &mut String, ch: char) {
 }
 
 fn push_escaped_class_char(out: &mut String, ch: char) {
-    if matches!(ch, '\\' | '[' | ']' | '-' | '^') {
+    if matches!(ch, '\\' | '[' | ']' | '-' | '^' | '&' | '~') {
         out.push('\\');
     }
     out.push(ch);
@@ -404,6 +413,71 @@ mod tests {
         assert!(list.matches("a/b/c.bak"));
         assert!(list.matches("/my.mod/conf/secret.key"));
         assert!(!list.matches("/my.mod/conf/public.key"));
+        Ok(())
+    }
+
+    #[test]
+    fn glob_character_classes_match_java_path_components() -> Result<()> {
+        for (pattern, accepted, rejected) in [
+            ("[!a]", "b^]-", "a/"),
+            ("[^a]", "^a", "b/"),
+            ("[[]", "[", "]/"),
+            ("[a&&c]", "a&c", "b/"),
+            ("[a~~c]", "a~c", "b/"),
+            ("[.-0]", ".0", "/1"),
+            ("[-ac]", "-ac", "b/"),
+            ("[a-cx-]", "abcx-", "d/"),
+        ] {
+            let matcher = PatternMatcher::parse(pattern)?;
+            for ch in accepted.chars() {
+                assert!(
+                    matcher.matches(&ch.to_string()),
+                    "{ch} should match {pattern}"
+                );
+            }
+            for ch in rejected.chars() {
+                assert!(
+                    !matcher.matches(&ch.to_string()),
+                    "{ch} should miss {pattern}"
+                );
+            }
+        }
+        for pattern in ["[!a/]", "[/]", "[--a]", "[a-z-]", "[a-b-c]", "[]]", "[!]"] {
+            assert!(PatternMatcher::parse(pattern).is_err(), "{pattern}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_list_preserves_escaped_separators_and_filter_order() -> Result<()> {
+        let first = PatternMatcher::parse("glob:**/{java,javax}/[a-c]?.class")?;
+        let mut filters = PatternList::from_matchers(vec![first]);
+        filters.push(PatternMatcher::parse(r"glob:**/file\,one")?);
+        filters.extend_from(PatternList::parse("regex:.*/last,glob:**/file}")?);
+        assert_eq!(
+            filters
+                .matchers()
+                .iter()
+                .map(PatternMatcher::raw)
+                .collect::<Vec<_>>(),
+            [
+                "glob:**/{java,javax}/[a-c]?.class",
+                r"glob:**/file\,one",
+                "regex:.*/last",
+                "glob:**/file}"
+            ]
+        );
+        for entry in [
+            r"module\java\b2.class",
+            "module/javax/c3.class",
+            "module/file,one",
+            "module/file}",
+        ] {
+            assert!(filters.matches(entry), "{entry}");
+        }
+        assert!(filters.matches_any(&["module/miss", "module/last"]));
+        assert!(!filters.matches("module/java/d1.class"));
+        assert!(PatternList::parse("@").is_err());
         Ok(())
     }
 

@@ -5,6 +5,7 @@ use crate::{Method, Result};
 use indexmap::IndexMap;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, JavaStr, MethodAccessFlags};
+use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -202,8 +203,10 @@ impl Class {
                 ));
             }
         }
-        if current.methods.len() != new_class_file.methods.len() {
-            return Err(format!("method count changed for {old_name}"));
+        match new_class_file.methods.len().cmp(&current.methods.len()) {
+            CmpOrdering::Greater => return Err(format!("method added to {old_name}")),
+            CmpOrdering::Less => return Err(format!("method deleted from {old_name}")),
+            CmpOrdering::Equal => {}
         }
         let mut old_sigs: Vec<(String, String, MethodAccessFlags)> =
             Vec::with_capacity(current.methods.len());
@@ -237,16 +240,13 @@ impl Class {
         }
         old_sigs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         new_sigs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        let schema_method_flags = MethodAccessFlags::PUBLIC
-            | MethodAccessFlags::PRIVATE
-            | MethodAccessFlags::PROTECTED
-            | MethodAccessFlags::STATIC
-            | MethodAccessFlags::FINAL
-            | MethodAccessFlags::NATIVE
-            | MethodAccessFlags::ABSTRACT;
         for ((on, od, of), (nn, nd, nf)) in old_sigs.iter().zip(new_sigs.iter()) {
-            if on != nn || od != nd || (*of & schema_method_flags) != (*nf & schema_method_flags) {
-                return Err(format!("method schema changed for {old_name}.{on}{od}"));
+            if on != nn || od != nd {
+                return Err(format!("method deleted from {old_name}: {on}{od}"));
+            }
+            // HotSpot permits toggling ACC_NATIVE during redefinition.
+            if (*of ^ *nf).intersects(!MethodAccessFlags::NATIVE) {
+                return Err(format!("method modifiers changed for {old_name}.{on}{od}"));
             }
         }
         Ok(())
