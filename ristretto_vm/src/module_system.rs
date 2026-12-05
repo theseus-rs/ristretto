@@ -405,8 +405,9 @@ impl ModuleSystem {
         // Add modules from --add-modules
         Self::add_modules_from_config(&mut root_modules, configuration, finder_chain);
 
-        // If no explicit roots beyond java.base, add commonly needed modules
-        Self::add_default_modules(&mut root_modules, finder_chain);
+        // For classpath applications (no -m/--module), always include JEP 261 default root
+        // modules in addition to any --add-modules entries.
+        Self::add_default_modules(&mut root_modules, configuration, finder_chain);
 
         root_modules
     }
@@ -471,12 +472,17 @@ impl ModuleSystem {
         }
     }
 
-    /// Adds all system modules as default roots when no explicit modules are specified.
+    /// Adds default system root modules for classpath applications (no `-m`/`--module`).
     ///
-    /// Per the JVM specification, the boot layer should contain all system modules
-    /// so that `ModuleLayer.boot().modules()` returns the full set.
-    fn add_default_modules(root_modules: &mut Vec<String>, finder_chain: &ModuleFinderChain) {
-        if root_modules.len() > 1 {
+    /// Per JEP 261, classpath applications always resolve default root modules alongside any
+    /// `--add-modules` entries, while modular (`-m`) applications only resolve their main module
+    /// plus explicit `--add-modules` roots.
+    fn add_default_modules(
+        root_modules: &mut Vec<String>,
+        configuration: &Configuration,
+        finder_chain: &ModuleFinderChain,
+    ) {
+        if configuration.main_module().is_some() {
             return;
         }
 
@@ -2217,5 +2223,52 @@ mod tests {
             "java.logging should not read unnamed module without --add-reads"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_classpath_add_modules_preserves_default_root_modules() {
+        use ristretto_classloader::module::{Exports, ModuleDescriptor, ModuleReference};
+
+        struct InMemoryFinder(Vec<ModuleReference>);
+        impl ModuleFinder for InMemoryFinder {
+            fn find(&self, name: &str) -> Option<ModuleReference> {
+                self.0.iter().find(|r| r.name() == name).cloned()
+            }
+            fn find_all(&self) -> Vec<ModuleReference> {
+                self.0.clone()
+            }
+        }
+
+        let mut base = ModuleDescriptor::new("java.base".to_string());
+        base.exports.push(Exports {
+            package: "java/lang".to_string(),
+            targets: None,
+        });
+        let mut logging = ModuleDescriptor::new("java.logging".to_string());
+        logging.exports.push(Exports {
+            package: "java/util/logging".to_string(),
+            targets: None,
+        });
+        let mut vector = ModuleDescriptor::new("jdk.incubator.vector".to_string());
+        vector.exports.push(Exports {
+            package: "jdk/incubator/vector".to_string(),
+            targets: None,
+        });
+
+        let mut finder = ModuleFinderChain::new();
+        finder.add(Box::new(InMemoryFinder(vec![
+            ModuleReference::system(base),
+            ModuleReference::system(logging),
+            ModuleReference::system(vector),
+        ])));
+
+        let config = ConfigurationBuilder::new()
+            .add_module("jdk.incubator.vector")
+            .build()
+            .expect("config");
+        let roots = ModuleSystem::determine_root_modules(&config, &finder);
+        assert!(roots.contains(&"java.base".to_string()));
+        assert!(roots.contains(&"jdk.incubator.vector".to_string()));
+        assert!(roots.contains(&"java.logging".to_string()));
     }
 }

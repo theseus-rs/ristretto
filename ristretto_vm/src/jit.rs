@@ -345,10 +345,12 @@ impl Compiler {
         // Never eagerly compile JDK bootstrap or daemon-thread methods on first call (even under
         // `-Xbatch`), so cold bootstrap stays fast and Tokio shutdown/halt can cancel idle daemon
         // tasks cleanly instead of trapping them inside `block_in_place`.
-        let eager = !is_jdk
-            && (!self.batch_compilation_enabled
-                || matches!(method_name, "main" | "run")
-                || ristretto_jit::fast::FastCompiler::has_loop(method.definition()));
+        // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
+        let eager = name == "jdk/internal/vm/vector/VectorSupport"
+            || (!is_jdk
+                && (!self.batch_compilation_enabled
+                    || matches!(method_name, "main" | "run")
+                    || ristretto_jit::fast::FastCompiler::has_loop(method.definition())));
         if !eager {
             let count = self
                 .fast_invocations

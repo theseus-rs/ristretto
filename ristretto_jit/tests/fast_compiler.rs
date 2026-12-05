@@ -101,6 +101,7 @@ fn test_jit_context(flag: &u8) -> FastJitContext {
         vm_ctx: std::ptr::null_mut(),
         object_array_type_id: 0,
         call_depth: 0,
+        vector_tids: std::ptr::null(),
     }
 }
 

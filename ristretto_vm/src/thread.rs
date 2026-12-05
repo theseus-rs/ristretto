@@ -2117,6 +2117,25 @@ impl Thread {
 
         // Step 9: Mark the class as initialized, including classes without <clinit>.
         class.complete_initialization()?;
+
+        // Auto-register concrete jdk.jfr.Event subclasses after <clinit> completes unless
+        // excluded or marked with @jdk.jfr.Registered(false).
+        if ristretto_classloader::jfr::should_auto_register_event_class(class)
+            && let Ok(vm) = self.vm()
+        {
+            if vm.java_class_file_version().major() <= ristretto_classfile::JAVA_8.major() {
+                let _ = self
+                    .class("jdk/jfr/internal/EventHandlerProxyCreator")
+                    .await;
+            }
+            if let Ok(fr_class) = self.class("jdk/jfr/FlightRecorder").await
+                && let Ok(mirror) = class.to_object(self).await
+            {
+                let _ = self
+                    .try_invoke(fr_class.name(), "register(Ljava/lang/Class;)V", &[mirror])
+                    .await;
+            }
+        }
         Ok(())
     }
 

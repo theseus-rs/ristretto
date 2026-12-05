@@ -146,6 +146,169 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
     ]
 }
 
+/// Lazily populates `FastVectorTypeIds` from already-loaded `jdk.incubator.vector` and
+/// `jdk.internal.vm.vector.VectorSupport` classes without triggering premature class loads.
+#[expect(
+    clippy::too_many_lines,
+    reason = "populates all 18 128-bit Vector/Mask/Species type IDs and payload/species offsets in one pass"
+)]
+async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
+    let tids = vm.vector_type_ids();
+    // Fast skip when `VectorSupport` has not been loaded yet (most non-vector programs).
+    let loader = vm.class_loader().read().await.clone();
+    let Some(vs_class) = loader
+        .find_loaded(JavaStr::cow_from_str("jdk/internal/vm/vector/VectorSupport").as_ref())
+        .await
+    else {
+        return;
+    };
+
+    if tids.assertions_disabled.load(Ordering::Relaxed) == 0
+        && let Ok(val) = vs_class.static_value("$assertionsDisabled")
+        && let Ok(disabled) = val.as_bool()
+        && disabled
+    {
+        tids.assertions_disabled.store(1, Ordering::Release);
+    }
+
+    if tids.payload_offset.load(Ordering::Relaxed) == 0
+        && let Some(payload_cls) = loader
+            .find_loaded(
+                JavaStr::cow_from_str("jdk/internal/vm/vector/VectorSupport$VectorPayload")
+                    .as_ref(),
+            )
+            .await
+        && let Ok(slot) = payload_cls.object_field_offset("payload")
+        && let Ok((byte_off, _)) = payload_cls.field_byte_offset(slot)
+    {
+        tids.payload_offset.store(byte_off, Ordering::Release);
+    }
+
+    // Single-pass scan over `ClassRegistry` mirrors only if any entry is still 0.
+    let any_missing = tids.species_bit_size_offset.load(Ordering::Relaxed) == 0
+        || tids.byte128.load(Ordering::Relaxed) == 0
+        || tids.short128.load(Ordering::Relaxed) == 0
+        || tids.int128.load(Ordering::Relaxed) == 0
+        || tids.long128.load(Ordering::Relaxed) == 0
+        || tids.float128.load(Ordering::Relaxed) == 0
+        || tids.double128.load(Ordering::Relaxed) == 0
+        || tids.byte128_mask.load(Ordering::Relaxed) == 0
+        || tids.short128_mask.load(Ordering::Relaxed) == 0
+        || tids.int128_mask.load(Ordering::Relaxed) == 0
+        || tids.long128_mask.load(Ordering::Relaxed) == 0
+        || tids.float128_mask.load(Ordering::Relaxed) == 0
+        || tids.double128_mask.load(Ordering::Relaxed) == 0
+        || tids.byte_species.load(Ordering::Relaxed) == 0
+        || tids.short_species.load(Ordering::Relaxed) == 0
+        || tids.int_species.load(Ordering::Relaxed) == 0
+        || tids.long_species.load(Ordering::Relaxed) == 0
+        || tids.float_species.load(Ordering::Relaxed) == 0
+        || tids.double_species.load(Ordering::Relaxed) == 0;
+    if !any_missing {
+        return;
+    }
+
+    let mut mirrors: Option<Vec<Arc<Class>>> = None;
+    let find_in_mirrors =
+        |mirrors: &mut Option<Vec<Arc<Class>>>, name: &str| -> Option<Arc<Class>> {
+            let list = mirrors.get_or_insert_with(|| {
+                ristretto_types::ClassRegistry::for_vm(vm).map_or_default(|r| r.all_mirrors())
+            });
+            list.iter().find(|c| c.name() == name).cloned()
+        };
+
+    if tids.species_bit_size_offset.load(Ordering::Relaxed) == 0 {
+        let species_cls = match loader
+            .find_loaded(JavaStr::cow_from_str("jdk/incubator/vector/AbstractSpecies").as_ref())
+            .await
+        {
+            Some(c) => Some(c),
+            None => find_in_mirrors(&mut mirrors, "jdk/incubator/vector/AbstractSpecies"),
+        };
+        if let Some(species_cls) = species_cls
+            && let Ok(slot) = species_cls.object_field_offset("vectorBitSize")
+            && let Ok((byte_off, _)) = species_cls.field_byte_offset(slot)
+        {
+            tids.species_bit_size_offset
+                .store(byte_off, Ordering::Release);
+        }
+    }
+
+    let entries: [(&str, &std::sync::atomic::AtomicU32); 18] = [
+        ("jdk/incubator/vector/Byte128Vector", &tids.byte128),
+        ("jdk/incubator/vector/Short128Vector", &tids.short128),
+        ("jdk/incubator/vector/Int128Vector", &tids.int128),
+        ("jdk/incubator/vector/Long128Vector", &tids.long128),
+        ("jdk/incubator/vector/Float128Vector", &tids.float128),
+        ("jdk/incubator/vector/Double128Vector", &tids.double128),
+        (
+            "jdk/incubator/vector/Byte128Vector$Byte128Mask",
+            &tids.byte128_mask,
+        ),
+        (
+            "jdk/incubator/vector/Short128Vector$Short128Mask",
+            &tids.short128_mask,
+        ),
+        (
+            "jdk/incubator/vector/Int128Vector$Int128Mask",
+            &tids.int128_mask,
+        ),
+        (
+            "jdk/incubator/vector/Long128Vector$Long128Mask",
+            &tids.long128_mask,
+        ),
+        (
+            "jdk/incubator/vector/Float128Vector$Float128Mask",
+            &tids.float128_mask,
+        ),
+        (
+            "jdk/incubator/vector/Double128Vector$Double128Mask",
+            &tids.double128_mask,
+        ),
+        (
+            "jdk/incubator/vector/ByteVector$ByteSpecies",
+            &tids.byte_species,
+        ),
+        (
+            "jdk/incubator/vector/ShortVector$ShortSpecies",
+            &tids.short_species,
+        ),
+        (
+            "jdk/incubator/vector/IntVector$IntSpecies",
+            &tids.int_species,
+        ),
+        (
+            "jdk/incubator/vector/LongVector$LongSpecies",
+            &tids.long_species,
+        ),
+        (
+            "jdk/incubator/vector/FloatVector$FloatSpecies",
+            &tids.float_species,
+        ),
+        (
+            "jdk/incubator/vector/DoubleVector$DoubleSpecies",
+            &tids.double_species,
+        ),
+    ];
+    for (name, slot) in entries {
+        if slot.load(Ordering::Relaxed) == 0 {
+            let cls = match loader
+                .find_loaded(JavaStr::cow_from_str(name).as_ref())
+                .await
+            {
+                Some(c) => Some(c),
+                None => find_in_mirrors(&mut mirrors, name),
+            };
+            if let Some(cls) = cls
+                && cls.is_linked()
+                && let Ok(tid) = cls.gc_type_id(gc)
+            {
+                slot.store(tid, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Host VM context living on the Rust stack across a top-level [`execute_fast`] call.
 struct FastVmContext<'a> {
     gc: &'a Arc<GarbageCollector>,
@@ -203,6 +366,9 @@ pub(crate) async fn execute_fast(
         tid => tid,
     };
 
+    refresh_vector_type_ids(vm, gc).await;
+    let vector_tids = std::ptr::from_ref(vm.vector_type_ids());
+
     let (arena_base, arena_end) = gc.arena_address_range();
     let arena_len = arena_end.saturating_sub(arena_base);
     let card_table_bias = gc.arena_card_table_bias();
@@ -236,6 +402,7 @@ pub(crate) async fn execute_fast(
         vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
         object_array_type_id,
         call_depth: 0,
+        vector_tids,
     };
 
     // Keep TLAB flushed and restore any enclosing outer `ShadowFrame` chain on exit even if unwinding occurs.
@@ -1797,6 +1964,11 @@ extern "C" fn jit_fast_invoke_slow(
                 };
 
                 if let Some(callee_fn) = fast_callee {
+                    if target_class.name().starts_with("jdk/incubator/vector/")
+                        || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
+                    {
+                        refresh_vector_type_ids(&vm, &gc).await;
+                    }
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
                         callee_fn,
                         target_class,
@@ -1817,6 +1989,11 @@ extern "C" fn jit_fast_invoke_slow(
                         resolved.call_site_type.as_ref(),
                     )
                     .await?;
+                if target_class.name().starts_with("jdk/incubator/vector/")
+                    || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
+                {
+                    refresh_vector_type_ids(&vm, &gc).await;
+                }
                 Ok(InvokeSlowOutcome::Executed {
                     result,
                     ret_type,

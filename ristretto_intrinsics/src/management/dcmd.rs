@@ -316,21 +316,15 @@ fn format_help_for(spec: &CmdSpec) -> String {
     out
 }
 
-/// Executes a diagnostic command string and returns its output as a Java `String`.
+/// Executes a diagnostic command string and returns its output text.
 #[expect(
     clippy::too_many_lines,
     reason = "dispatches all built-in JVM diagnostic commands in one match"
 )]
-pub(crate) async fn execute_diagnostic_command<T: Thread + 'static>(
+pub(crate) async fn execute_command_string<T: Thread + 'static>(
     thread: &Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let cmd_ref = parameters.pop_reference()?;
-    let _ = parameters.pop_reference(); // instance receiver `this`
-    let Some(cmd_obj) = cmd_ref else {
-        return Err(NullPointerException(Some("command is null".to_string())).into());
-    };
-    let raw = cmd_obj.as_object_view()?.as_string()?;
+    raw: &str,
+) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(IllegalArgumentException("Empty diagnostic command".to_string()).into());
@@ -459,6 +453,21 @@ pub(crate) async fn execute_diagnostic_command<T: Thread + 'static>(
         }
     };
 
+    Ok(output)
+}
+
+/// Executes a diagnostic command string and returns its output as a Java `String`.
+pub(crate) async fn execute_diagnostic_command<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let cmd_ref = parameters.pop_reference()?;
+    let _ = parameters.pop_reference(); // instance receiver `this`
+    let Some(cmd_obj) = cmd_ref else {
+        return Err(NullPointerException(Some("command is null".to_string())).into());
+    };
+    let raw = cmd_obj.as_object_view()?.as_string()?;
+    let output = execute_command_string(thread, &raw).await?;
     Ok(Some(output.to_object(thread.as_ref()).await?))
 }
 

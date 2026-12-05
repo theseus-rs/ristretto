@@ -112,6 +112,18 @@ pub struct VM {
     alloc_ref_cache: AllocRefCache,
     /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
     object_array_type_id: std::sync::atomic::AtomicU32,
+    /// Lazily populated 128-bit Vector API `type_id` and field-offset table for fast JIT SIMD.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
     /// The monitor registry for object monitors.
     monitor_registry: MonitorRegistry,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
@@ -164,6 +176,10 @@ impl VM {
     ///
     /// if the configured class loader already belongs to another hierarchy or the VM cannot be
     /// created
+    #[expect(
+        clippy::too_many_lines,
+        reason = "VM::new wires bootstrap loaders, module graph, GC, JIT, and subsystem state"
+    )]
     pub async fn new(mut configuration: Configuration) -> Result<Arc<Self>> {
         let local_scheduler = crate::local_scheduler::LocalScheduler::new();
         let result = local_scheduler
@@ -209,6 +225,7 @@ impl VM {
                 let mut current_class_loader = Some(class_loader.clone());
                 while let Some(current) = current_class_loader {
                     current.set_module_configuration(Some(module_config.clone()));
+                    current.set_java_class_file_major(java_class_file_version.major());
                     current_class_loader = current.parent().await;
                 }
                 startup_trace!("[vm] class loader module config");
@@ -253,6 +270,17 @@ impl VM {
                     field_ref_cache: FieldRefCache::new(),
                     alloc_ref_cache: AllocRefCache::new(),
                     object_array_type_id: std::sync::atomic::AtomicU32::new(0),
+                    #[cfg(all(
+                        not(target_family = "wasm"),
+                        target_endian = "little",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    ))]
+                    vector_type_ids: Box::default(),
                     monitor_registry: MonitorRegistry::new(),
                     module_system,
                 });
@@ -765,6 +793,21 @@ impl VM {
     #[inline]
     pub(crate) fn set_cached_object_array_type_id(&self, tid: u32) {
         self.object_array_type_id.store(tid, Ordering::Release);
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn vector_type_ids(&self) -> &ristretto_jit::fast::FastVectorTypeIds {
+        &self.vector_type_ids
     }
 
     /// Get the method reference cache for caching resolved method refs.

@@ -49,7 +49,7 @@ use cranelift::codegen::ir::{
     AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot, StackSlotData, StackSlotKind,
     UserFuncName,
 };
-use cranelift::codegen::isa::OwnedTargetIsa;
+use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift::codegen::settings::Flags;
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{Linkage, Module, default_libcall_names};
@@ -595,6 +595,7 @@ fn method_inline_key(declaring_class_ptr: usize, method: &Method) -> (usize, usi
 
 fn precount_method(
     state: &mut PrecountState,
+    isa: &dyn TargetIsa,
     inliner: &dyn InlineProvider,
     active_methods: &mut AHashSet<(usize, usize)>,
     scope_id: usize,
@@ -647,7 +648,15 @@ fn precount_method(
                     .is_none()
                 {
                     let (cp_idx, has_recv, kind_code) = call_target_info(target);
-                    let inlined_shadow = if depth < MAX_INLINE_DEPTH
+                    let is_vector_inline = crate::fast::simd::supports_simd_128(isa)
+                        && crate::fast::simd::classify_vector_inline_op(
+                            constant_pool,
+                            target,
+                            isa.has_native_fma(),
+                        )
+                        .is_some();
+                    let inlined_shadow = if !is_vector_inline
+                        && depth < MAX_INLINE_DEPTH
                         && let Some(child_budget) = remaining_shadow_budget
                             .checked_sub(base_self_roots + self_max_call_args)
                         && child_budget > 0
@@ -712,6 +721,7 @@ fn precount_method(
                             active_methods.insert(callee_key);
                             let res = precount_method(
                                 state,
+                                isa,
                                 inliner,
                                 active_methods,
                                 child_scope_id,
@@ -791,6 +801,7 @@ enum ThrowPolicy<'a> {
 }
 
 struct EmitCtx<'a> {
+    isa: &'a dyn TargetIsa,
     heap: FlatHeapAbi,
     constant_pool: &'a ConstantPool<'a>,
     exception_table: &'a [ExceptionTableEntry],
@@ -1417,6 +1428,7 @@ impl FastCompiler {
         active_methods.insert(method_inline_key(declaring_class_ptr, method));
         let shadow_capacity = precount_method(
             &mut precount,
+            self.target_isa.as_ref(),
             inliner,
             &mut active_methods,
             0,
@@ -1539,6 +1551,7 @@ impl FastCompiler {
             .take(usize::from(!is_static))
             .chain(param_types.iter().map(field_type_to_stack_type))
             .collect();
+        let mut raw_entry_args = Vec::with_capacity(param_stack_types.len());
         for (arg_i, &kind) in param_stack_types.iter().enumerate() {
             let raw_u64 = if arg_kinds.len() <= MAX_REG_ARGS {
                 *entry_params
@@ -1555,6 +1568,7 @@ impl FastCompiler {
                     (arg_i * 8) as i32,
                 )
             };
+            raw_entry_args.push(raw_u64);
             let var = locals.declare(&mut builder, local_idx, kind);
             let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
             builder.def_var(var, typed);
@@ -1737,7 +1751,22 @@ impl FastCompiler {
         };
 
         let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
-        builder.ins().jump(block_zero, &[]);
+        let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
+            && crate::fast::simd::supports_simd_128(self.target_isa.as_ref())
+            && crate::fast::simd::emit_vector_support_preamble(
+                &mut builder,
+                self.target_isa.as_ref(),
+                &heap,
+                ctx_ptr,
+                method_name.as_ref(),
+                descriptor.to_str_lossy().as_ref(),
+                &raw_entry_args,
+                block_zero,
+                epilogue_block,
+            );
+        if !emitted_simd_preamble {
+            builder.ins().jump(block_zero, &[]);
+        }
         builder.switch_to_block(block_zero);
 
         let mut stack = OperandStack::with_capacity(max_stack);
@@ -1753,6 +1782,7 @@ impl FastCompiler {
         };
         {
             let mut emit = EmitCtx {
+                isa: self.target_isa.as_ref(),
                 heap,
                 constant_pool,
                 exception_table,
@@ -4161,6 +4191,7 @@ fn emit_invoke(
                         }
                     };
                     match emit_inlined_callee(
+                        emit.isa,
                         emit.heap,
                         emit.helpers,
                         emit.shadow,
@@ -4255,6 +4286,33 @@ fn emit_invoke(
     let refs = stack_live_refs(stack);
     let ic_ptr = emit.next_call_ic(builder)?;
 
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    // Tier 2 inline 128-bit SIMD fast path for hot `jdk/incubator/vector/*Vector` calls,
+    // falling back cleanly to normal `CallIc` dispatch on any guard miss.
+    if crate::fast::simd::supports_simd_128(emit.isa)
+        && let Some(vec_op) = crate::fast::simd::classify_vector_inline_op(
+            emit.constant_pool,
+            target,
+            emit.isa.has_native_fma(),
+        )
+    {
+        let call_ic_fallback = builder.create_block();
+        builder.set_cold_block(call_ic_fallback);
+        crate::fast::simd::emit_vector_inline_fast_path(
+            builder,
+            emit.isa,
+            &emit.heap,
+            emit.ctx_ptr,
+            vec_op,
+            &raw_args,
+            call_ic_fallback,
+            done_block,
+        );
+        builder.switch_to_block(call_ic_fallback);
+    }
+
     // Spill live refs + call ref arguments ONCE before calling (covers both direct & slow paths!).
     emit.shadow.spill(builder, locals, &refs, &ref_args, bci)?;
 
@@ -4265,9 +4323,7 @@ fn emit_invoke(
     let direct_block = builder.create_block();
     let mono_block = builder.create_block();
     let slow_block = builder.create_block();
-    let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.append_block_param(done_block, types::I64);
 
     if has_recv {
         // Null-check receiver before direct/monomorphic/noop dispatch (JVMS NPE semantics).
@@ -4400,6 +4456,7 @@ fn emit_invoke(
 }
 
 fn emit_inlined_callee<'a>(
+    isa: &'a dyn TargetIsa,
     heap: FlatHeapAbi,
     helpers: &'a FastHelpers,
     parent_shadow: &ShadowState,
@@ -4518,6 +4575,7 @@ fn emit_inlined_callee<'a>(
     callee_stack.mark_references(callee_ref_params);
 
     let mut child_emit = EmitCtx {
+        isa,
         heap,
         constant_pool: callee_pool,
         exception_table,

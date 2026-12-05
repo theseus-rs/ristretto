@@ -304,7 +304,11 @@ mod tests {
         }
         // JDK-8313507 renamed getTcpkeepAliveProbes0/setTcpkeepAliveProbes0 to
         // getTcpKeepAliveProbes0/setTcpKeepAliveProbes0 in newer JDK 17 update releases.
+        // JDK-8306703 also replaced JVM.setMethodSamplingInterval with setMethodSamplingPeriod in
+        // JDK 17.0.20+, while earlier JDK 17 releases still declare setMethodSamplingInterval.
         if version_major == JAVA_17.java() {
+            required_methods
+                .push("jdk/jfr/internal/JVM.setMethodSamplingInterval(JJ)V".to_string());
             if os == "macos" {
                 required_methods
                     .push("jdk/net/MacOSXSocketOptions.getTcpkeepAliveProbes0(I)I".to_string());

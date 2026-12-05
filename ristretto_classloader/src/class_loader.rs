@@ -10,6 +10,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use tokio::sync::RwLock;
 
@@ -71,6 +72,9 @@ pub struct ClassLoader {
     module_configuration: Arc<ModuleConfigLock>,
     /// System module descriptors cached for the lifetime of this class loader.
     module_descriptor_cache: Arc<ModuleDescriptorCache>,
+    /// Target VM class file major version (e.g., `52` for Java 8, `69` for Java 25), used for
+    /// JFR load-time event class preparation.
+    java_class_file_major: AtomicU16,
 }
 
 impl ClassLoader {
@@ -102,6 +106,7 @@ impl ClassLoader {
             object: Arc::new(RwLock::new(None)),
             module_configuration: Arc::new(ModuleConfigLock::new(None)),
             module_descriptor_cache: Arc::new(ModuleDescriptorCache::default()),
+            java_class_file_major: AtomicU16::new(0),
         })
     }
 
@@ -187,6 +192,126 @@ impl ClassLoader {
         self.bindings.loaded_classes()
     }
 
+    /// Set the target VM class file major version on this class loader.
+    pub fn set_java_class_file_major(&self, major: u16) {
+        self.java_class_file_major.store(major, Ordering::Release);
+    }
+
+    /// Get the target VM class file major version, walking up to parent loaders if unset.
+    pub async fn java_class_file_major(&self) -> u16 {
+        let local = self.java_class_file_major.load(Ordering::Acquire);
+        if local != 0 {
+            return local;
+        }
+        let mut current = self.parent().await;
+        while let Some(loader) = current {
+            let major = loader.java_class_file_major.load(Ordering::Acquire);
+            if major != 0 {
+                return major;
+            }
+            current = loader.parent().await;
+        }
+        0
+    }
+
+    /// Returns `true` if `super_name` is `jdk/jfr/Event`, `jdk/internal/event/Event`, or a
+    /// subclass of either, checking already-loaded classes first and peeking class path entries
+    /// without altering loader caches.
+    pub async fn is_jfr_event_superclass(&self, super_name: &str) -> bool {
+        if crate::jfr::is_jfr_event_base(super_name) {
+            return true;
+        }
+        if crate::jfr::is_definitely_not_jfr_event_superclass(super_name) {
+            return false;
+        }
+
+        let mut current = super_name.to_string();
+        for _ in 0..32 {
+            if crate::jfr::is_jfr_event_base(&current) {
+                return true;
+            }
+            if crate::jfr::is_definitely_not_jfr_event_superclass(&current) {
+                return false;
+            }
+            if let Ok(java_name) = JavaStr::try_from_str(&current)
+                && let Some(loaded) = self.find_loaded(java_name).await
+            {
+                return loaded.is_jfr_event_hierarchy();
+            }
+            let Some(next_super) = self.peek_superclass_name(&current).await else {
+                return false;
+            };
+            if next_super == current {
+                return false;
+            }
+            current = next_super;
+        }
+        false
+    }
+
+    async fn peek_superclass_name(&self, class_name: &str) -> Option<String> {
+        let mut current = self.this.upgrade();
+        while let Some(loader) = current {
+            if let Ok(cf) = loader
+                .class_path
+                .read_class_with_code_source(class_name, false)
+                .await
+            {
+                if cf.super_class == 0 {
+                    return None;
+                }
+                return cf
+                    .constant_pool
+                    .try_get_class(cf.super_class)
+                    .ok()
+                    .map(|s| s.to_str_lossy().into_owned());
+            }
+            let extra = loader.extra_class_path.read().clone();
+            for entry in &extra {
+                if let Ok(cf) = entry.read_class_shared(class_name).await {
+                    if cf.super_class == 0 {
+                        return None;
+                    }
+                    return cf
+                        .constant_pool
+                        .try_get_class(cf.super_class)
+                        .ok()
+                        .map(|s| s.to_str_lossy().into_owned());
+                }
+            }
+            current = loader.parent().await;
+        }
+        None
+    }
+
+    async fn prepare_jfr_for_class_file(
+        &self,
+        class_file: &mut Arc<ClassFile<'static>>,
+    ) -> Result<crate::jfr::JfrPreparation> {
+        let class_name = class_file.class_name()?.to_str_lossy();
+        let is_base = crate::jfr::is_jfr_event_base(&class_name);
+        let is_event_subclass = if is_base || class_file.super_class == 0 {
+            false
+        } else if let Ok(super_name) = class_file
+            .constant_pool
+            .try_get_class(class_file.super_class)
+        {
+            let super_str = super_name.to_str_lossy();
+            if crate::jfr::is_definitely_not_jfr_event_superclass(&super_str) {
+                false
+            } else {
+                self.is_jfr_event_superclass(&super_str).await
+            }
+        } else {
+            false
+        };
+        if !is_base && !is_event_subclass {
+            return Ok(crate::jfr::JfrPreparation::default());
+        }
+        let major = self.java_class_file_major().await;
+        crate::jfr::prepare_jfr_class_file(Arc::make_mut(class_file), major, is_event_subclass)
+    }
+
     /// Create and cache a class owned by this loader from a freshly parsed `ClassFile` (used after
     /// load-time `ClassFileTransformer` execution).
     ///
@@ -198,12 +323,15 @@ impl ClassLoader {
         class_file: ClassFile<'static>,
         retransform_base_bytes: Option<Arc<[u8]>>,
     ) -> Result<(Arc<Class>, bool)> {
+        let mut class_file = Arc::new(class_file);
+        let jfr_prep = self.prepare_jfr_for_class_file(&mut class_file).await?;
         let class_name = class_file.class_name()?.to_owned();
         let class_name_str = class_name.to_str_lossy();
-        let class = Class::from_shared(Some(self.this.clone()), Arc::new(class_file))?;
+        let class = Class::from_shared(Some(self.this.clone()), class_file)?;
         if let Some(base_bytes) = retransform_base_bytes {
             class.set_retransform_base_bytes(Some(base_bytes));
         }
+        class.apply_jfr_preparation(&jfr_prep);
         self.set_class_module_name(&class, &class_name_str)?;
         self.cache_class(class_name, class).await
     }
@@ -303,12 +431,14 @@ impl ClassLoader {
             }
 
             let include_code_source = self.parent().await.is_some();
-            if let Ok(class_file) = self
+            if let Ok(mut class_file) = self
                 .class_path
                 .read_class_with_code_source(class_name_str.as_ref(), include_code_source)
                 .await
             {
+                let jfr_prep = self.prepare_jfr_for_class_file(&mut class_file).await?;
                 let class = Class::from_shared(Some(self.this.clone()), class_file)?;
+                class.apply_jfr_preparation(&jfr_prep);
                 self.set_class_module_name(&class, &class_name_str)?;
                 return self.cache_class(class_name.to_owned(), class).await;
             }
@@ -323,7 +453,9 @@ impl ClassLoader {
                     if class_file.code_source_url != code_source_url {
                         Arc::make_mut(&mut class_file).code_source_url = code_source_url;
                     }
+                    let jfr_prep = self.prepare_jfr_for_class_file(&mut class_file).await?;
                     let class = Class::from_shared(Some(self.this.clone()), class_file)?;
+                    class.apply_jfr_preparation(&jfr_prep);
                     self.set_class_module_name(&class, &class_name_str)?;
                     return self.cache_class(class_name.to_owned(), class).await;
                 }
@@ -704,6 +836,9 @@ impl Clone for ClassLoader {
             object: Arc::clone(&self.object),
             module_configuration: Arc::clone(&self.module_configuration),
             module_descriptor_cache: Arc::clone(&self.module_descriptor_cache),
+            java_class_file_major: AtomicU16::new(
+                self.java_class_file_major.load(Ordering::Acquire),
+            ),
         }
     }
 }
