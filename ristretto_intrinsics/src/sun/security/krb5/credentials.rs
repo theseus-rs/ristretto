@@ -534,6 +534,7 @@ mod windows_lsa {
         let base_ptr = words.as_mut_ptr().cast::<u8>();
         // SAFETY: `base_ptr` is aligned for `KERB_RETRIEVE_TKT_REQUEST` and spans `total_size` bytes.
         unsafe {
+            #[expect(clippy::cast_ptr_alignment)]
             let target_dst = base_ptr.add(header_size).cast::<u16>();
             ptr::copy_nonoverlapping(target_w.as_ptr(), target_dst, target_w.len());
 

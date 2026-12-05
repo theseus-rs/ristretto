@@ -709,7 +709,7 @@ impl PcscState {
                 .library
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&loaded));
-            return Ok(loaded);
+            Ok(loaded)
         }
         #[cfg(not(target_family = "windows"))]
         Err(SCARD_E_NO_SERVICE)

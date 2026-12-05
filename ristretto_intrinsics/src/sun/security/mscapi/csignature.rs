@@ -28,7 +28,19 @@ use windows_sys::Win32::Security::Cryptography::{
     reason = "CSignature invokes CryptoAPI and CNG key import, signing, and verification APIs"
 )]
 mod native {
-    use super::*;
+    use super::{
+        AT_KEYEXCHANGE, AT_SIGNATURE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_MD2_ALGORITHM,
+        BCRYPT_MD5_ALGORITHM, BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS, BCRYPT_PKCS1_PADDING_INFO,
+        BCRYPT_PSS_PADDING_INFO, BCRYPT_SHA1_ALGORITHM, BCRYPT_SHA256_ALGORITHM,
+        BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALGORITHM, CALG_MD2, CALG_MD5, CALG_RSA_SIGN,
+        CALG_SHA_256, CALG_SHA_384, CALG_SHA_512, CALG_SHA1, CALG_SSL3_SHAMD5, CRYPT_NOHASHOID,
+        CRYPT_VERIFYCONTEXT, CryptAcquireContextW, CryptCreateHash, CryptDestroyHash,
+        CryptGetKeyParam, CryptImportKey, CryptReleaseContext, CryptSetHashParam, CryptSignHashW,
+        CryptVerifySignatureW, FALSE, HP_HASHVAL, KP_ALGID, MS_KEY_STORAGE_PROVIDER,
+        NCryptFreeObject, NCryptImportKey, NCryptOpenStorageProvider, NCryptSignHash,
+        NCryptTranslateHandle, NCryptVerifySignature, PROV_RSA_AES, PROV_RSA_FULL, hresult_message,
+        last_error_message, ptr,
+    };
 
     struct OwnedHash(usize);
 

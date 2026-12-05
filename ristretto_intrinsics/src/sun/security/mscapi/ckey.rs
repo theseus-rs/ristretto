@@ -17,7 +17,10 @@ use windows_sys::Win32::Security::Cryptography::{
     reason = "CKey cleanup and property queries invoke CryptoAPI and CNG handles directly"
 )]
 mod native {
-    use super::*;
+    use super::{
+        CALG_RSA_KEYX, CALG_RSA_SIGN, CryptDestroyKey, CryptGetKeyParam, CryptGetProvParam,
+        CryptReleaseContext, FALSE, KP_ALGID, NCryptFreeObject, PP_CONTAINER, ptr,
+    };
 
     pub(super) fn clean_up_handles(h_crypt_prov: usize, h_crypt_key: usize) {
         if h_crypt_key != 0 {

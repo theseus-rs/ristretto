@@ -20,7 +20,10 @@ use windows_sys::Win32::Security::Cryptography::{
     reason = "SunMSCAPI PRNG calls CryptoAPI CryptAcquireContextW, CryptGenRandom, and CryptReleaseContext"
 )]
 mod native {
-    use super::*;
+    use super::{
+        CRYPT_SILENT, CRYPT_VERIFYCONTEXT, CryptAcquireContextW, CryptGenRandom,
+        CryptReleaseContext, FALSE, PROV_RSA_FULL, last_error_message, ptr,
+    };
 
     pub(super) fn acquire_context() -> std::result::Result<usize, String> {
         let mut h_prov: usize = 0;

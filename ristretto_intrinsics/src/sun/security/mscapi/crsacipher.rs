@@ -18,7 +18,10 @@ use windows_sys::Win32::Security::Cryptography::{
     reason = "CRSACipher invokes CryptoAPI CryptEncrypt/CryptDecrypt and CNG NCryptEncrypt/NCryptDecrypt"
 )]
 mod native {
-    use super::*;
+    use super::{
+        BCRYPT_PAD_PKCS1, CryptDecrypt, CryptEncrypt, FALSE, GetLastError, NCryptDecrypt,
+        NCryptEncrypt, TRUE, ptr,
+    };
 
     pub(super) fn capi_encrypt_decrypt(
         h_key: usize,

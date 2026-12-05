@@ -35,7 +35,25 @@ use windows_sys::Win32::Security::Cryptography::{
     reason = "CKeyStore interacts with Windows CryptoAPI certificate stores, key containers, and CNG"
 )]
 mod native {
-    use super::*;
+    use super::{
+        AT_KEYEXCHANGE, AT_SIGNATURE, CALG_RSA_SIGN, CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA,
+        CERT_CONTEXT, CERT_FIND_EXISTING, CERT_FRIENDLY_NAME_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID,
+        CERT_NAME_FRIENDLY_DISPLAY_TYPE, CERT_NCRYPT_KEY_SPEC, CERT_STORE_ADD_REPLACE_EXISTING,
+        CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
+        CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG, CRYPT_DELETEKEYSET,
+        CRYPT_EXPORTABLE, CRYPT_INTEGER_BLOB, CRYPT_KEY_PROV_INFO, CRYPT_NEWKEYSET,
+        CertAddCertificateContextToStore, CertCloseStore, CertCreateCertificateContext,
+        CertDeleteCertificateFromStore, CertEnumCertificatesInStore, CertFindCertificateInStore,
+        CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain,
+        CertGetNameStringW, CertGetPublicKeyLength, CertOpenStore,
+        CertSetCertificateContextProperty, CryptAcquireCertificatePrivateKey, CryptAcquireContextW,
+        CryptDestroyKey, CryptGetKeyParam, CryptGetProvParam, CryptGetUserKey, CryptImportKey,
+        CryptReleaseContext, FALSE, HCERTSTORE, KP_ALGID, NCRYPT_ALGORITHM_GROUP_PROPERTY,
+        NCRYPT_LENGTH_PROPERTY, NCryptDeleteKey, NCryptFreeObject, NCryptGetProperty,
+        PKCS_7_ASN_ENCODING, PP_CONTAINER, PP_NAME, PP_PROVTYPE, PROV_RSA_AES, PROV_RSA_FULL,
+        X509_ASN_ENCODING, hresult_message, last_error_message, ptr, to_wide_null,
+    };
 
     pub(super) struct OwnedKeyHandles {
         pub(super) is_rsa: bool,
