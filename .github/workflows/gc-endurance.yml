@@ -44,7 +44,10 @@ jobs:
           cargo test -p ristretto_types --lib string_factory::tests
           cargo test -p ristretto_types --lib rust_value::tests
       - name: Check asynchronous native allocation under heap exhaustion
-        run: cargo test -p ristretto_intrinsics --lib native_object_and_array_allocations_await_exhausted_heap_recovery
+        # This isolated crate build needs HTTPS to fetch the pinned JDK on a fresh runner.
+        run: >-
+          cargo test -p ristretto_intrinsics --features ristretto_classloader/tls-rustls-ring
+          --lib native_object_and_array_allocations_await_exhausted_heap_recovery
       - name: Sustained allocation and fragmentation
         shell: bash .github/scripts/gc-budget-shell.sh {0}
         env:

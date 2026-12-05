@@ -81,7 +81,7 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/X11/XToolkit.initIDs()V".to_string()).into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XToolkit.nativeLoadSystemColors([I)V", Any)]
@@ -188,13 +188,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/XToolkit.initIDs()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_ids() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_ids(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

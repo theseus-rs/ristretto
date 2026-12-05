@@ -3,6 +3,7 @@ use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_21};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError;
+use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -145,14 +146,12 @@ pub fn get_screen_width<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.getWindowsVersion()Ljava/lang/String;", Any)]
-pub fn get_windows_version<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_windows_version<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WToolkit.getWindowsVersion()Ljava/lang/String;".to_string(),
-    )
-    .into())
+    let version = "10.0".to_object(&thread).await?;
+    Ok(Some(version))
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.hideTouchKeyboard()V", Any)]
@@ -171,7 +170,7 @@ pub fn init<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/windows/WToolkit.init()Z".to_string()).into())
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.initIDs()V", Any)]
@@ -179,7 +178,7 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/windows/WToolkit.initIDs()V".to_string()).into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.isDynamicLayoutSupportedNative()Z", Any)]
@@ -235,10 +234,7 @@ pub fn post_dispose<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WToolkit.postDispose()V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.quitSecondaryEventLoop()V", Any)]
@@ -258,10 +254,7 @@ pub fn set_dynamic_layout_native<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _dynamic = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WToolkit.setDynamicLayoutNative(Z)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.setExtraMouseButtonsEnabledNative(Z)V", Any)]
@@ -270,10 +263,7 @@ pub fn set_extra_mouse_buttons_enabled_native<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _enable = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WToolkit.setExtraMouseButtonsEnabledNative(Z)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.setLockingKeyStateNative(IZ)V", Any)]
@@ -330,11 +320,7 @@ pub fn start_toolkit_thread<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _thread_group = parameters.pop_reference()?;
     let _thread = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WToolkit.startToolkitThread(Ljava/lang/Runnable;Ljava/lang/ThreadGroup;)Z"
-            .to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.syncNativeQueue(J)Z", Any)]
@@ -487,13 +473,11 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_get_windows_version() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_windows_version(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WToolkit.getWindowsVersion()Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_windows_version() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = get_windows_version(thread, Parameters::default()).await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -509,24 +493,20 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_init() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WToolkit.init()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WToolkit.initIDs()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_ids() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_ids(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -575,13 +555,11 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_post_dispose() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = post_dispose(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WToolkit.postDispose()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_post_dispose() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = post_dispose(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -597,27 +575,23 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_set_dynamic_layout_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_dynamic_layout_native(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WToolkit.setDynamicLayoutNative(Z)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_set_dynamic_layout_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = set_dynamic_layout_native(thread, Parameters::new(vec![Value::from(false)]))?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_set_extra_mouse_buttons_enabled_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_set_extra_mouse_buttons_enabled_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = set_extra_mouse_buttons_enabled_native(
             thread,
             Parameters::new(vec![Value::from(false)]),
-        );
-        assert_eq!(
-            "sun/awt/windows/WToolkit.setExtraMouseButtonsEnabledNative(Z)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -669,16 +643,14 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_start_toolkit_thread() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_start_toolkit_thread() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = start_toolkit_thread(
             thread,
             Parameters::new(vec![Value::Object(None), Value::Object(None)]),
-        );
-        assert_eq!(
-            "sun/awt/windows/WToolkit.startToolkitThread(Ljava/lang/Runnable;Ljava/lang/ThreadGroup;)Z",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]

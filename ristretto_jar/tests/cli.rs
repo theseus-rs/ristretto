@@ -12,7 +12,7 @@ use ristretto_jar::{INDEX_ENTRY_NAME, MANIFEST_ENTRY_NAME, Manifest, list_jar, v
 use std::fs;
 use std::io::Cursor;
 #[cfg(not(target_family = "wasm"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
@@ -413,38 +413,6 @@ fn cli_binary_smoke_test() -> TestResult {
     Ok(())
 }
 
-/// Locate a locally installed `OpenJDK` 25 JDK bin directory (if available).
-#[cfg(not(target_family = "wasm"))]
-fn find_openjdk25_bin() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let base = PathBuf::from(home).join(".ristretto");
-        candidates.push(base.join("linux-x64/25/bin"));
-        candidates.push(base.join("linux-aarch64/25/bin"));
-        candidates.push(base.join("macos-aarch64/25/bin"));
-        candidates.push(base.join("macos-x64/25/bin"));
-    }
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        candidates.push(PathBuf::from(java_home).join("bin"));
-    }
-
-    for bin in candidates {
-        let jar = bin.join(if cfg!(windows) { "jar.exe" } else { "jar" });
-        let javac = bin.join(if cfg!(windows) { "javac.exe" } else { "javac" });
-        let java = bin.join(if cfg!(windows) { "java.exe" } else { "java" });
-        if jar.is_file()
-            && javac.is_file()
-            && java.is_file()
-            && let Ok(out) = Command::new(&jar).arg("--version").output()
-            && out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains(" 25.")
-        {
-            return Some(bin);
-        }
-    }
-    None
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn run_tool(bin: &Path, tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let exe = bin.join(if cfg!(windows) {
@@ -462,7 +430,7 @@ fn run_tool(bin: &Path, tool: &str, args: &[&str]) -> std::io::Result<std::proce
     reason = "end-to-end differential parity test across executable, multi-release, modular, and hashed JARs against OpenJDK 25"
 )]
 fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
-    let Some(jdk_bin) = find_openjdk25_bin() else {
+    let Some(jdk_bin) = ristretto_test_util::jdk::jdk25_home().map(|home| home.join("bin")) else {
         return Ok(());
     };
     let dir = create_tempdir()?;

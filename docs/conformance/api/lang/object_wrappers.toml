@@ -69,3 +69,10 @@ spec = ["lang"]
 java = "$jdk21_plus"
 evidence = ["Test.java#main"]
 expect = "JDK 21+ Math.clamp, divideExact, floorDivExact, ceilDiv, ceilMod, and unsignedMultiplyHigh match OpenJDK."
+
+[[case]]
+id = "API.LANG.HELPFUL_NULL_POINTER_MESSAGES"
+spec = ["lang"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Helpful NullPointerException messages identify the failed field, array, method, or monitor operation, and user-constructed exceptions retain their explicit message."

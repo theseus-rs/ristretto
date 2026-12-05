@@ -8,8 +8,6 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
-#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -989,23 +987,13 @@ fn cli_binary_executes_successfully() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    if candidate.join("bin/javap").is_file() && candidate.join("lib/modules").is_file() {
-        return Some(candidate);
-    }
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[test]
 fn differential_parity_with_openjdk_25_javap() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::jdk25_home() else {
         // OpenJDK 25 is not pre-installed in every CI container; skip gracefully.
         return;
     };
-    let jdk_javap = jdk25.join("bin/javap");
+    let jdk_javap = ristretto_test_util::jdk::tool_path(&jdk25, "javap");
     let system_arg = format!("--system={}", jdk25.display());
 
     let classes = [
@@ -1060,8 +1048,9 @@ fn differential_parity_with_openjdk_25_javap() {
 
     // Verify local fixture classes match OpenJDK 25 javap byte-for-byte too.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["../classes/Minimum.class", "../classes/Simple.class"] {
-        let path = fs::canonicalize(manifest_dir.join(rel)).unwrap();
+    let classes_dir = manifest_dir.parent().unwrap().join("classes");
+    for file in ["Minimum.class", "Simple.class"] {
+        let path = classes_dir.join(file);
         let path_str = path.to_str().unwrap();
         let jdk_out = Command::new(&jdk_javap)
             .args(["-v", "-p", path_str])
@@ -1070,7 +1059,7 @@ fn differential_parity_with_openjdk_25_javap() {
         assert!(jdk_out.status.success());
         let expected = String::from_utf8(jdk_out.stdout).unwrap();
         let (code, actual, err) = run_cli(&["-v", "-p", path_str]);
-        assert_eq!(EXIT_OK, code, "fixture {rel} failed: {err}");
-        assert_eq!(expected, actual, "fixture {rel} mismatch");
+        assert_eq!(EXIT_OK, code, "fixture {file} failed: {err}");
+        assert_eq!(expected, actual, "fixture {file} mismatch");
     }
 }

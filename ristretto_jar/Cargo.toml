@@ -39,6 +39,7 @@ thiserror = { workspace = true }
 zip = { workspace = true, features = ["deflate"] }
 
 [dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
 indoc = { workspace = true }
 tempfile = { workspace = true }
 

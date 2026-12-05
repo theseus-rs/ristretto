@@ -403,8 +403,8 @@ pub struct ModuleInfoUpdates {
 /// `module-info.class` or invalid automatic module name.
 pub fn describe_module(path: &Path, release: Option<u16>) -> Result<ModuleDescription> {
     let bytes = fs::read(path)?;
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let file_url = path_to_file_url(&abs);
+    // OpenJDK describes the supplied archive path, including symlinks and Windows short names.
+    let file_url = path_to_file_url(&std::path::absolute(path)?);
     let filename = path.file_name().and_then(|n| n.to_str());
     describe_module_bytes(&bytes, Some(&file_url), filename, release)
 }

@@ -82,12 +82,78 @@ pub fn is_loaded_0<T: Thread + 'static>(
     Ok(Some(Value::Int(loaded)))
 }
 
-/// `MappedMemoryUtils.load0(long address, long length)` (Java >= 17). No-op.
+#[cfg(not(target_family = "wasm"))]
+fn clamp_mapped_range<V: VM>(vm: &V, address: i64, length: i64) -> Option<(i64, usize)> {
+    if address <= 0 || length <= 0 {
+        return None;
+    }
+    let length_usize = usize::try_from(length).ok()?;
+    if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new)
+        && let Some((base, region)) = regions.find_containing(address, length_usize)
+    {
+        let req_end = address.saturating_add(i64::try_from(length_usize).unwrap_or(i64::MAX));
+        let region_end = base.saturating_add(i64::try_from(region.length).unwrap_or(i64::MAX));
+        let clamped_start = address.max(base);
+        let clamped_end = req_end.min(region_end);
+        if clamped_end <= clamped_start {
+            return None;
+        }
+        let clamped_len = usize::try_from(clamped_end - clamped_start).ok()?;
+        return Some((clamped_start, clamped_len));
+    }
+    if vm.native_memory().contains_range(address, length_usize) {
+        return Some((address, length_usize));
+    }
+    None
+}
+
+/// `MappedMemoryUtils.load0(long address, long length)` (Java >= 17).
+///
+/// Advises the operating system that the mapped range will be accessed soon.
 #[intrinsic_method("java/nio/MappedMemoryUtils.load0(JJ)V", GreaterThanOrEqual(JAVA_17))]
 pub fn load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    #[cfg_attr(target_family = "wasm", expect(unused_variables))] thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let length = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+
+    #[cfg(unix)]
+    {
+        let vm = thread.vm()?;
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+            vm.native_memory().with_host_range(start, len, |ptr, len| {
+                #[expect(unsafe_code)]
+                // SAFETY: `ptr` points to `len` valid bytes of a pinned allocation whose read lock
+                // is held for the duration of `madvise`; `MADV_WILLNEED` is a non-destructive hint.
+                let _ = unsafe { libc::madvise(ptr.cast_mut().cast(), len, libc::MADV_WILLNEED) };
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let vm = thread.vm()?;
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+            vm.native_memory().with_host_range(start, len, |ptr, len| {
+                let entry = WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: ptr.cast_mut().cast(),
+                    NumberOfBytes: len,
+                };
+                #[expect(unsafe_code)]
+                // SAFETY: `entry` describes a live pinned allocation held under a read lock.
+                let _ =
+                    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &raw const entry, 0) };
+            });
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    let _ = (address, length);
+
     Ok(None)
 }
 
@@ -102,12 +168,39 @@ pub fn register_natives<T: Thread + 'static>(
     Ok(None)
 }
 
-/// `MappedMemoryUtils.unload0(long address, long length)` (Java >= 17). No-op.
+/// `MappedMemoryUtils.unload0(long address, long length)` (Java >= 17).
+///
+/// Advises the operating system that the mapped pages are not needed immediately without
+/// discarding anonymous heap contents (`POSIX_MADV_DONTNEED`, never Linux `MADV_DONTNEED`).
 #[intrinsic_method("java/nio/MappedMemoryUtils.unload0(JJ)V", GreaterThanOrEqual(JAVA_17))]
 pub fn unload_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    #[cfg_attr(not(all(unix, not(target_os = "android"))), expect(unused_variables))] thread: Arc<
+        T,
+    >,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let length = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+
+    // Bionic lacks posix_madvise. MADV_DONTNEED would discard anonymous backing data.
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let vm = thread.vm()?;
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+            vm.native_memory().with_host_range(start, len, |ptr, len| {
+                #[expect(unsafe_code)]
+                // SAFETY: `ptr` points to `len` valid bytes of a pinned allocation whose read lock
+                // is held; `POSIX_MADV_DONTNEED` is strictly advisory and never zeroes memory.
+                let _ = unsafe {
+                    libc::posix_madvise(ptr.cast_mut().cast(), len, libc::POSIX_MADV_DONTNEED)
+                };
+            });
+        }
+    }
+
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let _ = (address, length);
+
     Ok(None)
 }
 
@@ -174,6 +267,30 @@ mod tests {
         params.push_long(16);
         let result = unload_0(thread, params)?;
         assert!(result.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_load_and_unload_preserves_native_memory_contents() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let address = vm
+            .native_memory()
+            .allocate(4096)
+            .expect("native memory allocation");
+        vm.native_memory().write_bytes(address, b"hello mapped");
+
+        let mut load_params = Parameters::default();
+        load_params.push_long(address);
+        load_params.push_long(4096);
+        assert_eq!(load_0(thread.clone(), load_params)?, None);
+
+        let mut unload_params = Parameters::default();
+        unload_params.push_long(address);
+        unload_params.push_long(4096);
+        assert_eq!(unload_0(thread, unload_params)?, None);
+
+        assert_eq!(vm.native_memory().read_bytes(address, 12), b"hello mapped");
+        vm.native_memory().free(address);
         Ok(())
     }
 

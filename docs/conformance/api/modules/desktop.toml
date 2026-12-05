@@ -6,6 +6,11 @@ inventory = true
 
 [spec]
 awt = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/package-summary.html"
+java2d = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/Graphics2D.html"
+image = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/image/package-summary.html"
+imageio = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/javax/imageio/package-summary.html"
+color = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/color/package-summary.html"
+font = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/font/package-summary.html"
 
 [[case]]
 id = "API.MODULES.AWT_HEADLESS_FONTS"
@@ -14,3 +19,59 @@ java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
 expect = "Headless java.awt.Font resolves logical font families, styles, derivation, and string representations consistently."
+
+[[case]]
+id = "API.MODULES.JAVA2D_SOFTWARE_RENDERING"
+spec = ["java2d", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Headless Graphics2D renders shapes, paths, clips, AlphaComposite/XOR compositing, blits, scaling, transforms, and copyArea across standard BufferedImage types."
+
+[[case]]
+id = "API.MODULES.JAVA2D_IMAGING_AND_IMAGEIO"
+spec = ["image", "imageio"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "ConvolveOp, AffineTransformOp, and LookupOp operate on images and interleaved byte and unsigned-short raster samples. ImageIO encodes and decodes PNG, GIF, and JPEG in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_COLOR_MANAGEMENT"
+spec = ["color", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "ICC_Profile tag inspection/editing, built-in ColorSpace conversions, and ColorConvertOp image filtering succeed accurately in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_FONTS_SHAPING_AND_TEXT"
+spec = ["font", "java2d"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Font.createFont, FontMetrics, GlyphVector outlines/shaping, TextLayout, and Graphics2D.drawString rasterization work consistently in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_ICC_RASTER_CHAIN"
+spec = ["color", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "A ColorConvertOp profile chain converts unsigned-short gray samples to sRGB. Conversion preserves endpoints and the neutral axis across different raster precisions."
+
+[[case]]
+id = "API.MODULES.JAVA2D_COMPOSITES_AND_RASTER_VIEWS"
+spec = ["java2d", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "All Porter-Duff rules select the expected opaque or transparent pixel, and clipped draws into translated raster views leave the parent border intact across standard image formats."
+
+[[case]]
+id = "API.MODULES.JAVA2D_CUSTOM_COLOR_MODELS"
+spec = ["java2d", "image", "color"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Graphics2D blits preserve primary colors and transparency in packed and unsigned-short palettes and custom direct color models, without modifying adjacent packed indices."

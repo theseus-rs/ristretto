@@ -9,6 +9,7 @@ pub mod colorglyphsurfacedata;
 pub mod cstrike;
 #[cfg(target_os = "macos")]
 pub mod cstrikedisposer;
+pub(crate) mod engine;
 pub mod filefontstrike;
 #[cfg(target_family = "unix")]
 pub mod fontconfigmanager;

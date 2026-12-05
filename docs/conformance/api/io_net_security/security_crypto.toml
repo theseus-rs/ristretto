@@ -8,6 +8,9 @@ inventory = true
 sec = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/security/package-summary.html"
 crypto = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/javax/crypto/package-summary.html"
 ssl = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/javax/net/ssl/package-summary.html"
+jaas = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.security.auth/com/sun/security/auth/module/package-summary.html"
+jgss = "https://docs.oracle.com/en/java/javase/25/docs/api/java.security.jgss/org/ietf/jgss/package-summary.html"
+smartcardio = "https://docs.oracle.com/en/java/javase/25/docs/api/java.smartcardio/javax/smartcardio/package-summary.html"
 
 [[case]]
 id = "API.SECURITY.DIGEST_MAC_CIPHER"
@@ -52,3 +55,32 @@ spec = ["ssl", "sec"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "SSLContext.getDefault() and SSLEngine expose non-empty supported protocols/ciphers and SecureRandom generates non-zero entropy."
+
+[[case]]
+id = "API.SECURITY.JAAS_OS_SYSTEM"
+spec = ["jaas", "sec"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "OS-native JAAS UnixSystem/UnixLoginModule (Unix) or NTSystem/NTLoginModule (Windows) populates current user identity and Subject principals."
+
+[[case]]
+id = "API.SECURITY.JGSS_OID_AND_MANAGER"
+spec = ["jgss", "sec"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "GSSManager, Oid DER encoding round-trip, GSSName, ChannelBinding, and MessageProp obey RFC 2853 / JGSS API contracts."
+
+[[case]]
+id = "API.SECURITY.SMARTCARDIO_API"
+spec = ["smartcardio", "sec"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "javax.smartcardio TerminalFactory, CommandAPDU, ResponseAPDU, and ATR conform to PC/SC and ISO 7816-4 specifications."
+
+[[case]]
+id = "API.SECURITY.JGSS_EXPORTED_NAMES"
+spec = ["jgss"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "sun.security.jgss.native" = "true" }
+expect = "Kerberos mechanism names keep their identity across GSS export and import. Distinct principals compare unequal, and an invalid exported-name token is rejected."

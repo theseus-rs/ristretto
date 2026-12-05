@@ -476,12 +476,14 @@ pub async fn set_err_0<T: Thread + 'static>(
 )]
 pub fn set_security_manager<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // The SecurityManager is not supported in Ristretto.
-    Err(InternalError(
-        "SecurityManager is not supported".to_string(),
-    ))
+    let _security_manager = parameters.pop().ok();
+    // The SecurityManager is not supported in Ristretto (JEP 411 / JEP 486).
+    Err(ristretto_types::JavaError::UnsupportedOperationException(
+        "The Security Manager is deprecated and will be removed in a future release".to_string(),
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -1031,7 +1033,12 @@ mod tests {
     async fn test_set_security_manager() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = set_security_manager(thread, Parameters::default());
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(JavaError(
+                ristretto_types::JavaError::UnsupportedOperationException(_)
+            ))
+        ));
         Ok(())
     }
 

@@ -227,3 +227,65 @@ fn partial_root_unwind_rebinds_nested_cells_before_releasing_the_writer() -> Res
     }
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "successful slot projections are test assertions"
+)]
+fn mapped_cell_guards_keep_edges_alive_across_replacement() -> Result<()> {
+    use ristretto_gc::cell::{
+        MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLockReadGuard, RwLockWriteGuard,
+        has_guards,
+    };
+
+    for gc in collectors() {
+        let original = Gc::try_new(&gc, 11u64)?.into_rooted();
+        let original_weak = GcWeak::new(&original, ReferenceKind::Weak, 0);
+        let parent = Gc::try_new(&gc, RwLock::new((vec![Some(original)], 0u64)))?;
+        gc.collect_full()?;
+        let replacement = Gc::try_new(&gc, 22u64)?.into_rooted();
+        let replacement_weak = GcWeak::new(&replacement, ReferenceKind::Weak, 0);
+        let original = {
+            let write = parent.try_write().expect("exclusive access");
+            assert!(has_guards());
+            let write = RwLockWriteGuard::try_map(write, |pair| pair.0.get_mut(1))
+                .expect_err("missing cell returns the original guard");
+            let cells = RwLockWriteGuard::map(write, |pair| &mut pair.0);
+            let cells = MappedRwLockWriteGuard::try_map(cells, |v| v.get_mut(1))
+                .expect_err("missing slot returns the projection");
+            let mut slot =
+                MappedRwLockWriteGuard::try_map(cells, |v| v.first_mut()).expect("first slot");
+            assert!(parent.try_read().is_none());
+            slot.replace(replacement).expect("moved child")
+        };
+        assert!(!has_guards());
+        gc.collect_full()?;
+        assert_eq!(*original, 11);
+        assert!(original_weak.upgrade().is_some());
+        {
+            let read = parent.try_read().expect("shared access");
+            let read = RwLockReadGuard::try_map(read, |pair| pair.0.get(1))
+                .expect_err("missing cell returns the original guard");
+            let cells = RwLockReadGuard::map(read, |pair| &pair.0);
+            let cells = MappedRwLockReadGuard::try_map(cells, |v| v.get(1))
+                .expect_err("missing slot returns the projection");
+            let slot = MappedRwLockReadGuard::try_map(cells, |v| v.first()).expect("first slot");
+            let child =
+                MappedRwLockReadGuard::map(slot, |slot| slot.as_ref().expect("stored child"));
+            assert_eq!(**child, 22);
+            assert!(has_guards());
+            assert!(parent.try_write().is_none());
+        }
+        assert!(!has_guards());
+        drop(original);
+        gc.collect_full()?;
+        assert!(original_weak.upgrade().is_none());
+        assert!(replacement_weak.upgrade().is_some());
+        drop(parent);
+        gc.collect_full()?;
+        assert!(replacement_weak.upgrade().is_none());
+        gc.stop()?;
+    }
+    Ok(())
+}

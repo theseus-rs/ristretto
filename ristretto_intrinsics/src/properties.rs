@@ -1,6 +1,6 @@
 use crate::locale::detect_default_locale;
 use ahash::AHashMap;
-use ristretto_classfile::JAVA_8;
+use ristretto_classfile::{JAVA_8, JAVA_11};
 use ristretto_classloader::Value;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaObject;
@@ -85,6 +85,33 @@ fn join_boot_class_path(paths: &[std::path::PathBuf]) -> Result<String> {
     }
 }
 
+/// Returns all standard Java system properties merged with VM-configured `-D` overrides and
+/// essential VM metadata properties (`java.home`, `java.vm.*`, `sun.boot.library.path`).
+pub(crate) fn merged_system_properties<V: VM>(vm: &V) -> Result<AHashMap<String, String>> {
+    let base = system_properties(vm)?;
+    let mut merged: AHashMap<String, String> = base
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_owned()))
+        .collect();
+
+    #[cfg(target_os = "windows")]
+    let boot_library_path = vm.java_home().join("bin");
+    #[cfg(not(target_os = "windows"))]
+    let boot_library_path = vm.java_home().join("lib");
+    merged
+        .entry("sun.boot.library.path".to_string())
+        .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
+    merged
+        .entry("jdk.module.illegal.native.access".to_string())
+        .or_insert_with(|| "allow".to_string());
+
+    for (key, value) in vm.system_properties() {
+        merged.insert(key.clone(), value.clone());
+    }
+
+    Ok(merged)
+}
+
 /// Creates a map of all standard Java system properties.
 ///
 /// This function initializes a collection of system properties that should be available in a Java
@@ -121,9 +148,43 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     let (language_owned, country_owned) = detect_default_locale();
     let country_owned = country_owned.unwrap_or_default();
 
-    #[cfg(target_os = "macos")]
-    if class_file_version.java() <= 11 {
-        properties.insert("awt.toolkit", "sun.lwawt.macosx.LWCToolkit".into());
+    if class_file_version <= &JAVA_11 {
+        #[cfg(target_os = "macos")]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.lwawt.macosx.LWCToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.CGraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.lwawt.macosx.CPrinterJob"),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.awt.windows.WToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.Win32GraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.awt.windows.WPrinterJob"),
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.awt.X11.XToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.X11GraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.print.PSPrinterJob"),
+            );
+        }
     }
 
     properties.insert("file.encoding", "UTF-8".into());

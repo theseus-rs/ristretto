@@ -493,14 +493,15 @@ pub fn register_natives<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Thread.resume0()V", LessThanOrEqual(JAVA_17))]
-pub fn resume_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn resume_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsupportedOperationException(
-        "java/lang/Thread.resume0()V is not supported".to_string(),
-    )
-    .into())
+    let thread_object = parameters.pop()?;
+    if let Ok(target) = get_thread(&thread, &thread_object).await {
+        target.resume_thread();
+    }
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -676,6 +677,7 @@ pub async fn sleep<T: Thread + 'static>(
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
         thread.metrics().record_waited(elapsed_ns, track_time);
+        thread.poll_thread_control().await?;
         if interrupted {
             let _ = thread.is_interrupted(true);
             clear_thread_interrupted_flag(&carrier_object);
@@ -732,6 +734,7 @@ pub async fn sleep_nanos_0<T: Thread + 'static>(
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
         thread.metrics().record_waited(elapsed_ns, track_time);
+        thread.poll_thread_control().await?;
         if interrupted {
             let _ = thread.is_interrupted(true);
             clear_thread_interrupted_flag(&carrier_object);
@@ -843,6 +846,12 @@ pub async fn start_0<T: Thread + 'static>(
         let join_handle = tokio::spawn(async move {
             let _completion_guard = CompletionGuard(done_tx);
             let _keep_vm = keep_vm;
+            if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                && let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                && hooks.is_active()
+            {
+                hooks.notify_thread_start(internal_thread_id, thread_object.clone());
+            }
             let result = spawn_thread
                 .execute(&run.declaring_class, &run.method, &[thread_value])
                 .await;
@@ -873,6 +882,14 @@ pub async fn start_0<T: Thread + 'static>(
                         spawn_thread.id()
                     );
                 }
+            }
+
+            // Notify JVMTI listeners of thread termination before marking the thread dead.
+            if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                && let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                && hooks.is_active()
+            {
+                hooks.notify_thread_end(internal_thread_id, thread_object.clone());
             }
 
             // Cancelled tasks skip these Java heap updates; normal completion marks the
@@ -939,9 +956,23 @@ pub async fn start_0<T: Thread + 'static>(
         let task = Abortable::new(
             async move {
                 let _keep_vm = keep_vm;
+                if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                    && let Some(hooks) =
+                        ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                    && hooks.is_active()
+                {
+                    hooks.notify_thread_start(internal_thread_id, thread_object.clone());
+                }
                 let _ = spawn_thread
                     .execute(&run.declaring_class, &run.method, &[thread_value])
                     .await;
+                if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                    && let Some(hooks) =
+                        ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                    && hooks.is_active()
+                {
+                    hooks.notify_thread_end(internal_thread_id, thread_object.clone());
+                }
                 if let Err(error) = set_thread_status(&thread_object, ThreadState::TERMINATED) {
                     error!("Failed to set thread status to TERMINATED: {error}");
                 }
@@ -990,32 +1021,65 @@ pub async fn start_0<T: Thread + 'static>(
     "java/lang/Thread.stop0(Ljava/lang/Object;)V",
     LessThanOrEqual(JAVA_17)
 )]
-pub fn stop_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn stop_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsupportedOperationException(
-        "java/lang/Thread.stop0(Ljava/lang/Object;)V is not supported".to_string(),
-    )
-    .into())
+    let throwable_val = parameters.pop()?;
+    let thread_object = parameters.pop()?;
+
+    let throwable = if throwable_val.is_null() {
+        thread
+            .object("java/lang/ThreadDeath", "", &[] as &[Value])
+            .await?
+    } else {
+        throwable_val
+    };
+
+    let target_id = thread_object
+        .as_object_ref()
+        .ok()
+        .and_then(|obj| obj.value("eetop").ok())
+        .and_then(|val| val.as_i64().ok())
+        .and_then(|id| u64::try_from(id).ok());
+
+    if target_id == Some(thread.id()) {
+        return Err(ristretto_types::Error::Throwable(throwable));
+    }
+    let current = thread.java_object().await;
+    if let (Value::Object(Some(cur)), Value::Object(Some(tgt))) = (&current, &thread_object)
+        && cur.ptr_eq(tgt)
+    {
+        return Err(ristretto_types::Error::Throwable(throwable));
+    }
+
+    if let Ok(target) = get_thread(&thread, &thread_object).await {
+        target.request_stop(throwable);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Thread.suspend0()V", LessThanOrEqual(JAVA_17))]
-pub fn suspend_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn suspend_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsupportedOperationException(
-        "java/lang/Thread.suspend0()V is not supported".to_string(),
-    )
-    .into())
+    let thread_object = parameters.pop()?;
+    if let Ok(target) = get_thread(&thread, &thread_object).await {
+        target.suspend_thread();
+        if target.id() == thread.id() {
+            thread.poll_thread_control().await?;
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Thread.yield()V", LessThanOrEqual(JAVA_17))]
 pub async fn r#yield<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    thread.poll_thread_control().await?;
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
         tokio::task::yield_now().await;
@@ -1026,6 +1090,7 @@ pub async fn r#yield<T: Thread + 'static>(
         std::thread::yield_now();
     }
 
+    thread.poll_thread_control().await?;
     Ok(None)
 }
 
@@ -1213,10 +1278,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resume_0() {
-        let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let result = resume_0(thread, Parameters::default());
-        assert!(result.is_err());
+    async fn test_resume_0() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let thread_class = thread.class("java.lang.Thread").await?;
+        let mut obj = ristretto_classloader::Object::new(thread_class)?;
+        obj.set_value("eetop", Value::Long(i64::try_from(thread.id())?))?;
+        let thread_obj = Value::new_object(vm.garbage_collector(), Reference::Object(obj));
+        thread.set_java_object(thread_obj.clone()).await;
+        vm.thread_handles()
+            .insert(thread.id(), ThreadHandle::from(thread.clone()))
+            .await?;
+
+        thread.suspend_thread();
+        let result = resume_0(thread.clone(), Parameters::new(vec![thread_obj])).await?;
+        assert_eq!(result, None);
+        thread.poll_thread_control().await?;
+        let _ = vm.thread_handles().remove(&thread.id()).await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1359,17 +1437,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stop_0() {
-        let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let result = stop_0(thread, Parameters::default());
-        assert!(result.is_err());
+    async fn test_stop_0() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let thread_class = thread.class("java.lang.Thread").await?;
+        let mut obj = ristretto_classloader::Object::new(thread_class)?;
+        obj.set_value("eetop", Value::Long(i64::try_from(thread.id())?))?;
+        let thread_obj = Value::new_object(vm.garbage_collector(), Reference::Object(obj));
+        thread.set_java_object(thread_obj.clone()).await;
+
+        let result = stop_0(
+            thread.clone(),
+            Parameters::new(vec![thread_obj, Value::Object(None)]),
+        )
+        .await;
+        assert!(matches!(result, Err(ristretto_types::Error::Throwable(_))));
+
+        // Stopping a null/unstarted thread is a safe no-op
+        let noop = stop_0(
+            thread,
+            Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+        )
+        .await?;
+        assert_eq!(noop, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_suspend_0() {
-        let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let result = suspend_0(thread, Parameters::default());
-        assert!(result.is_err());
+    async fn test_suspend_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        // Suspending an unstarted/null thread is a safe no-op
+        let result = suspend_0(thread, Parameters::new(vec![Value::Object(None)])).await?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]

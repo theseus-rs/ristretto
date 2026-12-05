@@ -2236,10 +2236,36 @@ pub async fn unpark<T: Thread + 'static>(
 
 #[intrinsic_method("jdk/internal/misc/Unsafe.writeback0(J)V", GreaterThan(JAVA_11))]
 pub fn writeback_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", not(target_family = "wasm"))),
+        expect(unused_variables)
+    )]
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _address = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+
+    #[cfg(all(target_arch = "x86_64", not(target_family = "wasm")))]
+    {
+        if address > 0 {
+            let vm = thread.vm()?;
+            vm.native_memory().with_host_range(address, 1, |ptr, _| {
+                #[expect(unsafe_code)]
+                // SAFETY: `ptr` points to a valid byte inside a pinned live allocation whose read
+                // lock is held for the duration of `_mm_clflush`.
+                unsafe {
+                    std::arch::x86_64::_mm_clflush(ptr);
+                }
+            });
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(target_family = "wasm"))))]
+    {
+        let _ = address;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     Ok(None)
 }
 
@@ -2248,6 +2274,7 @@ pub fn writeback_post_sync_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     Ok(None)
 }
 
@@ -2256,6 +2283,7 @@ pub fn writeback_pre_sync_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     Ok(None)
 }
 
@@ -3095,11 +3123,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_writeback_0() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        let (vm, thread) = crate::test::thread().await?;
         let mut parameters = Parameters::default();
-        parameters.push_long(0); // address
-        let result = writeback_0(thread, parameters)?;
+        parameters.push_long(0); // null/unmanaged address is a safe no-op
+        let result = writeback_0(thread.clone(), parameters)?;
         assert_eq!(result, None);
+
+        let address = vm
+            .native_memory()
+            .allocate(64)
+            .expect("native memory allocation");
+        vm.native_memory().write_bytes(address, b"cacheline");
+        let mut managed_params = Parameters::default();
+        managed_params.push_long(address);
+        assert_eq!(writeback_0(thread, managed_params)?, None);
+        assert_eq!(vm.native_memory().read_bytes(address, 9), b"cacheline");
+        vm.native_memory().free(address);
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+pub(crate) mod blob;
 #[cfg(target_os = "windows")]
 pub mod ckey;
 #[cfg(target_os = "windows")]
@@ -14,5 +15,7 @@ pub mod crsacipher;
 pub mod csignature;
 #[cfg(target_os = "windows")]
 pub mod csignature_rsa;
+#[cfg(target_os = "windows")]
+pub(crate) mod ffi;
 #[cfg(target_os = "windows")]
 pub mod prng;

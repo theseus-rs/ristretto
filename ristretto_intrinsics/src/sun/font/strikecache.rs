@@ -1,3 +1,4 @@
+use crate::sun::font::engine::FontEngine;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_21, JAVA_25};
 use ristretto_classloader::Value;
@@ -25,15 +26,35 @@ const CACHE_CELL_OFFSET: i64 = 24;
 #[derive(Debug)]
 struct InvisibleGlyphPointer(i64);
 
-fn glyph_info_size() -> usize {
+/// Decoded `GlyphInfo` record read from VM native memory.
+#[derive(Clone, Debug)]
+pub(crate) struct GlyphInfoData {
+    pub advance_x: f32,
+    pub advance_y: f32,
+    pub width: u16,
+    pub height: u16,
+    pub row_bytes: u16,
+    pub top_left_x: f32,
+    pub top_left_y: f32,
+    pub image_ptr: i64,
+}
+
+#[must_use]
+pub(crate) fn glyph_info_size() -> usize {
     24 + 2 * NATIVE_ADDRESS_SIZE
 }
 
+#[must_use]
 fn pixel_data_offset() -> i64 {
     i64::try_from(24 + NATIVE_ADDRESS_SIZE).unwrap_or(32)
 }
 
-fn invisible_glyph_pointer<V: VM + ?Sized>(vm: &V) -> Result<i64> {
+/// Returns the per-VM shared zeroed invisible glyph `GlyphInfo*` pointer.
+///
+/// # Errors
+///
+/// Returns an error if native memory allocation fails.
+pub(crate) fn invisible_glyph_pointer<V: VM + ?Sized>(vm: &V) -> Result<i64> {
     let size = glyph_info_size();
     let ptr = vm.resource_manager().get_or_init(|| {
         let addr = vm.native_memory().allocate(size).unwrap_or(0);
@@ -50,17 +71,144 @@ fn invisible_glyph_pointer<V: VM + ?Sized>(vm: &V) -> Result<i64> {
     Ok(ptr.0)
 }
 
+/// Allocates a single contiguous `GlyphInfo + pixels` block in VM native memory and returns its
+/// address.
+///
+/// Storing pixel bytes immediately after the `GlyphInfo` header guarantees that a single
+/// `StrikeCache.freeLongPointer` / `freeIntPointer` call frees both header and image bytes cleanly
+/// with zero leaks.
+///
+/// # Errors
+///
+/// Returns an error if native memory allocation fails.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn write_glyph_info<V: VM + ?Sized>(
+    vm: &V,
+    advance_x: f32,
+    advance_y: f32,
+    width: u16,
+    height: u16,
+    row_bytes: u16,
+    top_left_x: f32,
+    top_left_y: f32,
+    pixels: &[u8],
+) -> Result<i64> {
+    let header_size = glyph_info_size();
+    let total_size = header_size
+        .checked_add(pixels.len())
+        .ok_or_else(|| InternalError("glyph info allocation size overflow".to_string()))?;
+    let addr = vm
+        .native_memory()
+        .allocate(total_size)
+        .ok_or_else(|| InternalError("failed to allocate GlyphInfo native memory".to_string()))?;
+
+    let mut buffer = vec![0u8; total_size];
+    let write_at = |buf: &mut [u8], offset: usize, src: &[u8]| {
+        if let Some(end) = offset.checked_add(src.len())
+            && let Some(dst) = buf.get_mut(offset..end)
+        {
+            dst.copy_from_slice(src);
+        }
+    };
+    write_at(&mut buffer, 0, &advance_x.to_ne_bytes());
+    write_at(&mut buffer, 4, &advance_y.to_ne_bytes());
+    write_at(&mut buffer, 8, &width.to_ne_bytes());
+    write_at(&mut buffer, 10, &height.to_ne_bytes());
+    write_at(&mut buffer, 12, &row_bytes.to_ne_bytes());
+    // managed = 0, padding = 0
+    write_at(&mut buffer, 16, &top_left_x.to_ne_bytes());
+    write_at(&mut buffer, 20, &top_left_y.to_ne_bytes());
+    // cellInfo = 0 at offset 24..24 + NATIVE_ADDRESS_SIZE
+
+    let image_ptr = if width == 0 || height == 0 || pixels.is_empty() {
+        0usize
+    } else {
+        usize::try_from(addr)
+            .ok()
+            .and_then(|base| base.checked_add(header_size))
+            .unwrap_or(0)
+    };
+    write_at(
+        &mut buffer,
+        24 + NATIVE_ADDRESS_SIZE,
+        &image_ptr.to_ne_bytes(),
+    );
+    if !pixels.is_empty() {
+        write_at(&mut buffer, header_size, pixels);
+    }
+
+    vm.native_memory().write_bytes(addr, &buffer);
+    Ok(addr)
+}
+
+/// Reads a `GlyphInfo` struct from VM native memory.
+#[must_use]
+pub(crate) fn read_glyph_info<V: VM + ?Sized>(vm: &V, addr: i64) -> Option<GlyphInfoData> {
+    if addr == 0 {
+        return None;
+    }
+    let header_size = glyph_info_size();
+    let bytes = vm.native_memory().try_read_bytes(addr, header_size)?;
+    let advance_x = f32::from_ne_bytes(bytes.get(0..4)?.try_into().ok()?);
+    let advance_y = f32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?);
+    let width = u16::from_ne_bytes(bytes.get(8..10)?.try_into().ok()?);
+    let height = u16::from_ne_bytes(bytes.get(10..12)?.try_into().ok()?);
+    let row_bytes = u16::from_ne_bytes(bytes.get(12..14)?.try_into().ok()?);
+    let top_left_x = f32::from_ne_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let top_left_y = f32::from_ne_bytes(bytes.get(20..24)?.try_into().ok()?);
+    let img_offset = 24 + NATIVE_ADDRESS_SIZE;
+    let img_end = img_offset + NATIVE_ADDRESS_SIZE;
+    let image_addr = usize::from_ne_bytes(bytes.get(img_offset..img_end)?.try_into().ok()?);
+    let image_ptr = i64::try_from(image_addr).unwrap_or(0);
+    Some(GlyphInfoData {
+        advance_x,
+        advance_y,
+        width,
+        height,
+        row_bytes,
+        top_left_x,
+        top_left_y,
+        image_ptr,
+    })
+}
+
+/// Reads the raw pixel buffer referenced by a `GlyphInfoData` record.
+#[must_use]
+pub(crate) fn read_glyph_pixels<V: VM + ?Sized>(vm: &V, info: &GlyphInfoData) -> Option<Vec<u8>> {
+    if info.image_ptr == 0 || info.width == 0 || info.height == 0 || info.row_bytes == 0 {
+        return None;
+    }
+    let len = usize::from(info.row_bytes).checked_mul(usize::from(info.height))?;
+    vm.native_memory().try_read_bytes(info.image_ptr, len)
+}
+
+/// Clears the `cellInfo` field in a `GlyphInfo` record without freeing the glyph itself.
+pub(crate) fn clear_glyph_cell_info<V: VM + ?Sized>(vm: &V, addr: i64) {
+    if addr == 0 {
+        return;
+    }
+    let zeros = [0u8; NATIVE_ADDRESS_SIZE];
+    if let Some(cell_addr) = addr.checked_add(CACHE_CELL_OFFSET) {
+        vm.native_memory().write_bytes(cell_addr, &zeros);
+    }
+}
+
 #[intrinsic_method("sun/font/StrikeCache.freeIntMemory([IJ)V", Any)]
 pub fn free_int_memory<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_context = parameters.pop_long()?;
+    let p_context = parameters.pop_long()?;
     let glyph_ptrs = parameters.pop()?;
+    let vm = thread.vm()?;
+    if p_context != 0
+        && let Ok(engine) = FontEngine::for_vm(vm.as_ref())
+    {
+        engine.remove_context(p_context);
+    }
     if glyph_ptrs.is_null() {
         return Ok(None);
     }
-    let vm = thread.vm()?;
     let invisible = invisible_glyph_pointer(vm.as_ref()).unwrap_or(0);
     let ptrs = glyph_ptrs.as_int_vec_ref()?;
     for &ptr in ptrs.iter() {
@@ -93,12 +241,17 @@ pub fn free_long_memory<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_context = parameters.pop_long()?;
+    let p_context = parameters.pop_long()?;
     let glyph_ptrs = parameters.pop()?;
+    let vm = thread.vm()?;
+    if p_context != 0
+        && let Ok(engine) = FontEngine::for_vm(vm.as_ref())
+    {
+        engine.remove_context(p_context);
+    }
     if glyph_ptrs.is_null() {
         return Ok(None);
     }
-    let vm = thread.vm()?;
     let invisible = invisible_glyph_pointer(vm.as_ref()).unwrap_or(0);
     let ptrs = glyph_ptrs.as_long_vec_ref()?;
     for &addr in ptrs.iter() {
@@ -240,6 +393,23 @@ mod tests {
             return Err(InternalError("expected long pointer".to_string()));
         };
         assert_ne!(ptr, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_and_read_glyph_info_roundtrip() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let pixels = vec![0x10u8, 0x80, 0xFF, 0x40];
+        let ptr = write_glyph_info(vm.as_ref(), 7.5, 0.0, 2, 2, 2, 1.0, -9.0, &pixels)?;
+        let info = read_glyph_info(vm.as_ref(), ptr).expect("glyph info");
+        assert!((info.advance_x - 7.5).abs() < 1e-6);
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 2);
+        assert_eq!(info.row_bytes, 2);
+        assert!((info.top_left_x - 1.0).abs() < 1e-6);
+        assert!((info.top_left_y + 9.0).abs() < 1e-6);
+        assert_eq!(read_glyph_pixels(vm.as_ref(), &info), Some(pixels));
+        vm.native_memory().free(ptr);
         Ok(())
     }
 }

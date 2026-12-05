@@ -45,3 +45,12 @@ spec = ["net"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "ExtendedSocketOptions TCP keepalive options round-trip when supported by the OS and ProxySelector.getDefault().select() returns a valid proxy list."
+
+[[case]]
+id = "API.NET.DATAGRAM_CHANNELS"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "IPv4 datagrams preserve message boundaries and peer addresses across connected and unconnected channels, including truncated reads and nonblocking receives."

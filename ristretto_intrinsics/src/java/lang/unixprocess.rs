@@ -52,32 +52,9 @@ pub async fn wait_for_process_exit<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let pid = parameters.pop_int()?;
-    if pid <= 0 {
-        return Ok(Some(Value::Int(-1)));
-    }
-    let code = tokio::task::spawn_blocking(move || {
-        let mut status = 0;
-        loop {
-            #[expect(unsafe_code)]
-            // SAFETY: pid identifies one child and status is writable for the duration of waitpid.
-            let result = unsafe { libc::waitpid(pid, &raw mut status, 0) };
-            if result == -1 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return -1;
-            }
-            if libc::WIFEXITED(status) {
-                return libc::WEXITSTATUS(status);
-            }
-            if libc::WIFSIGNALED(status) {
-                return 128 + libc::WTERMSIG(status);
-            }
-        }
-    })
-    .await
-    .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-    Ok(Some(Value::Int(code)))
+    let code = super::processhandleimpl::wait_for_child(i64::from(pid), true).await?;
+    // UNIXProcess uses -1 for a missing child. ProcessHandleImpl distinguishes ECHILD.
+    Ok(Some(Value::Int(if code == -2 { -1 } else { code })))
 }
 
 #[cfg(test)]

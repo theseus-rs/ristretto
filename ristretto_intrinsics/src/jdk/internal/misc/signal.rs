@@ -164,7 +164,8 @@ const fn is_reserved_signal(signal: i32) -> bool {
 
     #[cfg(windows)]
     {
-        matches!(signal, 4 | 8 | 11)
+        // Windows HotSpot reserves FPE for the VM and BREAK for its console handler.
+        matches!(signal, 8 | 21)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -290,10 +291,10 @@ mod tests {
             assert_eq!(prev, Some(Value::Long(1)));
         }
 
-        let segv = find_signal_number("SEGV");
+        let fpe = find_signal_number("FPE");
         let reserved = handle_0(
             thread,
-            Parameters::new(vec![Value::Int(segv), Value::Long(JAVA_SIGNAL_HANDLER)]),
+            Parameters::new(vec![Value::Int(fpe), Value::Long(JAVA_SIGNAL_HANDLER)]),
         )?;
         assert_eq!(reserved, Some(Value::Long(-1)));
         Ok(())

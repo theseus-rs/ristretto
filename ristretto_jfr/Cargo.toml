@@ -1,0 +1,45 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant JFR recording library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jfr/"
+edition.workspace = true
+keywords = ["java", "jfr", "flight-recorder", "profiling", "cli"]
+license.workspace = true
+name = "ristretto_jfr"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "5BF14D63-EE96-4130-8A24-D6488E17AC37"
+path-guid = "DA1F5679-F383-44D1-8F09-7696E240DE5F"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jfr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jfr"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+jiff = { workspace = true }
+quick-xml = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = []

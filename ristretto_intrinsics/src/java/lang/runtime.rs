@@ -2,15 +2,27 @@ use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 #[cfg(not(target_family = "wasm"))]
 use std::cmp::min;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use sysinfo::{MemoryRefreshKind, System};
+
+#[derive(Default)]
+struct RuntimeTraceState {
+    trace_instructions: AtomicBool,
+    trace_method_calls: AtomicBool,
+}
+
+impl RuntimeTraceState {
+    fn for_vm<V: VM>(vm: &V) -> Result<Arc<Self>> {
+        vm.resource_manager().get_or_init(Self::default)
+    }
+}
 
 #[intrinsic_method("java/lang/Runtime.availableProcessors()I", Any)]
 pub fn available_processors<T: Thread + 'static>(
@@ -96,26 +108,28 @@ pub async fn run_finalization_0<T: Thread + 'static>(
 
 #[intrinsic_method("java/lang/Runtime.traceInstructions(Z)V", LessThanOrEqual(JAVA_8))]
 pub fn trace_instructions<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _on = parameters.pop_bool()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("java.lang.Runtime.traceInstructions(Z)V".to_string())
-            .into(),
-    )
+    let on = parameters.pop_bool()?;
+    let vm = thread.vm()?;
+    RuntimeTraceState::for_vm(&*vm)?
+        .trace_instructions
+        .store(on, Ordering::Release);
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Runtime.traceMethodCalls(Z)V", LessThanOrEqual(JAVA_8))]
 pub fn trace_method_calls<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _on = parameters.pop_bool()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("java.lang.Runtime.traceMethodCalls(Z)V".to_string())
-            .into(),
-    )
+    let on = parameters.pop_bool()?;
+    let vm = thread.vm()?;
+    RuntimeTraceState::for_vm(&*vm)?
+        .trace_method_calls
+        .store(on, Ordering::Release);
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Runtime.totalMemory()J", Any)]
@@ -207,23 +221,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trace_instructions() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = trace_instructions(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "java.lang.Runtime.traceInstructions(Z)V",
-            result.unwrap_err().to_string()
+    async fn test_trace_instructions() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let result = trace_instructions(thread.clone(), Parameters::new(vec![Value::from(true)]))?;
+        assert_eq!(result, None);
+        assert!(
+            RuntimeTraceState::for_vm(&*vm)?
+                .trace_instructions
+                .load(Ordering::Acquire)
         );
+        let result = trace_instructions(thread, Parameters::new(vec![Value::from(false)]))?;
+        assert_eq!(result, None);
+        assert!(
+            !RuntimeTraceState::for_vm(&*vm)?
+                .trace_instructions
+                .load(Ordering::Acquire)
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trace_method_calls() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = trace_method_calls(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "java.lang.Runtime.traceMethodCalls(Z)V",
-            result.unwrap_err().to_string()
+    async fn test_trace_method_calls() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let result = trace_method_calls(thread.clone(), Parameters::new(vec![Value::from(true)]))?;
+        assert_eq!(result, None);
+        assert!(
+            RuntimeTraceState::for_vm(&*vm)?
+                .trace_method_calls
+                .load(Ordering::Acquire)
         );
+        let result = trace_method_calls(thread, Parameters::new(vec![Value::from(false)]))?;
+        assert_eq!(result, None);
+        assert!(
+            !RuntimeTraceState::for_vm(&*vm)?
+                .trace_method_calls
+                .load(Ordering::Acquire)
+        );
+        Ok(())
     }
 
     #[tokio::test]

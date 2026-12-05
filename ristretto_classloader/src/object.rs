@@ -651,6 +651,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn primitive_field_cas_provides_the_witness_for_every_storage_width() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let gc = GarbageCollector::new();
+        let (_, _, loader) = runtime::default_class_loader().await?;
+        for (name, initial, replacement, stored) in [
+            ("Boolean", Value::Int(0), Value::Int(3), Value::Int(1)),
+            ("Byte", Value::Int(-1), Value::Int(0x80), Value::Int(-128)),
+            (
+                "Character",
+                Value::Int(0xffff),
+                Value::Int(-1),
+                Value::Int(0xffff),
+            ),
+            (
+                "Short",
+                Value::Int(-77),
+                Value::Int(0x8001),
+                Value::Int(-32767),
+            ),
+            (
+                "Integer",
+                Value::Int(-9),
+                Value::Int(i32::MAX),
+                Value::Int(i32::MAX),
+            ),
+            (
+                "Long",
+                Value::Long(i64::MIN),
+                Value::Long(-8),
+                Value::Long(-8),
+            ),
+            (
+                "Float",
+                Value::Float(-0.0),
+                Value::Float(4.5),
+                Value::Float(4.5),
+            ),
+            (
+                "Double",
+                Value::Double(-0.0),
+                Value::Double(-8.25),
+                Value::Double(-8.25),
+            ),
+        ] {
+            let name = format!("java/lang/{name}");
+            let class = loader.load(JavaStr::try_from_str(&name)?).await?;
+            let slot = class.field_storage_slot(&class.declared_field("value")?)?;
+            let value = Value::try_from_object(&gc, Object::new_in(&gc, class)?)?;
+            let mut object = value.as_object_mut()?;
+            object.set_value_ordered("value", initial.clone(), Ordering::Release)?;
+            let (witness, changed) =
+                object.compare_exchange_slot(slot, &Value::Object(None), replacement.clone())?;
+            assert!(!changed, "{name}");
+            assert_eq!(witness, initial);
+            if matches!(initial, Value::Float(_) | Value::Double(_)) {
+                let positive_zero = if matches!(initial, Value::Float(_)) {
+                    Value::Float(0.0)
+                } else {
+                    Value::Double(0.0)
+                };
+                assert!(
+                    !object
+                        .compare_exchange_slot(slot, &positive_zero, replacement.clone())?
+                        .1
+                );
+            }
+            let (witness, changed) = object.compare_exchange_slot(slot, &initial, replacement)?;
+            assert!(changed, "{name}");
+            assert_eq!(witness, initial);
+            assert_eq!(object.value_ordered("value", Ordering::Acquire)?, stored);
+            assert!(
+                object
+                    .compare_exchange_slot(usize::MAX, &stored, stored.clone())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reference_field_cas_uses_object_identity() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let class = load_class("java/util/concurrent/atomic/AtomicReference").await?;
+        let slot = class.field_storage_slot(&class.declared_field("value")?)?;
+        let boxed = Value::try_from_object(&gc, Object::new_in(&gc, class)?)?;
+        let object = boxed.as_object_ref()?;
+        let first = test_ref(&gc, vec![4i32, 7]);
+        let copy = test_ref(&gc, vec![4i32, 7]);
+        let null = Value::Object(None);
+        assert!(object.compare_exchange_slot(slot, &null, first.clone())?.1);
+        let (actual, changed) = object.compare_exchange_slot(slot, &copy, null.clone())?;
+        assert!(!changed);
+        assert_eq!(actual.as_int_vec_ref()?.as_ref(), &[4, 7]);
+        assert!(object.compare_exchange_slot(slot, &actual, copy.clone())?.1);
+        assert!(!object.compare_exchange_slot(slot, &first, null.clone())?.1);
+        assert!(object.compare_exchange_slot(slot, &copy, null)?.1);
+        assert!(object.value("value")?.is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_string_object_conversion() -> Result<()> {
         let gc = GarbageCollector::new();
         let string_class = load_class("java.lang.String").await?;

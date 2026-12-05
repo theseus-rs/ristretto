@@ -83,6 +83,9 @@ pub(crate) fn try_field(
     index: u16,
     instruction: &Instruction,
 ) -> Result<Option<ExecutionResult>> {
+    if crate::jvmti::any_field_watches_active() {
+        return Ok(None);
+    }
     let Some(resolved) = frame.field_refs()?.get(index).and_then(OnceLock::get) else {
         return Ok(None);
     };
@@ -96,6 +99,10 @@ pub(crate) fn try_field(
     resolved.execute(frame, stack, instruction).map(Some)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles field resolution, JVMTI access/modification watchpoints, and execution"
+)]
 pub(crate) async fn execute_field(
     frame: &Frame,
     stack: &mut OperandStack,
@@ -118,6 +125,119 @@ pub(crate) async fn execute_field(
             .thread()?
             .initialize_class(&resolved.declaring_class)
             .await?;
+    }
+    if crate::jvmti::any_field_watches_active() {
+        let thread = frame.thread()?;
+        let vm = thread.vm()?;
+        let jvmti = vm.jvmti_manager();
+        if !thread.is_debug_exempt() && jvmti.has_field_watches() {
+            let class_name = resolved.declaring_class.name();
+            let field_name = resolved.field_name();
+            let thread_state = jvmti.thread_state(thread.id());
+            if !thread_state.take_skip_watch_once() {
+                match &instruction {
+                    Instruction::Getstatic(_) => {
+                        if jvmti.is_field_access_watched(class_name, field_name) {
+                            jvmti.fire_event(&crate::jvmti::JvmtiEventData::FieldAccess {
+                                thread_id: thread.id(),
+                                location: crate::jvmti::JvmtiLocation {
+                                    class: frame.class().clone(),
+                                    method: frame.method().clone(),
+                                    bci: frame.program_counter(),
+                                },
+                                field_class: resolved.declaring_class.clone(),
+                                field_name: field_name.to_owned(),
+                                object: None,
+                            });
+                            if thread_state.should_suspend() {
+                                thread_state.set_skip_watch_once(true);
+                                return Ok(ExecutionResult::ContinueAtInstruction(
+                                    frame.instruction_index_raw(),
+                                ));
+                            }
+                        }
+                    }
+                    Instruction::Getfield(_) => {
+                        if jvmti.is_field_access_watched(class_name, field_name) {
+                            let receiver = stack.last_values(1)?.into_iter().next();
+                            if let Some(obj) = receiver
+                                && !obj.is_null()
+                            {
+                                jvmti.fire_event(&crate::jvmti::JvmtiEventData::FieldAccess {
+                                    thread_id: thread.id(),
+                                    location: crate::jvmti::JvmtiLocation {
+                                        class: frame.class().clone(),
+                                        method: frame.method().clone(),
+                                        bci: frame.program_counter(),
+                                    },
+                                    field_class: resolved.declaring_class.clone(),
+                                    field_name: field_name.to_owned(),
+                                    object: Some(obj),
+                                });
+                                if thread_state.should_suspend() {
+                                    thread_state.set_skip_watch_once(true);
+                                    return Ok(ExecutionResult::ContinueAtInstruction(
+                                        frame.instruction_index_raw(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Instruction::Putstatic(_) => {
+                        if jvmti.is_field_modification_watched(class_name, field_name)
+                            && let Some(new_value) = stack.last_values(1)?.into_iter().next()
+                        {
+                            jvmti.fire_event(&crate::jvmti::JvmtiEventData::FieldModification {
+                                thread_id: thread.id(),
+                                location: crate::jvmti::JvmtiLocation {
+                                    class: frame.class().clone(),
+                                    method: frame.method().clone(),
+                                    bci: frame.program_counter(),
+                                },
+                                field_class: resolved.declaring_class.clone(),
+                                field_name: field_name.to_owned(),
+                                object: None,
+                                new_value,
+                            });
+                            if thread_state.should_suspend() {
+                                thread_state.set_skip_watch_once(true);
+                                return Ok(ExecutionResult::ContinueAtInstruction(
+                                    frame.instruction_index_raw(),
+                                ));
+                            }
+                        }
+                    }
+                    Instruction::Putfield(_)
+                        if jvmti.is_field_modification_watched(class_name, field_name) =>
+                    {
+                        let mut iter = stack.last_values(2)?.into_iter();
+                        if let (Some(receiver), Some(new_value)) = (iter.next(), iter.next())
+                            && !receiver.is_null()
+                        {
+                            jvmti.fire_event(&crate::jvmti::JvmtiEventData::FieldModification {
+                                thread_id: thread.id(),
+                                location: crate::jvmti::JvmtiLocation {
+                                    class: frame.class().clone(),
+                                    method: frame.method().clone(),
+                                    bci: frame.program_counter(),
+                                },
+                                field_class: resolved.declaring_class.clone(),
+                                field_name: field_name.to_owned(),
+                                object: Some(receiver),
+                                new_value,
+                            });
+                            if thread_state.should_suspend() {
+                                thread_state.set_skip_watch_once(true);
+                                return Ok(ExecutionResult::ContinueAtInstruction(
+                                    frame.instruction_index_raw(),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     resolved.execute(frame, stack, &instruction)
 }

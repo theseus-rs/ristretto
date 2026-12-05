@@ -9,10 +9,7 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use ristretto_classloader::Value;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use ristretto_macros::intrinsic_method;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use ristretto_types::JavaError;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use ristretto_types::Thread;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -29,10 +26,7 @@ pub fn is_in_aqua_session<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.PlatformGraphicsInfo.isInAquaSession()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[cfg(target_os = "windows")]
@@ -41,10 +35,7 @@ pub fn has_displays0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/PlatformGraphicsInfo.hasDisplays0()Z".to_string())
-            .into(),
-    )
+    Ok(Some(Value::from(false)))
 }
 
 #[cfg(all(
@@ -57,23 +48,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn test_is_in_aqua_session() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_in_aqua_session(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.PlatformGraphicsInfo.isInAquaSession()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_is_in_aqua_session() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = is_in_aqua_session(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_has_displays0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = has_displays0(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/PlatformGraphicsInfo.hasDisplays0()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_has_displays0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = has_displays0(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 }

@@ -188,19 +188,23 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 | Instruction::Iconst_3
                 | Instruction::Iconst_4
                 | Instruction::Iconst_5
-                | Instruction::Lconst_0
-                | Instruction::Lconst_1
                 | Instruction::Fconst_0
                 | Instruction::Fconst_1
                 | Instruction::Fconst_2
-                | Instruction::Dconst_0
-                | Instruction::Dconst_1
                 | Instruction::Bipush(_)
                 | Instruction::Sipush(_)
                 | Instruction::Ldc(_)
-                | Instruction::Ldc_w(_)
+                | Instruction::Ldc_w(_) => {
+                    stack.push(Source::Constant);
+                }
+
+                Instruction::Lconst_0
+                | Instruction::Lconst_1
+                | Instruction::Dconst_0
+                | Instruction::Dconst_1
                 | Instruction::Ldc2_w(_) => {
                     stack.push(Source::Constant);
+                    stack.push(Source::Unknown);
                 }
 
                 Instruction::Aload(idx) => {
@@ -303,6 +307,21 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     stack.pop(); // index
                     stack.pop(); // arrayref
                     stack.push(Source::Unknown);
+                    if matches!(instruction, Instruction::Laload | Instruction::Daload) {
+                        stack.push(Source::Unknown);
+                    }
+                }
+
+                Instruction::Iastore
+                | Instruction::Fastore
+                | Instruction::Aastore
+                | Instruction::Bastore
+                | Instruction::Castore
+                | Instruction::Sastore => {
+                    stack.truncate(stack.len().saturating_sub(3));
+                }
+                Instruction::Lastore | Instruction::Dastore => {
+                    stack.truncate(stack.len().saturating_sub(4));
                 }
 
                 Instruction::Astore(_)
@@ -581,75 +600,6 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     );
                 }
             }
-            Instruction::Iaload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(["Cannot load from int array because ", &reason, " is null"].concat());
-            }
-            Instruction::Laload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from long array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Faload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from float array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Daload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from double array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Aaload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from object array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Baload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from byte/boolean array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Caload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from char array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Saload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from short array because ", &reason, " is null"].concat(),
-                );
-            }
             Instruction::Athrow => {
                 if let Some(source) = stack.last() {
                     let reason = self.describe_source(source);
@@ -676,7 +626,29 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                let (operation, depth) = match instruction {
+                    Instruction::Iaload => ("load from int array", 1),
+                    Instruction::Laload => ("load from long array", 1),
+                    Instruction::Faload => ("load from float array", 1),
+                    Instruction::Daload => ("load from double array", 1),
+                    Instruction::Aaload => ("load from object array", 1),
+                    Instruction::Baload => ("load from byte/boolean array", 1),
+                    Instruction::Caload => ("load from char array", 1),
+                    Instruction::Saload => ("load from short array", 1),
+                    Instruction::Iastore => ("store to int array", 2),
+                    Instruction::Lastore => ("store to long array", 3),
+                    Instruction::Fastore => ("store to float array", 2),
+                    Instruction::Dastore => ("store to double array", 3),
+                    Instruction::Aastore => ("store to object array", 2),
+                    Instruction::Bastore => ("store to byte/boolean array", 2),
+                    Instruction::Castore => ("store to char array", 2),
+                    Instruction::Sastore => ("store to short array", 2),
+                    _ => return None,
+                };
+                let reason = self.describe_source(Self::stack_from_top(&stack, depth)?);
+                return Some(format!("Cannot {operation} because {reason} is null"));
+            }
         }
 
         None

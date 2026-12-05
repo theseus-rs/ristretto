@@ -81,8 +81,9 @@ pub async fn do_privileged_4<T: Thread + 'static>(
 )]
 pub fn ensure_materialized_for_stack_walk<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let _value = parameters.pop().ok();
     Ok(None)
 }
 
@@ -90,10 +91,17 @@ pub fn ensure_materialized_for_stack_walk<T: Thread + 'static>(
     "java/security/AccessController.getInheritedAccessControlContext()Ljava/security/AccessControlContext;",
     LessThanOrEqual(JAVA_21)
 )]
-pub fn get_inherited_access_control_context<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_inherited_access_control_context<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let current_thread = thread.java_object().await;
+    if let Ok(obj) = current_thread.as_object_ref()
+        && let Ok(acc) = obj.value("inheritedAccessControlContext")
+        && !acc.is_null()
+    {
+        return Ok(Some(acc));
+    }
     Ok(Some(Value::Object(None)))
 }
 
@@ -101,14 +109,25 @@ pub fn get_inherited_access_control_context<T: Thread + 'static>(
     "java/security/AccessController.getProtectionDomain(Ljava/lang/Class;)Ljava/security/ProtectionDomain;",
     Between(JAVA_17, JAVA_21)
 )]
-pub fn get_protection_domain<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_protection_domain<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg0 = parameters.pop_reference()?;
-    Ok(Some(Value::Object(None)))
+    let Some(caller) = parameters.pop_reference()? else {
+        return Ok(Some(Value::Object(None)));
+    };
+    crate::java::lang::class::get_protection_domain_0(
+        thread,
+        Parameters::new(vec![Value::Object(Some(caller))]),
+    )
+    .await
 }
 
+/// Returns the `AccessControlContext` for the current call stack.
+///
+/// Because Ristretto does not enforce a `SecurityManager` policy (JEP 411 / JEP 486), this
+/// returns `null`, which `AccessController.getContext()` converts into a privileged
+/// `AccessControlContext` and `AccessController.checkPermission()` treats as authorized.
 #[intrinsic_method(
     "java/security/AccessController.getStackAccessControlContext()Ljava/security/AccessControlContext;",
     LessThanOrEqual(JAVA_21)
@@ -134,17 +153,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_inherited_access_control_context() -> Result<()> {
-        let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
-        let result = get_inherited_access_control_context(thread, Parameters::default())?;
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let result = get_inherited_access_control_context(thread, Parameters::default()).await?;
         assert_eq!(Some(Value::Object(None)), result);
         Ok(())
     }
 
     #[tokio::test]
     async fn test_get_protection_domain() -> Result<()> {
-        let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
-        let result = get_protection_domain(thread, Parameters::new(vec![Value::Object(None)]))?;
-        assert_eq!(Some(Value::Object(None)), result);
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let null_result =
+            get_protection_domain(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await?;
+        assert_eq!(Some(Value::Object(None)), null_result);
+
+        let object_class = thread
+            .class("java.lang.Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let boot_result =
+            get_protection_domain(thread, Parameters::new(vec![object_class])).await?;
+        assert_eq!(Some(Value::Object(None)), boot_result);
         Ok(())
     }
 

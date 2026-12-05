@@ -1,7 +1,7 @@
 use anstyle::{AnsiColor, Style};
 use clap::builder::Styles;
 use clap::{ArgAction, ArgGroup, CommandFactory, Parser, ValueEnum};
-use ristretto_vm::{AssertionConfiguration, JavaAgent};
+use ristretto_vm::{AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -198,6 +198,12 @@ pub struct Arguments {
     pub java_agents: Vec<JavaAgent>,
 
     #[arg(skip)]
+    pub jdwp: Option<JdwpOptions>,
+
+    #[arg(skip)]
+    pub native_agents: Vec<JvmtiAgentSpec>,
+
+    #[arg(skip)]
     pub vm_args: Vec<String>,
 }
 
@@ -206,6 +212,8 @@ struct PreprocessedArgs {
     trailing: Option<Vec<String>>,
     assertions: AssertionConfiguration,
     java_agents: Vec<JavaAgent>,
+    jdwp: Option<JdwpOptions>,
+    native_agents: Vec<JvmtiAgentSpec>,
     vm_args: Vec<String>,
 }
 
@@ -222,10 +230,12 @@ impl Arguments {
         T: Into<OsString>,
     {
         let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
-        let preprocessed = Self::preprocess_and_split_args(raw);
+        let preprocessed = Self::preprocess_and_split_args(raw)?;
         let mut cli = Self::try_parse_from(preprocessed.clap_args)?;
         cli.assertions = preprocessed.assertions;
         cli.java_agents = preprocessed.java_agents;
+        cli.jdwp = preprocessed.jdwp;
+        cli.native_agents = preprocessed.native_agents;
         cli.vm_args = preprocessed.vm_args;
         if let Some(trailing) = preprocessed.trailing
             && !trailing.is_empty()
@@ -269,18 +279,24 @@ impl Arguments {
         clippy::too_many_lines,
         reason = "single-pass launcher argument normalizer handling assertions, javaagents, and target splitting"
     )]
-    fn preprocess_and_split_args(arguments: Vec<OsString>) -> PreprocessedArgs {
+    fn preprocess_and_split_args(
+        arguments: Vec<OsString>,
+    ) -> Result<PreprocessedArgs, clap::Error> {
         let mut assertions = AssertionConfiguration::new();
         let mut java_agents = Vec::new();
+        let mut jdwp = None;
+        let mut native_agents = Vec::new();
         let mut vm_args = Vec::new();
         let Some(program) = arguments.first() else {
-            return PreprocessedArgs {
+            return Ok(PreprocessedArgs {
                 clap_args: arguments,
                 trailing: None,
                 assertions,
                 java_agents,
+                jdwp,
+                native_agents,
                 vm_args,
-            };
+            });
         };
 
         let command = Self::command();
@@ -332,6 +348,62 @@ impl Arguments {
                 index += 1;
                 continue;
             }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-agentlib:")
+            {
+                let (lib_name, opts) = match spec.split_once('=') {
+                    Some((name, opts)) => (name, Some(opts)),
+                    None => (spec, None),
+                };
+                if lib_name == "jdwp" {
+                    let parsed = JdwpOptions::parse(opts.unwrap_or("")).map_err(|error| {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!("{error}\n"),
+                        )
+                    })?;
+                    jdwp = Some(parsed);
+                } else {
+                    let agent = JvmtiAgentSpec::parse_agentlib(spec).map_err(|error| {
+                        clap::Error::raw(
+                            clap::error::ErrorKind::ValueValidation,
+                            format!("{error}\n"),
+                        )
+                    })?;
+                    native_agents.push(agent);
+                }
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-agentpath:")
+            {
+                let agent = JvmtiAgentSpec::parse_agentpath(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("{error}\n"),
+                    )
+                })?;
+                native_agents.push(agent);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-Xrunjdwp:")
+            {
+                let parsed = JdwpOptions::parse(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("{error}\n"),
+                    )
+                })?;
+                jdwp = Some(parsed);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
 
             let raw_text = raw_arg.to_string_lossy().into_owned();
             let mut normalized = raw_arg.clone();
@@ -345,13 +417,15 @@ impl Arguments {
                         clap_args.push(target.clone());
                     }
                     let trailing = Self::collect_trailing(&arguments, index + 2);
-                    return PreprocessedArgs {
+                    return Ok(PreprocessedArgs {
                         clap_args,
                         trailing,
                         assertions,
                         java_agents,
+                        jdwp,
+                        native_agents,
                         vm_args,
-                    };
+                    });
                 }
                 if option.starts_with("--jar=")
                     || option.starts_with("--module=")
@@ -360,13 +434,15 @@ impl Arguments {
                 {
                     clap_args.push(normalized);
                     let trailing = Self::collect_trailing(&arguments, index + 1);
-                    return PreprocessedArgs {
+                    return Ok(PreprocessedArgs {
                         clap_args,
                         trailing,
                         assertions,
                         java_agents,
+                        jdwp,
+                        native_agents,
                         vm_args,
-                    };
+                    });
                 }
                 option_value = Self::option_takes_value(&command, option);
             }
@@ -376,13 +452,15 @@ impl Arguments {
             index += 1;
         }
 
-        PreprocessedArgs {
+        Ok(PreprocessedArgs {
             clap_args,
             trailing: None,
             assertions,
             java_agents,
+            jdwp,
+            native_agents,
             vm_args,
-        }
+        })
     }
 
     fn normalize_option(argument: &mut OsString) {
@@ -722,5 +800,60 @@ mod tests {
         assert!(!mod_cli.assertions.user_default());
         assert_eq!(mod_cli.parameters, Some(vec!["-ea".to_owned()]));
         Ok(())
+    }
+
+    #[test]
+    fn parse_jdwp_and_native_agent_flags() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005",
+            "-agentlib:profiler=depth=10",
+            "-agentpath:/opt/libtest.so=verbose",
+            "com.example.Main",
+            "-agentlib:ignored",
+        ])?;
+        assert_eq!(Some("com.example.Main"), cli.mainclass.as_deref());
+        let jdwp = cli.jdwp.expect("jdwp options");
+        assert!(jdwp.server);
+        assert!(jdwp.suspend);
+        assert_eq!(jdwp.address.as_deref(), Some("127.0.0.1:5005"));
+        assert_eq!(cli.native_agents.len(), 2);
+        let first = cli.native_agents.first().expect("first agent");
+        let second = cli.native_agents.get(1).expect("second agent");
+        assert_eq!(first.library_name(), Some("profiler"));
+        assert_eq!(first.options(), Some("depth=10"));
+        assert_eq!(
+            second.library_path(),
+            Some(std::path::Path::new("/opt/libtest.so"))
+        );
+        assert_eq!(second.options(), Some("verbose"));
+        assert_eq!(cli.parameters, Some(vec!["-agentlib:ignored".to_owned()]));
+        assert_eq!(cli.vm_args.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_xdebug_and_xrunjdwp() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xdebug",
+            "-Xrunjdwp:transport=dt_socket,server=n,suspend=y,address=localhost:8000",
+            "Main",
+        ])?;
+        assert!(cli.x_options.debug);
+        let jdwp = cli.jdwp.expect("jdwp options");
+        assert!(!jdwp.server);
+        assert!(jdwp.suspend);
+        assert_eq!(jdwp.address.as_deref(), Some("localhost:8000"));
+        assert_eq!(cli.mainclass.as_deref(), Some("Main"));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_jdwp_options() {
+        assert!(Arguments::try_parse_args(["java", "-agentlib:jdwp=server=y", "Main"]).is_err());
+        assert!(
+            Arguments::try_parse_args(["java", "-Xrunjdwp:transport=invalid", "Main"]).is_err()
+        );
     }
 }

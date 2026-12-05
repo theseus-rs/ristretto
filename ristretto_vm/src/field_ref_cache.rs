@@ -78,6 +78,10 @@ pub(crate) struct ResolvedFieldRef {
 }
 
 impl ResolvedFieldRef {
+    pub(crate) fn field_name(&self) -> &str {
+        self.field.name()
+    }
+
     pub(crate) fn field_type(&self) -> &FieldType {
         self.field.field_type()
     }

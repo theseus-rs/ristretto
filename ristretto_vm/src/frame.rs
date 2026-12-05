@@ -580,6 +580,12 @@ impl Frame {
         &self.method
     }
 
+    /// Returns the raw decoded instruction index cursor for internal interpreter replay.
+    #[inline]
+    pub(crate) fn instruction_index_raw(&self) -> usize {
+        self.instruction_index.load(Ordering::Relaxed)
+    }
+
     /// Get the current program counter in this frame.
     ///
     /// The program counter is the JVM byte offset in the code array of the method
@@ -716,9 +722,13 @@ impl Frame {
                 );
                 Ok(ExecutionResult::Continue)
             }
+            Ok(ExecutionResult::ContinueAtInstruction(next)) => {
+                self.instruction_index.store(next, Ordering::Relaxed);
+                Ok(ExecutionResult::Continue)
+            }
             Ok(result) => Ok(result),
             Err(error) => {
-                Self::handle_error_with_stack(self, &mut state.stack, error).await?;
+                Self::handle_error_with_stack(self, &mut state.stack, error, true).await?;
                 Ok(ExecutionResult::Continue)
             }
         }
@@ -2106,13 +2116,14 @@ impl Frame {
         state: &mut FrameState,
         error: crate::Error,
     ) -> Result<()> {
-        Self::handle_error_with_stack(self, &mut state.stack, error).await
+        Self::handle_error_with_stack(self, &mut state.stack, error, false).await
     }
 
     async fn handle_error_with_stack(
         frame: &Self,
         stack: &mut OperandStack,
         error: crate::Error,
+        is_initial_throw: bool,
     ) -> Result<()> {
         if matches!(
             error,
@@ -2130,8 +2141,43 @@ impl Frame {
             let _overflow_reserve = thread.stack_overflow_reserve();
             convert_error_to_throwable(&thread, error).await?
         };
-        let handler_program_counter = process_throwable(frame, stack, throwable).await?;
+        if is_initial_throw
+            && let Ok(thread) = frame.thread()
+            && !thread.is_debug_exempt()
+            && let Ok(vm) = thread.vm()
+            && vm.jvmti_manager().has_exception_events()
+        {
+            let catch_location = thread.find_catch_location(frame, &throwable);
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::Exception {
+                    thread_id: thread.id(),
+                    location: crate::jvmti::JvmtiLocation {
+                        class: frame.class().clone(),
+                        method: frame.method().clone(),
+                        bci: frame.program_counter(),
+                    },
+                    exception: throwable.clone(),
+                    catch_location,
+                });
+        }
+        let handler_program_counter = process_throwable(frame, stack, throwable.clone()).await?;
         frame.set_program_counter(handler_program_counter);
+        if let Ok(thread) = frame.thread()
+            && !thread.is_debug_exempt()
+            && let Ok(vm) = thread.vm()
+            && vm.jvmti_manager().has_exception_events()
+        {
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::ExceptionCatch {
+                    thread_id: thread.id(),
+                    location: crate::jvmti::JvmtiLocation {
+                        class: frame.class().clone(),
+                        method: frame.method().clone(),
+                        bci: handler_program_counter,
+                    },
+                    exception: throwable,
+                });
+        }
         Ok(())
     }
 

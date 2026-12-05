@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 ahash = { workspace = true }
 async-recursion = { workspace = true }
+bitflags = { workspace = true }
 dashmap = { workspace = true }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
@@ -41,8 +42,10 @@ zerocopy = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc = { workspace = true }
+libloading = { workspace = true }
 stacker = { workspace = true }
-tokio = { workspace = true, features = ["fs", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "time"] }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
@@ -58,6 +61,7 @@ walkdir = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 rayon = { workspace = true }
+ristretto_jdb = { path = "../ristretto_jdb", version = "0.35.0" }
 ristretto_test_util = { path = "../ristretto_test_util" }
 ristretto_resolver = { path = "../ristretto_resolver", version = "0.35.0" }
 serde = { workspace = true, features = ["derive"] }

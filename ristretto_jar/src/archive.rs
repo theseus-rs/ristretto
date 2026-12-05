@@ -1565,6 +1565,91 @@ mod tests {
     }
 
     #[test]
+    fn updating_a_multi_release_jar_replaces_only_the_requested_version() -> Result<()> {
+        let embedded = b"Manifest-Version: 1.0\r\nMain-Class: demo.Main\r\n\r\nName: data.txt\r\nX-Origin: original\r\n\r\n";
+        let bytes = JarBuilder::new()
+            .add_bytes(MANIFEST_ENTRY_NAME, embedded.as_slice())
+            .add_bytes("data.txt", b"base")
+            .add_bytes_for_release(11, "data.txt", b"eleven")?
+            .add_bytes_for_release(17, "data.txt", b"seventeen")?
+            .finish_bytes()?;
+        let mut updated_manifest = Manifest::default_jar();
+        updated_manifest.set_section_attribute("data.txt", "X-Updated", "yes");
+        let mut update = UpdateOptions {
+            manifest: Some(updated_manifest),
+            compression: Some(Compression::Stored),
+            ..Default::default()
+        };
+        update.add_bytes("data.txt", b"new eleven", Some(11))?;
+        let (updated, events) = update_jar_bytes(&bytes, update)?;
+        assert!(events.contains(&ArchiveEvent::UpdatedManifest));
+        let mut archive = ZipArchive::new(Cursor::new(updated))?;
+        for (path, expected) in [
+            ("data.txt", "base"),
+            ("META-INF/versions/11/data.txt", "new eleven"),
+            ("META-INF/versions/17/data.txt", "seventeen"),
+        ] {
+            let mut entry = archive.by_name(path)?;
+            if path.contains("/11/") {
+                assert_eq!(entry.compression(), CompressionMethod::Stored);
+            }
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents)?;
+            assert_eq!(contents, expected);
+        }
+        let mut data = Vec::new();
+        archive
+            .by_name(MANIFEST_ENTRY_NAME)?
+            .read_to_end(&mut data)?;
+        let manifest = Manifest::from_bytes(&data)?;
+        assert!(manifest.is_multi_release());
+        assert_eq!(manifest.main_class(), Some("demo.Main"));
+        assert_eq!(
+            manifest.section_attribute("data.txt", "X-Origin"),
+            Some("original")
+        );
+        assert_eq!(
+            manifest.section_attribute("data.txt", "X-Updated"),
+            Some("yes")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_archive_updates_preserve_the_original_file() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("app.jar");
+        let data = create_jar_bytes([("data.txt", b"keep".as_slice())], Some("demo.Main"))?;
+        fs::create_dir_all(dir.path().join("nested"))?;
+        fs::write(&path, &data)?;
+        let mut manifest = Manifest::default_jar();
+        manifest.set_attribute(MAIN_CLASS, "demo.First");
+        let conflict = UpdateOptions {
+            strict_main_class_conflict: true,
+            main_class: Some("demo.Other".to_string()),
+            manifest: Some(manifest),
+            ..Default::default()
+        };
+        assert!(matches!(
+            update_jar(&path, conflict),
+            Err(Error::ConflictingOptions(_))
+        ));
+        let non_modular = UpdateOptions {
+            module_version: Some("2".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            update_jar(&path, non_modular),
+            Err(Error::InvalidModule(_))
+        ));
+        assert_eq!(fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
     fn test_zip_slip_protection() {
         let root = Path::new("/tmp/safe_extract");
         assert!(safe_extract_path(root, "../evil.txt").is_err());

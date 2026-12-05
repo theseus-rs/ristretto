@@ -1,0 +1,41 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jdb debugger library and CLI."
+edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_jdb/"
+keywords = ["java", "jdb", "jdwp", "debugger", "cli"]
+license.workspace = true
+name = "ristretto_jdb"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "3B695A88-877A-40D2-9EF7-17F2749EC75C"
+path-guid = "13EAA295-587C-4E3F-9789-43F0A213E760"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jdb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jdb"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = []

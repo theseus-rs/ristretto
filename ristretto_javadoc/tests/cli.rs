@@ -10,22 +10,11 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use walkdir::WalkDir;
 
 const JAVADOC_BIN: &str = env!("CARGO_BIN_EXE_javadoc");
-
-fn local_openjdk_25_javadoc() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let binary = PathBuf::from(home)
-        .join(".ristretto")
-        .join("linux-x64")
-        .join("25")
-        .join("bin")
-        .join("javadoc");
-    binary.is_file().then_some(binary)
-}
 
 fn collect_relative_files(root: &Path) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let mut files = BTreeSet::new();
@@ -85,7 +74,7 @@ fn test_cli_help_version_and_error_exit_codes() -> Result<(), Box<dyn Error>> {
 
     // Verify exact exit-code parity against local OpenJDK 25 javadoc when installed, reusing the
     // exit codes captured above without spawning Ristretto a second time for the same cases.
-    if let Some(openjdk_javadoc) = local_openjdk_25_javadoc() {
+    if let Some(openjdk_javadoc) = ristretto_test_util::jdk::jdk25_tool("javadoc") {
         let cases: [(&[&str], Option<i32>); 6] = [
             (
                 &["-J-Duser.language=en", "-J-Xmx256m", "--version"],
@@ -184,7 +173,7 @@ public class Greeter {
     assert!(out_dir.join("allclasses-index.html").is_file());
     assert!(out_dir.join("overview-tree.html").is_file());
 
-    if let Some(openjdk_javadoc) = local_openjdk_25_javadoc() {
+    if let Some(openjdk_javadoc) = ristretto_test_util::jdk::jdk25_tool("javadoc") {
         let jdk_out = temp_dir.path().join("out-jdk");
         let jdk_output = Command::new(&openjdk_javadoc)
             .arg("-J-Duser.language=en")

@@ -89,3 +89,24 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "System.console() returns null when standard input/output streams are redirected away from a terminal."
+
+[[case]]
+id = "API.IONIO.MAPPED_BYTE_BUFFER_LOAD_FORCE"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MappedByteBuffer.load() and force() preserve mapped buffer contents and flush modifications back to the backing file."
+
+[[case]]
+id = "API.IONIO.SELECTOR_INTEREST_CHANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A selector observes pending pipe data when read interest is enabled, and removes a cancelled registration before the channel is registered again."
+
+[[case]]
+id = "API.IONIO.PACK200_ARCHIVE_ENTRIES"
+spec = ["zip"]
+java = ["8", "11"]
+evidence = ["Test.java#main"]
+expect = "The legacy Pack200 API packs and unpacks JAR entries, preserving resource names, empty entries, and binary payloads."

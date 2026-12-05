@@ -23,7 +23,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 #[expect(unsafe_code)]
-fn poll_socket_once(raw: std::os::fd::RawFd, events: i16, timeout: i32) -> std::io::Result<i32> {
+pub(super) fn poll_socket_once(
+    raw: std::os::fd::RawFd,
+    events: i16,
+    timeout: i32,
+) -> std::io::Result<i32> {
     let mut descriptor = libc::pollfd {
         fd: raw,
         events,
@@ -40,7 +44,7 @@ fn poll_socket_once(raw: std::os::fd::RawFd, events: i16, timeout: i32) -> std::
 
 #[cfg(windows)]
 #[expect(unsafe_code)]
-fn poll_socket_once(
+pub(super) fn poll_socket_once(
     raw: std::os::windows::io::RawSocket,
     events: i16,
     timeout: i32,

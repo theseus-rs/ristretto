@@ -302,25 +302,45 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
     let stem = library_stem(path);
     matches!(
         stem,
-        "attach"
+        "AppleScriptEngine"
+            | "attach"
             | "awt"
+            | "awt_headless"
+            | "awt_lwawt"
+            | "awt_xawt"
             | "dt_shmem"
             | "extnet"
             | "fontmanager"
             | "freetype"
+            | "harfbuzz"
             | "instrument"
+            | "j2gss"
+            | "j2pcsc"
+            | "j2pkcs11"
+            | "jaas"
+            | "jaas_nt"
+            | "jaas_unix"
             | "javajpeg"
             | "jpeg"
             | "jimage"
+            | "jpackage"
+            | "jsdt"
+            | "lcms"
             | "le"
             | "management"
             | "management_ext"
+            | "mlib_image"
             | "net"
             | "nio"
+            | "osx"
+            | "osxkrb5"
+            | "osxsecurity"
             | "prefs"
             | "sctp"
             | "sunec"
+            | "sunmscapi"
             | "unpack"
+            | "w2k_lsa_auth"
             | "zip"
     ) || (FFM_SUPPORTED && stem == "fallbackLinker")
 }
@@ -476,7 +496,14 @@ mod tests {
     #[test]
     fn test_is_intrinsic_native_library() {
         for path in [
+            "AppleScriptEngine",
+            "libAppleScriptEngine.dylib",
             "awt",
+            "awt_headless",
+            "libawt_headless.so",
+            "awt_lwawt",
+            "libawt_lwawt.dylib",
+            "awt_xawt",
             "extnet",
             "/java/lib/libextnet.dylib",
             "libextnet.so",
@@ -488,11 +515,30 @@ mod tests {
             "fontmanager.dll",
             "freetype",
             "freetype.dll",
+            "harfbuzz",
+            "libharfbuzz.dylib",
+            "j2gss",
+            "libj2gss.dylib",
+            "j2pcsc",
+            "libj2pcsc.so",
+            "j2pkcs11",
+            "j2pkcs11.dll",
+            "jaas",
+            "libjaas.dylib",
+            "jaas_nt",
+            "jaas_unix",
             "javajpeg",
             "jpeg",
             "libjavajpeg.so",
             "javajpeg.dll",
             "jimage",
+            "jpackage",
+            "jpackage.dll",
+            "jsdt",
+            "libjsdt.dylib",
+            "lcms",
+            "liblcms.dylib",
+            "lcms.dll",
             "le",
             "lible.so",
             "le.dll",
@@ -501,11 +547,24 @@ mod tests {
             "management_ext",
             "libmanagement_ext.dylib",
             "management_ext.dll",
+            "mlib_image",
+            "libmlib_image.so",
+            "mlib_image.dll",
             "net",
             "nio.dll",
+            "osx",
+            "libosx.dylib",
+            "osxkrb5",
+            "libosxkrb5.dylib",
+            "osxsecurity",
+            "libosxsecurity.dylib",
             "libprefs.so",
             "libsctp.so",
+            "sunmscapi",
+            "sunmscapi.dll",
             "unpack",
+            "w2k_lsa_auth",
+            "w2k_lsa_auth.dll",
             "/usr/lib/libzip.dylib",
             r"C:\Java\bin\net.dll",
             "libnio.jnilib",

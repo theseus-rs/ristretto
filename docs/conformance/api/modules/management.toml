@@ -55,6 +55,7 @@ id = "API.MODULES.MANAGEMENT_THREAD_DEADLOCK_AND_MONITORS"
 spec = ["mgmt"]
 java = "$all"
 contended = true
-timeout_secs = 30
+# Instrumented JIT startup and a full monitor dump can exceed 30s on a shared runner.
+timeout_secs = 60
 evidence = ["Test.java#main"]
 expect = "ThreadMXBean.dumpAllThreads reports held object monitors and contention counts accurately across threads."
