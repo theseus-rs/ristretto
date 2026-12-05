@@ -10,9 +10,9 @@
 //! │ version          │ 4      │ 4    │ Format version (major and minor)     │
 //! │ flags            │ 8      │ 4    │ Reserved/flags (0 in current images) │
 //! │ resource count   │ 12     │ 4    │ Number of resources                  │
-//! │ table length     │ 16     │ 4    │ Total byte length of all tables      │
-//! │ locations size   │ 24     │ 4    │ File offset to the location table    │
-//! │ strings size     │ 28     │ 4    │ File offset to the strings table     │
+//! │ table length     │ 16     │ 4    │ Number of hash table slots           │
+//! │ locations size   │ 20     │ 4    │ Byte length of the location table    │
+//! │ strings size     │ 24     │ 4    │ Byte length of the strings table     │
 //! ╰──────────────────┴────────┴──────┴──────────────────────────────────────╯
 //! ```
 
@@ -21,18 +21,20 @@ use byteorder::ByteOrder;
 use std::io::ErrorKind;
 use std::ops::Range;
 
-/// The magic number for Image files.
+/// The magic number for Image files (`0xCAFEDADA`).
+pub(crate) const IMAGE_MAGIC_U32: u32 = 0xCAFE_DADA;
+/// The magic number for Image files in big-endian byte order.
 pub(crate) const IMAGE_MAGIC: [u8; 4] = [0xCA, 0xFE, 0xDA, 0xDA];
-/// The inverted magic number for Image files.
+/// The inverted magic number for Image files in little-endian byte order.
 pub(crate) const IMAGE_MAGIC_INVERTED: [u8; 4] = [0xDA, 0xDA, 0xFE, 0xCA];
 /// The key size in bytes.
 pub(crate) const KEY_SIZE: usize = 4;
 /// Size of the Image header in bytes.
-const HEADER_SIZE: usize = 28;
+pub(crate) const HEADER_SIZE: usize = 28;
 /// Supported Image major version.
-const SUPPORTED_MAJOR_VERSION: u16 = 1;
+pub(crate) const SUPPORTED_MAJOR_VERSION: u16 = 1;
 /// Supported Image minor version.
-const SUPPORTED_MINOR_VERSION: u16 = 0;
+pub(crate) const SUPPORTED_MINOR_VERSION: u16 = 0;
 
 /// Header structure for the Image file format.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +49,38 @@ pub(crate) struct Header {
 }
 
 impl Header {
+    /// Creates a new version `1.0` `Header`.
+    pub(crate) fn new(
+        resource_count: usize,
+        table_length: usize,
+        locations_size: usize,
+        strings_size: usize,
+    ) -> Self {
+        Self {
+            version_major: SUPPORTED_MAJOR_VERSION,
+            version_minor: SUPPORTED_MINOR_VERSION,
+            flags: 0,
+            resource_count,
+            table_length,
+            locations_size,
+            strings_size,
+        }
+    }
+
+    /// Serializes this `Header` into 28 bytes in the given byte order.
+    pub(crate) fn to_bytes<T: ByteOrder>(&self) -> Result<[u8; HEADER_SIZE]> {
+        let mut bytes = [0u8; HEADER_SIZE];
+        let version = (u32::from(self.version_major) << 16) | u32::from(self.version_minor);
+        T::write_u32(&mut bytes[0..4], IMAGE_MAGIC_U32);
+        T::write_u32(&mut bytes[4..8], version);
+        T::write_u32(&mut bytes[8..12], self.flags);
+        T::write_u32(&mut bytes[12..16], u32::try_from(self.resource_count)?);
+        T::write_u32(&mut bytes[16..20], u32::try_from(self.table_length)?);
+        T::write_u32(&mut bytes[20..24], u32::try_from(self.locations_size)?);
+        T::write_u32(&mut bytes[24..28], u32::try_from(self.strings_size)?);
+        Ok(bytes)
+    }
+
     /// Parses a `Header` from a byte slice.
     pub(crate) fn from_bytes<T: ByteOrder>(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != HEADER_SIZE {
@@ -83,6 +117,16 @@ impl Header {
             strings_size,
         };
         Ok(header)
+    }
+
+    /// Returns the major version of the Image file.
+    pub(crate) fn major_version(&self) -> u16 {
+        self.version_major
+    }
+
+    /// Returns the minor version of the Image file.
+    pub(crate) fn minor_version(&self) -> u16 {
+        self.version_minor
     }
 
     /// Returns the version of the Image file.
@@ -126,7 +170,7 @@ impl Header {
         self.table_length * KEY_SIZE
     }
 
-    /// Returns the offset where the attributes table begins.
+    /// Returns the offset where the attribute offsets table begins.
     pub(crate) fn attribute_offsets(&self) -> usize {
         let redirect_offset = self.redirect_offset();
         let redirect_size = self.redirect_size();
@@ -138,7 +182,7 @@ impl Header {
         self.table_length * KEY_SIZE
     }
 
-    /// Returns the offset where the attributes table begins.
+    /// Returns the offset where the attribute data section begins.
     pub(crate) fn attribute_data_offset(&self) -> usize {
         let attribute_offsets = self.attribute_offsets();
         let attribute_offsets_size = self.attribute_offsets_size();
@@ -150,14 +194,14 @@ impl Header {
         self.table_length * KEY_SIZE
     }
 
-    /// Returns the offset where the attributes table begins.
+    /// Returns the offset where the strings table begins.
     pub(crate) fn strings_offset(&self) -> usize {
         let attribute_data_offset = self.attribute_data_offset();
         let locations_size = self.locations_size();
         attribute_data_offset + locations_size
     }
 
-    /// Returns the offset where the data section begins.
+    /// Returns the offset where the data section begins (equal to the total index size).
     pub(crate) fn data_offset(&self) -> usize {
         self.strings_offset() + self.strings_size()
     }
@@ -173,7 +217,7 @@ fn read_u32<T: ByteOrder>(bytes: &[u8], range: Range<usize>) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byteorder::BigEndian;
+    use byteorder::{BigEndian, LittleEndian};
 
     #[test]
     fn test_header_parsing() -> Result<()> {
@@ -183,13 +227,15 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, // flags
             0x00, 0x00, 0x00, 0x10, // resource_count
             0x00, 0x00, 0x00, 0x20, // table_length
-            0x00, 0x00, 0x00, 0x02, // locations_offset
-            0x00, 0x00, 0x00, 0x30, // strings_offset
+            0x00, 0x00, 0x00, 0x02, // locations_size
+            0x00, 0x00, 0x00, 0x30, // strings_size
         ];
 
         let header = Header::from_bytes::<BigEndian>(&bytes)?;
 
         assert_eq!(header.version(), (&1, &0));
+        assert_eq!(header.major_version(), 1);
+        assert_eq!(header.minor_version(), 0);
         assert_eq!(header.flags(), 0);
         assert_eq!(header.resources_count(), 16);
         assert_eq!(header.table_length(), 32);
@@ -208,6 +254,20 @@ mod tests {
         assert_eq!(header.strings_offset(), 286);
         // Data section
         assert_eq!(header.data_offset(), 334);
+        assert_eq!(header.to_bytes::<BigEndian>()?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn test_header_serialization_round_trip() -> Result<()> {
+        let header = Header::new(100, 101, 512, 1024);
+        let le_bytes = header.to_bytes::<LittleEndian>()?;
+        assert_eq!(&le_bytes[..4], &IMAGE_MAGIC_INVERTED);
+        assert_eq!(Header::from_bytes::<LittleEndian>(&le_bytes)?, header);
+
+        let be_bytes = header.to_bytes::<BigEndian>()?;
+        assert_eq!(&be_bytes[..4], &IMAGE_MAGIC);
+        assert_eq!(Header::from_bytes::<BigEndian>(&be_bytes)?, header);
         Ok(())
     }
 
@@ -231,8 +291,8 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, // flags
             0x00, 0x00, 0x00, 0x10, // resource_count
             0x00, 0x00, 0x00, 0x20, // table_length
-            0x00, 0x00, 0x00, 0x02, // locations_offset
-            0x00, 0x00, 0x00, 0x30, // strings_offset
+            0x00, 0x00, 0x00, 0x02, // locations_size
+            0x00, 0x00, 0x00, 0x30, // strings_size
         ];
 
         let result = Header::from_bytes::<BigEndian>(&bytes);
@@ -247,8 +307,8 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, // flags
             0x00, 0x00, 0x00, 0x10, // resource_count
             0x00, 0x00, 0x00, 0x20, // table_length
-            0x00, 0x00, 0x00, 0x02, // locations_offset
-            0x00, 0x00, 0x00, 0x30, // strings_offset
+            0x00, 0x00, 0x00, 0x02, // locations_size
+            0x00, 0x00, 0x00, 0x30, // strings_size
         ];
 
         let result = Header::from_bytes::<BigEndian>(&bytes);

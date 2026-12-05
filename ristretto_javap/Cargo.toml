@@ -31,7 +31,7 @@ workspace = true
 [dependencies]
 jiff = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
-ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", default-features = false }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true, features = ["deflate"] }
