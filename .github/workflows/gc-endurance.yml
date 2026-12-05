@@ -27,17 +27,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup toolchain install --no-self-update
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
       - name: Build GC workload drivers
         run: cargo build --release -p ristretto_classloader --example gc_endurance --example gc_recovery_latency
       - name: Freeze source and workload binaries
         run: python3 ristretto_gc/validation/provenance.py --binary target/release/examples/gc_endurance target/release/examples/gc_recovery_latency --output "$RUNNER_TEMP/gc-frozen"
-      - name: Delegate isolated measurement budgets
-        run: |
-          GC_BUDGET_PARENT="/sys/fs/cgroup/ristretto-gc-${GITHUB_RUN_ID}"
-          sudo mkdir "$GC_BUDGET_PARENT"
-          sudo sh -c 'echo "+cpu +memory" > "$1/cgroup.subtree_control"' sh "$GC_BUDGET_PARENT"
-          sudo chown -R "$(id -u):$(id -g)" "$GC_BUDGET_PARENT"
-          echo "GC_CGROUP_PARENT=$GC_BUDGET_PARENT" >> "$GITHUB_ENV"
       - name: Check measurement tooling
         run: |
           python3 -B -m unittest discover -s ristretto_gc/validation -p 'test_*.py'
@@ -49,8 +44,12 @@ jobs:
           cargo test -p ristretto_types --lib string_factory::tests
           cargo test -p ristretto_types --lib rust_value::tests
       - name: Check asynchronous native allocation under heap exhaustion
-        run: cargo test -p ristretto_intrinsics --lib native_object_and_array_allocations_await_exhausted_heap_recovery
+        # This isolated crate build needs HTTPS to fetch the pinned JDK on a fresh runner.
+        run: >-
+          cargo test -p ristretto_intrinsics --features ristretto_classloader/tls-rustls-ring
+          --lib native_object_and_array_allocations_await_exhausted_heap_recovery
       - name: Sustained allocation and fragmentation
+        shell: bash .github/scripts/gc-budget-shell.sh {0}
         env:
           RUN_SECONDS: ${{ inputs.seconds || '3600' }}
           POLICY: ${{ matrix.policy }}
@@ -65,6 +64,7 @@ jobs:
           python3 ristretto_gc/validation/measure.py --binary "$RUNNER_TEMP/gc-frozen/gc_endurance" --build-provenance "$RUNNER_TEMP/gc-frozen/gc_endurance.provenance.json" --process-memory-mib 2048 --endurance-mode async --seconds "$RUN_SECONDS" --workers "$WORKERS" --rates 10000 --heap-mib 64 --compact "$COMPACT" --repeats 1 "${options[@]}" --output gc-endurance.json
           python3 ristretto_gc/validation/measure.py --binary "$RUNNER_TEMP/gc-frozen/gc_endurance" --build-provenance "$RUNNER_TEMP/gc-frozen/gc_endurance.provenance.json" --process-memory-mib 2048 --endurance-mode async --seconds 30 --workers "$WORKERS" --rates 10000 --heap-mib 64 --compact "$COMPACT" --repeats 1 --diagnostics "${options[@]}" --output gc-diagnostics.json
       - name: Allocation recovery and executor latency
+        shell: bash .github/scripts/gc-budget-shell.sh {0}
         if: matrix.policy == 'candidate'
         env:
           WORKERS: ${{ matrix.workers }}
@@ -99,9 +99,6 @@ jobs:
             gc-recovery-contexts.json
             gc-recovery-combined.json
             *.runs/
-      - name: Remove measurement budget parent
-        if: always() && env.GC_CGROUP_PARENT != ''
-        run: sudo rmdir "$GC_CGROUP_PARENT"
 
   browser:
     runs-on: ubuntu-latest
@@ -123,17 +120,11 @@ jobs:
         run: |
           cargo build --release --locked -p ristretto_gc --example gc_browser --target wasm32-unknown-unknown
           python3 ristretto_gc/validation/provenance.py --binary target/wasm32-unknown-unknown/release/examples/gc_browser.wasm --output "$RUNNER_TEMP/gc-browser-frozen"
-      - name: Delegate browser measurement budgets
-        run: |
-          GC_BROWSER_PARENT="/sys/fs/cgroup/ristretto-gc-browser-${GITHUB_RUN_ID}"
-          sudo mkdir "$GC_BROWSER_PARENT"
-          sudo sh -c 'echo "+cpu +memory" > "$1/cgroup.subtree_control"' sh "$GC_BROWSER_PARENT"
-          sudo chown -R "$(id -u):$(id -g)" "$GC_BROWSER_PARENT"
-          echo "GC_BROWSER_PARENT=$GC_BROWSER_PARENT" >> "$GITHUB_ENV"
       - name: Run actual browser correctness and host-turn screen
+        shell: bash .github/scripts/gc-budget-shell.sh {0}
         run: |
           GC_BROWSER_CPUS=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
-          "$RUNNER_TEMP/gc-browser-python/bin/python" benchmarks/gc/browser.py --wasm "$RUNNER_TEMP/gc-browser-frozen/gc_browser.wasm" --output gc-browser-results --cgroup-parent "$GC_BROWSER_PARENT" --cpus "$GC_BROWSER_CPUS" --cpu-quota 1 --rss-mib 1024 --seconds 2 --warmup 1 --rate 5000 --repeats 1 --plot
+          "$RUNNER_TEMP/gc-browser-python/bin/python" benchmarks/gc/browser.py --wasm "$RUNNER_TEMP/gc-browser-frozen/gc_browser.wasm" --output gc-browser-results --cgroup-parent "$GC_CGROUP_PARENT" --cpus "$GC_BROWSER_CPUS" --cpu-quota 1 --rss-mib 1024 --seconds 2 --warmup 1 --rate 5000 --repeats 1 --plot
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -141,6 +132,3 @@ jobs:
           path: |
             ${{ runner.temp }}/gc-browser-frozen/
             gc-browser-results/
-      - name: Remove browser measurement budget parent
-        if: always() && env.GC_BROWSER_PARENT != ''
-        run: sudo rmdir "$GC_BROWSER_PARENT"

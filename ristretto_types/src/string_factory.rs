@@ -442,6 +442,48 @@ mod tests {
         assert_eq!(encoding.units, input.encode_utf16().count());
     }
 
+    #[test]
+    fn synchronous_string_constructors_preserve_layout_and_code_units() -> Result<()> {
+        let gc = collector(false, 1024 * 1024);
+        for version in [JAVA_8, JAVA_11, JAVA_17] {
+            let factory = StringFactory::new(&version);
+            let class = string_class(version)?;
+            for input in ["", "ascii\0", "caf\u{e9}", "\u{100}", "a\u{1f600}b"] {
+                let units = input.encode_utf16().collect::<Vec<_>>();
+                for value in [
+                    factory.create_utf8(class.clone(), &gc, input)?,
+                    factory.create_utf16(class.clone(), &gc, units.clone())?,
+                ] {
+                    assert_eq!(value.as_string()?, input);
+                    let string = value.as_object_ref()?;
+                    assert_eq!(string.value("hash")?.as_i32()?, 0);
+                    if version >= JAVA_17 {
+                        assert_eq!(string.value("hashIsZero")?.as_i32()?, 0);
+                    }
+                    if version > JAVA_8 {
+                        let wide = units.iter().any(|unit| *unit > 0xff);
+                        assert_eq!(string.value("coder")?.as_i32()?, i32::from(wide));
+                    }
+                }
+            }
+            // A Java string can also contain unpaired UTF-16 surrogates.
+            let units = vec![0xdc00, 0x61, 0xd800];
+            let value = factory.create_utf16(class, &gc, units.clone())?;
+            let backing = value.as_object_ref()?.value("value")?;
+            if version == JAVA_8 {
+                assert_eq!(&*backing.as_char_vec_ref()?, units.as_slice());
+            } else {
+                let bytes = units
+                    .into_iter()
+                    .flat_map(u16::to_ne_bytes)
+                    .map(u8::cast_signed)
+                    .collect::<Vec<_>>();
+                assert_eq!(&*backing.as_byte_vec_ref()?, bytes.as_slice());
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn strings_recover_while_other_tasks_progress() -> Result<()> {
         for compact in [false, true] {

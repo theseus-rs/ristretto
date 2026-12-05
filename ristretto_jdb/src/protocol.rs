@@ -477,6 +477,158 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "wire layouts for the event variants are compared side by side"
+    )]
+    fn lifecycle_watchpoint_and_monitor_events_use_negotiated_id_sizes() {
+        let sizes = IdSizes {
+            field_id_size: 4,
+            method_id_size: 2,
+            object_id_size: 4,
+            reference_type_id_size: 8,
+            frame_id_size: 8,
+        };
+        let request_id = 7;
+        let thread = 0x1020_3040;
+        let location = Location {
+            type_tag: TypeTag::Interface,
+            class_id: 0x0102_0304_0506_0708,
+            method_id: 0x090a,
+            index: 11,
+        };
+        let object = TaggedObjectId {
+            tag: Tag::Object,
+            object_id: 0xa1b2_c3d4,
+        };
+        let location_bytes: &[u8] = &[2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 11];
+        let object_bytes: &[u8] = &[b'L', 0xa1, 0xb2, 0xc3, 0xd4];
+        let thread_bytes: &[u8] = &[0x10, 0x20, 0x30, 0x40];
+        for (event, kind, fields) in [
+            (
+                Event::ThreadStart { request_id, thread },
+                6,
+                vec![thread_bytes],
+            ),
+            (
+                Event::ThreadDeath { request_id, thread },
+                7,
+                vec![thread_bytes],
+            ),
+            (
+                Event::ClassUnload {
+                    request_id,
+                    signature: "LP;".into(),
+                },
+                9,
+                vec![&[0, 0, 0, 3, b'L', b'P', b';']],
+            ),
+            (
+                Event::FieldAccess {
+                    request_id,
+                    thread,
+                    location,
+                    ref_type_tag: TypeTag::Class,
+                    type_id: 12,
+                    field_id: 0x1234_5678,
+                    object,
+                },
+                20,
+                vec![
+                    thread_bytes,
+                    location_bytes,
+                    &[1, 0, 0, 0, 0, 0, 0, 0, 12],
+                    &[0x12, 0x34, 0x56, 0x78],
+                    object_bytes,
+                ],
+            ),
+            (
+                Event::MethodEntry {
+                    request_id,
+                    thread,
+                    location,
+                },
+                40,
+                vec![thread_bytes, location_bytes],
+            ),
+            (
+                Event::MethodExit {
+                    request_id,
+                    thread,
+                    location,
+                },
+                41,
+                vec![thread_bytes, location_bytes],
+            ),
+            (
+                Event::MonitorContendedEnter {
+                    request_id,
+                    thread,
+                    object,
+                    location,
+                },
+                43,
+                vec![thread_bytes, object_bytes, location_bytes],
+            ),
+            (
+                Event::MonitorContendedEntered {
+                    request_id,
+                    thread,
+                    object,
+                    location,
+                },
+                44,
+                vec![thread_bytes, object_bytes, location_bytes],
+            ),
+            (
+                Event::MonitorWait {
+                    request_id,
+                    thread,
+                    object,
+                    location,
+                    timeout: 257,
+                },
+                45,
+                vec![
+                    thread_bytes,
+                    object_bytes,
+                    location_bytes,
+                    &[0, 0, 0, 0, 0, 0, 1, 1],
+                ],
+            ),
+            (
+                Event::MonitorWaited {
+                    request_id,
+                    thread,
+                    object,
+                    location,
+                    timed_out: true,
+                },
+                46,
+                vec![thread_bytes, object_bytes, location_bytes, &[1]],
+            ),
+        ] {
+            assert_eq!(event.kind().as_u8(), kind);
+            assert_eq!(event.request_id(), request_id);
+            assert_eq!(event.thread_id(), (kind != 9).then_some(thread));
+            let mut wire = vec![1, 0, 0, 0, 1, kind, 0, 0, 0, 7];
+            for field in fields {
+                wire.extend_from_slice(field);
+            }
+            let composite = CompositeEvent {
+                suspend_policy: SuspendPolicy::EventThread,
+                events: vec![event],
+            };
+            let mut writer = PacketWriter::new(sizes);
+            writer.write_composite_event(&composite).unwrap();
+            assert_eq!(writer.into_bytes(), wire);
+            let mut reader = PacketReader::new(&wire, sizes);
+            assert_eq!(reader.read_composite_event().unwrap(), composite);
+            assert_eq!(reader.remaining(), 0);
+        }
+    }
+
+    #[test]
     fn test_jni_signature_helpers() {
         assert_eq!(
             class_name_to_signature("java.lang.String"),

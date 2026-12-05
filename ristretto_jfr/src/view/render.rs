@@ -8,7 +8,7 @@ use super::{EventRef, ViewDefinition, ViewOptions};
 use crate::chunk::Recording;
 use crate::event::extract_method_parts;
 use crate::format::{format_bytes_text, format_duration_text, format_local_time_hms};
-use crate::metadata::{FieldDescriptor, Metadata, TypeDescriptor};
+use crate::metadata::{Metadata, TypeDescriptor};
 use crate::value::Value;
 use indexmap::IndexMap;
 use std::collections::BTreeMap;
@@ -842,24 +842,19 @@ fn render_event_slice_table(
     options: &ViewOptions,
     width: usize,
 ) -> String {
-    let mut columns: Vec<(&FieldDescriptor, String, bool)> = Vec::new();
-    for field in &td.fields {
-        if field.name == "stackTrace" {
-            continue;
-        }
-        let header = if field.name == "startTime" {
-            "Time".to_string()
-        } else {
-            field.label(metadata).unwrap_or(&field.name).to_string()
-        };
-        let right_align = is_numeric_field(field, metadata);
-        columns.push((field, header, right_align));
-        if columns.len() >= 8 {
-            break;
-        }
-    }
+    let columns: Vec<_> = td
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field,
+                field.label(metadata).unwrap_or(&field.name),
+                is_numeric_field(field, metadata),
+            )
+        })
+        .collect();
 
-    let headers: Vec<&str> = columns.iter().map(|(_, h, _)| h.as_str()).collect();
+    let headers: Vec<&str> = columns.iter().map(|(_, h, _)| *h).collect();
     let aligns: Vec<bool> = columns.iter().map(|(_, _, a)| *a).collect();
     let rows: Vec<Vec<String>> = matching
         .iter()

@@ -1,6 +1,7 @@
 import finsupport.FinalizationHelper;
 import java.lang.ref.Cleaner;
 import java.lang.ref.PhantomReference;
+import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -20,7 +21,11 @@ public class Test {
     }
 
     static PhantomReference<DisabledTarget> allocPhantom(ReferenceQueue<DisabledTarget> q) {
-        return new PhantomReference<DisabledTarget>(new DisabledTarget(), q);
+        DisabledTarget target = new DisabledTarget();
+        PhantomReference<DisabledTarget> phantom = new PhantomReference<>(target, q);
+        FinalizationHelper.check(phantom.refersTo(target), "phantom lost a strongly reachable target");
+        Reference.reachabilityFence(target);
+        return phantom;
     }
 
     static void testFinalizeSkippedWhenDisabled() {
@@ -38,13 +43,18 @@ public class Test {
         );
     }
 
-    static void testReferencesAndCleanerStillWork() {
+    static void testReferencesAndCleanerStillWork() throws InterruptedException {
         ReferenceQueue<DisabledTarget> pq = new ReferenceQueue<DisabledTarget>();
         PhantomReference<DisabledTarget> phantom = allocPhantom(pq);
-        FinalizationHelper.check(
-            FinalizationHelper.awaitCondition(() -> pq.poll() == phantom, 15000),
-            "PhantomReference must still enqueue when --finalization=disabled"
-        );
+        long deadline = System.nanoTime() + 15_000_000_000L;
+        Reference<? extends DisabledTarget> delivered;
+        do {
+            System.gc();
+            delivered = pq.remove(100);
+        } while (delivered == null && System.nanoTime() < deadline);
+        FinalizationHelper.check(phantom.refersTo(null), "phantom referent was never cleared");
+        FinalizationHelper.check(delivered == phantom, "cleared phantom was never delivered to its queue");
+        FinalizationHelper.check(pq.poll() == null, "phantom was delivered twice");
 
         Cleaner cleaner = Cleaner.create();
         final AtomicInteger cleaned = new AtomicInteger();
@@ -60,7 +70,7 @@ public class Test {
         cleaner.register(new Object(), () -> cleaned.incrementAndGet());
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws InterruptedException {
         testFinalizeSkippedWhenDisabled();
         testReferencesAndCleanerStillWork();
         System.out.println("JLS.12.6.DISABLED_JEP421 passed");

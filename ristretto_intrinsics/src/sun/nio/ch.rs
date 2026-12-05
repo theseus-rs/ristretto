@@ -19,6 +19,7 @@ pub mod inheritedchannel;
 pub mod iocp;
 #[cfg(not(target_family = "wasm"))]
 pub mod ioutil;
+mod iovec;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
 #[cfg(target_os = "macos")]

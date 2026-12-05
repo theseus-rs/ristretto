@@ -17,7 +17,7 @@ use std::sync::Arc;
 mod native {
     use crate::sun::security::pkcs11::ffi::{NssLibrary, SecmodModuleList};
     use libloading::Library;
-    use std::ffi::{CStr, CString, c_char, c_int, c_uint};
+    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 
     type FnNssVersionCheck = unsafe extern "C" fn(*const c_char) -> c_int;
     type FnNssInitialize = unsafe extern "C" fn(
@@ -27,6 +27,7 @@ mod native {
         *const c_char,
         c_uint,
     ) -> c_int;
+    type FnPk11GetSlotId = unsafe extern "C" fn(*const c_void) -> c_ulong;
     type FnSecmodGetDefaultModuleList = unsafe extern "C" fn() -> *const SecmodModuleList;
 
     const NSS_INIT_READONLY: u32 = 0x01;
@@ -145,7 +146,7 @@ mod native {
     }
 
     pub(super) enum ModuleListResult {
-        MissingSymbol,
+        MissingSymbol(&'static str),
         Empty,
         Entries(Vec<ScannedSecmodEntry>),
     }
@@ -157,7 +158,7 @@ mod native {
                 .get::<FnSecmodGetDefaultModuleList>(b"SECMOD_GetDefaultModuleList\0")
                 .map(|sym| *sym)
         }) else {
-            return ModuleListResult::MissingSymbol;
+            return ModuleListResult::MissingSymbol("SECMOD_GetDefaultModuleList");
         };
         // SAFETY: Calls NSS `SECMOD_GetDefaultModuleList`.
         let mut node_ptr = unsafe { func() };
@@ -165,6 +166,11 @@ mod native {
             return ModuleListResult::Empty;
         }
 
+        // SAFETY: The NSS accessor accepts a slot from a module owned by this library.
+        let Ok(get_slot_id) = (unsafe { lib.library.get::<FnPk11GetSlotId>(b"PK11_GetSlotID\0") })
+        else {
+            return ModuleListResult::MissingSymbol("PK11_GetSlotID");
+        };
         let mut entries = Vec::new();
         while !node_ptr.is_null() {
             // SAFETY: `node_ptr` points to a valid `SecmodModuleList` node.
@@ -201,8 +207,8 @@ mod native {
                         if slot_ptr.is_null() {
                             continue;
                         }
-                        // SAFETY: `slot_ptr` points to a valid `Pk11SlotInfo`.
-                        let slot_id = unsafe { (*slot_ptr).slot_id };
+                        // SAFETY: The non-null slot belongs to the module in this NSS library.
+                        let slot_id = unsafe { get_slot_id(slot_ptr) };
                         // JDK-8265462 filter: internal softoken only exposes slots 1, 2, and 3.
                         if dll_name.is_none() && !matches!(slot_id, 1..=3) {
                             continue;
@@ -271,10 +277,10 @@ pub async fn nss_get_module_list<T: Thread + 'static>(
             .into());
         };
         let entries = match native::get_module_list(&lib) {
-            native::ModuleListResult::MissingSymbol => {
-                return Err(JavaError::NullPointerException(Some(
-                    "Symbol not found: SECMOD_GetDefaultModuleList".to_string(),
-                ))
+            native::ModuleListResult::MissingSymbol(name) => {
+                return Err(JavaError::NullPointerException(Some(format!(
+                    "Symbol not found: {name}"
+                )))
                 .into());
             }
             native::ModuleListResult::Empty => return Ok(Some(Value::Object(None))),

@@ -67,6 +67,24 @@ struct Big4 {
     d: i64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MixedPair {
+    amount: f64,
+    tag: i64,
+}
+
+extern "C" fn native_call_mixed_upcall(
+    callback: extern "C" fn(MixedPair) -> MixedPair,
+    input: MixedPair,
+) -> MixedPair {
+    let value = callback(input);
+    MixedPair {
+        amount: value.amount + 0.5,
+        tag: value.tag - 7,
+    }
+}
+
 extern "C" fn native_vec4d_add(x: Vec4d, y: Vec4d) -> Vec4d {
     Vec4d {
         a: x.a + y.a,
@@ -310,6 +328,54 @@ fn fallback_linker_end_to_end() -> Result<()> {
     })
 }
 
+#[test]
+fn fallback_linker_matches_the_host_for_callback_and_buffer_layouts() -> Result<()> {
+    let home = common::java::home(JAVA_25_VERSION)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for (name, source) in [
+        (
+            "fallback_scalar_callbacks",
+            include_str!("../../tests/conformance/api/foreign/ffm/linker_upcalls/Test.java"),
+        ),
+        (
+            "fallback_nested_callbacks",
+            include_str!(
+                "../../tests/conformance/api/foreign/ffm/linker_nested_upcalls_and_critical_arrays/Test.java"
+            ),
+        ),
+        (
+            "fallback_structs",
+            include_str!(
+                "../../tests/conformance/api/foreign/ffm/linker_structs_and_capture_state/Test.java"
+            ),
+        ),
+    ] {
+        let classes = compile_java_source(JAVA_25_VERSION, name, source, &[])?;
+        let mut java = common::java::command(&home, "java");
+        java.arg("--enable-native-access=ALL-UNNAMED")
+            .arg("-cp")
+            .arg(&classes)
+            .arg("Test");
+        let expected = common::process::run(&mut java, Duration::from_secs(45))?;
+        assert_eq!(expected.exit_code, Some(0), "{name}: {}", expected.stderr);
+        let output = SharedBuffer::default();
+        let config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&classes)))
+            .main_class("Test")
+            .add_system_property("jdk.internal.foreign.CABI", "FALLBACK")
+            .stdout(Arc::new(tokio::sync::Mutex::new(output.clone())))
+            .build()?;
+        runtime.block_on(async { VM::new(config).await?.invoke_main(&[] as &[&str]).await })?;
+        assert_eq!(
+            output.into_string(),
+            expected.stdout.replace("\r\n", "\n"),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
 const ABI_STRUCTS_AND_FOREIGN_THREAD_SOURCE: &str = r#"
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
@@ -331,6 +397,15 @@ public class Test {
         ValueLayout.JAVA_LONG.withName("d")
     );
 
+    private static final StructLayout MIXED = MemoryLayout.structLayout(ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_LONG);
+
+    private static MemorySegment adjustMixed(MemorySegment input) {
+        MemorySegment output = Arena.ofAuto().allocate(MIXED);
+        output.set(ValueLayout.JAVA_DOUBLE, 0, 2.0 * input.get(ValueLayout.JAVA_DOUBLE, 0));
+        output.set(ValueLayout.JAVA_LONG, 8, input.get(ValueLayout.JAVA_LONG, 8) + 1);
+        return output;
+    }
+
     private static MemorySegment scaleVec4d(MemorySegment input, double factor) {
         MemorySegment out = Arena.ofAuto().allocate(VEC4D);
         out.set(ValueLayout.JAVA_DOUBLE, 0, input.get(ValueLayout.JAVA_DOUBLE, 0) * factor);
@@ -347,7 +422,7 @@ public class Test {
         return a * 100L + b;
     }
 
-    public static String runChecks(long vec4dFn, long big4Fn, long vec4dUpcallCaller, long foreignThreadCaller) throws Throwable {
+    public static String runChecks(long vec4dFn, long big4Fn, long vec4dUpcallCaller, long foreignThreadCaller, long mixedCaller) throws Throwable {
         Linker linker = Linker.nativeLinker();
         try (Arena arena = Arena.ofConfined()) {
             // 1. 4-double HFA struct pass & return
@@ -435,7 +510,18 @@ public class Test {
             );
             long foreignRes = (long) invokeForeign.invokeExact(foreignStub, 7L, 89L);
 
-            return hfaOut + "|" + bigOut + "|" + upcallHfaOut + "|" + foreignRes;
+            MethodHandle adjust = MethodHandles.lookup().findStatic(Test.class, "adjustMixed",
+                    MethodType.methodType(MemorySegment.class, MemorySegment.class));
+            MemorySegment stub = linker.upcallStub(adjust, FunctionDescriptor.of(MIXED, MIXED), arena);
+            MethodHandle mixed = linker.downcallHandle(MemorySegment.ofAddress(mixedCaller),
+                    FunctionDescriptor.of(MIXED, ValueLayout.ADDRESS, MIXED));
+            MemorySegment input = arena.allocate(MIXED);
+            input.set(ValueLayout.JAVA_DOUBLE, 0, 7.25);
+            input.set(ValueLayout.JAVA_LONG, 8, 5000000000L);
+            MemorySegment output = (MemorySegment) mixed.invokeExact((SegmentAllocator)arena, stub, input);
+            String mixedOut = output.get(ValueLayout.JAVA_DOUBLE, 0) + "," + output.get(ValueLayout.JAVA_LONG, 8);
+
+            return hfaOut + "|" + bigOut + "|" + upcallHfaOut + "|" + foreignRes + "|" + mixedOut;
         }
     }
 }
@@ -462,6 +548,9 @@ fn hfa_large_structs_and_foreign_os_thread_upcalls_native_and_fallback() -> Resu
     let vec4d_upcall_caller = (native_call_vec4d_upcall as *const ())
         .expose_provenance()
         .cast_signed() as i64;
+    let mixed_caller = (native_call_mixed_upcall as *const ())
+        .expose_provenance()
+        .cast_signed() as i64;
     let foreign_thread_caller = (native_call_on_foreign_thread as *const ())
         .expose_provenance()
         .cast_signed() as i64;
@@ -478,18 +567,19 @@ fn hfa_large_structs_and_foreign_os_thread_upcalls_native_and_fallback() -> Resu
             let result = vm
                 .try_invoke(
                     "Test",
-                    "runChecks(JJJJ)Ljava/lang/String;",
+                    "runChecks(JJJJJ)Ljava/lang/String;",
                     &[
                         Value::Long(vec4d_fn),
                         Value::Long(big4_fn),
                         Value::Long(vec4d_upcall_caller),
                         Value::Long(foreign_thread_caller),
+                        Value::Long(mixed_caller),
                     ],
                 )
                 .await?
                 .as_string()?;
             assert_eq!(
-                result, "11.5,22.5,33.5,44.5|30,61,92,123|2.5,5.0,7.5,10.0|789",
+                result, "11.5,22.5,33.5,44.5|30,61,92,123|2.5,5.0,7.5,10.0|789|15.0,4999999994",
                 "mismatch for CABI={cabi:?}"
             );
         }

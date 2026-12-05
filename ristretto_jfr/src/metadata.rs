@@ -1402,3 +1402,110 @@ fn build_default_metadata() -> Metadata {
 
     m
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_annotations_with_extensions_leave_following_fields_readable() {
+        let strings = [
+            "class",
+            "id",
+            "7",
+            "name",
+            "example.Read",
+            "superType",
+            "jdk.jfr.Event",
+            "setting",
+            "threshold",
+            "42",
+            "defaultValue",
+            "20 ms",
+            "annotation",
+            "value",
+            "Minimum delay",
+            "43",
+            "vendor",
+            "units",
+            "millis",
+            "field",
+            "duration",
+            "6",
+        ];
+        let index = |text: &str| {
+            u32::try_from(
+                strings
+                    .iter()
+                    .position(|&s| s == text)
+                    .expect("string pool entry"),
+            )
+            .expect("small pool")
+        };
+        let element = |name: &str, attrs: &[(&str, &str)], children: Vec<RawElem>| RawElem {
+            name: index(name),
+            attrs: attrs.iter().map(|&(k, v)| (index(k), index(v))).collect(),
+            children,
+        };
+        let extension = element(
+            "vendor",
+            &[("units", "millis")],
+            vec![element("units", &[], vec![])],
+        );
+        let label = element(
+            "annotation",
+            &[("class", "43"), ("value", "Minimum delay")],
+            vec![extension],
+        );
+        let threshold = element(
+            "setting",
+            &[
+                ("name", "threshold"),
+                ("class", "42"),
+                ("defaultValue", "20 ms"),
+            ],
+            vec![label],
+        );
+        let duration = element("field", &[("name", "duration"), ("class", "6")], vec![]);
+        let event = element(
+            "class",
+            &[
+                ("id", "7"),
+                ("name", "example.Read"),
+                ("superType", "jdk.jfr.Event"),
+            ],
+            vec![threshold, duration],
+        );
+        for compressed in [false, true] {
+            let mut descriptor = Vec::new();
+            write_u32(
+                &mut descriptor,
+                u32::try_from(strings.len()).expect("small pool"),
+                compressed,
+            );
+            for text in strings {
+                write_string(&mut descriptor, Some(text), compressed);
+            }
+            write_raw_elem(&mut descriptor, &event, compressed);
+            let parsed = Metadata::parse(&descriptor, compressed).expect("read extended metadata");
+            let restored = Metadata::parse(&parsed.to_binary(compressed), compressed)
+                .expect("read serialized metadata");
+            for metadata in [&parsed, &restored] {
+                let event = metadata.get_by_name("example.Read").expect("event");
+                assert!(event.is_event());
+                let [setting] = event.settings.as_slice() else {
+                    panic!("expected one setting")
+                };
+                assert_eq!(setting.name, "threshold");
+                assert_eq!(setting.type_id, 42);
+                assert_eq!(setting.default_value.as_deref(), Some("20 ms"));
+                let [label] = setting.annotations.as_slice() else {
+                    panic!("expected one annotation")
+                };
+                assert_eq!(label.type_id, 43);
+                assert_eq!(label.value(), Some("Minimum delay"));
+                assert_eq!(event.field("duration").expect("following field").type_id, 6);
+            }
+        }
+    }
+}

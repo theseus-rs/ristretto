@@ -7,7 +7,7 @@ use crate::constant_writer::{
 };
 use crate::options::Options;
 use crate::signature::compute_args_size;
-use crate::writer::IndentWriter;
+use crate::writer::{IndentWriter, LINE_SEPARATOR};
 use ristretto_classfile::attributes::{
     ArrayType, Attribute, ExceptionTableEntry, Instruction, LineNumber, LocalVariableTable,
     LocalVariableTypeTable, LookupSwitch, StackFrame, TableSwitch, VerificationType,
@@ -368,6 +368,7 @@ fn write_local_instruction<W: Write>(
     writer.println_fmt(format_args!("{index}"))
 }
 
+// OpenJDK uses Formatter's native %n before each key and a literal LF before default.
 fn write_tableswitch<W: Write>(
     writer: &mut IndentWriter<W>,
     offset: usize,
@@ -375,12 +376,13 @@ fn write_tableswitch<W: Write>(
 ) -> fmt::Result {
     let base = i64::try_from(offset).unwrap_or(0);
     write_opcode_padded(writer, "tableswitch")?;
-    writer.println_fmt(format_args!("{{ // {} to {}", switch.low, switch.high))?;
+    writer.print_fmt(format_args!("{{ // {} to {}", switch.low, switch.high))?;
     for (idx, rel) in switch.offsets.iter().enumerate() {
         let key = i64::from(switch.low) + i64::try_from(idx).unwrap_or(0);
         let target = base + i64::from(*rel);
-        writer.println_fmt(format_args!("{key:>18}: {target}"))?;
+        writer.print_fmt(format_args!("{LINE_SEPARATOR}{key:>18}: {target}"))?;
     }
+    writer.newline()?;
     let default_target = base + i64::from(switch.default);
     writer.println_fmt(format_args!("{:>18}: {default_target}", "default"))?;
     writer.println("      }")
@@ -393,11 +395,12 @@ fn write_lookupswitch<W: Write>(
 ) -> fmt::Result {
     let base = i64::try_from(offset).unwrap_or(0);
     write_opcode_padded(writer, "lookupswitch")?;
-    writer.println_fmt(format_args!("{{ // {}", switch.pairs.len()))?;
+    writer.print_fmt(format_args!("{{ // {}", switch.pairs.len()))?;
     for (key, rel) in &switch.pairs {
         let target = base + i64::from(*rel);
-        writer.println_fmt(format_args!("{key:>18}: {target}"))?;
+        writer.print_fmt(format_args!("{LINE_SEPARATOR}{key:>18}: {target}"))?;
     }
+    writer.newline()?;
     let default_target = base + i64::from(switch.default);
     writer.println_fmt(format_args!("{:>18}: {default_target}", "default"))?;
     writer.println("      }")

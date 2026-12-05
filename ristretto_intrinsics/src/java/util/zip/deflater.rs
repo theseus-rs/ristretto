@@ -19,9 +19,38 @@ struct DeflaterContext {
     strategy: i32,
     zlib_header: bool, // true = zlib header, false = raw deflate
     finished: bool,
-    input_consumed: u64,
-    output_produced: u64,
     adler32: u32, // Running Adler32 checksum of input data
+}
+
+impl DeflaterContext {
+    fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<()> {
+        let checksum = self.compress.set_dictionary(dictionary).map_err(|error| {
+            ristretto_types::JavaError::IllegalArgumentException(error.to_string())
+        })?;
+        if self.zlib_header {
+            self.adler32 = checksum;
+        }
+        Ok(())
+    }
+
+    fn record_progress(
+        &mut self,
+        input: &[u8],
+        before_in: u64,
+        before_out: u64,
+    ) -> Result<(usize, usize)> {
+        let read = usize::try_from(self.compress.total_in() - before_in)?;
+        let written = usize::try_from(self.compress.total_out() - before_out)?;
+        if self.zlib_header {
+            // The zlib header carries the dictionary checksum. The payload starts a new checksum.
+            if before_out == 0 && written != 0 {
+                self.adler32 = 1;
+            }
+            let consumed = bounds::range_to(input, ..read, "Deflater consumed input")?;
+            self.adler32 = update_adler32(self.adler32, consumed);
+        }
+        Ok((read, written))
+    }
 }
 
 fn checked_array_end(offset: usize, len: usize, array_len: usize) -> Result<usize> {
@@ -205,18 +234,8 @@ pub fn deflate_bytes<T: Thread + 'static>(
         }
     };
 
-    #[expect(clippy::cast_possible_truncation)]
-    let bytes_read = (context.compress.total_in() - before_in) as usize;
-    #[expect(clippy::cast_possible_truncation)]
-    let bytes_written = (context.compress.total_out() - before_out) as usize;
-    context.input_consumed += u64::try_from(bytes_read)?;
-    context.output_produced += u64::try_from(bytes_written)?;
-
-    if bytes_read > 0 {
-        let consumed_input =
-            bounds::range_to(&input_bytes, ..bytes_read, "Deflater consumed input")?;
-        context.adler32 = update_adler32(context.adler32, consumed_input);
-    }
+    let (bytes_read, bytes_written) =
+        context.record_progress(&input_bytes, before_in, before_out)?;
 
     let finished = matches!(status, Status::StreamEnd);
     if finished {
@@ -308,35 +327,19 @@ fn deflate_core(
             ristretto_types::Error::InternalError(format!("Compression error: {error}"))
         })?;
 
-    #[expect(clippy::cast_possible_wrap)]
-    let bytes_read = (context.compress.total_in() - before_in) as i64;
-    #[expect(clippy::cast_possible_wrap)]
-    let bytes_written = (context.compress.total_out() - before_out) as i64;
-    #[expect(clippy::cast_sign_loss)]
-    {
-        context.input_consumed += bytes_read as u64;
-        context.output_produced += bytes_written as u64;
-    }
-
-    if bytes_read > 0 {
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let consumed_len = bytes_read as usize;
-        let consumed_input = bounds::range_to(input_bytes, ..consumed_len, "Deflater consumed")?;
-        context.adler32 = update_adler32(context.adler32, consumed_input);
-    }
+    let (bytes_read, bytes_written) =
+        context.record_progress(input_bytes, before_in, before_out)?;
 
     let finished = matches!(status, Status::StreamEnd);
     if finished {
         context.finished = true;
     }
 
-    let mut result: i64 = (bytes_read & 0x7fff_ffff) | ((bytes_written & 0x7fff_ffff) << 31);
+    let mut result = i64::try_from(bytes_read)? | (i64::try_from(bytes_written)? << 31);
     if finished {
         result |= 1i64 << 62;
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let written = bytes_written as usize;
-    Ok((output_buffer, written, result))
+    Ok((output_buffer, bytes_written, result))
 }
 
 fn read_input_array(
@@ -610,8 +613,6 @@ pub fn init<T: Thread + 'static>(
         strategy,
         zlib_header,
         finished: false,
-        input_consumed: 0,
-        output_produced: 0,
         adler32: 1, // Initial Adler32 value
     };
 
@@ -657,8 +658,6 @@ pub fn reset<T: Thread + 'static>(
     // Reset the compressor
     context.compress.reset();
     context.finished = false;
-    context.input_consumed = 0;
-    context.output_produced = 0;
     context.adler32 = 1; // Reset Adler32 to initial value
     Ok(None)
 }
@@ -718,11 +717,7 @@ pub fn set_dictionary<T: Thread + 'static>(
         .into());
     };
 
-    if let Err(error) = context.compress.set_dictionary(&dict_bytes) {
-        return Err(ristretto_types::Error::InternalError(format!(
-            "Failed to set dictionary: {error}"
-        )));
-    }
+    context.set_dictionary(&dict_bytes)?;
 
     Ok(None)
 }
@@ -760,11 +755,7 @@ pub fn set_dictionary_buffer<T: Thread + 'static>(
         .into());
     };
 
-    if let Err(error) = context.compress.set_dictionary(&dict_bytes) {
-        return Err(ristretto_types::Error::InternalError(format!(
-            "Failed to set dictionary: {error}"
-        )));
-    }
+    context.set_dictionary(&dict_bytes)?;
     Ok(None)
 }
 

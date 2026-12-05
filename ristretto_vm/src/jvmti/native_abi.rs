@@ -10,13 +10,14 @@ use crate::Error::ConfigurationError;
 use crate::{Result, VM};
 use libc::{c_char, c_int, c_uchar, c_void};
 use libloading::Library;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use ristretto_types::{JvmtiAgentKind, JvmtiAgentSpec};
 use std::ffi::{CStr, CString};
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
 use std::ptr::{self, null, null_mut};
-use std::sync::{Arc, Condvar, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Weak};
+use std::thread::ThreadId;
 
 const JNI_OK: c_int = 0;
 const JNI_ERR: c_int = -1;
@@ -133,10 +134,78 @@ struct NativeJvmtiEnvBox {
 }
 
 /// Raw monitor backing `CreateRawMonitor` / `RawMonitorEnter` / `RawMonitorWait`.
+#[derive(Default)]
 struct RawMonitor {
     _name: String,
-    lock: StdMutex<bool>,
-    condvar: Condvar,
+    ownership: Mutex<MonitorOwnership>,
+    entrants: Condvar,
+    waiters: Condvar,
+}
+
+#[derive(Default)]
+struct MonitorOwnership {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+impl RawMonitor {
+    fn enter(&self) {
+        let thread = std::thread::current().id();
+        let mut state = self.ownership.lock();
+        self.entrants
+            .wait_while(&mut state, |s| s.owner.is_some_and(|id| id != thread));
+        state.owner = Some(thread);
+        state.depth += 1;
+    }
+
+    fn exit(&self) -> JvmtiError {
+        let mut state = self.ownership.lock();
+        if state.owner != Some(std::thread::current().id()) {
+            return JvmtiError::NotMonitorOwner;
+        }
+        state.depth -= 1;
+        if state.depth == 0 {
+            state.owner = None;
+            self.entrants.notify_one();
+        }
+        JvmtiError::None
+    }
+
+    fn wait(&self, millis: i64) -> JvmtiError {
+        let thread = std::thread::current().id();
+        let mut state = self.ownership.lock();
+        if state.owner != Some(thread) {
+            return JvmtiError::NotMonitorOwner;
+        }
+        let depth = std::mem::take(&mut state.depth);
+        state.owner = None;
+        self.entrants.notify_one();
+        if millis > 0 {
+            self.waiters.wait_for(
+                &mut state,
+                std::time::Duration::from_millis(millis.unsigned_abs()),
+            );
+        } else {
+            self.waiters.wait(&mut state);
+        }
+        self.entrants.wait_while(&mut state, |s| s.owner.is_some());
+        state.owner = Some(thread);
+        state.depth = depth;
+        JvmtiError::None
+    }
+
+    fn notify(&self, all: bool) -> JvmtiError {
+        let state = self.ownership.lock();
+        if state.owner != Some(std::thread::current().id()) {
+            return JvmtiError::NotMonitorOwner;
+        }
+        if all {
+            self.waiters.notify_all();
+        } else {
+            self.waiters.notify_one();
+        }
+        JvmtiError::None
+    }
 }
 
 static JNI_INVOKE_INTERFACE: JniInvokeInterface = JniInvokeInterface {
@@ -1083,8 +1152,7 @@ unsafe extern "system" fn jvmti_create_raw_monitor(
         .into_owned();
     let monitor = Box::into_raw(Box::new(RawMonitor {
         _name: name_str,
-        lock: StdMutex::new(false),
-        condvar: Condvar::new(),
+        ..RawMonitor::default()
     }));
     // SAFETY: `monitor_ptr` was checked non-null above.
     unsafe {
@@ -1126,17 +1194,7 @@ unsafe extern "system" fn jvmti_raw_monitor_enter(
     }
     // SAFETY: `monitor` is a valid `RawMonitor` pointer.
     let mon = unsafe { &*monitor.cast::<RawMonitor>() };
-    let mut locked = mon
-        .lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while *locked {
-        locked = mon
-            .condvar
-            .wait(locked)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    *locked = true;
+    mon.enter();
     JvmtiError::None.code()
 }
 
@@ -1154,16 +1212,7 @@ unsafe extern "system" fn jvmti_raw_monitor_exit(
     }
     // SAFETY: `monitor` is a valid `RawMonitor` pointer.
     let mon = unsafe { &*monitor.cast::<RawMonitor>() };
-    let mut locked = mon
-        .lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !*locked {
-        return JvmtiError::NotMonitorOwner.code();
-    }
-    *locked = false;
-    mon.condvar.notify_one();
-    JvmtiError::None.code()
+    mon.exit().code()
 }
 
 #[expect(unsafe_code, reason = "C-ABI jvmtiEnv::RawMonitorWait")]
@@ -1181,32 +1230,7 @@ unsafe extern "system" fn jvmti_raw_monitor_wait(
     }
     // SAFETY: `monitor` is a valid `RawMonitor` pointer.
     let mon = unsafe { &*monitor.cast::<RawMonitor>() };
-    let mut locked = mon
-        .lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *locked = false;
-    mon.condvar.notify_one();
-    if millis <= 0 {
-        locked = mon
-            .condvar
-            .wait(locked)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    } else if let Ok(ms) = u64::try_from(millis) {
-        let (guard, _) = mon
-            .condvar
-            .wait_timeout(locked, std::time::Duration::from_millis(ms))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        locked = guard;
-    }
-    while *locked {
-        locked = mon
-            .condvar
-            .wait(locked)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    *locked = true;
-    JvmtiError::None.code()
+    mon.wait(millis).code()
 }
 
 #[expect(unsafe_code, reason = "C-ABI jvmtiEnv::RawMonitorNotify")]
@@ -1223,8 +1247,7 @@ unsafe extern "system" fn jvmti_raw_monitor_notify(
     }
     // SAFETY: `monitor` is a valid `RawMonitor` pointer.
     let mon = unsafe { &*monitor.cast::<RawMonitor>() };
-    mon.condvar.notify_one();
-    JvmtiError::None.code()
+    mon.notify(false).code()
 }
 
 #[expect(unsafe_code, reason = "C-ABI jvmtiEnv::RawMonitorNotifyAll")]
@@ -1241,6 +1264,35 @@ unsafe extern "system" fn jvmti_raw_monitor_notify_all(
     }
     // SAFETY: `monitor` is a valid `RawMonitor` pointer.
     let mon = unsafe { &*monitor.cast::<RawMonitor>() };
-    mon.condvar.notify_all();
-    JvmtiError::None.code()
+    mon.notify(true).code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JvmtiError, RawMonitor};
+
+    #[test]
+    fn raw_monitor_wait_releases_and_restores_recursive_ownership() {
+        let monitor = RawMonitor::default();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            monitor.enter();
+            monitor.enter();
+            scope.spawn(|| {
+                assert_eq!(monitor.notify(false), JvmtiError::NotMonitorOwner);
+                assert_eq!(monitor.exit(), JvmtiError::NotMonitorOwner);
+                monitor.enter();
+                sent.send(()).unwrap();
+                assert_eq!(monitor.notify(false), JvmtiError::None);
+                assert_eq!(monitor.exit(), JvmtiError::None);
+            });
+            assert_eq!(monitor.wait(5000), JvmtiError::None);
+            let notified = received.try_recv().is_ok();
+            assert_eq!(monitor.exit(), JvmtiError::None);
+            assert_eq!(monitor.notify(true), JvmtiError::None);
+            assert_eq!(monitor.exit(), JvmtiError::None);
+            assert_eq!(monitor.exit(), JvmtiError::NotMonitorOwner);
+            assert!(notified, "notifying thread entered during the wait");
+        });
+    }
 }

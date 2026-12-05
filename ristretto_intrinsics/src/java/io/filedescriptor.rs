@@ -6,7 +6,7 @@ use ristretto_classfile::VersionSpecification::{
     Any, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
 };
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::Value;
+use ristretto_classloader::{FlatObjectView, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::IoException;
 use ristretto_types::Parameters;
@@ -38,10 +38,8 @@ pub(crate) fn file_descriptor_from_java_object<V: VM>(
         file_descriptor.value("handle")?.as_i64()?
     } else {
         // On Windows JDK 8, `FileDescriptor` has both `fd` (int) and `handle` (long) fields
-        // initialized to -1. `FileOutputStream`/`FileInputStream` `open0` natives set `fd` for real
-        // files; the standard streams (`in`/`out`/`err`) instead set `handle` via the `set(I)J`
-        // intrinsic. Prefer `fd` when valid, otherwise fall back to `handle` so std streams resolve
-        // to 0/1/2 and route through `vm.stdin`/`stdout`/`stderr`.
+        // initialized to -1. Real files populate both. Standard streams and descriptors
+        // duplicated for mapping can populate only the handle.
         let fd_value = file_descriptor.value("fd")?.as_i32()?;
         if fd_value >= 0 {
             i64::from(fd_value)
@@ -51,6 +49,20 @@ pub(crate) fn file_descriptor_from_java_object<V: VM>(
     };
 
     Ok(fd)
+}
+
+/// Mirrors the managed descriptor into the fields used by the current JDK. On Windows, Java 8
+/// reads the long handle directly when it duplicates a file descriptor for a mapped buffer.
+pub(crate) fn set_file_descriptor<V: VM>(
+    vm: &V,
+    object: &mut FlatObjectView<'_>,
+    fd: i64,
+) -> Result<()> {
+    object.set_value("fd", Value::Int(i32::try_from(fd)?))?;
+    if cfg!(target_os = "windows") || vm.java_class_file_version() >= &JAVA_11 {
+        object.set_value("handle", Value::Long(fd))?;
+    }
+    Ok(())
 }
 
 /// Per-VM counter for generating synthetic file descriptors on WebAssembly.
@@ -122,10 +134,7 @@ pub async fn close_0<T: Thread + 'static>(
 
     {
         let mut file_descriptor = file_descriptor.as_object_mut()?;
-        file_descriptor.set_value("fd", Value::Int(-1))?;
-        if vm.java_class_file_version() >= &JAVA_11 {
-            file_descriptor.set_value("handle", Value::Long(-1))?;
-        }
+        set_file_descriptor(vm.as_ref(), &mut file_descriptor, -1)?;
     }
 
     let Some(handle) = file_handles.remove(&fd).await else {
@@ -149,37 +158,24 @@ pub async fn close_0<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/io/FileDescriptor.getAppend(I)Z", GreaterThanOrEqual(JAVA_11))]
-#[expect(clippy::match_same_arms)]
 pub async fn get_append<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_int()?;
-    let append = match handle {
-        0 => {
-            // true if stdin is in append mode
-            false
-        }
-        1 => {
-            // true if stdout is in append mode
-            false
-        }
-        2 => {
-            // true if stderr is in append mode
-            false
-        }
-        _ => {
-            let vm = thread.vm()?;
-            let file_handles = vm.file_handles();
-            let fd = i64::from(handle);
-            let file_handle = file_handles
-                .get(&fd)
-                .await
-                .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-            file_handle.append
-        }
-    };
-    Ok(Some(Value::from(append)))
+    if (0..=2).contains(&handle) {
+        return Ok(Some(Value::from(false)));
+    }
+    let vm = thread.vm()?;
+    if let Some(file) = vm.file_handles().get(&i64::from(handle)).await {
+        return Ok(Some(Value::from(file.append)));
+    }
+    // InheritedChannel constructs a FileDescriptor around a duplicated Unix socket.
+    #[cfg(unix)]
+    if vm.socket_handles().get(&handle).await.is_some() {
+        return Ok(Some(Value::from(false)));
+    }
+    Err(IoException(format!("File handle not found: {handle}")).into())
 }
 
 #[intrinsic_method("java/io/FileDescriptor.getHandle(I)J", GreaterThanOrEqual(JAVA_11))]

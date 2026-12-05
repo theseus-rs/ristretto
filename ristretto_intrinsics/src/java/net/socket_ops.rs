@@ -610,6 +610,25 @@ pub(crate) async fn send_oob<V: VM + ?Sized>(vm: &V, fd: i32, data: i32) -> Resu
     }
 }
 
+/// AbstractPlainSocketImpl.socketGetOption uses -1 for disabled boolean options.
+pub(crate) async fn get_plain_socket_option<V: VM + ?Sized>(
+    vm: &V,
+    fd: i32,
+    option: i32,
+) -> Result<i32> {
+    let value = get_int_option(vm, fd, option).await?;
+    if value == 0
+        && matches!(
+            option,
+            TCP_NODELAY | SO_OOBINLINE | SO_KEEPALIVE | SO_REUSEADDR | SO_REUSEPORT
+        )
+    {
+        Ok(-1)
+    } else {
+        Ok(value)
+    }
+}
+
 pub(crate) async fn get_int_option<V: VM + ?Sized>(vm: &V, fd: i32, option: i32) -> Result<i32> {
     let handle = vm.socket_handles().get(&fd).await.ok_or_else(closed)?;
     let socket = socket_from_type(&handle.socket_type);

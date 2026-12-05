@@ -1061,6 +1061,62 @@ mod tests {
     }
 
     #[test]
+    fn sealed_hierarchies_compare_permitted_names_modules_and_defining_loaders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ristretto_classfile::attributes::Attribute;
+
+        let loader = ClassLoader::new("first", ClassPath::new(Vec::new()));
+        let other = ClassLoader::new("second", ClassPath::new(Vec::new()));
+        for is_interface in [false, true] {
+            let mut file = class("pkg/Base", None, Some(&loader), &[])?
+                .class_file()
+                .clone()
+                .into_owned();
+            if is_interface {
+                file.access_flags |= ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT;
+            }
+            file.attributes.push(Attribute::PermittedSubclasses {
+                name_index: file.constant_pool.add_utf8("PermittedSubclasses")?,
+                class_indexes: vec![
+                    file.constant_pool.add_class("pkg/Allowed")?,
+                    file.constant_pool.add_class("other/Allowed")?,
+                ],
+            });
+            let base = Class::from(Some(Arc::downgrade(&loader)), file)?;
+            for (name, defining_loader, module, base_module, allowed) in [
+                ("pkg/Allowed", &loader, None, None, true),
+                ("pkg/Allowed", &other, None, None, false),
+                ("other/Allowed", &loader, None, None, false),
+                ("pkg/Other", &loader, None, None, false),
+                ("other/Allowed", &loader, Some("demo"), Some("demo"), true),
+                ("other/Allowed", &loader, Some("other"), Some("demo"), false),
+            ] {
+                let child = class(name, None, Some(defining_loader), &[])?;
+                if is_interface {
+                    child.set_interfaces(vec![base.clone()])?;
+                } else {
+                    child.set_parent(Some(base.clone()))?;
+                }
+                child.set_module_name(module.map(str::to_string))?;
+                base.set_module_name(base_module.map(str::to_string))?;
+                let result = child.validate_hierarchy();
+                if allowed {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(MethodResolutionError::IncompatibleClassChange(_))
+                        ),
+                        "{name}: {result:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn runtime_packages_use_loader_identity_and_complete_package_names() -> crate::Result<()> {
         let first_loader = ClassLoader::new("same name", ClassPath::new(Vec::new()));
         let second_loader = ClassLoader::new("same name", ClassPath::new(Vec::new()));

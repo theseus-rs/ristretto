@@ -45,7 +45,7 @@ pub(crate) fn resolve_instance_field_slot<K: FieldKey>(
                 field_name: key.to_string(),
             });
     }
-    if accessing_class.name() == class.name() {
+    if std::ptr::eq(accessing_class, class.as_ref()) {
         return object_fields
             .iter()
             .enumerate()
@@ -57,44 +57,20 @@ pub(crate) fn resolve_instance_field_slot<K: FieldKey>(
                 field_name: key.to_string(),
             });
     }
-    let mut hierarchy = Vec::new();
-    let mut current = Some(class.clone());
-    while let Some(c) = current {
-        hierarchy.push(c.clone());
-        current = c.parent()?;
-    }
-    if let Some(accessing_index) = hierarchy
+    // Each subclass retains its ancestor's field slots as a prefix. Resolve shadowed names
+    // in the accessing class, then check that this object contains that exact declaration.
+    let visible = accessing_class.object_field_layout()?;
+    visible
         .iter()
-        .position(|c| c.name() == accessing_class.name())
-    {
-        let mut offset: usize = hierarchy
-            .iter()
-            .skip(accessing_index + 1)
-            .map(|c| c.object_fields().len())
-            .sum();
-        if let Some(entry) = hierarchy.get(accessing_index) {
-            if let Some(local) = entry
-                .object_fields()
-                .iter()
-                .position(|f| key.matches_field(f))
-            {
-                return Ok(offset + local);
-            }
-            offset += entry.object_fields().len();
-            for i in (0..accessing_index).rev() {
-                let Some(c) = hierarchy.get(i) else {
-                    continue;
-                };
-                if let Some(local) = c.object_fields().iter().position(|f| key.matches_field(f)) {
-                    return Ok(offset + local);
-                }
-                offset += c.object_fields().len();
-            }
-        }
-    }
-    object_fields
-        .iter()
-        .position(|f| key.matches_field(f))
+        .enumerate()
+        .rev()
+        .find(|(_, field)| key.matches_field(field))
+        .and_then(|(slot, field)| {
+            object_fields
+                .get(slot)
+                .filter(|actual| Arc::ptr_eq(actual, field))
+                .map(|_| slot)
+        })
         .ok_or_else(|| FieldNotFound {
             class_name: accessing_class.name().to_owned(),
             field_name: key.to_string(),

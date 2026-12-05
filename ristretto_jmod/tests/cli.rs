@@ -799,3 +799,133 @@ fn openjdk25_cross_tool_create_extract_and_hash_parity() {
     assert_eq!(rc2, 0);
     assert_eq!(d1, d2, "OpenJDK describe mismatch after jmod hash");
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn hash_updates_modular_jars_with_the_openjdk_digest() {
+    use ristretto_jmod::ModuleDescription;
+    use std::io::Read;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let Some(jdk) = local_jdk25_root() else {
+        return;
+    };
+    let reference = ristretto_test_util::jdk::tool_path(&jdk, "jmod");
+    for compression in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+        let workspace = create_tempdir().unwrap();
+        let ours = workspace.path().join("ours");
+        let theirs = workspace.path().join("jdk");
+        fs::create_dir_all(&ours).unwrap();
+        fs::create_dir_all(&theirs).unwrap();
+        for name in ["demo.base", "demo.app"] {
+            let mut requires = vec![("java.base", RequiresFlags::MANDATED)];
+            if name == "demo.app" {
+                requires.push(("demo.base", RequiresFlags::empty()));
+            }
+            let path = ours.join(format!("{name}.jar"));
+            let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+            let options = SimpleFileOptions::default().compression_method(compression);
+            zip.start_file("module-info.class", options).unwrap();
+            zip.write_all(&build_module_info(name, &requires, &[], None).unwrap())
+                .unwrap();
+            zip.add_directory("assets/", options).unwrap();
+            zip.start_file("assets/content", options).unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+            drop(zip.finish().unwrap());
+            fs::copy(&path, theirs.join(path.file_name().unwrap())).unwrap();
+        }
+        let mut digests = Vec::new();
+        for (tool, modules) in [(&reference, &theirs), (&jmod_bin(), &ours)] {
+            let app = modules.join("demo.app.jar");
+            let original_app = fs::read(&app).unwrap();
+            let (status, _, err) = run_binary(
+                tool,
+                &[
+                    "hash",
+                    "--module-path",
+                    modules.to_str().unwrap(),
+                    "--hash-modules",
+                    r"demo\..*",
+                ],
+            )
+            .unwrap();
+            assert_eq!(status, 0, "{err}");
+            assert_eq!(fs::read(app).unwrap(), original_app);
+            let mut jar =
+                ZipArchive::new(fs::File::open(modules.join("demo.base.jar")).unwrap()).unwrap();
+            let mut resource = String::new();
+            jar.by_name("assets/content")
+                .unwrap()
+                .read_to_string(&mut resource)
+                .unwrap();
+            assert_eq!(resource, "demo.base");
+            let mut descriptor = Vec::new();
+            jar.by_name("module-info.class")
+                .unwrap()
+                .read_to_end(&mut descriptor)
+                .unwrap();
+            let hashes = ModuleDescription::from_bytes(&descriptor)
+                .unwrap()
+                .hashes
+                .unwrap();
+            assert_eq!(hashes.algorithm, "SHA-256");
+            let digest = hashes.hash_for("demo.app").unwrap();
+            assert_eq!(digest.len(), 32);
+            digests.push(digest.to_vec());
+        }
+        let [expected, actual] = digests.as_slice() else {
+            panic!("expected a digest from each tool");
+        };
+        assert_eq!(actual, expected, "{compression:?}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn unnamed_classes_in_directories_and_jars_are_rejected_before_exclusion() {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let Some(jdk) = local_jdk25_root() else {
+        return;
+    };
+    let reference = ristretto_test_util::jdk::tool_path(&jdk, "jmod");
+    let dir = create_tempdir().unwrap();
+    let classes = dir.path().join("input classes");
+    fs::create_dir_all(&classes).unwrap();
+    let descriptor = build_module_info(
+        "demo.app",
+        &[("java.base", RequiresFlags::MANDATED)],
+        &[],
+        None,
+    )
+    .unwrap();
+    let top = minimal_class_bytes("Top").unwrap();
+    fs::write(classes.join("module-info.class"), &descriptor).unwrap();
+    fs::write(classes.join("Top.class"), &top).unwrap();
+    let jar = dir.path().join("input classes.jar");
+    let mut zip = ZipWriter::new(fs::File::create(&jar).unwrap());
+    for (name, bytes) in [("module-info.class", &descriptor), ("Top.class", &top)] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let out = dir.path().join("app.jmod");
+    for path in [&classes, &jar] {
+        for tool in [&reference, &jmod_bin()] {
+            let (code, stdout, stderr) = run_binary(
+                tool,
+                &[
+                    "create",
+                    "--class-path",
+                    path.to_str().unwrap(),
+                    "--exclude",
+                    "glob:Top.class",
+                    out.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(code, i32::from(EXIT_ABNORMAL), "{tool:?}: {stdout}{stderr}");
+            assert!(format!("{stdout}{stderr}").contains("Top.class in the unnamed package"));
+            assert!(!out.exists(), "partial module at {out:?}");
+        }
+    }
+}

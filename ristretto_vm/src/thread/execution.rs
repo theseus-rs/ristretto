@@ -1081,7 +1081,7 @@ impl Thread {
             Ok(Some(value)) => {
                 let mut value = value.to_string();
                 if value.len() > 100 {
-                    value.truncate(97);
+                    value.truncate(value.floor_char_boundary(97));
                     value.push_str("...");
                 }
                 value

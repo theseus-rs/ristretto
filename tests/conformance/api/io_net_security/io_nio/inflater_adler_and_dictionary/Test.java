@@ -38,8 +38,99 @@ public class Test {
         }
     }
 
+    private static void checkDeflaterChecksum(byte[] payload) {
+        byte[] dictionary = {2, 3, 7, 98};
+        int dictionaryChecksum = adler32(Arrays.copyOf(dictionary, 3));
+        for (boolean raw : new boolean[]{false, true}) {
+            Deflater deflater = new Deflater(Deflater.BEST_SPEED, raw);
+            try {
+                deflater.setDictionary(dictionary, 0, 3);
+                int beforeHeader = raw ? 1 : dictionaryChecksum;
+                if (deflater.getAdler() != beforeHeader) throw new AssertionError("dictionary checksum");
+                if (deflater.deflate(new byte[0]) != 0 || deflater.getAdler() != beforeHeader)
+                    throw new AssertionError("zero-length output changed the checksum");
+                deflater.deflate(new byte[1]);
+                if (deflater.getAdler() != 1) throw new AssertionError("checksum after header");
+                deflater.setInput(payload);
+                deflater.finish();
+                byte[] output = new byte[7];
+                while (!deflater.finished()) {
+                    int n = deflater.deflate(output);
+                    if (n == 0 && !deflater.finished()) throw new AssertionError("compressor stalled");
+                    int consumed = (int) deflater.getBytesRead();
+                    int expected = raw ? 1 : adler32(Arrays.copyOf(payload, consumed));
+                    if (deflater.getAdler() != expected) throw new AssertionError("input checksum at " + consumed);
+                }
+                deflater.reset();
+                if (deflater.getAdler() != 1 || deflater.getBytesWritten() != 0 || deflater.getBytesRead() != 0)
+                    throw new AssertionError("checksum and counters after reset");
+                deflater.setInput(payload);
+                deflater.deflate(new byte[256], 0, 256, Deflater.SYNC_FLUSH);
+                if (raw) {
+                    deflater.setDictionary(dictionary);
+                    if (deflater.getAdler() != 1) throw new AssertionError("raw dictionary after flush");
+                } else {
+                    try {
+                        deflater.setDictionary(dictionary);
+                        throw new AssertionError("zlib accepted a dictionary after its header");
+                    } catch (IllegalArgumentException expected) {
+                        if (deflater.getAdler() != adler32(payload)) throw new AssertionError("failed dictionary changed checksum");
+                    }
+                }
+            } finally {
+                deflater.end();
+            }
+        }
+    }
+
+    private static void checkStreamingLevelChange(byte[] payload) throws Exception {
+        // The first half must be independently readable as soon as FULL_FLUSH returns.
+        Deflater deflater = new Deflater(Deflater.NO_COMPRESSION);
+        Inflater inflater = new Inflater();
+        try {
+            int split = payload.length / 2;
+            byte[] block = new byte[128];
+            deflater.setInput(payload, 0, split);
+            int first = deflater.deflate(block, 0, block.length, Deflater.FULL_FLUSH);
+            if (!deflater.needsInput() || deflater.getBytesRead() != split)
+                throw new AssertionError("first input block");
+            inflater.setInput(block, 0, first);
+            byte[] restored = new byte[payload.length + 2];
+            Arrays.fill(restored, (byte)-1);
+            int length = inflater.inflate(restored, 1, payload.length);
+            if (length != split || inflater.finished() || !inflater.needsInput())
+                throw new AssertionError("first flushed block");
+
+            deflater.setLevel(Deflater.BEST_COMPRESSION);
+            deflater.setInput(payload, split, payload.length - split);
+            deflater.finish();
+            int total = first;
+            for (int i = 0; !deflater.finished() && i < 128; i++) {
+                Arrays.fill(block, (byte)-1);
+                int count = deflater.deflate(block, 1, 7);
+                if (block[0] != -1 || block[8] != -1) throw new AssertionError("deflate output bounds");
+                total += count;
+                inflater.setInput(block, 1, count);
+                length += inflater.inflate(restored, 1 + length, restored.length - 1 - length);
+                if (inflater.getRemaining() != 0) throw new AssertionError("unconsumed compressed data");
+            }
+            if (!deflater.finished() || !inflater.finished() || length != payload.length ||
+                deflater.getBytesWritten() != total || inflater.getBytesRead() != total ||
+                deflater.getBytesRead() != payload.length || inflater.getBytesWritten() != payload.length ||
+                restored[0] != -1 || restored[restored.length - 1] != -1 ||
+                !Arrays.equals(payload, Arrays.copyOfRange(restored, 1, length + 1))) {
+                throw new AssertionError("level switch lost stream data or accounting");
+            }
+        } finally {
+            deflater.end();
+            inflater.end();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] payload = "Hello, Adler-32 inflater checksum test payload!".getBytes(StandardCharsets.UTF_8);
+        checkDeflaterChecksum(payload);
+        checkStreamingLevelChange(payload);
         int expectedPayloadAdler = adler32(payload);
 
         // 1. Standard zlib stream: initial adler == 1, matches payload after inflate, resets to 1.
