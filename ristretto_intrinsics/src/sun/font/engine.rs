@@ -1583,6 +1583,7 @@ impl FontEngine {
 
     /// Resolves a font name + Java `Font` style bitmask (`1 = BOLD, 2 = ITALIC`) against
     /// dynamically registered fonts and the OS font catalog, loading a `FontFace`.
+    #[cfg_attr(target_family = "wasm", expect(clippy::unused_self))]
     #[must_use]
     pub(crate) fn load_named_font(
         &self,
