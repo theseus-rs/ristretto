@@ -385,3 +385,28 @@ async fn resolve_method_handle<T: Thread + 'static>(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_method_type_constants_preserve_primitive_and_array_descriptors() -> Result<()>
+    {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::new();
+        for descriptor in ["()V", "()J", "(ID[[Ljava/lang/String;[Z)[I"] {
+            let index = pool.add_method_type(descriptor)?;
+            let ty = resolve_constant_to_value(&*thread, &pool, pool.try_get(index)?).await?;
+            let round_trip = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodType",
+                    "toMethodDescriptorString()Ljava/lang/String;",
+                    &[ty],
+                )
+                .await?;
+            assert_eq!(round_trip.as_string()?, descriptor);
+        }
+        Ok(())
+    }
+}

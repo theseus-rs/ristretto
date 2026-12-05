@@ -96,3 +96,31 @@ spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "MappedByteBuffer.load() and force() preserve mapped buffer contents and flush modifications back to the backing file."
+
+[[case]]
+id = "API.IONIO.SELECTOR_INTEREST_CHANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A selector observes pending pipe data when read interest is enabled, and removes a cancelled registration before the channel is registered again."
+
+[[case]]
+id = "API.IONIO.PACK200_ARCHIVE_ENTRIES"
+spec = ["zip"]
+java = ["8", "11"]
+evidence = ["Test.java#main"]
+expect = "The legacy Pack200 API packs and unpacks JAR entries, preserving resource names, empty entries, and binary payloads."
+
+[[case]]
+id = "API.IONIO.SOCKET_CHANNEL_VECTOR_RANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Socket channels gather and scatter selected heap and direct buffer ranges, preserve untouched bytes and positions, and report peer EOF after a partial read."
+
+[[case]]
+id = "API.IONIO.SOCKET_CHANNEL_CONNECT"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A nonblocking SocketChannel completes or reports refusal through connect readiness. Connected peers report reciprocal addresses, deliver queued data before half-close EOF, and failed connections close the channel."

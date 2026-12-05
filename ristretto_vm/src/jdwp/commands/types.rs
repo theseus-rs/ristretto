@@ -40,12 +40,16 @@ pub(super) async fn handle_reference_type(
         }
         // 2: ClassLoader
         2 => {
-            let loader_id = if let Ok(Some(loader)) = class.class_loader()
+            let loader_id = if let Some(loader) =
+                class.class_loader().map_err(|_| error_code::INTERNAL)?
                 && loader.loader_type() != Some(ristretto_classloader::ClassLoaderType::Bootstrap)
-                && let Some(obj) = loader.object().await
-                && !obj.is_null()
             {
-                session.ids.object_id(&obj)
+                let helper = session.vm.new_debug_helper_thread();
+                let object = loader
+                    .to_object(&helper)
+                    .await
+                    .map_err(|_| error_code::INTERNAL)?;
+                session.ids.object_id(&object)
             } else {
                 0
             };

@@ -30,33 +30,52 @@ pub async fn dup_0<T: Thread + 'static>(
     let target_fd = get_fd(&target_fd_value)?;
     let vm = thread.vm()?;
 
-    let guard = vm
-        .socket_handles()
-        .get(&source_fd)
-        .await
-        .ok_or_else(|| InternalError(format!("socket not found for fd {source_fd}")))?;
-    let Some(socket) = guard.socket_type.as_raw() else {
-        return Err(InternalError("expected raw socket".to_string()));
+    if !duplicate_socket(vm.as_ref(), source_fd, target_fd).await? {
+        return Err(ristretto_types::JavaError::IoException(format!(
+            "dup0: unknown socket {source_fd}"
+        ))
+        .into());
+    }
+    Ok(None)
+}
+
+/// Duplicate a managed NIO socket onto the existing Java descriptor. JDK 17
+/// reaches this operation through `FileDispatcherImpl` during datagram repair.
+#[cfg(target_family = "unix")]
+pub(super) async fn duplicate_socket<V: VM>(
+    vm: &V,
+    source_fd: i32,
+    target_fd: i32,
+) -> Result<bool> {
+    let mut sockets = vm.socket_handles().write().await;
+    let Some(source) = sockets.get(&source_fd) else {
+        return Ok(false);
     };
+    if source_fd == target_fd {
+        return Ok(true);
+    }
+    if target_fd < 0 {
+        return Err(ristretto_types::JavaError::IoException(format!(
+            "dup0: invalid target {target_fd}"
+        ))
+        .into());
+    }
+    let socket = source
+        .socket_type
+        .as_raw()
+        .ok_or_else(|| InternalError("expected raw socket".to_string()))?;
     let cloned = socket
         .try_clone()
-        .map_err(|e| InternalError(format!("dup: clone: {e}")))?;
-    let timeout = guard.timeout;
-    let is_ipv6 = guard.is_ipv6;
-    let is_unix = guard.is_unix;
-    let non_blocking = guard.non_blocking;
-    drop(guard);
-
+        .map_err(|error| ristretto_types::JavaError::IoException(format!("dup0: {error}")))?;
     let mut handle = SocketHandle::new(SocketType::Raw(cloned));
-    handle.timeout = timeout;
-    handle.is_ipv6 = is_ipv6;
-    handle.is_unix = is_unix;
-    handle.non_blocking = non_blocking;
-    // DatagramDispatcher.dup0 has dup2 semantics: replace the target descriptor
-    // while retaining its Java-visible descriptor value. Dropping the replaced
-    // socket before DatagramChannelImpl rebinds is especially important on macOS.
-    vm.socket_handles().insert(target_fd, handle).await?;
-    Ok(None)
+    handle.timeout = source.timeout;
+    handle.is_ipv6 = source.is_ipv6;
+    handle.is_unix = source.is_unix;
+    handle.non_blocking = source.non_blocking;
+    if let Some(previous) = sockets.insert(target_fd, handle) {
+        previous.close();
+    }
+    Ok(true)
 }
 
 #[intrinsic_method(

@@ -937,3 +937,92 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
 
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn multi_release_module_dependencies_match_openjdk_validation() -> TestResult {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let source = work.path().join("module-info.java");
+    let classes = work.path().join("classes");
+    let dependency = work.path().join("dependency");
+    let compile = |body: &str, dest: &Path| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fs::write(&source, body)?;
+        fs::create_dir_all(dest)?;
+        let output = run_tool(
+            &bin,
+            "javac",
+            &[
+                "--release",
+                "11",
+                "--module-path",
+                dependency.to_str().ok_or("module path")?,
+                "-d",
+                dest.to_str().ok_or("classes path")?,
+                source.to_str().ok_or("source path")?,
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(fs::read(dest.join("module-info.class"))?)
+    };
+    compile("module demo.dep {}", &dependency)?;
+    let plain = compile("module demo {}", &classes)?;
+    let open = compile("open module demo {}", &classes)?;
+    let uses = compile("module demo { uses java.lang.Runnable; }", &classes)?;
+    let platform = compile("module demo { requires java.sql; }", &classes)?;
+    let transitive = compile("module demo { requires transitive java.sql; }", &classes)?;
+    let other = compile("module demo { requires demo.dep; }", &classes)?;
+
+    for (base, overlay, valid) in [
+        (&plain, &open, true),
+        (&plain, &uses, true),
+        (&uses, &plain, true),
+        (&plain, &platform, true),
+        (&platform, &plain, true),
+        (&plain, &transitive, false),
+        (&plain, &other, false),
+        (&other, &plain, false),
+    ] {
+        // A modular multi-release JAR may place its first descriptor under META-INF/versions.
+        for first in [
+            "module-info.class",
+            "META-INF/versions/11/module-info.class",
+        ] {
+            let archive = work.path().join("demo.jar");
+            let mut zip = ZipWriter::new(fs::File::create(&archive)?);
+            let options = SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", options)?;
+            zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+            zip.start_file(first, options)?;
+            zip.write_all(base)?;
+            zip.start_file("META-INF/versions/21/module-info.class", options)?;
+            zip.write_all(overlay)?;
+            zip.finish()?;
+            let args = [
+                "--validate",
+                "--file",
+                archive.to_str().ok_or("archive path")?,
+            ];
+            let reference = run_tool(&bin, "jar", &args)?;
+            assert_eq!(
+                reference.status.success(),
+                valid,
+                "{}",
+                String::from_utf8_lossy(&reference.stderr)
+            );
+            let (code, _, err) = run_cli(&args);
+            assert_eq!(code == EXIT_OK, valid, "{first}: {err}");
+        }
+    }
+    Ok(())
+}

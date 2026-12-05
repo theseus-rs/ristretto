@@ -3,6 +3,7 @@ import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.Rectangle;
+import java.awt.RenderingHints;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.GeneralPath;
 import java.awt.image.BufferedImage;
@@ -19,6 +20,44 @@ public class Test {
         assertChannelNear(label + ".R", (actual >>> 16) & 0xFF, (expected >>> 16) & 0xFF, tol);
         assertChannelNear(label + ".G", (actual >>> 8) & 0xFF, (expected >>> 8) & 0xFF, tol);
         assertChannelNear(label + ".B", actual & 0xFF, expected & 0xFF, tol);
+    }
+
+    private static void checkStrokedSubpaths() {
+        BufferedImage image = new BufferedImage(40, 40, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_OFF);
+        g.setComposite(AlphaComposite.Src);
+        g.setColor(Color.MAGENTA);
+        g.translate(2, 3);
+        g.clipRect(0, 0, 30, 28);
+        GeneralPath path = new GeneralPath();
+        path.moveTo(-4, 2);
+        path.lineTo(10, 2);
+        path.lineTo(10, 8);
+        path.lineTo(0, 8);
+        path.closePath();
+        path.moveTo(2, 18);
+        path.quadTo(8, 6, 14, 18);
+        path.curveTo(18, 26, 24, 26, 28, 18);
+        path.lineTo(35, 18);
+        g.draw(path);
+        g.dispose();
+        int ink = Color.MAGENTA.getRGB();
+        assertArgbNear("stroke-clip-inside", image.getRGB(2, 5), ink, 0);
+        assertArgbNear("stroke-clip-outside", image.getRGB(1, 5), 0, 0);
+        assertArgbNear("stroke-closed-edge", image.getRGB(12, 8), ink, 0);
+        assertArgbNear("stroke-unfilled-interior", image.getRGB(7, 8), 0, 0);
+        assertArgbNear("stroke-open-end", image.getRGB(31, 21), ink, 0);
+        assertArgbNear("stroke-clipped-end", image.getRGB(32, 21), 0, 0);
+        // The extrema are at t=1/2. Adjacent rasterizers can choose either side of a pixel boundary.
+        for (int[] apex : new int[][] {{10, 15}, {23, 27}}) {
+            boolean drawn = false;
+            for (int dy = -1; dy <= 1; dy++) {
+                drawn |= image.getRGB(apex[0], apex[1] + dy) == ink;
+            }
+            if (!drawn) throw new AssertionError("missing curve at " + apex[0] + "," + apex[1]);
+        }
+        assertArgbNear("stroke-subpaths-disjoint", image.getRGB(8, 13), 0, 0);
     }
 
     public static void main(String[] args) {
@@ -138,6 +177,7 @@ public class Test {
         }
 
         g.dispose();
+        checkStrokedSubpaths();
         System.out.println("JAVA2D_SOFTWARE_RENDERING_OK");
     }
 }

@@ -580,11 +580,12 @@ pub(crate) fn bresenham_line(
         }
         plot(x, y);
         let e2 = err * 2;
-        if e2 > -ady {
+        // Java2D advances the minor axis when the midpoint falls exactly on a tie.
+        if e2 >= -ady {
             err -= ady;
             x += sx;
         }
-        if e2 < adx {
+        if e2 <= adx {
             err += adx;
             y += sy;
         }
@@ -860,4 +861,97 @@ fn premul_f64_to_argb(pre: [f64; 4]) -> u32 {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let ib = b.mul_add(255.0, 0.5) as u32;
     (ia << 24) | (ir << 16) | (ig << 8) | ib
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_paths_apply_winding_clip_and_skip() {
+        let segments = [0, 1, 1, 1, 4, 0, 1, 1, 1, 4];
+        let coords = [
+            0., 0., 6., 0., 6., 6., 0., 6., 2., 2., 4., 2., 4., 4., 2., 4.,
+        ];
+        for rule in [WIND_EVEN_ODD, WIND_NON_ZERO] {
+            let mut state = ShapeSpanIteratorState {
+                rule,
+                ..Default::default()
+            };
+            state.intersect_clip_box(10, 0, 16, 6);
+            state.intersect_clip_box(11, 1, 15, 5);
+            feed_path2d_float(&mut state, &segments, segments.len(), &coords, 10., 0.);
+            assert_eq!(state.bounds, [11, 1, 15, 5]);
+            state.skip_down_to(2);
+            assert_eq!(
+                state.next_span(),
+                Some(if rule == WIND_EVEN_ODD {
+                    [11, 2, 12, 3]
+                } else {
+                    [11, 2, 15, 5]
+                })
+            );
+            if rule == WIND_EVEN_ODD {
+                assert_eq!(state.next_span(), Some([14, 2, 15, 3]));
+            }
+            state.skip_down_to(5);
+            assert_eq!(state.next_span(), None);
+        }
+    }
+
+    #[test]
+    fn curved_segment_streams_translate_and_close() {
+        let coords = [0., 4., 0., 0., 4., 0., 8., 0., 8., 4., 4., 4.];
+        let mut state = ShapeSpanIteratorState::default();
+        feed_path2d_float(&mut state, &[0, 2, 3, 4], 4, &coords, 2., 3.);
+        let bounds = state.bounds;
+        assert!(bounds[0] >= 2 && bounds[1] == 3 && bounds[2] <= 10 && bounds[3] == 7);
+        assert!(
+            state
+                .spans
+                .iter()
+                .any(|s| s[0] <= 5 && s[2] > 5 && s[1] == 5)
+        );
+        state.set_clip_box(3, 4, 3, 6);
+        assert!(state.next_span().is_none());
+    }
+
+    #[test]
+    fn reversed_and_sheared_parallelograms_preserve_pixel_coverage() {
+        assert_eq!(
+            parallelogram_bounds(2.25, 1.5, -2., 0., 0., 1.),
+            [0, 1, 3, 3]
+        );
+        assert_eq!(
+            parallelogram_aa_coverage(0, 1, 2.25, 1.5, -2., 0., 0., 1.),
+            96
+        );
+        assert_eq!(
+            parallelogram_aa_coverage(0, 1, 2.25, 1.5, 0., 1., -2., 0.),
+            96
+        );
+        let coverage = parallelogram_aa_coverage(1, 0, 0., 0., 1., 0., 1., 1.);
+        assert!(coverage > 0 && coverage < 255);
+        assert_eq!(
+            coverage,
+            parallelogram_aa_coverage(1, 0, 2., 1., -1., 0., -1., -1.)
+        );
+        assert!(!point_in_parallelogram(0., 0., 0., 0., 1., 1., 2., 2.));
+    }
+
+    #[test]
+    fn filters_interpolate_premultiplied_colors_and_clamp_edges() {
+        let image = ArgbBuffer {
+            width: 2,
+            height: 1,
+            pixels: vec![0x00ff_0000, 0xff00_00ff],
+        };
+        for filter in [INTERP_BILINEAR, INTERP_BICUBIC] {
+            assert_eq!(image.sample(1., 0.5, filter), 0x8000_00ff);
+            assert_eq!(image.sample(-3., 0.5, filter), 0);
+            assert_eq!(image.sample(4., 0.5, filter), 0xff00_00ff);
+        }
+        assert_eq!(image.sample(1., 0.5, INTERP_NEAREST), 0xff00_00ff);
+        assert_eq!(image.get(2, 0), 0);
+    }
 }

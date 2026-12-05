@@ -254,11 +254,6 @@ fn cli_reports_syserr_on_stdout_write_failure() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_openjdk25_bin() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_bin(&["jdeps", "javac", "jar"])
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::expect_used,
     reason = "integration test helper fails immediately if a subprocess binary cannot spawn"
@@ -282,7 +277,11 @@ fn run_bin(binary: &Path, args: &[&str]) -> (i32, String, String) {
     reason = "builds Java 25 test fixtures and verifies full differential parity across 29 modes"
 )]
 fn differential_parity_against_openjdk25_jdeps() {
-    let Some(jdk_bin) = find_openjdk25_bin() else {
+    let Some(jdk_bin) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["jdeps", "javac", "jar"],
+        &["lib/modules"],
+    )
+    .map(|home| home.join("bin")) else {
         return;
     };
     let jdk_jdeps = ristretto_test_util::jdk::tool_in_bin(&jdk_bin, "jdeps");
@@ -734,5 +733,88 @@ fn differential_parity_against_openjdk25_jdeps() {
                 .replace("\r\n", "\n"),
             "module-info.java mismatch for {flag}"
         );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn module_path_finds_dependencies_in_jars_and_exploded_modules() {
+    use ristretto_test_util::jdk::{find_openjdk_25_home, tool_path};
+    let Some(jdk) = find_openjdk_25_home(&["jdeps", "javac", "jar"], &["lib/modules"]) else {
+        return;
+    };
+    let workspace = create_tempdir().unwrap();
+    let src = workspace.path().join("src");
+    for (file, content) in [
+        (
+            "demo.api/module-info.java",
+            "module demo.api { exports demo.api; }",
+        ),
+        (
+            "demo.api/demo/api/Service.java",
+            "package demo.api; public interface Service { String greet(); }",
+        ),
+        (
+            "demo.app/module-info.java",
+            "module demo.app { requires demo.api; uses demo.api.Service; }",
+        ),
+        (
+            "demo.app/demo/app/Client.java",
+            "package demo.app; public class Client { public demo.api.Service service; }",
+        ),
+    ] {
+        let path = src.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let classes = workspace.path().join("classes");
+    let (code, _, err) = run_bin(
+        &tool_path(&jdk, "javac"),
+        &[
+            "--module-source-path",
+            src.to_str().unwrap(),
+            "-d",
+            classes.to_str().unwrap(),
+            "-m",
+            "demo.api,demo.app",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let modules = workspace.path().join("modules");
+    fs::create_dir_all(&modules).unwrap();
+    let app = modules.join("demo.app");
+    fs::rename(classes.join("demo.app"), &app).unwrap();
+    let archive = modules.join("api.jar");
+    let (code, _, err) = run_bin(
+        &tool_path(&jdk, "jar"),
+        &[
+            "--create",
+            "--file",
+            archive.to_str().unwrap(),
+            "-C",
+            classes.join("demo.api").to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let explicit = std::env::join_paths([&app, &archive]).unwrap();
+    for path in [modules.to_str().unwrap(), explicit.to_str().unwrap()] {
+        for mode in ["-s", "--list-deps", "--print-module-deps"] {
+            let args = [
+                "--system",
+                jdk.to_str().unwrap(),
+                "--module-path",
+                path,
+                mode,
+                "-m",
+                "demo.app",
+            ];
+            let (jdk_status, expected, jdk_error) = run_bin(&tool_path(&jdk, "jdeps"), &args);
+            assert_eq!(jdk_status, 0, "{jdk_error}");
+            assert!(expected.contains("demo.api"), "{expected}");
+            let (status, out, err) = run_cli(&args);
+            assert_eq!(status, EXIT_OK, "{err}");
+            assert_eq!(out, expected, "{mode} {path}");
+        }
     }
 }

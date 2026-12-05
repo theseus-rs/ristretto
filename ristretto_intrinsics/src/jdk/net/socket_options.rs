@@ -6,13 +6,13 @@ use ristretto_types::JavaError::UnsupportedOperationException;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::{Error, VM};
 use ristretto_types::{Result, Thread};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(not(target_family = "wasm"))]
 use std::io;
 use std::sync::Arc;
 
-#[cfg(all(unix, not(target_family = "wasm")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 
 #[cfg(target_os = "windows")]

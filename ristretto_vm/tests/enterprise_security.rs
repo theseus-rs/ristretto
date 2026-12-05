@@ -795,3 +795,213 @@ async fn test_live_os_security_providers_java25() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the disposable keychain from tests/fixtures/security/with-keychain.sh"]
+async fn test_keychain_identity() -> Result<()> {
+    let work = TempDir::new()?;
+    let class = "KeychainIdentity";
+    let cert = std::env::var("RISTRETTO_TEST_KEYCHAIN_CERT")
+        .map_err(|error| InternalError(error.to_string()))?;
+    compile_java_program(
+        JAVA_25_VERSION,
+        work.path(),
+        class,
+        include_str!("fixtures/security/KeychainIdentity.java"),
+        &[],
+    )
+    .await?;
+    compare_provider_with_openjdk(
+        work.path(),
+        class,
+        &[("fixture.cert", cert)],
+        &[],
+        "KEYCHAIN_IDENTITY_OK",
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated realm created by tests/fixtures/security/with-kerberos-realm.sh"]
+async fn test_authenticated_kerberos_exchange() -> Result<()> {
+    let work_dir = TempDir::new()?;
+    let class = "KerberosExchange";
+    compile_java_program(
+        JAVA_25_VERSION,
+        work_dir.path(),
+        class,
+        include_str!("fixtures/security/KerberosExchange.java"),
+        &[],
+    )
+    .await?;
+    let mut properties = vec![
+        ("sun.security.jgss.native", "true".to_string()),
+        (
+            "javax.security.auth.useSubjectCredsOnly",
+            "false".to_string(),
+        ),
+    ];
+    if let Ok(library) = std::env::var("RISTRETTO_TEST_GSS_LIBRARY") {
+        properties.push(("sun.security.jgss.lib", library));
+    }
+    compare_provider_with_openjdk(
+        work_dir.path(),
+        class,
+        &properties,
+        &[],
+        "Kerberos exchange passed",
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_virtual_pcsc_reader_and_card() -> Result<()> {
+    let work = TempDir::new()?;
+    let library = work.path().join(shared_lib_name("mock_pcsc"));
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/security/mock_pcsc.rs");
+    compile_cdylib(&fixture, &library).map_err(InternalError)?;
+    let class = "VirtualSmartCard";
+    compile_java_program(
+        JAVA_25_VERSION,
+        work.path(),
+        class,
+        include_str!("fixtures/security/VirtualSmartCard.java"),
+        &[],
+    )
+    .await?;
+    compare_provider_with_openjdk(
+        work.path(),
+        class,
+        &[(
+            "sun.security.smartcardio.library",
+            library.to_string_lossy().into_owned(),
+        )],
+        &[],
+        "virtual smart card passed",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_pkcs11_native_key_round_trips() -> Result<()> {
+    let work = TempDir::new()?;
+    let library = isolated_lib_copy(&compiled_mocks()?.pkcs11_lib, work.path(), "token_keys")?;
+    let class = "TokenKeys";
+    compile_java_program(
+        JAVA_25_VERSION,
+        work.path(),
+        class,
+        include_str!("fixtures/security/TokenKeys.java"),
+        &[
+            "--add-modules",
+            "jdk.crypto.cryptoki",
+            "--add-exports",
+            "jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED",
+        ],
+    )
+    .await?;
+    compare_provider_with_openjdk(
+        work.path(),
+        class,
+        &[("test.token", library.to_string_lossy().into_owned())],
+        &[(
+            "jdk.crypto.cryptoki",
+            "sun.security.pkcs11.wrapper",
+            "ALL-UNNAMED",
+        )],
+        "token key round trips passed",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an initialized SoftHSM token from tests/fixtures/security/with-softhsm.sh"]
+async fn test_external_pkcs11_token() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let library = std::env::var("RISTRETTO_TEST_PKCS11_LIBRARY")
+        .map_err(|error| InternalError(error.to_string()))?;
+    let config = work.path().join("token.cfg");
+    std::fs::write(
+        &config,
+        format!(
+            "name = RistrettoTest\nlibrary = {library}\nslotListIndex = 0\nattributes = compatibility\n"
+        ),
+    )?;
+    let class = "TokenOperations";
+    compile_java_program(
+        JAVA_25_VERSION,
+        work.path(),
+        class,
+        include_str!("fixtures/security/TokenOperations.java"),
+        &[
+            "--add-modules",
+            "jdk.crypto.cryptoki",
+            "--add-exports",
+            "jdk.crypto.cryptoki/sun.security.pkcs11.wrapper=ALL-UNNAMED",
+        ],
+    )
+    .await?;
+    compare_provider_with_openjdk(
+        work.path(),
+        class,
+        &[
+            ("test.token.config", config.to_string_lossy().into_owned()),
+            ("test.token", library),
+        ],
+        &[(
+            "jdk.crypto.cryptoki",
+            "sun.security.pkcs11.wrapper",
+            "ALL-UNNAMED",
+        )],
+        "external token operations passed",
+    )
+    .await
+}
+
+async fn compare_provider_with_openjdk(
+    work_dir: &Path,
+    class: &str,
+    properties: &[(&str, String)],
+    exports: &[(&str, &str, &str)],
+    expected: &str,
+) -> Result<()> {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let mut java = Command::new(
+        jdk.join("bin")
+            .join(format!("java{}", std::env::consts::EXE_SUFFIX)),
+    );
+    for (key, value) in properties {
+        java.arg(format!("-D{key}={value}"));
+    }
+    for (module, package, target) in exports {
+        java.arg("--add-exports")
+            .arg(format!("{module}/{package}={target}"));
+    }
+    let reference = java.arg("-cp").arg(work_dir).arg(class).output()?;
+    if !reference.status.success() {
+        return Err(InternalError(format!(
+            "OpenJDK {class} failed: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        )));
+    }
+    let reference = String::from_utf8_lossy(&reference.stdout);
+    let (actual, _) = run_java_program(
+        JAVA_25_VERSION,
+        work_dir,
+        class,
+        &[],
+        properties,
+        &[],
+        exports,
+    )
+    .await?;
+    if reference.trim() != expected || actual.trim() != reference.trim() {
+        return Err(InternalError(format!(
+            "{class} output differed: expected {expected:?}, OpenJDK {reference:?}, Ristretto {actual:?}"
+        )));
+    }
+    Ok(())
+}

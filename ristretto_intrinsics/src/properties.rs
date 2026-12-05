@@ -112,6 +112,16 @@ pub(crate) fn merged_system_properties<V: VM>(vm: &V) -> Result<AHashMap<String,
     Ok(merged)
 }
 
+/// `OpenJDK` uses platform-specific spellings for the x86 architectures in `os.arch`.
+fn java_os_arch<'a>(arch: &'a str, os: &str) -> &'a str {
+    match (arch, os) {
+        ("x86", "linux") => "i386",
+        ("x86_64", "macos") => "x86_64",
+        ("x86_64", _) => "amd64",
+        _ => arch,
+    }
+}
+
 /// Creates a map of all standard Java system properties.
 ///
 /// This function initializes a collection of system properties that should be available in a Java
@@ -320,7 +330,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
 
     properties.insert("native.encoding", native_encoding());
 
-    properties.insert("os.arch", ARCH.into());
+    properties.insert("os.arch", java_os_arch(ARCH, OS).into());
     let os = match OS {
         "linux" => "Linux",
         "macos" => "Mac OS X",
@@ -468,6 +478,20 @@ fn code_page_to_charset(code_page: u32) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_os_arch_uses_openjdk_platform_names() {
+        for (arch, os, expected) in [
+            ("x86", "linux", "i386"),
+            ("x86", "windows", "x86"),
+            ("x86_64", "linux", "amd64"),
+            ("x86_64", "windows", "amd64"),
+            ("x86_64", "macos", "x86_64"),
+            ("aarch64", "macos", "aarch64"),
+        ] {
+            assert_eq!(java_os_arch(arch, os), expected);
+        }
+    }
 
     #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     #[tokio::test]

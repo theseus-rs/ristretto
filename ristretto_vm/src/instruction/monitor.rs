@@ -14,10 +14,7 @@ pub(crate) async fn monitorenter(
 ) -> Result<ExecutionResult> {
     let object = stack.pop_object()?;
     let Some(reference) = object else {
-        return Err(crate::JavaError::NullPointerException(Some(
-            "monitorenter called on null".into(),
-        ))
-        .into());
+        return Err(crate::JavaError::NullPointerException(None).into());
     };
 
     if let Err(error) = frame.thread()?.enter_monitor(&reference).await {
@@ -42,10 +39,7 @@ pub(crate) async fn monitorexit(
 ) -> Result<ExecutionResult> {
     let object = stack.pop_object()?;
     let Some(reference) = object else {
-        return Err(crate::JavaError::NullPointerException(Some(
-            "monitorexit called on null".into(),
-        ))
-        .into());
+        return Err(crate::JavaError::NullPointerException(None).into());
     };
 
     frame.thread()?.exit_monitor(&reference)?;

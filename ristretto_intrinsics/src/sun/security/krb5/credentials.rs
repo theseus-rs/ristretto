@@ -277,6 +277,7 @@ mod macos_krb5 {
             let server_ptr = creds.server;
             let client_ptr = creds.client;
             let keyblock = creds.keyblock;
+            let key_type = keyblock.enctype;
             let times = creds.times;
             let ticket_flags = creds.ticket_flags;
             let ticket = creds.ticket;
@@ -286,7 +287,7 @@ mod macos_krb5 {
             if !server_ptr.is_null()
                 && !client_ptr.is_null()
                 && i64::from(times.endtime) > now_secs
-                && e_types.contains(&keyblock.enctype)
+                && e_types.contains(&key_type)
                 && !keyblock.contents.is_null()
                 && keyblock.length > 0
                 && !ticket.data.is_null()
@@ -353,7 +354,7 @@ mod macos_krb5 {
                                 } else {
                                     server_type
                                 },
-                                key_type: keyblock.enctype,
+                                key_type,
                                 key_value,
                                 ticket_flags: ticket_flags.cast_unsigned(),
                                 auth_time_ms: secs_to_ms(times.authtime),
@@ -851,6 +852,93 @@ mod tests {
         assert_eq!(filetime_to_unix_ms(-1), None);
         // 1970-01-01T00:00:00Z in Windows FILETIME (100ns ticks since 1601-01-01)
         assert_eq!(filetime_to_unix_ms(116_444_736_000_000_000), Some(0));
+    }
+
+    #[tokio::test]
+    async fn native_credentials_preserve_ticket_key_times_and_addresses() -> Result<()> {
+        let (vm, _) = crate::test::java25_thread().await?;
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("initialized primordial thread")
+            .thread
+            .clone();
+        let server = "krbtgt/EXAMPLE.TEST@EXAMPLE.TEST";
+        let principal = thread
+            .object(
+                "sun/security/krb5/PrincipalName",
+                "Ljava/lang/String;I",
+                &[server.to_object(&thread).await?, Value::Int(2)],
+            )
+            .await?;
+        let cipher = Value::new_object(vm.garbage_collector(), Reference::from(vec![-1i8, 0, 1]));
+        let encrypted = thread
+            .object(
+                "sun/security/krb5/EncryptedData",
+                "ILjava/lang/Integer;[B",
+                &[Value::Int(18), Value::Object(None), cipher],
+            )
+            .await?;
+        let ticket_class = "sun/security/krb5/internal/Ticket";
+        let ticket = thread
+            .object(
+                ticket_class,
+                "Lsun/security/krb5/PrincipalName;Lsun/security/krb5/EncryptedData;",
+                &[principal, encrypted],
+            )
+            .await?;
+        let encoded = thread
+            .try_invoke(ticket_class, "asn1Encode()[B", &[ticket])
+            .await?;
+        let ticket_der: Vec<u8> = encoded
+            .as_byte_vec_ref()?
+            .iter()
+            .map(|b| b.cast_unsigned())
+            .collect();
+        let class = "sun/security/krb5/Credentials";
+        for addresses in [vec![], vec![(2, vec![127, 0, 0, 1])]] {
+            let has_address = !addresses.is_empty();
+            let value = build_java_credentials(
+                &thread,
+                AcquiredCreds {
+                    ticket_der: ticket_der.clone(),
+                    client_name: "user@EXAMPLE.TEST".to_owned(),
+                    client_name_type: 1,
+                    server_name: server.to_owned(),
+                    server_name_type: 2,
+                    key_type: 18,
+                    key_value: vec![0xa4; 32],
+                    ticket_flags: 0x4000_0000,
+                    auth_time_ms: Some(12_000),
+                    start_time_ms: None,
+                    end_time_ms: Some(60_000),
+                    renew_till_ms: None,
+                    addresses,
+                },
+            )
+            .await?;
+            let roundtrip = thread
+                .try_invoke(class, "getEncoded()[B", std::slice::from_ref(&value))
+                .await?;
+            assert_eq!(&*roundtrip.as_byte_vec_ref()?, &*encoded.as_byte_vec_ref()?);
+            let fields = value.as_object_ref()?;
+            assert_eq!(fields.value("cAddr")?.is_null(), !has_address);
+            assert!(fields.value("renewTill")?.is_null());
+            let key = fields.value("key")?;
+            assert_eq!(key.as_object_ref()?.value("keyType")?.as_i32()?, 18);
+            let key_bytes = key.as_object_ref()?.value("keyValue")?;
+            assert_eq!(&*key_bytes.as_byte_vec_ref()?, &[-92; 32]);
+            let end_time = thread
+                .try_invoke(
+                    "sun/security/krb5/internal/KerberosTime",
+                    "getTime()J",
+                    &[fields.value("endTime")?],
+                )
+                .await?;
+            assert_eq!(end_time.as_i64()?, 60_000);
+        }
+        Ok(())
     }
 
     #[tokio::test]

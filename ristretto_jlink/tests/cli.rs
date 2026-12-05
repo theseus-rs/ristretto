@@ -17,9 +17,11 @@ use ristretto_classfile::{
 use ristretto_jimage::{Endian, Image};
 use ristretto_jlink::cli::{EXIT_CMDERR, EXIT_ERROR, EXIT_OK, run};
 use ristretto_jmod::{CreateOptions, create_jmod};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_test_util::jdk::tool_path;
 use std::fs;
 #[cfg(not(target_family = "wasm"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
@@ -314,14 +316,6 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_home(
-        &["java", "javac", "jar", "jimage"],
-        &["jmods/java.base.jmod"],
-    )
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn jlink_bin() -> &'static str {
     env!("CARGO_BIN_EXE_jlink")
 }
@@ -345,7 +339,10 @@ fn cli_binary_help_and_version() -> std::io::Result<()> {
 #[expect(clippy::too_many_lines)]
 async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(jdk25) = find_local_jdk25() else {
+    let Some(jdk25) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["java", "javac", "jar", "jimage"],
+        &["jmods/java.base.jmod"],
+    ) else {
         return Ok(());
     };
     let tmp = create_tempdir()?;
@@ -372,7 +369,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
 
     let classes_out = tmp.path().join("compiled/demo.hello");
     fs::create_dir_all(&classes_out)?;
-    let javac_status = Command::new(ristretto_test_util::jdk::tool_path(&jdk25, "javac"))
+    let javac_status = Command::new(tool_path(&jdk25, "javac"))
         .arg("-d")
         .arg(&classes_out)
         .arg(src_dir.join("module-info.java"))
@@ -383,7 +380,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
     let mod_jar_dir = tmp.path().join("mlib");
     fs::create_dir_all(&mod_jar_dir)?;
     let demo_jar = mod_jar_dir.join("demo.hello.jar");
-    let jar_status = Command::new(ristretto_test_util::jdk::tool_path(&jdk25, "jar"))
+    let jar_status = Command::new(tool_path(&jdk25, "jar"))
         .arg("--create")
         .arg("--file")
         .arg(&demo_jar)
@@ -470,7 +467,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
         }
     }
 
-    let jimage_bin = ristretto_test_util::jdk::tool_path(&jdk25, "jimage");
+    let jimage_bin = tool_path(&jdk25, "jimage");
     for subcmd in ["info", "list", "verify"] {
         let res = Command::new(&jimage_bin)
             .arg(subcmd)
@@ -484,7 +481,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
     }
 
     // 4. Boot the generated <tmp>/bin/java directly with OpenJDK 25 HotSpot!
-    let java_bin = ristretto_test_util::jdk::tool_path(&custom_img, "java");
+    let java_bin = tool_path(&custom_img, "java");
     let ver_out = Command::new(&java_bin).arg("-version").output()?;
     assert!(
         ver_out.status.success(),
@@ -605,13 +602,16 @@ fn verify_extra_plugins_on_jdk25(
         String::from_utf8_lossy(&res.stderr)
     );
 
-    assert!(!ristretto_test_util::jdk::tool_path(&out_extra, "java").exists());
-    let custom_launcher = out_extra.join("bin").join(if cfg!(windows) {
-        "custom.bat"
-    } else {
-        "custom"
-    });
-    assert!(custom_launcher.is_file());
+    assert!(!tool_path(&out_extra, "java").exists());
+    assert!(
+        out_extra
+            .join(if cfg!(windows) {
+                "bin/custom.bat"
+            } else {
+                "bin/custom"
+            })
+            .is_file()
+    );
     assert!(!out_extra.join("lib/classlist").exists());
     assert!(!out_extra.join("include").exists());
     assert!(!out_extra.join("man").exists());

@@ -140,11 +140,16 @@ pub async fn dup_0<T: Thread + 'static>(
     let dst_fd_value = parameters.pop()?;
     let src_fd_value = parameters.pop()?;
     let vm = thread.vm()?;
-    let src_fd = file_descriptor_from_java_object(&vm, &src_fd_value)?;
+    let src_fd = crate::java::io::socketfiledescriptor::get_fd(&src_fd_value)?;
+    let dst_fd = crate::java::io::socketfiledescriptor::get_fd(&dst_fd_value)?;
+    if super::datagramdispatcher::duplicate_socket(vm.as_ref(), src_fd, dst_fd).await? {
+        return Ok(None);
+    }
 
-    let new_fd = managed_files::try_clone(vm.file_handles(), vm.resource_manager(), src_fd)
-        .await
-        .map_err(|e| JavaError::IoException(format!("dup0: {e}")))?;
+    let new_fd =
+        managed_files::try_clone(vm.file_handles(), vm.resource_manager(), i64::from(src_fd))
+            .await
+            .map_err(|e| JavaError::IoException(format!("dup0: {e}")))?;
 
     let new_fd_int = i32::try_from(new_fd)
         .map_err(|_| InternalError("dup0: new fd out of i32 range".to_string()))?;
@@ -313,7 +318,10 @@ pub async fn pre_close_0<T: Thread + 'static>(
             && let Some(guard) = vm.socket_handles().get(&socket_fd).await
         {
             let socket = crate::net_helpers::socket_from_type(&guard.socket_type);
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            // Darwin returns ENOTCONN for SHUT_RDWR after the peer sends FIN,
+            // before shutting down our writer. Close each direction independently.
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+            let _ = socket.shutdown(std::net::Shutdown::Read);
         }
     }
     Ok(None)
@@ -1272,6 +1280,63 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_dup_0_replaces_datagram_socket_before_donor_closes() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::{get_fd, set_fd};
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use std::io::Read;
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let source = thread.object("java/io/FileDescriptor", "", &[]).await?;
+        let target = thread.object("java/io/FileDescriptor", "", &[]).await?;
+        let source_fd = vm.next_nio_fd();
+        let target_fd = vm.next_nio_fd();
+        set_fd(&source, source_fd)?;
+        set_fd(&target, target_fd)?;
+
+        let donor = UdpSocket::bind("127.0.0.1:0")?;
+        let address = donor.local_addr()?;
+        donor.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut donor_handle = SocketHandle::new(SocketType::Raw(donor.into()));
+        donor_handle.timeout = Some(Duration::from_secs(2));
+        vm.socket_handles().insert(source_fd, donor_handle).await?;
+        let original = UdpSocket::bind("127.0.0.1:0")?;
+        let original_address = original.local_addr()?;
+        let original_handle = SocketHandle::new(SocketType::Raw(original.into()));
+        let original_lifecycle = original_handle.lifecycle.clone();
+        vm.socket_handles()
+            .insert(target_fd, original_handle)
+            .await?;
+
+        let parameters = Parameters::new(vec![source.clone(), target.clone()]);
+        dup_0(thread.clone(), parameters).await?;
+        assert_eq!(get_fd(&target)?, target_fd);
+        assert_eq!(get_fd(&source)?, source_fd);
+        assert!(original_lifecycle.is_closed());
+        let sender = UdpSocket::bind(original_address)?;
+        let donor_handle = vm.socket_handles().get(&source_fd).await.expect("donor");
+        assert!(!donor_handle.lifecycle.is_closed());
+        drop(donor_handle);
+        close_0(thread, Parameters::new(vec![source])).await?;
+        assert!(vm.socket_handles().get(&source_fd).await.is_none());
+        sender.send_to(b"packet", address)?;
+        let replacement = vm
+            .socket_handles()
+            .get(&target_fd)
+            .await
+            .expect("replacement");
+        assert_eq!(replacement.timeout, Some(Duration::from_secs(2)));
+        assert!(!replacement.lifecycle.is_closed());
+        let mut bytes = [0; 6];
+        let mut socket = replacement.socket_type.as_raw().expect("datagram socket");
+        assert_eq!(socket.read(&mut bytes)?, bytes.len());
+        assert_eq!(&bytes, b"packet");
+        Ok(())
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn test_force_0() {
@@ -1311,6 +1376,47 @@ mod tests {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
         let result = pre_close_0(thread, Parameters::default()).await;
         assert!(result.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_close_sends_eof_after_the_peer_half_closes() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (mut peer, (mut server, _)) = tokio::try_join!(
+            tokio::net::TcpStream::connect(listener.local_addr()?),
+            listener.accept()
+        )?;
+        peer.shutdown().await?;
+        let mut byte = [0];
+        assert_eq!(server.read(&mut byte).await?, 0);
+        server.write_all(b"reply").await?;
+        let fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                fd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(server))),
+            )
+            .await?;
+        let descriptor = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&descriptor, fd)?;
+        pre_close_0(thread, Parameters::new(vec![descriptor])).await?;
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_to_end(&mut reply),
+        )
+        .await
+        .map_err(std::io::Error::other)??;
+        assert_eq!(reply, b"reply");
+        assert!(vm.socket_handles().remove(&fd).await.is_some());
+        Ok(())
     }
 
     #[tokio::test]

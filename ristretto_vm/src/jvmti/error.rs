@@ -76,6 +76,10 @@ pub enum JvmtiError {
     UnsupportedRedefinitionClassModifiersChanged = 70,
     /// Redefinition changed method modifiers (`JVMTI_ERROR_UNSUPPORTED_REDEFINITION_METHOD_MODIFIERS_CHANGED`).
     UnsupportedRedefinitionMethodModifiersChanged = 71,
+    /// Redefinition changed a class attribute (`JVMTI_ERROR_UNSUPPORTED_REDEFINITION_CLASS_ATTRIBUTE_CHANGED`).
+    UnsupportedRedefinitionClassAttributeChanged = 72,
+    /// The requested operation is unsupported (`JVMTI_ERROR_UNSUPPORTED_OPERATION`).
+    UnsupportedOperation = 73,
     /// Class cannot be modified (`JVMTI_ERROR_UNMODIFIABLE_CLASS`).
     UnmodifiableClass = 79,
     /// Module cannot be modified (`JVMTI_ERROR_UNMODIFIABLE_MODULE`).
@@ -94,6 +98,8 @@ pub enum JvmtiError {
     IllegalArgument = 103,
     /// Information is unavailable for a native method (`JVMTI_ERROR_NATIVE_METHOD`).
     NativeMethod = 104,
+    /// The class loader does not support the requested operation (`JVMTI_ERROR_CLASS_LOADER_UNSUPPORTED`).
+    ClassLoaderUnsupported = 106,
     /// Out of memory (`JVMTI_ERROR_OUT_OF_MEMORY`).
     OutOfMemory = 110,
     /// Access denied (`JVMTI_ERROR_ACCESS_DENIED`).
@@ -166,6 +172,10 @@ impl JvmtiError {
             Self::UnsupportedRedefinitionMethodModifiersChanged => {
                 "JVMTI_ERROR_UNSUPPORTED_REDEFINITION_METHOD_MODIFIERS_CHANGED"
             }
+            Self::UnsupportedRedefinitionClassAttributeChanged => {
+                "JVMTI_ERROR_UNSUPPORTED_REDEFINITION_CLASS_ATTRIBUTE_CHANGED"
+            }
+            Self::UnsupportedOperation => "JVMTI_ERROR_UNSUPPORTED_OPERATION",
             Self::UnmodifiableClass => "JVMTI_ERROR_UNMODIFIABLE_CLASS",
             Self::UnmodifiableModule => "JVMTI_ERROR_UNMODIFIABLE_MODULE",
             Self::NotAvailable => "JVMTI_ERROR_NOT_AVAILABLE",
@@ -175,6 +185,7 @@ impl JvmtiError {
             Self::InvalidEventType => "JVMTI_ERROR_INVALID_EVENT_TYPE",
             Self::IllegalArgument => "JVMTI_ERROR_ILLEGAL_ARGUMENT",
             Self::NativeMethod => "JVMTI_ERROR_NATIVE_METHOD",
+            Self::ClassLoaderUnsupported => "JVMTI_ERROR_CLASS_LOADER_UNSUPPORTED",
             Self::OutOfMemory => "JVMTI_ERROR_OUT_OF_MEMORY",
             Self::AccessDenied => "JVMTI_ERROR_ACCESS_DENIED",
             Self::WrongPhase => "JVMTI_ERROR_WRONG_PHASE",
@@ -223,6 +234,8 @@ impl JvmtiError {
             69 => Some(Self::NamesDontMatch),
             70 => Some(Self::UnsupportedRedefinitionClassModifiersChanged),
             71 => Some(Self::UnsupportedRedefinitionMethodModifiersChanged),
+            72 => Some(Self::UnsupportedRedefinitionClassAttributeChanged),
+            73 => Some(Self::UnsupportedOperation),
             79 => Some(Self::UnmodifiableClass),
             80 => Some(Self::UnmodifiableModule),
             98 => Some(Self::NotAvailable),
@@ -232,6 +245,7 @@ impl JvmtiError {
             102 => Some(Self::InvalidEventType),
             103 => Some(Self::IllegalArgument),
             104 => Some(Self::NativeMethod),
+            106 => Some(Self::ClassLoaderUnsupported),
             110 => Some(Self::OutOfMemory),
             111 => Some(Self::AccessDenied),
             112 => Some(Self::WrongPhase),

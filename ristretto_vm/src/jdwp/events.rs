@@ -987,6 +987,91 @@ pub(crate) fn write_tagged_return_value(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn counted_prepare_request_applies_class_and_source_filters() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let manager = EventManager::new();
+        let ids = IdRegistry::new();
+        let jvmti = JvmtiManager::new();
+        let number = thread.class("java/lang/Number").await?;
+        let requested = manager
+            .insert_request(
+                event_kind::CLASS_PREPARE,
+                suspend_policy::ALL,
+                vec![
+                    EventModifier::ClassOnly(ids.reference_type_id(&number)),
+                    EventModifier::ClassMatch("java.lang.*".into()),
+                    EventModifier::ClassExclude("*.Long".into()),
+                    EventModifier::SourceNameMatch("Integer.java".into()),
+                    EventModifier::Count(2),
+                ],
+                None,
+                None,
+                None,
+            )
+            .expect("register counted class prepare request");
+        let every_prepare = manager
+            .insert_request(
+                event_kind::CLASS_PREPARE,
+                suspend_policy::EVENT_THREAD,
+                vec![],
+                None,
+                None,
+                None,
+            )
+            .expect("register unrestricted class prepare request");
+        let integer = thread.class("java/lang/Integer").await?;
+        for (class, should_stop_all) in [
+            (thread.class("java/lang/String").await?, false),
+            (integer.clone(), false),
+            (thread.class("java/lang/Long").await?, false),
+            (thread.class("java/lang/Double").await?, false),
+            (integer.clone(), true),
+            (integer, false),
+        ] {
+            let event = JvmtiEventData::ClassPrepare {
+                thread_id: thread.id(),
+                class,
+            };
+            let (policy, mut matched) = manager.match_event(&event, &ids, &jvmti);
+            matched.sort_unstable();
+            if should_stop_all {
+                assert_eq!(policy, suspend_policy::ALL);
+                assert_eq!(
+                    matched,
+                    [
+                        (requested, event_kind::CLASS_PREPARE),
+                        (every_prepare, event_kind::CLASS_PREPARE)
+                    ]
+                );
+            } else {
+                assert_eq!(policy, suspend_policy::EVENT_THREAD);
+                assert_eq!(matched, [(every_prepare, event_kind::CLASS_PREPARE)]);
+            }
+        }
+        assert!(!manager.clear_request(requested, &jvmti));
+        assert!(manager.clear_request(every_prepare, &jvmti));
+        Ok(())
+    }
+
+    #[test]
+    fn held_packets_preserve_order_and_dispose_drops_pending_events() {
+        let manager = EventManager::new();
+        let start = manager.build_vm_start_packet(suspend_policy::ALL, 17);
+        let death = manager.build_vm_death_packet(suspend_policy::NONE, &[23]);
+        manager.hold_events();
+        assert!(manager.maybe_hold(start.clone()).is_none());
+        manager.hold_events();
+        assert!(manager.maybe_hold(death.clone()).is_none());
+        assert_eq!(manager.release_events(), [start.clone(), death.clone()]);
+        assert_eq!(manager.release_events(), Vec::<Vec<u8>>::new());
+        manager.hold_events();
+        assert!(manager.maybe_hold(start).is_none());
+        manager.clear_all(&JvmtiManager::new());
+        assert_eq!(manager.release_events(), Vec::<Vec<u8>>::new());
+        assert_eq!(manager.maybe_hold(death.clone()), Some(death));
+    }
+
     #[test]
     fn test_matches_glob() {
         assert!(matches_glob("*", "java.lang.String"));

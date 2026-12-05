@@ -8,6 +8,9 @@
 
 mod common;
 
+#[path = "fixtures/jvmti/debugger_metadata.rs"]
+mod debugger_metadata;
+
 use parking_lot::Mutex;
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::jdwp::protocol::{
@@ -15,16 +18,15 @@ use ristretto_vm::jdwp::protocol::{
     command_set, error_code, event_kind, modifier_kind, suspend_policy, tag,
 };
 use ristretto_vm::jvmti::{
-    JvmtiCapabilities, JvmtiEnv, JvmtiEvent, JvmtiEventCallbacks, JvmtiEventData, JvmtiPhase,
-    StepDepth, StepSize,
+    JvmtiCapabilities, JvmtiEnv, JvmtiError, JvmtiEvent, JvmtiEventCallbacks, JvmtiEventData,
+    JvmtiPhase, StepDepth, StepSize,
 };
 use ristretto_vm::{
-    ClassPath, ConfigurationBuilder, DEFAULT_JAVA_VERSION, JdwpOptions, JvmtiAgentSpec, Result, VM,
-    Value,
+    ClassPath, ConfigurationBuilder, DEFAULT_JAVA_VERSION, JdwpOptions, Result, VM, Value,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -79,7 +81,7 @@ public class JvmtiTarget {
     public static int popCount = 0;
     public int watchedField = 10;
 
-    public int helper(int a, int b) {
+    public synchronized int helper(int a, int b) {
         int s = a + b;
         int out = s * 2;
         return out;
@@ -144,6 +146,12 @@ public class JvmtiTarget {
         .map_err(|e| InternalError(format!("add_capabilities failed: {e}")))?;
 
     let target_class = vm.class("JvmtiTarget").await?;
+    let boot = env
+        .get_class_loader_classes(None)
+        .await
+        .map_err(|e| InternalError(format!("bootstrap classes: {e}")))?;
+    assert!(boot.iter().any(|class| class.name() == "java/lang/Object"));
+    assert!(boot.iter().all(|class| class.name() != "JvmtiTarget"));
     let helper_method = target_class
         .method("helper", "(II)I")
         .ok_or_else(|| InternalError("missing helper".to_owned()))?;
@@ -176,6 +184,7 @@ public class JvmtiTarget {
     env.set_field_modification_watch(&target_class, "watchedField")
         .map_err(|e| InternalError(format!("set_field_modification_watch: {e}")))?;
 
+    let popped_helpers = Arc::new(AtomicUsize::new(0));
     let bp_hit = Arc::new(AtomicBool::new(false));
     let step_hits = Arc::new(AtomicUsize::new(0));
     let method_entries = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -190,6 +199,7 @@ public class JvmtiTarget {
     let env_cb = env.clone();
 
     {
+        let popped_helpers = popped_helpers.clone();
         let bp_hit = bp_hit.clone();
         let step_hits = step_hits.clone();
         let method_entries = method_entries.clone();
@@ -233,6 +243,15 @@ public class JvmtiTarget {
                             .lock()
                             .push((method.name().to_owned(), return_value.clone()));
                     }
+                }
+                JvmtiEventData::FramePop {
+                    class,
+                    method,
+                    was_popped_by_exception,
+                    ..
+                } if class.name() == "JvmtiTarget" && method.name() == "helper" => {
+                    assert!(!was_popped_by_exception);
+                    popped_helpers.fetch_add(1, Ordering::SeqCst);
                 }
                 JvmtiEventData::FieldAccess {
                     field_class,
@@ -280,6 +299,7 @@ public class JvmtiTarget {
 
     for ev in [
         JvmtiEvent::Breakpoint,
+        JvmtiEvent::FramePop,
         JvmtiEvent::SingleStep,
         JvmtiEvent::MethodEntry,
         JvmtiEvent::MethodExit,
@@ -345,6 +365,30 @@ public class JvmtiTarget {
     assert_eq!(top_frame.method.line_number(top_frame.location), bp_line);
     assert_eq!(caller_frame.method.name(), "runAll");
 
+    let location = env
+        .get_frame_location(1, 0)
+        .await
+        .map_err(|e| InternalError(format!("helper location: {e}")))?;
+    assert_eq!(location.method.name(), "helper");
+    assert_eq!(location.bci, bp_bci);
+    let monitors = env
+        .get_owned_monitor_info(1)
+        .await
+        .map_err(|e| InternalError(format!("owned monitors: {e}")))?;
+    assert!(
+        monitors
+            .iter()
+            .any(|(_, object, depth)| object == &instance && *depth == 0)
+    );
+    assert_eq!(env.get_current_contended_monitor(1).await, Ok(None));
+    assert_eq!(
+        env.notify_frame_pop(1, frame_count).await,
+        Err(JvmtiError::NoMoreFrames)
+    );
+    env.notify_frame_pop(1, 0)
+        .await
+        .map_err(|e| InternalError(format!("request helper frame pop: {e}")))?;
+
     let this_val = env
         .get_local_instance(1, 0)
         .await
@@ -376,6 +420,7 @@ public class JvmtiTarget {
 
     // r1 = 50*2 (100) + prev (10) + watchedField (42) + caughtVal (7) = 159.
     assert_eq!(final_val, Value::Int(159));
+    assert_eq!(popped_helpers.load(Ordering::SeqCst), 1);
     assert!(step_hits.load(Ordering::SeqCst) > 0, "expected single-step");
     assert!(
         field_access_seen.load(Ordering::SeqCst),
@@ -1145,8 +1190,11 @@ async fn openjdk_jdb_real_interop() -> Result<()> {
     // Drive real OpenJDK `jdb` on a blocking thread so async VM tasks run freely.
     let jdb_transcript = tokio::task::spawn_blocking(move || -> Result<String> {
         let mut child = common::java::command(&jdk_home, "jdb")
-            .arg("-attach")
-            .arg(format!("127.0.0.1:{}", addr.port()))
+            .arg("-connect")
+            .arg(format!(
+                "com.sun.jdi.SocketAttach:hostname=127.0.0.1,port={}",
+                addr.port()
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1292,6 +1340,9 @@ async fn openjdk_jdb_real_interop() -> Result<()> {
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_agentpath_c_abi_agent() -> Result<()> {
+    use ristretto_vm::JvmtiAgentSpec;
+    use std::process::Command;
+
     // Check if `cc` compiler is available on the host.
     let cc_ok = Command::new("cc")
         .arg("--version")
@@ -1324,68 +1375,7 @@ async fn native_agentpath_c_abi_agent() -> Result<()> {
     let so_path = temp.path().join(format!("libtest_agent.{so_ext}"));
     let marker_path = temp.path().join("agent_report.txt");
 
-    let c_source = r#"
-#include <jvmti.h>
-#include <stdio.h>
-#include <string.h>
-
-static char g_marker_path[1024] = {0};
-
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
-    (void)reserved;
-    if (options != NULL) {
-        strncpy(g_marker_path, options, sizeof(g_marker_path) - 1);
-    }
-
-    jvmtiEnv *jvmti = NULL;
-    jint rc = (*vm)->GetEnv(vm, (void **)&jvmti, JVMTI_VERSION_1_2);
-    if (rc != JNI_OK || jvmti == NULL) {
-        return JNI_ERR;
-    }
-
-    jint version = 0;
-    jvmtiPhase phase = JVMTI_PHASE_DEAD;
-    jvmtiCapabilities pot;
-    memset(&pot, 0, sizeof(pot));
-
-    jvmtiError err1 = (*jvmti)->GetVersionNumber(jvmti, &version);
-    jvmtiError err2 = (*jvmti)->GetPhase(jvmti, &phase);
-    jvmtiError err3 = (*jvmti)->GetPotentialCapabilities(jvmti, &pot);
-    jvmtiError err4 = (*jvmti)->AddCapabilities(jvmti, &pot);
-    jvmtiError err5 = (*jvmti)->SetSystemProperty(jvmti, "ristretto.native.test", "ok-from-c");
-    char *prop_val = NULL;
-    jvmtiError err6 = (*jvmti)->GetSystemProperty(jvmti, "ristretto.native.test", &prop_val);
-
-    unsigned char *buf = NULL;
-    jvmtiError err7 = (*jvmti)->Allocate(jvmti, 64, &buf);
-    jvmtiError err8 = (buf != NULL) ? (*jvmti)->Deallocate(jvmti, buf) : JVMTI_ERROR_NULL_POINTER;
-
-    FILE *f = fopen(g_marker_path, "w");
-    if (f != NULL) {
-        fprintf(f, "ONLOAD rc=%d errs=%d,%d,%d,%d,%d,%d,%d,%d ver=0x%x phase=%d prop=%s\n",
-                (int)rc, (int)err1, (int)err2, (int)err3, (int)err4,
-                (int)err5, (int)err6, (int)err7, (int)err8,
-                (unsigned int)version, (int)phase,
-                prop_val != NULL ? prop_val : "<null>");
-        fclose(f);
-    }
-    if (prop_val != NULL) {
-        (*jvmti)->Deallocate(jvmti, (unsigned char *)prop_val);
-    }
-    return JNI_OK;
-}
-
-JNIEXPORT void JNICALL Agent_OnUnload(JavaVM *vm) {
-    (void)vm;
-    if (g_marker_path[0] != '\0') {
-        FILE *f = fopen(g_marker_path, "a");
-        if (f != NULL) {
-            fprintf(f, "UNLOADED\n");
-            fclose(f);
-        }
-    }
-}
-"#;
+    let c_source = include_str!("fixtures/jvmti/agent.c");
     std::fs::write(&c_path, c_source)?;
 
     let compile_out = Command::new("cc")
@@ -1403,6 +1393,28 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM *vm) {
         compile_out.status.success(),
         "cc failed: {}",
         String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let reference_marker = temp.path().join("openjdk-report.txt");
+    let reference = Command::new(jdk_home.join("bin/java"))
+        .arg(format!(
+            "-agentpath:{}={}",
+            so_path.display(),
+            reference_marker.display()
+        ))
+        .arg("-version")
+        .output()?;
+    assert!(
+        reference.status.success(),
+        "OpenJDK agent: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let reference_report = std::fs::read_to_string(reference_marker)?;
+    assert!(
+        reference_report
+            .lines()
+            .any(|line| line == "LIVE services=0"),
+        "{reference_report}"
     );
 
     let agent_spec = JvmtiAgentSpec::from_agentpath(
@@ -1427,6 +1439,18 @@ JNIEXPORT void JNICALL Agent_OnUnload(JavaVM *vm) {
     drop(vm);
 
     let report = std::fs::read_to_string(&marker_path)?;
+    let error_names = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("ERROR_NAME ").map(str::to_owned))
+            .collect()
+    };
+    let expected = error_names(&reference_report);
+    assert!(expected.iter().any(|name| name == "0 JVMTI_ERROR_NONE"));
+    assert_eq!(error_names(&report), expected);
+    assert!(
+        report.lines().any(|line| line == "LIVE services=0"),
+        "{report}"
+    );
     assert!(
         report.contains("ONLOAD rc=0 errs=0,0,0,0,0,0,0,0"),
         "unexpected ONLOAD report:\n{report}"
@@ -1465,10 +1489,38 @@ public class RistrettoJdbTarget {
     public static int finalSum = 0;
     public static int finalCounter = 0;
     public static int finalScore0 = 0;
+    public static boolean flag;
+    public static byte octet;
+    public static char letter;
+    public static short small;
+    public static int whole;
+    public static long wide;
+    public static float single;
+    public static double precise;
+    public static Object message;
+
+    public static String describeFields() {
+        return flag + ":" + octet + ":" + (int) letter + ":" + small + ":" + whole
+                + ":" + wide + ":" + single + ":" + precise + ":" + message;
+    }
+    public static final Object[] arrayKinds = {
+        new boolean[0], new byte[0], new char[0], new short[0], new int[0],
+        new long[0], new float[0], new double[0], new String[0]
+    };
 
     public int counter = 1;
     public String label = "initial";
     public int[] scores = new int[] { 10, 20, 30 };
+
+    public interface Calculation {
+        static long multiply(long x, int y) { return x * y; }
+    }
+    public static final long FACTOR = Calculation.multiply(2L, 3);
+    public RistrettoJdbTarget() { }
+    public RistrettoJdbTarget(int value) {
+        if (value < 0) throw new IllegalArgumentException("negative counter");
+        counter = value;
+    }
 
     public int compute(int x, int y) {
         int base = x + y;
@@ -1480,7 +1532,7 @@ public class RistrettoJdbTarget {
         return doubled + 5;
     }
 
-    public void runWork(int a, int b) {
+    public synchronized void runWork(int a, int b) {
         int sum = a + b;
         int stepped = helper(sum); // LINE_BREAKPOINT
         this.counter = stepped;
@@ -1507,6 +1559,36 @@ public class RistrettoJdbTarget {
         .find(|(_, line)| line.contains("LINE_BREAKPOINT"))
         .map(|(idx, _)| i32::try_from(idx + 1).expect("line fits i32"))
         .expect("LINE_BREAKPOINT marker");
+
+    let mut reference = ristretto_jdb::LaunchConfig::new("RistrettoJdbTarget");
+    reference.java_bin = Some(ristretto_test_util::jdk::tool_path(&jdk_home, "java"));
+    reference.vm_options = vec!["-cp".into(), temp.path().to_string_lossy().into_owned()];
+    let (transport, mut process) = ristretto_jdb::LaunchingConnector::launch(&reference)
+        .map_err(|error| InternalError(error.to_string()))?;
+    let check = (|| -> ristretto_jdb::Result<()> {
+        let client = JdwpClient::connect(Box::new(transport))?;
+        let mut session = DebugSession::new(client);
+        session.wait_for_stop(Some(Duration::from_secs(15)))?;
+        session.set_breakpoint_at_line("RistrettoJdbTarget", bp_line)?;
+        session.cont()?;
+        session.wait_for_stop(Some(Duration::from_secs(15)))?;
+        debugger_metadata::check_metadata(session.client())?;
+        debugger_metadata::check_array_updates(session.client())?;
+        debugger_metadata::check_suspended_invocations(&mut session)?;
+        session.client().vm_dispose()
+    })();
+    if check.is_err() {
+        let _ = process.kill();
+    }
+    let (status, _, stderr) = process
+        .wait_with_output()
+        .map_err(|error| InternalError(error.to_string()))?;
+    check.map_err(|error| InternalError(error.to_string()))?;
+    assert!(
+        status.success(),
+        "OpenJDK debuggee: {}",
+        String::from_utf8_lossy(&stderr)
+    );
 
     let jdwp_opts =
         JdwpOptions::parse("transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0,quiet=y")?;
@@ -1563,6 +1645,10 @@ public class RistrettoJdbTarget {
             "expected breakpoint hit, got: {:?}",
             hit.messages
         );
+
+        debugger_metadata::check_metadata(session.client())?;
+        debugger_metadata::check_array_updates(session.client())?;
+        debugger_metadata::check_suspended_invocations(&mut session)?;
 
         // Inspect locals, source listing, eval, dump, InvokeMethod, and mutation.
         let locals = session.locals()?;

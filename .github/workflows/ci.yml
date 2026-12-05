@@ -118,7 +118,7 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 120 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -234,6 +234,13 @@ jobs:
         run: |
           cargo test --profile release-tests --workspace --tests --target wasm32-wasip3 -- --test-threads=1
 
+      - name: Install JDK 25 for tool parity coverage
+        if: ${{ matrix.platform == 'macos-arm' }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '25'
+
       - name: Install cargo-llvm-cov
         if: ${{ matrix.platform == 'macos-arm' }}
         uses: taiki-e/install-action@v2
@@ -251,6 +258,44 @@ jobs:
         run: |
           cargo llvm-cov --profile release-tests --workspace --no-report -- \
             --skip compatibility_tests --skip conformance_tests
+
+      - name: Cover the macOS socket, font and foreign linker backends
+        if: ${{ matrix.platform == 'macos-arm' }}
+        env:
+          CONFORMANCE_FILTER: 'SELECTOR_(CHANNELS|INTEREST_CHANGES)|SOCKET_CHANNEL_(VECTOR_RANGES|CONNECT)|DATAGRAM_CHANNELS|MULTICAST_MEMBERSHIP|EXTENDED_SOCKET_OPTIONS_AND_PROXY|JAVA2D_FONTS_SHAPING_AND_TEXT|AWT_DEFAULT_HEADLESS_FONTS|API\.FOREIGN\.LINKER_'
+          CONFORMANCE_THREADS: '2'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
+            --test conformance -- --exact conformance_tests --nocapture
+
+      - name: Verify the macOS keychain with a disposable identity
+        if: ${{ matrix.platform == 'macos-arm' }}
+        run: |
+          ristretto_vm/tests/fixtures/security/with-keychain.sh \
+            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
+            --test enterprise_security -- --ignored --exact test_keychain_identity
+
+      - name: Verify the authenticated native GSS exchange
+        if: ${{ matrix.platform == 'macos-arm' }}
+        run: |
+          brew list --versions krb5 >/dev/null || brew install krb5
+          krb5_prefix="$(brew --prefix krb5)"
+          export PATH="$krb5_prefix/bin:$krb5_prefix/sbin:$PATH"
+          export RISTRETTO_TEST_GSS_LIBRARY="$krb5_prefix/lib/libgssapi_krb5.dylib"
+          ristretto_vm/tests/fixtures/security/with-kerberos-realm.sh \
+            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
+            --test enterprise_security -- --ignored --exact test_authenticated_kerberos_exchange
+
+      - name: Verify PKCS11 operations with an isolated software token
+        if: ${{ matrix.platform == 'macos-arm' }}
+        run: |
+          brew list --versions softhsm >/dev/null || brew install softhsm
+          RISTRETTO_TEST_PKCS11_LIBRARY="$(brew list softhsm | grep -E '/libsofthsm2\.(so|dylib)$' | head -1)"
+          export RISTRETTO_TEST_PKCS11_LIBRARY
+          ristretto_vm/tests/fixtures/security/with-softhsm.sh \
+            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
+            --test enterprise_security -- --ignored --exact test_external_pkcs11_token
 
       # Match main's coverage setup by including the ignored runtime::util::tests in lcov.info.
       - name: Network test coverage (macos-arm)
@@ -488,6 +533,18 @@ jobs:
         run: |
           cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
 
+      # The downloaded Windows Corretto is x64. FFM resolves symbols through
+      # JDK DLLs, which must match the architecture of the Ristretto process.
+      - name: Install Windows ARM JDKs for native library tests
+        if: ${{ matrix.platform == 'windows-arm' }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          architecture: aarch64
+          java-version: |
+            17
+            25
+
       - name: Tests (windows-arm)
         if: ${{ matrix.platform == 'windows-arm' }}
         env:
@@ -497,7 +554,16 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
+          $env:RISTRETTO_JDK_17_HOME = $env:JAVA_HOME_17_AARCH64
+          $env:RISTRETTO_JDK_25_HOME = $env:JAVA_HOME_25_AARCH64
           cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
+
+      # CLI integration tests launch target binaries from the emulated process.
+      - name: Register QEMU for subprocesses
+        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ${{ matrix.platform == 'linux-riscv64' && 'riscv64' || 's390x' }}
 
       # The host benchmark and process test helpers spawn native tools/subprocesses and measure
       # process groups; exercise them on native runners because QEMU user emulation cannot run

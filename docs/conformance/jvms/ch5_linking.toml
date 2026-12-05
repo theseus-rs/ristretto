@@ -323,7 +323,7 @@ id = "JVMS.5.4.3.6.ARGUMENTS"
 spec = ["s5_4_3_6"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Static bootstrap arguments are resolved and passed after the lookup, name and type."
+expect = "Static bootstrap arguments follow the lookup, name and type. Constructor, field, interface, virtual and static method handles retain their invocation types, and repeated calls reuse the linked call site."
 
 [[case]]
 id = "JVMS.5.4.3.6.NULL_SITE"

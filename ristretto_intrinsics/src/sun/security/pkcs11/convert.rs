@@ -1652,6 +1652,553 @@ mod tests {
         assert!(deserialize_native_key_info(b"BAD!").is_none());
     }
 
+    #[tokio::test]
+    async fn attribute_types_survive_a_native_round_trip() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mechanisms = [CkUlong::from(1u8), CkUlong::from(0x1234u16)]
+            .into_iter()
+            .flat_map(CkUlong::to_ne_bytes)
+            .collect::<Vec<_>>();
+        for (kind, bytes) in [
+            (CKA_TOKEN, vec![1]),
+            (CKA_CLASS, CkUlong::from(42u8).to_ne_bytes().to_vec()),
+            (CKA_LABEL, b"test token".to_vec()),
+            (CKA_ALLOWED_MECHANISMS, mechanisms),
+            (CKA_START_DATE, b"20261205".to_vec()),
+            (0x8000_0123, vec![0, 0x80, 0xff]),
+        ] {
+            let value = ck_attr_bytes_to_java(&thread, kind, &bytes).await?;
+            let EncodedAttr::Bytes(encoded) = encode_java_attr_value(&value, &mut Vec::new())?
+            else {
+                panic!("expected a scalar or primitive-array attribute");
+            };
+            assert_eq!(encoded, bytes, "attribute {kind:#x}");
+        }
+        for kind in [CKA_PRIVATE, CKA_KEY_TYPE, CKA_END_DATE] {
+            assert!(ck_attr_bytes_to_java(&thread, kind, &[]).await?.is_null());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_template_keeps_child_attributes_alive() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let array_class = thread
+            .class("[Lsun/security/pkcs11/wrapper/CK_ATTRIBUTE;")
+            .await?;
+        let wrap_array = |values: Vec<Value>| -> Result<Value> {
+            let reference = Reference::try_from((array_class.clone(), values))?;
+            Ok(Value::try_new_object(vm.garbage_collector(), reference)?)
+        };
+        let label = new_char_array(&thread, b"nested").await?;
+        let child = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_ATTRIBUTE",
+                "JLjava/lang/Object;",
+                &[Value::Long(ck_ulong_to_jlong(CKA_LABEL)), label],
+            )
+            .await?;
+        let children = wrap_array(vec![Value::Object(None), child])?;
+        let parent = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_ATTRIBUTE",
+                "JLjava/lang/Object;",
+                &[Value::Long(0x4000_0211), children],
+            )
+            .await?;
+        let native = NativeTemplate::from_java(&wrap_array(vec![parent])?)?;
+        assert_eq!(native.len(), 1);
+        let attr = native.attrs.first().expect("outer attribute");
+        let nested = native.nested.first().expect("owned child template");
+        assert_eq!(
+            { attr.ul_value_len },
+            usize_to_ck_ulong(size_of::<CkAttribute>())
+        );
+        assert_eq!(attr.p_value.cast_const(), nested.attrs.as_ptr().cast());
+        assert_eq!({ nested.attrs.first().expect("label").type_ }, CKA_LABEL);
+        assert_eq!(
+            nested.buffers.first().expect("owned label").as_ref(),
+            b"nested"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heap_and_direct_buffers_respect_offsets_and_empty_ranges() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let heap = new_byte_array(&thread, &[7, 8, 9, 10]).await?;
+        let direct = vm.native_memory().allocate(4).expect("four native bytes");
+        vm.native_memory().write_bytes(direct, &[7, 8, 9, 10]);
+        for (address, array) in [(0, heap.clone()), (direct, Value::Object(None))] {
+            assert_eq!(
+                read_input_bytes(thread.as_ref(), address, &array, 1, 2)?,
+                [8, 9]
+            );
+            assert_eq!(validate_output_bounds(address, &array, 1, 2)?, 2);
+            write_output_bytes(thread.as_ref(), address, &array, 1, &[0xff, 0x80])?;
+            assert_eq!(
+                read_input_bytes(thread.as_ref(), address, &array, 0, 4)?,
+                [7, 0xff, 0x80, 10]
+            );
+        }
+        vm.native_memory().free(direct);
+        let null = Value::Object(None);
+        assert_eq!(validate_output_bounds(0, &null, 0, 0)?, 0);
+        assert_eq!(read_input_bytes(thread.as_ref(), 0, &null, 0, 0)?, [0u8; 0]);
+        write_output_bytes(thread.as_ref(), 0, &null, 0, &[])?;
+        for (array, offset, length) in
+            [(&heap, -1, 1), (&heap, 0, -1), (&heap, 3, 2), (&null, 0, 1)]
+        {
+            assert!(read_input_bytes(thread.as_ref(), 0, array, offset, length).is_err());
+            assert!(validate_output_bounds(0, array, offset, length).is_err());
+        }
+        assert!(write_output_bytes(thread.as_ref(), 0, &heap, 3, &[1, 2]).is_err());
+        assert_eq!(heap.as_byte_vec_ref()?.as_ref(), &[7, -1, -128, 10]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gcm_uses_the_provider_selected_parameter_layout() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let iv = new_byte_array(&thread, &[0x81; 12]).await?;
+        let aad = new_byte_array(&thread, &[7, 8]).await?;
+        let params = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_GCM_PARAMS",
+                "I[B[B",
+                &[Value::Int(128), iv, aad],
+            )
+            .await?;
+        let mechanism = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                "JLsun/security/pkcs11/wrapper/CK_GCM_PARAMS;",
+                &[Value::Long(0x1087), params],
+            )
+            .await?;
+        for legacy in [false, true] {
+            let native = NativeMechanism::from_java(&mechanism, legacy)?;
+            // SAFETY: the mechanism owns both byte arrays and the selected provider layout.
+            let (iv, aad, lengths) = unsafe {
+                if legacy {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkGcmParamsNoIvBits>())
+                    );
+                    let gcm = native
+                        .mech
+                        .p_parameter
+                        .cast::<CkGcmParamsNoIvBits>()
+                        .read_unaligned();
+                    (
+                        gcm.p_iv,
+                        gcm.p_aad,
+                        (gcm.ul_iv_len, gcm.ul_aad_len, gcm.ul_tag_bits),
+                    )
+                } else {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkGcmParams>())
+                    );
+                    let gcm = native
+                        .mech
+                        .p_parameter
+                        .cast::<CkGcmParams>()
+                        .read_unaligned();
+                    assert_eq!({ gcm.ul_iv_bits }, 96);
+                    (
+                        gcm.p_iv,
+                        gcm.p_aad,
+                        (gcm.ul_iv_len, gcm.ul_aad_len, gcm.ul_tag_bits),
+                    )
+                }
+            };
+            assert_eq!(lengths, (12, 2, 128));
+            // SAFETY: the two input buffers remain owned by native and have the verified lengths.
+            unsafe {
+                assert_eq!(std::slice::from_raw_parts(iv, 12), &[0x81; 12]);
+                assert_eq!(std::slice::from_raw_parts(aad, 2), &[7, 8]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ccm_preserves_message_and_tag_lengths_without_associated_data() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let nonce = new_byte_array(&thread, &[0xba; 11]).await?;
+        let params = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_CCM_PARAMS",
+                "I[B[BI",
+                &[Value::Int(12), nonce, Value::Object(None), Value::Int(513)],
+            )
+            .await?;
+        let mechanism = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                "JLsun/security/pkcs11/wrapper/CK_CCM_PARAMS;",
+                &[Value::Long(0x1088), params],
+            )
+            .await?;
+        let native = NativeMechanism::from_java(&mechanism, false)?;
+        assert_eq!(
+            { native.mech.ul_parameter_len },
+            usize_to_ck_ulong(size_of::<CkCcmParams>())
+        );
+        // SAFETY: this mechanism owns a CCM parameter structure and its eleven-byte nonce.
+        unsafe {
+            let ccm = native
+                .mech
+                .p_parameter
+                .cast::<CkCcmParams>()
+                .read_unaligned();
+            assert_eq!(
+                (ccm.ul_data_len, ccm.ul_mac_len, ccm.ul_nonce_len),
+                (513, 12, 11)
+            );
+            assert!(ccm.p_aad.is_null());
+            assert_eq!({ ccm.ul_aad_len }, 0);
+            assert_eq!(std::slice::from_raw_parts(ccm.p_nonce, 11), &[0xba; 11]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn password_based_key_generation_returns_the_provider_iv() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let password = new_char_array(&thread, &[65, 0xe9]).await?;
+        let salt = new_byte_array(&thread, &[9, 8, 7]).await?;
+        let iv = new_byte_array(&thread, &[0; 8]).await?;
+        let params = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_PBE_PARAMS",
+                "[C[BJ",
+                &[password, salt, Value::Long(1024)],
+            )
+            .await?;
+        params
+            .as_object_mut()?
+            .set_value("pInitVector", iv.clone())?;
+        let mechanism = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                "JLsun/security/pkcs11/wrapper/CK_PBE_PARAMS;",
+                &[Value::Long(0x3a9), params],
+            )
+            .await?;
+        let native = NativeMechanism::from_java(&mechanism, false)?;
+        assert_eq!(
+            { native.mech.ul_parameter_len },
+            usize_to_ck_ulong(size_of::<CkPbeParams>())
+        );
+        // SAFETY: the structure and its password, salt and writable IV belong to the mechanism.
+        unsafe {
+            let pbe = native
+                .mech
+                .p_parameter
+                .cast::<CkPbeParams>()
+                .read_unaligned();
+            assert_eq!(
+                (pbe.ul_password_len, pbe.ul_salt_len, pbe.ul_iteration),
+                (2, 3, 1024)
+            );
+            assert_eq!(std::slice::from_raw_parts(pbe.p_password, 2), &[65, 0xe9]);
+            assert_eq!(std::slice::from_raw_parts(pbe.p_salt, 3), &[9, 8, 7]);
+            pbe.p_init_vector
+                .copy_from_nonoverlapping([0xa5; 8].as_ptr(), 8);
+        }
+        native.write_back(&thread, &mechanism).await?;
+        assert_eq!(&*iv.as_byte_vec_ref()?, &[-91; 8]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pbkdf2_keeps_salt_and_password_in_both_cryptoki_layouts() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        for suffix in ["CK_PKCS5_PBKD2_PARAMS", "CK_PKCS5_PBKD2_PARAMS2"] {
+            let class = format!("sun/security/pkcs11/wrapper/{suffix}");
+            let param = thread
+                .object(
+                    &class,
+                    "[C[BJJ",
+                    &[
+                        new_char_array(&thread, &[112, 0, 113]).await?,
+                        new_byte_array(&thread, &[0x81, 0xff]).await?,
+                        Value::Long(4096),
+                        Value::Long(4),
+                    ],
+                )
+                .await?;
+            let mech = thread
+                .object(
+                    "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                    &format!("JL{class};"),
+                    &[Value::Long(0x3b0), param],
+                )
+                .await?;
+            let native = NativeMechanism::from_java(&mech, false)?;
+            let raw = native.mech.p_parameter;
+            assert!(!raw.is_null());
+            // Cryptoki's original layout stores a pointer to the length. The revised layout
+            // embeds the length itself. Both must keep the exact bytes, including embedded NUL.
+            // SAFETY: each parameter block belongs to native and is checked against its declared size.
+            let (salt, salt_len, password, password_len, iterations, prf) = unsafe {
+                if suffix == "CK_PKCS5_PBKD2_PARAMS" {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkPkcs5Pbkd2Params>())
+                    );
+                    let p = raw.cast::<CkPkcs5Pbkd2Params>().read_unaligned();
+                    assert!(!p.ul_password_len.is_null());
+                    (
+                        p.p_salt_source_data,
+                        p.ul_salt_source_data_len,
+                        p.p_password,
+                        p.ul_password_len.read_unaligned(),
+                        p.iterations,
+                        p.prf,
+                    )
+                } else {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkPkcs5Pbkd2Params2>())
+                    );
+                    let p = raw.cast::<CkPkcs5Pbkd2Params2>().read_unaligned();
+                    (
+                        p.p_salt_source_data,
+                        p.ul_salt_source_data_len,
+                        p.p_password,
+                        p.ul_password_len,
+                        p.iterations,
+                        p.prf,
+                    )
+                }
+            };
+            assert_eq!((salt_len, password_len, iterations, prf), (2, 3, 4096, 4));
+            assert!(!salt.is_null() && !password.is_null());
+            // SAFETY: the arrays have the verified lengths and remain owned by native.
+            unsafe {
+                assert_eq!(
+                    std::slice::from_raw_parts(salt.cast::<u8>(), 2),
+                    [0x81, 0xff]
+                );
+                assert_eq!(std::slice::from_raw_parts(password, 3), b"p\0q");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn master_key_derivation_returns_the_providers_negotiated_version() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let random = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_SSL3_RANDOM_DATA",
+                "[B[B",
+                &[
+                    new_byte_array(&thread, &[0x11; 32]).await?,
+                    new_byte_array(&thread, &[0x22; 32]).await?,
+                ],
+            )
+            .await?;
+        for (suffix, mech_id) in [
+            ("CK_SSL3_MASTER_KEY_DERIVE_PARAMS", 0x371),
+            ("CK_TLS12_MASTER_KEY_DERIVE_PARAMS", 0x3e0),
+        ] {
+            let version = thread
+                .object(
+                    "sun/security/pkcs11/wrapper/CK_VERSION",
+                    "II",
+                    &[Value::Int(3), Value::Int(1)],
+                )
+                .await?;
+            let class = format!("sun/security/pkcs11/wrapper/{suffix}");
+            let mut descriptor = "Lsun/security/pkcs11/wrapper/CK_SSL3_RANDOM_DATA;Lsun/security/pkcs11/wrapper/CK_VERSION;".to_string();
+            let mut args = vec![random.clone(), version.clone()];
+            if mech_id == 0x3e0 {
+                descriptor.push('J');
+                args.push(Value::Long(0x250));
+            }
+            let param = thread.object(&class, &descriptor, &args).await?;
+            let mech = thread
+                .object(
+                    "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                    &format!("JL{class};"),
+                    &[Value::Long(mech_id), param],
+                )
+                .await?;
+            let native = NativeMechanism::from_java(&mech, false)?;
+            let raw = native.mech.p_parameter;
+            assert!(!raw.is_null());
+            // SAFETY: native owns the correctly sized layout, random data and writable version.
+            unsafe {
+                let (random, ver) = if mech_id == 0x3e0 {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkTls12MasterKeyDeriveParams>())
+                    );
+                    let p = raw.cast::<CkTls12MasterKeyDeriveParams>().read_unaligned();
+                    assert_eq!({ p.prf_hash_mechanism }, 0x250);
+                    (p.random_info, p.p_version)
+                } else {
+                    assert_eq!(
+                        { native.mech.ul_parameter_len },
+                        usize_to_ck_ulong(size_of::<CkSsl3MasterKeyDeriveParams>())
+                    );
+                    let p = raw.cast::<CkSsl3MasterKeyDeriveParams>().read_unaligned();
+                    (p.random_info, p.p_version)
+                };
+                assert_eq!(
+                    (random.ul_client_random_len, random.ul_server_random_len),
+                    (32, 32)
+                );
+                assert!(!random.p_client_random.is_null() && !random.p_server_random.is_null());
+                assert_eq!(
+                    std::slice::from_raw_parts(random.p_client_random, 32),
+                    [0x11; 32]
+                );
+                assert_eq!(
+                    std::slice::from_raw_parts(random.p_server_random, 32),
+                    [0x22; 32]
+                );
+                assert!(!ver.is_null());
+                let initial = ver.read_unaligned();
+                assert_eq!((initial.major, initial.minor), (3, 1));
+                ver.write_unaligned(CkVersion { major: 3, minor: 3 });
+            }
+            native.write_back(&thread, &mech).await?;
+            let v = version.as_object_ref()?;
+            assert_eq!(v.value("major")?.as_i32()?, 3);
+            assert_eq!(v.value("minor")?.as_i32()?, 3);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_prf_writeback_uses_provider_output_length() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let seed = new_byte_array(&thread, &[1, 2]).await?;
+        let label = new_byte_array(&thread, b"label").await?;
+        let output = new_byte_array(&thread, &[7; 4]).await?;
+        let params = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_TLS_PRF_PARAMS",
+                "[B[B[B",
+                &[seed, label, output.clone()],
+            )
+            .await?;
+        let mechanism = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                "JLsun/security/pkcs11/wrapper/CK_TLS_PRF_PARAMS;",
+                &[Value::Long(0x378), params],
+            )
+            .await?;
+        let native = NativeMechanism::from_java(&mechanism, false)?;
+        assert_eq!(
+            { native.mech.ul_parameter_len },
+            usize_to_ck_ulong(size_of::<CkTlsPrfParams>())
+        );
+        // SAFETY: this CK_TLS_PRF_PARAMS owns a four-byte output buffer and a CK_ULONG length.
+        unsafe {
+            let prf = native
+                .mech
+                .p_parameter
+                .cast::<CkTlsPrfParams>()
+                .read_unaligned();
+            assert_eq!(({ prf.ul_seed_len }, { prf.ul_label_len }), (2, 5));
+            assert_eq!(prf.pul_output_len.read_unaligned(), 4);
+            prf.p_output.copy_from_nonoverlapping([9, 8].as_ptr(), 2);
+            prf.pul_output_len.write_unaligned(2);
+        }
+        native.write_back(&thread, &mechanism).await?;
+        assert_eq!(&*output.as_byte_vec_ref()?, &[9, 8, 7, 7]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_key_material_writes_handles_and_initialization_vectors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let random = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_SSL3_RANDOM_DATA",
+                "[B[B",
+                &[
+                    new_byte_array(&thread, &[0x41; 32]).await?,
+                    new_byte_array(&thread, &[0x42; 32]).await?,
+                ],
+            )
+            .await?;
+        let params = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_TLS12_KEY_MAT_PARAMS",
+                "IIIZLsun/security/pkcs11/wrapper/CK_SSL3_RANDOM_DATA;J",
+                &[
+                    Value::Int(256),
+                    Value::Int(128),
+                    Value::Int(16),
+                    Value::from(false),
+                    random,
+                    Value::Long(0x250),
+                ],
+            )
+            .await?;
+        let mechanism = thread
+            .object(
+                "sun/security/pkcs11/wrapper/CK_MECHANISM",
+                "JLsun/security/pkcs11/wrapper/CK_TLS12_KEY_MAT_PARAMS;",
+                &[Value::Long(0x3e1), params.clone()],
+            )
+            .await?;
+        let native = NativeMechanism::from_java(&mechanism, false)?;
+        assert_eq!(
+            { native.mech.ul_parameter_len },
+            usize_to_ck_ulong(size_of::<CkTls12KeyMatParams>())
+        );
+        // SAFETY: the typed parameter, returned key material and two-byte IVs are owned
+        // by this mechanism for the duration of the simulated provider call.
+        unsafe {
+            let mat = native
+                .mech
+                .p_parameter
+                .cast::<CkTls12KeyMatParams>()
+                .read_unaligned();
+            assert_eq!(
+                ({ mat.ul_iv_size_in_bits }, { mat.prf_hash_mechanism }),
+                (16, 0x250)
+            );
+            assert_eq!(
+                ({ mat.random_info.ul_client_random_len }, {
+                    mat.random_info.ul_server_random_len
+                }),
+                (32, 32)
+            );
+            let mut out = mat.p_returned_key_material.read_unaligned();
+            out.h_client_mac_secret = 11;
+            out.h_server_mac_secret = 12;
+            out.h_client_key = 13;
+            out.h_server_key = 14;
+            out.p_iv_client.copy_from_nonoverlapping([1, 2].as_ptr(), 2);
+            out.p_iv_server.copy_from_nonoverlapping([3, 4].as_ptr(), 2);
+            mat.p_returned_key_material.write_unaligned(out);
+        }
+        native.write_back(&thread, &mechanism).await?;
+        let out = params.as_object_ref()?.value("pReturnedKeyMaterial")?;
+        let out = out.as_object_ref()?;
+        for (field, expected) in [
+            ("hClientMacSecret", 11),
+            ("hServerMacSecret", 12),
+            ("hClientKey", 13),
+            ("hServerKey", 14),
+        ] {
+            assert_eq!(out.value(field)?.as_i64()?, expected, "{field}");
+        }
+        assert_eq!(&*out.value("pIVClient")?.as_byte_vec_ref()?, &[1, 2]);
+        assert_eq!(&*out.value("pIVServer")?.as_byte_vec_ref()?, &[3, 4]);
+        Ok(())
+    }
+
     #[test]
     fn test_ck_ulong_special_to_jlong() {
         assert_eq!(ck_ulong_special_to_jlong(CK_UNAVAILABLE_INFORMATION), -1);

@@ -684,6 +684,13 @@ impl DebugSession {
         // Numeric operations (Java binary numeric promotion).
         let (ln, rn) = (to_numeric(left)?, to_numeric(right)?);
         match (ln, rn) {
+            // JLS 15.19 promotes shift operands independently. A long shift distance
+            // does not widen an int left operand, and only its low five bits matter.
+            (Numeric::Int(a), Numeric::Long(b))
+                if matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr) =>
+            {
+                eval_int_binary(op, a, i32::from(b.to_le_bytes()[0]))
+            }
             (Numeric::Double(a), b) => eval_float_binary(op, a, b.as_f64(), false),
             (a, Numeric::Double(b)) => eval_float_binary(op, a.as_f64(), b, false),
             (Numeric::Float(a), b) => eval_float_binary(op, f64::from(a), b.as_f64(), true),
