@@ -25,7 +25,7 @@ mod native {
         CryptReleaseContext, FALSE, PROV_RSA_FULL, last_error_message, ptr,
     };
 
-    pub(super) fn acquire_context() -> std::result::Result<usize, String> {
+    pub(super) fn acquire_context() -> Result<usize, String> {
         let mut h_prov: usize = 0;
         // SAFETY: Acquires a verify-only CryptoAPI context for `CryptGenRandom`.
         let mut ok = unsafe {

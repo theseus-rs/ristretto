@@ -27,7 +27,7 @@ mod native {
         h_key: usize,
         input: &[u8],
         do_encrypt: bool,
-    ) -> std::result::Result<Vec<u8>, i32> {
+    ) -> Result<Vec<u8>, i32> {
         let Ok(in_len) = u32::try_from(input.len()) else {
             return Err(0x57); // ERROR_INVALID_PARAMETER
         };
@@ -93,7 +93,7 @@ mod native {
         h_key: usize,
         input: &[u8],
         do_encrypt: bool,
-    ) -> std::result::Result<Vec<u8>, i32> {
+    ) -> Result<Vec<u8>, i32> {
         let Ok(in_len) = u32::try_from(input.len()) else {
             return Err(0x8009_0027u32.cast_signed()); // NTE_INVALID_PARAMETER
         };

@@ -124,7 +124,7 @@ mod native {
         }
     }
 
-    pub(super) fn location_flag(location: i32) -> std::result::Result<u32, &'static str> {
+    pub(super) fn location_flag(location: i32) -> Result<u32, &'static str> {
         match location {
             0 => Ok(CERT_SYSTEM_STORE_CURRENT_USER),
             1 => Ok(CERT_SYSTEM_STORE_LOCAL_MACHINE),
@@ -354,7 +354,7 @@ mod native {
     pub(super) fn load_store_entries(
         store_name: &str,
         location: i32,
-    ) -> std::result::Result<Vec<StoreEntry>, String> {
+    ) -> Result<Vec<StoreEntry>, String> {
         let loc_flag = location_flag(location).map_err(ToString::to_string)?;
         let store_w = to_wide_null(store_name);
         // SAFETY: Opens the requested Windows system certificate store read-only.
@@ -435,7 +435,7 @@ mod native {
         cert_der: &[u8],
         h_crypt_prov: usize,
         h_crypt_key: usize,
-    ) -> std::result::Result<(), StoreCertError> {
+    ) -> Result<(), StoreCertError> {
         let loc_flag =
             location_flag(location).map_err(|m| StoreCertError::KeyStore(m.to_string()))?;
         let store_w = to_wide_null(store_name);
@@ -583,7 +583,7 @@ mod native {
         location: i32,
         alias: &str,
         cert_der: &[u8],
-    ) -> std::result::Result<(), StoreCertError> {
+    ) -> Result<(), StoreCertError> {
         let loc_flag =
             location_flag(location).map_err(|m| StoreCertError::KeyStore(m.to_string()))?;
         let store_w = to_wide_null(store_name);
@@ -653,9 +653,7 @@ mod native {
         Ok(())
     }
 
-    pub(super) fn destroy_key_container_native(
-        container_name: &str,
-    ) -> std::result::Result<(), String> {
+    pub(super) fn destroy_key_container_native(container_name: &str) -> Result<(), String> {
         let container_w = to_wide_null(container_name);
         let mut h_prov: usize = 0;
         // SAFETY: Deletes the named CryptoAPI key container.
@@ -688,7 +686,7 @@ mod native {
         Ok(())
     }
 
-    pub(super) fn remove_cng_key_native(k: usize) -> std::result::Result<(), String> {
+    pub(super) fn remove_cng_key_native(k: usize) -> Result<(), String> {
         if k == 0 {
             return Err("Null CNG key handle".to_string());
         }
@@ -703,7 +701,7 @@ mod native {
     pub(super) fn store_private_key_native(
         container_name: &str,
         key_blob: &[u8],
-    ) -> std::result::Result<(usize, usize), String> {
+    ) -> Result<(usize, usize), String> {
         let container_w = to_wide_null(container_name);
         let mut h_prov: usize = 0;
         // SAFETY: Creates a new key container for the imported private key.

@@ -93,9 +93,7 @@ mod native {
         }
     }
 
-    pub(super) fn import_capi_public_key(
-        key_blob: &[u8],
-    ) -> std::result::Result<(usize, usize), String> {
+    pub(super) fn import_capi_public_key(key_blob: &[u8]) -> Result<(usize, usize), String> {
         let mut h_prov: usize = 0;
         // SAFETY: Acquires ephemeral verify-only provider context.
         let mut ok = unsafe {
@@ -139,7 +137,7 @@ mod native {
         Ok((h_prov, h_key))
     }
 
-    pub(super) fn import_cng_ec_public_key(key_blob: &[u8]) -> std::result::Result<usize, String> {
+    pub(super) fn import_cng_ec_public_key(key_blob: &[u8]) -> Result<usize, String> {
         let mut h_prov: usize = 0;
         // SAFETY: Opens Microsoft Software Key Storage Provider.
         let hr = unsafe { NCryptOpenStorageProvider(&raw mut h_prov, MS_KEY_STORAGE_PROVIDER, 0) };
@@ -175,7 +173,7 @@ mod native {
         hash_alg: &str,
         hash: &[u8],
         no_hash_oid: bool,
-    ) -> std::result::Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, String> {
         let alg_id = map_capi_hash_alg(hash_alg)
             .ok_or_else(|| format!("Unsupported hash algorithm: {hash_alg}"))?;
         let mut h_hash: usize = 0;
@@ -253,7 +251,7 @@ mod native {
         hash_alg: &str,
         hash: &[u8],
         sig: &[u8],
-    ) -> std::result::Result<bool, String> {
+    ) -> Result<bool, String> {
         let alg_id = map_capi_hash_alg(hash_alg)
             .ok_or_else(|| format!("Unsupported hash algorithm: {hash_alg}"))?;
         let mut h_hash: usize = 0;
@@ -280,7 +278,7 @@ mod native {
     fn resolve_cng_key(
         h_prov: usize,
         h_key: usize,
-    ) -> std::result::Result<(usize, Option<OwnedNcryptObject>), String> {
+    ) -> Result<(usize, Option<OwnedNcryptObject>), String> {
         if h_key != 0 {
             let mut translated: usize = 0;
             // SAFETY: Translates legacy CAPI key handles into a temporary CNG key handle.
@@ -305,7 +303,7 @@ mod native {
         hash_alg: Option<&str>,
         h_prov: usize,
         h_key: usize,
-    ) -> std::result::Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, String> {
         let (cng_key, _translated_guard) = resolve_cng_key(h_prov, h_key)?;
         let alg_w = match hash_alg {
             Some(name) => map_cng_hash_alg(name)
@@ -374,7 +372,7 @@ mod native {
         hash_alg: Option<&str>,
         h_prov: usize,
         h_key: usize,
-    ) -> std::result::Result<bool, String> {
+    ) -> Result<bool, String> {
         let (cng_key, _translated_guard) = resolve_cng_key(h_prov, h_key)?;
         let alg_w = match hash_alg {
             Some(name) => map_cng_hash_alg(name)
