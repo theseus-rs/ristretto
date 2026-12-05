@@ -60,6 +60,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for Java compliant JDWP debugging CLI installation and Rust library usage.
 - **Ristretto `jdeps` dependency analyzer:** See [ristretto_jdeps](https://theseus-rs.github.io/ristretto/ristretto_jdeps/)
   for CLI installation and static bytecode dependency analysis APIs.
+- **Ristretto `jfr` recording tool:** See [ristretto_jfr](https://theseus-rs.github.io/ristretto/ristretto_jfr/)
+  for inspecting, filtering, viewing, scrubbing, and configuring Java Flight Recorder recordings.
 - **Ristretto `jimage` tool:** See [ristretto_jimage](https://theseus-rs.github.io/ristretto/ristretto_jimage/)
   for inspecting, listing, extracting, verifying, and creating JDK `lib/modules` JImage files.
 - **Ristretto `jlink` tool:** See [ristretto_jlink](https://theseus-rs.github.io/ristretto/ristretto_jlink/)
