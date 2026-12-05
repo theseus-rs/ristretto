@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 #[cfg(not(target_family = "wasm"))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Nanosecond tick frequency reported by `JVM.getTicksFrequency()` and chunk headers.
 pub const TICKS_PER_SECOND: i64 = 1_000_000_000;
@@ -663,7 +665,7 @@ impl JfrState {
 /// Returns wall-clock nanoseconds since Unix epoch.
 #[must_use]
 pub fn epoch_nanos_now() -> i64 {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -671,7 +673,7 @@ pub fn epoch_nanos_now() -> i64 {
             .and_then(|d| i64::try_from(d.as_nanos()).ok())
             .unwrap_or(0)
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     {
         0
     }
