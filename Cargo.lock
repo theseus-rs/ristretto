@@ -3700,6 +3700,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_jmod"
+version = "0.35.0"
+dependencies = [
+ "indexmap",
+ "jiff",
+ "regex",
+ "ristretto_classfile",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
 name = "ristretto_macros"
 version = "0.35.0"
 dependencies = [

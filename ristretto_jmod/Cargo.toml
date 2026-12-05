@@ -1,0 +1,47 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jmod archive library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jmod/"
+edition.workspace = true
+keywords = ["java", "jmod", "modules", "jpms", "cli"]
+license.workspace = true
+name = "ristretto_jmod"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "35C513D0-5645-486B-B4AB-1991A70CDF76"
+path-guid = "D1A119DA-8162-465C-8E1C-9437BB43A375"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jmod"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jmod"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+jiff = { workspace = true }
+regex = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+walkdir = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = []

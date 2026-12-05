@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jmod"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jmod",
+          "binstall": "cargo binstall ristretto_jmod"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

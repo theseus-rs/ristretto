@@ -48,6 +48,8 @@ Verified by **1,120 specification-anchored differential conformance cases** acro
   for shell, PowerShell, Homebrew, MSI, and Cargo installers.
 - **Ristretto `javac` compiler:** See [ristretto_javac](https://theseus-rs.github.io/ristretto/ristretto_javac/)
   for CLI installation and Rust embedding instructions.
+- **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)
+  for CLI installation and Rust library usage.
 - **Source & Rust crates:** Browse the repository on
   [GitHub](https://github.com/theseus-rs/ristretto) or embed
   [`ristretto_vm`](https://crates.io/crates/ristretto_vm) directly in Cargo projects.
