@@ -1,9 +1,8 @@
+use crate::sun::java2d::software::{BufImgRasterMeta, Java2DState};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -22,18 +21,42 @@ pub fn init_ids<T: Thread + 'static>(
     Any
 )]
 pub fn init_raster<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _icm = parameters.pop_reference()?;
-    let _scan_str = parameters.pop_int()?;
-    let _pix_str = parameters.pop_int()?;
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _bitoffset = parameters.pop_int()?;
-    let _offset = parameters.pop_int()?;
-    let _array = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.awt.image.BufImgSurfaceData.initRaster(Ljava/lang/Object;IIIIIILjava/awt/image/IndexColorModel;)V".to_string()).into())
+    let _icm = parameters.pop()?;
+    let scan_str = parameters.pop_int()?;
+    let pix_str = parameters.pop_int()?;
+    let height = parameters.pop_int()?;
+    let width = parameters.pop_int()?;
+    let bit_offset = parameters.pop_int()?;
+    let offset = parameters.pop_int()?;
+    let _array = parameters.pop()?;
+    let Ok(this_sd) = parameters.pop() else {
+        return Ok(None);
+    };
+    if this_sd.is_null() {
+        return Ok(None);
+    }
+
+    let vm = thread.vm()?;
+    let state = Java2DState::for_vm(vm.as_ref())?;
+    let handle = state.next_handle();
+    state.surfaces.write().insert(
+        handle,
+        BufImgRasterMeta {
+            offset,
+            bit_offset,
+            width,
+            height,
+            pix_stride: pix_str,
+            scan_stride: scan_str,
+        },
+    );
+    this_sd
+        .as_object_mut()?
+        .set_value("pData", Value::Long(handle))?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -49,24 +72,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_raster() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_init_raster() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = init_raster(
             thread,
             Parameters::new(vec![
                 Value::Object(None),
                 Value::Int(0),
                 Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
+                Value::Int(16),
+                Value::Int(16),
+                Value::Int(4),
+                Value::Int(64),
                 Value::Object(None),
             ]),
-        );
-        assert_eq!(
-            "sun.awt.image.BufImgSurfaceData.initRaster(Ljava/lang/Object;IIIIIILjava/awt/image/IndexColorModel;)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

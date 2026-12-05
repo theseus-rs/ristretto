@@ -1,6 +1,6 @@
 use crate::locale::detect_default_locale;
 use ahash::AHashMap;
-use ristretto_classfile::JAVA_8;
+use ristretto_classfile::{JAVA_8, JAVA_11};
 use ristretto_classloader::Value;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaObject;
@@ -120,6 +120,45 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     let minor_class_version = class_file_version.minor();
     let (language_owned, country_owned) = detect_default_locale();
     let country_owned = country_owned.unwrap_or_default();
+
+    if class_file_version <= &JAVA_11 {
+        #[cfg(target_os = "macos")]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.lwawt.macosx.LWCToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.CGraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.lwawt.macosx.CPrinterJob"),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.awt.windows.WToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.Win32GraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.awt.windows.WPrinterJob"),
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            properties.insert("awt.toolkit", Cow::Borrowed("sun.awt.X11.XToolkit"));
+            properties.insert(
+                "java.awt.graphicsenv",
+                Cow::Borrowed("sun.awt.X11GraphicsEnvironment"),
+            );
+            properties.insert(
+                "java.awt.printerjob",
+                Cow::Borrowed("sun.print.PSPrinterJob"),
+            );
+        }
+    }
 
     properties.insert("file.encoding", "UTF-8".into());
     properties.insert("file.separator", MAIN_SEPARATOR_STR.into());

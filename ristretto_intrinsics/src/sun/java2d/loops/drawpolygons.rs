@@ -1,9 +1,9 @@
+use crate::sun::java2d::software::rasterizer::bresenham_line;
+use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -11,19 +11,90 @@ use std::sync::Arc;
     Any
 )]
 pub fn draw_polygons<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _close = parameters.pop_bool()?;
-    let _trans_y = parameters.pop_int()?;
-    let _trans_x = parameters.pop_int()?;
-    let _num_polys = parameters.pop_int()?;
-    let _n_points = parameters.pop_reference()?;
-    let _y_points = parameters.pop_reference()?;
-    let _x_points = parameters.pop_reference()?;
-    let _s_data = parameters.pop_reference()?;
-    let _sg2d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.DrawPolygons.DrawPolygons(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;[I[I[IIIIZ)V".to_string()).into())
+    let close = parameters.pop_bool()?;
+    let trans_y = parameters.pop_int()?;
+    let trans_x = parameters.pop_int()?;
+    let num_polys = parameters.pop_int()?;
+    let n_points_val = parameters.pop()?;
+    let y_points_val = parameters.pop()?;
+    let x_points_val = parameters.pop()?;
+    let s_data = parameters.pop()?;
+    let sg2d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if num_polys <= 0
+        || sg2d.is_null()
+        || s_data.is_null()
+        || x_points_val.is_null()
+        || y_points_val.is_null()
+        || n_points_val.is_null()
+    {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let Some(dst_desc) = SurfaceDesc::from_surface_data(vm.as_ref(), &s_data)? else {
+        return Ok(None);
+    };
+    let ctx = Sg2dDrawContext::from_sg2d(&sg2d, None)?;
+    if ctx.clip.is_empty() {
+        return Ok(None);
+    }
+
+    let xs: Vec<i32> = x_points_val.as_int_vec_ref()?.to_vec();
+    let ys: Vec<i32> = y_points_val.as_int_vec_ref()?.to_vec();
+    let ns: Vec<i32> = n_points_val.as_int_vec_ref()?.to_vec();
+    let poly_count = usize::try_from(num_polys).unwrap_or(0).min(ns.len());
+
+    dst_desc.with_writer(|writer| {
+        let mut offset = 0usize;
+        for &raw_n in ns.iter().take(poly_count) {
+            let n = usize::try_from(raw_n.max(0)).unwrap_or(0);
+            if n == 0 || offset + n > xs.len().min(ys.len()) {
+                offset = offset.saturating_add(n);
+                continue;
+            }
+            if n == 1 {
+                let px = xs.get(offset).copied().unwrap_or(0).saturating_add(trans_x);
+                let py = ys.get(offset).copied().unwrap_or(0).saturating_add(trans_y);
+                if px >= 0
+                    && py >= 0
+                    && px < writer.width()
+                    && py < writer.height()
+                    && ctx.clip.contains(px, py)
+                {
+                    writer.blend_pixel(px, py, ctx.color_argb, ctx.composite, 255);
+                }
+                offset += 1;
+                continue;
+            }
+
+            let seg_count = if close && n > 2 { n } else { n - 1 };
+            for i in 0..seg_count {
+                let i0 = offset + i;
+                let i1 = offset + ((i + 1) % n);
+                let x0 = xs.get(i0).copied().unwrap_or(0).saturating_add(trans_x);
+                let y0 = ys.get(i0).copied().unwrap_or(0).saturating_add(trans_y);
+                let x1 = xs.get(i1).copied().unwrap_or(0).saturating_add(trans_x);
+                let y1 = ys.get(i1).copied().unwrap_or(0).saturating_add(trans_y);
+                let include_last = !close && i + 1 == seg_count;
+                bresenham_line(x0, y0, x1, y1, include_last, |px, py| {
+                    if px >= 0
+                        && py >= 0
+                        && px < writer.width()
+                        && py < writer.height()
+                        && ctx.clip.contains(px, py)
+                    {
+                        writer.blend_pixel(px, py, ctx.color_argb, ctx.composite, 255);
+                    }
+                });
+            }
+            offset += n;
+        }
+    })?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -31,8 +102,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_draw_polygons() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_draw_polygons_null() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = draw_polygons(
             thread,
             Parameters::new(vec![
@@ -46,10 +117,8 @@ mod tests {
                 Value::Int(0),
                 Value::from(false),
             ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.DrawPolygons.DrawPolygons(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;[I[I[IIIIZ)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

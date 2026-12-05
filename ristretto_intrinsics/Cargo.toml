@@ -37,6 +37,7 @@ ristretto_classloader = { path = "../ristretto_classloader", version = "0.35.0",
 ristretto_gc = { path = "../ristretto_gc", version = "0.35.0" }
 ristretto_macros = { path = "../ristretto_macros", version = "0.35.0" }
 ristretto_types = { path = "../ristretto_types", version = "0.35.0" }
+swash = { workspace = true }
 tracing = { workspace = true }
 zerocopy = { workspace = true }
 zip = { workspace = true, features = ["deflate"] }

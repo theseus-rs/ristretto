@@ -118,6 +118,7 @@ sha2 = "0.11.1"
 smallvec = "1.16.6"
 socket2 = "0.6.5"
 stacker = "0.1.25"
+swash = "0.2.10"
 syn = "3.0.10"
 # GPU monitoring requires statx, which older release target sysroots do not provide.
 sysinfo = { version = "0.40.4", default-features = false, features = ["disk", "network", "system"] }

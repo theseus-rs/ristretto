@@ -55,10 +55,7 @@ pub fn init_display<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/Win32GraphicsEnvironment.initDisplay()V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/Win32GraphicsEnvironment.isVistaOS()Z", Any)]
@@ -66,10 +63,7 @@ pub fn is_vista_os<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/Win32GraphicsEnvironment.isVistaOS()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(true)))
 }
 
 #[cfg(test)]
@@ -117,22 +111,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_display() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_display(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/Win32GraphicsEnvironment.initDisplay()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_display() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_display(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_is_vista_os() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_vista_os(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/Win32GraphicsEnvironment.isVistaOS()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_is_vista_os() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = is_vista_os(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(true)));
+        Ok(())
     }
 }

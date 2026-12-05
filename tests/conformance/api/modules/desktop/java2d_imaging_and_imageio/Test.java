@@ -1,0 +1,100 @@
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.geom.AffineTransform;
+import java.awt.image.AffineTransformOp;
+import java.awt.image.BufferedImage;
+import java.awt.image.ByteLookupTable;
+import java.awt.image.ConvolveOp;
+import java.awt.image.Kernel;
+import java.awt.image.LookupOp;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import javax.imageio.ImageIO;
+
+public class Test {
+    private static void assertNear(String label, int actual, int expected, int tol) {
+        if (Math.abs(actual - expected) > tol) {
+            throw new AssertionError(label + ": expected " + expected + " +/- " + tol + ", got " + actual);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // 1. ImagingLib ConvolveOp (3x3 uniform box blur with EDGE_NO_OP & EDGE_ZERO_FILL)
+        BufferedImage src = new BufferedImage(12, 12, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = src.createGraphics();
+        g.setColor(new Color(90, 150, 210));
+        g.fillRect(0, 0, 12, 12);
+        g.dispose();
+
+        float[] box = new float[9];
+        for (int i = 0; i < 9; i++) {
+            box[i] = 1.0f / 9.0f;
+        }
+        Kernel kernel = new Kernel(3, 3, box);
+        ConvolveOp convNoOp = new ConvolveOp(kernel, ConvolveOp.EDGE_NO_OP, null);
+        BufferedImage blurred = convNoOp.filter(src, null);
+        int center = blurred.getRGB(6, 6);
+        assertNear("convolve-center-r", (center >>> 16) & 0xFF, 90, 2);
+        assertNear("convolve-center-g", (center >>> 8) & 0xFF, 150, 2);
+        assertNear("convolve-center-b", center & 0xFF, 210, 2);
+        int borderNoOp = blurred.getRGB(0, 0);
+        assertNear("convolve-border-noop-r", (borderNoOp >>> 16) & 0xFF, 90, 2);
+
+        ConvolveOp convZero = new ConvolveOp(kernel, ConvolveOp.EDGE_ZERO_FILL, null);
+        BufferedImage zeroEdge = convZero.filter(src, null);
+        if ((zeroEdge.getRGB(0, 0) & 0x00FFFFFF) != 0) {
+            throw new AssertionError("expected zero border on EDGE_ZERO_FILL");
+        }
+
+        // 2. ImagingLib AffineTransformOp (2x scale)
+        AffineTransformOp scaleOp = new AffineTransformOp(
+            AffineTransform.getScaleInstance(2.0, 2.0),
+            AffineTransformOp.TYPE_BILINEAR
+        );
+        BufferedImage scaled = scaleOp.filter(src, null);
+        if (scaled.getWidth() != 24 || scaled.getHeight() != 24) {
+            throw new AssertionError("unexpected scaled dimensions: " + scaled.getWidth() + "x" + scaled.getHeight());
+        }
+        assertNear("xform-r", (scaled.getRGB(10, 10) >>> 16) & 0xFF, 90, 2);
+
+        // 3. ImagingLib LookupOp (byte inversion LUT)
+        byte[] invert = new byte[256];
+        for (int i = 0; i < 256; i++) {
+            invert[i] = (byte) (255 - i);
+        }
+        LookupOp lookupOp = new LookupOp(new ByteLookupTable(0, invert), null);
+        BufferedImage inverted = lookupOp.filter(src, null);
+        int invPx = inverted.getRGB(6, 6);
+        assertNear("lookup-r", (invPx >>> 16) & 0xFF, 165, 1);
+        assertNear("lookup-g", (invPx >>> 8) & 0xFF, 105, 1);
+        assertNear("lookup-b", invPx & 0xFF, 45, 1);
+
+        // 4. ImageIO PNG, GIF, and JPEG roundtrips
+        BufferedImage sample = new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB);
+        Graphics2D sg = sample.createGraphics();
+        sg.setColor(new Color(220, 40, 80));
+        sg.fillRect(0, 0, 8, 16);
+        sg.setColor(new Color(30, 180, 200));
+        sg.fillRect(8, 0, 8, 16);
+        sg.dispose();
+
+        for (String fmt : new String[]{"png", "gif", "jpg"}) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            boolean wrote = ImageIO.write(sample, fmt, baos);
+            if (!wrote || baos.size() == 0) {
+                throw new AssertionError("ImageIO.write failed for " + fmt);
+            }
+            BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(baos.toByteArray()));
+            if (decoded == null || decoded.getWidth() != 16 || decoded.getHeight() != 16) {
+                throw new AssertionError("ImageIO.read failed for " + fmt);
+            }
+            int tol = "jpg".equals(fmt) ? 25 : 2;
+            int left = decoded.getRGB(3, 8);
+            int right = decoded.getRGB(12, 8);
+            assertNear(fmt + "-left-r", (left >>> 16) & 0xFF, 220, tol);
+            assertNear(fmt + "-right-b", right & 0xFF, 200, tol);
+        }
+
+        System.out.println("JAVA2D_IMAGING_AND_IMAGEIO_OK");
+    }
+}
