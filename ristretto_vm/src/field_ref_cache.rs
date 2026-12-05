@@ -390,7 +390,8 @@ pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<R
         return Ok(resolved.clone());
     }
     let thread = frame.thread()?;
-    resolve_field_reference(&thread, frame.class(), entry, index).await
+    resolve_field_reference_in_class_file(&thread, frame.class(), frame.class_file(), entry, index)
+        .await
 }
 
 /// Resolution shared by interpreter frames and owning JIT contexts. The entry
@@ -401,11 +402,28 @@ pub(crate) async fn resolve_field_reference(
     entry: &FieldRefEntry,
     index: u16,
 ) -> Result<Arc<ResolvedFieldRef>> {
+    if caller.redefinition_version() == 0 {
+        resolve_field_reference_in_class_file(thread, caller, caller.class_file(), entry, index)
+            .await
+    } else {
+        let cf = caller.current_class_file();
+        resolve_field_reference_in_class_file(thread, caller, &cf, entry, index).await
+    }
+}
+
+/// Resolution against a specific `ClassFile` constant pool (EMCP-safe across class redefinition).
+pub(crate) async fn resolve_field_reference_in_class_file(
+    thread: &crate::Thread,
+    caller: &Arc<Class>,
+    class_file: &ristretto_classfile::ClassFile<'static>,
+    entry: &FieldRefEntry,
+    index: u16,
+) -> Result<Arc<ResolvedFieldRef>> {
     if let Some(resolved) = entry.get() {
         return Ok(resolved.clone());
     }
 
-    let pool = caller.constant_pool();
+    let pool = &class_file.constant_pool;
     let (class_index, name_and_type) = pool.try_get_field_ref(index)?;
     let (name_index, descriptor_index) = pool.try_get_name_and_type(*name_and_type)?;
     let name = pool.try_get_utf8(*name_index)?.to_string();

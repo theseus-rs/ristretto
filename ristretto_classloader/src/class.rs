@@ -590,6 +590,16 @@ pub enum InitializationAction {
     },
 }
 
+/// Swappable payload installed when a class is redefined or retransformed via
+/// `java.lang.instrument.Instrumentation`.
+#[derive(Debug)]
+struct RedefinedClassPayload {
+    version: u64,
+    class_file: Arc<ClassFile<'static>>,
+    methods: IndexMap<String, Arc<Method>>,
+    source_file: Option<String>,
+}
+
 /// A representation of a Java class.
 ///
 /// # Field Initialization Semantics (HotSpot-Compatible)
@@ -652,11 +662,19 @@ pub struct Class {
     name_str: String,
     /// Set only by an explicit hidden-class definition.
     hidden: bool,
+    /// Set only by an explicit VM-anonymous class definition (`Unsafe.defineAnonymousClass`).
+    anonymous: bool,
     dynamic_nest_host: OnceLock<Arc<Self>>,
     /// The base element class of an object array, including hidden-definition metadata.
     array_base_class: Option<Arc<Self>>,
     source_file: Option<String>,
     class_file: Arc<ClassFile<'static>>,
+    /// Swapped atomically on `Instrumentation.{redefineClasses,retransformClasses}`.
+    redefined_payload: ristretto_gc::sync::RwLock<Option<Arc<RedefinedClassPayload>>>,
+    /// Monotonic redefinition version (`0` = never redefined, avoiding locks on the common path).
+    redefinition_version: AtomicU64,
+    /// Pre-retransformable classfile bytes preserved for `Instrumentation.retransformClasses`.
+    retransform_base_bytes: ristretto_gc::sync::RwLock<Option<Arc<[u8]>>>,
     parent: RwLock<Option<Arc<Self>>>,
     /// Published after linking; ancestor slots are a stable prefix of descendant layouts.
     field_layout: OnceLock<InstanceLayout>,
@@ -686,6 +704,11 @@ pub struct Class {
     methods: IndexMap<String, Arc<Method>>,
     object: RwLock<Option<Value>>,
     protection_domain: RwLock<Option<Value>>,
+    signers: RwLock<Option<Value>>,
+    /// Live-object constant pool patches installed by `Unsafe.defineAnonymousClass`.
+    constant_pool_patches: RwLock<Option<AHashMap<u16, Value>>>,
+    /// Fast-path guard avoiding lock acquisition when no constant pool patches are installed.
+    has_constant_pool_patches: AtomicBool,
     /// The initialization state of the class
     /// [JVMS §5.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.5).
     initialization_state: RwLock<InitializationState>,
@@ -717,7 +740,7 @@ impl Class {
         class_loader: Option<Weak<ClassLoader>>,
         class_file: Arc<ClassFile<'static>>,
     ) -> Result<Arc<Self>> {
-        Self::from_definition(class_loader, class_file, false, None)
+        Self::from_definition(class_loader, class_file, false, false, None)
     }
 
     /// Construct a VM-generated array class with its resolved base element metadata.
@@ -726,8 +749,13 @@ impl Class {
         class_file: ClassFile<'static>,
         array_base_class: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
-        let class =
-            Self::from_definition(class_loader, Arc::new(class_file), false, array_base_class)?;
+        let class = Self::from_definition(
+            class_loader,
+            Arc::new(class_file),
+            false,
+            false,
+            array_base_class,
+        )?;
         // Arrays have no class file or bytecode to verify. Their synthetic metadata
         // includes an array descriptor as the name and FINAL | ABSTRACT flags,
         // which are not valid for an ordinary class-file definition.
@@ -743,6 +771,7 @@ impl Class {
         class_loader: Option<Weak<ClassLoader>>,
         mut class_file: Arc<ClassFile<'static>>,
         hidden: bool,
+        anonymous: bool,
         array_base_class: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let mut source_file = None;
@@ -836,9 +865,13 @@ impl Class {
             name,
             name_str,
             hidden,
+            anonymous,
             array_base_class,
             source_file,
             class_file,
+            redefined_payload: ristretto_gc::sync::RwLock::new(None),
+            redefinition_version: AtomicU64::new(0),
+            retransform_base_bytes: ristretto_gc::sync::RwLock::new(None),
             parent: RwLock::new(None),
             dynamic_nest_host: OnceLock::new(),
             field_layout: OnceLock::new(),
@@ -853,6 +886,9 @@ impl Class {
             methods,
             object: RwLock::new(None),
             protection_domain: RwLock::new(None),
+            signers: RwLock::new(None),
+            constant_pool_patches: RwLock::new(None),
+            has_constant_pool_patches: AtomicBool::new(false),
             initialization_state: RwLock::new(InitializationState::NotInitialized),
             initialized: AtomicBool::new(false),
             initialization_notify: Notify::new(),
@@ -886,7 +922,32 @@ impl Class {
             .constant_pool
             .set(class_file.this_class, Constant::Class(hidden_name_index))?;
 
-        Self::from_definition(class_loader, Arc::new(class_file), true, None)
+        Self::from_definition(class_loader, Arc::new(class_file), true, false, None)
+    }
+
+    /// Creates a VM-anonymous class (`Unsafe.defineAnonymousClass`) with a unique name suffix.
+    ///
+    /// Unlike [`Self::from_hidden`], `is_hidden()` remains `false`, while the internal name uses
+    /// `{original_name}+0x{suffix:016x}` so package-name extraction stays identical to the host
+    /// package and multiple definitions from identical bytes never collide.
+    ///
+    /// # Errors
+    ///
+    /// if the class file cannot be read.
+    pub fn from_anonymous(
+        class_loader: Option<Weak<ClassLoader>>,
+        mut class_file: ClassFile<'static>,
+        suffix: u64,
+    ) -> Result<Arc<Self>> {
+        let original_name = class_file.class_name()?.to_rust_string();
+        let anonymous_name = format!("{original_name}+0x{suffix:016x}");
+
+        let anonymous_name_index = class_file.constant_pool.add_utf8(&anonymous_name)?;
+        class_file
+            .constant_pool
+            .set(class_file.this_class, Constant::Class(anonymous_name_index))?;
+
+        Self::from_definition(class_loader, Arc::new(class_file), false, true, None)
     }
 
     /// Add synthetic fields for the class. Ensures no duplicates are added.
@@ -977,11 +1038,11 @@ impl Class {
     #[must_use]
     pub fn public_name(&self) -> String {
         let name = self.name();
-        let hidden_component = self
+        let suffixed_component = self
             .array_base_class
             .as_ref()
-            .is_some_and(|class| class.is_hidden());
-        if (self.is_hidden() || hidden_component)
+            .is_some_and(|class| class.hidden || class.anonymous);
+        if (self.hidden || self.anonymous || suffixed_component)
             && let Some((binary_name, suffix)) = name.rsplit_once("+0x")
         {
             let mut public_name = String::with_capacity(name.len());
@@ -1346,6 +1407,247 @@ impl Class {
     #[must_use]
     pub fn class_file(&self) -> &ClassFile<'static> {
         &self.class_file
+    }
+
+    /// Get the latest `Arc<ClassFile>` for this class, reflecting any `Instrumentation`
+    /// redefinition.
+    #[must_use]
+    pub fn current_class_file(&self) -> Arc<ClassFile<'static>> {
+        if self.redefinition_version.load(Ordering::Acquire) == 0 {
+            return Arc::clone(&self.class_file);
+        }
+        self.redefined_payload.read().as_ref().map_or_else(
+            || Arc::clone(&self.class_file),
+            |p| Arc::clone(&p.class_file),
+        )
+    }
+
+    /// Get the latest source file name for this class, reflecting any redefinition.
+    #[must_use]
+    pub fn current_source_file(&self) -> Option<String> {
+        if self.redefinition_version.load(Ordering::Acquire) == 0 {
+            return self.source_file.clone();
+        }
+        self.redefined_payload
+            .read()
+            .as_ref()
+            .map_or_else(|| self.source_file.clone(), |p| p.source_file.clone())
+    }
+
+    /// Get the monotonic redefinition version (`0` if never redefined).
+    #[must_use]
+    pub fn redefinition_version(&self) -> u64 {
+        self.redefinition_version.load(Ordering::Acquire)
+    }
+
+    /// Get the base class file bytes retained for `Instrumentation.retransformClasses`.
+    #[must_use]
+    pub fn retransform_base_bytes(&self) -> Option<Arc<[u8]>> {
+        self.retransform_base_bytes.read().clone()
+    }
+
+    /// Set the base class file bytes retained for `Instrumentation.retransformClasses`.
+    pub fn set_retransform_base_bytes(&self, bytes: Option<Arc<[u8]>>) {
+        *self.retransform_base_bytes.write() = bytes;
+    }
+
+    /// Validate that `new_class_file` preserves schema compatibility with this class for
+    /// `Instrumentation.redefineClasses` / `retransformClasses`.
+    ///
+    /// # Errors
+    /// Returns an error describing the incompatible schema change if the class name, modifiers,
+    /// hierarchy, fields, or method signatures changed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "JVMS/JVMTI redefinition schema validation checks class, hierarchy, fields, and methods in one pass"
+    )]
+    pub fn validate_redefinition(
+        &self,
+        new_class_file: &ClassFile<'static>,
+    ) -> std::result::Result<(), String> {
+        let current = self.current_class_file();
+        let old_name = current.class_name().map_err(|e| e.to_string())?;
+        let new_name = new_class_file.class_name().map_err(|e| e.to_string())?;
+        if old_name != new_name {
+            return Err(format!("class name changed from {old_name} to {new_name}"));
+        }
+        let schema_class_flags = ClassAccessFlags::PUBLIC
+            | ClassAccessFlags::FINAL
+            | ClassAccessFlags::INTERFACE
+            | ClassAccessFlags::ABSTRACT
+            | ClassAccessFlags::ANNOTATION
+            | ClassAccessFlags::ENUM;
+        if (current.access_flags & schema_class_flags)
+            != (new_class_file.access_flags & schema_class_flags)
+        {
+            return Err(format!("class modifiers changed for {old_name}"));
+        }
+        let old_super = if current.super_class == 0 {
+            None
+        } else {
+            Some(
+                current
+                    .constant_pool
+                    .try_get_class(current.super_class)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let new_super = if new_class_file.super_class == 0 {
+            None
+        } else {
+            Some(
+                new_class_file
+                    .constant_pool
+                    .try_get_class(new_class_file.super_class)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        if old_super != new_super {
+            return Err(format!("superclass changed for {old_name}"));
+        }
+        let old_ifaces: std::result::Result<Vec<_>, _> = current
+            .interfaces
+            .iter()
+            .map(|&idx| current.constant_pool.try_get_class(idx))
+            .collect();
+        let new_ifaces: std::result::Result<Vec<_>, _> = new_class_file
+            .interfaces
+            .iter()
+            .map(|&idx| new_class_file.constant_pool.try_get_class(idx))
+            .collect();
+        if old_ifaces.map_err(|e| e.to_string())? != new_ifaces.map_err(|e| e.to_string())? {
+            return Err(format!("interfaces changed for {old_name}"));
+        }
+        if current.fields.len() != new_class_file.fields.len() {
+            return Err(format!("field count changed for {old_name}"));
+        }
+        for (old_field, new_field) in current.fields.iter().zip(new_class_file.fields.iter()) {
+            let old_field_name = current
+                .constant_pool
+                .try_get_utf8(old_field.name_index)
+                .map_err(|e| e.to_string())?;
+            let new_field_name = new_class_file
+                .constant_pool
+                .try_get_utf8(new_field.name_index)
+                .map_err(|e| e.to_string())?;
+            let old_field_desc = current
+                .constant_pool
+                .try_get_utf8(old_field.descriptor_index)
+                .map_err(|e| e.to_string())?;
+            let new_field_desc = new_class_file
+                .constant_pool
+                .try_get_utf8(new_field.descriptor_index)
+                .map_err(|e| e.to_string())?;
+            if old_field_name != new_field_name
+                || old_field_desc != new_field_desc
+                || old_field.access_flags != new_field.access_flags
+            {
+                return Err(format!(
+                    "field schema changed for {old_name}.{old_field_name}:{old_field_desc}"
+                ));
+            }
+        }
+        if current.methods.len() != new_class_file.methods.len() {
+            return Err(format!("method count changed for {old_name}"));
+        }
+        let mut old_sigs: Vec<(String, String, MethodAccessFlags)> =
+            Vec::with_capacity(current.methods.len());
+        for old_m in &current.methods {
+            let name = current
+                .constant_pool
+                .try_get_utf8(old_m.name_index)
+                .map_err(|e| e.to_string())?
+                .to_rust_string();
+            let desc = current
+                .constant_pool
+                .try_get_utf8(old_m.descriptor_index)
+                .map_err(|e| e.to_string())?
+                .to_rust_string();
+            old_sigs.push((name, desc, old_m.access_flags));
+        }
+        let mut new_sigs: Vec<(String, String, MethodAccessFlags)> =
+            Vec::with_capacity(new_class_file.methods.len());
+        for new_m in &new_class_file.methods {
+            let name = new_class_file
+                .constant_pool
+                .try_get_utf8(new_m.name_index)
+                .map_err(|e| e.to_string())?
+                .to_rust_string();
+            let desc = new_class_file
+                .constant_pool
+                .try_get_utf8(new_m.descriptor_index)
+                .map_err(|e| e.to_string())?
+                .to_rust_string();
+            new_sigs.push((name, desc, new_m.access_flags));
+        }
+        old_sigs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        new_sigs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let schema_method_flags = MethodAccessFlags::PUBLIC
+            | MethodAccessFlags::PRIVATE
+            | MethodAccessFlags::PROTECTED
+            | MethodAccessFlags::STATIC
+            | MethodAccessFlags::FINAL
+            | MethodAccessFlags::NATIVE
+            | MethodAccessFlags::ABSTRACT;
+        for ((on, od, of), (nn, nd, nf)) in old_sigs.iter().zip(new_sigs.iter()) {
+            if on != nn || od != nd || (*of & schema_method_flags) != (*nf & schema_method_flags) {
+                return Err(format!("method schema changed for {old_name}.{on}{od}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically install a validated replacement `ClassFile` payload on this `Class`, preserving
+    /// `Arc<Class>` identity, static storage, instance layout, and active EMCP frames.
+    ///
+    /// # Errors
+    /// Returns an error if method metadata cannot be built from `new_class_file`.
+    pub fn apply_redefinition(
+        &self,
+        mut new_class_file: ClassFile<'static>,
+        new_retransform_base_bytes: Option<Arc<[u8]>>,
+    ) -> Result<u64> {
+        if new_class_file.code_source_url.is_none() {
+            new_class_file
+                .code_source_url
+                .clone_from(&self.class_file.code_source_url);
+        }
+        let source_file = new_class_file.attributes.iter().find_map(|attribute| {
+            if let Attribute::SourceFile {
+                source_file_index, ..
+            } = attribute
+            {
+                new_class_file
+                    .constant_pool
+                    .try_get_utf8(*source_file_index)
+                    .ok()
+                    .map(JavaStr::to_rust_string)
+            } else {
+                None
+            }
+        });
+        let class_file = Arc::new(new_class_file);
+        let mut methods = IndexMap::with_capacity(class_file.methods.len());
+        for index in 0..class_file.methods.len() {
+            let method = Arc::new(Method::from_shared(&class_file, index)?);
+            let signature = [method.name(), method.descriptor()].concat();
+            methods.insert(signature, method);
+        }
+        let mut payload_guard = self.redefined_payload.write();
+        let next_version = self.redefinition_version.load(Ordering::Acquire) + 1;
+        *payload_guard = Some(Arc::new(RedefinedClassPayload {
+            version: next_version,
+            class_file,
+            methods,
+            source_file,
+        }));
+        self.redefinition_version
+            .store(next_version, Ordering::Release);
+        drop(payload_guard);
+        if let Some(base_bytes) = new_retransform_base_bytes {
+            *self.retransform_base_bytes.write() = Some(base_bytes);
+        }
+        Ok(next_version)
     }
 
     /// Get the parent class.
@@ -2223,6 +2525,11 @@ impl Class {
     /// Get all methods.
     #[must_use]
     pub fn methods(&self) -> Vec<Arc<Method>> {
+        if self.redefinition_version.load(Ordering::Acquire) != 0
+            && let Some(payload) = self.redefined_payload.read().as_ref()
+        {
+            return payload.methods.values().cloned().collect();
+        }
         self.methods.values().cloned().collect()
     }
 
@@ -2250,6 +2557,26 @@ impl Class {
         let name = name.as_ref();
         let descriptor = descriptor.as_ref();
         let signature = [name, descriptor].concat();
+        if self.redefinition_version.load(Ordering::Acquire) != 0
+            && let Some(payload) = self.redefined_payload.read().as_ref()
+        {
+            if let Some(method) = payload.methods.get(&signature) {
+                return Some(method.clone());
+            }
+            if let Some(polymorphic_descriptor) = POLYMORPHIC_METHODS.get(&(self.name(), name)) {
+                if self.name() == "java/lang/invoke/VarHandle"
+                    && let Some((_, result @ ("V" | "Z"))) = polymorphic_descriptor.rsplit_once(')')
+                    && descriptor.rsplit_once(')').map(|(_, ty)| ty) != Some(result)
+                {
+                    return None;
+                }
+                let poly_sig = [name, polymorphic_descriptor].concat();
+                if let Some(method) = payload.methods.get(&poly_sig) {
+                    return Some(method.clone());
+                }
+            }
+            return None;
+        }
         if let Some(method) = self.methods.get(&signature) {
             return Some(method.clone());
         }
@@ -2373,6 +2700,73 @@ impl Class {
         Ok(())
     }
 
+    /// Get the signers array (`Object[]`) associated with the class, if any.
+    ///
+    /// # Errors
+    ///
+    /// if the signers cannot be accessed due to a poisoned lock.
+    pub fn signers(&self) -> Result<Option<Value>> {
+        let guard = self
+            .signers
+            .read()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        Ok(guard.clone())
+    }
+
+    /// Set the signers array (`Object[]`) associated with the class.
+    ///
+    /// # Errors
+    ///
+    /// if the signers cannot be set due to a poisoned lock.
+    pub fn set_signers(&self, signers: Option<Value>) -> Result<()> {
+        let mut guard = self
+            .signers
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        *guard = signers;
+        Ok(())
+    }
+
+    /// Look up a live-object constant pool patch installed for `index`, if any.
+    ///
+    /// # Errors
+    ///
+    /// if the constant pool patches cannot be accessed due to a poisoned lock.
+    pub fn constant_pool_patch(&self, index: u16) -> Result<Option<Value>> {
+        if !self.has_constant_pool_patches.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let guard = self
+            .constant_pool_patches
+            .read()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        Ok(guard
+            .as_ref()
+            .and_then(|patches| patches.get(&index).cloned()))
+    }
+
+    /// Install live-object constant pool patches for an anonymous class.
+    ///
+    /// # Errors
+    ///
+    /// if the constant pool patches cannot be stored due to a poisoned lock.
+    pub fn set_constant_pool_patches(&self, patches: AHashMap<u16, Value>) -> Result<()> {
+        let mut guard = self
+            .constant_pool_patches
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        if patches.is_empty() {
+            *guard = None;
+            self.has_constant_pool_patches
+                .store(false, Ordering::Release);
+        } else {
+            *guard = Some(patches);
+            self.has_constant_pool_patches
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Determine if this class is a subclass of the given class.
     ///
     /// # Errors
@@ -2452,6 +2846,16 @@ impl ristretto_gc::HeapOwner for Class {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .protection_domain
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .signers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.has_constant_pool_patches
+            .store(false, Ordering::Release);
+        *self
+            .constant_pool_patches
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }

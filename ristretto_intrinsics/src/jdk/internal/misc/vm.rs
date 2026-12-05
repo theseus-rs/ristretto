@@ -1,9 +1,8 @@
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual};
-use ristretto_classloader::Value;
+use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread};
+use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -33,14 +32,19 @@ pub fn get_nano_time_adjustment<T: Thread + 'static>(
     "jdk/internal/misc/VM.getRuntimeArguments()[Ljava/lang/String;",
     GreaterThanOrEqual(JAVA_11)
 )]
-pub fn get_runtime_arguments<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_runtime_arguments<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.misc.VM.getRuntimeArguments()[Ljava/lang/String;".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let args = vm.runtime_arguments();
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(arg.as_str().to_object(&thread).await?);
+    }
+    let string_array_class = thread.class("[Ljava/lang/String;").await?;
+    let reference = Reference::try_from((string_array_class, values))?;
+    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.getegid()J", GreaterThanOrEqual(JAVA_11))]
@@ -48,7 +52,17 @@ pub fn getegid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.misc.VM.getegid()J".to_string()).into())
+    #[cfg(unix)]
+    {
+        #[expect(unsafe_code, reason = "POSIX getegid syscall")]
+        // SAFETY: `libc::getegid` is an infallible POSIX syscall with no pointer arguments.
+        let egid = unsafe { libc::getegid() };
+        Ok(Some(Value::Long(i64::from(egid))))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some(Value::Long(-1)))
+    }
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.geteuid()J", GreaterThanOrEqual(JAVA_11))]
@@ -56,7 +70,17 @@ pub fn geteuid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.misc.VM.geteuid()J".to_string()).into())
+    #[cfg(unix)]
+    {
+        #[expect(unsafe_code, reason = "POSIX geteuid syscall")]
+        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no pointer arguments.
+        let euid = unsafe { libc::geteuid() };
+        Ok(Some(Value::Long(i64::from(euid))))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some(Value::Long(-1)))
+    }
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.getgid()J", GreaterThanOrEqual(JAVA_11))]
@@ -64,7 +88,17 @@ pub fn getgid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.misc.VM.getgid()J".to_string()).into())
+    #[cfg(unix)]
+    {
+        #[expect(unsafe_code, reason = "POSIX getgid syscall")]
+        // SAFETY: `libc::getgid` is an infallible POSIX syscall with no pointer arguments.
+        let gid = unsafe { libc::getgid() };
+        Ok(Some(Value::Long(i64::from(gid))))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some(Value::Long(-1)))
+    }
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.getuid()J", GreaterThanOrEqual(JAVA_11))]
@@ -72,7 +106,17 @@ pub fn getuid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.misc.VM.getuid()J".to_string()).into())
+    #[cfg(unix)]
+    {
+        #[expect(unsafe_code, reason = "POSIX getuid syscall")]
+        // SAFETY: `libc::getuid` is an infallible POSIX syscall with no pointer arguments.
+        let uid = unsafe { libc::getuid() };
+        Ok(Some(Value::Long(i64::from(uid))))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some(Value::Long(-1)))
+    }
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.initialize()V", GreaterThanOrEqual(JAVA_11))]
@@ -164,53 +208,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_runtime_arguments() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_runtime_arguments(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.misc.VM.getRuntimeArguments()[Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_runtime_arguments() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let value = get_runtime_arguments(thread, Parameters::default())
+            .await?
+            .expect("arguments");
+        let args: Vec<Value> = value.try_into()?;
+        assert_eq!(args, Vec::<Value>::new());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_getegid() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = getegid(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.misc.VM.getegid()J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_getegid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let value = getegid(thread, Parameters::default())?
+            .expect("egid")
+            .as_i64()?;
+        #[cfg(unix)]
+        assert!(value >= 0);
+        #[cfg(not(unix))]
+        assert_eq!(value, -1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_geteuid() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = geteuid(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.misc.VM.geteuid()J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_geteuid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let value = geteuid(thread, Parameters::default())?
+            .expect("euid")
+            .as_i64()?;
+        #[cfg(unix)]
+        assert!(value >= 0);
+        #[cfg(not(unix))]
+        assert_eq!(value, -1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_getgid() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = getgid(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.misc.VM.getgid()J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_getgid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let value = getgid(thread, Parameters::default())?
+            .expect("gid")
+            .as_i64()?;
+        #[cfg(unix)]
+        assert!(value >= 0);
+        #[cfg(not(unix))]
+        assert_eq!(value, -1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_getuid() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = getuid(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.misc.VM.getuid()J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_getuid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let value = getuid(thread, Parameters::default())?
+            .expect("uid")
+            .as_i64()?;
+        #[cfg(unix)]
+        assert!(value >= 0);
+        #[cfg(not(unix))]
+        assert_eq!(value, -1);
+        Ok(())
     }
 
     #[tokio::test]

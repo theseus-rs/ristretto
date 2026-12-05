@@ -160,6 +160,7 @@ mod tests {
             entries: vec![entry("hello.txt"), entry("world.txt")],
             comment: Vec::new(),
             starts_with_loc: true,
+            message: ristretto_gc::sync::RwLock::new(None),
         };
         let handle = register_zip_context(&thread, context)?;
         let jar_value = create_jar_file_object(&thread, handle).await?;
@@ -183,6 +184,7 @@ mod tests {
             ],
             comment: Vec::new(),
             starts_with_loc: true,
+            message: ristretto_gc::sync::RwLock::new(None),
         };
         let handle = register_zip_context(&thread, context)?;
         let jar_value = create_jar_file_object(&thread, handle).await?;
@@ -217,6 +219,7 @@ mod tests {
             ],
             comment: Vec::new(),
             starts_with_loc: true,
+            message: ristretto_gc::sync::RwLock::new(None),
         };
         let handle = register_zip_context(&thread, context)?;
         let jar_value = create_jar_file_object(&thread, handle).await?;
@@ -247,6 +250,7 @@ mod tests {
             entries: vec![entry("META-INF"), entry("META-INFORMATION/data.txt")],
             comment: Vec::new(),
             starts_with_loc: true,
+            message: ristretto_gc::sync::RwLock::new(None),
         };
         let handle = register_zip_context(&thread, context)?;
         let jar_value = create_jar_file_object(&thread, handle).await?;

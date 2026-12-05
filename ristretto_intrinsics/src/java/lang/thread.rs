@@ -118,10 +118,10 @@ pub async fn count_stack_frames<T: Thread + 'static>(
 )]
 pub async fn current_carrier_thread<T: Thread + 'static>(
     thread: Arc<T>,
-    parameters: Parameters,
+    _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // TODO: correct this once threading is implemented
-    current_thread(thread, parameters).await
+    let carrier = thread.carrier_object().await;
+    Ok(Some(carrier))
 }
 
 #[intrinsic_method("java/lang/Thread.currentThread()Ljava/lang/Thread;", Any)]
@@ -133,40 +133,128 @@ pub async fn current_thread<T: Thread + 'static>(
     Ok(Some(thread))
 }
 
-/// Builds a `[Ljava/lang/StackTraceElement;` array for the given Java `Thread` object, or returns
-/// `Value::Object(None)` if the thread is null or not alive.
-async fn build_thread_stack_trace<T: Thread + 'static>(
+/// Returns `true` for internal continuation/virtual-thread frames hidden from default stack
+/// traces and `StackWalker` walks (matching `HotSpot`'s `@Hidden` frames on Loom internals).
+#[must_use]
+pub(crate) fn is_hidden_continuation_frame(
+    class: &ristretto_classloader::Class,
+    method: &ristretto_classloader::Method,
+) -> bool {
+    let cname = class.name();
+    if cname == "jdk/internal/vm/Continuation"
+        || cname.starts_with("java/lang/VirtualThread$VThreadContinuation")
+        || (cname == "java/lang/Thread" && method.name() == "runWith")
+    {
+        return true;
+    }
+    cname == "java/lang/VirtualThread"
+        && matches!(
+            method.name(),
+            "yieldContinuation"
+                | "runContinuation"
+                | "mount"
+                | "unmount"
+                | "afterYield"
+                | "afterDone"
+        )
+}
+
+/// Builds a `[Ljava/lang/StackTraceElement;` array for the given Java `Thread` object (platform
+/// or virtual), or returns `Value::Object(None)` if the thread is null or not alive.
+pub(crate) async fn build_thread_stack_trace<T: Thread + 'static>(
     thread: &Arc<T>,
     target_thread: &Value,
 ) -> Result<Value> {
     if target_thread.is_null() {
         return Ok(Value::Object(None));
     }
-    let eetop = target_thread
-        .as_object_ref()?
-        .value("eetop")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    if eetop <= 0 {
-        return Ok(Value::Object(None));
-    }
-    let Ok(target_id) = u64::try_from(eetop) else {
-        return Ok(Value::Object(None));
-    };
 
     let vm = thread.vm()?;
-    let target_vm_thread = {
-        let Some(handle) = vm.thread_handles().get(&target_id).await else {
+    let is_virtual = target_thread
+        .as_object_ref()
+        .is_ok_and(|obj| obj.class().name() == "java/lang/VirtualThread");
+
+    let frames: Vec<Arc<T::Frame>> = if is_virtual {
+        let (state, carrier_thread, cont) = {
+            let obj = target_thread.as_object_ref()?;
+            let state = obj.value("state").and_then(|v| v.as_i32()).unwrap_or(0);
+            let carrier = obj.value("carrierThread").unwrap_or(Value::Object(None));
+            let cont = obj.value("cont").unwrap_or(Value::Object(None));
+            (state, carrier, cont)
+        };
+        // NEW (0) or TERMINATED (99) virtual threads have no stack trace.
+        if state == 0 || state == 99 {
+            return Ok(Value::Object(None));
+        }
+        if !carrier_thread.is_null() {
+            let carrier_eetop = carrier_thread
+                .as_object_ref()
+                .ok()
+                .and_then(|obj| obj.value("eetop").ok())
+                .and_then(|v| v.as_i64().ok())
+                .unwrap_or(0);
+            let Ok(carrier_id) = u64::try_from(carrier_eetop) else {
+                return Ok(Value::Object(None));
+            };
+            if carrier_id == thread.id() {
+                thread.frames_for_current_continuation(None).await?
+            } else {
+                let target_vm_thread = {
+                    let Some(handle) = vm.thread_handles().get(&carrier_id).await else {
+                        return Ok(Value::Object(None));
+                    };
+                    handle.thread.clone()
+                };
+                return build_stack_trace_elements(
+                    thread,
+                    &vm,
+                    &target_vm_thread
+                        .frames_for_current_continuation(None)
+                        .await?,
+                )
+                .await;
+            }
+        } else if !cont.is_null() {
+            thread.continuation_frames(&cont).await?
+        } else {
+            return Ok(Value::Object(None));
+        }
+    } else {
+        let eetop = target_thread
+            .as_object_ref()?
+            .value("eetop")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if eetop <= 0 {
+            return Ok(Value::Object(None));
+        }
+        let Ok(target_id) = u64::try_from(eetop) else {
             return Ok(Value::Object(None));
         };
-        handle.thread.clone()
+        let target_vm_thread = {
+            let Some(handle) = vm.thread_handles().get(&target_id).await else {
+                return Ok(Value::Object(None));
+            };
+            handle.thread.clone()
+        };
+        return build_stack_trace_elements(thread, &vm, &target_vm_thread.frames().await?).await;
     };
 
-    let frames = target_vm_thread.frames().await?;
+    build_stack_trace_elements(thread, &vm, &frames).await
+}
+
+async fn build_stack_trace_elements<T: Thread + 'static, F: Frame>(
+    thread: &Arc<T>,
+    vm: &Arc<T::Vm>,
+    frames: &[Arc<F>],
+) -> Result<Value> {
     let mut elements = Vec::with_capacity(frames.len());
     for frame in frames.iter().rev() {
         let class = frame.class();
         let method = frame.method();
+        if is_hidden_continuation_frame(class, method) {
+            continue;
+        }
         let pc = frame.program_counter();
         let declaring_class = class.name().replace('/', ".").to_object(thread).await?;
         let method_name = method.name().to_object(thread).await?;
@@ -253,14 +341,12 @@ pub fn ensure_materialized_for_stack_walk<T: Thread + 'static>(
     "java/lang/Thread.findScopedValueBindings()Ljava/lang/Object;",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn find_scoped_value_bindings<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn find_scoped_value_bindings<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.findScopedValueBindings()Ljava/lang/Object;".to_string(),
-    )
-    .into())
+    let bindings = thread.find_scoped_value_bindings().await?;
+    Ok(Some(bindings))
 }
 
 #[derive(Debug)]
@@ -323,7 +409,7 @@ pub async fn get_threads<T: Thread + 'static>(
 
     for vm_thread_handle in thread_handles.values() {
         let vm_thread = &vm_thread_handle.thread;
-        let thread_object = vm_thread.java_object().await;
+        let thread_object = vm_thread.carrier_object().await;
         let is_alive = thread_object
             .as_object_ref()
             .ok()
@@ -353,7 +439,9 @@ pub fn holds_lock<T: Thread + 'static>(
     if let Some(id) = monitor_id {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        return Ok(Some(Value::from(monitor.is_owned_by(thread.id()))));
+        return Ok(Some(Value::from(
+            monitor.is_owned_by(thread.logical_thread_id()),
+        )));
     }
     Ok(Some(Value::from(false)))
 }
@@ -419,29 +507,26 @@ pub fn resume_0<T: Thread + 'static>(
     "java/lang/Thread.scopedValueCache()[Ljava/lang/Object;",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn scoped_value_cache<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn scoped_value_cache<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.scopedValueCache()[Ljava/lang/Object;".to_string(),
-    )
-    .into())
+    let cache = thread.scoped_value_cache().await;
+    Ok(Some(cache))
 }
 
 #[intrinsic_method(
     "java/lang/Thread.setCurrentThread(Ljava/lang/Thread;)V",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn set_current_thread<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn set_current_thread<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _thread = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.setCurrentThread(Ljava/lang/Thread;)V".to_string(),
-    )
-    .into())
+    let target = parameters.pop()?;
+    let _carrier = parameters.pop()?;
+    thread.set_current_thread(target).await;
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Thread.setNativeName(Ljava/lang/String;)V", Any)]
@@ -545,15 +630,13 @@ pub fn set_priority_0<T: Thread + 'static>(
     "java/lang/Thread.setScopedValueCache([Ljava/lang/Object;)V",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn set_scoped_value_cache<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn set_scoped_value_cache<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _cache = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.Thread.setScopedValueCache([Ljava/lang/Object;)V".to_string(),
-    )
-    .into())
+    let cache = parameters.pop()?;
+    thread.set_scoped_value_cache(cache).await;
+    Ok(None)
 }
 
 #[intrinsic_method("java/lang/Thread.sleep(J)V", LessThanOrEqual(JAVA_17))]
@@ -575,13 +658,13 @@ pub async fn sleep<T: Thread + 'static>(
 
     #[cfg(not(target_family = "wasm"))]
     {
-        let thread_object = thread.java_object().await;
-        let _ = set_thread_status(&thread_object, ThreadState::TIMED_WAITING);
+        let carrier_object = thread.carrier_object().await;
+        let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
         let interrupted = thread.sleep(duration).await;
-        let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
+        let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
         if interrupted {
             let _ = thread.is_interrupted(true);
-            clear_thread_interrupted_flag(&thread_object);
+            clear_thread_interrupted_flag(&carrier_object);
             return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
         }
     }
@@ -617,13 +700,13 @@ pub async fn sleep_nanos_0<T: Thread + 'static>(
 
     #[cfg(not(target_family = "wasm"))]
     {
-        let thread_object = thread.java_object().await;
-        let _ = set_thread_status(&thread_object, ThreadState::TIMED_WAITING);
+        let carrier_object = thread.carrier_object().await;
+        let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
         let interrupted = thread.sleep(duration).await;
-        let _ = set_thread_status(&thread_object, ThreadState::RUNNABLE);
+        let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
         if interrupted {
             let _ = thread.is_interrupted(true);
-            clear_thread_interrupted_flag(&thread_object);
+            clear_thread_interrupted_flag(&carrier_object);
             return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
         }
     }
@@ -1006,13 +1089,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_find_scoped_value_bindings() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = find_scoped_value_bindings(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.Thread.findScopedValueBindings()Ljava/lang/Object;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_find_scoped_value_bindings() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = find_scoped_value_bindings(thread, Parameters::default()).await?;
+        assert_eq!(result, Some(Value::Object(None)));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1109,23 +1190,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scoped_value_cache() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = scoped_value_cache(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.Thread.scopedValueCache()[Ljava/lang/Object;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_scoped_value_cache() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = scoped_value_cache(thread, Parameters::default()).await?;
+        assert_eq!(result, Some(Value::Object(None)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_set_current_thread() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_current_thread(thread, Parameters::new(vec![Value::Object(None)]));
+    async fn test_set_current_thread() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let carrier = thread.carrier_object().await;
+        let virtual_thread = vm.object("java/lang/Thread", "", &[] as &[Value]).await?;
+        virtual_thread
+            .as_object_mut()?
+            .set_value("tid", Value::Long(42))?;
+
+        let result = set_current_thread(
+            thread.clone(),
+            Parameters::new(vec![carrier.clone(), virtual_thread.clone()]),
+        )
+        .await?;
+        assert_eq!(result, None);
         assert_eq!(
-            "java.lang.Thread.setCurrentThread(Ljava/lang/Thread;)V",
-            result.unwrap_err().to_string()
+            current_thread(thread.clone(), Parameters::default()).await?,
+            Some(virtual_thread)
         );
+        assert_eq!(
+            current_carrier_thread(thread.clone(), Parameters::default()).await?,
+            Some(carrier.clone())
+        );
+        assert_ne!(thread.logical_thread_id(), thread.id());
+
+        let result = set_current_thread(
+            thread.clone(),
+            Parameters::new(vec![carrier.clone(), carrier.clone()]),
+        )
+        .await?;
+        assert_eq!(result, None);
+        assert_eq!(
+            current_thread(thread.clone(), Parameters::default()).await?,
+            Some(carrier)
+        );
+        assert_eq!(thread.logical_thread_id(), thread.id());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1141,13 +1249,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_scoped_value_cache() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_scoped_value_cache(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "java.lang.Thread.setScopedValueCache([Ljava/lang/Object;)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_set_scoped_value_cache() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let array_class = thread.class("[Ljava/lang/Object;").await?;
+        let cache = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((array_class, vec![Value::Object(None); 4]))?,
+        )
+        .await?;
+        let result =
+            set_scoped_value_cache(thread.clone(), Parameters::new(vec![cache.clone()])).await?;
+        assert_eq!(result, None);
+        let fetched = scoped_value_cache(thread, Parameters::default()).await?;
+        assert_eq!(fetched, Some(cache));
+        Ok(())
     }
 
     #[tokio::test]

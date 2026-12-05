@@ -18,11 +18,11 @@ use crate::JavaError::{
     ArithmeticException, ArrayIndexOutOfBoundsException, ClassCastException,
     NegativeArraySizeException, NullPointerException, StackOverflowError,
 };
-use crate::instruction::method_resolver::resolve_method_ref_for_class;
+use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{
     check_new_target, convert_error_to_throwable, create_multidimensional_array, is_instance_of,
-    resolve_reference_constant, resolve_symbolic_class, select_interface_target_for_thread,
-    select_virtual_target_for_thread, store_reference_array,
+    resolve_reference_constant_in_class_file, resolve_symbolic_class,
+    select_interface_target_for_thread, select_virtual_target_for_thread, store_reference_array,
 };
 use crate::method_ref_cache::InvokeKind;
 use crate::{Result, Thread, VM};
@@ -423,11 +423,20 @@ where
     out
 }
 
-/// Reconstructs a cloned `Arc<Class>` from a pinned `class_ptr` retained in `FastIcTable`.
+/// Retains both the declaring `Class` and the exact `ClassFile` version compiled into a
+/// `FastFunction` (or an inlined callee) so slow-path constant-pool resolution stays EMCP-safe
+/// even if the class is concurrently redefined while an older compiled frame is on stack.
+#[derive(Debug)]
+pub(crate) struct CompiledClassOwner {
+    pub(crate) class: Arc<Class>,
+    pub(crate) class_file: Arc<ristretto_classfile::ClassFile<'static>>,
+}
+
+/// Reconstructs a cloned `Arc<CompiledClassOwner>` from a pinned `class_ptr` retained in `FastIcTable`.
 #[inline]
-unsafe fn arc_class_from_ptr(class_ptr: *const u8) -> Arc<Class> {
-    let raw = class_ptr.cast::<Class>();
-    // SAFETY: `class_ptr` came from `Arc::as_ptr(&class)` and is kept alive by `FastIcTable`.
+unsafe fn arc_owner_from_ptr(class_ptr: *const u8) -> Arc<CompiledClassOwner> {
+    let raw = class_ptr.cast::<CompiledClassOwner>();
+    // SAFETY: `class_ptr` came from `Arc::as_ptr(&owner)` and is kept alive by `FastIcTable`.
     unsafe {
         Arc::increment_strong_count(raw);
         Arc::from_raw(raw)
@@ -479,7 +488,9 @@ fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
             .get(i + 1)
             .map_or(cur_bci, |child| child.caller_bci as usize);
         // SAFETY: `class_ptr` is retained in `ic_table.owners`.
-        let class = unsafe { arc_class_from_ptr(entry.class_ptr as *const u8) };
+        let class = unsafe { arc_owner_from_ptr(entry.class_ptr as *const u8) }
+            .class
+            .clone();
         // SAFETY: `method_ptr` is retained in `ic_table.owners`.
         let method = unsafe { arc_method_from_ptr(entry.method_ptr) };
         frames.push((class, method, next_bci));
@@ -520,7 +531,9 @@ impl<'a> FastStackSyncGuard<'a> {
                 entry_bci = Some(outer_bci);
             } else {
                 // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
-                let class = unsafe { arc_class_from_ptr(sf.class_ptr as *const u8) };
+                let class = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) }
+                    .class
+                    .clone();
                 // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
                 let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
                 extra_frames.push((class, method, outer_bci));
@@ -551,7 +564,12 @@ fn record_error(
     bci: i32,
     err: crate::Error,
 ) {
-    if matches!(err, crate::Error::Exit(_)) {
+    if matches!(
+        err,
+        crate::Error::Exit(_)
+            | crate::Error::ContinuationYield
+            | crate::Error::ContinuationPreempt { .. }
+    ) {
         jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
         vm_ctx.pending_exception_root = None;
         vm_ctx.pending_host_error = Some(err);
@@ -731,15 +749,17 @@ extern "C" fn jit_fast_alloc_object_slow(
             }
 
             // First-time resolution & initialization (or `Reference` subclass / large instance).
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 check_new_target(&target)?;
                 if !target.is_initialized()? {
@@ -922,15 +942,17 @@ extern "C" fn jit_fast_anewarray_slow(
             // Resolve array class FIRST (JVMS: resolution errors precede NegativeArraySizeException?
             // Actually JVMS §6.5.anewarray resolves class or checks count; resolving first populates IC).
             if type_id == 0 {
-                // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-                let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+                // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+                let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+                let caller_class = owner.class.clone();
+                let caller_cf = owner.class_file.clone();
                 // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
                 let ic_table = unsafe { &*ic_table_ptr };
                 let thread = vm_ctx.thread.clone();
                 let gc = vm_ctx.gc.clone();
                 let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                     let component =
                         resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                     let array_class = thread.array_class(&component, 1).await?;
@@ -1026,12 +1048,14 @@ extern "C" fn jit_fast_multianewarray_slow(
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: JIT stack-allocates `dims_len` initialized `i32` counts live for this copy.
             let dims = unsafe { std::slice::from_raw_parts(dims_ptr, dims_len as usize) }.to_vec();
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let array_class =
                     resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 let mut sizes = Vec::with_capacity(dims.len());
@@ -1070,8 +1094,10 @@ extern "C" fn jit_fast_getfield_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1084,13 +1110,16 @@ extern "C" fn jit_fast_getfield_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let vm = thread.vm()?;
-                let field_refs = vm.field_ref_cache().for_class(&caller_class);
+                let field_refs = vm
+                    .field_ref_cache()
+                    .for_class_file(&caller_class, Some(&caller_cf));
                 let entry = field_refs.get(cp_index).ok_or(
                     ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
                 )?;
-                let resolved = crate::field_ref_cache::resolve_field_reference(
+                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
+                    &caller_cf,
                     entry,
                     cp_index,
                 )
@@ -1156,8 +1185,10 @@ extern "C" fn jit_fast_putfield_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1177,13 +1208,16 @@ extern "C" fn jit_fast_putfield_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let vm = thread.vm()?;
-                let field_refs = vm.field_ref_cache().for_class(&caller_class);
+                let field_refs = vm
+                    .field_ref_cache()
+                    .for_class_file(&caller_class, Some(&caller_cf));
                 let entry = field_refs.get(cp_index).ok_or(
                     ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
                 )?;
-                let resolved = crate::field_ref_cache::resolve_field_reference(
+                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
+                    &caller_cf,
                     entry,
                     cp_index,
                 )
@@ -1244,8 +1278,10 @@ extern "C" fn jit_fast_getstatic_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1255,13 +1291,16 @@ extern "C" fn jit_fast_getstatic_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let vm = thread.vm()?;
-                let field_refs = vm.field_ref_cache().for_class(&caller_class);
+                let field_refs = vm
+                    .field_ref_cache()
+                    .for_class_file(&caller_class, Some(&caller_cf));
                 let entry = field_refs.get(cp_index).ok_or(
                     ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
                 )?;
-                let resolved = crate::field_ref_cache::resolve_field_reference(
+                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
+                    &caller_cf,
                     entry,
                     cp_index,
                 )
@@ -1315,8 +1354,10 @@ extern "C" fn jit_fast_putstatic_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1334,13 +1375,16 @@ extern "C" fn jit_fast_putstatic_slow(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let vm = thread.vm()?;
-                let field_refs = vm.field_ref_cache().for_class(&caller_class);
+                let field_refs = vm
+                    .field_ref_cache()
+                    .for_class_file(&caller_class, Some(&caller_cf));
                 let entry = field_refs.get(cp_index).ok_or(
                     ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
                 )?;
-                let resolved = crate::field_ref_cache::resolve_field_reference(
+                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
+                    &caller_cf,
                     entry,
                     cp_index,
                 )
@@ -1433,8 +1477,10 @@ extern "C" fn jit_fast_checkcast_slow(
             else {
                 return;
             };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1442,7 +1488,7 @@ extern "C" fn jit_fast_checkcast_slow(
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 populate_type_check_ic(ic, ic_table, &target, &gc);
                 if !is_instance_of(&thread, &obj_rooted, &target).await? {
@@ -1484,8 +1530,10 @@ extern "C" fn jit_fast_instanceof_slow(
             else {
                 return 0;
             };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1493,7 +1541,7 @@ extern "C" fn jit_fast_instanceof_slow(
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 populate_type_check_ic(ic, ic_table, &target, &gc);
                 let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
@@ -1567,12 +1615,20 @@ extern "C" fn jit_fast_ldc_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                resolve_reference_constant(&thread, &caller_class, cp_index).await
+                resolve_reference_constant_in_class_file(
+                    &thread,
+                    &caller_class,
+                    &caller_cf,
+                    cp_index,
+                )
+                .await
             });
             match res {
                 Ok(Value::Object(Some(obj))) => obj.header_ptr() as usize as i64,
@@ -1607,8 +1663,10 @@ extern "C" fn jit_fast_invoke_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `CallIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -1649,9 +1707,14 @@ extern "C" fn jit_fast_invoke_slow(
                     .is_ok_and(|r| r.declaring_class.name() == "java/lang/Object");
             let resolved_res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
-                let resolved =
-                    resolve_method_ref_for_class(&thread, &caller_class, cp_index, invoke_kind)
-                        .await?;
+                let resolved = resolve_method_ref_for_class_file(
+                    &thread,
+                    &caller_class,
+                    Some(&caller_cf),
+                    cp_index,
+                    invoke_kind,
+                )
+                .await?;
                 let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
                 let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
                 let has_recv = invoke_kind != InvokeKind::Static;
@@ -1957,12 +2020,14 @@ extern "C" fn jit_fast_exception_matches(
             let Some(exc_obj) = vm_ctx.pending_exception_root.clone() else {
                 return 0;
             };
-            // SAFETY: `class_ptr` is an `Arc<Class>` pointer retained by the compiled function's IC table.
-            let caller_class = unsafe { arc_class_from_ptr(class_ptr) };
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(catch_type_idx)?;
-                let class_name = caller_class.constant_pool().try_get_class(cp_index)?;
+                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let catch_class = thread
                     .load_referenced_class(&caller_class, class_name)
                     .await?;

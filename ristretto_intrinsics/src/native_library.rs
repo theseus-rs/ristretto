@@ -149,6 +149,43 @@ impl NativeLibraries {
         Ok((handle, JniVersion::V1_6))
     }
 
+    /// Loads a dynamic native library without deduplicating by name, returning a fresh handle.
+    ///
+    /// Used by `jdk.internal.loader.RawNativeLibraries` (`SymbolLookup.libraryLookup`) so each
+    /// independent `Arena` owns its own reference-counted host library handle and unloading one
+    /// arena cannot invalidate another arena's lookup into the same library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host dynamic loader cannot open `name`.
+    pub fn load_raw(&self, name: &str) -> Result<i64> {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = name;
+            Err(UnsatisfiedLinkError(
+                "dynamic native libraries are not supported on WebAssembly".to_string(),
+            )
+            .into())
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // SAFETY: loading arbitrary native code is the operation requested by
+            // RawNativeLibraries.load0 / SymbolLookup.libraryLookup. The OS dynamic loader
+            // maintains an internal reference count per open handle until `Library` is dropped.
+            let library = unsafe { Library::new(Path::new(name)) }
+                .map_err(|error| UnsatisfiedLinkError(error.to_string()))?;
+            let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            self.libraries.write().insert(
+                handle,
+                LoadedLibrary {
+                    name: name.to_string(),
+                    kind: LibraryKind::Dynamic(library),
+                },
+            );
+            Ok(handle)
+        }
+    }
+
     /// Looks up a native symbol in the library identified by `handle`.
     #[must_use]
     pub fn find(&self, handle: i64, name: &str) -> Option<i64> {
@@ -235,6 +272,17 @@ pub fn libraries<V: VM + ?Sized>(vm: &V) -> Result<Arc<NativeLibraries>> {
     vm.resource_manager().get_or_init(NativeLibraries::default)
 }
 
+/// Whether this host target supports the native Foreign Function & Memory (FFM) linker.
+pub const FFM_SUPPORTED: bool = cfg!(all(
+    not(target_family = "wasm"),
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows"
+    )
+));
+
 /// Returns true for standard-library native libraries implemented by Ristretto intrinsics.
 #[must_use]
 pub fn is_intrinsic_native_library(path: &str) -> bool {
@@ -250,6 +298,7 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "extnet"
             | "fontmanager"
             | "freetype"
+            | "instrument"
             | "javajpeg"
             | "jpeg"
             | "jimage"
@@ -261,7 +310,7 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "sctp"
             | "unpack"
             | "zip"
-    )
+    ) || (FFM_SUPPORTED && stem == "fallbackLinker")
 }
 
 #[cfg(test)]

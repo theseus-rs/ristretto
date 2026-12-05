@@ -38,8 +38,37 @@ pub async fn define_class_0<T: Thread + 'static>(
         ristretto_types::Error::InternalError("defineClass0 range overflow".into())
     })?;
     let class_bytes = bounds::range(&bytes, offset..end, "Proxy.defineClass0 bytes")?;
+    let vm = thread.vm()?;
+    let mut retransform_base_bytes: Option<Vec<u8>> = None;
+    let transformed_owned: Vec<u8>;
+    let effective_bytes: &[u8] = if ristretto_types::InstrumentationManager::try_for_vm(&*vm)
+        .is_some_and(|mgr| mgr.has_active_transformers())
+    {
+        let parsed_name = ClassFile::from_bytes(class_bytes)
+            .map_err(|error| ClassFormatError(error.to_string()))?
+            .class_name()
+            .map_err(|error| ClassFormatError(error.to_string()))?
+            .to_str_lossy()
+            .into_owned();
+        let (final_bytes, base_bytes) = thread
+            .transform_class_file_bytes(ristretto_types::ClassTransformRequest {
+                class_loader: &class_loader,
+                module: &Value::Object(None),
+                class_name: &parsed_name,
+                class_being_redefined: &Value::Object(None),
+                protection_domain: &Value::Object(None),
+                classfile_buffer: class_bytes.to_vec(),
+                is_retransform: false,
+            })
+            .await?;
+        retransform_base_bytes = Some(base_bytes);
+        transformed_owned = final_bytes;
+        &transformed_owned
+    } else {
+        class_bytes
+    };
 
-    let class_file = match ClassFile::from_bytes(class_bytes) {
+    let class_file = match ClassFile::from_bytes(effective_bytes) {
         Ok(class_file) => class_file,
         Err(error) => {
             error!("ClassFormatError in Proxy.defineClass0: {error}");
@@ -49,6 +78,9 @@ pub async fn define_class_0<T: Thread + 'static>(
 
     let defining_loader = defining_class_loader(&thread, &class_loader).await?;
     let class = Class::from(defining_loader, class_file)?;
+    if let Some(base) = retransform_base_bytes {
+        class.set_retransform_base_bytes(Some(Arc::from(base)));
+    }
     thread.register_class(class.clone()).await?;
     let class_object = class.to_object(&thread).await?;
 

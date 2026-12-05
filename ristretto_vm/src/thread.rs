@@ -13,6 +13,7 @@ use crate::java_object::JavaObject;
 use crate::rust_value::process_values;
 use crate::{Frame, Result, VM};
 
+use portable_atomic::AtomicU64;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
 use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
@@ -44,9 +45,17 @@ const NATIVE_STACK_RED_ZONE: usize = 512 * 1024;
 // Tighter native stack red zone allowed while constructing/unwinding a StackOverflowError.
 const NATIVE_STACK_RESERVE_RED_ZONE: usize = 128 * 1024;
 
+#[path = "continuation.rs"]
+mod continuation;
+use continuation::MountedContinuation;
+pub(crate) use continuation::clear_registry as clear_continuations;
+
 #[path = "explicit_monitors.rs"]
 mod explicit_monitors;
 use explicit_monitors::ExplicitMonitors;
+
+#[path = "instrumentation.rs"]
+mod instrumentation;
 
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
@@ -450,6 +459,7 @@ struct StackEntry {
     state: Option<FrameState>,
     slots: usize,
     has_return_type: bool,
+    is_jit: bool,
     monitor: MonitorGuard,
     _scoped_access: Option<Arc<ScopedAccess>>,
 }
@@ -492,10 +502,21 @@ impl JavaStack {
 
     /// Intrinsics, synchronization and JIT decisions must use the full dispatch boundary.
     /// The registry and compiler configuration are immutable for the lifetime of this VM.
+    #[cfg(test)]
     fn can_push_interpreted(&mut self, vm: &VM, call: &MethodCall) -> bool {
-        if vm
-            .compiler()
-            .is_some_and(|compiler| !compiler.is_interpreted())
+        self.can_push_interpreted_in(vm, call, false)
+    }
+
+    fn can_push_interpreted_in(
+        &mut self,
+        vm: &VM,
+        call: &MethodCall,
+        in_continuation: bool,
+    ) -> bool {
+        if (!in_continuation
+            && vm
+                .compiler()
+                .is_some_and(|compiler| !compiler.is_interpreted()))
             || call.method.is_native()
             || call.method.is_scoped_memory_access()
             || call
@@ -569,6 +590,7 @@ impl JavaStack {
             state: Some(state),
             slots,
             has_return_type,
+            is_jit: false,
             monitor: MonitorGuard::default(),
             _scoped_access: None,
         });
@@ -600,6 +622,7 @@ impl JavaStack {
             state: Some(state),
             slots,
             has_return_type,
+            is_jit: false,
             monitor,
             _scoped_access: scoped_access,
         });
@@ -652,6 +675,7 @@ impl JavaStack {
             state: None,
             slots,
             has_return_type,
+            is_jit: true,
             monitor,
             _scoped_access: None,
         });
@@ -677,6 +701,7 @@ impl JavaStack {
             state: None,
             slots: 0,
             has_return_type: false,
+            is_jit: true,
             monitor: MonitorGuard(None),
             _scoped_access: None,
         });
@@ -842,10 +867,15 @@ impl ParkState {
 #[derive(Debug)]
 pub struct Thread {
     id: u64,
+    logical_thread_id: AtomicU64,
     vm: Weak<VM>,
     thread: Weak<Self>,
     name: Arc<RwLock<String>>,
-    java_object: Arc<RwLock<Value>>,
+    carrier_object: Arc<RwLock<Value>>,
+    current_thread: Arc<RwLock<Value>>,
+    scoped_value_cache: Arc<RwLock<Value>>,
+    mounted_continuations: parking_lot::RwLock<Vec<MountedContinuation>>,
+    pin_count: AtomicU32,
     stack: parking_lot::RwLock<JavaStack>,
     instruction_yield_count: AtomicU32,
     explicit_monitors: ExplicitMonitors,
@@ -854,6 +884,7 @@ pub struct Thread {
     /// recursion when `loadClass()` internally triggers further class resolution.
     /// Uses `std::sync::Mutex` (not tokio) so it can be accessed from `Drop`.
     java_cl_loading: Mutex<HashSet<(ristretto_gc::ObjectId, String)>>,
+    transforming_classes: Mutex<HashSet<(Option<ristretto_gc::ObjectId>, String)>>,
     verifying_classes: Mutex<HashSet<usize>>,
     park_state: ParkState,
 }
@@ -953,15 +984,21 @@ impl Thread {
         let java_object = Value::Object(None);
         let thread = Arc::new_cyclic(|thread| Self {
             id,
+            logical_thread_id: AtomicU64::new(id),
             vm: vm_ref,
             thread: thread.clone(),
             name: Arc::new(RwLock::new(name)),
-            java_object: Arc::new(RwLock::new(java_object)),
+            carrier_object: Arc::new(RwLock::new(java_object.clone())),
+            current_thread: Arc::new(RwLock::new(java_object)),
+            scoped_value_cache: Arc::new(RwLock::new(Value::Object(None))),
+            mounted_continuations: parking_lot::RwLock::new(Vec::new()),
+            pin_count: AtomicU32::new(0),
             stack: parking_lot::RwLock::new(JavaStack::new(max_stack_slots)),
             instruction_yield_count: AtomicU32::new(0),
             explicit_monitors: ExplicitMonitors::default(),
             gc_context,
             java_cl_loading: Mutex::new(HashSet::new()),
+            transforming_classes: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
         });
@@ -984,9 +1021,15 @@ impl Thread {
         thread
     }
 
-    /// Get the identifier of the thread.
+    /// Get the identifier of the carrier thread.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Get the logical thread identifier used for monitor ownership and locking.
+    #[inline]
+    pub fn logical_thread_id(&self) -> u64 {
+        self.logical_thread_id.load(Ordering::Acquire)
     }
 
     /// Record a bytecode and return whether the executor should yield.
@@ -1040,16 +1083,107 @@ impl Thread {
         *name = new_name.to_string();
     }
 
-    /// Get the Java object for this thread.
+    /// Get the Java object for the currently mounted logical thread (`Thread.currentThread()`).
     pub async fn java_object(&self) -> Value {
-        let object = self.java_object.read().await;
+        let object = self.current_thread.read().await;
         object.clone()
     }
 
-    /// Set the Java thread object for this thread.
+    /// Set the carrier Java thread object for this platform thread.
     pub async fn set_java_object(&self, new_java_object: Value) {
-        let mut java_object = self.java_object.write().await;
-        *java_object = new_java_object;
+        {
+            let mut carrier = self.carrier_object.write().await;
+            *carrier = new_java_object.clone();
+        }
+        {
+            let mut current = self.current_thread.write().await;
+            *current = new_java_object;
+        }
+        self.logical_thread_id.store(self.id, Ordering::Release);
+    }
+
+    /// Get the underlying platform carrier Java thread object (`Thread.currentCarrierThread()`).
+    pub async fn carrier_object(&self) -> Value {
+        let object = self.carrier_object.read().await;
+        object.clone()
+    }
+
+    /// Set the currently mounted logical Java thread (`Thread.setCurrentThread(Thread)`).
+    pub async fn set_current_thread(&self, new_current_thread: Value) {
+        let is_carrier = {
+            let carrier = self.carrier_object.read().await;
+            match (&*carrier, &new_current_thread) {
+                (Value::Object(Some(a)), Value::Object(Some(b))) => {
+                    a.as_handle_i64() == b.as_handle_i64()
+                }
+                (_, Value::Object(None)) => true,
+                _ => false,
+            }
+        };
+        let logical_id = if is_carrier {
+            self.id
+        } else {
+            let vt_tid = new_current_thread
+                .as_object_ref()
+                .ok()
+                .and_then(|obj| obj.value("tid").ok())
+                .and_then(|v| v.as_i64().ok())
+                .filter(|&tid| tid > 0)
+                .map(i64::cast_unsigned)
+                .or_else(|| {
+                    if let Value::Object(Some(reference)) = &new_current_thread {
+                        Some(reference.as_handle_i64().cast_unsigned())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(self.id);
+            (1u64 << 63) | (vt_tid & !(1u64 << 63))
+        };
+        {
+            let mut current = self.current_thread.write().await;
+            *current = new_current_thread;
+        }
+        self.logical_thread_id.store(logical_id, Ordering::Release);
+    }
+
+    /// Get the carrier thread's `ScopedValue` cache array (`Thread.scopedValueCache()`).
+    pub async fn scoped_value_cache(&self) -> Value {
+        let cache = self.scoped_value_cache.read().await;
+        cache.clone()
+    }
+
+    /// Set the carrier thread's `ScopedValue` cache array (`Thread.setScopedValueCache(Object[])`).
+    pub async fn set_scoped_value_cache(&self, new_cache: Value) {
+        let mut cache = self.scoped_value_cache.write().await;
+        *cache = new_cache;
+    }
+
+    /// Walk the current thread's call stack top-to-bottom to locate the innermost `ScopedValue`
+    /// bindings snapshot (`Thread.findScopedValueBindings()`).
+    ///
+    /// # Errors
+    ///
+    /// if the stack cannot be inspected.
+    pub fn find_scoped_value_bindings(&self) -> Result<Value> {
+        let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
+        let stack = self.stack.read();
+        let entries = stack.entries.get(start_depth..).unwrap_or(&[]);
+        for entry in entries.iter().rev() {
+            let class_name = entry.frame.class().name();
+            let method_name = entry.frame.method().name();
+            if method_name == "runWith"
+                && matches!(
+                    class_name,
+                    "java/lang/ScopedValue$Carrier" | "java/lang/Thread"
+                )
+                && let Some(state) = &entry.state
+                && let Ok(snapshot) = state.locals.get_object(1)
+            {
+                return Ok(Value::Object(snapshot));
+            }
+        }
+        Ok(Value::Object(None))
     }
 
     /// Get the frames in the thread.
@@ -1290,20 +1424,24 @@ impl Thread {
         let vm = self.vm()?;
         let class = {
             let class_loader_lock = vm.class_loader();
-            let class_loader = class_loader_lock.read().await;
-            match class_loader.load(class_name).await {
+            let class_loader = class_loader_lock.read().await.clone();
+            match self
+                .load_class_with_instrumentation(&class_loader, class_name)
+                .await
+            {
                 Ok(class) => class,
-                Err(ristretto_classloader::Error::ClassNotFound(_)) => {
+                Err(crate::Error::ClassLoaderError(
+                    ristretto_classloader::Error::ClassNotFound(_),
+                )) => {
                     // Per JVM spec §5.3, when a class D references class C, the JVM must
                     // use D's defining classloader to load C.  If D was loaded by a
                     // user-defined (Java) classloader, the JVM invokes loadClass() on it.
-                    drop(class_loader);
                     match self.load_class_via_java_classloader(None, class_name).await {
                         Ok(c) => c,
                         Err(e) => return Err(e),
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         };
 
@@ -1346,15 +1484,17 @@ impl Thread {
                     .await?;
                 return self.link_class(class).await;
             }
-            let class = match loader.load(name).await {
+            let class = match self.load_class_with_instrumentation(&loader, name).await {
                 Ok(class) => class,
-                Err(ristretto_classloader::Error::ClassNotFound(_)) => {
+                Err(crate::Error::ClassLoaderError(
+                    ristretto_classloader::Error::ClassNotFound(_),
+                )) => {
                     // Java-defined loaders register definitions through the existing native
                     // defineClass bridge. Preserve that fallback after the defining loader.
                     self.load_class_via_java_classloader(loader.object().await, name)
                         .await?
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
             return self.link_class(class).await;
         }
@@ -1561,7 +1701,7 @@ impl Thread {
                 .as_ref()
                 .map_or(0, |loader| Arc::as_ptr(loader) as usize);
             let registry = ristretto_types::ClassRegistry::for_vm(&*vm)?;
-            Some(registry.begin_derivation(self.id, loader_id, class_name)?)
+            Some(registry.begin_derivation(self.logical_thread_id(), loader_id, class_name)?)
         };
 
         if class.is_array() {
@@ -1816,7 +1956,7 @@ impl Thread {
         }
         let _claim = ClassInitializationGuard {
             class,
-            thread_id: self.id,
+            thread_id: self.logical_thread_id(),
         };
         let result = self.initialize_class_contents(class).await;
         if let Err(error) = &result
@@ -1836,7 +1976,7 @@ impl Thread {
         use ristretto_classloader::InitializationAction;
 
         loop {
-            let action = class.begin_initialization(self.id)?;
+            let action = class.begin_initialization(self.logical_thread_id())?;
 
             // Steps 1 and 3: Already initialized or being initialized by this thread.
             if matches!(
@@ -1940,7 +2080,12 @@ impl Thread {
     async fn fail_class_initializer(&self, class: &Arc<Class>, error: crate::Error) -> Result<()> {
         use crate::JavaError::ExceptionInInitializerError;
 
-        if matches!(error, crate::Error::Exit(_)) {
+        if matches!(
+            error,
+            crate::Error::Exit(_)
+                | crate::Error::ContinuationYield
+                | crate::Error::ContinuationPreempt { .. }
+        ) {
             return Err(error);
         }
 
@@ -2144,10 +2289,13 @@ impl Thread {
             return Ok(MonitorGuard::default());
         };
         let monitor = self.vm()?.monitor_registry().monitor(id);
-        monitor.acquire(self.id).await?;
+        let logical_id = self.logical_thread_id();
+        if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
+            monitor.acquire(logical_id).await?;
+        }
         Ok(MonitorGuard::held(
             monitor,
-            self.id,
+            logical_id,
             Value::Object(Some(owner)),
         ))
     }
@@ -2360,9 +2508,28 @@ impl Thread {
 
         let arguments = call.parameters.as_values(caller.as_deref())?;
         let scoped_access = Self::begin_scoped_access(&vm, &call.method, &arguments);
-        let monitor_guard = self
+        let monitor_guard = match self
             .acquire_sync_monitor(&call.class, &call.method, &arguments)
-            .await?;
+            .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                drop(arguments);
+                if matches!(error, crate::Error::ContinuationPreempt { .. })
+                    && let Some(caller_state) = caller
+                {
+                    match call.parameters {
+                        CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => {
+                            for value in values {
+                                caller_state.stack.push(value)?;
+                            }
+                        }
+                        CallParameters::Stack(_) => {}
+                    }
+                }
+                return Err(error);
+            }
+        };
         drop(arguments);
 
         self.dispatch_ordinary_method(vm, call, caller, monitor_guard, scoped_access)
@@ -2392,12 +2559,16 @@ impl Thread {
         let method_name = method.name();
         let method_descriptor = method.descriptor();
         let method_registry = vm.method_registry();
-        let rust_method = match intrinsic {
+        let mut rust_method = match intrinsic {
             crate::frame::IntrinsicBinding::Resolved(method) => method,
             crate::frame::IntrinsicBinding::Unresolved => method_registry
                 .method(class_name, method_name, method_descriptor)
                 .copied(),
         };
+        if rust_method.is_none() && method.is_native() {
+            rust_method =
+                Self::resolve_prefixed_intrinsic(&vm, class_name, method_name, method_descriptor);
+        }
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",
@@ -2409,7 +2580,10 @@ impl Thread {
                 target_os = "solaris"
             ))
         ))]
-        let fast_jit_method = if rust_method.is_none() && self.gc_context.is_some() {
+        let fast_jit_method = if !self.has_mounted_continuation()
+            && rust_method.is_none()
+            && self.gc_context.is_some()
+        {
             if let Some(compiler) = vm.compiler() {
                 compiler.compile_fast(&vm, self, &class, &method).await
             } else {
@@ -2588,6 +2762,7 @@ impl Thread {
     )]
     fn run_sync_interpreter(&self, vm: &VM, base_depth: usize) -> Result<InterpreterExit> {
         let debug = event_enabled!(Level::DEBUG);
+        let in_continuation = self.has_mounted_continuation();
         let mut stack = self.stack.write();
         let mut remaining = INSTRUCTION_BATCH_SIZE;
         let mut budget = self.instruction_budget();
@@ -2607,7 +2782,7 @@ impl Thread {
             )?;
             match boundary {
                 BatchExit::Complete(ExecutionResult::Call(call)) => {
-                    if debug || !stack.can_push_interpreted(vm, &call) {
+                    if debug || !stack.can_push_interpreted_in(vm, &call, in_continuation) {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Call(call),
                         )));
@@ -2743,6 +2918,23 @@ impl Thread {
                 }
                 Err(error) => Err((error, true)),
             };
+            if let Err((crate::Error::ContinuationYield, _)) = &result {
+                active
+                    .frame
+                    .complete_call(&mut active.state, Some(Value::Int(0)), true)?;
+                drop(active);
+                self.freeze_innermost_continuation().await?;
+                return Err(crate::Error::ContinuationYield);
+            }
+            if let Err((crate::Error::ContinuationPreempt { advance_void_call }, _)) = &result {
+                let advance_void_call = *advance_void_call;
+                if advance_void_call {
+                    active.frame.complete_call(&mut active.state, None, false)?;
+                }
+                drop(active);
+                self.freeze_innermost_continuation().await?;
+                return Err(crate::Error::ContinuationPreempt { advance_void_call });
+            }
             if let Ok(Some(value)) = &result {
                 Self::debug_result(
                     active.frame.class(),
@@ -2973,6 +3165,10 @@ impl ristretto_types::Thread for Thread {
         self.id
     }
 
+    fn logical_thread_id(&self) -> u64 {
+        Self::logical_thread_id(self)
+    }
+
     fn vm(&self) -> Result<Arc<VM>> {
         Self::vm(self)
     }
@@ -2991,6 +3187,81 @@ impl ristretto_types::Thread for Thread {
 
     fn set_java_object(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {
         Box::pin(async move { Self::set_java_object(self, value).await })
+    }
+
+    fn carrier_object(&self) -> ristretto_types::BoxFuture<'_, Value> {
+        Box::pin(async move { Self::carrier_object(self).await })
+    }
+
+    fn set_current_thread(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {
+        Box::pin(async move { Self::set_current_thread(self, value).await })
+    }
+
+    fn scoped_value_cache(&self) -> ristretto_types::BoxFuture<'_, Value> {
+        Box::pin(async move { Self::scoped_value_cache(self).await })
+    }
+
+    fn set_scoped_value_cache(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {
+        Box::pin(async move { Self::set_scoped_value_cache(self, value).await })
+    }
+
+    fn find_scoped_value_bindings(&self) -> ristretto_types::BoxFuture<'_, Result<Value>> {
+        Box::pin(std::future::ready(Self::find_scoped_value_bindings(self)))
+    }
+
+    fn continuation_enter_special(
+        &self,
+        continuation: Value,
+        is_continue: bool,
+        is_virtual_thread: bool,
+    ) -> ristretto_types::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            Self::continuation_enter_special(self, continuation, is_continue, is_virtual_thread)
+                .await
+        })
+    }
+
+    fn continuation_do_yield(&self) -> Result<i32> {
+        Self::continuation_do_yield(self)
+    }
+
+    fn continuation_pin(&self) -> Result<()> {
+        Self::continuation_pin(self)
+    }
+
+    fn continuation_unpin(&self) -> Result<()> {
+        Self::continuation_unpin(self)
+    }
+
+    fn continuation_is_pinned(&self, scope: &Value) -> i32 {
+        Self::continuation_is_pinned(self, scope)
+    }
+
+    fn continuation_frames(
+        &self,
+        continuation: &Value,
+    ) -> ristretto_types::BoxFuture<'_, Result<Vec<Arc<Frame>>>> {
+        Box::pin(std::future::ready(Self::continuation_frames(
+            self,
+            continuation,
+        )))
+    }
+
+    fn frames_for_current_continuation<'a>(
+        &'a self,
+        scope: Option<&'a Value>,
+    ) -> ristretto_types::BoxFuture<'a, Result<Vec<Arc<Frame>>>> {
+        Box::pin(std::future::ready(Ok(
+            Self::frames_for_current_continuation(self, scope),
+        )))
+    }
+
+    fn try_unmount_for_wait(
+        &self,
+        monitor: Arc<ristretto_types::monitor::Monitor>,
+        millis: i64,
+    ) -> ristretto_types::BoxFuture<'_, Result<bool>> {
+        Box::pin(async move { Self::try_unmount_for_wait(self, monitor, millis).await })
     }
 
     fn frames(&self) -> ristretto_types::BoxFuture<'_, Result<Vec<Arc<Frame>>>> {
@@ -3117,6 +3388,51 @@ impl ristretto_types::Thread for Thread {
             let vm = Self::vm(self)?;
             vm.string_pool().intern(self, string).await
         })
+    }
+
+    fn transform_class_file_bytes<'a>(
+        &'a self,
+        request: ristretto_types::ClassTransformRequest<'a>,
+    ) -> ristretto_types::BoxFuture<'a, Result<(Vec<u8>, Vec<u8>)>> {
+        Box::pin(async move { Self::transform_class_file_bytes(self, request).await })
+    }
+
+    fn redefine_classes(
+        &self,
+        agent_handle: i64,
+        definitions: Vec<(Arc<Class>, Vec<u8>)>,
+    ) -> ristretto_types::BoxFuture<'_, Result<()>> {
+        Box::pin(async move { Self::redefine_classes(self, agent_handle, definitions).await })
+    }
+
+    fn retransform_classes(
+        &self,
+        agent_handle: i64,
+        classes: Vec<Arc<Class>>,
+    ) -> ristretto_types::BoxFuture<'_, Result<()>> {
+        Box::pin(async move { Self::retransform_classes(self, agent_handle, classes).await })
+    }
+
+    fn load_agent<'a>(
+        &'a self,
+        jar_path: &'a str,
+        options: Option<&'a str>,
+        is_dynamic: bool,
+    ) -> ristretto_types::BoxFuture<'a, Result<()>> {
+        Box::pin(async move { Self::load_agent(self, jar_path, options, is_dynamic).await })
+    }
+
+    fn invalidate_method_caches(&self) -> Result<()> {
+        self.vm()?.invalidate_method_caches();
+        Ok(())
+    }
+
+    fn detach_gc_scope(&self, f: &mut dyn FnMut()) {
+        if let Some(gc_ctx) = &self.gc_context {
+            gc_ctx.detach_while(f);
+        } else {
+            f();
+        }
     }
 }
 

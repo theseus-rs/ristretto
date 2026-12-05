@@ -1,3 +1,4 @@
+use crate::java::lang::thread::is_hidden_continuation_frame;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_8, JAVA_11};
 use ristretto_classloader::{Object, Reference, Value};
@@ -22,7 +23,7 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
     let throwable = parameters.pop()?;
     let vm = thread.vm()?;
     let collector = vm.garbage_collector();
-    let frames = thread.frames().await?;
+    let frames = thread.frames_for_current_continuation(None).await?;
     let is_java_11_plus = vm.java_major_version() >= JAVA_11.java();
 
     let stack_trace = if is_java_11_plus {
@@ -89,6 +90,9 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
         }
         let class = frame.class();
         let method = frame.method();
+        if is_hidden_continuation_frame(class, method) {
+            continue;
+        }
         let method_name_str = method.name();
 
         if skipping {

@@ -27,3 +27,11 @@ spec = ["mgmt"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ThreadMXBean reports live threads, current thread ThreadInfo, thread counts, and deadlock checks accurately."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_RUNTIME_ARGUMENTS"
+spec = ["mgmt"]
+java = "$all"
+jvm_args = ["-ea", "-Dconformance.runtime.arg=verified"]
+evidence = ["Test.java#main"]
+expect = "RuntimeMXBean.getInputArguments() reports JVM runtime arguments passed on startup."

@@ -1,8 +1,8 @@
+use crate::jdk::internal::foreign::abi::native_call::free_upcall_stub;
 use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -12,14 +12,13 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn free_upcall_stub_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _addr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.foreign.abi.UpcallStubs.freeUpcallStub0(J)Z".to_string(),
-    )
-    .into())
+    let addr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    let freed = free_upcall_stub(vm.as_ref(), addr);
+    Ok(Some(Value::from(freed)))
 }
 
 #[intrinsic_method(
@@ -38,13 +37,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_free_upcall_stub_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = free_upcall_stub_0(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "jdk.internal.foreign.abi.UpcallStubs.freeUpcallStub0(J)Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_free_upcall_stub_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = free_upcall_stub_0(thread, Parameters::new(vec![Value::Long(0)]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[tokio::test]

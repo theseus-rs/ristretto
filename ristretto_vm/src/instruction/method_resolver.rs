@@ -75,18 +75,52 @@ pub async fn resolve_method_ref(
     invoke_kind: InvokeKind,
 ) -> Result<Arc<ResolvedMethodRef>> {
     let thread = frame.thread()?;
-    resolve_method_ref_for_class(&thread, frame.class(), method_index, invoke_kind).await
+    resolve_method_ref_for_class_file(
+        &thread,
+        frame.class(),
+        frame.method_class_file(),
+        method_index,
+        invoke_kind,
+    )
+    .await
 }
 
-/// Resolves a method reference on behalf of `caller_class` (shared by interpreter and fast JIT).
+/// Resolves a method reference on behalf of `caller_class` using its current class file.
 pub async fn resolve_method_ref_for_class(
     thread: &Arc<Thread>,
     caller_class: &Arc<Class>,
     method_index: u16,
     invoke_kind: InvokeKind,
 ) -> Result<Arc<ResolvedMethodRef>> {
+    if caller_class.redefinition_version() == 0 {
+        resolve_method_ref_for_class_file(thread, caller_class, None, method_index, invoke_kind)
+            .await
+    } else {
+        let cf = caller_class.current_class_file();
+        resolve_method_ref_for_class_file(
+            thread,
+            caller_class,
+            Some(&cf),
+            method_index,
+            invoke_kind,
+        )
+        .await
+    }
+}
+
+/// Resolves a method reference on behalf of `caller_class` against an explicit `ClassFile`
+/// version (shared by interpreter frames and fast JIT compiled owners).
+pub async fn resolve_method_ref_for_class_file(
+    thread: &Arc<Thread>,
+    caller_class: &Arc<Class>,
+    class_file: Option<&Arc<ristretto_classfile::ClassFile<'static>>>,
+    method_index: u16,
+    invoke_kind: InvokeKind,
+) -> Result<Arc<ResolvedMethodRef>> {
     let vm = thread.vm()?;
-    let refs = vm.method_ref_cache().for_class(caller_class);
+    let refs = vm
+        .method_ref_cache()
+        .for_class_file(caller_class, class_file);
     let entry =
         refs.get(method_index)
             .ok_or(ristretto_classfile::Error::InvalidConstantPoolIndex(
@@ -97,7 +131,8 @@ pub async fn resolve_method_ref_for_class(
     }
 
     // Cache miss; perform resolution
-    let constant_pool = caller_class.constant_pool();
+    let constant_pool =
+        class_file.map_or_else(|| caller_class.constant_pool(), |cf| &cf.constant_pool);
     let constant = constant_pool.try_get(method_index)?;
 
     // Parse the constant pool entry

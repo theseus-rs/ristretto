@@ -1,8 +1,8 @@
+use crate::native_library::FFM_SUPPORTED;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -15,10 +15,7 @@ pub fn is_supported_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.vm.ForeignLinkerSupport.isSupported0()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(FFM_SUPPORTED)))
 }
 
 #[cfg(test)]
@@ -26,12 +23,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_is_supported_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_supported_0(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.vm.ForeignLinkerSupport.isSupported0()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_is_supported_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = is_supported_0(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(FFM_SUPPORTED)));
+        Ok(())
     }
 }

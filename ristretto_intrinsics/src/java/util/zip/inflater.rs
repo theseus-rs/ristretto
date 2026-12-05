@@ -12,11 +12,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+const ADLER32_MOD: u32 = 65_521;
+
+/// Updates a running Adler-32 checksum over `data` (RFC 1950).
+#[must_use]
+fn update_adler32(adler: u32, data: &[u8]) -> u32 {
+    let mut s1 = adler & 0xffff;
+    let mut s2 = (adler >> 16) & 0xffff;
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            s1 += u32::from(byte);
+            s2 += s1;
+        }
+        s1 %= ADLER32_MOD;
+        s2 %= ADLER32_MOD;
+    }
+    (s2 << 16) | s1
+}
+
 /// Inflater context containing the decompressor and its mode
 struct InflaterContext {
     decompress: Decompress,
-    zlib_header: bool, // true = expects zlib header, false = raw deflate
-    needs_dict: bool,  // true = currently waiting for dictionary to be set
+    zlib_header: bool,           // true = expects zlib header, false = raw deflate
+    needs_dict: bool,            // true = currently waiting for dictionary to be set
+    adler32: u32,                // running Adler-32 checksum (or required dictionary checksum)
+    reset_adler_on_output: bool, // reset Adler-32 to 1 on first decompressed output after dict
 }
 
 /// Per-VM storage for Inflater (decompression) contexts.
@@ -85,11 +105,19 @@ pub fn end<T: Thread + 'static>(
 
 #[intrinsic_method("java/util/zip/Inflater.getAdler(J)I", Any)]
 pub fn get_adler<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // Return 1 as default Adler32 value (no data)
-    Ok(Some(Value::Int(1)))
+    let handle = parameters.pop_long()?;
+    let state = get_inflater_state(&thread)?;
+    let guard = state.handles.read();
+    let Some(context) = guard.get(&handle) else {
+        return Err(ristretto_types::JavaError::RuntimeException(
+            "Inflater has been closed".to_string(),
+        )
+        .into());
+    };
+    Ok(Some(Value::Int(context.adler32.cast_signed())))
 }
 
 fn read_input_array(
@@ -147,8 +175,9 @@ fn inflate_core<T: Thread + 'static>(
     let (status, need_dict) = match result {
         Ok(status) => (Some(status), false),
         Err(error) => {
-            if error.needs_dictionary().is_some() {
+            if let Some(dict_adler) = error.needs_dictionary() {
                 context.needs_dict = true;
+                context.adler32 = dict_adler;
                 (None, true)
             } else {
                 return Err(ristretto_types::Error::InternalError(format!(
@@ -164,6 +193,17 @@ fn inflate_core<T: Thread + 'static>(
     let bytes_written = (context.decompress.total_out() - before_out) as i64;
     let finished = matches!(status, Some(flate2::Status::StreamEnd));
 
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let written = bytes_written as usize;
+    if written > 0 {
+        if context.reset_adler_on_output {
+            context.adler32 = 1;
+            context.reset_adler_on_output = false;
+        }
+        let slice = bounds::range_to(&output_buffer, ..written, "Inflater adler32 output")?;
+        context.adler32 = update_adler32(context.adler32, slice);
+    }
+
     let mut packed: i64 = (bytes_read & 0x7fff_ffff) | ((bytes_written & 0x7fff_ffff) << 31);
     if finished {
         packed |= 1i64 << 62;
@@ -171,8 +211,6 @@ fn inflate_core<T: Thread + 'static>(
     if need_dict {
         packed |= 1i64 << 63;
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let written = bytes_written as usize;
     Ok((output_buffer, written, packed))
 }
 
@@ -368,8 +406,9 @@ pub fn inflate_bytes<T: Thread + 'static>(
     let (status, need_dict) = match result {
         Ok(status) => (Some(status), false),
         Err(error) => {
-            if error.needs_dictionary().is_some() {
+            if let Some(dict_adler) = error.needs_dictionary() {
                 context.needs_dict = true;
+                context.adler32 = dict_adler;
                 (None, true)
             } else {
                 return Err(ristretto_types::Error::InternalError(format!(
@@ -384,6 +423,15 @@ pub fn inflate_bytes<T: Thread + 'static>(
     #[expect(clippy::cast_possible_truncation)]
     let bytes_written = (context.decompress.total_out() - before_out) as usize;
     let finished = matches!(status, Some(flate2::Status::StreamEnd));
+
+    if bytes_written > 0 {
+        if context.reset_adler_on_output {
+            context.adler32 = 1;
+            context.reset_adler_on_output = false;
+        }
+        let slice = bounds::range_to(&output_buffer, ..bytes_written, "Inflater adler32 output")?;
+        context.adler32 = update_adler32(context.adler32, slice);
+    }
 
     // Copy output to array
     if bytes_written > 0 {
@@ -488,6 +536,8 @@ pub fn init<T: Thread + 'static>(
         decompress,
         zlib_header,
         needs_dict: false,
+        adler32: 1,
+        reset_adler_on_output: false,
     };
 
     // Store and return handle
@@ -524,6 +574,9 @@ pub fn reset<T: Thread + 'static>(
     };
 
     context.decompress.reset(context.zlib_header);
+    context.needs_dict = false;
+    context.adler32 = 1;
+    context.reset_adler_on_output = false;
     Ok(None)
 }
 
@@ -577,10 +630,21 @@ pub fn set_dictionary<T: Thread + 'static>(
         .into());
     };
 
+    if context.zlib_header && context.needs_dict {
+        let dict_adler = update_adler32(1, &dict_bytes);
+        if dict_adler != context.adler32 {
+            return Err(ristretto_types::JavaError::IllegalArgumentException(
+                "invalid dictionary checksum".to_string(),
+            )
+            .into());
+        }
+    }
     // Set the dictionary; this may fail if the stream hasn't requested a dictionary yet.
-    // We ignore errors here since the Java API doesn't throw on setDictionary.
-    // The dictionary will be used when the stream actually needs it.
-    let _ = context.decompress.set_dictionary(&dict_bytes);
+    // We ignore errors here since the Java API doesn't throw on setDictionary when not needed.
+    if context.decompress.set_dictionary(&dict_bytes).is_ok() {
+        context.adler32 = update_adler32(1, &dict_bytes);
+        context.reset_adler_on_output = true;
+    }
     context.needs_dict = false;
 
     Ok(None)
@@ -614,7 +678,19 @@ pub fn set_dictionary_buffer<T: Thread + 'static>(
         .into());
     };
 
-    let _ = context.decompress.set_dictionary(&dict_bytes);
+    if context.zlib_header && context.needs_dict {
+        let dict_adler = update_adler32(1, &dict_bytes);
+        if dict_adler != context.adler32 {
+            return Err(ristretto_types::JavaError::IllegalArgumentException(
+                "invalid dictionary checksum".to_string(),
+            )
+            .into());
+        }
+    }
+    if context.decompress.set_dictionary(&dict_bytes).is_ok() {
+        context.adler32 = update_adler32(1, &dict_bytes);
+        context.reset_adler_on_output = true;
+    }
     context.needs_dict = false;
     Ok(None)
 }
@@ -646,10 +722,127 @@ mod tests {
     #[tokio::test]
     async fn test_get_adler() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let mut parameters = Parameters::default();
-        parameters.push_long(1); // dummy handle
-        let result = get_adler(thread, parameters)?;
-        assert_eq!(Some(Value::Int(1)), result);
+        let mut init_params = Parameters::default();
+        init_params.push_int(0); // nowrap = false (zlib)
+        let handle = init(thread.clone(), init_params)?
+            .expect("handle")
+            .as_i64()?;
+
+        // Newly initialized inflater has Adler-32 = 1.
+        let initial = get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert_eq!(Some(Value::Int(1)), initial);
+
+        // Inflate zlib-compressed data and verify getAdler matches the decompressed payload.
+        let expected = b"Hello, Adler-32 checksum!";
+        let mut compress = Compress::new(Compression::default(), true);
+        let mut compressed = vec![0u8; 256];
+        let status = compress
+            .compress(expected, &mut compressed, FlushCompress::Finish)
+            .expect("compress");
+        assert!(matches!(status, Status::StreamEnd));
+        let compressed_len = usize::try_from(compress.total_out())?;
+        let (out, written, _) = inflate_core(
+            &thread,
+            handle,
+            compressed.get(..compressed_len).expect("compressed slice"),
+            expected.len(),
+        )?;
+        assert_eq!(out.get(..written).expect("written slice"), expected);
+
+        let expected_adler = update_adler32(1, expected).cast_signed();
+        let actual = get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert_eq!(Some(Value::Int(expected_adler)), actual);
+
+        // Reset restores Adler-32 back to 1.
+        reset(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        let after_reset = get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert_eq!(Some(Value::Int(1)), after_reset);
+
+        end(thread, Parameters::new(vec![Value::Long(handle)]))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_adler_preset_dictionary() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dict = b"shared-dictionary-prefix-data";
+        let payload = b"shared-dictionary-prefix-data followed by unique suffix";
+
+        let mut compress = Compress::new(Compression::default(), true);
+        compress.set_dictionary(dict).expect("set compress dict");
+        let mut compressed = vec![0u8; 256];
+        let status = compress
+            .compress(payload, &mut compressed, FlushCompress::Finish)
+            .expect("compress with dict");
+        assert!(matches!(status, Status::StreamEnd));
+        let compressed_len = usize::try_from(compress.total_out())?;
+
+        let handle = init(thread.clone(), Parameters::new(vec![Value::Int(0)]))?
+            .expect("handle")
+            .as_i64()?;
+
+        // First inflate signals needsDictionary and records the dictionary Adler-32.
+        let (_, written, packed) = inflate_core(
+            &thread,
+            handle,
+            compressed.get(..compressed_len).expect("compressed slice"),
+            payload.len(),
+        )?;
+        assert_eq!(written, 0);
+        assert_ne!(packed & (1i64 << 63), 0);
+
+        let expected_dict_adler = update_adler32(1, dict).cast_signed();
+        let reported_dict_adler =
+            get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert_eq!(Some(Value::Int(expected_dict_adler)), reported_dict_adler);
+
+        // Wrong dictionary throws IllegalArgumentException.
+        let wrong_bytes: Vec<i8> = b"wrong-dict".iter().map(|b| b.cast_signed()).collect();
+        let wrong_arr = Value::new_object(vm.garbage_collector(), Reference::from(wrong_bytes));
+        let wrong_res = set_dictionary(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                wrong_arr,
+                Value::Int(0),
+                Value::Int(10),
+            ]),
+        );
+        assert!(matches!(
+            wrong_res,
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::IllegalArgumentException(_)
+            ))
+        ));
+
+        // Correct dictionary allows decompression to finish and updates Adler-32 to payload.
+        let dict_i8: Vec<i8> = dict.iter().map(|b| b.cast_signed()).collect();
+        let dict_arr = Value::new_object(vm.garbage_collector(), Reference::from(dict_i8));
+        set_dictionary(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                dict_arr,
+                Value::Int(0),
+                Value::Int(i32::try_from(dict.len())?),
+            ]),
+        )?;
+        let bytes_read = usize::try_from(packed & 0x7fff_ffff)?;
+        let (out, written, _) = inflate_core(
+            &thread,
+            handle,
+            compressed
+                .get(bytes_read..compressed_len)
+                .expect("remaining compressed slice"),
+            payload.len(),
+        )?;
+        assert_eq!(out.get(..written).expect("written slice"), payload);
+
+        let expected_payload_adler = update_adler32(1, payload).cast_signed();
+        let actual_adler = get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert_eq!(Some(Value::Int(expected_payload_adler)), actual_adler);
+
+        end(thread, Parameters::new(vec![Value::Long(handle)]))?;
         Ok(())
     }
 

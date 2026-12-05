@@ -43,6 +43,20 @@ pub const AUTOMATIC_MODULE_NAME: &str = "Automatic-Module-Name";
 pub const ADD_EXPORTS: &str = "Add-Exports";
 /// The `Add-Opens` main attribute for executable JARs (JEP 261).
 pub const ADD_OPENS: &str = "Add-Opens";
+/// The `Premain-Class` main attribute for `-javaagent` JARs.
+pub const PREMAIN_CLASS: &str = "Premain-Class";
+/// The `Agent-Class` main attribute for dynamically loaded agent JARs.
+pub const AGENT_CLASS: &str = "Agent-Class";
+/// The `Launcher-Agent-Class` main attribute for executable JARs (Java 9+).
+pub const LAUNCHER_AGENT_CLASS: &str = "Launcher-Agent-Class";
+/// The `Boot-Class-Path` main attribute for agent JARs.
+pub const BOOT_CLASS_PATH: &str = "Boot-Class-Path";
+/// The `Can-Redefine-Classes` main attribute for agent JARs.
+pub const CAN_REDEFINE_CLASSES: &str = "Can-Redefine-Classes";
+/// The `Can-Retransform-Classes` main attribute for agent JARs.
+pub const CAN_RETRANSFORM_CLASSES: &str = "Can-Retransform-Classes";
+/// The `Can-Set-Native-Method-Prefix` main attribute for agent JARs.
+pub const CAN_SET_NATIVE_METHOD_PREFIX: &str = "Can-Set-Native-Method-Prefix";
 // Well-known per-entry (section) attribute names
 /// The `Content-Type` per-entry attribute.
 pub const CONTENT_TYPE: &str = "Content-Type";

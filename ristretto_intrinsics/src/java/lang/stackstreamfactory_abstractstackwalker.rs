@@ -1,4 +1,5 @@
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
+use crate::java::lang::thread::is_hidden_continuation_frame;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicI64, Ordering};
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan};
@@ -20,10 +21,15 @@ struct FrameData {
     bytecode_index: i32,
 }
 
+/// `StackStreamFactory.SHOW_HIDDEN_FRAMES` mode bit.
+const SHOW_HIDDEN_FRAMES: i64 = 32;
+
 #[derive(Debug)]
 struct StackWalkSession {
     frames: Vec<FrameData>,
     cursor: usize,
+    modern_layout: bool,
+    show_hidden: bool,
 }
 
 #[derive(Debug)]
@@ -42,12 +48,38 @@ impl Default for StackWalkRegistry {
 }
 
 impl StackWalkRegistry {
-    fn insert(&self, frames: Vec<FrameData>, cursor: usize) -> i64 {
+    fn insert(
+        &self,
+        frames: Vec<FrameData>,
+        cursor: usize,
+        modern_layout: bool,
+        show_hidden: bool,
+    ) -> i64 {
         let anchor = self.next_anchor.fetch_add(1, Ordering::Relaxed);
-        self.sessions
-            .lock()
-            .insert(anchor, StackWalkSession { frames, cursor });
+        self.sessions.lock().insert(
+            anchor,
+            StackWalkSession {
+                frames,
+                cursor,
+                modern_layout,
+                show_hidden,
+            },
+        );
         anchor
+    }
+
+    fn session_flags(&self, anchor: i64) -> Option<(bool, bool)> {
+        let sessions = self.sessions.lock();
+        sessions
+            .get(&anchor)
+            .map(|session| (session.modern_layout, session.show_hidden))
+    }
+
+    fn replace_frames(&self, anchor: i64, frames: Vec<FrameData>) {
+        if let Some(session) = self.sessions.lock().get_mut(&anchor) {
+            session.frames = frames;
+            session.cursor = 0;
+        }
     }
 
     fn take_batch(&self, anchor: i64, max_count: usize) -> Vec<FrameData> {
@@ -215,10 +247,14 @@ fn populate_frames(
 /// Walks the thread's call stack, populates the initial batch of `StackFrameInfo` objects in the
 /// pre-allocated frames array, registers the remaining frames under a unique positive anchor for
 /// subsequent `fetchStackFrames` calls, and invokes `doStackWalk()` on the `AbstractStackWalker`.
+#[expect(clippy::too_many_arguments)]
 async fn call_stack_walk_impl<T: Thread + 'static>(
     thread: Arc<T>,
     this: Value,
+    mode: i64,
     skip_frames: i32,
+    cont_scope: Value,
+    continuation: Value,
     batch_size: i32,
     start_index: i32,
     frames_value: Value,
@@ -226,12 +262,21 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
     let vm = thread.vm()?;
     let gc = vm.garbage_collector();
     let modern_layout = vm.java_major_version() >= JAVA_25.java();
+    let show_hidden = (mode & SHOW_HIDDEN_FRAMES) != 0;
 
-    let vm_frames = thread.frames().await?;
+    let vm_frames = if continuation.is_null() {
+        let scope = (!cont_scope.is_null()).then_some(&cont_scope);
+        thread.frames_for_current_continuation(scope).await?
+    } else {
+        thread.continuation_frames(&continuation).await?
+    };
     let filtered_frames: Vec<_> = vm_frames
         .iter()
         .rev()
-        .filter(|f| !is_stack_walker_impl_frame(f.class().name()))
+        .filter(|f| {
+            !is_stack_walker_impl_frame(f.class().name())
+                && (show_hidden || !is_hidden_continuation_frame(f.class(), f.method()))
+        })
         .skip(usize::try_from(skip_frames).unwrap_or(0))
         .collect();
 
@@ -245,7 +290,12 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
         populate_frames(initial_slice, &frames_value, start, modern_layout)?;
 
     let walk_registry = registry(vm.as_ref())?;
-    let anchor_id = walk_registry.insert(frame_data, usize::try_from(populated_count).unwrap_or(0));
+    let anchor_id = walk_registry.insert(
+        frame_data,
+        usize::try_from(populated_count).unwrap_or(0),
+        modern_layout,
+        show_hidden,
+    );
     let _anchor_guard = AnchorGuard {
         registry: walk_registry,
         anchor: anchor_id,
@@ -306,10 +356,21 @@ pub async fn call_stack_walk_0<T: Thread + 'static>(
     let start_index = parameters.pop_int()?;
     let batch_size = parameters.pop_int()?;
     let skip_frames = parameters.pop_int()?;
-    let _mode = parameters.pop_long()?;
+    let mode = parameters.pop_long()?;
     let this = parameters.pop()?;
 
-    call_stack_walk_impl(thread, this, skip_frames, batch_size, start_index, frames).await
+    call_stack_walk_impl(
+        thread,
+        this,
+        mode,
+        skip_frames,
+        Value::Object(None),
+        Value::Object(None),
+        batch_size,
+        start_index,
+        frames,
+    )
+    .await
 }
 
 #[intrinsic_method(
@@ -323,13 +384,24 @@ pub async fn call_stack_walk_1<T: Thread + 'static>(
     let frames = parameters.pop()?;
     let start_index = parameters.pop_int()?;
     let batch_size = parameters.pop_int()?;
-    let _continuation = parameters.pop()?;
-    let _cont_scope = parameters.pop()?;
+    let continuation = parameters.pop()?;
+    let cont_scope = parameters.pop()?;
     let skip_frames = parameters.pop_int()?;
-    let _mode = parameters.pop_long()?;
+    let mode = parameters.pop_long()?;
     let this = parameters.pop()?;
 
-    call_stack_walk_impl(thread, this, skip_frames, batch_size, start_index, frames).await
+    call_stack_walk_impl(
+        thread,
+        this,
+        mode,
+        skip_frames,
+        cont_scope,
+        continuation,
+        batch_size,
+        start_index,
+        frames,
+    )
+    .await
 }
 
 #[intrinsic_method(
@@ -343,13 +415,24 @@ pub async fn call_stack_walk_2<T: Thread + 'static>(
     let frames = parameters.pop()?;
     let start_index = parameters.pop_int()?;
     let batch_size = parameters.pop_int()?;
-    let _continuation = parameters.pop()?;
-    let _cont_scope = parameters.pop()?;
+    let continuation = parameters.pop()?;
+    let cont_scope = parameters.pop()?;
     let skip_frames = parameters.pop_int()?;
-    let _mode = parameters.pop_int()?;
+    let mode = i64::from(parameters.pop_int()?);
     let this = parameters.pop()?;
 
-    call_stack_walk_impl(thread, this, skip_frames, batch_size, start_index, frames).await
+    call_stack_walk_impl(
+        thread,
+        this,
+        mode,
+        skip_frames,
+        cont_scope,
+        continuation,
+        batch_size,
+        start_index,
+        frames,
+    )
+    .await
 }
 
 #[intrinsic_method(
@@ -415,14 +498,43 @@ pub fn fetch_stack_frames_1<T: Thread + 'static>(
     "java/lang/StackStreamFactory$AbstractStackWalker.setContinuation(J[Ljava/lang/Object;Ljdk/internal/vm/Continuation;)V",
     GreaterThan(JAVA_17)
 )]
-pub fn set_continuation<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn set_continuation<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _continuation = parameters.pop()?;
+    let continuation = parameters.pop()?;
     let _frames = parameters.pop()?;
-    let _anchor = parameters.pop_long()?;
+    let anchor = parameters.pop_long()?;
     let _this = parameters.pop()?;
+    if anchor == 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let walk_registry = registry(vm.as_ref())?;
+    let Some((modern_layout, show_hidden)) = walk_registry.session_flags(anchor) else {
+        return Ok(None);
+    };
+    let frame_data = if continuation.is_null() {
+        Vec::new()
+    } else {
+        let vm_frames = thread.continuation_frames(&continuation).await?;
+        let filtered_frames: Vec<_> = vm_frames
+            .iter()
+            .rev()
+            .filter(|f| {
+                !is_stack_walker_impl_frame(f.class().name())
+                    && (show_hidden || !is_hidden_continuation_frame(f.class(), f.method()))
+            })
+            .collect();
+        build_frame_data(
+            &thread,
+            vm.garbage_collector(),
+            &filtered_frames,
+            modern_layout,
+        )
+        .await?
+    };
+    walk_registry.replace_frames(anchor, frame_data);
     Ok(None)
 }
 
@@ -470,7 +582,9 @@ mod tests {
             Value::Object(None), // frames
             Value::Object(None), // continuation
         ]);
-        let result = set_continuation(thread, params).expect("setContinuation should succeed");
+        let result = set_continuation(thread, params)
+            .await
+            .expect("setContinuation should succeed");
         assert_eq!(None, result);
     }
 }

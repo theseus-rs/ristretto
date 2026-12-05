@@ -266,6 +266,8 @@ pub(crate) struct MockVm {
     java_class_file_version_reads: AtomicUsize,
     string_factory: StringFactory,
     system_properties: AHashMap<String, String>,
+    runtime_arguments: Vec<String>,
+    assertion_configuration: crate::AssertionConfiguration,
     next_thread_id: AtomicU64,
     next_hidden_class_suffix: AtomicU64,
     next_nio_fd: AtomicUsize,
@@ -303,6 +305,8 @@ impl MockVm {
             java_class_file_version: version,
             java_class_file_version_reads: AtomicUsize::new(0),
             system_properties: AHashMap::default(),
+            runtime_arguments: Vec::new(),
+            assertion_configuration: crate::AssertionConfiguration::new(),
             next_thread_id: AtomicU64::new(1),
             next_hidden_class_suffix: AtomicU64::new(1),
             next_nio_fd: AtomicUsize::new(
@@ -434,6 +438,14 @@ impl VM for MockVm {
         &self.system_properties
     }
 
+    fn runtime_arguments(&self) -> &[String] {
+        &self.runtime_arguments
+    }
+
+    fn assertion_configuration(&self) -> &crate::AssertionConfiguration {
+        &self.assertion_configuration
+    }
+
     fn next_thread_id(&self) -> Result<u64> {
         Ok(self.next_thread_id.fetch_add(1, Ordering::SeqCst))
     }
@@ -554,6 +566,8 @@ impl MockVm {
             java_class_file_version_reads: AtomicUsize::new(0),
             string_factory: self.string_factory.clone(),
             system_properties: self.system_properties.clone(),
+            runtime_arguments: self.runtime_arguments.clone(),
+            assertion_configuration: self.assertion_configuration.clone(),
             next_thread_id: AtomicU64::new(self.next_thread_id.load(Ordering::SeqCst)),
             next_hidden_class_suffix: AtomicU64::new(
                 self.next_hidden_class_suffix.load(Ordering::SeqCst),
@@ -579,9 +593,12 @@ impl MockVm {
 
 pub(crate) struct MockThread {
     id: u64,
+    logical_id: AtomicU64,
     vm: Arc<MockVm>,
     name: Mutex<String>,
-    java_object: Mutex<Value>,
+    carrier_object: Mutex<Value>,
+    current_thread: Mutex<Value>,
+    scoped_value_cache: Mutex<Value>,
     frames: Mutex<Vec<Arc<MockFrame>>>,
     interrupted: AtomicBool,
     fail_next_try_invoke: AtomicBool,
@@ -595,9 +612,12 @@ impl MockThread {
     pub(crate) fn new_with_id(vm: Arc<MockVm>, id: u64) -> Arc<Self> {
         Arc::new(Self {
             id,
+            logical_id: AtomicU64::new(id),
             vm,
             name: Mutex::new("mock-thread".to_string()),
-            java_object: Mutex::new(Value::Object(None)),
+            carrier_object: Mutex::new(Value::Object(None)),
+            current_thread: Mutex::new(Value::Object(None)),
+            scoped_value_cache: Mutex::new(Value::Object(None)),
             frames: Mutex::new(Vec::new()),
             interrupted: AtomicBool::new(false),
             fail_next_try_invoke: AtomicBool::new(false),
@@ -656,6 +676,10 @@ impl Thread for MockThread {
         self.id
     }
 
+    fn logical_thread_id(&self) -> u64 {
+        self.logical_id.load(Ordering::Acquire)
+    }
+
     fn vm(&self) -> Result<Arc<Self::Vm>> {
         Ok(self.vm.clone())
     }
@@ -671,13 +695,57 @@ impl Thread for MockThread {
     }
 
     fn java_object(&self) -> crate::BoxFuture<'_, Value> {
-        Box::pin(async move { self.java_object.lock().expect("java object lock").clone() })
+        Box::pin(async move {
+            self.current_thread
+                .lock()
+                .expect("current thread lock")
+                .clone()
+        })
     }
 
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()> {
         Box::pin(async move {
-            *self.java_object.lock().expect("java object lock") = value;
+            *self.carrier_object.lock().expect("carrier object lock") = value.clone();
+            *self.current_thread.lock().expect("current thread lock") = value;
+            self.logical_id.store(self.id, Ordering::Release);
         })
+    }
+
+    fn carrier_object(&self) -> crate::BoxFuture<'_, Value> {
+        Box::pin(async move {
+            self.carrier_object
+                .lock()
+                .expect("carrier object lock")
+                .clone()
+        })
+    }
+
+    fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self.current_thread.lock().expect("current thread lock") = value;
+        })
+    }
+
+    fn scoped_value_cache(&self) -> crate::BoxFuture<'_, Value> {
+        Box::pin(async move {
+            self.scoped_value_cache
+                .lock()
+                .expect("scoped value cache lock")
+                .clone()
+        })
+    }
+
+    fn set_scoped_value_cache(&self, value: Value) -> crate::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self
+                .scoped_value_cache
+                .lock()
+                .expect("scoped value cache lock") = value;
+        })
+    }
+
+    fn find_scoped_value_bindings(&self) -> crate::BoxFuture<'_, Result<Value>> {
+        Box::pin(async move { Ok(Value::Object(None)) })
     }
 
     fn frames(&self) -> crate::BoxFuture<'_, Result<Vec<Arc<Self::Frame>>>> {

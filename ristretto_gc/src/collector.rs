@@ -1383,6 +1383,43 @@ impl GarbageCollector {
         Some((header, slot))
     }
 
+    /// Validates a raw heap `ObjectHeader` address and roots it as a live flat JVM object or array.
+    ///
+    /// Returns `None` if `address` is zero, unaligned, does not refer to an active allocation
+    /// header in this collector, refers to a Rust `Gc<T>` allocation rather than a flat JVM
+    /// object, or has an unrecognized `TypeTable` ID.
+    #[must_use]
+    pub fn try_root_live_flat_header(
+        &self,
+        address: usize,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        if address == 0 || !address.is_multiple_of(align_of::<ObjectHeader>()) {
+            return None;
+        }
+        let header = std::ptr::with_exposed_provenance_mut::<ObjectHeader>(address);
+        if !self.arena.is_active_header(header) {
+            return None;
+        }
+        // Shade before rooting so a concurrent SATB mark cannot miss the newly rooted object,
+        // then re-verify the header is still active to close any race with concurrent sweeping.
+        self.shade_for_resurrection(header);
+        let slot = self.insert_global_root(header);
+        if !self.arena.is_active_header(header) {
+            self.remove_global_root_with_satb(slot, header);
+            return None;
+        }
+        // SAFETY: `header` is rooted and verified to belong to an active block or LOS span.
+        let (is_rust_gc, type_id) = unsafe {
+            let hdr = &*header;
+            (hdr.is_rust_gc(), hdr.type_id)
+        };
+        if is_rust_gc || type_id == 0 || self.types().get(type_id).is_none() {
+            self.remove_global_root_with_satb(slot, header);
+            return None;
+        }
+        Some((header, slot))
+    }
+
     // -----------------------------------------------------------------------
     // Rust `Gc<T>` Allocation Facade (Backed Directly by Immix TLAB / LOS)
     // -----------------------------------------------------------------------

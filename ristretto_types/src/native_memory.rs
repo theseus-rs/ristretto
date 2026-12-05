@@ -1,6 +1,8 @@
+#[cfg(target_family = "wasm")]
 use portable_atomic::AtomicI64;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
+#[cfg(target_family = "wasm")]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
@@ -8,6 +10,227 @@ use tokio::sync::watch;
 use ristretto_gc::sync::{Mutex, RwLock};
 
 const MAX_NATIVE_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const PAGE_SIZE: usize = 4096;
+
+/// A single page-aligned block of host memory.
+///
+/// Storing allocations as `Box<[PageBlock]>` provides pinned, 4096-byte aligned real host virtual
+/// addresses suitable for passing directly to native FFI code without requiring `unsafe` code.
+#[cfg(not(target_family = "wasm"))]
+#[repr(align(4096))]
+#[derive(Clone, Copy)]
+struct PageBlock([u8; PAGE_SIZE]);
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Debug for PageBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageBlock").finish_non_exhaustive()
+    }
+}
+
+/// Backing storage for a single VM-managed native memory allocation.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct ManagedBuffer {
+    blocks: Box<[PageBlock]>,
+    len: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ManagedBuffer {
+    fn allocate(len: usize) -> Option<(i64, Self)> {
+        let page_count = len.div_ceil(PAGE_SIZE).max(1);
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(page_count).ok()?;
+        blocks.resize(page_count, PageBlock([0u8; PAGE_SIZE]));
+        let blocks = blocks.into_boxed_slice();
+        let address = i64::try_from(blocks.as_ptr().expose_provenance()).ok()?;
+        Some((address, Self { blocks, len }))
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(dst.len())?;
+        if end > self.len {
+            return None;
+        }
+        let mut pos = offset;
+        let mut written = 0;
+        while written < dst.len() {
+            let page = pos / PAGE_SIZE;
+            let page_off = pos % PAGE_SIZE;
+            let chunk = (PAGE_SIZE - page_off).min(dst.len() - written);
+            let block = self.blocks.get(page)?;
+            let src_slice = block.0.get(page_off..page_off + chunk)?;
+            let dst_slice = dst.get_mut(written..written + chunk)?;
+            dst_slice.copy_from_slice(src_slice);
+            pos += chunk;
+            written += chunk;
+        }
+        Some(())
+    }
+
+    fn copy_from(&mut self, offset: usize, src: &[u8]) -> Option<()> {
+        let end = offset.checked_add(src.len())?;
+        if end > self.len {
+            return None;
+        }
+        let mut pos = offset;
+        let mut read = 0;
+        while read < src.len() {
+            let page = pos / PAGE_SIZE;
+            let page_off = pos % PAGE_SIZE;
+            let chunk = (PAGE_SIZE - page_off).min(src.len() - read);
+            let block = self.blocks.get_mut(page)?;
+            let dst_slice = block.0.get_mut(page_off..page_off + chunk)?;
+            let src_slice = src.get(read..read + chunk)?;
+            dst_slice.copy_from_slice(src_slice);
+            pos += chunk;
+            read += chunk;
+        }
+        Some(())
+    }
+
+    fn read_with<F, R>(&self, offset: usize, len: usize, f: F) -> Option<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        if len == 0 {
+            return Some(f(&[]));
+        }
+        let start_page = offset / PAGE_SIZE;
+        let end_page = (end - 1) / PAGE_SIZE;
+        if start_page == end_page {
+            let page_off = offset % PAGE_SIZE;
+            let slice = self
+                .blocks
+                .get(start_page)?
+                .0
+                .get(page_off..page_off + len)?;
+            return Some(f(slice));
+        }
+        if len <= 16 {
+            let mut stack_buf = [0u8; 16];
+            let slice = stack_buf.get_mut(..len)?;
+            self.copy_to(offset, slice)?;
+            return Some(f(slice));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).ok()?;
+        buf.resize(len, 0);
+        self.copy_to(offset, &mut buf)?;
+        Some(f(&buf))
+    }
+
+    fn compare_exchange<const N: usize>(
+        &mut self,
+        offset: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Option<[u8; N]> {
+        let mut old = [0u8; N];
+        self.copy_to(offset, &mut old)?;
+        if old == expected {
+            self.copy_from(offset, &replacement)?;
+        }
+        Some(old)
+    }
+
+    fn read_cstring(&self, offset: usize) -> Option<Vec<u8>> {
+        if offset > self.len {
+            return None;
+        }
+        let mut result = Vec::new();
+        let mut pos = offset;
+        while pos < self.len {
+            let page = pos / PAGE_SIZE;
+            let page_off = pos % PAGE_SIZE;
+            let remaining = self.len - pos;
+            let chunk_len = (PAGE_SIZE - page_off).min(remaining);
+            let slice = self
+                .blocks
+                .get(page)?
+                .0
+                .get(page_off..page_off + chunk_len)?;
+            if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                let tail = slice.get(..nul_pos)?;
+                result.try_reserve_exact(tail.len()).ok()?;
+                result.extend_from_slice(tail);
+                return Some(result);
+            }
+            result.try_reserve(slice.len()).ok()?;
+            result.extend_from_slice(slice);
+            pos += chunk_len;
+        }
+        Some(result)
+    }
+}
+
+/// Backing storage for a single VM-managed native memory allocation on WebAssembly.
+#[cfg(target_family = "wasm")]
+#[derive(Debug)]
+struct ManagedBuffer(Vec<u8>);
+
+#[cfg(target_family = "wasm")]
+impl ManagedBuffer {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(dst.len())?;
+        let source = self.0.get(offset..end)?;
+        dst.copy_from_slice(source);
+        Some(())
+    }
+
+    fn copy_from(&mut self, offset: usize, src: &[u8]) -> Option<()> {
+        let end = offset.checked_add(src.len())?;
+        let destination = self.0.get_mut(offset..end)?;
+        destination.copy_from_slice(src);
+        Some(())
+    }
+
+    fn read_with<F, R>(&self, offset: usize, len: usize, f: F) -> Option<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let end = offset.checked_add(len)?;
+        self.0.get(offset..end).map(f)
+    }
+
+    fn compare_exchange<const N: usize>(
+        &mut self,
+        offset: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Option<[u8; N]> {
+        let word = self.0.get_mut(offset..offset.checked_add(N)?)?;
+        let old = <[u8; N]>::try_from(&*word).ok()?;
+        if old == expected {
+            word.copy_from_slice(&replacement);
+        }
+        Some(old)
+    }
+
+    fn read_cstring(&self, offset: usize) -> Option<Vec<u8>> {
+        let bytes = self.0.get(offset..)?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let source = bytes.get(..end)?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(end).ok()?;
+        result.extend_from_slice(source);
+        Some(result)
+    }
+}
 
 /// Held by a Java frame from before its session checks through its final memory operation.
 #[derive(Debug)]
@@ -19,8 +242,9 @@ pub struct ScopedAccess {
 /// Per-VM native memory manager.
 #[derive(Debug)]
 pub struct NativeMemory {
+    #[cfg(target_family = "wasm")]
     next_address: AtomicI64,
-    memory: RwLock<BTreeMap<i64, RwLock<Vec<u8>>>>,
+    memory: RwLock<BTreeMap<i64, RwLock<ManagedBuffer>>>,
     scoped_accesses: Mutex<Vec<Weak<ScopedAccess>>>,
 }
 
@@ -38,6 +262,7 @@ impl NativeMemory {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(target_family = "wasm")]
             next_address: AtomicI64::new(0x1000_0000),
             memory: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
@@ -78,36 +303,83 @@ impl NativeMemory {
 
     /// Allocates a block of memory and returns the base address.
     ///
+    /// On native targets the returned address is a real, pinned, 4096-byte aligned host virtual
+    /// address that can be passed directly to native FFI functions. On WebAssembly a synthetic
+    /// page-aligned address is returned.
+    ///
     /// Returns [`None`] when the requested block cannot be represented or reserved.
     pub fn allocate(&self, size: usize) -> Option<i64> {
         if size > MAX_NATIVE_ALLOCATION_BYTES {
             return None;
         }
-        let size_i64 = i64::try_from(size).ok()?;
-        let allocation_size = size_i64.checked_add(Self::PAGE_ALIGNMENT)?;
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(size).is_err() {
-            return None;
-        }
-        bytes.resize(size, 0);
 
-        // Keep every allocation page-aligned even when the preceding allocation has an odd size.
-        let address = loop {
-            let current = self.next_address.load(Ordering::Relaxed);
-            let aligned = current
-                .checked_add(Self::PAGE_ALIGNMENT - 1)
-                .map(|address| address & !(Self::PAGE_ALIGNMENT - 1))?;
-            let next = aligned.checked_add(allocation_size)?;
-            if self
-                .next_address
-                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                break aligned;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (address, buffer) = ManagedBuffer::allocate(size)?;
+            self.memory.write().insert(address, RwLock::new(buffer));
+            Some(address)
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            let size_i64 = i64::try_from(size).ok()?;
+            let allocation_size = size_i64.checked_add(Self::PAGE_ALIGNMENT)?;
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(size).is_err() {
+                return None;
             }
-        };
-        self.memory.write().insert(address, RwLock::new(bytes));
-        Some(address)
+            bytes.resize(size, 0);
+
+            // Keep every allocation page-aligned even when the preceding allocation has an odd size.
+            let address = loop {
+                let current = self.next_address.load(Ordering::Relaxed);
+                let aligned = current
+                    .checked_add(Self::PAGE_ALIGNMENT - 1)
+                    .map(|address| address & !(Self::PAGE_ALIGNMENT - 1))?;
+                let next = aligned.checked_add(allocation_size)?;
+                if self
+                    .next_address
+                    .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break aligned;
+                }
+            };
+            self.memory
+                .write()
+                .insert(address, RwLock::new(ManagedBuffer(bytes)));
+            Some(address)
+        }
+    }
+
+    /// Reallocates a block of memory to `new_size`, preserving `min(old_size, new_size)` bytes.
+    ///
+    /// Follows `Unsafe.reallocateMemory` / C `realloc` semantics:
+    /// - `new_size == 0` frees `address` (if non-zero) and returns `Some(0)`.
+    /// - `address == 0` allocates a fresh block of `new_size` bytes.
+    /// - On allocation failure, leaves the existing allocation untouched and returns `None`.
+    pub fn reallocate(&self, address: i64, new_size: usize) -> Option<i64> {
+        if new_size == 0 {
+            if address != 0 {
+                self.free(address);
+            }
+            return Some(0);
+        }
+        if address == 0 {
+            return self.allocate(new_size);
+        }
+
+        let new_address = self.allocate(new_size)?;
+        if let Some(old_len) = self.remaining_len(address) {
+            let copy_len = old_len.min(new_size);
+            if copy_len > 0
+                && let Some(old_bytes) = self.try_read_bytes(address, copy_len)
+            {
+                let _ = self.try_write_bytes(new_address, &old_bytes);
+            }
+        }
+        self.free(address);
+        Some(new_address)
     }
 
     /// Frees the memory at the given address.
@@ -138,12 +410,15 @@ impl NativeMemory {
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
-        let end = offset.checked_add(len)?;
         let buf = buf_lock.read();
-        let source = buf.get(offset..end)?;
+        let end = offset.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
-        bytes.extend_from_slice(source);
+        bytes.resize(len, 0);
+        buf.copy_to(offset, &mut bytes)?;
         Some(bytes)
     }
 
@@ -169,9 +444,8 @@ impl NativeMemory {
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
-        let end = offset.checked_add(len)?;
         let buf = buf_lock.read();
-        buf.get(offset..end).map(f)
+        buf.read_with(offset, len, f)
     }
 
     /// Compare and exchange a native word while holding the allocation's write lock.
@@ -185,12 +459,7 @@ impl NativeMemory {
         let (&base, block) = memory.range(..=address).next_back()?;
         let start = offset_from_base(address, base);
         let mut block = block.write();
-        let word = block.get_mut(start..start.checked_add(N)?)?;
-        let old = <[u8; N]>::try_from(&*word).ok()?;
-        if old == expected {
-            word.copy_from_slice(&replacement);
-        }
-        Some(old)
+        block.compare_exchange(start, expected, replacement)
     }
 
     /// Reads a single `i8` from `address`.
@@ -257,12 +526,7 @@ impl NativeMemory {
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
             let mut buf = buf_lock.write();
-            if let Some(end) = offset.checked_add(data.len())
-                && let Some(destination) = buf.get_mut(offset..end)
-            {
-                destination.copy_from_slice(data);
-                return true;
-            }
+            return buf.copy_from(offset, data).is_some();
         }
         false
     }
@@ -308,19 +572,10 @@ impl NativeMemory {
     /// string. The string is bounded by the allocation containing `address`.
     pub fn try_read_cstring(&self, address: i64) -> Option<Vec<u8>> {
         let guard = self.memory.read();
-        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
-            let offset = offset_from_base(address, base);
-            let buf = buf_lock.read();
-            if let Some(bytes) = buf.get(offset..) {
-                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                let source = bytes.get(..end)?;
-                let mut result = Vec::new();
-                result.try_reserve_exact(end).ok()?;
-                result.extend_from_slice(source);
-                return Some(result);
-            }
-        }
-        None
+        let (&base, buf_lock) = guard.range(..=address).next_back()?;
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        buf.read_cstring(offset)
     }
 
     /// Checks if the given address falls within any managed allocation.
@@ -670,5 +925,53 @@ mod tests {
         for h in handles {
             h.join().expect("thread panicked");
         }
+    }
+
+    #[test]
+    fn test_multipage_crossing_reads_and_writes() {
+        let mem = NativeMemory::new();
+        let addr = allocate(&mem, 8192);
+        // Write across the 4096-byte page boundary
+        mem.write_i64(addr + 4092, 0x0102_0304_0506_0708);
+        assert_eq!(mem.read_i64(addr + 4092), Some(0x0102_0304_0506_0708));
+        // CAS across page boundary
+        let old = mem.compare_exchange(
+            addr + 4092,
+            0x0102_0304_0506_0708i64.to_ne_bytes(),
+            0x1122_3344_5566_7788i64.to_ne_bytes(),
+        );
+        assert_eq!(old, Some(0x0102_0304_0506_0708i64.to_ne_bytes()));
+        assert_eq!(mem.read_i64(addr + 4092), Some(0x1122_3344_5566_7788));
+        // C string crossing page boundary
+        mem.write_bytes(addr + 4093, b"hello_page\0");
+        assert_eq!(
+            mem.try_read_cstring(addr + 4093),
+            Some(b"hello_page".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_reallocate() {
+        let mem = NativeMemory::new();
+        // Reallocate from 0 allocates
+        let addr = mem.reallocate(0, 16).expect("realloc from 0");
+        mem.write_bytes(addr, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Grow preserves bytes
+        let grown = mem.reallocate(addr, 64).expect("grow");
+        assert!(!mem.contains(addr) || grown == addr);
+        assert_eq!(mem.read_bytes(grown, 8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        // Shrink preserves prefix
+        let shrunk = mem.reallocate(grown, 4).expect("shrink");
+        assert_eq!(mem.read_bytes(shrunk, 4), vec![1, 2, 3, 4]);
+        assert_eq!(mem.remaining_len(shrunk), Some(4));
+        // Failed realloc preserves old allocation
+        assert_eq!(
+            mem.reallocate(shrunk, MAX_NATIVE_ALLOCATION_BYTES + 1),
+            None
+        );
+        assert_eq!(mem.read_bytes(shrunk, 4), vec![1, 2, 3, 4]);
+        // Reallocate to 0 frees
+        assert_eq!(mem.reallocate(shrunk, 0), Some(0));
+        assert!(!mem.contains(shrunk));
     }
 }

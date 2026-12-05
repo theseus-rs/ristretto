@@ -143,6 +143,13 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties
         .entry("jdk.module.illegal.native.access".to_string())
         .or_insert_with(|| "allow".to_string());
+    #[cfg(target_os = "windows")]
+    let boot_library_path = java_home.join("bin");
+    #[cfg(not(target_os = "windows"))]
+    let boot_library_path = java_home.join("lib");
+    system_properties
+        .entry("sun.boot.library.path".to_string())
+        .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
 
     let mut properties: Vec<Value> = Vec::with_capacity(system_properties.len());
     for (key, value) in system_properties {

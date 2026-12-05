@@ -58,6 +58,20 @@ impl Memory {
         self.classes.write().await.remove(&name).is_some()
     }
 
+    /// Read raw class bytes from memory.
+    ///
+    /// # Errors
+    ///
+    /// if the requested class is not in this entry.
+    pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
+        let name = normalize_class_name(name.as_ref());
+        let classes = self.classes.read().await;
+        classes
+            .get(&name)
+            .map(|memory_class| memory_class.bytes.clone())
+            .ok_or(ClassNotFound(name))
+    }
+
     /// Read a class from memory.
     ///
     /// # Errors

@@ -409,8 +409,7 @@ pub(crate) async fn checkcast(
         return Ok(Continue);
     };
 
-    let class = frame.class();
-    let constant_pool = class.constant_pool();
+    let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(class_index)?;
     let thread = frame.thread()?;
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
@@ -444,8 +443,7 @@ pub(crate) async fn instanceof(
         return Ok(Continue);
     };
 
-    let class = frame.class();
-    let constant_pool = class.constant_pool();
+    let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(class_index)?;
     let thread = frame.thread()?;
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;

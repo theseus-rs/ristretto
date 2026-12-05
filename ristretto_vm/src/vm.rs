@@ -18,9 +18,11 @@ use crate::{Configuration, ConfigurationBuilder, Result, startup_trace};
 use ahash::AHashMap;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::{
-    ClassAccessFlags, JAVA_8, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version,
+    ClassAccessFlags, JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version,
 };
-use ristretto_classloader::manifest::{ADD_EXPORTS, ADD_OPENS, MAIN_CLASS};
+use ristretto_classloader::manifest::{
+    ADD_EXPORTS, ADD_OPENS, BOOT_CLASS_PATH, CLASS_PATH, LAUNCHER_AGENT_CLASS, MAIN_CLASS,
+};
 use ristretto_classloader::{
     Class, ClassLoader, ClassLoaderType, ClassPath, ClassPathEntry, Object, Value, runtime,
 };
@@ -129,11 +131,18 @@ impl Drop for VM {
         // freed memory (use after free).
         if let Some(handles) = self.thread_handles.try_write_sync() {
             for handle in handles.values() {
+                handle.thread.interrupt();
+                handle.thread.unpark();
                 handle.abort();
             }
         }
 
         self.local_scheduler.close();
+        crate::thread::clear_continuations(self);
+        if let Some(mgr) = ristretto_types::InstrumentationManager::try_for_vm(self) {
+            mgr.clear();
+        }
+        self.monitor_registry.clear();
         if let Ok(registry) = ristretto_types::ClassRegistry::for_vm(self) {
             registry.release_heap_roots();
         }
@@ -328,6 +337,35 @@ impl VM {
             let module_cp = ClassPath::from(&module_cp_paths);
             class_path_entries.extend(module_cp.iter().cloned());
         }
+        // Process -javaagent JARs early so their JARs (+ Class-Path) appear on java.class.path
+        // and system_class_loader, and Boot-Class-Path entries appear on bootstrap_class_loader.
+        let agents: Vec<_> = configuration.java_agents().to_vec();
+        for agent in &agents {
+            let jar_path = agent.jar_path();
+            let entry = ClassPathEntry::new(jar_path);
+            configuration.append_class_path_entry(entry.clone());
+            class_path_entries.push(entry.clone());
+            if let ClassPathEntry::Jar(jar) = &entry
+                && let Ok(manifest) = jar.manifest().await
+            {
+                if let Some(boot_cp) = manifest.attribute(BOOT_CLASS_PATH) {
+                    for rel in boot_cp.split_whitespace() {
+                        let resolved = Self::resolve_jar_relative_path(jar_path, rel);
+                        bootstrap_class_loader
+                            .append_class_path_entry(ClassPathEntry::new(&resolved));
+                    }
+                }
+                if let Some(cp_attr) = manifest.attribute(CLASS_PATH) {
+                    for rel in cp_attr.split_whitespace() {
+                        let resolved = Self::resolve_jar_relative_path(jar_path, rel);
+                        let rel_entry = ClassPathEntry::new(&resolved);
+                        configuration.append_class_path_entry(rel_entry.clone());
+                        class_path_entries.push(rel_entry);
+                    }
+                }
+            }
+        }
+
         let class_path = ClassPath::new(class_path_entries);
         let system_class_loader = ClassLoader::new_builtin(ClassLoaderType::System, class_path);
         system_class_loader
@@ -366,6 +404,20 @@ impl VM {
         });
 
         Ok((class_loader, main_class))
+    }
+
+    /// Resolves a manifest-relative path (from `Boot-Class-Path` or `Class-Path`) against `jar_path`.
+    fn resolve_jar_relative_path(jar_path: &std::path::Path, relative: &str) -> PathBuf {
+        let rel_path = std::path::Path::new(relative);
+        if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else if let Some(parent) = jar_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent.join(rel_path)
+        } else {
+            rel_path.to_path_buf()
+        }
     }
 
     /// Extracts `Main-Class`, `Add-Exports`, and `Add-Opens` from an executable JAR manifest.
@@ -713,6 +765,15 @@ impl VM {
         &self.method_ref_cache
     }
 
+    /// Invalidate cached method resolutions and JIT-compiled code (called after class
+    /// redefinition, class retransformation, or native-method prefix updates).
+    pub(crate) fn invalidate_method_caches(&self) {
+        self.method_ref_cache.clear();
+        if let Some(compiler) = &self.compiler {
+            compiler.invalidate_all();
+        }
+    }
+
     /// Get the monitor registry.
     pub(crate) fn monitor_registry(&self) -> &MonitorRegistry {
         &self.monitor_registry
@@ -795,6 +856,41 @@ impl VM {
             )
             .await?;
         let _ = self.emergency_oom.set(emergency);
+
+        self.initialize_java_agents().await?;
+
+        Ok(())
+    }
+
+    /// Start all configured `-javaagent` agents (`premain`) and any executable JAR
+    /// `Launcher-Agent-Class` (`agentmain`, Java 9+) before `main` runs.
+    async fn initialize_java_agents(&self) -> Result<()> {
+        let agents = self.configuration.java_agents();
+        if !agents.is_empty() {
+            let thread = self.primordial_thread().await?;
+            for agent in agents {
+                let jar_path = agent.jar_path().to_string_lossy();
+                thread.load_agent(&jar_path, agent.options(), false).await?;
+            }
+            startup_trace!("[vm] java agents initialized");
+        }
+
+        if self.java_class_file_version >= JAVA_9
+            && let Some(jar_path) = self.configuration.jar()
+        {
+            let entry = ClassPathEntry::new(jar_path);
+            if let ClassPathEntry::Jar(jar) = &entry
+                && let Ok(manifest) = jar.manifest().await
+                && manifest
+                    .attribute(LAUNCHER_AGENT_CLASS)
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                let thread = self.primordial_thread().await?;
+                let jar_str = jar_path.to_string_lossy();
+                thread.load_agent(&jar_str, None, true).await?;
+                startup_trace!("[vm] launcher agent initialized");
+            }
+        }
 
         Ok(())
     }
@@ -1609,6 +1705,14 @@ impl ristretto_types::VM for VM {
 
     fn system_properties(&self) -> &AHashMap<String, String> {
         self.configuration.system_properties()
+    }
+
+    fn runtime_arguments(&self) -> &[String] {
+        self.configuration.runtime_arguments()
+    }
+
+    fn assertion_configuration(&self) -> &ristretto_types::AssertionConfiguration {
+        self.configuration.assertion_configuration()
     }
 
     fn next_thread_id(&self) -> Result<u64> {

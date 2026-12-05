@@ -149,10 +149,69 @@ async fn create_populated_layer<T: Thread + 'static>(
     // Update primitive class modules to point to java.base
     update_primitive_class_modules(thread, &module_map).await;
     update_loaded_class_modules(thread, &module_map).await;
+    apply_enable_native_access(thread, &module_class, &module_map);
 
     debug!("Boot layer created with {} modules", resolved_config.len());
 
     Ok(layer_value)
+}
+
+/// Applies `--enable-native-access` / `jdk.module.enable.native.access.*` and boot-module
+/// native access grants on `java.lang.Module` (JDK 17+).
+fn apply_enable_native_access<T: Thread + 'static>(
+    thread: &Arc<T>,
+    module_class: &Arc<Class>,
+    module_map: &HashMap<String, Value>,
+) {
+    let Ok(vm) = thread.vm() else {
+        return;
+    };
+    // Boot-loaded modules (`loader == null`) have native access enabled by default in OpenJDK.
+    for module_value in module_map.values() {
+        if let Ok(mut module_obj) = module_value.as_object_mut() {
+            let _ = module_obj.set_value("enableNativeAccess", Value::from(true));
+        }
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    for (key, value) in vm.system_properties() {
+        if key.starts_with("jdk.module.enable.native.access.") {
+            for name in value.split(',').filter(|s| !s.is_empty()) {
+                targets.push(name.to_string());
+            }
+        }
+    }
+    let runtime_args = vm.runtime_arguments();
+    let mut idx = 0;
+    while let Some(arg) = runtime_args.get(idx) {
+        if let Some(spec) = arg.strip_prefix("--enable-native-access=") {
+            for name in spec.split(',').filter(|s| !s.is_empty()) {
+                targets.push(name.to_string());
+            }
+        } else if arg == "--enable-native-access"
+            && let Some(spec) = runtime_args.get(idx + 1)
+        {
+            for name in spec.split(',').filter(|s| !s.is_empty()) {
+                targets.push(name.to_string());
+            }
+            idx += 1;
+        }
+        idx += 1;
+    }
+
+    for target in targets {
+        if target == "ALL-UNNAMED" {
+            if let Ok(all_unnamed) = module_class.static_value("ALL_UNNAMED_MODULE")
+                && let Ok(mut obj) = all_unnamed.as_object_mut()
+            {
+                let _ = obj.set_value("enableNativeAccess", Value::from(true));
+            }
+        } else if let Some(module_value) = module_map.get(&target)
+            && let Ok(mut obj) = module_value.as_object_mut()
+        {
+            let _ = obj.set_value("enableNativeAccess", Value::from(true));
+        }
+    }
 }
 
 /// Creates `java.lang.Module` objects for each resolved module and registers them with the VM.

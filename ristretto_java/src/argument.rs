@@ -1,9 +1,11 @@
 use anstyle::{AnsiColor, Style};
 use clap::builder::Styles;
 use clap::{ArgAction, ArgGroup, CommandFactory, Parser, ValueEnum};
+use ristretto_vm::{AssertionConfiguration, JavaAgent};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 const CYAN: Style = AnsiColor::Cyan.on_default();
 const GREEN: Style = AnsiColor::Green.on_default();
@@ -74,7 +76,8 @@ pub struct XOptions {
     about = "Ristretto JVM",
     help_expected = false,
     trailing_var_arg = true,
-    disable_help_flag = true
+    disable_help_flag = true,
+    after_help = "Assertion Options:\n  -ea[:<packagename>...|:<classname>]\n  -enableassertions[:<packagename>...|:<classname>]\n      enable assertions with specified granularity\n  -da[:<packagename>...|:<classname>]\n  -disableassertions[:<packagename>...|:<classname>]\n      disable assertions with specified granularity\n  -esa | -enablesystemassertions\n      enable system assertions\n  -dsa | -disablesystemassertions\n      disable system assertions"
 )]
 #[command(group(
     ArgGroup::new("execution")
@@ -187,6 +190,23 @@ pub struct Arguments {
 
     #[command(flatten)]
     pub x_options: XOptions,
+
+    #[arg(skip)]
+    pub assertions: AssertionConfiguration,
+
+    #[arg(skip)]
+    pub java_agents: Vec<JavaAgent>,
+
+    #[arg(skip)]
+    pub vm_args: Vec<String>,
+}
+
+struct PreprocessedArgs {
+    clap_args: Vec<OsString>,
+    trailing: Option<Vec<String>>,
+    assertions: AssertionConfiguration,
+    java_agents: Vec<JavaAgent>,
+    vm_args: Vec<String>,
 }
 
 impl Arguments {
@@ -202,9 +222,12 @@ impl Arguments {
         T: Into<OsString>,
     {
         let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
-        let (clap_args, trailing) = Self::preprocess_and_split_args(raw);
-        let mut cli = Self::try_parse_from(clap_args)?;
-        if let Some(trailing) = trailing
+        let preprocessed = Self::preprocess_and_split_args(raw);
+        let mut cli = Self::try_parse_from(preprocessed.clap_args)?;
+        cli.assertions = preprocessed.assertions;
+        cli.java_agents = preprocessed.java_agents;
+        cli.vm_args = preprocessed.vm_args;
+        if let Some(trailing) = preprocessed.trailing
             && !trailing.is_empty()
         {
             cli.parameters.get_or_insert_with(Vec::new).extend(trailing);
@@ -212,71 +235,154 @@ impl Arguments {
         Ok(cli)
     }
 
-    /// Preprocesses the command line arguments to replace short options with long options and
-    /// splits off trailing application arguments after `-jar` or `-m`/`--module`.
-    fn preprocess_and_split_args(
-        mut arguments: Vec<OsString>,
-    ) -> (Vec<OsString>, Option<Vec<String>>) {
+    fn collect_trailing(arguments: &[OsString], start: usize) -> Option<Vec<String>> {
+        arguments
+            .get(start..)
+            .filter(|s| !s.is_empty())
+            .map(|slice| {
+                slice
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect()
+            })
+    }
+
+    fn option_takes_value(command: &clap::Command, option: &str) -> bool {
+        command.get_arguments().any(|arg| {
+            let matches = if let Some(long) = option.strip_prefix("--") {
+                arg.get_long() == Some(long)
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&long))
+            } else {
+                arg.get_short()
+                    .is_some_and(|short| option == format!("-{short}"))
+            };
+            matches && arg.get_action().takes_values()
+        })
+    }
+
+    /// Preprocesses the command line arguments to replace short options with long options,
+    /// capture raw JVM runtime arguments, `-javaagent` specs, and ordered assertion directives,
+    /// and split off trailing application arguments after `-jar` or `-m`/`--module`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass launcher argument normalizer handling assertions, javaagents, and target splitting"
+    )]
+    fn preprocess_and_split_args(arguments: Vec<OsString>) -> PreprocessedArgs {
+        let mut assertions = AssertionConfiguration::new();
+        let mut java_agents = Vec::new();
+        let mut vm_args = Vec::new();
+        let Some(program) = arguments.first() else {
+            return PreprocessedArgs {
+                clap_args: arguments,
+                trailing: None,
+                assertions,
+                java_agents,
+                vm_args,
+            };
+        };
+
         let command = Self::command();
+        let mut clap_args = Vec::with_capacity(arguments.len() + 1);
+        clap_args.push(program.clone());
         let mut option_value = false;
-        let mut target_index = None;
-        let mut split_index = None;
-        for (index, argument) in arguments.iter_mut().enumerate().skip(1) {
+        let mut index = 1;
+
+        while let Some(raw_arg) = arguments.get(index) {
             if option_value {
+                vm_args.push(raw_arg.to_string_lossy().into_owned());
+                clap_args.push(raw_arg.clone());
                 option_value = false;
+                index += 1;
                 continue;
             }
-            if argument == "--" {
+            if raw_arg == "--" {
+                if let Some(rest) = arguments.get(index..) {
+                    clap_args.extend_from_slice(rest);
+                }
                 break;
             }
-            if !argument.to_string_lossy().starts_with('-') {
-                target_index = Some(index);
+            if !raw_arg.to_string_lossy().starts_with('-') {
+                // Stop clap from consuming recognized options belonging to the program.
+                clap_args.push(OsString::from("--"));
+                if let Some(rest) = arguments.get(index..) {
+                    clap_args.extend_from_slice(rest);
+                }
                 break;
             }
-            Self::normalize_option(argument);
+            if let Some(flag) = raw_arg.to_str()
+                && assertions.apply_cli_flag(flag)
+            {
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-javaagent:")
+            {
+                let (jar_path, options) = match spec.split_once('=') {
+                    Some((jar, opts)) => (jar, Some(opts.to_owned())),
+                    None => (spec, None),
+                };
+                if !jar_path.is_empty() {
+                    java_agents.push(JavaAgent::new(PathBuf::from(jar_path), options));
+                }
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+
+            let raw_text = raw_arg.to_string_lossy().into_owned();
+            let mut normalized = raw_arg.clone();
+            Self::normalize_option(&mut normalized);
+
             // Everything after the launch target belongs to the Java application.
-            if let Some(option) = argument.to_str() {
+            if let Some(option) = normalized.to_str() {
                 if matches!(option, "--jar" | "-m" | "--module") {
-                    split_index = Some(index + 2);
-                    break;
+                    clap_args.push(normalized);
+                    if let Some(target) = arguments.get(index + 1) {
+                        clap_args.push(target.clone());
+                    }
+                    let trailing = Self::collect_trailing(&arguments, index + 2);
+                    return PreprocessedArgs {
+                        clap_args,
+                        trailing,
+                        assertions,
+                        java_agents,
+                        vm_args,
+                    };
                 }
                 if option.starts_with("--jar=")
                     || option.starts_with("--module=")
                     || option.starts_with("-m=")
                     || (option.starts_with("-m") && option.len() > 2)
                 {
-                    split_index = Some(index + 1);
-                    break;
-                }
-                option_value = command.get_arguments().any(|arg| {
-                    let matches = if let Some(long) = option.strip_prefix("--") {
-                        arg.get_long() == Some(long)
-                            || arg
-                                .get_all_aliases()
-                                .is_some_and(|aliases| aliases.contains(&long))
-                    } else {
-                        arg.get_short()
-                            .is_some_and(|short| option == format!("-{short}"))
+                    clap_args.push(normalized);
+                    let trailing = Self::collect_trailing(&arguments, index + 1);
+                    return PreprocessedArgs {
+                        clap_args,
+                        trailing,
+                        assertions,
+                        java_agents,
+                        vm_args,
                     };
-                    matches && arg.get_action().takes_values()
-                });
+                }
+                option_value = Self::option_takes_value(&command, option);
             }
+
+            vm_args.push(raw_text);
+            clap_args.push(normalized);
+            index += 1;
         }
-        if let Some(index) = split_index {
-            let trailing = (index < arguments.len()).then(|| {
-                arguments
-                    .split_off(index)
-                    .into_iter()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect()
-            });
-            return (arguments, trailing);
+
+        PreprocessedArgs {
+            clap_args,
+            trailing: None,
+            assertions,
+            java_agents,
+            vm_args,
         }
-        if let Some(index) = target_index {
-            // Stop clap from consuming recognized options belonging to the program.
-            arguments.insert(index, OsString::from("--"));
-        }
-        (arguments, None)
     }
 
     fn normalize_option(argument: &mut OsString) {
@@ -537,6 +643,84 @@ mod tests {
                 Some([option.to_owned()].as_slice())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_assertion_flags_in_order_and_capture_runtime_arguments() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Dfoo=bar",
+            "-ea:com.example...",
+            "-da:com.example.sub...",
+            "-enableassertions:com.example.sub.Special",
+            "-ea:...",
+            "-esa",
+            "-Xint",
+            "com.example.Main",
+            "-da",
+            "-dsa",
+        ])?;
+        assert_eq!(Some("com.example.Main"), cli.mainclass.as_deref());
+        assert!(cli.x_options.interpreted);
+        assert_eq!(
+            cli.vm_args,
+            vec![
+                "-Dfoo=bar",
+                "-ea:com.example...",
+                "-da:com.example.sub...",
+                "-enableassertions:com.example.sub.Special",
+                "-ea:...",
+                "-esa",
+                "-Xint",
+            ]
+        );
+        assert_eq!(
+            cli.parameters,
+            Some(vec!["-da".to_owned(), "-dsa".to_owned()])
+        );
+        assert!(cli.assertions.system_default());
+        assert!(!cli.assertions.user_default());
+        assert!(
+            cli.assertions
+                .desired_assertion_status("com/example/App", false)
+        );
+        assert!(
+            !cli.assertions
+                .desired_assertion_status("com/example/sub/Plain", false)
+        );
+        assert!(
+            cli.assertions
+                .desired_assertion_status("com/example/sub/Special", false)
+        );
+        assert!(cli.assertions.desired_assertion_status("TopLevel", false));
+        assert!(
+            cli.assertions
+                .desired_assertion_status("java/lang/String", true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_runtime_arguments_before_jar_and_module_targets() -> Result<(), clap::Error> {
+        let jar_cli =
+            Arguments::try_parse_args(["java", "-Dkey=val", "-ea", "-jar", "app.jar", "-da"])?;
+        assert_eq!(jar_cli.vm_args, vec!["-Dkey=val", "-ea"]);
+        assert!(jar_cli.assertions.user_default());
+        assert_eq!(jar_cli.parameters, Some(vec!["-da".to_owned()]));
+
+        let mod_cli = Arguments::try_parse_args([
+            "java",
+            "-cp",
+            "libs",
+            "-dsa",
+            "-m",
+            "my.mod/com.example.Main",
+            "-ea",
+        ])?;
+        assert_eq!(mod_cli.vm_args, vec!["-cp", "libs", "-dsa"]);
+        assert!(!mod_cli.assertions.user_default());
+        assert_eq!(mod_cli.parameters, Some(vec!["-ea".to_owned()]));
         Ok(())
     }
 }

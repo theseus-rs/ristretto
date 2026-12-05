@@ -131,3 +131,122 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "ProcessBuilder.start() honors working directory, environment variables, empty arguments, and throws IOException on missing executables."
+
+[[case]]
+id = "API.LANG.ASSERTION_STATUS_DIRECTIVES"
+spec = ["lang"]
+java = "$all"
+jvm_args = ["-ea:pkg.a...", "-da:pkg.a.sub...", "-ea:pkg.a.sub.EnabledClass", "-ea:...", "-dsa"]
+evidence = ["Test.java#main"]
+expect = "CLI assertion flags (-ea/-da/-esa/-dsa), Class.desiredAssertionStatus(), and ClassLoader assertion status APIs enforce class, package, unnamed-package, and system defaults."
+
+[[case]]
+id = "API.LANG.CLASS_SIGNERS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.getSigners() returns null by default and reflects Object[] signers installed or cleared via ClassLoader.setSigners()."
+
+[[case]]
+id = "API.LANG.SIGNAL_HANDLING"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "sun.misc.Signal resolves platform signal numbers, rejects unknown and VM-reserved signals with IllegalArgumentException, and dispatches raised Java handlers."
+
+[[case]]
+id = "API.LANG.VM_METADATA_AND_SUPPORT"
+spec = ["lang"]
+java = "$jdk11_plus"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"]
+jvm_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED", "-ea"]
+evidence = ["Test.java#main"]
+expect = "jdk.internal.misc.VM runtime arguments and credential queries plus jdk.internal.vm.VMSupport temporary directory and agent properties work accurately."
+
+[[case]]
+id = "API.LANG.JAVA8_VM_SUPPORT_AND_MESSAGE_UTILS"
+spec = ["lang"]
+java = ["8"]
+evidence = ["Test.java#main"]
+expect = "Java 8 sun.misc.VMSupport temporary directory and agent properties plus sun.misc.MessageUtils stdout/stderr output work accurately."
+
+[[case]]
+id = "API.LANG.UNSAFE_DEFINE_ANONYMOUS_AND_MONITOR"
+spec = ["lang"]
+java = ["8"]
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Java 8 sun.misc.Unsafe.defineClass, defineAnonymousClass with live-object cpPatches, and tryMonitorEnter contention/reentrancy work accurately."
+
+[[case]]
+id = "API.LANG.UNSAFE_DEFINE_CLASS_AND_OBJECT"
+spec = ["lang"]
+java = "$jdk11_plus"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+jvm_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "jdk.internal.misc.Unsafe.defineClass validates names/bounds/ProtectionDomain, getUncompressedObject handles null safely, and JDK 11 defineAnonymousClass applies live cpPatches."
+
+[[case]]
+id = "API.LANG.SCOPED_VALUE"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "ScopedValue binds, nests, restores across exceptions, works on the primordial main thread via findScopedValueBindings, and preserves bindings across virtual thread yields."
+
+[[case]]
+id = "API.LANG.SCOPED_VALUE_PREVIEW"
+spec = ["lang"]
+java = ["21"]
+evidence = ["Test.java#main"]
+javac_args = ["--enable-preview", "--release", "21"]
+jvm_args = ["--enable-preview"]
+contended = true
+timeout_secs = 30
+expect = "JDK 21 preview ScopedValue binds, nests, restores across exceptions, and preserves bindings across virtual thread yields."
+
+[[case]]
+id = "API.LANG.VIRTUAL_THREAD_SCALABILITY"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+jvm_args = ["-Djdk.virtualThreadScheduler.parallelism=2", "-Djdk.virtualThreadScheduler.maxPoolSize=2", "-ea"]
+contended = true
+timeout_secs = 45
+expect = "Hundreds of virtual threads park, sleep, and coordinate over a 2-carrier pool without starving carriers, preserving state and exception unwinding across yields."
+
+[[case]]
+id = "API.LANG.VIRTUAL_THREAD_MONITORS_AND_PINNING"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+javac_args = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"]
+jvm_args = ["-Djdk.virtualThreadScheduler.parallelism=2", "-Djdk.virtualThreadScheduler.maxPoolSize=2", "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED", "-ea"]
+contended = true
+timeout_secs = 45
+expect = "Virtual thread synchronized blocks/methods and Object.wait/notify preserve mutual exclusion and reentrancy, pin monitors on JDK 21, and unmount without carrier deadlock under JDK 25 JEP 491."
+
+[[case]]
+id = "API.LANG.VIRTUAL_THREAD_STACK_TRACES"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Throwable.getStackTrace, Thread.getStackTrace, and StackWalker hide carrier frames inside mounted virtual threads and inspect frozen frames of parked virtual threads."
+
+[[case]]
+id = "API.LANG.CONTINUATION_AND_THREAD_SNAPSHOT"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+javac_args = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"]
+jvm_args = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED", "--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED", "-ea"]
+contended = true
+timeout_secs = 30
+expect = "jdk.internal.vm.Continuation supports multi-yield freeze/thaw, nested scopes, pin/unpin, stack traces, and exception cleanup with -ea; JDK 25 ThreadSnapshot captures platform and virtual thread snapshots."

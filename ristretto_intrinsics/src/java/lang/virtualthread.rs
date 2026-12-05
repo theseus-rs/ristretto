@@ -2,10 +2,8 @@ use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanO
 use ristretto_classfile::{JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
-use std::time::Duration;
 
 #[intrinsic_method(
     "java/lang/VirtualThread.notifyJvmtiDisableSuspend(Z)V",
@@ -85,13 +83,12 @@ pub fn register_natives<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_25)
 )]
 pub async fn take_virtual_thread_list_to_unblock<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // This method is supposed to block until there are virtual threads to unblock.
-    // Sleep to avoid busy-waiting; the daemon thread will be aborted on VM shutdown.
-    tokio::time::sleep(Duration::from_mins(1)).await;
-    Ok(Some(Value::Object(None)))
+    let queue = thread.vm()?.monitor_registry().unblock_queue().clone();
+    let head = queue.take_list().await;
+    Ok(Some(head))
 }
 
 #[cfg(test)]
@@ -164,9 +161,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_take_virtual_thread_list_to_unblock() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        let (vm, thread) = crate::test::thread().await?;
+        let vt_class = thread
+            .load_and_link_class(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/VirtualThread",
+            )?)
+            .await?;
+        let vt = Value::try_from_object_async(
+            vm.garbage_collector(),
+            ristretto_classloader::Object::new_in_async(vm.garbage_collector(), vt_class).await?,
+        )
+        .await?;
+        vm.monitor_registry().unblock_queue().enqueue(vt.clone());
         let result = take_virtual_thread_list_to_unblock(thread, Parameters::default()).await?;
-        assert_eq!(result, Some(Value::Object(None)));
+        assert_eq!(result, Some(vt));
         Ok(())
     }
 }

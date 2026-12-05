@@ -64,6 +64,56 @@ impl ClassPath {
         ))
     }
 
+    /// Compute the canonical `file:` code source URL for a class path entry, if applicable.
+    #[must_use]
+    pub(crate) fn code_source_url_for_entry(entry: &ClassPathEntry) -> Option<String> {
+        let source = entry.name().to_string_lossy();
+        match entry {
+            ClassPathEntry::Directory(_) | ClassPathEntry::Image(_) | ClassPathEntry::Jar(_) => {
+                let path = std::path::Path::new(source.as_ref())
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(source.as_ref()));
+                let path_string = path.to_string_lossy();
+                let is_directory = path.is_dir();
+                let mut url = String::with_capacity(
+                    "file:".len() + path_string.len() + usize::from(is_directory),
+                );
+                url.push_str("file:");
+                url.push_str(&path_string);
+                if is_directory {
+                    url.push('/');
+                }
+                Some(url)
+            }
+            ClassPathEntry::Memory(_) => None,
+        }
+    }
+
+    /// Read raw class file bytes and optional code source URL from the class path without mutating
+    /// shared caches (used when `ClassFileTransformer`s are active).
+    ///
+    /// # Errors
+    ///
+    /// if the class file is not found or cannot be read.
+    pub async fn read_class_bytes_with_code_source<S: AsRef<str>>(
+        &self,
+        name: S,
+        include_code_source: bool,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let name = name.as_ref();
+        for class_path_entry in self.iter() {
+            if let Ok(bytes) = class_path_entry.read_class_bytes(name).await {
+                let code_source_url = if include_code_source {
+                    Self::code_source_url_for_entry(class_path_entry)
+                } else {
+                    None
+                };
+                return Ok((bytes, code_source_url));
+            }
+        }
+        Err(ClassNotFound(name.to_string()))
+    }
+
     /// Read a class, optionally resolving its code source URL.
     ///
     /// Root class loaders omit code sources, so they can skip the filesystem queries used to
@@ -85,29 +135,7 @@ impl ClassPath {
                     }
                     return Ok(class_file);
                 }
-                let code_source_url = match class_path_entry {
-                    ClassPathEntry::Directory(_)
-                    | ClassPathEntry::Image(_)
-                    | ClassPathEntry::Jar(_) => {
-                        let path = std::path::Path::new(source.as_ref())
-                            .canonicalize()
-                            .unwrap_or_else(|_| std::path::PathBuf::from(source.as_ref()));
-                        let path_string = path.to_string_lossy();
-                        let is_directory = path.is_dir();
-                        let mut url = String::with_capacity(
-                            "file:".len() + path_string.len() + usize::from(is_directory),
-                        );
-                        url.push_str("file:");
-                        url.push_str(&path_string);
-                        if is_directory {
-                            url.push('/');
-                        }
-                        Some(url)
-                    }
-                    // A synthetic protocol would be rejected by java.net.URL because no
-                    // corresponding protocol handler exists.
-                    ClassPathEntry::Memory(_) => None,
-                };
+                let code_source_url = Self::code_source_url_for_entry(class_path_entry);
                 if class_file.code_source_url != code_source_url {
                     Arc::make_mut(&mut class_file).code_source_url = code_source_url;
                 }

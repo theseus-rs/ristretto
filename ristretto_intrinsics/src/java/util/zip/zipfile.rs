@@ -5,6 +5,7 @@ use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::{Reference, Value};
 use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
+use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result, VM};
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ pub(crate) struct ZipFileContext {
     pub(crate) comment: Vec<u8>,
     /// Whether the file starts with a local file header (LOC signature)
     pub(crate) starts_with_loc: bool,
+    /// Last diagnostic message recorded for this open ZIP handle, if any.
+    pub(crate) message: RwLock<Option<String>>,
 }
 
 /// Per-VM storage for `ZipFile` native handles.
@@ -614,13 +617,22 @@ pub fn get_total<T: Thread + 'static>(
     "java/util/zip/ZipFile.getZipMessage(J)Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_zip_message<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_zip_message<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _handle = parameters.pop_long()?;
-    // No error message to report
-    Ok(Some(Value::Object(None)))
+    let handle = parameters.pop_long()?;
+    let state = get_zip_file_state(&thread)?;
+    let message = {
+        let zip_guard = state.zip_handles.read();
+        zip_guard
+            .get(&handle)
+            .and_then(|context| context.message.read().clone())
+    };
+    let Some(message) = message else {
+        return Ok(Some(Value::Object(None)));
+    };
+    Ok(Some(message.to_object(&thread).await?))
 }
 
 #[intrinsic_method("java/util/zip/ZipFile.initIDs()V", LessThanOrEqual(JAVA_8))]
@@ -741,6 +753,7 @@ pub fn open<T: Thread + 'static>(
         entries,
         comment,
         starts_with_loc,
+        message: RwLock::new(None),
     };
 
     let state = get_zip_file_state(&thread)?;
@@ -1308,11 +1321,26 @@ mod tests {
     #[tokio::test]
     async fn test_get_zip_message() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
+        let (_temp, path) = create_test_zip();
+        let handle = open_zip(&thread, &path).await?;
 
-        let mut parameters = Parameters::default();
-        parameters.push_long(1);
-        let result = get_zip_message(thread, parameters)?;
+        let result =
+            get_zip_message(thread.clone(), Parameters::new(vec![Value::Long(handle)])).await?;
         assert_eq!(Some(Value::Object(None)), result);
+
+        // Record a diagnostic message on the open handle and verify retrieval.
+        let state = get_zip_file_state(&thread)?;
+        {
+            let zip_guard = state.zip_handles.read();
+            let context = zip_guard.get(&handle).expect("open zip context");
+            *context.message.write() = Some("zip read error".to_string());
+        }
+        let message = get_zip_message(thread.clone(), Parameters::new(vec![Value::Long(handle)]))
+            .await?
+            .expect("zip message");
+        assert_eq!(message.as_string()?, "zip read error");
+
+        close(thread, Parameters::new(vec![Value::Long(handle)]))?;
         Ok(())
     }
 

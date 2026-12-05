@@ -1,0 +1,679 @@
+//! Project Loom continuation freeze/thaw, pinning, and JDK 25 JEP 491 virtual thread monitor
+//! preemption support.
+
+use super::{
+    CallParameters, DispatchResult, Frame, InternalError, MethodCall, Result, StackEntry, Thread,
+    VM, explicit_monitors::HeldMonitor,
+};
+use ahash::AHashMap;
+use ristretto_classloader::{Object, Value};
+use ristretto_types::JavaError;
+use ristretto_types::VM as _;
+use ristretto_types::monitor::Monitor;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// Continuation is not pinned.
+pub(super) const PINNED_NONE: i32 = 0;
+/// Continuation is pinned by `Continuation.pin()`.
+pub(super) const PINNED_CRITICAL_SECTION: i32 = 2;
+/// Continuation is pinned by a native/re-entrant or JIT frame.
+pub(super) const PINNED_NATIVE: i32 = 3;
+/// Continuation is pinned by a held object monitor (JDK < 24).
+pub(super) const PINNED_MONITOR: i32 = 4;
+
+/// `java.lang.VirtualThread` state constants (JDK 25).
+const VT_STATE_RUNNING: i32 = 2;
+const VT_STATE_BLOCKING: i32 = 12;
+const VT_STATE_WAITING: i32 = 15;
+const VT_STATE_TIMED_WAITING: i32 = 17;
+
+/// Pending monitor re-acquisition after a JDK 25 virtual thread unmounts in `Object.wait0`.
+#[derive(Debug)]
+pub(super) struct PendingWaitReacquire {
+    pub(super) monitor: Arc<Monitor>,
+    pub(super) saved_count: usize,
+    pub(super) logical_id: u64,
+}
+
+/// Active continuation mounted on a carrier `Thread`.
+#[derive(Debug)]
+pub(super) struct MountedContinuation {
+    pub(super) cont_id: i64,
+    pub(super) cont_object: Value,
+    pub(super) scope_object: Value,
+    pub(super) entry_depth: usize,
+    pub(super) native_reentry_depth_at_entry: usize,
+    pub(super) monitor_checkpoint: u64,
+    pub(super) is_virtual_thread: bool,
+    pub(super) pending_wait_reacquire: Option<PendingWaitReacquire>,
+}
+
+/// Frozen continuation state parked off the carrier's `JavaStack`.
+#[derive(Debug)]
+struct FrozenContinuation {
+    entries: Vec<StackEntry>,
+    held_explicit_monitors: Vec<HeldMonitor>,
+    pending_wait_reacquire: Option<PendingWaitReacquire>,
+}
+
+/// Per-VM registry storing frozen continuations keyed by the `Continuation` object handle.
+#[derive(Debug, Default)]
+pub(super) struct ContinuationRegistry {
+    frozen: parking_lot::Mutex<AHashMap<i64, FrozenContinuation>>,
+}
+
+impl ContinuationRegistry {
+    fn for_vm(vm: &VM) -> Result<Arc<Self>> {
+        vm.resource_manager().get_or_init(Self::default)
+    }
+
+    fn insert(&self, cont_id: i64, state: FrozenContinuation) {
+        self.frozen.lock().insert(cont_id, state);
+    }
+
+    fn take(&self, cont_id: i64) -> Option<FrozenContinuation> {
+        self.frozen.lock().remove(&cont_id)
+    }
+
+    fn remove(&self, cont_id: i64) {
+        self.frozen.lock().remove(&cont_id);
+    }
+
+    fn frames(&self, cont_id: i64) -> Vec<Arc<Frame>> {
+        let guard = self.frozen.lock();
+        let Some(frozen) = guard.get(&cont_id) else {
+            return Vec::new();
+        };
+        frozen
+            .entries
+            .iter()
+            .map(|entry| entry.frame.clone())
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.frozen.lock().clear();
+    }
+}
+
+/// Release all GC roots held in frozen continuations during VM shutdown.
+pub(crate) fn clear_registry(vm: &VM) {
+    if let Ok(registry) = ContinuationRegistry::for_vm(vm) {
+        registry.clear();
+    }
+}
+
+fn object_handle(value: &Value) -> Option<i64> {
+    match value {
+        Value::Object(Some(reference)) => {
+            let id = reference.as_handle_i64();
+            (id != 0).then_some(id)
+        }
+        _ => None,
+    }
+}
+
+/// RAII guard for a mounted continuation on a carrier `Thread`.
+struct ContinuationBoundary<'a> {
+    thread: &'a Thread,
+    depth: usize,
+    monitor_checkpoint: u64,
+    completed: bool,
+}
+
+impl Drop for ContinuationBoundary<'_> {
+    fn drop(&mut self) {
+        let _ = self.thread.mounted_continuations.write().pop();
+        if !self.completed {
+            while self.thread.stack.read().entries.len() > self.depth {
+                let _ = self.thread.pop_frame();
+            }
+            self.thread
+                .explicit_monitors
+                .cancel_since(self.monitor_checkpoint);
+        }
+    }
+}
+
+impl Thread {
+    /// Returns `true` if this carrier thread currently has any continuation mounted.
+    #[inline]
+    pub(super) fn has_mounted_continuation(&self) -> bool {
+        !self.mounted_continuations.read().is_empty()
+    }
+
+    /// Returns the `entry_depth` of the innermost mounted virtual-thread continuation, if any.
+    pub(super) fn innermost_virtual_thread_entry_depth(&self) -> Option<usize> {
+        self.mounted_continuations
+            .read()
+            .iter()
+            .rev()
+            .find(|mounted| mounted.is_virtual_thread)
+            .map(|mounted| mounted.entry_depth)
+    }
+
+    /// Compute the pinned reason code for a slice of the stack bounded by `entry_depth`,
+    /// `native_reentry_depth_at_entry`, and `monitor_checkpoint`.
+    fn pinned_reason_for_boundary(
+        &self,
+        entry_depth: usize,
+        native_reentry_depth_at_entry: usize,
+        monitor_checkpoint: u64,
+    ) -> i32 {
+        if self.pin_count.load(Ordering::Acquire) > 0 {
+            return PINNED_CRITICAL_SECTION;
+        }
+        let monitors_pin = self.vm().map_or(true, |vm| vm.java_major_version() < 24);
+        let stack = self.stack.read();
+        if stack.native_reentry_depth > native_reentry_depth_at_entry {
+            return PINNED_NATIVE;
+        }
+        let entries = stack.entries.get(entry_depth..).unwrap_or(&[]);
+        if entries.iter().any(|entry| entry.is_jit) {
+            return PINNED_NATIVE;
+        }
+        if monitors_pin
+            && (entries.iter().any(|entry| entry.monitor.is_held())
+                || self.explicit_monitors.has_held_since(monitor_checkpoint))
+        {
+            return PINNED_MONITOR;
+        }
+        PINNED_NONE
+    }
+
+    /// Returns `true` if the currently executing thread is an unpinned JDK 25+ virtual thread that
+    /// may unmount on monitor contention or `Object.wait0`.
+    pub(super) fn can_preempt_virtual_thread(&self) -> bool {
+        let Ok(vm) = self.vm() else {
+            return false;
+        };
+        if vm.java_major_version() < 24 {
+            return false;
+        }
+        let boundary = {
+            let mounted = self.mounted_continuations.read();
+            let Some(innermost) = mounted.last() else {
+                return false;
+            };
+            if !innermost.is_virtual_thread {
+                return false;
+            }
+            (
+                innermost.entry_depth,
+                innermost.native_reentry_depth_at_entry,
+                innermost.monitor_checkpoint,
+            )
+        };
+        self.pinned_reason_for_boundary(boundary.0, boundary.1, boundary.2) == PINNED_NONE
+    }
+
+    /// Attempt to preempt the current JDK 25 virtual thread when a monitor acquisition contends.
+    ///
+    /// Returns:
+    /// - `Ok(true)` if the monitor was acquired on the post-enqueue retry (caller now owns it).
+    /// - `Ok(false)` if preemption is not applicable (caller should block the carrier thread).
+    /// - `Err(Error::ContinuationPreempt { advance_void_call: false })` if the virtual thread was
+    ///   transitioned to `BLOCKING` and registered on the monitor so the trampoline should freeze.
+    pub(super) async fn try_preempt_for_monitor(&self, monitor: &Arc<Monitor>) -> Result<bool> {
+        if !self.can_preempt_virtual_thread() {
+            return Ok(false);
+        }
+        let vt = self.java_object().await;
+        if let Ok(mut obj) = vt.as_object_mut() {
+            let _ = obj.set_value("state", Value::Int(VT_STATE_BLOCKING));
+        }
+        monitor.enqueue_vt_entry_waiter(vt.clone());
+        if monitor.try_acquire(self.logical_thread_id())? {
+            if let Ok(mut obj) = vt.as_object_mut() {
+                let _ = obj.set_value("state", Value::Int(VT_STATE_RUNNING));
+            }
+            return Ok(true);
+        }
+        Err(crate::Error::ContinuationPreempt {
+            advance_void_call: false,
+        })
+    }
+
+    /// Attempt to unmount the current JDK 25 virtual thread for `Object.wait0(long millis)`.
+    pub(super) async fn try_unmount_for_wait(
+        &self,
+        monitor: Arc<Monitor>,
+        millis: i64,
+    ) -> Result<bool> {
+        if !self.can_preempt_virtual_thread() {
+            return Ok(false);
+        }
+        let logical_id = self.logical_thread_id();
+        if !monitor.is_owned_by(logical_id) {
+            return Err(JavaError::IllegalMonitorStateException(
+                "Current thread does not own the monitor".into(),
+            )
+            .into());
+        }
+        let vt = self.java_object().await;
+        let already_interrupted = vt
+            .as_object_ref()
+            .ok()
+            .and_then(|obj| obj.value("interrupted").ok())
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or(false);
+        if already_interrupted {
+            let _ = self.is_interrupted(true);
+            return Err(
+                JavaError::InterruptedException("Thread interrupted while waiting".into()).into(),
+            );
+        }
+
+        let target_state = if millis == 0 {
+            VT_STATE_WAITING
+        } else {
+            VT_STATE_TIMED_WAITING
+        };
+        {
+            let mut obj = vt.as_object_mut()?;
+            let _ = obj.set_value("notified", Value::from(false));
+            if millis > 0 {
+                let _ = obj.set_value("timeout", Value::Long(millis));
+            }
+            let _ = obj.set_value("state", Value::Int(target_state));
+        }
+        let saved_count = monitor.release_for_wait_vt(logical_id, vt)?;
+        if let Some(mounted) = self.mounted_continuations.write().last_mut() {
+            mounted.pending_wait_reacquire = Some(PendingWaitReacquire {
+                monitor,
+                saved_count,
+                logical_id,
+            });
+        }
+        Err(crate::Error::ContinuationPreempt {
+            advance_void_call: true,
+        })
+    }
+
+    /// Pin the current carrier thread (`Continuation.pin()`).
+    pub(super) fn continuation_pin(&self) -> Result<()> {
+        self.pin_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1)
+            })
+            .map_err(|_| InternalError("Continuation pin count overflow".to_string()))?;
+        Ok(())
+    }
+
+    /// Unpin the current carrier thread (`Continuation.unpin()`).
+    pub(super) fn continuation_unpin(&self) -> Result<()> {
+        if self
+            .pin_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .is_err()
+        {
+            if self.mounted_continuations.read().is_empty() {
+                return Ok(());
+            }
+            return Err(JavaError::IllegalStateException("pin underflow".to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Query pinned status up to `scope` (`Continuation.isPinned0(ContinuationScope)`).
+    pub(super) fn continuation_is_pinned(&self, scope: &Value) -> i32 {
+        let scope_id = object_handle(scope);
+        let boundary = {
+            let mounted = self.mounted_continuations.read();
+            if mounted.is_empty() {
+                return PINNED_NONE;
+            }
+            let target = if let Some(target_scope_id) = scope_id {
+                mounted
+                    .iter()
+                    .rev()
+                    .find(|entry| object_handle(&entry.scope_object) == Some(target_scope_id))
+                    .or_else(|| mounted.first())
+            } else {
+                mounted.last()
+            };
+            let Some(entry) = target else {
+                return PINNED_NONE;
+            };
+            (
+                entry.entry_depth,
+                entry.native_reentry_depth_at_entry,
+                entry.monitor_checkpoint,
+            )
+        };
+        self.pinned_reason_for_boundary(boundary.0, boundary.1, boundary.2)
+    }
+
+    /// Attempt to yield the innermost mounted continuation (`Continuation.doYield()I`).
+    pub(super) fn continuation_do_yield(&self) -> Result<i32> {
+        let boundary = {
+            let mounted = self.mounted_continuations.read();
+            let Some(innermost) = mounted.last() else {
+                return Err(JavaError::IllegalStateException(
+                    "No continuation is mounted on the current thread".to_string(),
+                )
+                .into());
+            };
+            (
+                innermost.entry_depth,
+                innermost.native_reentry_depth_at_entry,
+                innermost.monitor_checkpoint,
+            )
+        };
+        let reason = self.pinned_reason_for_boundary(boundary.0, boundary.1, boundary.2);
+        if reason != PINNED_NONE {
+            return Ok(reason);
+        }
+        Err(crate::Error::ContinuationYield)
+    }
+
+    /// Freeze the innermost mounted continuation's frames off `JavaStack` into `ContinuationRegistry`
+    /// and update `Continuation.tail` (`StackChunk`) so `isStarted() == true && isEmpty() == false`.
+    pub(super) async fn freeze_innermost_continuation(&self) -> Result<()> {
+        let vm = self.vm()?;
+        let gc = vm.garbage_collector();
+        let (cont_id, cont_object, entry_depth, monitor_checkpoint, pending_wait_reacquire) = {
+            let mut mounted = self.mounted_continuations.write();
+            let innermost = mounted.last_mut().ok_or_else(|| {
+                InternalError("Cannot freeze continuation: none mounted".to_string())
+            })?;
+            (
+                innermost.cont_id,
+                innermost.cont_object.clone(),
+                innermost.entry_depth,
+                innermost.monitor_checkpoint,
+                innermost.pending_wait_reacquire.take(),
+            )
+        };
+
+        let frozen_entries: Vec<StackEntry> = {
+            let mut stack = self.stack.write();
+            if entry_depth > stack.entries.len() {
+                return Err(InternalError(
+                    "Continuation entry depth exceeds Java stack length".to_string(),
+                ));
+            }
+            if let Some(slice) = stack.entries.get_mut(entry_depth..) {
+                for entry in slice {
+                    if let Some(state) = &mut entry.state {
+                        state.pin(gc);
+                    }
+                }
+            }
+            let drained: Vec<StackEntry> = stack.entries.drain(entry_depth..).collect();
+            let drained_slots: usize = drained.iter().map(|entry| entry.slots).sum();
+            stack.used_slots = stack.used_slots.saturating_sub(drained_slots);
+            drained
+        };
+
+        let held_explicit_monitors = self.explicit_monitors.detach_since(monitor_checkpoint);
+        let frame_count = i32::try_from(frozen_entries.len().max(1)).unwrap_or(1);
+
+        // Ensure `cont.tail` is a non-empty `jdk.internal.vm.StackChunk` (`sp = 0`, `bottom = count`).
+        let existing_tail = cont_object
+            .as_object_ref()
+            .ok()
+            .and_then(|obj| obj.value("tail").ok())
+            .filter(|v| !v.is_null());
+        let chunk = if let Some(tail) = existing_tail {
+            tail
+        } else {
+            let chunk_class = self.class("jdk/internal/vm/StackChunk").await?;
+            let chunk_obj = Object::new_in_async(gc, chunk_class).await?;
+            Value::try_from_object_async(gc, chunk_obj).await?
+        };
+        {
+            let mut chunk_mut = chunk.as_object_mut()?;
+            chunk_mut.set_value("size", Value::Int(frame_count))?;
+            chunk_mut.set_value("sp", Value::Int(0))?;
+            chunk_mut.set_value("bottom", Value::Int(frame_count))?;
+        }
+        {
+            let mut cont_mut = cont_object.as_object_mut()?;
+            cont_mut.set_value("tail", chunk)?;
+        }
+
+        let registry = ContinuationRegistry::for_vm(&vm)?;
+        registry.insert(
+            cont_id,
+            FrozenContinuation {
+                entries: frozen_entries,
+                held_explicit_monitors,
+                pending_wait_reacquire,
+            },
+        );
+        Ok(())
+    }
+
+    /// Enter or resume a continuation (`Continuation.enterSpecial(Continuation, boolean, boolean)`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "enterSpecial coordinates fresh entry, thaw/rebind, pending monitor reacquire, and yield boundaries"
+    )]
+    pub(super) async fn continuation_enter_special(
+        &self,
+        continuation: Value,
+        is_continue: bool,
+        is_virtual_thread: bool,
+    ) -> Result<()> {
+        let cont_id = object_handle(&continuation)
+            .ok_or_else(|| JavaError::NullPointerException(Some("continuation is null".into())))?;
+        let scope_object = continuation
+            .as_object_ref()?
+            .value("scope")
+            .unwrap_or(Value::Object(None));
+        let vm = self.vm()?;
+        let registry = ContinuationRegistry::for_vm(&vm)?;
+
+        let (entry_depth, native_reentry_depth_at_entry) = {
+            let stack = self.stack.read();
+            (stack.entries.len(), stack.native_reentry_depth)
+        };
+        let monitor_checkpoint = self.explicit_monitors.checkpoint();
+
+        self.mounted_continuations
+            .write()
+            .push(MountedContinuation {
+                cont_id,
+                cont_object: continuation.clone(),
+                scope_object,
+                entry_depth,
+                native_reentry_depth_at_entry,
+                monitor_checkpoint,
+                is_virtual_thread,
+                pending_wait_reacquire: None,
+            });
+        let mut boundary = ContinuationBoundary {
+            thread: self,
+            depth: entry_depth,
+            monitor_checkpoint,
+            completed: false,
+        };
+
+        let result = if is_continue {
+            let Some(mut frozen) = registry.take(cont_id) else {
+                boundary.completed = true;
+                return Err(JavaError::IllegalStateException(
+                    "Continuation has no frozen frames".to_string(),
+                )
+                .into());
+            };
+
+            // Mark `cont.tail` empty (`sp = bottom`) while executing so `Continuation.finish()`
+            // observes `isEmpty() == true`.
+            if let Ok(tail) = continuation.as_object_ref()?.value("tail")
+                && !tail.is_null()
+                && let Ok(mut chunk) = tail.as_object_mut()
+            {
+                let bottom = chunk.value("bottom").and_then(|v| v.as_i32()).unwrap_or(0);
+                let _ = chunk.set_value("sp", Value::Int(bottom));
+            }
+
+            let gc = vm.garbage_collector();
+            let mut unpinned_roots = Vec::new();
+            {
+                let mut stack = self.stack.write();
+                for entry in &mut frozen.entries {
+                    Frame::rebind_thread(&mut entry.frame, &self.thread);
+                    if self.gc_context.is_some()
+                        && let Some(state) = &mut entry.state
+                    {
+                        unpinned_roots.push(state.unpin_for_sync(gc));
+                    }
+                    stack.used_slots = stack.used_slots.saturating_add(entry.slots);
+                }
+                stack.entries.extend(frozen.entries);
+            }
+            drop(unpinned_roots);
+            self.explicit_monitors
+                .reattach(frozen.held_explicit_monitors);
+
+            // Handle pending JDK 25 `Object.wait0` monitor re-acquisition before resuming bytecode.
+            if let Some(pending) = frozen.pending_wait_reacquire {
+                if !pending
+                    .monitor
+                    .try_acquire_with_count(pending.logical_id, pending.saved_count)?
+                {
+                    let vt = self.java_object().await;
+                    if let Ok(mut obj) = vt.as_object_mut() {
+                        let _ = obj.set_value("state", Value::Int(VT_STATE_BLOCKING));
+                    }
+                    pending.monitor.enqueue_vt_entry_waiter(vt.clone());
+                    if !pending
+                        .monitor
+                        .try_acquire_with_count(pending.logical_id, pending.saved_count)?
+                    {
+                        if let Some(mounted) = self.mounted_continuations.write().last_mut() {
+                            mounted.pending_wait_reacquire = Some(pending);
+                        }
+                        self.freeze_innermost_continuation().await?;
+                        boundary.completed = true;
+                        return Ok(());
+                    }
+                    if let Ok(mut obj) = vt.as_object_mut() {
+                        let _ = obj.set_value("state", Value::Int(VT_STATE_RUNNING));
+                    }
+                }
+
+                // Monitor re-acquired; check if interrupted while waiting.
+                let vt = self.java_object().await;
+                let interrupted = vt
+                    .as_object_ref()
+                    .ok()
+                    .and_then(|obj| obj.value("interrupted").ok())
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(false);
+                if interrupted {
+                    let _ = self.is_interrupted(true);
+                    // Rewind top frame PC by 1 instruction back onto `invokevirtual wait0` so
+                    // `Object.wait(long)`'s exception table `[wait0..wait0+1)` catches
+                    // `InterruptedException` and invokes `VirtualThread.getAndClearInterrupt()`.
+                    {
+                        let stack = self.stack.read();
+                        if let Some(top) = stack.entries.last() {
+                            let pc = top.frame.program_counter();
+                            if pc > 0 {
+                                top.frame.set_program_counter(pc - 1);
+                            }
+                        }
+                    }
+                    if let Err(error) = Box::pin(
+                        self.propagate_error(
+                            entry_depth,
+                            JavaError::InterruptedException(
+                                "Thread interrupted while waiting".to_string(),
+                            )
+                            .into(),
+                            false,
+                        ),
+                    )
+                    .await
+                    {
+                        boundary.completed = true;
+                        registry.remove(cont_id);
+                        return Err(error);
+                    }
+                }
+            }
+
+            Box::pin(self.run_interpreter(entry_depth)).await
+        } else {
+            let cont_class = self.class("jdk/internal/vm/Continuation").await?;
+            let enter_method =
+                cont_class.try_get_method("enter", "(Ljdk/internal/vm/Continuation;Z)V")?;
+            let call = MethodCall {
+                intrinsic: crate::frame::IntrinsicBinding::Unresolved,
+                class: cont_class,
+                method: enter_method,
+                parameters: CallParameters::Owned(vec![continuation, Value::from(false)]),
+                has_return_type: false,
+            };
+            match Box::pin(self.dispatch_method(call, None)).await {
+                Ok(DispatchResult::FramePushed) => {
+                    Box::pin(self.run_interpreter(entry_depth)).await
+                }
+                Ok(DispatchResult::Completed(value)) => Ok(value),
+                Err(error) => Err(error),
+            }
+        };
+
+        boundary.completed = true;
+        match result {
+            Ok(_) => {
+                registry.remove(cont_id);
+                Ok(())
+            }
+            Err(crate::Error::ContinuationYield | crate::Error::ContinuationPreempt { .. }) => {
+                Ok(())
+            }
+            Err(error) => {
+                registry.remove(cont_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Return the frozen frames of an unmounted `Continuation`, bottom-to-top.
+    pub(super) fn continuation_frames(&self, continuation: &Value) -> Result<Vec<Arc<Frame>>> {
+        let Some(cont_id) = object_handle(continuation) else {
+            return Ok(Vec::new());
+        };
+        let vm = self.vm()?;
+        let registry = ContinuationRegistry::for_vm(&vm)?;
+        Ok(registry.frames(cont_id))
+    }
+
+    /// Return frames of this thread bounded by `scope` (or the innermost virtual-thread
+    /// continuation when `scope` is `None`), bottom-to-top.
+    pub(super) fn frames_for_current_continuation(&self, scope: Option<&Value>) -> Vec<Arc<Frame>> {
+        let start_depth = {
+            let mounted = self.mounted_continuations.read();
+            if let Some(scope_val) = scope
+                && let Some(scope_id) = object_handle(scope_val)
+            {
+                mounted
+                    .iter()
+                    .rev()
+                    .find(|entry| object_handle(&entry.scope_object) == Some(scope_id))
+                    .map_or(0, |entry| entry.entry_depth)
+            } else {
+                mounted
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.is_virtual_thread)
+                    .map_or(0, |entry| entry.entry_depth)
+            }
+        };
+        let stack = self.stack.read();
+        stack
+            .entries
+            .get(start_depth..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|entry| entry.frame.clone())
+            .collect()
+    }
+}

@@ -1,3 +1,4 @@
+use crate::foreign_memory;
 use crate::jdk;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
@@ -157,7 +158,7 @@ pub fn get_address<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Long(
-        vm.native_memory().read_i64(address).unwrap_or_default(),
+        foreign_memory::read_i64(vm.native_memory(), address).unwrap_or_default(),
     )))
 }
 
@@ -191,7 +192,7 @@ pub fn get_byte_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(i32::from(
-        vm.native_memory().read_i8(address).unwrap_or_default(),
+        foreign_memory::read_i8(vm.native_memory(), address).unwrap_or_default(),
     ))))
 }
 
@@ -224,7 +225,7 @@ pub fn get_char_1<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let value = vm.native_memory().read_i16(address).unwrap_or_default();
+    let value = foreign_memory::read_i16(vm.native_memory(), address).unwrap_or_default();
     Ok(Some(Value::Int(i32::from(value.cast_unsigned()))))
 }
 
@@ -258,7 +259,7 @@ pub fn get_double_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Double(
-        vm.native_memory().read_f64(address).unwrap_or_default(),
+        foreign_memory::read_f64(vm.native_memory(), address).unwrap_or_default(),
     )))
 }
 
@@ -292,7 +293,7 @@ pub fn get_float_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Float(
-        vm.native_memory().read_f32(address).unwrap_or_default(),
+        foreign_memory::read_f32(vm.native_memory(), address).unwrap_or_default(),
     )))
 }
 
@@ -326,7 +327,7 @@ pub fn get_int_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(
-        vm.native_memory().read_i32(address).unwrap_or_default(),
+        foreign_memory::read_i32(vm.native_memory(), address).unwrap_or_default(),
     )))
 }
 
@@ -368,7 +369,7 @@ pub fn get_long_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Long(
-        vm.native_memory().read_i64(address).unwrap_or_default(),
+        foreign_memory::read_i64(vm.native_memory(), address).unwrap_or_default(),
     )))
 }
 
@@ -424,7 +425,7 @@ pub fn get_short_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(i32::from(
-        vm.native_memory().read_i16(address).unwrap_or_default(),
+        foreign_memory::read_i16(vm.native_memory(), address).unwrap_or_default(),
     ))))
 }
 
@@ -473,7 +474,7 @@ pub async fn monitor_enter<T: Thread + 'static>(
     if let Some(id) = monitor_id {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.acquire(thread.id()).await?;
+        monitor.acquire(thread.logical_thread_id()).await?;
     }
     Ok(None)
 }
@@ -493,7 +494,7 @@ pub fn monitor_exit<T: Thread + 'static>(
     if let Some(id) = monitor_id {
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.release(thread.id())?;
+        monitor.release(thread.logical_thread_id())?;
     }
     Ok(None)
 }
@@ -533,7 +534,7 @@ pub fn put_address<T: Thread + 'static>(
     let value = parameters.pop_long()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    vm.native_memory().write_i64(address, value);
+    foreign_memory::write_i64(vm.native_memory(), address, value);
     Ok(None)
 }
 
@@ -568,7 +569,7 @@ pub fn put_byte_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    vm.native_memory().write_i8(address, value as i8);
+    foreign_memory::write_i8(vm.native_memory(), address, value as i8);
     Ok(None)
 }
 
@@ -603,7 +604,7 @@ pub fn put_char_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    vm.native_memory().write_i16(address, value as i16);
+    foreign_memory::write_i16(vm.native_memory(), address, value as i16);
     Ok(None)
 }
 
@@ -637,7 +638,7 @@ pub fn put_double_1<T: Thread + 'static>(
     let value = parameters.pop_double()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    vm.native_memory().write_f64(address, value);
+    foreign_memory::write_f64(vm.native_memory(), address, value);
     Ok(None)
 }
 
@@ -671,7 +672,7 @@ pub fn put_float_1<T: Thread + 'static>(
     let value = parameters.pop_float()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    vm.native_memory().write_f32(address, value);
+    foreign_memory::write_f32(vm.native_memory(), address, value);
     Ok(None)
 }
 
@@ -705,7 +706,7 @@ pub fn put_int_1<T: Thread + 'static>(
     let value = parameters.pop_int()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    vm.native_memory().write_i32(address, value);
+    foreign_memory::write_i32(vm.native_memory(), address, value);
     Ok(None)
 }
 
@@ -739,7 +740,7 @@ pub fn put_long_1<T: Thread + 'static>(
     let value = parameters.pop_long()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    vm.native_memory().write_i64(address, value);
+    foreign_memory::write_i64(vm.native_memory(), address, value);
     Ok(None)
 }
 
@@ -829,7 +830,7 @@ pub fn put_short_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    vm.native_memory().write_i16(address, value as i16);
+    foreign_memory::write_i16(vm.native_memory(), address, value as i16);
     Ok(None)
 }
 
@@ -939,13 +940,19 @@ pub fn throw_exception<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn try_monitor_enter<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(ristretto_types::JavaError::UnsatisfiedLinkError(
-        "sun.misc.Unsafe.tryMonitorEnter(Ljava/lang/Object;)Z".to_string(),
-    )
-    .into())
+    let Some(reference) = parameters.pop_reference()? else {
+        return Err(ristretto_types::JavaError::NullPointerException(None).into());
+    };
+    let Some(id) = crate::get_monitor_id(&reference) else {
+        return Ok(Some(Value::from(false)));
+    };
+    let vm = thread.vm()?;
+    let monitor = vm.monitor_registry().monitor(id);
+    let acquired = monitor.try_acquire(thread.logical_thread_id())?;
+    Ok(Some(Value::from(acquired)))
 }
 
 #[intrinsic_method("sun/misc/Unsafe.unpark(Ljava/lang/Object;)V", LessThanOrEqual(JAVA_8))]
@@ -1015,8 +1022,8 @@ mod tests {
         let result = allocate_memory(thread, parameters)?;
         let addr = result.expect("address").as_i64()?;
         assert!(
-            addr >= 0x1000_0000,
-            "Expected managed memory address, got {addr}"
+            addr != 0 && addr % 4096 == 0,
+            "Expected page-aligned non-zero managed memory address, got {addr}"
         );
         Ok(())
     }
@@ -1448,9 +1455,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_try_monitor_enter() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = try_monitor_enter(thread, Parameters::default());
-        assert!(result.is_err());
+    async fn test_try_monitor_enter() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+
+        // Null target throws NullPointerException.
+        let null_result =
+            try_monitor_enter(thread.clone(), Parameters::new(vec![Value::Object(None)]));
+        assert!(matches!(
+            null_result,
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::NullPointerException(_)
+            ))
+        ));
+
+        let object = thread.object("java/lang/Object", "", &[]).await?;
+        let acquired = try_monitor_enter(thread.clone(), Parameters::new(vec![object.clone()]))?;
+        assert_eq!(acquired, Some(Value::from(true)));
+
+        // Reentrant tryMonitorEnter by the same thread succeeds.
+        let reentrant = try_monitor_enter(thread.clone(), Parameters::new(vec![object.clone()]))?;
+        assert_eq!(reentrant, Some(Value::from(true)));
+
+        // Contended tryMonitorEnter by a different thread returns false.
+        let other_thread = vm.create_thread(vm.next_thread_id()?)?;
+        let contended =
+            try_monitor_enter(other_thread.clone(), Parameters::new(vec![object.clone()]))?;
+        assert_eq!(contended, Some(Value::from(false)));
+
+        // Release both reentrant entries, then the other thread can acquire it.
+        monitor_exit(thread.clone(), Parameters::new(vec![object.clone()]))?;
+        monitor_exit(thread, Parameters::new(vec![object.clone()]))?;
+        let acquired_other =
+            try_monitor_enter(other_thread.clone(), Parameters::new(vec![object.clone()]))?;
+        assert_eq!(acquired_other, Some(Value::from(true)));
+        monitor_exit(other_thread, Parameters::new(vec![object]))?;
+        Ok(())
     }
 }

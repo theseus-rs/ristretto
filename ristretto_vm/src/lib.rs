@@ -130,8 +130,8 @@ mod thread;
 mod vm;
 
 pub use configuration::{
-    Configuration, ConfigurationBuilder, MainModule, ModuleExport, ModuleOpens, ModulePatch,
-    ModuleRead, VerifyMode,
+    AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, MainModule,
+    ModuleExport, ModuleOpens, ModulePatch, ModuleRead, VerifyMode,
 };
 pub(crate) use frame::Frame;
 pub use java_object::JavaObject;

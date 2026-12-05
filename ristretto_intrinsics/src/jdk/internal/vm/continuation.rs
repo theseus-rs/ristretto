@@ -2,37 +2,34 @@ use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
 #[intrinsic_method("jdk/internal/vm/Continuation.doYield()I", GreaterThanOrEqual(JAVA_21))]
 pub fn do_yield<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("jdk.internal.vm.Continuation.doYield()I".to_string())
-            .into(),
-    )
+    let pinned_reason = thread.continuation_do_yield()?;
+    Ok(Some(Value::Int(pinned_reason)))
 }
 
 #[intrinsic_method(
     "jdk/internal/vm/Continuation.enterSpecial(Ljdk/internal/vm/Continuation;ZZ)V",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn enter_special<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn enter_special<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _is_virtual_thread = parameters.pop_bool()?;
-    let _is_continue = parameters.pop_bool()?;
-    let _c = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.vm.Continuation.enterSpecial(Ljdk/internal/vm/Continuation;ZZ)V".to_string(),
-    )
-    .into())
+    let is_virtual_thread = parameters.pop_bool()?;
+    let is_continue = parameters.pop_bool()?;
+    let continuation = parameters.pop()?;
+    thread
+        .continuation_enter_special(continuation, is_continue, is_virtual_thread)
+        .await?;
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -40,19 +37,18 @@ pub fn enter_special<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_21)
 )]
 pub fn is_pinned_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _scope = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.vm.Continuation.isPinned0(Ljdk/internal/vm/ContinuationScope;)I".to_string(),
-    )
-    .into())
+    let scope = parameters.pop()?;
+    let reason = thread.continuation_is_pinned(&scope);
+    Ok(Some(Value::Int(reason)))
 }
 
 #[intrinsic_method("jdk/internal/vm/Continuation.pin()V", GreaterThanOrEqual(JAVA_21))]
-pub fn pin<T: Thread + 'static>(_thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.vm.Continuation.pin()V".to_string()).into())
+pub fn pin<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
+    thread.continuation_pin()?;
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -68,10 +64,11 @@ pub fn register_natives<T: Thread + 'static>(
 
 #[intrinsic_method("jdk/internal/vm/Continuation.unpin()V", GreaterThanOrEqual(JAVA_21))]
 pub fn unpin<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.vm.Continuation.unpin()V".to_string()).into())
+    thread.continuation_unpin()?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -82,10 +79,7 @@ mod tests {
     async fn test_do_yield() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = do_yield(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.vm.Continuation.doYield()I",
-            result.unwrap_err().to_string()
-        );
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -98,31 +92,27 @@ mod tests {
                 Value::from(false),
                 Value::from(false),
             ]),
-        );
-        assert_eq!(
-            "jdk.internal.vm.Continuation.enterSpecial(Ljdk/internal/vm/Continuation;ZZ)V",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
-    async fn test_is_pinned_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_pinned_0(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "jdk.internal.vm.Continuation.isPinned0(Ljdk/internal/vm/ContinuationScope;)I",
-            result.unwrap_err().to_string()
-        );
+    async fn test_is_pinned_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = is_pinned_0(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_pin() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = pin(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.vm.Continuation.pin()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_pin_and_unpin() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(pin(thread.clone(), Parameters::default())?, None);
+        assert_eq!(unpin(thread.clone(), Parameters::default())?, None);
+        // Unpinning outside a mounted continuation is a no-op (matching HotSpot).
+        assert_eq!(unpin(thread, Parameters::default())?, None);
+        Ok(())
     }
 
     #[tokio::test]
@@ -131,15 +121,5 @@ mod tests {
         let result = register_natives(thread, Parameters::default())?;
         assert_eq!(result, None);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_unpin() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = unpin(thread, Parameters::default());
-        assert_eq!(
-            "jdk.internal.vm.Continuation.unpin()V",
-            result.unwrap_err().to_string()
-        );
     }
 }

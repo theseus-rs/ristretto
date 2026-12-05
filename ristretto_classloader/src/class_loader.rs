@@ -1,6 +1,6 @@
 use crate::Error::{ClassNotFound, InternalError};
 use crate::module::{ModuleDescriptor, ModuleDescriptorCache, ResolvedConfiguration};
-use crate::{Class, ClassLoaderType, ClassPath, Result, Value};
+use crate::{Class, ClassLoaderType, ClassPath, ClassPathEntry, Result, Value};
 use ahash::AHashMap;
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, JAVA_1_0_2, JavaStr, JavaString,
@@ -60,6 +60,8 @@ pub struct ClassLoader {
     name: String,
     loader_type: Option<ClassLoaderType>,
     class_path: ClassPath,
+    /// Additional class path entries appended at runtime (e.g., via `Instrumentation.appendTo*ClassLoaderSearch`).
+    extra_class_path: Arc<ristretto_gc::sync::RwLock<Vec<ClassPathEntry>>>,
     parent: Arc<RwLock<Option<Arc<Self>>>>,
     classes: Arc<RwLock<AHashMap<JavaString, Arc<Class>>>>,
     object: Arc<RwLock<Option<Value>>>,
@@ -94,6 +96,7 @@ impl ClassLoader {
             name: name.to_string(),
             loader_type,
             class_path,
+            extra_class_path: Arc::new(ristretto_gc::sync::RwLock::new(Vec::new())),
             parent: Arc::new(RwLock::new(None)),
             classes: Arc::new(RwLock::new(AHashMap::default())),
             object: Arc::new(RwLock::new(None)),
@@ -118,6 +121,91 @@ impl ClassLoader {
     #[must_use]
     pub fn class_path(&self) -> &ClassPath {
         &self.class_path
+    }
+
+    /// Append a class path entry dynamically (used by `-javaagent` and
+    /// `Instrumentation.appendTo{Bootstrap,System}ClassLoaderSearch`).
+    pub fn append_class_path_entry(&self, entry: ClassPathEntry) {
+        self.extra_class_path.write().push(entry);
+    }
+
+    /// Read raw class file bytes from this loader's class path (including dynamically appended
+    /// entries) without mutating shared `Image` or `Jar` caches.
+    ///
+    /// # Errors
+    ///
+    /// if the class file is not found or cannot be read.
+    pub async fn read_class_bytes(&self, class_name: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let include_code_source = self.parent().await.is_some();
+        if let Ok(found) = self
+            .class_path
+            .read_class_bytes_with_code_source(class_name, include_code_source)
+            .await
+        {
+            return Ok(found);
+        }
+        let extra = self.extra_class_path.read().clone();
+        for entry in &extra {
+            if let Ok(bytes) = entry.read_class_bytes(class_name).await {
+                let code_source_url = if include_code_source {
+                    ClassPath::code_source_url_for_entry(entry)
+                } else {
+                    None
+                };
+                return Ok((bytes, code_source_url));
+            }
+        }
+        Err(ClassNotFound(class_name.to_string()))
+    }
+
+    /// Read a resource from this loader's class path (including dynamically appended entries).
+    ///
+    /// # Errors
+    ///
+    /// if a matching resource cannot be read.
+    pub async fn read_resource_bytes(
+        &self,
+        module: Option<&str>,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.class_path.read_resource(module, name).await? {
+            return Ok(Some(bytes));
+        }
+        let extra = self.extra_class_path.read().clone();
+        for entry in &extra {
+            if let Some(bytes) = entry.read_resource(module, name).await? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Return all classes whose loading was initiated by this class loader (including delegated
+    /// definitions recorded in loading constraints).
+    #[must_use]
+    pub fn initiated_classes(&self) -> Vec<Arc<Class>> {
+        self.bindings.loaded_classes()
+    }
+
+    /// Create and cache a class owned by this loader from a freshly parsed `ClassFile` (used after
+    /// load-time `ClassFileTransformer` execution).
+    ///
+    /// # Errors
+    ///
+    /// if the class cannot be constructed or violates loading constraints.
+    pub async fn define_class_from_file(
+        &self,
+        class_file: ClassFile<'static>,
+        retransform_base_bytes: Option<Arc<[u8]>>,
+    ) -> Result<(Arc<Class>, bool)> {
+        let class_name = class_file.class_name()?.to_owned();
+        let class_name_str = class_name.to_str_lossy();
+        let class = Class::from_shared(Some(self.this.clone()), Arc::new(class_file))?;
+        if let Some(base_bytes) = retransform_base_bytes {
+            class.set_retransform_base_bytes(Some(base_bytes));
+        }
+        self.set_class_module_name(&class, &class_name_str)?;
+        self.cache_class(class_name, class).await
     }
 
     /// Get the parent class loader.
@@ -195,6 +283,7 @@ impl ClassLoader {
         // the I/O future (and a second not-found error) for these common misses.
         if !class_name_internal.as_bytes().starts_with(b"[")
             && self.class_path.iter().next().is_none()
+            && self.extra_class_path.read().is_empty()
         {
             return Err(ClassNotFound(class_name_internal.to_rust_string()));
         }
@@ -222,6 +311,22 @@ impl ClassLoader {
                 let class = Class::from_shared(Some(self.this.clone()), class_file)?;
                 self.set_class_module_name(&class, &class_name_str)?;
                 return self.cache_class(class_name.to_owned(), class).await;
+            }
+            let extra = self.extra_class_path.read().clone();
+            for entry in &extra {
+                if let Ok(mut class_file) = entry.read_class_shared(class_name_str.as_ref()).await {
+                    let code_source_url = if include_code_source {
+                        ClassPath::code_source_url_for_entry(entry)
+                    } else {
+                        None
+                    };
+                    if class_file.code_source_url != code_source_url {
+                        Arc::make_mut(&mut class_file).code_source_url = code_source_url;
+                    }
+                    let class = Class::from_shared(Some(self.this.clone()), class_file)?;
+                    self.set_class_module_name(&class, &class_name_str)?;
+                    return self.cache_class(class_name.to_owned(), class).await;
+                }
             }
             Err(ClassNotFound(class_name.to_rust_string()))
         })
@@ -593,6 +698,7 @@ impl Clone for ClassLoader {
             name: self.name.clone(),
             loader_type: self.loader_type,
             class_path: self.class_path.clone(),
+            extra_class_path: Arc::clone(&self.extra_class_path),
             parent: Arc::clone(&self.parent),
             classes: Arc::clone(&self.classes),
             object: Arc::clone(&self.object),

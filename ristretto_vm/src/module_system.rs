@@ -393,6 +393,15 @@ impl ModuleSystem {
             root_modules.push(main_module.name.clone());
         }
 
+        // Include java.instrument whenever -javaagent or an executable JAR is configured
+        // (even in -m modular mode, matching HotSpot's agent startup behavior).
+        if (!configuration.java_agents().is_empty() || configuration.jar().is_some())
+            && !root_modules.iter().any(|m| m == "java.instrument")
+            && finder_chain.find("java.instrument").is_some()
+        {
+            root_modules.push("java.instrument".to_string());
+        }
+
         // Add modules from --add-modules
         Self::add_modules_from_config(&mut root_modules, configuration, finder_chain);
 

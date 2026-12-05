@@ -363,6 +363,18 @@ impl FastIcTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(owner);
     }
+
+    /// Resets all direct call inline-cache slots back to [`CallIc::UNRESOLVED`] (used after
+    /// class redefinition or native-method prefix updates).
+    pub fn reset_calls(&self) {
+        for ic in &self.calls {
+            ic.state
+                .store(CallIc::UNRESOLVED, std::sync::atomic::Ordering::Release);
+            ic.expected_type_id
+                .store(0, std::sync::atomic::Ordering::Release);
+            ic.fn_ptr.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// Cold `extern "C"` runtime helper symbol names imported by `FastCompiler`.

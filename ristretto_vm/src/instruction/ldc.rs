@@ -39,7 +39,7 @@ pub(crate) fn ldc_w(
 )]
 #[inline(always)]
 fn load_constant(frame: &Frame, stack: &mut OperandStack, index: u16) -> Result<InstructionResult> {
-    let constant_pool = frame.class().constant_pool();
+    let constant_pool = frame.constant_pool();
     let constant = constant_pool
         .get(index)
         .ok_or_else(|| InvalidConstantIndex(index))?;
@@ -85,7 +85,14 @@ pub(crate) async fn load_constant_async(
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<ExecutionResult> {
-    let value = resolve_reference_constant(&frame.thread()?, frame.class(), index).await?;
+    let class_file = frame.class_file_arc();
+    let value = resolve_reference_constant_in_class_file(
+        &frame.thread()?,
+        frame.class(),
+        &class_file,
+        index,
+    )
+    .await?;
     stack.push(value)?;
     Ok(Continue)
 }
@@ -97,7 +104,22 @@ pub(crate) async fn resolve_reference_constant(
     class: &Arc<Class>,
     index: u16,
 ) -> Result<Value> {
-    let constant_pool = class.constant_pool();
+    let cf = class.current_class_file();
+    resolve_reference_constant_in_class_file(thread, class, &cf, index).await
+}
+
+/// Resolve a reference constant from an explicit `ClassFile` (EMCP-safe across redefinition).
+pub(crate) async fn resolve_reference_constant_in_class_file(
+    thread: &Arc<Thread>,
+    class: &Arc<Class>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
+    index: u16,
+) -> Result<Value> {
+    if let Some(patched) = class.constant_pool_patch(index)? {
+        return Ok(patched);
+    }
+
+    let constant_pool = &class_file.constant_pool;
     let constant = constant_pool
         .get(index)
         .ok_or_else(|| InvalidConstantIndex(index))?;
@@ -119,12 +141,21 @@ pub(crate) async fn resolve_reference_constant(
             let descriptor = descriptor.to_str_lossy();
             super::get_method_type(thread, class, &descriptor).await
         }
-        Constant::MethodHandle { .. } => super::resolve_method_handle(thread, class, index).await,
+        Constant::MethodHandle { .. } => {
+            super::resolve_method_handle_in_class_file(thread, class, class_file, index).await
+        }
         Constant::Dynamic {
             name_and_type_index,
             ..
         } => {
-            let value = super::resolve_dynamic_constant(thread, class, index, &[]).await?;
+            let value = super::resolve_dynamic_constant_in_class_file(
+                thread,
+                class,
+                class_file,
+                index,
+                &[],
+            )
+            .await?;
             let (_, descriptor) = constant_pool.try_get_name_and_type(*name_and_type_index)?;
             if constant_pool.try_get_utf8(*descriptor)?.len() == 1 {
                 Ok(value.as_object_ref()?.value("value")?)
@@ -147,7 +178,7 @@ pub(crate) fn ldc2_w(
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<InstructionResult> {
-    let constant_pool = frame.class().constant_pool();
+    let constant_pool = frame.constant_pool();
     let constant = constant_pool
         .get(index)
         .ok_or_else(|| InvalidConstantIndex(index))?;

@@ -1,0 +1,40 @@
+# Java SE 8-25 java.instrument conformance catalog (api/modules/instrument).
+version = 2
+suite = "api/modules/instrument"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+inst = "https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/package-summary.html"
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_AGENT_PREMAIN_AND_TRANSFORM"
+spec = ["inst"]
+java = "$all"
+jvm_args = ["-javaagent:{class_dir}/agent.jar=alpha=1,beta=2"]
+evidence = ["Test.java#main"]
+expect = "Java -javaagent executes premain before main, runs load-time ClassFileTransformers with re-entrant class loading, and supports getObjectSize, isModifiableClass, getAllLoadedClasses, and getInitiatedClasses."
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_REDEFINE_AND_RETRANSFORM"
+spec = ["inst"]
+java = "$all"
+jvm_args = ["-javaagent:{class_dir}/agent.jar"]
+evidence = ["Test.java#main"]
+expect = "Instrumentation.redefineClasses and retransformClasses update hot JIT/inlined callees, preserve EMCP semantics for active frames, restore base bytes on retransform removal, and reject invalid or unmodifiable redefinitions."
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_SEARCH_AND_NATIVE_PREFIX"
+spec = ["inst"]
+java = "$all"
+jvm_args = ["-javaagent:{class_dir}/agent.jar"]
+evidence = ["Test.java#main"]
+expect = "Instrumentation appends JARs to system and bootstrap class loader search paths and manages native method prefixes."
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_DYNAMIC_LOAD_AGENT"
+spec = ["inst"]
+java = "$jdk11_plus"
+jvm_args = ["--add-exports=java.instrument/sun.instrument=ALL-UNNAMED", "--add-opens=java.instrument/sun.instrument=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "InstrumentationImpl.loadAgent dynamically loads an agent JAR and invokes its agentmain entry point."

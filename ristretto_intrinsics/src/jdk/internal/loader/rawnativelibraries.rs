@@ -2,7 +2,6 @@ use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -12,12 +11,22 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_21)
 )]
 pub fn load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _name = parameters.pop_reference()?;
-    let _lib = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.loader.RawNativeLibraries.load0(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z".to_string()).into())
+    let name_value = parameters.pop()?;
+    let lib_value = parameters.pop()?;
+    if name_value.is_null() || lib_value.is_null() {
+        return Ok(Some(Value::from(false)));
+    }
+    let name = name_value.as_string()?;
+    let vm = thread.vm()?;
+    let Ok(handle) = crate::native_library::libraries(vm.as_ref())?.load_raw(&name) else {
+        return Ok(Some(Value::from(false)));
+    };
+    let mut lib = lib_value.as_object_mut()?;
+    lib.set_value("handle", Value::Long(handle))?;
+    Ok(Some(Value::from(true)))
 }
 
 #[intrinsic_method(
@@ -25,44 +34,56 @@ pub fn load_0<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_21)
 )]
 pub fn unload_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _address = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
     let _name = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.loader.RawNativeLibraries.unload0(Ljava/lang/String;J)V".to_string(),
-    )
-    .into())
+    if address != 0 {
+        let vm = thread.vm()?;
+        crate::native_library::libraries(vm.as_ref())?.unload(address);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
+    use ristretto_types::{JavaObject, VM};
 
     #[tokio::test]
-    async fn test_load_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_load_0_null_or_missing_returns_false() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
         let result = load_0(
-            thread,
+            Arc::clone(&thread),
             Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+        )?;
+        assert_eq!(result, Some(Value::from(false)));
+
+        let class = thread
+            .class("jdk.internal.loader.RawNativeLibraries$RawNativeLibraryImpl")
+            .await?;
+        let raw_lib = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(class)?),
         );
-        assert_eq!(
-            "jdk.internal.loader.RawNativeLibraries.load0(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z",
-            result.unwrap_err().to_string()
-        );
+        let missing = "/nonexistent/ristretto_missing_raw_lib.so"
+            .to_object(&thread)
+            .await?;
+        let result = load_0(thread, Parameters::new(vec![raw_lib, missing]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_unload_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_unload_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = unload_0(
             thread,
             Parameters::new(vec![Value::Object(None), Value::Long(0)]),
-        );
-        assert_eq!(
-            "jdk.internal.loader.RawNativeLibraries.unload0(Ljava/lang/String;J)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

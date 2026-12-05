@@ -24,6 +24,15 @@ impl ResourceManager {
         }
     }
 
+    /// Returns a reference to the resource of type `T` if it has already been initialized.
+    #[must_use]
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let type_id = TypeId::of::<T>();
+        let guard = self.resources.read();
+        let resource = guard.get(&type_id)?;
+        resource.clone().downcast::<T>().ok()
+    }
+
     /// Returns a reference to the resource of type `T`, initializing it with `init`
     /// if it does not yet exist.
     ///

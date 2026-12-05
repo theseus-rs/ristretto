@@ -15,11 +15,13 @@
 )]
 
 pub mod array;
+mod assertions;
 mod assignable;
 mod class_registry;
 mod error;
 mod frame;
 pub mod handles;
+mod instrumentation;
 mod intrinsic;
 mod java_error;
 mod java_object;
@@ -36,10 +38,14 @@ mod test_utils;
 mod thread;
 mod vm;
 
+pub use assertions::AssertionConfiguration;
 pub use assignable::Assignable;
 pub use class_registry::{ClassRegistry, VmExitState};
 pub use error::{Error, Result};
 pub use frame::Frame;
+pub use instrumentation::{
+    AgentCapabilities, AgentEntry, ClassTransformRequest, InstrumentationManager, JavaAgent,
+};
 pub use intrinsic::{
     AsyncIntrinsicMethod, IntrinsicMetadata, IntrinsicMethod, IntrinsicRegistry,
     SyncIntrinsicMethod, intrinsic_version_bit,

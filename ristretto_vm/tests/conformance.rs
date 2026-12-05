@@ -23,8 +23,8 @@ use regex::Regex;
 use ristretto_gc::GarbageCollector;
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::{
-    ClassPath, ConfigurationBuilder, MainModule, ModuleExport, ModuleOpens, ModuleRead, Result, VM,
-    VerifyMode,
+    AssertionConfiguration, ClassPath, ConfigurationBuilder, JavaAgent, MainModule, ModuleExport,
+    ModuleOpens, ModuleRead, Result, VM, VerifyMode,
 };
 #[cfg(not(target_family = "wasm"))]
 use serde::{Deserialize, Serialize};
@@ -183,14 +183,26 @@ struct IsolatedRequest {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> ConfigurationBuilder {
+fn apply_jvm_args(
+    mut builder: ConfigurationBuilder,
+    jvm_args: &[String],
+    system_properties: &[(String, String)],
+) -> ConfigurationBuilder {
+    let mut assertions = AssertionConfiguration::new();
+    let mut runtime_arguments = Vec::with_capacity(jvm_args.len() + system_properties.len());
     let mut idx = 0;
     while let Some(arg) = jvm_args.get(idx).map(String::as_str) {
-        let next_value = |i: &mut usize| -> Option<&str> {
+        runtime_arguments.push(arg.to_string());
+        let next_value = |i: &mut usize, runtime_arguments: &mut Vec<String>| -> Option<&str> {
             let next = jvm_args.get(*i + 1).map(String::as_str)?;
             *i += 1;
+            runtime_arguments.push(next.to_string());
             Some(next)
         };
+        if assertions.apply_cli_flag(arg) {
+            idx += 1;
+            continue;
+        }
         match arg {
             "--enable-preview" => builder = builder.preview_features(),
             "--finalization=disabled" => builder = builder.finalization_enabled(false),
@@ -199,36 +211,41 @@ fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> Con
             "-Xverify:remote" => builder = builder.verify_mode(VerifyMode::Remote),
             "-Xverify:none" => builder = builder.verify_mode(VerifyMode::None),
             "--add-opens" => {
-                if let Some(spec) = next_value(&mut idx) {
+                if let Some(spec) = next_value(&mut idx, &mut runtime_arguments) {
                     builder = apply_add_opens(builder, spec);
                 }
             }
             "--add-exports" => {
-                if let Some(spec) = next_value(&mut idx) {
+                if let Some(spec) = next_value(&mut idx, &mut runtime_arguments) {
                     builder = apply_add_exports(builder, spec);
                 }
             }
             "--add-reads" => {
-                if let Some(spec) = next_value(&mut idx) {
+                if let Some(spec) = next_value(&mut idx, &mut runtime_arguments) {
                     builder = apply_add_reads(builder, spec);
                 }
             }
             "--add-modules" => {
-                if let Some(spec) = next_value(&mut idx) {
+                if let Some(spec) = next_value(&mut idx, &mut runtime_arguments) {
                     for module in spec.split(',') {
                         builder = builder.add_module(module);
                     }
                 }
             }
             "--limit-modules" => {
-                if let Some(spec) = next_value(&mut idx) {
+                if let Some(spec) = next_value(&mut idx, &mut runtime_arguments) {
                     for module in spec.split(',') {
                         builder = builder.limit_module(module);
                     }
                 }
             }
             _ => {
-                if let Some(spec) = arg.strip_prefix("--add-opens=") {
+                if let Some(prop) = arg.strip_prefix("-D") {
+                    let (key, value) = prop.split_once('=').unwrap_or((prop, ""));
+                    if !key.is_empty() {
+                        builder = builder.add_system_property(key, value);
+                    }
+                } else if let Some(spec) = arg.strip_prefix("--add-opens=") {
                     builder = apply_add_opens(builder, spec);
                 } else if let Some(spec) = arg.strip_prefix("--add-exports=") {
                     builder = apply_add_exports(builder, spec);
@@ -242,12 +259,26 @@ fn apply_jvm_args(mut builder: ConfigurationBuilder, jvm_args: &[String]) -> Con
                     for module in spec.split(',') {
                         builder = builder.limit_module(module);
                     }
+                } else if let Some(spec) = arg.strip_prefix("-javaagent:") {
+                    let (jar_path, options) = match spec.split_once('=') {
+                        Some((jar, opts)) => (jar, Some(opts.to_string())),
+                        None => (spec, None),
+                    };
+                    if !jar_path.is_empty() {
+                        builder = builder
+                            .add_java_agent(JavaAgent::new(PathBuf::from(jar_path), options));
+                    }
                 }
             }
         }
         idx += 1;
     }
+    for (k, v) in system_properties {
+        runtime_arguments.push(format!("-D{k}={v}"));
+    }
     builder
+        .assertion_configuration(assertions)
+        .runtime_arguments(runtime_arguments)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -527,7 +558,7 @@ fn conformance_isolated_worker() {
         } else {
             builder = builder.main_class(TEST_CLASS_NAME);
         }
-        builder = apply_jvm_args(builder, &request.jvm_args);
+        builder = apply_jvm_args(builder, &request.jvm_args, &request.system_properties);
         if !request.interpreted {
             builder = builder.batch_compilation(false);
         }
@@ -1068,7 +1099,11 @@ fn latest_java_mtime(dir: &Path) -> Result<Option<SystemTime>> {
     let mut latest: Option<SystemTime> = None;
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry.map_err(|e| InternalError(e.to_string()))?;
-        if !entry.file_type().is_dir() && entry.path().extension().is_some_and(|ext| ext == "java")
+        if !entry.file_type().is_dir()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "java" || ext == "mf")
         {
             let mtime = entry
                 .metadata()
@@ -1280,6 +1315,24 @@ fn compile_support_and_cases(
             )?
         };
         trace!("Compiled {}: {}", case.display_name(), output.stdout);
+        let agent_manifest = case.source_dir.join("agent_manifest.mf");
+        if agent_manifest.is_file() {
+            let tmp_jar = case.class_dir.with_extension("agent.tmp.jar");
+            let dest_jar = case.class_dir.join("agent.jar");
+            let _ = fs::remove_file(&dest_jar);
+            let _ = fs::remove_file(&tmp_jar);
+            let mut jar_cmd = java::command(&case.java_home, "jar");
+            jar_cmd
+                .arg("cfm")
+                .arg(&tmp_jar)
+                .arg(&agent_manifest)
+                .arg("-C")
+                .arg(&case.class_dir)
+                .arg(".");
+            let jar_out = process::run(&mut jar_cmd, Duration::from_secs(60))?;
+            jar_out.require_success()?;
+            fs::rename(&tmp_jar, &dest_jar)?;
+        }
         write_stamp(&stamp)?;
         Ok(())
     })
@@ -1389,6 +1442,19 @@ fn case_classpaths(case: &ConformanceCase) -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "conformance TOML template placeholder token substituted before JVM invocation"
+)]
+fn expand_case_jvm_args(case: &ConformanceCase) -> Vec<String> {
+    let class_dir = case.class_dir.to_string_lossy();
+    case.jvm_args
+        .iter()
+        .map(|arg| arg.replace("{class_dir}", &class_dir))
+        .collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
     let start = Instant::now();
     let cps = case_classpaths(case);
@@ -1397,7 +1463,7 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
         "-Dstdout.encoding=UTF-8".to_string(),
         "-Dstderr.encoding=UTF-8".to_string(),
     ];
-    base_args.extend(case.jvm_args.iter().cloned());
+    base_args.extend(expand_case_jvm_args(case));
     base_args.extend(
         case.system_properties
             .iter()
@@ -1536,7 +1602,7 @@ fn run_isolated(
             main_module: case.main_module.clone(),
             source_dir: case.source_dir.clone(),
             java_version: case.java_version.clone(),
-            jvm_args: case.jvm_args.clone(),
+            jvm_args: expand_case_jvm_args(case),
             system_properties: case.system_properties.clone(),
             arguments: args.clone(),
             interpreted: engine.is_interpreted(),
@@ -1683,7 +1749,8 @@ async fn run_vm_invocation(
     } else {
         builder = builder.main_class(TEST_CLASS_NAME);
     }
-    builder = apply_jvm_args(builder, &case.jvm_args);
+    let expanded_jvm_args = expand_case_jvm_args(case);
+    builder = apply_jvm_args(builder, &expanded_jvm_args, &case.system_properties);
     if !interpreted {
         builder = builder.batch_compilation(false);
     }

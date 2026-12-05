@@ -136,6 +136,18 @@ pub enum JavaError {
     /// - [IllegalArgumentException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/IllegalArgumentException.html)
     #[error("{0}")]
     IllegalArgumentException(String),
+    /// `IllegalClassFormatException`
+    ///
+    /// # References
+    /// - [IllegalClassFormatException](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/IllegalClassFormatException.html)
+    #[error("{0}")]
+    IllegalClassFormatException(String),
+    /// `IllegalStateException`
+    ///
+    /// # References
+    /// - [IllegalStateException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/IllegalStateException.html)
+    #[error("{0}")]
+    IllegalStateException(String),
     /// A class linkage failure, including a loading constraint violation.
     #[error("{0}")]
     LinkageError(String),
@@ -253,6 +265,12 @@ pub enum JavaError {
     /// - [StackOverflowError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/StackOverflowError.html)
     #[error("{0}")]
     StackOverflowError(String),
+    /// `UnmodifiableClassException`
+    ///
+    /// # References
+    /// - [UnmodifiableClassException](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/UnmodifiableClassException.html)
+    #[error("{0}")]
+    UnmodifiableClassException(String),
     /// `UnsatisfiedLinkError`
     ///
     /// # References
@@ -310,6 +328,10 @@ impl JavaError {
             Self::InaccessibleObjectException(_) => "java.lang.reflect.InaccessibleObjectException",
             Self::IllegalMonitorStateException(_) => "java.lang.IllegalMonitorStateException",
             Self::IllegalArgumentException(_) => "java.lang.IllegalArgumentException",
+            Self::IllegalClassFormatException(_) => {
+                "java.lang.instrument.IllegalClassFormatException"
+            }
+            Self::IllegalStateException(_) => "java.lang.IllegalStateException",
             Self::LinkageError(_) => "java.lang.LinkageError",
             Self::IncompatibleClassChangeError(_) => "java.lang.IncompatibleClassChangeError",
             Self::IndexOutOfBoundsException { .. } => "java.lang.IndexOutOfBoundsException",
@@ -331,6 +353,9 @@ impl JavaError {
             Self::SocketException(_) => "java.net.SocketException",
             Self::SocketTimeoutException(_) => "java.net.SocketTimeoutException",
             Self::StackOverflowError(_) => "java.lang.StackOverflowError",
+            Self::UnmodifiableClassException(_) => {
+                "java.lang.instrument.UnmodifiableClassException"
+            }
             Self::UnsatisfiedLinkError(_) => "java.lang.UnsatisfiedLinkError",
             Self::UnsupportedClassVersionError(_) => "java.lang.UnsupportedClassVersionError",
             Self::UnsupportedOperationException(_) => "java.lang.UnsupportedOperationException",

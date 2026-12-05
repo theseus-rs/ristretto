@@ -3,7 +3,7 @@ use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::{JAVA_11, JAVA_21};
 use ristretto_classloader::{Class, Object, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Error::InternalError;
+use ristretto_types::Error::{self, InternalError};
 use ristretto_types::Frame;
 use ristretto_types::JavaError::IllegalAccessException;
 use ristretto_types::ModuleAccess;
@@ -166,8 +166,48 @@ pub async fn new_instance_0<T: Thread + 'static>(
     .await?;
     let constructor = class.try_get_method("<init>", &descriptor)?;
     arguments.insert(0, result.clone());
-    thread.execute(&class, &constructor, &arguments).await?;
+    execute_constructor(&*thread, &class, &constructor, &arguments).await?;
     Ok(Some(result))
+}
+
+async fn execute_constructor<T: Thread + 'static>(
+    thread: &T,
+    class: &Arc<Class>,
+    constructor: &Arc<ristretto_classloader::Method>,
+    arguments: &[Value],
+) -> Result<()> {
+    match thread.execute(class, constructor, arguments).await {
+        Ok(_) => Ok(()),
+        Err(Error::Throwable(cause)) => Err(wrap_invocation_target_exception(thread, cause).await),
+        Err(Error::JavaError(java_error)) => {
+            let class_name = java_error.class_name().replace('.', "/");
+            let message = java_error.message();
+            let cause = if message.is_empty() {
+                thread.object(&class_name, "", &[]).await?
+            } else {
+                let message_value = thread.intern_string(&message).await?;
+                thread
+                    .object(&class_name, "Ljava/lang/String;", &[message_value])
+                    .await?
+            };
+            Err(wrap_invocation_target_exception(thread, cause).await)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn wrap_invocation_target_exception<T: Thread + 'static>(thread: &T, cause: Value) -> Error {
+    match thread
+        .object(
+            "java/lang/reflect/InvocationTargetException",
+            "Ljava/lang/Throwable;",
+            &[cause],
+        )
+        .await
+    {
+        Ok(wrapper) => Error::Throwable(wrapper),
+        Err(error) => error,
+    }
 }
 
 #[cfg(test)]

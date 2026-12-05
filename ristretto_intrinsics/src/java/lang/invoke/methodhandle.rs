@@ -1428,12 +1428,43 @@ pub async fn link_to_native<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     // For signature polymorphic methods, the parameters are passed as individual values
     // after being drained from the stack using the call site descriptor.
-    // The last parameter is the MemberName.
+    // The trailing parameter is either a `jdk.internal.foreign.abi.NativeEntryPoint` (FFM
+    // downcall) or a `java.lang.invoke.MemberName` (legacy fallback).
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let member = arguments
-        .pop()
-        .ok_or(InternalError("Missing MemberName".to_string()))?;
-    let result = call_method_handle_target(thread, &member, arguments).await?;
+    let trailing = arguments.pop().ok_or(InternalError(
+        "Missing NativeEntryPoint or MemberName".to_string(),
+    ))?;
+
+    let trailing_class_name = trailing
+        .as_object_ref()
+        .ok()
+        .map(|obj| obj.class().name().to_string());
+    if trailing_class_name.as_deref() == Some("jdk/internal/foreign/abi/NativeEntryPoint") {
+        let stub_handle = trailing
+            .as_object_ref()?
+            .value("downcallStubAddress")?
+            .as_i64()?;
+        let vm = thread.vm()?;
+        let stub =
+            crate::jdk::internal::foreign::abi::nativeentrypoint::downcall_stubs(vm.as_ref())?
+                .get(stub_handle)
+                .ok_or_else(|| {
+                    InternalError(format!(
+                        "Invalid or freed NativeEntryPoint downcall stub handle: {stub_handle}"
+                    ))
+                })?;
+        return crate::jdk::internal::foreign::abi::native_call::invoke_downcall(
+            &thread, &stub, &arguments,
+        );
+    }
+
+    // JDK 17 incubating `NativeMethodHandle` passes `(fallbackMH, args..., jdk/internal/invoke/NativeEntryPoint)`.
+    // Matching HotSpot's interpreter, invoke the leading fallback MethodHandle (`ProgrammableInvoker.invokeMoves`).
+    if trailing_class_name.as_deref() == Some("jdk/internal/invoke/NativeEntryPoint") {
+        return invoke_handle(thread, Parameters::new(arguments), "invokeBasic").await;
+    }
+
+    let result = call_method_handle_target(thread, &trailing, arguments).await?;
     Ok(Some(result))
 }
 

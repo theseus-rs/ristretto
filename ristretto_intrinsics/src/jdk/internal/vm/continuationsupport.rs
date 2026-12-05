@@ -14,7 +14,7 @@ pub fn is_supported_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    Ok(Some(Value::from(true)))
 }
 
 #[cfg(test)]
@@ -26,7 +26,7 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let value = is_supported_0(thread, Parameters::default())?.expect("continuations support");
         let supports_continuations = value.as_bool()?;
-        assert!(!supports_continuations);
+        assert!(supports_continuations);
         Ok(())
     }
 }

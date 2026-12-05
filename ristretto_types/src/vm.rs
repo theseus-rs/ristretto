@@ -1,3 +1,4 @@
+use crate::assertions::AssertionConfiguration;
 #[cfg(not(target_family = "wasm"))]
 use crate::handles::SocketHandle;
 use crate::handles::{FileHandle, HandleManager, ThreadHandle};
@@ -50,6 +51,12 @@ pub trait VM: Send + Sync {
 
     /// Get the system properties.
     fn system_properties(&self) -> &AHashMap<String, String>;
+
+    /// Get the raw JVM runtime arguments passed before the main class, JAR, or module target.
+    fn runtime_arguments(&self) -> &[String];
+
+    /// Get the VM assertion configuration (`-ea`, `-da`, `-esa`, `-dsa`).
+    fn assertion_configuration(&self) -> &AssertionConfiguration;
 
     /// Get the next thread ID.
     ///
@@ -188,6 +195,14 @@ impl<V: VM> VM for Arc<V> {
         (**self).system_properties()
     }
 
+    fn runtime_arguments(&self) -> &[String] {
+        (**self).runtime_arguments()
+    }
+
+    fn assertion_configuration(&self) -> &AssertionConfiguration {
+        (**self).assertion_configuration()
+    }
+
     fn next_thread_id(&self) -> Result<u64> {
         (**self).next_thread_id()
     }
@@ -315,6 +330,8 @@ mod tests {
         assert_eq!(vm_ref.java_class_file_version(), &JAVA_17);
         assert!(std::ptr::eq(vm_ref.string_factory(), vm.string_factory()));
         assert!(vm_ref.system_properties().is_empty());
+        assert_eq!(vm_ref.runtime_arguments(), &[] as &[String]);
+        assert!(!vm_ref.assertion_configuration().user_default());
         assert_eq!(vm_ref.next_thread_id()?, 1);
         assert_eq!(vm_ref.next_hidden_class_suffix()?, 1);
         assert_eq!(vm_ref.next_nio_fd(), FIRST_NIO_FD);

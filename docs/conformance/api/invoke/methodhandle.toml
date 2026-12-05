@@ -108,3 +108,10 @@ spec = ["mhs", "cb"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "ObjectMethods.bootstrap synthesizes equals, hashCode, and toString method handles matching record semantics."
+
+[[case]]
+id = "API.INVOKE.DIRECT_METHOD_HANDLE_HOLDER"
+spec = ["mhs", "mh"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DirectMethodHandle static, virtual, special, interface invocations and reference field getters execute accurately across invokeExact, invoke, and invokeWithArguments."

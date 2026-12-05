@@ -849,6 +849,17 @@ impl GcObject {
         }
     }
 
+    /// Attempts to wrap a raw `ObjectHeader` address into a rooted [`GcObject`] belonging to `gc`.
+    ///
+    /// Returns `None` if `address` is null or does not refer to a currently live flat JVM object
+    /// or array in `gc`.
+    #[inline]
+    #[must_use]
+    pub fn try_from_raw_address(gc: &Arc<GarbageCollector>, address: usize) -> Option<Self> {
+        let (header, root_slot) = gc.try_root_live_flat_header(address)?;
+        Some(Self::from_owned_root(gc, header, root_slot))
+    }
+
     /// Consumes this handle without unrooting it, returning its raw `(header, root_slot)` pair
     /// (for zero-overhead transfer into `ActiveFrame` pinned roots).
     #[inline]

@@ -56,7 +56,7 @@ pub(crate) async fn anewarray(
     index: u16,
 ) -> Result<ExecutionResult> {
     let thread = frame.thread()?;
-    let constant_pool = frame.class().constant_pool();
+    let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
     let component = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
     let class = thread.array_class(&component, 1).await?;
@@ -111,7 +111,7 @@ pub(crate) async fn multianewarray(
     dimensions: u8,
 ) -> Result<ExecutionResult> {
     let thread = frame.thread()?;
-    let constant_pool = frame.class().constant_pool();
+    let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
 
