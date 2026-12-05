@@ -853,7 +853,7 @@ mod platform {
                     WinHttpGetProxyForUrl(
                         session.0,
                         url_wide.as_ptr(),
-                        &raw const opts,
+                        &raw mut opts,
                         &raw mut proxy_info,
                     )
                 } != 0

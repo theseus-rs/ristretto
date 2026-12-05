@@ -30,6 +30,7 @@ struct NtlmState {
 impl std::fmt::Debug for NtlmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NtlmState")
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
             .field("creds", &self.creds.lock().len())
             .field("ctxs", &self.ctxs.lock().len())
             .finish()
@@ -105,15 +106,19 @@ fn end_sequence(
     this_ref: Option<&GcObject>,
     status_ref: Option<&GcObject>,
 ) {
-    if let Some(h) = state.creds.lock().remove(&crd_id) {
+    let cred = state.creds.lock().remove(&crd_id);
+    if let Some(h) = cred {
         // SAFETY: Releasing credential handle at end of NTLM sequence.
         unsafe {
             let _ = FreeCredentialsHandle(&raw const h);
         }
     }
-    if ctx_id != 0
-        && let Some(h) = state.ctxs.lock().remove(&ctx_id)
-    {
+    let ctx = if ctx_id == 0 {
+        None
+    } else {
+        state.ctxs.lock().remove(&ctx_id)
+    };
+    if let Some(h) = ctx {
         // SAFETY: Deleting security context handle at end of NTLM sequence.
         unsafe {
             let _ = DeleteSecurityContext(&raw const h);
@@ -161,8 +166,8 @@ pub fn get_credentials_handle<T: Thread + 'static>(
     let domain_w = domain.as_deref().map(encode_utf16_with_nul);
     let pass_w = password.as_deref().map(encode_utf16_with_nul);
 
-    let auth_identity = if user_w.is_some() || domain_w.is_some() || pass_w.is_some() {
-        Some(SEC_WINNT_AUTH_IDENTITY_W {
+    let auth_identity = (user_w.is_some() || domain_w.is_some() || pass_w.is_some()).then(|| {
+        SEC_WINNT_AUTH_IDENTITY_W {
             User: user_w
                 .as_ref()
                 .map_or(std::ptr::null_mut(), |(v, _)| v.as_ptr().cast_mut()),
@@ -176,10 +181,8 @@ pub fn get_credentials_handle<T: Thread + 'static>(
                 .map_or(std::ptr::null_mut(), |(v, _)| v.as_ptr().cast_mut()),
             PasswordLength: pass_w.as_ref().map_or(0, |(_, len)| *len),
             Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
-        })
-    } else {
-        None
-    };
+        }
+    });
 
     let pkg_name: Vec<u16> = "NTLM\0".encode_utf16().collect();
     let p_auth_data = auth_identity
@@ -268,7 +271,7 @@ pub fn get_next_token<T: Thread + 'static>(
         BufferType: SECBUFFER_TOKEN,
         pvBuffer: out_buf.as_mut_ptr().cast(),
     };
-    let out_buff_desc = SecBufferDesc {
+    let mut out_buff_desc = SecBufferDesc {
         ulVersion: SECBUFFER_VERSION,
         cBuffers: 1,
         pBuffers: &raw mut out_sec_buff,
@@ -312,7 +315,7 @@ pub fn get_next_token<T: Thread + 'static>(
             p_in_desc,
             0,
             &raw mut new_ctx,
-            &raw const out_buff_desc,
+            &raw mut out_buff_desc,
             &raw mut attrs,
             &raw mut expiry,
         )

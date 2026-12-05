@@ -11,8 +11,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 use windows_sys::Win32::System::Com::Urlmon::{
-    URLACTION_CREDENTIALS_USE, URLPOLICY_CREDENTIALS_ANONYMOUS_ONLY,
-    URLPOLICY_CREDENTIALS_CONDITIONAL_PROMPT, URLPOLICY_CREDENTIALS_MUST_PROMPT_USER,
+    URLACTION_CREDENTIALS_USE, URLPOLICY_CREDENTIALS_CONDITIONAL_PROMPT,
     URLPOLICY_CREDENTIALS_SILENT_LOGON_OK, URLZONE_INTRANET, URLZONE_LOCAL_MACHINE,
 };
 use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -110,7 +109,6 @@ impl Drop for SecurityManagerGuard {
 )]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
     reason = "Win32 COM URLZONE/size constants"
 )]
 pub fn is_trusted_site0<T: Thread + 'static>(
@@ -160,7 +158,6 @@ pub fn is_trusted_site0<T: Thread + 'static>(
     }
 
     let trusted = match policy {
-        URLPOLICY_CREDENTIALS_ANONYMOUS_ONLY | URLPOLICY_CREDENTIALS_MUST_PROMPT_USER => false,
         URLPOLICY_CREDENTIALS_SILENT_LOGON_OK => true,
         URLPOLICY_CREDENTIALS_CONDITIONAL_PROMPT => {
             let mut zone: u32 = 0;
@@ -171,6 +168,7 @@ pub fn is_trusted_site0<T: Thread + 'static>(
             hr_zone >= 0
                 && (zone == URLZONE_INTRANET as u32 || zone == URLZONE_LOCAL_MACHINE as u32)
         }
+        // Anonymous-only, prompt-required, and any other policy disallow silent logon.
         _ => false,
     };
     Ok(Some(Value::from(trusted)))

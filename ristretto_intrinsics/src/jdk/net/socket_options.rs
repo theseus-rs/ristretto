@@ -86,15 +86,11 @@ pub(crate) fn set_raw_int_option(
 
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "WinSock getsockopt syscall")]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "size_of::<i32>() == 4 fits in i32"
-)]
 pub(crate) fn get_raw_int_option_win(raw_sock: usize, level: i32, option: i32) -> io::Result<i32> {
     use windows_sys::Win32::Networking::WinSock::{SOCKET_ERROR, WSAGetLastError, getsockopt};
 
     let mut value = 0i32;
-    let mut length = size_of::<i32>() as i32;
+    let mut length = i32::try_from(size_of::<i32>()).unwrap_or(4);
     // SAFETY: `value` and `length` point to valid initialized buffers.
     let rv = unsafe {
         getsockopt(
@@ -116,10 +112,6 @@ pub(crate) fn get_raw_int_option_win(raw_sock: usize, level: i32, option: i32) -
 
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "WinSock setsockopt syscall")]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "size_of::<i32>() == 4 fits in i32"
-)]
 pub(crate) fn set_raw_int_option_win(
     raw_sock: usize,
     level: i32,
@@ -135,7 +127,7 @@ pub(crate) fn set_raw_int_option_win(
             level,
             option,
             std::ptr::from_ref(&value).cast(),
-            size_of::<i32>() as i32,
+            i32::try_from(size_of::<i32>()).unwrap_or(4),
         )
     };
     if rv == SOCKET_ERROR {

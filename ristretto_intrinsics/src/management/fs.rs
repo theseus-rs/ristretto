@@ -2,7 +2,9 @@
 //! `sun.management.FileSystemImpl` (JDK 8).
 
 use ristretto_classloader::Value;
-use ristretto_types::JavaError::{IoException, NullPointerException};
+#[cfg(not(target_os = "windows"))]
+use ristretto_types::JavaError::IoException;
+use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::{Parameters, Result};
 
 /// Checks whether the file at `path` is accessible only by its owner.
@@ -64,7 +66,9 @@ mod windows_impl {
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_PERSISTENT_ACLS, GetVolumeInformationW};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
@@ -104,8 +108,10 @@ mod windows_impl {
                 (Some(srv), Some(share)) => format!(r"\\{srv}\{share}\"),
                 _ => return Err(IoException(format!("Invalid UNC path: {path}")).into()),
             }
-        } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-            format!("{}\\", &trimmed[..2])
+        } else if let Some(drive) = trimmed.chars().next()
+            && trimmed.as_bytes().get(1) == Some(&b':')
+        {
+            format!("{drive}:\\")
         } else {
             String::new()
         };
@@ -118,7 +124,7 @@ mod windows_impl {
         // SAFETY: Valid pointers passed to `GetVolumeInformationW`.
         let ok = unsafe {
             GetVolumeInformationW(
-                wide_root.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                wide_root.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
