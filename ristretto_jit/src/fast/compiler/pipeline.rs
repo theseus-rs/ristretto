@@ -207,13 +207,14 @@ fn precount_method(
 
                     if let Some(child_shadow) = inlined_shadow {
                         max_child_shadow = max_child_shadow.max(child_shadow);
-                    } else {
-                        state.call_count += 1;
-                        let (ps, _) = call_signature(constant_pool, target)?;
-                        let nargs = ps.len() + usize::from(has_recv);
-                        self_max_call_args = self_max_call_args.max(nargs);
-                        state.max_call_args = state.max_call_args.max(nargs);
                     }
+                    // Retired compiled frames can still reach an inline site after class
+                    // redefinition. Reserve the same slow-call arguments and IC as a regular call.
+                    state.call_count += 1;
+                    let (ps, _) = call_signature(constant_pool, target)?;
+                    let nargs = ps.len() + usize::from(has_recv);
+                    self_max_call_args = self_max_call_args.max(nargs);
+                    state.max_call_args = state.max_call_args.max(nargs);
                 }
             }
         }

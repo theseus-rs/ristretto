@@ -92,11 +92,13 @@ impl InteractiveShell {
 
     pub(super) fn cmd_monitor<W1: Write>(&mut self, rest: &str, stdout: &mut W1) {
         if rest.trim().is_empty() {
-            for (idx, cmd) in self.monitors.iter().enumerate() {
-                let _ = writeln!(stdout, "{}: {cmd}", idx + 1);
+            for (id, cmd) in &self.monitors {
+                let _ = writeln!(stdout, "{id}: {cmd}");
             }
         } else {
-            self.monitors.push(rest.trim().to_string());
+            self.monitors
+                .insert(self.next_monitor_id, rest.trim().to_string());
+            self.next_monitor_id += 1;
         }
     }
 
@@ -105,10 +107,10 @@ impl InteractiveShell {
             .trim()
             .parse::<usize>()
             .map_err(|_| Error::InvalidCommand("Usage: unmonitor <monitor#>".to_string()))?;
-        if num == 0 || num > self.monitors.len() {
-            return Err(Error::NotFound(format!("monitor #{num} not found")));
-        }
-        let removed = self.monitors.remove(num - 1);
+        let removed = self
+            .monitors
+            .remove(&num)
+            .ok_or_else(|| Error::NotFound(format!("monitor #{num} not found")))?;
         let _ = writeln!(stdout, "Unmonitoring {num}: {removed}");
         Ok(())
     }

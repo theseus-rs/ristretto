@@ -414,12 +414,49 @@ fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, err: &Error) {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{ErrorCode, Event, PacketWriter, SuspendPolicy};
     use crate::transport::InMemoryTransport;
 
+    #[cfg(target_family = "wasm")]
+    #[test]
+    fn synchronous_client_queues_events_while_waiting_for_a_reply() {
+        let (client_end, server_end) = InMemoryTransport::pair();
+        let (mut requests, mut responses) = Box::new(server_end).split().expect("split server");
+        let sizes = IdSizes::default();
+        let event = CompositeEvent {
+            suspend_policy: SuspendPolicy::All,
+            events: vec![Event::VmStart {
+                request_id: 0,
+                thread: 101,
+            }],
+        };
+        let mut encoded = PacketWriter::new(sizes);
+        encoded.write_composite_event(&event).expect("encode event");
+        responses
+            .write_packet(&Packet::Command(CommandPacket::new(
+                999,
+                CommandSet::Event,
+                100,
+                encoded.into_bytes(),
+            )))
+            .expect("send event");
+        responses
+            .write_packet(&Packet::Reply(ReplyPacket::err(
+                1,
+                ErrorCode::AbsentInformation,
+            )))
+            .expect("send reply");
+        let client = JdwpClient::from_transport(Box::new(client_end), sizes).expect("connect");
+        assert!(client.vm_version().is_err());
+        assert_eq!(requests.read_packet().expect("version request").id(), 1);
+        assert_eq!(client.recv_event().expect("queued event"), event);
+        assert!(client.try_recv_event().expect("poll events").is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_client_in_memory_roundtrip_and_events() {
         let (client_end, server_end) = InMemoryTransport::pair();

@@ -27,7 +27,7 @@ pub fn make_upcall_stub<T: Thread + 'static>(
 
     let target_mh_obj = target_mh_ref
         .ok_or_else(|| InternalError("upcall target MethodHandle cannot be null".to_string()))?;
-    let _abi_obj =
+    let abi_obj =
         abi_ref.ok_or_else(|| InternalError("upcall ABIDescriptor cannot be null".to_string()))?;
     let call_regs_obj =
         call_regs_ref.ok_or_else(|| InternalError("upcall CallRegs cannot be null".to_string()))?;
@@ -67,6 +67,9 @@ pub fn make_upcall_stub<T: Thread + 'static>(
             target_type,
             arg_regs,
             ret_regs,
+            shadow_space: usize::try_from(
+                abi_obj.as_object_view()?.value("shadowSpace")?.as_i32()?,
+            )?,
             needs_return_buffer,
             return_buffer_size,
         },

@@ -134,6 +134,7 @@ impl VM {
                     #[cfg(all(
                         not(target_family = "wasm"),
                         target_endian = "little",
+                        target_pointer_width = "64",
                         not(any(
                             target_arch = "mips",
                             target_arch = "mips64",
@@ -891,6 +892,7 @@ impl VM {
         let mut new_thread = Object::new_in_async(&self.garbage_collector, thread_class).await?;
         new_thread.set_value("eetop", Value::Long(thread_id))?;
         new_thread.set_value("tid", Value::Long(thread_id))?;
+        thread.set_name("main").await;
         let thread_name: Value = "main".to_object(&thread).await?;
         new_thread.set_value("name", thread_name)?;
 

@@ -13,6 +13,7 @@
 //!   all roots are dropped.
 #![cfg(not(target_family = "wasm"))]
 
+use ristretto_gc::arena::{BLOCK_SIZE, MAX_IMMIX_OBJECT_SIZE};
 use ristretto_gc::{Finalize, GarbageCollector, Gc, Trace};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,20 +74,17 @@ unsafe impl Trace for DropTracker {
 /// If the drop function incorrectly treats this as a different sized type,
 /// the data will be corrupted or the wrong amount of memory freed.
 #[derive(Debug)]
-struct LargeObject {
-    data: [u64; 16],
+struct LargeObject<const WORDS: usize> {
+    data: [u64; WORDS],
     dropped: Arc<AtomicBool>,
 }
 
-impl LargeObject {
+impl<const WORDS: usize> LargeObject<WORDS> {
     fn new(sentinel: u64) -> (Self, Arc<AtomicBool>) {
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut data = [0u64; 16];
-        data[0] = sentinel;
-        data[15] = sentinel;
         (
             Self {
-                data,
+                data: [sentinel; WORDS],
                 dropped: dropped.clone(),
             },
             dropped,
@@ -94,17 +92,21 @@ impl LargeObject {
     }
 }
 
-impl Drop for LargeObject {
+impl<const WORDS: usize> Drop for LargeObject<WORDS> {
     fn drop(&mut self) {
         // Verify sentinel values are intact; detects memory corruption
-        assert_eq!(self.data[0], self.data[15], "memory corruption detected");
+        assert_eq!(
+            self.data.first(),
+            self.data.last(),
+            "memory corruption detected"
+        );
         self.dropped.store(true, Ordering::Release);
     }
 }
 
 // SAFETY: this fixture contains no outgoing GC references.
 #[expect(unsafe_code, reason = "Trace requires an explicit ownership contract")]
-unsafe impl Trace for LargeObject {
+unsafe impl<const WORDS: usize> Trace for LargeObject<WORDS> {
     fn trace(&self, _collector: &GarbageCollector) {}
 }
 
@@ -215,7 +217,13 @@ fn test_rooted_objects_survive_collection() {
 /// Verifies that large objects are correctly deallocated with proper type size.
 #[test]
 fn test_large_object_correct_deallocation() {
-    let (obj, dropped) = LargeObject::new(0xDEAD_BEEF);
+    verify_typed_deallocation::<16>();
+    verify_typed_deallocation::<{ MAX_IMMIX_OBJECT_SIZE / size_of::<u64>() + 1 }>();
+    verify_typed_deallocation::<{ BLOCK_SIZE / size_of::<u64>() + 1 }>();
+}
+
+fn verify_typed_deallocation<const WORDS: usize>() {
+    let (obj, dropped) = LargeObject::<WORDS>::new(0xDEAD_BEEF);
 
     let collector = GarbageCollector::new();
     collector.start();
@@ -232,6 +240,9 @@ fn test_large_object_correct_deallocation() {
         }),
         "mark cycle must complete"
     );
+
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(gc_obj.data.last(), Some(&0xDEAD_BEEF));
 
     // Drop root; object becomes unreachable
     drop(gc_obj);

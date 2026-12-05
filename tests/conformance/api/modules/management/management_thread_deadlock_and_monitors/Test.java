@@ -1,7 +1,70 @@
 import java.lang.management.*;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import support.Checks;
 
 public class Test {
+    private static Thread waiter(String name, ReentrantLock first, ReentrantLock second, CountDownLatch ready) {
+        Thread thread = new Thread(() -> {
+            first.lock();
+            try {
+                ready.countDown();
+                ready.await();
+                if (second.tryLock(20, TimeUnit.SECONDS)) second.unlock();
+            } catch (InterruptedException expected) {
+                // The observing thread interrupts both waits after checking the cycle.
+            } finally {
+                first.unlock();
+            }
+        }, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    private static void checkSynchronizerDeadlock(ThreadMXBean tm) throws Exception {
+        ReentrantLock left = new ReentrantLock();
+        ReentrantLock right = new ReentrantLock();
+        CountDownLatch ready = new CountDownLatch(2);
+        Thread a = waiter("left-owner", left, right, ready);
+        Thread b = waiter("right-owner", right, left, ready);
+        long[] expected = {a.getId(), b.getId()};
+        a.start();
+        b.start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            long[] found;
+            while ((found = tm.findDeadlockedThreads()) == null && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            Checks.assertTrue(found != null, "deadlock reported for ownable synchronizers");
+            Arrays.sort(found);
+            Arrays.sort(expected);
+            Checks.assertTrue(Arrays.equals(expected, found), "both participants in cycle");
+            Checks.assertTrue(tm.findMonitorDeadlockedThreads() == null, "monitor query excludes ownable locks");
+            ThreadInfo[] info = tm.getThreadInfo(new long[]{a.getId(), b.getId()}, 4);
+            Thread[] participants = {a, b};
+            for (int i = 0; i < info.length; i++) {
+                Thread owner = participants[1 - i];
+                Checks.assertEquals(owner.getId(), info[i].getLockOwnerId(), "synchronizer owner ID");
+                Checks.assertTrue(owner.getName().equals(info[i].getLockOwnerName()), "synchronizer owner name");
+                Object blocker = LockSupport.getBlocker(participants[i]);
+                Checks.assertTrue(blocker != null, "waiter has a park blocker");
+                Checks.assertEquals(System.identityHashCode(blocker), info[i].getLockInfo().getIdentityHashCode(),
+                        "management and LockSupport identify the same synchronizer");
+            }
+        } finally {
+            a.interrupt();
+            b.interrupt();
+            a.join(5000);
+            b.join(5000);
+        }
+        Checks.assertFalse(a.isAlive() || b.isAlive(), "interrupt releases the cycle");
+        Checks.assertTrue(tm.findDeadlockedThreads() == null, "no remaining cycle");
+    }
+
     public static void main(String[] args) throws Exception {
         ThreadMXBean tm = ManagementFactory.getThreadMXBean();
         if (tm.isThreadContentionMonitoringSupported()) {
@@ -54,6 +117,8 @@ public class Test {
 
         Checks.assertTrue(tm.findMonitorDeadlockedThreads() == null, "no monitor deadlocks");
         Checks.assertTrue(tm.findDeadlockedThreads() == null, "no deadlocks");
+
+        if (tm.isSynchronizerUsageSupported()) checkSynchronizerDeadlock(tm);
 
         if (tm.isThreadContentionMonitoringSupported()) {
             tm.setThreadContentionMonitoringEnabled(false);

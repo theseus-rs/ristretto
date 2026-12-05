@@ -26,6 +26,10 @@ public class Test {
         return Double.compare(da, db);
     }
 
+    private static long weightedSum(long a, long b, long c, long d, long e, long f, long g, long h, long i) {
+        return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;
+    }
+
     public static void main(String[] args) throws Throwable {
         Linker linker = Linker.nativeLinker();
         SymbolLookup stdlib = linker.defaultLookup();
@@ -123,6 +127,16 @@ public class Test {
                    .append(pairs.get(ValueLayout.JAVA_DOUBLE, i * 16L + 8L));
             }
             System.out.println("qsort_pairs=" + out);
+        }
+
+        // Nine arguments exercise stack slots in both directions on all supported ABIs.
+        try (Arena arena = Arena.ofConfined()) {
+            ValueLayout.OfLong l = ValueLayout.JAVA_LONG;
+            FunctionDescriptor desc = FunctionDescriptor.of(l, l, l, l, l, l, l, l, l, l);
+            MethodHandle target = MethodHandles.lookup().findStatic(Test.class, "weightedSum", desc.toMethodType());
+            MethodHandle roundTrip = linker.downcallHandle(linker.upcallStub(target, desc, arena), desc);
+            long sum = (long) roundTrip.invokeExact(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+            if (sum != 285L) throw new AssertionError("stack arguments: " + sum);
         }
 
         // 3. Repeated upcall stub creation and Arena.close() cleanup

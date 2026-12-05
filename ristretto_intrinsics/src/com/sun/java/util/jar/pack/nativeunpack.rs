@@ -562,6 +562,52 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn preset_input_reads_only_the_remaining_slice() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        for allocator in ["allocate", "allocateDirect"] {
+            let buffer = thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    &format!("{allocator}(I)Ljava/nio/ByteBuffer;"),
+                    &[Value::Int(5)],
+                )
+                .await?;
+            let bytes = Value::try_new_object_async(
+                vm.garbage_collector(),
+                Reference::from(vec![12i8, -54, -2, -48, 13]),
+            )
+            .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "put([B)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), bytes],
+                )
+                .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "limit(I)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), Value::Int(4)],
+                )
+                .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "position(I)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), Value::Int(1)],
+                )
+                .await?;
+            assert_eq!(
+                byte_buffer_bytes(&thread, &buffer).await?,
+                [0xca, 0xfe, 0xd0]
+            );
+            assert_eq!(byte_buffer_bytes(&thread, &buffer).await?, Vec::<u8>::new());
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn runtime_unpack200_decodes_archive() -> Result<()> {

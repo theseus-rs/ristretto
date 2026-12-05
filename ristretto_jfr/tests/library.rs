@@ -548,7 +548,7 @@ fn build_synthetic_chunk(compressed: bool, start_nanos: i64, duration_nanos: i64
     {
         let mut body = Vec::new();
         write_i64(&mut body, 104, compressed);
-        write_i64(&mut body, 5_000_000, compressed);
+        write_i64(&mut body, 3_000_000, compressed); // same end tick as ObjectAllocationSample
         write_string(&mut body, Some("java.vendor"), compressed);
         write_string(&mut body, Some("Ristretto"), compressed);
         write_sized_record(&mut chunk, &body, compressed);
@@ -729,7 +729,7 @@ fn test_print_formats_text_exact_json_xml() {
     assert!(text.contains("uval = 4294967295"));
     assert!(text.contains("fval = 42.50%"));
     assert!(text.contains("freq = 1000 Hz"));
-    assert!(text.contains("addr = 0x000000007FFF1234"));
+    assert!(text.contains("addr = 0x7FFF1234"));
     assert!(text.contains("strCp = \"pooled-string-value\""));
     assert!(text.contains("strNull = N/A"));
 
@@ -762,36 +762,28 @@ fn test_print_formats_text_exact_json_xml() {
         .pointer("/recording/events")
         .and_then(serde_json::Value::as_array)
         .expect("events array");
-    assert_eq!(arr.len(), 6);
-    // Events are sorted per chunk by endTimeTicks (startTime + duration), matching OpenJDK:
-    // JVMInformation (1ms), ExecutionSample (2ms), ObjectAllocationSample (3ms),
-    // InitialSystemProperty (5ms), FileRead (6ms + 12ms = 18ms), AllTypes (4ms + 25ms = 29ms).
+    // Preserve the file order for tied end ticks. AllTypes starts fourth and finishes last.
+    let printed_types: Vec<_> = arr
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
     assert_eq!(
-        arr.first().and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String("jdk.JVMInformation".to_string()))
+        printed_types,
+        [
+            "jdk.JVMInformation",
+            "jdk.ExecutionSample",
+            "jdk.ObjectAllocationSample",
+            "jdk.InitialSystemProperty",
+            "jdk.FileRead",
+            "com.example.AllTypes",
+        ]
     );
     assert_eq!(
-        arr.get(3).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String(
-            "jdk.InitialSystemProperty".to_string()
-        ))
-    );
-    assert_eq!(
-        arr.get(4).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String("jdk.FileRead".to_string()))
-    );
-    assert_eq!(
-        arr.get(5).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String(
-            "com.example.AllTypes".to_string()
-        ))
-    );
-    assert_eq!(
-        arr.get(5).and_then(|v| v.pointer("/values/uval")),
+        arr.last().and_then(|v| v.pointer("/values/uval")),
         Some(&serde_json::json!(4_294_967_295u64))
     );
     assert_eq!(
-        arr.get(5).and_then(|v| v.pointer("/values/strNull")),
+        arr.last().and_then(|v| v.pointer("/values/strNull")),
         Some(&serde_json::Value::Null)
     );
     assert_eq!(
@@ -1065,6 +1057,87 @@ fn test_jfc_profile_merge_and_error_cases() {
     assert!(def.set_option("gc", "bogus").is_err());
     assert!(def.set_option("class-loading", "maybe").is_err());
     assert!(Configuration::parse_xml("<not-jfc/>").is_err());
+}
+
+#[test]
+fn derived_controls_resolve_forward_references_and_use_selected_values() {
+    let xml = r#"<configuration version="2.0" label="Controls">
+        <event name="jdk.JavaMonitorEnter">
+            <setting name="enabled" control="monitor">false</setting>
+            <setting name="threshold" control="threshold">0 ns</setting>
+        </event>
+        <control>
+            <condition name="threshold" true="5 ms" false="20 ms">
+                <test name="monitor" operator="equal" value="true"/>
+            </condition>
+            <condition name="monitor" true="true" false="false">
+                <test name="mode" operator="equal" value="true"/>
+            </condition>
+            <selection name="mode" label="Mode" default="off">
+                <option name="off" label="Off">false</option>
+                <option name="on" label="On">true</option>
+            </selection>
+        </control></configuration>"#;
+
+    let mut config = Configuration::parse_xml(xml).expect("valid profile");
+    for (option, enabled, threshold) in [("on", "true", "5 ms"), ("off", "false", "20 ms")] {
+        config.set_option("mode", option).expect("selection");
+        let event = config.events.get("jdk.JavaMonitorEnter").expect("event");
+        assert_eq!(
+            event.settings.get("enabled").expect("enabled").value,
+            enabled
+        );
+        assert_eq!(
+            event.settings.get("threshold").expect("threshold").value,
+            threshold
+        );
+    }
+}
+
+#[test]
+fn configuration_preserves_setting_text_and_control_values() {
+    let xml = r#"<configuration version="2.0" label="text">
+      <event name="example.Event">
+        <setting name="message">  left &amp; right &#38; &#x2603; <![CDATA[<raw>]]>  </setting>
+        <setting name="choice" control="format"/>
+        <setting name="note" control="label"></setting>
+      </event>
+      <control>
+        <selection name="format" default="plain">
+          <option name="plain"/>
+          <option name="quoted">&lt;tag&gt; &quot;x&quot; &apos;y&apos;</option>
+        </selection>
+        <text name="label"><![CDATA[A<B]]> &#x26; C</text>
+      </control>
+    </configuration>"#;
+    let mut config = Configuration::parse_xml(xml).expect("parse configuration");
+    let settings = &config.events.get("example.Event").expect("event").settings;
+    assert_eq!(settings["message"].value, "  left & right & ☃ <raw>  ");
+    assert_eq!(settings["choice"].value, "");
+    config
+        .set_option("format", "quoted")
+        .expect("select format");
+    let settings = &config.events.get("example.Event").expect("event").settings;
+    assert_eq!(settings["choice"].value, "<tag> \"x\" 'y'");
+    assert_eq!(settings["note"].value, "A<B & C");
+    let reparsed = Configuration::parse_xml(&config.to_xml()).expect("round trip");
+    assert_eq!(config, reparsed);
+}
+
+#[test]
+fn malformed_setting_text_reports_the_xml_error() {
+    for body in ["&unknown;", "&#x110000;", "&#xZZ;"] {
+        let xml = format!(
+            r#"<configuration version="2.0"><event name="A"><setting name="value">{body}</setting></event></configuration>"#
+        );
+        assert!(Configuration::parse_xml(&xml).is_err(), "{body}");
+    }
+    assert!(
+        Configuration::parse_xml(
+            r#"<configuration version="2.0"><event name="A"><setting name="value">unfinished"#
+        )
+        .is_err()
+    );
 }
 
 #[test]

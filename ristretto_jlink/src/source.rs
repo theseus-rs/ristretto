@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use ristretto_classfile::{JAVA_9, JAVA_25};
+use ristretto_jar::{Manifest, derive_automatic_module_identity};
 use ristretto_jmod::{JmodArchive, JmodSection, ModuleDescription};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -306,8 +307,15 @@ fn inspect_jar(path: &Path) -> Result<JarInspection> {
     // Resolve module-info.class (checking multi-release versions up to TARGET_JAVA_RELEASE).
     let module_info_entry = find_jar_module_info(&names, is_multi_release);
     let Some(mi_name) = module_info_entry else {
-        let auto_name = derive_automatic_module_name(path, manifest_bytes.as_deref());
-        return Ok(JarInspection::Automatic(auto_name));
+        let manifest = manifest_bytes
+            .as_deref()
+            .map(Manifest::from_bytes)
+            .transpose()
+            .map_err(|error| Error::InvalidModule(error.to_string()))?;
+        let filename = path.file_name().and_then(|name| name.to_str());
+        let (name, _) = derive_automatic_module_identity(manifest.as_ref(), filename)
+            .map_err(|error| Error::InvalidModule(error.to_string()))?;
+        return Ok(JarInspection::Automatic(name));
     };
 
     let mut mi_file = zip.by_name(&mi_name)?;
@@ -579,51 +587,6 @@ fn find_jar_module_info(names: &[String], is_multi_release: bool) -> Option<Stri
         }
     }
     best.map(|(_, s)| s.to_string())
-}
-
-fn derive_automatic_module_name(path: &Path, manifest: Option<&[u8]>) -> String {
-    if let Some(bytes) = manifest {
-        let text = String::from_utf8_lossy(bytes);
-        for line in text.lines() {
-            if let Some((key, val)) = line.split_once(':')
-                && key.trim().eq_ignore_ascii_case("Automatic-Module-Name")
-            {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
-    // Strip trailing `-<digit>...` version suffix per JPMS automatic module derivation.
-    let base = stem
-        .find('-')
-        .and_then(|pos| {
-            let after = stem.get(pos + 1..)?;
-            if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                stem.get(..pos)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(stem);
-
-    let mut out = String::with_capacity(base.len());
-    let mut last_dot = true;
-    for ch in base.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            last_dot = false;
-        } else if !last_dot {
-            out.push('.');
-            last_dot = true;
-        }
-    }
-    out.trim_matches('.').to_string()
 }
 
 /// Validate that a relative entry path contains no path traversal (`..`), root prefix, or NUL.

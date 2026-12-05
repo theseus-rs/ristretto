@@ -6,41 +6,46 @@ use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result, VM};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock::{
-    FD_ACCEPT, FD_CLOSE, FD_CONNECT, FD_OOB, FD_READ, FD_WRITE, FIONBIO, POLLIN, POLLOUT, SOCKET,
-    SOCKET_ERROR, WSA_INVALID_EVENT, WSA_MAXIMUM_WAIT_EVENTS, WSA_WAIT_FAILED, WSA_WAIT_TIMEOUT,
-    WSACloseEvent, WSACreateEvent, WSAEVENT, WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError,
-    WSANETWORKEVENTS, WSAWaitForMultipleEvents, ioctlsocket,
+    FD_SET, POLLIN, POLLOUT, SOCKET, SOCKET_ERROR, TIMEVAL, WSAGetLastError, select,
 };
 
 const JAVA_POLLIN: i16 = POLLIN;
 const JAVA_POLLOUT: i16 = POLLOUT;
-const MAX_SELECTABLE_FDS: i32 = 1024;
+const MAX_SELECTABLE_FDS: usize = 1024;
 const POLLFD_SIZE: i64 = 8;
 const POLLFD_EVENTS_OFFSET: i64 = 4;
-const SELECT_RETRY_DELAY: Duration = Duration::from_millis(1);
 
-struct RegisteredSocketEvent {
-    fd: i32,
-    interests: i16,
-    raw_socket: SOCKET,
-    event: WSAEVENT,
-    non_blocking: bool,
+// Winsock's fd_set layout has a caller-defined FD_SETSIZE. OpenJDK uses 1024 sockets
+// per subselector, whereas the Windows bindings use the header default of 64.
+#[repr(C)]
+struct DescriptorSet {
+    count: u32,
+    sockets: [SOCKET; MAX_SELECTABLE_FDS],
 }
 
-#[expect(unsafe_code)]
-impl Drop for RegisteredSocketEvent {
-    fn drop(&mut self) {
-        let mut non_blocking = u32::from(self.non_blocking);
-        // SAFETY: The socket and event remain valid until this cleanup runs.
-        // Removing the event association must precede restoring blocking mode.
-        unsafe {
-            WSAEventSelect(self.raw_socket, WSA_INVALID_EVENT, 0);
-            ioctlsocket(self.raw_socket, FIONBIO, &raw mut non_blocking);
-            WSACloseEvent(self.event);
+impl DescriptorSet {
+    fn empty() -> Self {
+        Self {
+            count: 0,
+            sockets: [0; MAX_SELECTABLE_FDS],
         }
+    }
+
+    fn insert(&mut self, socket: SOCKET) -> Result<()> {
+        let slot = self
+            .sockets
+            .get_mut(usize::try_from(self.count)?)
+            .ok_or_else(|| io_exception("select", "too many sockets"))?;
+        *slot = socket;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn contains(&self, socket: SOCKET) -> bool {
+        self.sockets
+            .get(..self.count as usize)
+            .is_some_and(|ready| ready.contains(&socket))
     }
 }
 
@@ -71,9 +76,69 @@ fn set_fd_array(array: &Value, descriptors: &[i32]) -> Result<()> {
     Ok(())
 }
 
-#[intrinsic_method("sun/nio/ch/WindowsSelectorImpl$SubSelector.poll0(JI[I[I[IJJ)I", Any)]
 #[expect(unsafe_code)]
-#[expect(clippy::too_many_lines)]
+fn select_sockets(
+    sockets: &[(i32, i16, SOCKET)],
+    timeout: i64,
+) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+    let mut read = DescriptorSet::empty();
+    let mut write = DescriptorSet::empty();
+    let mut except = DescriptorSet::empty();
+    for &(_, interests, socket) in sockets {
+        if interests & JAVA_POLLIN != 0 {
+            read.insert(socket)?;
+        }
+        if interests & JAVA_POLLOUT != 0 {
+            write.insert(socket)?;
+        }
+        except.insert(socket)?;
+    }
+    let interval = TIMEVAL {
+        tv_sec: i32::try_from(timeout / 1000).unwrap_or(i32::MAX),
+        tv_usec: i32::try_from(timeout % 1000)? * 1000,
+    };
+    let timeout_ptr = if timeout < 0 {
+        std::ptr::null()
+    } else {
+        &raw const interval
+    };
+    // SAFETY: each set has the Winsock fd_set header and room for every registered
+    // socket. select reads and writes those sets only for the duration of this call.
+    let result = unsafe {
+        select(
+            0,
+            (&raw mut read).cast::<FD_SET>(),
+            (&raw mut write).cast::<FD_SET>(),
+            (&raw mut except).cast::<FD_SET>(),
+            timeout_ptr,
+        )
+    };
+    if result == SOCKET_ERROR {
+        // SAFETY: reads the calling thread's Winsock error immediately after select.
+        let error = unsafe { WSAGetLastError() };
+        return Err(io_exception(
+            "select",
+            std::io::Error::from_raw_os_error(error),
+        ));
+    }
+    let mut readable = Vec::new();
+    let mut writable = Vec::new();
+    let mut exceptional = Vec::new();
+    for &(fd, _, socket) in sockets {
+        if read.contains(socket) {
+            readable.push(fd);
+        }
+        if write.contains(socket) {
+            writable.push(fd);
+        }
+        if except.contains(socket) {
+            exceptional.push(fd);
+        }
+    }
+    Ok((readable, writable, exceptional))
+}
+
+#[intrinsic_method("sun/nio/ch/WindowsSelectorImpl$SubSelector.poll0(JI[I[I[IJJ)I", Any)]
 pub async fn poll0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -85,7 +150,7 @@ pub async fn poll0<T: Thread + 'static>(
     let read_fds = Value::Object(parameters.pop_reference()?);
     let num_fds = parameters.pop_int()?;
     let poll_address = parameters.pop_long()?;
-    if !(0..=MAX_SELECTABLE_FDS).contains(&num_fds) {
+    if num_fds < 0 || usize::try_from(num_fds)? > MAX_SELECTABLE_FDS {
         return Err(io_exception("select", "invalid descriptor count"));
     }
     if num_fds == 0 {
@@ -114,173 +179,17 @@ pub async fn poll0<T: Thread + 'static>(
             .get(&fd)
             .await
             .ok_or_else(|| io_exception("select", format!("invalid socket {fd}")))?;
-        let raw_socket = handle.socket_type.raw_socket();
-        sockets.push((fd, events, raw_socket, handle.is_unix, handle.non_blocking));
+        sockets.push((
+            fd,
+            events,
+            usize::try_from(handle.socket_type.raw_socket())?,
+        ));
     }
 
-    let selected = tokio::task::spawn_blocking(move || {
-        let mut registered = Vec::with_capacity(sockets.len());
-        for (fd, interests, raw_socket, is_unix, non_blocking) in sockets {
-            let raw_socket = usize::try_from(raw_socket).unwrap_or(usize::MAX);
-            // SAFETY: WSACreateEvent has no pointer arguments.
-            let event = unsafe { WSACreateEvent() };
-            if event == WSA_INVALID_EVENT {
-                // SAFETY: WSAGetLastError has no pointer arguments.
-                let error = unsafe { WSAGetLastError() };
-                tracing::error!(fd, error, "Windows selector event creation failed");
-                return Err(error);
-            }
-
-            let mut network_events = 0u32;
-            if interests & JAVA_POLLIN != 0 {
-                network_events |= FD_READ | FD_ACCEPT | FD_CLOSE;
-            }
-            if interests & JAVA_POLLOUT != 0 {
-                network_events |= FD_WRITE | FD_CONNECT | FD_CLOSE;
-            }
-            // Microsoft's AF_UNIX provider rejects FD_OOB with WSAEINVAL.
-            if !is_unix {
-                network_events |= FD_OOB;
-            }
-            // SAFETY: raw_socket is owned by the VM and event is valid for this worker.
-            let result = unsafe { WSAEventSelect(raw_socket, event, network_events.cast_signed()) };
-            if result == SOCKET_ERROR {
-                // SAFETY: WSAGetLastError has no pointer arguments, and event was
-                // created successfully but was not registered.
-                let error = unsafe { WSAGetLastError() };
-                tracing::error!(
-                    fd,
-                    error,
-                    network_events,
-                    "Windows selector event registration failed"
-                );
-                // SAFETY: `event` is a valid handle returned by `WSACreateEvent` that was not
-                // registered and is not closed elsewhere.
-                unsafe {
-                    WSACloseEvent(event);
-                }
-                return Err(error);
-            }
-            registered.push(RegisteredSocketEvent {
-                fd,
-                interests,
-                raw_socket,
-                event,
-                non_blocking,
-            });
-        }
-        let event_handles: Vec<HANDLE> = registered
-            .iter()
-            .map(|entry| entry.event as HANDLE)
-            .collect();
-
-        let started = Instant::now();
-        let deadline = if timeout < 0 {
-            None
-        } else {
-            let duration = Duration::from_millis(u64::try_from(timeout).unwrap_or(u64::MAX));
-            started.checked_add(duration)
-        };
-        loop {
-            let mut signaled = false;
-            for handles in event_handles.chunks(WSA_MAXIMUM_WAIT_EVENTS as usize) {
-                // SAFETY: handles contains valid Winsock event handles.
-                let result = unsafe {
-                    WSAWaitForMultipleEvents(
-                        u32::try_from(handles.len()).unwrap_or(WSA_MAXIMUM_WAIT_EVENTS),
-                        handles.as_ptr(),
-                        0,
-                        0,
-                        0,
-                    )
-                };
-                if result == WSA_WAIT_FAILED {
-                    // SAFETY: WSAGetLastError has no pointer arguments.
-                    let error = unsafe { WSAGetLastError() };
-                    tracing::error!(error, "Windows selector event wait failed");
-                    return Err(error);
-                }
-                if result != WSA_WAIT_TIMEOUT {
-                    signaled = true;
-                }
-            }
-
-            if signaled {
-                let mut selected = Vec::with_capacity(registered.len());
-                for entry in &registered {
-                    let mut network_events = WSANETWORKEVENTS::default();
-                    // SAFETY: The socket, event, and output pointer are valid.
-                    let result = unsafe {
-                        WSAEnumNetworkEvents(
-                            entry.raw_socket,
-                            entry.event,
-                            std::ptr::from_mut(&mut network_events),
-                        )
-                    };
-                    if result == SOCKET_ERROR {
-                        // SAFETY: WSAGetLastError has no pointer arguments.
-                        let error = unsafe { WSAGetLastError() };
-                        tracing::error!(
-                            fd = entry.fd,
-                            error,
-                            "Windows selector event enumeration failed"
-                        );
-                        return Err(error);
-                    }
-
-                    let occurred = network_events.lNetworkEvents.cast_unsigned();
-                    let has_error = network_events.iErrorCode.iter().any(|error| *error != 0);
-                    let readable = entry.interests & JAVA_POLLIN != 0
-                        && occurred & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0;
-                    let writable = entry.interests & JAVA_POLLOUT != 0
-                        && occurred & (FD_WRITE | FD_CONNECT) != 0
-                        && !has_error;
-                    let exceptional = has_error
-                        || occurred & FD_OOB != 0
-                        || (occurred & FD_CLOSE != 0 && !readable);
-                    selected.push((entry.fd, readable, writable, exceptional));
-                }
-                return Ok(selected);
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(registered
-                    .iter()
-                    .map(|entry| (entry.fd, false, false, false))
-                    .collect());
-            }
-
-            let delay = deadline.map_or(SELECT_RETRY_DELAY, |deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(SELECT_RETRY_DELAY)
-            });
-            if delay.is_zero() {
-                return Ok(registered
-                    .iter()
-                    .map(|entry| (entry.fd, false, false, false))
-                    .collect());
-            }
-            std::thread::sleep(delay);
-        }
-    })
-    .await
-    .map_err(|error| InternalError(format!("select worker failed: {error}")))?
-    .map_err(|error| io_exception("select", std::io::Error::from_raw_os_error(error)))?;
-
-    let mut readable = Vec::new();
-    let mut writable = Vec::new();
-    let mut exceptional = Vec::new();
-    for (fd, is_readable, is_writable, is_exceptional) in selected {
-        if is_readable {
-            readable.push(fd);
-        }
-        if is_writable {
-            writable.push(fd);
-        }
-        if is_exceptional {
-            exceptional.push(fd);
-        }
-    }
+    let (readable, writable, exceptional) =
+        tokio::task::spawn_blocking(move || select_sockets(&sockets, timeout))
+            .await
+            .map_err(|error| InternalError(format!("select worker failed: {error}")))??;
     set_fd_array(&read_fds, &readable)?;
     set_fd_array(&write_fds, &writable)?;
     set_fd_array(&except_fds, &exceptional)?;
@@ -329,15 +238,17 @@ mod tests {
         let address = listener.local_addr()?;
         let connect = tokio::spawn(tokio::net::TcpStream::connect(address));
         let (accepted, _) = listener.accept().await?;
+        let accepted = Arc::new(accepted);
         let mut client = connect.await.map_err(std::io::Error::other)??;
         let fd = 4_242;
         vm.socket_handles()
             .insert(
                 fd,
-                SocketHandle::new(SocketType::TcpStream(Arc::new(accepted))),
+                SocketHandle::new(SocketType::TcpStream(accepted.clone())),
             )
             .await?;
         client.write_all(b"ready").await?;
+        client.shutdown().await?;
 
         let poll_address = vm
             .native_memory()
@@ -351,25 +262,31 @@ mod tests {
         let read = new_array();
         let write = new_array();
         let except = new_array();
-        let result = poll0(
-            thread,
-            Parameters::new(vec![
-                Value::Long(poll_address),
-                Value::Int(1),
-                read.clone(),
-                write.clone(),
-                except.clone(),
-                Value::Long(1_000),
-                Value::Long(0),
-            ]),
-        )
-        .await?;
+        // An orderly shutdown remains readable after all queued bytes have been consumed.
+        for expected in [b"ready".as_slice(), b"".as_slice()] {
+            let result = poll0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(poll_address),
+                    Value::Int(1),
+                    read.clone(),
+                    write.clone(),
+                    except.clone(),
+                    Value::Long(5_000),
+                    Value::Long(0),
+                ]),
+            )
+            .await?;
+            assert_eq!(Some(Value::Int(0)), result);
+            assert_eq!(&[1, fd], read.as_int_vec_ref()?.as_ref());
+            assert_eq!(&[0, 0], write.as_int_vec_ref()?.as_ref());
+            assert_eq!(&[0, 0], except.as_int_vec_ref()?.as_ref());
+            accepted.readable().await?;
+            let mut buffer = [0; 5];
+            let count = accepted.try_read(&mut buffer)?;
+            assert_eq!(buffer.get(..count), Some(expected));
+        }
         vm.native_memory().free(poll_address);
-
-        assert_eq!(Some(Value::Int(0)), result);
-        assert_eq!(&[1, fd], read.as_int_vec_ref()?.as_ref());
-        assert_eq!(&[0, 0], write.as_int_vec_ref()?.as_ref());
-        assert_eq!(&[0, 0], except.as_int_vec_ref()?.as_ref());
         Ok(())
     }
 }

@@ -2,9 +2,9 @@ use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::Constant;
 use ristretto_classfile::FieldType;
 use ristretto_classfile::JAVA_17;
-use ristretto_classfile::JavaStr;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::attributes::Instruction;
+use ristretto_classfile::{JavaStr, JavaString};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaObject;
@@ -12,17 +12,35 @@ use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
-/// Convert a `FieldType` to a human-readable type name.
+fn display_class(class_name: &str) -> String {
+    match class_name {
+        "java/lang/Object" => "Object".to_string(),
+        "java/lang/String" => "String".to_string(),
+        name => name.replace('/', "."),
+    }
+}
+
 fn field_type_to_name(field_type: &FieldType) -> String {
     match field_type {
         FieldType::Base(base_type) => base_type.class_name().to_string(),
-        FieldType::Object(class_name) => {
-            // Get just the simple class name (after the last '/')
-            let name = class_name.to_rust_string();
-            name.rsplit('/').next().unwrap_or(&name).to_string()
-        }
-        FieldType::Array(component) => [&field_type_to_name(component), " array"].concat(),
+        FieldType::Object(name) => display_class(&name.to_rust_string()),
+        FieldType::Array(component) => format!("{}[]", field_type_to_name(component)),
     }
+}
+
+fn method_signature(class: &str, method: &str, descriptor: &str) -> String {
+    let descriptor = JavaString::from(descriptor);
+    let parameters = FieldType::parse_method_descriptor(&descriptor).map_or_else(
+        |_| "?".to_string(),
+        |(parameters, _)| {
+            parameters
+                .iter()
+                .map(field_type_to_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    format!("{}.{method}({parameters})", display_class(class))
 }
 
 #[intrinsic_method(
@@ -138,8 +156,8 @@ enum Source {
     This,
     /// Field access, with optional receiver source
     Field(String, Option<Box<Self>>),
-    /// Method return value (class name, method name)
-    MethodReturn(String, String),
+    /// Fully qualified method signature that produced this value
+    MethodReturn(String),
     /// Array element access with optional array source
     ArrayAccess(Option<Box<Self>>),
     /// Constant value (e.g., null literal)
@@ -188,19 +206,23 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 | Instruction::Iconst_3
                 | Instruction::Iconst_4
                 | Instruction::Iconst_5
-                | Instruction::Lconst_0
-                | Instruction::Lconst_1
                 | Instruction::Fconst_0
                 | Instruction::Fconst_1
                 | Instruction::Fconst_2
-                | Instruction::Dconst_0
-                | Instruction::Dconst_1
                 | Instruction::Bipush(_)
                 | Instruction::Sipush(_)
                 | Instruction::Ldc(_)
-                | Instruction::Ldc_w(_)
+                | Instruction::Ldc_w(_) => {
+                    stack.push(Source::Constant);
+                }
+
+                Instruction::Lconst_0
+                | Instruction::Lconst_1
+                | Instruction::Dconst_0
+                | Instruction::Dconst_1
                 | Instruction::Ldc2_w(_) => {
                     stack.push(Source::Constant);
+                    stack.push(Source::Unknown);
                 }
 
                 Instruction::Aload(idx) => {
@@ -258,8 +280,11 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     }
                 }
                 Instruction::Getstatic(idx) => {
-                    let (_, field_name, descriptor) = self.resolve_field(*idx);
-                    stack.push(Source::Field(field_name, None));
+                    let (class, field, descriptor) = self.resolve_field(*idx);
+                    stack.push(Source::Field(
+                        format!("{}.{field}", display_class(&class)),
+                        None,
+                    ));
                     if descriptor == "D" || descriptor == "J" {
                         stack.push(Source::Unknown);
                     }
@@ -280,7 +305,11 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
 
                     let return_type = descriptor.split(')').nth(1).unwrap_or("V");
                     if return_type != "V" {
-                        stack.push(Source::MethodReturn(class_name, method_name));
+                        stack.push(Source::MethodReturn(method_signature(
+                            &class_name,
+                            &method_name,
+                            &descriptor,
+                        )));
                         if return_type == "D" || return_type == "J" {
                             stack.push(Source::Unknown);
                         }
@@ -303,6 +332,21 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     stack.pop(); // index
                     stack.pop(); // arrayref
                     stack.push(Source::Unknown);
+                    if matches!(instruction, Instruction::Laload | Instruction::Daload) {
+                        stack.push(Source::Unknown);
+                    }
+                }
+
+                Instruction::Iastore
+                | Instruction::Fastore
+                | Instruction::Aastore
+                | Instruction::Bastore
+                | Instruction::Castore
+                | Instruction::Sastore => {
+                    stack.truncate(stack.len().saturating_sub(3));
+                }
+                Instruction::Lastore | Instruction::Dastore => {
+                    stack.truncate(stack.len().saturating_sub(4));
                 }
 
                 Instruction::Astore(_)
@@ -420,11 +464,14 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 | Instruction::Lcmp
                 | Instruction::Dcmpl
                 | Instruction::Dcmpg => {
-                    stack.pop();
-                    stack.pop();
-                    stack.pop();
-                    stack.pop();
+                    stack.truncate(stack.len().saturating_sub(4));
                     stack.push(Source::Unknown);
+                    if !matches!(
+                        instruction,
+                        Instruction::Lcmp | Instruction::Dcmpl | Instruction::Dcmpg
+                    ) {
+                        stack.push(Source::Unknown);
+                    }
                 }
 
                 Instruction::Lshl | Instruction::Lshr | Instruction::Lushr => {
@@ -557,20 +604,10 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 if stack.len() > args_count {
                     let source = Self::stack_from_top(&stack, args_count)?;
                     let reason = self.describe_source(source);
-                    // Use simple class name for the message
-                    let simple_class = class_name.rsplit('/').next().unwrap_or(&class_name);
-                    return Some(
-                        [
-                            "Cannot invoke \"",
-                            simple_class,
-                            ".",
-                            &method_name,
-                            "()\" because ",
-                            &reason,
-                            " is null",
-                        ]
-                        .concat(),
-                    );
+                    let signature = method_signature(&class_name, &method_name, &descriptor);
+                    return Some(format!(
+                        "Cannot invoke \"{signature}\" because {reason} is null"
+                    ));
                 }
             }
             Instruction::Arraylength => {
@@ -580,75 +617,6 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                         ["Cannot read the array length because ", &reason, " is null"].concat(),
                     );
                 }
-            }
-            Instruction::Iaload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(["Cannot load from int array because ", &reason, " is null"].concat());
-            }
-            Instruction::Laload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from long array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Faload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from float array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Daload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from double array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Aaload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from object array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Baload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    [
-                        "Cannot load from byte/boolean array because ",
-                        &reason,
-                        " is null",
-                    ]
-                    .concat(),
-                );
-            }
-            Instruction::Caload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from char array because ", &reason, " is null"].concat(),
-                );
-            }
-            Instruction::Saload if stack.len() > 1 => {
-                let source = Self::stack_from_top(&stack, 1)?;
-                let reason = self.describe_source(source);
-                return Some(
-                    ["Cannot load from short array because ", &reason, " is null"].concat(),
-                );
             }
             Instruction::Athrow => {
                 if let Some(source) = stack.last() {
@@ -676,7 +644,29 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                let (operation, depth) = match instruction {
+                    Instruction::Iaload => ("load from int array", 1),
+                    Instruction::Laload => ("load from long array", 1),
+                    Instruction::Faload => ("load from float array", 1),
+                    Instruction::Daload => ("load from double array", 1),
+                    Instruction::Aaload => ("load from object array", 1),
+                    Instruction::Baload => ("load from byte/boolean array", 1),
+                    Instruction::Caload => ("load from char array", 1),
+                    Instruction::Saload => ("load from short array", 1),
+                    Instruction::Iastore => ("store to int array", 2),
+                    Instruction::Lastore => ("store to long array", 3),
+                    Instruction::Fastore => ("store to float array", 2),
+                    Instruction::Dastore => ("store to double array", 3),
+                    Instruction::Aastore => ("store to object array", 2),
+                    Instruction::Bastore => ("store to byte/boolean array", 2),
+                    Instruction::Castore => ("store to char array", 2),
+                    Instruction::Sastore => ("store to short array", 2),
+                    _ => return None,
+                };
+                let reason = self.describe_source(Self::stack_from_top(&stack, depth)?);
+                return Some(format!("Cannot {operation} because {reason} is null"));
+            }
         }
 
         None
@@ -692,35 +682,41 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                 }
             }
             Source::This => "\"this\"".to_string(),
-            Source::Field(name, receiver) => {
-                if let Some(recv) = receiver {
-                    match recv.as_ref() {
-                        Source::Local(idx) => {
-                            if let Some(local_name) = self.get_local_name(*idx) {
-                                ["\"", &local_name, ".", name, "\""].concat()
-                            } else {
-                                format!("\"<local{idx}>.{name}\"")
+            Source::Field(_, _) => {
+                let mut parts = Vec::new();
+                let mut current = Some(source);
+                // HotSpot retains the last five operations in the expression.
+                while let Some(receiver) = current {
+                    match receiver {
+                        Source::Field(name, parent) => {
+                            parts.push(name.clone());
+                            if parts.len() == 5 {
+                                break;
                             }
+                            current = parent.as_deref();
                         }
-                        Source::This => ["\"this.", name, "\""].concat(),
-                        _ => ["\"", name, "\""].concat(),
+                        Source::MethodReturn(signature) => {
+                            parts.push(signature.clone());
+                            break;
+                        }
+                        Source::Local(idx) => {
+                            parts.push(
+                                self.get_local_name(*idx)
+                                    .unwrap_or_else(|| format!("<local{idx}>")),
+                            );
+                            break;
+                        }
+                        Source::This => {
+                            parts.push("this".to_string());
+                            break;
+                        }
+                        _ => break,
                     }
-                } else {
-                    ["\"", name, "\""].concat()
                 }
+                parts.reverse();
+                format!("\"{}\"", parts.join("."))
             }
-            Source::MethodReturn(class_name, method_name) => {
-                // Use simple class name (just the part after the last /)
-                let simple_class = class_name.rsplit('/').next().unwrap_or(class_name);
-                [
-                    "the return value of \"",
-                    simple_class,
-                    ".",
-                    method_name,
-                    "()\"",
-                ]
-                .concat()
-            }
+            Source::MethodReturn(signature) => format!("the return value of \"{signature}\""),
             Source::ArrayAccess(_) => "an array element".to_string(),
             Source::Constant => "\"null\"".to_string(),
             Source::Unknown => "\"<unknown>\"".to_string(),
@@ -947,7 +943,7 @@ mod tests {
         let method = class.method(CONSTRUCTOR_NAME, "()V").expect("method");
         let analyzer = NpeAnalyzer::new(thread, class, method);
 
-        let source = Source::MethodReturn("java/lang/String".to_string(), "getValue".to_string());
+        let source = Source::MethodReturn("String.getValue()".to_string());
         assert_eq!(
             analyzer.describe_source(&source),
             "the return value of \"String.getValue()\""
@@ -961,7 +957,7 @@ mod tests {
         let method = class.method(CONSTRUCTOR_NAME, "()V").expect("method");
         let analyzer = NpeAnalyzer::new(thread, class, method);
 
-        let source = Source::MethodReturn("MyClass".to_string(), "doSomething".to_string());
+        let source = Source::MethodReturn("MyClass.doSomething()".to_string());
         assert_eq!(
             analyzer.describe_source(&source),
             "the return value of \"MyClass.doSomething()\""
@@ -1176,11 +1172,10 @@ mod tests {
 
     #[test]
     fn test_source_clone_method_return() {
-        let source = Source::MethodReturn("Class".to_string(), "method".to_string());
+        let source = Source::MethodReturn("Class.method()".to_string());
         let cloned = source;
-        if let Source::MethodReturn(class_name, method_name) = cloned {
-            assert_eq!(class_name, "Class");
-            assert_eq!(method_name, "method");
+        if let Source::MethodReturn(signature) = cloned {
+            assert_eq!(signature, "Class.method()");
         } else {
             panic!("Expected Source::MethodReturn");
         }
@@ -1232,7 +1227,7 @@ mod tests {
 
     #[test]
     fn test_source_debug_method_return() {
-        let source = Source::MethodReturn("ClassName".to_string(), "methodName".to_string());
+        let source = Source::MethodReturn("ClassName.methodName()".to_string());
         let debug_str = format!("{source:?}");
         assert!(debug_str.contains("MethodReturn"));
         assert!(debug_str.contains("ClassName"));
@@ -1304,8 +1299,7 @@ mod tests {
         // Field accessed through another field
         let inner_field = Source::Field("inner".to_string(), None);
         let source = Source::Field("outer".to_string(), Some(Box::new(inner_field)));
-        // Since inner is not Local or This, it just returns the field name
-        assert_eq!(analyzer.describe_source(&source), "\"outer\"");
+        assert_eq!(analyzer.describe_source(&source), "\"inner.outer\"");
     }
 
     #[tokio::test]
@@ -1315,10 +1309,12 @@ mod tests {
         let method = class.method(CONSTRUCTOR_NAME, "()V").expect("method");
         let analyzer = NpeAnalyzer::new(thread, class, method);
 
-        let method_return = Source::MethodReturn("Class".to_string(), "getObj".to_string());
+        let method_return = Source::MethodReturn("Class.getObj()".to_string());
         let source = Source::Field("field".to_string(), Some(Box::new(method_return)));
-        // Since receiver is not Local, it just returns the field name
-        assert_eq!(analyzer.describe_source(&source), "\"field\"");
+        assert_eq!(
+            analyzer.describe_source(&source),
+            "\"Class.getObj().field\""
+        );
     }
 
     #[tokio::test]

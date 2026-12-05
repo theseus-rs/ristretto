@@ -109,24 +109,22 @@ pub fn emit_data_loss<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let bytes = parameters.pop_long()?;
-    if bytes <= 0 {
-        return Ok(None);
-    }
     let state = jfr_state(&thread)?;
     let mut inner = state.lock()?;
-    inner.cumulative_data_loss = inner.cumulative_data_loss.saturating_add(bytes);
-    if inner.recording {
-        let now_ticks = inner.counter_time();
-        let total = inner.cumulative_data_loss;
-        if let Some(record) = encode_data_loss_event(
-            &inner.metadata_schema,
-            now_ticks,
+    if inner.recording
+        && let Some(schema) = inner.metadata_schema.get("jdk.DataLoss")
+        && inner
+            .event_settings
+            .get(&schema.id)
+            .is_some_and(|setting| setting.enabled)
+    {
+        let record = encode_data_loss_event(
+            schema,
+            inner.counter_time(),
             bytes,
-            total,
             inner.compressed_integers,
-        ) {
-            inner.chunk.pending_events.extend_from_slice(&record);
-        }
+        );
+        inner.chunk.pending_events.extend_from_slice(&record);
     }
     Ok(None)
 }

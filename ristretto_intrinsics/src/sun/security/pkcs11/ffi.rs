@@ -887,12 +887,27 @@ impl fmt::Debug for Pkcs11Module {
 
 #[cfg(not(target_family = "wasm"))]
 impl Pkcs11Module {
+    fn open_library(path: &str) -> std::result::Result<Library, libloading::Error> {
+        // A macOS provider can register pthread destructors that run after the VM drops its
+        // module handle. Keep the image mapped so those native callbacks remain callable.
+        #[cfg(target_os = "macos")]
+        {
+            let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+            // SAFETY: Loads the configured Cryptoki provider and retains its executable image.
+            unsafe { libloading::os::unix::Library::open(Some(path), flags) }.map(Library::from)
+        }
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: Loads the requested PKCS#11 Cryptoki shared library.
+        unsafe {
+            Library::new(path)
+        }
+    }
+
     pub(crate) fn load(
         path: &str,
         custom_fn_list: Option<&str>,
     ) -> std::result::Result<Self, String> {
-        // SAFETY: Loads the requested PKCS#11 Cryptoki shared library.
-        let library = unsafe { Library::new(path) }.map_err(|e| format!("{e}{path}"))?;
+        let library = Self::open_library(path).map_err(|e| format!("{e}{path}"))?;
 
         if let Some(sym_name) = custom_fn_list {
             let mut sym_bytes = sym_name.as_bytes().to_vec();

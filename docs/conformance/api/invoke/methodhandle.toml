@@ -72,7 +72,7 @@ id = "API.INVOKE.UNREFLECT_ACCESS"
 spec = ["mhs"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Lookup.unreflect and revealDirect preserve member metadata, and publicLookup rejects private members."
+expect = "Unreflect preserves virtual and special dispatch, field access, and constructor identity. Direct handles reveal their original members, and publicLookup rejects private members."
 
 [[case]]
 id = "API.INVOKE.CONSTANT_BOOTSTRAPS"
