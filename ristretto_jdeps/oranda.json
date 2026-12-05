@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jdeps"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jdeps",
+          "binstall": "cargo binstall ristretto_jdeps"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

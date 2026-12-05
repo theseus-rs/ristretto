@@ -1,0 +1,46 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jdeps static bytecode dependency analyzer library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jdeps/"
+edition.workspace = true
+keywords = ["java", "jdeps", "dependencies", "bytecode", "cli"]
+license.workspace = true
+name = "ristretto_jdeps"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "E84B2C91-5F3A-4D72-8C19-6A4E9B2D8F35"
+path-guid = "B29F6E40-8C17-4A5D-9E23-7D1C8A5F4B62"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jdeps"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jdeps"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+regex = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", optional = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+indoc = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:ristretto_jimage", "dep:zip"]

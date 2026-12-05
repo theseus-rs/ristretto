@@ -3669,6 +3669,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_jdeps"
+version = "0.35.0"
+dependencies = [
+ "indexmap",
+ "indoc",
+ "regex",
+ "ristretto_classfile",
+ "ristretto_jimage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "ristretto_jimage"
 version = "0.35.0"
 dependencies = [
@@ -3742,6 +3756,7 @@ dependencies = [
  "ristretto_jar",
  "ristretto_javac",
  "ristretto_javap",
+ "ristretto_jdeps",
  "ristretto_vm",
  "serde",
  "serde_json",
