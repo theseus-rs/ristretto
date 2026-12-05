@@ -1,8 +1,10 @@
+use crate::management::gc_info::{
+    current_pool_snapshot, get_all_memory_managers, get_all_memory_pools, make_memory_usage,
+};
+use crate::management::state::ManagementState;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
@@ -16,20 +18,7 @@ pub async fn get_memory_managers_0<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let name = "Ristretto GC".to_object(&thread).await?;
-    let manager = thread
-        .object(
-            "sun.management.GarbageCollectorImpl",
-            "Ljava/lang/String;",
-            &[name],
-        )
-        .await?;
-    let array_class = thread
-        .class("[Ljava/lang/management/MemoryManagerMXBean;")
-        .await?;
-    let reference = Reference::try_from((array_class, vec![manager]))?;
-    let managers = Value::new_object(thread.vm()?.garbage_collector(), reference);
-    Ok(Some(managers))
+    Ok(Some(get_all_memory_managers(&thread).await?))
 }
 
 #[intrinsic_method(
@@ -40,12 +29,7 @@ pub async fn get_memory_pools_0<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let array_class = thread
-        .class("[Ljava/lang/management/MemoryPoolMXBean;")
-        .await?;
-    let reference = Reference::try_from((array_class, Vec::<Value>::new()))?;
-    let pools = Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
-    Ok(Some(pools))
+    Ok(Some(get_all_memory_pools(&thread).await?))
 }
 
 #[intrinsic_method(
@@ -57,45 +41,32 @@ pub async fn get_memory_usage_0<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let heap = parameters.pop_bool()?;
-
-    // The VM has no memory pools or heap cap. Use the collector's live allocation estimate
-    // for used and committed; the scheduling counter resets even when objects survive GC.
-    // Leave `max` undefined; consumers treat `-1` as unset.
-    let (init, used, committed, max) = if heap {
-        let statistics = thread.vm()?.garbage_collector().statistics()?;
-        let live_bytes = i64::try_from(statistics.bytes_live)?;
-        (0, live_bytes, live_bytes, -1)
-    } else {
-        (-1, 0, 0, -1)
-    };
-    let values = [
-        Value::Long(init),
-        Value::Long(used),
-        Value::Long(committed),
-        Value::Long(max),
-    ];
-    let memory_usage = thread
-        .object("java.lang.management.MemoryUsage", "JJJJ", &values)
-        .await?;
-    Ok(Some(memory_usage))
+    let vm = thread.vm()?;
+    let (init, used, committed, max) = current_pool_snapshot(vm.as_ref(), heap)?;
+    let usage = make_memory_usage(&thread, init, used, committed, max).await?;
+    Ok(Some(usage))
 }
 
 #[intrinsic_method("sun/management/MemoryImpl.setVerboseGC(Z)V", Any)]
 pub fn set_verbose_gc<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _value = parameters.pop_bool()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.management.MemoryImpl.setVerboseGC(Z)V".to_string())
-            .into(),
-    )
+    let value = parameters.pop_bool()?;
+    let vm = thread.vm()?;
+    vm.garbage_collector().set_verbose(value);
+    if let Ok(state) = ManagementState::for_vm(vm.as_ref()) {
+        state.sync_verbose_gc(value);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ristretto_classloader::FlatReference;
+    #[cfg(not(target_family = "wasm"))]
+    use ristretto_classloader::Reference;
     #[cfg(not(target_family = "wasm"))]
     use std::time::Duration;
 
@@ -114,13 +85,21 @@ mod tests {
             "[Ljava/lang/management/MemoryManagerMXBean;",
             managers.class.name()
         );
-        assert_eq!(1, managers.len());
-        let manager_value = managers.get(0).expect("manager element");
-        let manager = manager_value.as_object_ref().expect("manager object");
-        assert_eq!(
-            "sun/management/GarbageCollectorImpl",
-            manager.class().name()
+        assert_eq!(2, managers.len());
+        let gc_value = managers.get(0).expect("gc element");
+        let gc_obj = gc_value.as_object_ref().expect("gc object");
+        assert!(
+            matches!(
+                gc_obj.class().name(),
+                "com/sun/management/internal/GarbageCollectorExtImpl"
+                    | "sun/management/GarbageCollectorImpl"
+            ),
+            "unexpected GC class: {}",
+            gc_obj.class().name()
         );
+        let meta_value = managers.get(1).expect("metaspace manager element");
+        let meta_obj = meta_value.as_object_ref().expect("metaspace object");
+        assert_eq!("sun/management/MemoryManagerImpl", meta_obj.class().name());
     }
 
     #[tokio::test]
@@ -138,6 +117,7 @@ mod tests {
             "[Ljava/lang/management/MemoryPoolMXBean;",
             pools.class.name()
         );
+        assert_eq!(2, pools.len());
     }
 
     #[tokio::test]
@@ -231,17 +211,22 @@ mod tests {
         let used = usage.value("used")?.as_i64()?;
         let committed = usage.value("committed")?.as_i64()?;
         let max = usage.value("max")?.as_i64()?;
-        assert_eq!((-1, 0, 0, -1), (init, used, committed, max));
+        assert_eq!(0, init);
+        assert!(used >= 0);
+        assert!(committed >= used);
+        assert_eq!(-1, max);
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_set_verbose_gc() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_verbose_gc(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun.management.MemoryImpl.setVerboseGC(Z)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_set_verbose_gc() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        assert!(!vm.garbage_collector().verbose());
+        let result = set_verbose_gc(thread.clone(), Parameters::new(vec![Value::from(true)]))?;
+        assert!(result.is_none());
+        assert!(vm.garbage_collector().verbose());
+        let _ = set_verbose_gc(thread, Parameters::new(vec![Value::from(false)]))?;
+        assert!(!vm.garbage_collector().verbose());
+        Ok(())
     }
 }

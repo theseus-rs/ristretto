@@ -46,6 +46,8 @@ pub mod java;
 pub mod jdk;
 /// Host locale detection
 mod locale;
+/// Shared JMX, management, diagnostic command, and PerfData helpers.
+pub(crate) mod management;
 /// Dynamic native-library support shared with the VM.
 pub mod native_library;
 mod net_helpers;

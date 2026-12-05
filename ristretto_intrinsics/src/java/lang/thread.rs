@@ -659,9 +659,23 @@ pub async fn sleep<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let carrier_object = thread.carrier_object().await;
+        let track_time = thread.vm().is_ok_and(|vm| {
+            vm.metrics()
+                .thread_contention_monitoring_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let started_at = if track_time {
+            ristretto_types::metrics::monotonic_now()
+        } else {
+            None
+        };
         let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
         let interrupted = thread.sleep(duration).await;
         let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
+        let elapsed_ns = started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        thread.metrics().record_waited(elapsed_ns, track_time);
         if interrupted {
             let _ = thread.is_interrupted(true);
             clear_thread_interrupted_flag(&carrier_object);
@@ -701,9 +715,23 @@ pub async fn sleep_nanos_0<T: Thread + 'static>(
     #[cfg(not(target_family = "wasm"))]
     {
         let carrier_object = thread.carrier_object().await;
+        let track_time = thread.vm().is_ok_and(|vm| {
+            vm.metrics()
+                .thread_contention_monitoring_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let started_at = if track_time {
+            ristretto_types::metrics::monotonic_now()
+        } else {
+            None
+        };
         let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
         let interrupted = thread.sleep(duration).await;
         let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
+        let elapsed_ns = started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        thread.metrics().record_waited(elapsed_ns, track_time);
         if interrupted {
             let _ = thread.is_interrupted(true);
             clear_thread_interrupted_flag(&carrier_object);
@@ -805,6 +833,8 @@ pub async fn start_0<T: Thread + 'static>(
                 },
             )
             .await?;
+        let live_threads = thread_handles.read().await.len();
+        vm.metrics().record_thread_started(live_threads);
 
         // Execution can release its last VM reference before termination bookkeeping.
         // Keep the Java heap alive until the task finishes accessing its thread object.

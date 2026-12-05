@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use ristretto_classfile::VersionSpecification::Equal;
+use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21};
 use ristretto_classloader::Value;
@@ -556,7 +556,7 @@ pub async fn get_incoming_napi_id_0<T: Thread + 'static>(
 #[cfg(target_os = "linux")]
 #[intrinsic_method(
     "jdk/net/LinuxSocketOptions.getTcpkeepAliveProbes0(I)I",
-    Equal(JAVA_11)
+    Between(JAVA_11, JAVA_17)
 )]
 pub async fn get_tcpkeep_alive_probes0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -577,7 +577,7 @@ pub async fn get_tcpkeep_alive_probes0<T: Thread + 'static>(
 #[cfg(target_os = "linux")]
 #[intrinsic_method(
     "jdk/net/LinuxSocketOptions.setTcpkeepAliveProbes0(II)V",
-    Equal(JAVA_11)
+    Between(JAVA_11, JAVA_17)
 )]
 pub async fn set_tcpkeep_alive_probes0<T: Thread + 'static>(
     thread: Arc<T>,

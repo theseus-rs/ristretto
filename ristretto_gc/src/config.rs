@@ -207,6 +207,29 @@ impl ConfigurationBuilder {
     }
 }
 
+/// Snapshot of a single completed garbage collection cycle for management/JMX reporting.
+#[derive(Clone, Copy, Debug)]
+pub struct GcRecord {
+    /// 1-based monotonic GC cycle identifier.
+    pub id: u64,
+    /// `true` if this was a full collection, `false` for a young collection.
+    pub is_full: bool,
+    /// Monotonic timestamp when the collection started (unavailable on bare wasm).
+    pub started_at: Option<std::time::Instant>,
+    /// Monotonic timestamp when the collection ended (unavailable on bare wasm).
+    pub ended_at: Option<std::time::Instant>,
+    /// Live managed heap bytes immediately before collection.
+    pub used_before: usize,
+    /// Committed heap bytes immediately before collection.
+    pub committed_before: usize,
+    /// Live managed heap bytes immediately after collection.
+    pub used_after: usize,
+    /// Committed heap bytes immediately after collection.
+    pub committed_after: usize,
+    /// Configured maximum heap size (`usize::MAX` if unbounded).
+    pub max_bytes: usize,
+}
+
 /// Statistics about garbage collection performance.
 /// Worker counters are merged at step boundaries and before cycle completion.
 /// Mark counts also include reference-free objects traced at allocation.
@@ -254,6 +277,24 @@ pub struct Statistics {
     pub collection_steps: usize,
     /// Longest measured collection step. Unavailable on hosts without a clock.
     pub max_step_duration: Option<std::time::Duration>,
+    /// Configured maximum heap size in bytes (`usize::MAX` when unbounded).
+    pub max_heap_bytes: usize,
+    /// Currently committed arena heap bytes (clamped to at least `bytes_live`).
+    pub committed_heap_bytes: usize,
+    /// High-water mark of live managed heap bytes since VM start or last peak reset.
+    pub peak_heap_bytes: usize,
+    /// Cumulative bytes allocated across all threads over the collector lifetime.
+    pub total_allocated_bytes: u64,
+    /// Total number of completed thread-local safepoint handshakes.
+    pub safepoint_count: u64,
+    /// Cumulative time spent synchronizing mutators at safepoints (nanoseconds).
+    pub safepoint_sync_time_ns: u64,
+    /// Cumulative total time spent in safepoint handshakes (nanoseconds).
+    pub total_safepoint_time_ns: u64,
+    /// Timestamp when the most recent full collection finished (if any).
+    pub last_full_collection_end: Option<std::time::Instant>,
+    /// Summary record of the most recently completed GC cycle (if any).
+    pub last_gc_info: Option<GcRecord>,
 }
 
 #[cfg(test)]

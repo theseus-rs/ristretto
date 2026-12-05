@@ -1,52 +1,42 @@
+use crate::management::flags;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
+
+const FLAG_CLASS: &str = "sun/management/Flag";
 
 #[intrinsic_method(
     "sun/management/Flag.getAllFlagNames()[Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_all_flag_names<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_all_flag_names<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.getAllFlagNames()[Ljava/lang/String;".to_string(),
-    )
-    .into())
+    flags::get_all_flag_names(&thread).await
 }
 
 #[intrinsic_method(
     "sun/management/Flag.getFlags([Ljava/lang/String;[Lsun/management/Flag;I)I",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_flags<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+pub async fn get_flags<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg2 = parameters.pop_int()?;
-    let _arg1 = parameters.pop_reference()?;
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.getFlags([Ljava/lang/String;[Lsun/management/Flag;I)I".to_string(),
-    )
-    .into())
+    flags::get_flags(&thread, parameters, FLAG_CLASS).await
 }
 
 #[intrinsic_method("sun/management/Flag.getInternalFlagCount()I", LessThanOrEqual(JAVA_8))]
 pub fn get_internal_flag_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.management.Flag.getInternalFlagCount()I".to_string())
-            .into(),
-    )
+    flags::get_internal_flag_count(&thread)
 }
 
 #[intrinsic_method("sun/management/Flag.initialize()V", LessThanOrEqual(JAVA_8))]
@@ -62,15 +52,10 @@ pub fn initialize<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn set_boolean_value<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg1 = parameters.pop_bool()?;
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.setBooleanValue(Ljava/lang/String;Z)V".to_string(),
-    )
-    .into())
+    flags::set_boolean_value(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -78,15 +63,10 @@ pub fn set_boolean_value<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn set_double_value<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg1 = parameters.pop_double()?;
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.setDoubleValue(Ljava/lang/String;D)V".to_string(),
-    )
-    .into())
+    flags::set_double_value(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -94,15 +74,10 @@ pub fn set_double_value<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn set_long_value<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg1 = parameters.pop_long()?;
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.setLongValue(Ljava/lang/String;J)V".to_string(),
-    )
-    .into())
+    flags::set_long_value(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -110,115 +85,69 @@ pub fn set_long_value<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn set_string_value<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg1 = parameters.pop_reference()?;
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.Flag.setStringValue(Ljava/lang/String;Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    flags::set_string_value(&thread, parameters)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
+    use ristretto_types::{JavaObject, VM};
 
     #[tokio::test]
-    async fn test_get_all_flag_names() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_all_flag_names(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.Flag.getAllFlagNames()[Ljava/lang/String;",
-            result.unwrap_err().to_string()
+    async fn test_java8_flags() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        assert!(initialize(thread.clone(), Parameters::default())?.is_none());
+        let count = get_internal_flag_count(thread.clone(), Parameters::default())?
+            .expect("count")
+            .as_i32()?;
+        assert!(count > 0);
+        let _names = get_all_flag_names(thread.clone(), Parameters::default())
+            .await?
+            .expect("names");
+        let flag_arr_cls = thread.class("[Lsun/management/Flag;").await?;
+        let flag_arr = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((
+                flag_arr_cls,
+                vec![Value::Object(None); usize::try_from(count)?],
+            ))?,
         );
-    }
+        let found = get_flags(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), flag_arr, Value::Int(count)]),
+        )
+        .await?
+        .expect("found")
+        .as_i32()?;
+        assert_eq!(count, found);
 
-    #[tokio::test]
-    async fn test_get_flags() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_flags(
-            thread,
-            Parameters::new(vec![
-                Value::Object(None),
-                Value::Object(None),
-                Value::Int(0),
-            ]),
+        let opt_name = "PrintGC".to_object(&thread).await?;
+        assert!(
+            set_boolean_value(
+                thread.clone(),
+                Parameters::new(vec![opt_name, Value::from(true)]),
+            )?
+            .is_none()
         );
-        assert_eq!(
-            "sun.management.Flag.getFlags([Ljava/lang/String;[Lsun/management/Flag;I)I",
-            result.unwrap_err().to_string()
+        assert!(vm.garbage_collector().verbose());
+        let path_name = "HeapDumpPath".to_object(&thread).await?;
+        let path_val = "out.hprof".to_object(&thread).await?;
+        assert!(
+            set_string_value(thread.clone(), Parameters::new(vec![path_name, path_val]))?.is_none()
         );
-    }
-
-    #[tokio::test]
-    async fn test_get_internal_flag_count() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_internal_flag_count(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.Flag.getInternalFlagCount()I",
-            result.unwrap_err().to_string()
+        let bad = "NoSuchFlag".to_object(&thread).await?;
+        assert!(
+            set_long_value(
+                thread.clone(),
+                Parameters::new(vec![bad.clone(), Value::Long(0)])
+            )
+            .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn test_initialize() -> Result<()> {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = initialize(thread, Parameters::default())?;
-        assert_eq!(result, None);
+        assert!(set_double_value(thread, Parameters::new(vec![bad, Value::Double(0.0)])).is_err());
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_set_boolean_value() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = set_boolean_value(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::from(false)]),
-        );
-        assert_eq!(
-            "sun.management.Flag.setBooleanValue(Ljava/lang/String;Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_double_value() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = set_double_value(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Double(0.0)]),
-        );
-        assert_eq!(
-            "sun.management.Flag.setDoubleValue(Ljava/lang/String;D)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_long_value() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = set_long_value(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun.management.Flag.setLongValue(Ljava/lang/String;J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_string_value() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = set_string_value(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Object(None)]),
-        );
-        assert_eq!(
-            "sun.management.Flag.setStringValue(Ljava/lang/String;Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
-        );
     }
 }

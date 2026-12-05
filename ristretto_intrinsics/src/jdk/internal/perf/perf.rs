@@ -1,32 +1,11 @@
+use crate::management::perf;
 use ristretto_classfile::VersionSpecification::{Between, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
-use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Helper function to create a `java.nio.ByteBuffer` wrapping a byte array by invoking
-/// `ByteBuffer.wrap(byte[])`.
-async fn create_byte_buffer<T: Thread + 'static>(
-    thread: &Arc<T>,
-    bytes: Vec<i8>,
-) -> Result<Option<Value>> {
-    let vm = thread.vm()?;
-    let collector = vm.garbage_collector();
-    let byte_array = Value::try_new_object_async(collector, Reference::from(bytes)).await?;
-    let result = thread
-        .try_invoke(
-            "java.nio.ByteBuffer",
-            "wrap([B)Ljava/nio/ByteBuffer;",
-            &[byte_array],
-        )
-        .await?;
-    Ok(Some(result))
-}
 
 #[intrinsic_method(
     "jdk/internal/perf/Perf.attach(Ljava/lang/String;II)Ljava/nio/ByteBuffer;",
@@ -34,13 +13,9 @@ async fn create_byte_buffer<T: Thread + 'static>(
 )]
 pub async fn attach<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _mode = parameters.pop_int()?;
-    let _lvmid = parameters.pop_int()?;
-    let _user = parameters.pop()?;
-    let _this = parameters.pop()?;
-    create_byte_buffer(&thread, Vec::new()).await
+    perf::attach(&thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -49,11 +24,9 @@ pub async fn attach<T: Thread + 'static>(
 )]
 pub async fn attach_0<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _lvmid = parameters.pop_int()?;
-    let _this = parameters.pop()?;
-    create_byte_buffer(&thread, Vec::new()).await
+    perf::attach_0(&thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -62,27 +35,9 @@ pub async fn attach_0<T: Thread + 'static>(
 )]
 pub async fn create_byte_array<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _max_length = parameters.pop_int()?;
-    let value = parameters.pop_reference()?;
-    let _units = parameters.pop_int()?;
-    let _variability = parameters.pop_int()?;
-    let _name = parameters.pop()?;
-    let _this = parameters.pop()?;
-
-    let bytes = match value {
-        Some(reference) => {
-            let guard = reference.as_reference()?;
-            match guard {
-                ristretto_classloader::FlatReference::ByteArray(array) => array.to_vec(),
-                _ => Vec::new(),
-            }
-        }
-        None => Vec::new(),
-    };
-
-    create_byte_buffer(&thread, bytes).await
+    perf::create_byte_array(&thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -91,17 +46,9 @@ pub async fn create_byte_array<T: Thread + 'static>(
 )]
 pub async fn create_long<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let value = parameters.pop_long()?;
-    let _units = parameters.pop_int()?;
-    let _variability = parameters.pop_int()?;
-    let _name = parameters.pop()?;
-    let _this = parameters.pop()?;
-
-    #[expect(clippy::cast_possible_wrap)]
-    let bytes: Vec<i8> = value.to_be_bytes().iter().map(|&b| b as i8).collect();
-    create_byte_buffer(&thread, bytes).await
+    perf::create_long(&thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -123,12 +70,7 @@ pub fn high_res_counter<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let now = SystemTime::now();
-    let duration = now
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| InternalError(error.to_string()))?;
-    let time = i64::try_from(duration.as_nanos())?;
-    Ok(Some(Value::Long(time)))
+    Ok(Some(perf::high_res_counter()))
 }
 
 #[intrinsic_method(
@@ -139,7 +81,7 @@ pub fn high_res_frequency<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(1_000_000_000)))
+    Ok(Some(perf::high_res_frequency()))
 }
 
 #[intrinsic_method(
@@ -156,7 +98,8 @@ pub fn register_natives<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_types::VM;
+    use ristretto_classloader::Reference;
+    use ristretto_types::{JavaObject, VM};
 
     #[tokio::test]
     async fn test_attach() -> Result<()> {
@@ -166,84 +109,102 @@ mod tests {
         parameters.push(Value::Object(None)); // user
         parameters.push_int(0); // lvmid
         parameters.push_int(0); // mode
-        let result = attach(thread, parameters).await?;
-        assert!(result.is_some());
+        let result = attach(thread, parameters).await?.expect("ByteBuffer");
+        let cap = result.as_object_ref()?.value("capacity")?.as_i32()?;
+        assert!(
+            cap >= 32,
+            "hsperfdata snapshot must have prologue + entries"
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_attach_0() -> Result<()> {
+    async fn test_attach_0_and_hsperfdata_magic() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let mut parameters = Parameters::default();
         parameters.push(Value::Object(None)); // this
         parameters.push_int(0); // lvmid
-        let result = attach_0(thread, parameters).await?;
-        assert!(result.is_some());
+        let buf = attach_0(thread, parameters).await?.expect("ByteBuffer");
+        let backing = buf.as_object_ref()?.value("hb")?;
+        let bytes = backing.as_byte_vec_ref()?;
+        assert!(bytes.len() >= 32);
+        // Magic 0xcafec0c0 big-endian, major version 2, minor version 0
+        let header: Vec<u8> = bytes.iter().take(7).map(|b| b.cast_unsigned()).collect();
+        assert_eq!(
+            header.as_slice(),
+            &[
+                0xca,
+                0xfe,
+                0xc0,
+                0xc0,
+                header.get(4).copied().unwrap_or(0),
+                2,
+                0
+            ]
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_create_byte_array() -> Result<()> {
+    async fn test_create_byte_array_respects_max_length() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let vm = thread.vm()?;
         let collector = vm.garbage_collector();
+        let name = "test.bytes".to_object(&thread).await?;
         let bytes: Vec<i8> = vec![1, 2, 3];
         let byte_array = Value::new_object(collector, Reference::from(bytes));
         let mut parameters = Parameters::default();
         parameters.push(Value::Object(None)); // this
-        parameters.push(Value::Object(None)); // name
-        parameters.push_int(0); // variability
-        parameters.push_int(0); // units
-        parameters.push(byte_array); // value
+        parameters.push(name);
+        parameters.push_int(1); // Constant
+        parameters.push_int(5); // String
+        parameters.push(byte_array);
         parameters.push_int(10); // maxLength
-        let result = create_byte_array(thread, parameters).await?;
-        assert!(result.is_some());
+        let buf = create_byte_array(thread, parameters).await?.expect("buf");
+        assert_eq!(10, buf.as_object_ref()?.value("capacity")?.as_i32()?);
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_create_long() -> Result<()> {
+    async fn test_create_long_native_endian() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
+        let name = "test.long".to_object(&thread).await?;
         let mut parameters = Parameters::default();
         parameters.push(Value::Object(None)); // this
-        parameters.push(Value::Object(None)); // name
-        parameters.push_int(0); // variability
-        parameters.push_int(0); // units
-        parameters.push_long(42); // value
-        let result = create_long(thread, parameters).await?;
-        assert!(result.is_some());
+        parameters.push(name);
+        parameters.push_int(2); // Monotonic
+        parameters.push_int(4); // Events
+        parameters.push_long(0x0102_0304_0506_0708);
+        let buf = create_long(thread, parameters).await?.expect("buf");
+        let backing = buf.as_object_ref()?.value("hb")?;
+        let raw: Vec<u8> = backing
+            .as_byte_vec_ref()?
+            .iter()
+            .map(|b| b.cast_unsigned())
+            .collect();
+        assert_eq!(raw, 0x0102_0304_0506_0708i64.to_ne_bytes());
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_detach() -> Result<()> {
+    async fn test_detach_and_counters() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = detach(thread, Parameters::default())?;
-        assert_eq!(result, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_high_res_counter() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = high_res_counter(thread, Parameters::default())?;
-        assert!(matches!(result, Some(Value::Long(v)) if v > 0));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_high_res_frequency() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = high_res_frequency(thread, Parameters::default())?;
-        assert_eq!(result, Some(Value::Long(1_000_000_000)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_register_natives() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = register_natives(thread, Parameters::default())?;
-        assert_eq!(result, None);
+        assert_eq!(detach(thread.clone(), Parameters::default())?, None);
+        assert_eq!(
+            register_natives(thread.clone(), Parameters::default())?,
+            None
+        );
+        assert_eq!(
+            high_res_frequency(thread.clone(), Parameters::default())?,
+            Some(Value::Long(1_000_000_000))
+        );
+        let c1 = high_res_counter(thread.clone(), Parameters::default())?
+            .expect("long")
+            .as_i64()?;
+        let c2 = high_res_counter(thread, Parameters::default())?
+            .expect("long")
+            .as_i64()?;
+        assert!(c2 >= c1);
         Ok(())
     }
 }

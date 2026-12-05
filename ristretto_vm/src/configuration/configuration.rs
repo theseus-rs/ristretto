@@ -56,6 +56,9 @@ pub struct Configuration {
     pub(super) stdin: Arc<Mutex<dyn Read + Send + Sync>>,
     pub(super) stdout: Arc<Mutex<dyn Write + Send + Sync>>,
     pub(super) stderr: Arc<Mutex<dyn Write + Send + Sync>>,
+    pub(super) stdin_redirected: bool,
+    pub(super) stdout_redirected: bool,
+    pub(super) stderr_redirected: bool,
 }
 
 impl Configuration {
@@ -319,6 +322,24 @@ impl Configuration {
     #[must_use]
     pub fn patch_modules(&self) -> &[ModulePatch] {
         &self.patch_modules
+    }
+
+    /// Returns `true` if standard input was redirected from the default host stream.
+    #[must_use]
+    pub fn is_stdin_redirected(&self) -> bool {
+        self.stdin_redirected
+    }
+
+    /// Returns `true` if standard output was redirected from the default host stream.
+    #[must_use]
+    pub fn is_stdout_redirected(&self) -> bool {
+        self.stdout_redirected
+    }
+
+    /// Returns `true` if standard error was redirected from the default host stream.
+    #[must_use]
+    pub fn is_stderr_redirected(&self) -> bool {
+        self.stderr_redirected
     }
 }
 

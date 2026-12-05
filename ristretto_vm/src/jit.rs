@@ -34,20 +34,6 @@ use dashmap::DashMap;
     ))
 ))]
 use ristretto_classloader::{Class, Method};
-#[cfg(any(
-    feature = "execution-profile",
-    all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
-    )
-))]
 use std::sync::Arc;
 #[cfg(all(
     not(target_family = "wasm"),
@@ -139,6 +125,19 @@ pub struct Compiler {
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
     interpreted: bool,
+    /// Shared VM metrics for recording JIT compilation counts and durations.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    metrics: Arc<ristretto_types::VmMetrics>,
     #[cfg(feature = "execution-profile")]
     pub(crate) execution_recorder: Arc<crate::execution_profile::Recorder>,
 }
@@ -170,6 +169,20 @@ impl Compiler {
     /// Returns `None` on targets without native Cranelift JIT support.
     #[must_use]
     pub fn new(batch_compilation: bool, interpreted: bool) -> Option<Self> {
+        Self::with_metrics(
+            batch_compilation,
+            interpreted,
+            Arc::new(ristretto_types::VmMetrics::new()),
+        )
+    }
+
+    /// Creates a new JIT compiler for the VM reporting telemetry into `metrics`.
+    #[must_use]
+    pub fn with_metrics(
+        batch_compilation: bool,
+        interpreted: bool,
+        metrics: Arc<ristretto_types::VmMetrics>,
+    ) -> Option<Self> {
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",
@@ -196,6 +209,7 @@ impl Compiler {
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
+                metrics,
                 #[cfg(feature = "execution-profile")]
                 execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
             })
@@ -212,7 +226,7 @@ impl Compiler {
             ))
         )))]
         {
-            let _ = (batch_compilation, interpreted);
+            let _ = (batch_compilation, interpreted, metrics);
             None
         }
     }
@@ -410,6 +424,7 @@ impl Compiler {
         let heap = crate::fast_jit::flat_heap_abi();
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
+        let compile_started = ristretto_types::metrics::monotonic_now();
         #[cfg(feature = "execution-profile")]
         self.execution_recorder.starting(class, method);
         #[cfg(feature = "execution-profile")]
@@ -424,6 +439,11 @@ impl Compiler {
             &inliner,
         ) {
             Ok(function) => {
+                let elapsed_ns = compile_started.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                });
+                self.metrics
+                    .record_compile(elapsed_ns, method.code().len() as u64, true);
                 // Keep `CompiledClassOwner` (class + exact ClassFile) and `method` alive for as long
                 // as the compiled code exists so `FastShadowFrame` raw pointers remain valid.
                 function
@@ -440,6 +460,10 @@ impl Compiler {
                 Some(Arc::new(function))
             }
             Err(error) => {
+                let elapsed_ns = compile_started.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                });
+                self.metrics.record_compile(elapsed_ns, 0, false);
                 #[cfg(feature = "execution-profile")]
                 self.execution_recorder.finished(
                     class,

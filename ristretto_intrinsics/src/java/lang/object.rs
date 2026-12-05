@@ -188,6 +188,24 @@ pub async fn wait<T: Thread + 'static>(
     wait_0(thread, parameters).await
 }
 
+struct WaitGuard<'a> {
+    carrier: Value,
+    metrics: &'a ristretto_types::ThreadMetrics,
+    track_time: bool,
+    started_at: Option<std::time::Instant>,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = set_thread_status(&self.carrier, ThreadState::RUNNABLE);
+        self.metrics.clear_waiting_monitor();
+        let elapsed_ns = self.started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        self.metrics.record_waited(elapsed_ns, self.track_time);
+    }
+}
+
 #[intrinsic_method("java/lang/Object.wait0(J)V", GreaterThan(JAVA_17))]
 pub async fn wait_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -210,6 +228,10 @@ pub async fn wait_0<T: Thread + 'static>(
     let monitor_id = { get_monitor_id(&reference) };
     if let Some(id) = monitor_id {
         let monitor = vm.monitor_registry().monitor(id);
+        let track_time = vm
+            .metrics()
+            .thread_contention_monitoring_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
         drop(vm);
         // On JDK 25+ (JEP 491), an unpinned virtual thread unmounts instead of pinning the carrier.
         let _ = thread.try_unmount_for_wait(monitor.clone(), millis).await?;
@@ -219,20 +241,38 @@ pub async fn wait_0<T: Thread + 'static>(
         let logical_id = thread.logical_thread_id();
         let carrier_object = thread.carrier_object().await;
         let current_object = thread.java_object().await;
+        thread.metrics().set_waiting_monitor(
+            id,
+            Value::Object(Some(reference.rooted_clone())),
+            false,
+        );
+        let state = if millis == 0 {
+            ThreadState::WAITING
+        } else {
+            ThreadState::TIMED_WAITING
+        };
+        let _ = set_thread_status(&carrier_object, state);
+        let wait_guard = WaitGuard {
+            carrier: carrier_object,
+            metrics: thread.metrics(),
+            track_time,
+            started_at: if track_time {
+                ristretto_types::metrics::monotonic_now()
+            } else {
+                None
+            },
+        };
         let interrupted = if millis == 0 {
-            let _ = set_thread_status(&carrier_object, ThreadState::WAITING);
-            let result = monitor.wait_interruptibly(logical_id, is_interrupted).await;
-            let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
-            result?
+            monitor
+                .wait_interruptibly(logical_id, is_interrupted)
+                .await?
         } else {
             let duration = Duration::from_millis(u64::try_from(millis)?);
-            let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
-            let result = monitor
+            monitor
                 .wait_timeout_interruptibly(logical_id, duration, is_interrupted)
-                .await;
-            let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
-            result?
+                .await?
         };
+        drop(wait_guard);
 
         if interrupted {
             // Clear the interrupt flag (consumed by InterruptedException)

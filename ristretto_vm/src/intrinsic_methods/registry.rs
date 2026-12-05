@@ -297,6 +297,26 @@ mod tests {
         if version_major >= JAVA_21.java() {
             required_methods.push("java/lang/ref/Reference.get0()Ljava/lang/Object;".to_string());
         }
+        // JDK-8361613 replaced Console.istty()Z with ttyStatus()I in newer 17/21 update releases,
+        // while earlier 17/21 builds still call istty()Z.
+        if version_major == JAVA_17.java() || version_major == JAVA_21.java() {
+            required_methods.push("java/io/Console.istty()Z".to_string());
+        }
+        // JDK-8313507 renamed getTcpkeepAliveProbes0/setTcpkeepAliveProbes0 to
+        // getTcpKeepAliveProbes0/setTcpKeepAliveProbes0 in newer JDK 17 update releases.
+        if version_major == JAVA_17.java() {
+            if os == "macos" {
+                required_methods
+                    .push("jdk/net/MacOSXSocketOptions.getTcpkeepAliveProbes0(I)I".to_string());
+                required_methods
+                    .push("jdk/net/MacOSXSocketOptions.setTcpkeepAliveProbes0(II)V".to_string());
+            } else if os == "linux" {
+                required_methods
+                    .push("jdk/net/LinuxSocketOptions.getTcpkeepAliveProbes0(I)I".to_string());
+                required_methods
+                    .push("jdk/net/LinuxSocketOptions.setTcpkeepAliveProbes0(II)V".to_string());
+            }
+        }
         // Ristretto-specific intrinsic needed to mask ACC_SUPER from class modifiers; the
         // JDK exposes this as a non-native method in Java 25+, but we still require the
         // intrinsic dispatch.

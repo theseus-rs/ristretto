@@ -82,3 +82,10 @@ spec = ["zip"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Inflater.getAdler() tracks Adler-32 checksums across standard zlib streams, preset dictionaries, wrong-dictionary rejection, and reset(), and ZipFile reads entries accurately."
+
+[[case]]
+id = "API.IONIO.CONSOLE_REDIRECTED"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "System.console() returns null when standard input/output streams are redirected away from a terminal."

@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::frame::Frame;
+use crate::metrics::ThreadMetrics;
 use crate::monitor::Monitor;
 use ristretto_classfile::JavaStr;
 use ristretto_classloader::{Class, Method, Value};
@@ -388,6 +389,22 @@ pub trait Thread: Send + Sync {
     fn detach_gc_scope(&self, f: &mut dyn FnMut()) {
         f();
     }
+
+    /// Get per-thread contention, lock wait, and CPU telemetry metrics.
+    fn metrics(&self) -> &ThreadMetrics;
+
+    /// Get cumulative heap bytes allocated by this thread.
+    fn allocated_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Snapshot monitors currently held by this thread as `(monitor_id, object_value, stack_depth)`.
+    ///
+    /// `stack_depth` is 0-indexed from the top of the Java call stack (matching
+    /// `java.lang.management.MonitorInfo.getLockedStackDepth()`), or `-1` if unknown.
+    fn held_monitors(&self) -> Vec<(i64, Value, i32)> {
+        Vec::new()
+    }
 }
 
 /// Blanket implementation of Thread for `Arc<T>` where `T: Thread`.
@@ -639,6 +656,18 @@ impl<T: Thread> Thread for Arc<T> {
 
     fn detach_gc_scope(&self, f: &mut dyn FnMut()) {
         (**self).detach_gc_scope(f);
+    }
+
+    fn metrics(&self) -> &ThreadMetrics {
+        (**self).metrics()
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        (**self).allocated_bytes()
+    }
+
+    fn held_monitors(&self) -> Vec<(i64, Value, i32)> {
+        (**self).held_monitors()
     }
 }
 

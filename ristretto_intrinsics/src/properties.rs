@@ -243,6 +243,9 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     );
     properties.insert("java.vm.vendor", "ristretto".into());
     properties.insert("java.vm.version", vm_version.into());
+    if vm.is_jit_enabled() {
+        properties.insert("sun.management.compiler", "Ristretto JIT Compiler".into());
+    }
 
     #[cfg(not(target_os = "windows"))]
     properties.insert("line.separator", "\n".into());

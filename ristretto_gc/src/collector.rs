@@ -316,6 +316,10 @@ struct CycleState {
     total_generation: u64,
     /// Reclaimed bytes in current cycle (for adaptive pacing telemetry).
     cycle_freed_bytes: usize,
+    /// Heap live bytes snapshotted at cycle start.
+    used_before: usize,
+    /// Heap committed bytes snapshotted at cycle start.
+    committed_before: usize,
 }
 
 // SAFETY: block pointers inside `CycleState` belong to `Arena` and are owned under `cycle_mutex`.
@@ -350,6 +354,8 @@ impl Default for CycleState {
             full_generation: 0,
             total_generation: 0,
             cycle_freed_bytes: 0,
+            used_before: 0,
+            committed_before: 0,
         }
     }
 }
@@ -502,6 +508,10 @@ pub struct GarbageCollector {
     cumulative_allocated: AtomicU64,
     /// Current count of live managed objects.
     live_objects: AtomicUsize,
+    /// High-water mark of live managed bytes (resettable via `reset_peak_heap_bytes`).
+    peak_heap_bytes: AtomicUsize,
+    /// Verbose GC logging toggle (`MemoryMXBean.setVerbose`).
+    verbose: AtomicBool,
     /// Serializes phase transitions and step execution (never acquired on mutator fast paths).
     step_lock: Mutex<()>,
     /// Incremental cycle state machine.
@@ -606,6 +616,8 @@ impl GarbageCollector {
             allocation_debt: AtomicUsize::new(0),
             cumulative_allocated: AtomicU64::new(0),
             live_objects: AtomicUsize::new(0),
+            peak_heap_bytes: AtomicUsize::new(0),
+            verbose: AtomicBool::new(false),
             step_lock: Mutex::new(()),
             cycle: Mutex::new(CycleState::default()),
             cycle_cv: Condvar::new(),
@@ -1678,7 +1690,11 @@ impl GarbageCollector {
     }
 
     pub(crate) fn record_tlab_managed_bytes(&self, bytes: usize) {
-        self.managed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let new_live = self
+            .managed_bytes
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        self.peak_heap_bytes.fetch_max(new_live, Ordering::Relaxed);
         self.account_tlab_bytes(bytes);
     }
 
@@ -1695,7 +1711,11 @@ impl GarbageCollector {
     pub(crate) fn try_reserve_managed_bytes_once(&self, size: usize) -> Result<()> {
         let limit = self.config.max_heap_bytes;
         if limit == usize::MAX {
-            self.managed_bytes.fetch_add(size, Ordering::Relaxed);
+            let new_live = self
+                .managed_bytes
+                .fetch_add(size, Ordering::Relaxed)
+                .saturating_add(size);
+            self.peak_heap_bytes.fetch_max(new_live, Ordering::Relaxed);
             self.account_tlab_bytes(size);
             return Ok(());
         }
@@ -1714,6 +1734,7 @@ impl GarbageCollector {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    self.peak_heap_bytes.fetch_max(next, Ordering::Relaxed);
                     self.account_tlab_bytes(size);
                     return Ok(());
                 }
@@ -2259,6 +2280,8 @@ impl GarbageCollector {
         cycle.kind = kind;
         cycle.cycle_id = cycle.cycle_id.wrapping_add(1).max(1);
         cycle.started_at = crate::diagnostics::now();
+        cycle.used_before = self.managed_bytes.load(Ordering::Relaxed);
+        cycle.committed_before = self.committed_heap_bytes();
         cycle.sweep_blocks.clear();
         cycle.sweep_cursor = 0;
         cycle.empty_blocks.clear();
@@ -3443,10 +3466,15 @@ impl GarbageCollector {
                     }
                 }
             }
-            let elapsed = cycle.started_at.map(|s| s.elapsed());
+            let started_at = cycle.started_at;
+            let used_before = cycle.used_before;
+            let committed_before = cycle.committed_before;
+            let elapsed = started_at.map(|s| s.elapsed());
             self.cycle_cv.notify_all();
-            elapsed
+            (started_at, used_before, committed_before, elapsed)
         };
+        let (cycle_started_at, used_before, committed_before, duration) = duration;
+        let ended_at = crate::diagnostics::now();
 
         #[cfg(all(
             feature = "pause-recorder",
@@ -3456,6 +3484,8 @@ impl GarbageCollector {
         if let Some(recorder) = &self.pause_recorder {
             recorder.collection_completed();
         }
+        let used_after = self.managed_bytes.load(Ordering::Relaxed);
+        let committed_after = self.committed_heap_bytes();
         let mut stats = lock(&self.stats);
         stats.collections_completed = stats.collections_completed.saturating_add(1);
         match kind {
@@ -3464,6 +3494,9 @@ impl GarbageCollector {
             }
             CollectionKind::Full => {
                 stats.full_collections = stats.full_collections.saturating_add(1);
+                if ended_at.is_some() {
+                    stats.last_full_collection_end = ended_at;
+                }
             }
         }
         stats.objects_swept = stats.objects_swept.saturating_add(los_swept_objs);
@@ -3471,8 +3504,20 @@ impl GarbageCollector {
         stats.managed_bytes_freed = stats.managed_bytes_freed.saturating_add(los_swept_bytes);
         stats.objects_promoted = stats.objects_promoted.saturating_add(los_promoted);
         stats.live_objects = self.live_objects.load(Ordering::Relaxed);
-        stats.bytes_managed = self.managed_bytes.load(Ordering::Relaxed);
-        stats.bytes_live = stats.bytes_managed;
+        stats.bytes_managed = used_after;
+        stats.bytes_live = used_after;
+        let gc_id = stats.collections_completed as u64;
+        stats.last_gc_info = Some(crate::config::GcRecord {
+            id: gc_id,
+            is_full: kind == CollectionKind::Full,
+            started_at: cycle_started_at,
+            ended_at,
+            used_before,
+            committed_before,
+            used_after,
+            committed_after,
+            max_bytes: self.config.max_heap_bytes,
+        });
         if let Some(d) = duration {
             stats.last_collection_duration = Some(d);
             stats.total_collection_time = stats.total_collection_time.saturating_add(d);
@@ -4296,7 +4341,89 @@ impl GarbageCollector {
         snap.bytes_live = snap.bytes_managed;
         snap.allocation_debt = self.allocation_debt.load(Ordering::Relaxed);
         snap.bytes_allocated = snap.allocation_debt;
+        snap.max_heap_bytes = self.config.max_heap_bytes;
+        snap.committed_heap_bytes = self.committed_heap_bytes();
+        snap.peak_heap_bytes = self
+            .peak_heap_bytes
+            .load(Ordering::Relaxed)
+            .max(snap.bytes_live);
+        snap.total_allocated_bytes = self.cumulative_allocated.load(Ordering::Relaxed);
+        let (sp_count, sp_sync, sp_total) = self.handshake.safepoint_stats();
+        snap.safepoint_count = sp_count;
+        snap.safepoint_sync_time_ns = sp_sync;
+        snap.total_safepoint_time_ns = sp_total;
         Ok(snap)
+    }
+
+    /// Returns the configured maximum heap size in bytes (`usize::MAX` if unbounded).
+    #[must_use]
+    pub fn max_heap_bytes(&self) -> usize {
+        self.config.max_heap_bytes
+    }
+
+    /// Returns the currently committed arena bytes (clamped to at least live bytes, and at most
+    /// `max_heap_bytes` when finite).
+    #[must_use]
+    pub fn committed_heap_bytes(&self) -> usize {
+        let live = self.managed_bytes.load(Ordering::Relaxed);
+        let committed = self
+            .arena
+            .committed_blocks()
+            .saturating_mul(BLOCK_SIZE)
+            .max(live);
+        let limit = self.config.max_heap_bytes;
+        if limit == usize::MAX {
+            committed
+        } else {
+            committed.min(limit).max(live)
+        }
+    }
+
+    /// Returns the high-water mark of live managed heap bytes since VM start or last reset.
+    #[must_use]
+    pub fn peak_heap_bytes(&self) -> usize {
+        self.peak_heap_bytes
+            .load(Ordering::Relaxed)
+            .max(self.managed_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Resets the recorded peak heap usage to the current live heap size.
+    pub fn reset_peak_heap_bytes(&self) {
+        let current = self.managed_bytes.load(Ordering::Relaxed);
+        self.peak_heap_bytes.store(current, Ordering::Relaxed);
+    }
+
+    /// Returns cumulative bytes allocated across all threads over the collector lifetime.
+    #[must_use]
+    pub fn total_allocated_bytes(&self) -> u64 {
+        self.cumulative_allocated.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recently completed GC cycle record, if any.
+    #[must_use]
+    pub fn last_gc_record(&self) -> Option<crate::config::GcRecord> {
+        lock(&self.stats).last_gc_info
+    }
+
+    /// Returns milliseconds elapsed since the most recent full GC finished (or since `vm_start`
+    /// if no full GC has completed yet). Returns `0` on clock-free hosts.
+    #[must_use]
+    pub fn millis_since_last_full_collection(&self, vm_start: Option<Instant>) -> u64 {
+        let reference = lock(&self.stats).last_full_collection_end.or(vm_start);
+        reference.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
+    /// Returns whether verbose GC output is enabled.
+    #[must_use]
+    pub fn verbose(&self) -> bool {
+        self.verbose.load(Ordering::Relaxed)
+    }
+
+    /// Sets whether verbose GC output is enabled.
+    pub fn set_verbose(&self, enabled: bool) {
+        self.verbose.store(enabled, Ordering::Relaxed);
     }
 
     /// Returns root registry occupancy statistics.

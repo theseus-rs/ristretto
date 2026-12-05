@@ -1,8 +1,8 @@
+use crate::management::fs;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -13,13 +13,9 @@ use std::sync::Arc;
 )]
 pub fn is_access_user_only_0<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _str = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.agent.FileSystemImpl.isAccessUserOnly0(Ljava/lang/String;)Z".to_string(),
-    )
-    .into())
+    fs::is_access_user_only_0(parameters)
 }
 
 #[cfg(target_os = "windows")]
@@ -31,10 +27,7 @@ pub fn init0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("jdk/internal/agent/FileSystemImpl.init0()V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[cfg(target_os = "windows")]
@@ -44,13 +37,9 @@ pub fn init0<T: Thread + 'static>(
 )]
 pub fn is_security_supported0<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _str = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk/internal/agent/FileSystemImpl.isSecuritySupported0(Ljava/lang/String;)Z".to_string(),
-    )
-    .into())
+    fs::is_security_supported_0(parameters)
 }
 
 #[cfg(target_os = "windows")]
@@ -62,61 +51,59 @@ pub use is_security_supported0 as is_security_supported0_windows_ge_v11;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ristretto_types::JavaObject;
 
     #[tokio::test]
-    async fn test_is_access_user_only_0() {
+    async fn test_is_access_user_only_0_null_throws() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = is_access_user_only_0(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "jdk.internal.agent.FileSystemImpl.isAccessUserOnly0(Ljava/lang/String;)Z",
-            result.unwrap_err().to_string()
-        );
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_is_access_user_only_0_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_vm, thread) = crate::test::thread().await?;
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let path_str = file.path().to_string_lossy().into_owned();
+
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        let path_val = path_str.as_str().to_object(&thread).await?;
+        let user_only = is_access_user_only_0(thread.clone(), Parameters::new(vec![path_val]))?
+            .expect("bool")
+            .as_bool()?;
+        assert!(user_only);
+
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let path_val = path_str.as_str().to_object(&thread).await?;
+        let user_only = is_access_user_only_0(thread, Parameters::new(vec![path_val]))?
+            .expect("bool")
+            .as_bool()?;
+        assert!(!user_only);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_init0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init0(thread, Parameters::default());
-        assert_eq!(
-            "jdk/internal/agent/FileSystemImpl.init0()V",
-            result.unwrap_err().to_string()
+    async fn test_windows_init0_and_security_supported() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert!(init0(thread.clone(), Parameters::default())?.is_none());
+        assert!(init0_windows_ge_v11(thread.clone(), Parameters::default())?.is_none());
+        assert!(
+            is_security_supported0(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .is_err()
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_is_security_supported0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_security_supported0(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "jdk/internal/agent/FileSystemImpl.isSecuritySupported0(Ljava/lang/String;)Z",
-            result.unwrap_err().to_string()
+        assert!(
+            is_security_supported0_windows_ge_v11(
+                thread,
+                Parameters::new(vec![Value::Object(None)]),
+            )
+            .is_err()
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_init0_windows_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init0_windows_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "jdk/internal/agent/FileSystemImpl.init0()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_is_security_supported0_windows_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_security_supported0_windows_ge_v11(
-            thread,
-            Parameters::new(vec![Value::Object(None)]),
-        );
-        assert_eq!(
-            "jdk/internal/agent/FileSystemImpl.isSecuritySupported0(Ljava/lang/String;)Z",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

@@ -26,6 +26,7 @@ mod intrinsic;
 mod java_error;
 mod java_object;
 pub mod method_resolution;
+pub mod metrics;
 pub mod module_access;
 pub mod monitor;
 pub mod native_memory;
@@ -52,6 +53,7 @@ pub use intrinsic::{
 };
 pub use java_error::JavaError;
 pub use java_object::JavaObject;
+pub use metrics::{ThreadMetrics, VmMetrics, WaitingLockInfo};
 pub use module_access::{
     ALL_UNNAMED, AccessCheckResult, DefinedModule, ModuleAccess, package_from_class_name,
 };

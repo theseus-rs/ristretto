@@ -84,6 +84,8 @@ pub struct MutatorSlot {
     pub pending_alloc_bytes: AtomicUsize,
     /// Pending un-flushed TLAB object count for statistics.
     pub pending_alloc_objects: AtomicUsize,
+    /// Cumulative bytes allocated by this mutator (flushed TLAB + LOS allocations).
+    pub total_allocated_bytes: AtomicU64,
 }
 
 // SAFETY: raw pointers in `MutatorSlot` belong to the collector heap and are synchronized
@@ -131,6 +133,7 @@ impl MutatorSlot {
             active_tlab_block: AtomicPtr::new(std::ptr::null_mut()),
             pending_alloc_bytes: AtomicUsize::new(0),
             pending_alloc_objects: AtomicUsize::new(0),
+            total_allocated_bytes: AtomicU64::new(0),
         }
     }
 
@@ -345,6 +348,12 @@ pub struct HandshakeCoordinator {
     mutators: Mutex<Vec<Arc<MutatorSlot>>>,
     /// Records individual handshake round durations for latency telemetry.
     pub(crate) handshake_timing: Timing,
+    /// Total completed safepoint handshakes.
+    safepoint_count: AtomicU64,
+    /// Cumulative time spent waiting for mutators to synchronize (ns).
+    safepoint_sync_time_ns: AtomicU64,
+    /// Cumulative total safepoint handshake duration (ns).
+    total_safepoint_time_ns: AtomicU64,
 }
 
 impl Default for HandshakeCoordinator {
@@ -361,7 +370,20 @@ impl HandshakeCoordinator {
             epoch: AtomicU64::new(0),
             mutators: Mutex::new(Vec::new()),
             handshake_timing: Timing::default(),
+            safepoint_count: AtomicU64::new(0),
+            safepoint_sync_time_ns: AtomicU64::new(0),
+            total_safepoint_time_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Returns `(safepoint_count, safepoint_sync_time_ns, total_safepoint_time_ns)`.
+    #[must_use]
+    pub fn safepoint_stats(&self) -> (u64, u64, u64) {
+        (
+            self.safepoint_count.load(Ordering::Relaxed),
+            self.safepoint_sync_time_ns.load(Ordering::Relaxed),
+            self.total_safepoint_time_ns.load(Ordering::Relaxed),
+        )
     }
 
     /// Current global handshake epoch.
@@ -453,6 +475,7 @@ impl HandshakeCoordinator {
         mut root_sink: impl FnMut(*mut ObjectHeader),
     ) -> u64 {
         let _measure = self.handshake_timing.measure(diagnostics_enabled);
+        let started_at = crate::diagnostics::now();
         let target_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
         // Snapshot registered slots and prune retired ones.
@@ -549,6 +572,15 @@ impl HandshakeCoordinator {
                     break;
                 }
             }
+        }
+
+        self.safepoint_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(start) = started_at {
+            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.safepoint_sync_time_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
+            self.total_safepoint_time_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
         }
 
         target_epoch

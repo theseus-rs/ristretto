@@ -70,6 +70,9 @@ pub struct ConfigurationBuilder {
     stdin: Arc<Mutex<dyn Read + Send + Sync>>,
     stdout: Arc<Mutex<dyn Write + Send + Sync>>,
     stderr: Arc<Mutex<dyn Write + Send + Sync>>,
+    stdin_redirected: bool,
+    stdout_redirected: bool,
+    stderr_redirected: bool,
 }
 
 impl ConfigurationBuilder {
@@ -120,6 +123,9 @@ impl ConfigurationBuilder {
             stdin: Arc::new(Mutex::new(stdin())),
             stdout: Arc::new(Mutex::new(stdout())),
             stderr: Arc::new(Mutex::new(stderr())),
+            stdin_redirected: false,
+            stdout_redirected: false,
+            stderr_redirected: false,
         }
     }
 
@@ -402,6 +408,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn stdin(mut self, stdin: Arc<Mutex<dyn Read + Send + Sync>>) -> Self {
         self.stdin = stdin;
+        self.stdin_redirected = true;
         self
     }
 
@@ -409,6 +416,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn stdout(mut self, stdout: Arc<Mutex<dyn Write + Send + Sync>>) -> Self {
         self.stdout = stdout;
+        self.stdout_redirected = true;
         self
     }
 
@@ -416,6 +424,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn stderr(mut self, stderr: Arc<Mutex<dyn Write + Send + Sync>>) -> Self {
         self.stderr = stderr;
+        self.stderr_redirected = true;
         self
     }
 
@@ -494,6 +503,9 @@ impl ConfigurationBuilder {
             stdin: self.stdin,
             stdout: self.stdout,
             stderr: self.stderr,
+            stdin_redirected: self.stdin_redirected,
+            stdout_redirected: self.stdout_redirected,
+            stderr_redirected: self.stderr_redirected,
         })
     }
 }

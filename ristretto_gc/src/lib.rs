@@ -48,7 +48,7 @@ mod weak;
 pub use collector::{
     CollectionKind, GarbageCollector, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
 };
-pub use config::{Configuration, ConfigurationBuilder, Statistics};
+pub use config::{Configuration, ConfigurationBuilder, GcRecord, Statistics};
 pub use diagnostics::{Diagnostics, TimingStatistics};
 pub use error::{Error, Result};
 pub use finalizer::Finalize;

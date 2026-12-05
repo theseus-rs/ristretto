@@ -1,49 +1,45 @@
+use crate::management::dcmd;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
+
+const PKG: &str = "sun/management";
 
 #[intrinsic_method(
     "sun/management/DiagnosticCommandImpl.executeDiagnosticCommand(Ljava/lang/String;)Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn execute_diagnostic_command<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+pub async fn execute_diagnostic_command<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.management.DiagnosticCommandImpl.executeDiagnosticCommand(Ljava/lang/String;)Ljava/lang/String;".to_string()).into())
+    dcmd::execute_diagnostic_command(&thread, parameters).await
 }
 
 #[intrinsic_method(
     "sun/management/DiagnosticCommandImpl.getDiagnosticCommandInfo([Ljava/lang/String;)[Lsun/management/DiagnosticCommandInfo;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_diagnostic_command_info<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+pub async fn get_diagnostic_command_info<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.management.DiagnosticCommandImpl.getDiagnosticCommandInfo([Ljava/lang/String;)[Lsun/management/DiagnosticCommandInfo;".to_string()).into())
+    dcmd::get_diagnostic_command_info(&thread, parameters, PKG).await
 }
 
 #[intrinsic_method(
     "sun/management/DiagnosticCommandImpl.getDiagnosticCommands()[Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_diagnostic_commands<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_diagnostic_commands<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.DiagnosticCommandImpl.getDiagnosticCommands()[Ljava/lang/String;"
-            .to_string(),
-    )
-    .into())
+    dcmd::get_diagnostic_commands(&thread).await
 }
 
 #[intrinsic_method(
@@ -51,58 +47,53 @@ pub fn get_diagnostic_commands<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn set_notification_enabled<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _enabled = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.DiagnosticCommandImpl.setNotificationEnabled(Z)V".to_string(),
-    )
-    .into())
+    dcmd::set_notification_enabled(&thread, parameters)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::FlatReference;
+    use ristretto_types::JavaObject;
 
     #[tokio::test]
-    async fn test_execute_diagnostic_command() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = execute_diagnostic_command(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun.management.DiagnosticCommandImpl.executeDiagnosticCommand(Ljava/lang/String;)Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
-    }
+    async fn test_java8_diagnostic_commands() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let cmds = get_diagnostic_commands(thread.clone(), Parameters::default())
+            .await?
+            .expect("commands");
+        let infos = get_diagnostic_command_info(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), cmds]),
+        )
+        .await?
+        .expect("infos");
+        let info_ref = infos.as_reference()?;
+        let FlatReference::Array(arr) = &*info_ref else {
+            panic!("expected DiagnosticCommandInfo[]");
+        };
+        assert!(!arr.is_empty());
 
-    #[tokio::test]
-    async fn test_get_diagnostic_command_info() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result =
-            get_diagnostic_command_info(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun.management.DiagnosticCommandImpl.getDiagnosticCommandInfo([Ljava/lang/String;)[Lsun/management/DiagnosticCommandInfo;",
-            result.unwrap_err().to_string()
-        );
-    }
+        let cmd = "VM.uptime".to_object(&thread).await?;
+        let out = execute_diagnostic_command(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), cmd]),
+        )
+        .await?
+        .expect("out")
+        .as_string()?;
+        assert!(out.ends_with("s\n"));
 
-    #[tokio::test]
-    async fn test_get_diagnostic_commands() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_diagnostic_commands(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.DiagnosticCommandImpl.getDiagnosticCommands()[Ljava/lang/String;",
-            result.unwrap_err().to_string()
+        assert!(
+            set_notification_enabled(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::from(false)]),
+            )?
+            .is_none()
         );
-    }
-
-    #[tokio::test]
-    async fn test_set_notification_enabled() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = set_notification_enabled(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun.management.DiagnosticCommandImpl.setNotificationEnabled(Z)V",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

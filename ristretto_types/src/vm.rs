@@ -2,6 +2,7 @@ use crate::assertions::AssertionConfiguration;
 #[cfg(not(target_family = "wasm"))]
 use crate::handles::SocketHandle;
 use crate::handles::{FileHandle, HandleManager, ThreadHandle};
+use crate::metrics::VmMetrics;
 use crate::module_access::ModuleAccess;
 use crate::monitor::MonitorRegistry;
 use crate::native_memory::NativeMemory;
@@ -112,11 +113,34 @@ pub trait VM: Send + Sync {
     /// Get the standard error stream.
     fn stderr(&self) -> Arc<Mutex<dyn Write + Send + Sync>>;
 
+    /// Returns `true` if standard input was redirected from the default host stream.
+    fn is_stdin_redirected(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if standard output was redirected from the default host stream.
+    fn is_stdout_redirected(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if standard error was redirected from the default host stream.
+    fn is_stderr_redirected(&self) -> bool {
+        false
+    }
+
     /// Get the native memory manager.
     fn native_memory(&self) -> &NativeMemory;
 
     /// Get the resource manager for type-erased per-VM resource storage.
     fn resource_manager(&self) -> &ResourceManager;
+
+    /// Get the VM-wide telemetry and management metrics.
+    fn metrics(&self) -> &VmMetrics;
+
+    /// Returns `true` if JIT compilation is enabled for this VM.
+    fn is_jit_enabled(&self) -> bool {
+        false
+    }
 
     /// Get the file handles manager.
     fn file_handles(&self) -> &HandleManager<i64, FileHandle>;
@@ -258,12 +282,32 @@ impl<V: VM> VM for Arc<V> {
         (**self).stderr()
     }
 
+    fn is_stdin_redirected(&self) -> bool {
+        (**self).is_stdin_redirected()
+    }
+
+    fn is_stdout_redirected(&self) -> bool {
+        (**self).is_stdout_redirected()
+    }
+
+    fn is_stderr_redirected(&self) -> bool {
+        (**self).is_stderr_redirected()
+    }
+
     fn native_memory(&self) -> &NativeMemory {
         (**self).native_memory()
     }
 
     fn resource_manager(&self) -> &ResourceManager {
         (**self).resource_manager()
+    }
+
+    fn metrics(&self) -> &VmMetrics {
+        (**self).metrics()
+    }
+
+    fn is_jit_enabled(&self) -> bool {
+        (**self).is_jit_enabled()
     }
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>> {
