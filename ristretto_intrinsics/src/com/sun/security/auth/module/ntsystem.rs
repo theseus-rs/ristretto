@@ -89,7 +89,9 @@ mod windows_ffi {
         None
     }
 
-    fn get_token_info_bytes(token: HANDLE, info_class: i32) -> Option<Vec<u8>> {
+    /// Queries a `GetTokenInformation` buffer in place without copying so embedded `PSID` pointers
+    /// pointing into the same allocation remain valid for the lifetime of the returned buffer.
+    fn get_token_info(token: HANDLE, info_class: i32) -> Option<(Vec<usize>, usize)> {
         let mut required: u32 = 0;
         // SAFETY: Querying buffer size with a null pointer is documented Win32 usage.
         let _ = unsafe {
@@ -119,9 +121,7 @@ mod windows_ffi {
         let out_len = usize::try_from(required)
             .ok()?
             .min(words.len() * size_of::<usize>());
-        // SAFETY: `words` is initialized memory of `words.len() * size_of::<usize>()` bytes.
-        let slice = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), out_len) };
-        Some(slice.to_vec())
+        Some((words, out_len))
     }
 
     fn sid_to_string(sid: PSID) -> Option<String> {
@@ -256,10 +256,10 @@ mod windows_ffi {
         };
         let mut identity = NtIdentity::default();
 
-        if let Some(buf) = get_token_info_bytes(token.0, TokenUser)
-            && buf.len() >= size_of::<TOKEN_USER>()
+        if let Some((buf, buf_len)) = get_token_info(token.0, TokenUser)
+            && buf_len >= size_of::<TOKEN_USER>()
         {
-            // SAFETY: `buf` contains a valid `TOKEN_USER` returned by `GetTokenInformation`.
+            // SAFETY: `buf` contains a valid `TOKEN_USER` whose `Sid` points into `buf`.
             let user = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
             identity.user_sid = sid_to_string(user.User.Sid);
             if let Some((user_name, domain)) = lookup_account_sid(user.User.Sid) {
@@ -269,20 +269,21 @@ mod windows_ffi {
             }
         }
 
-        if let Some(buf) = get_token_info_bytes(token.0, TokenPrimaryGroup)
-            && buf.len() >= size_of::<TOKEN_PRIMARY_GROUP>()
+        if let Some((buf, buf_len)) = get_token_info(token.0, TokenPrimaryGroup)
+            && buf_len >= size_of::<TOKEN_PRIMARY_GROUP>()
         {
-            // SAFETY: `buf` contains a valid `TOKEN_PRIMARY_GROUP` returned by `GetTokenInformation`.
+            // SAFETY: `buf` contains a valid `TOKEN_PRIMARY_GROUP` whose `PrimaryGroup` points into `buf`.
             let primary =
                 unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()) };
             identity.primary_group_id = sid_to_string(primary.PrimaryGroup);
         }
 
-        if let Some(buf) = get_token_info_bytes(token.0, TokenGroups)
-            && buf.len() >= size_of::<TOKEN_GROUPS>()
+        if let Some((buf, buf_len)) = get_token_info(token.0, TokenGroups)
+            && buf_len >= size_of::<TOKEN_GROUPS>()
         {
+            let base = buf.as_ptr().cast::<u8>();
             // SAFETY: `buf` starts with `TOKEN_GROUPS` followed by `GroupCount` `SID_AND_ATTRIBUTES`.
-            let groups_header = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_GROUPS>()) };
+            let groups_header = unsafe { ptr::read_unaligned(base.cast::<TOKEN_GROUPS>()) };
             let count = usize::try_from(groups_header.GroupCount).unwrap_or(0);
             if count > 0 {
                 let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
@@ -295,14 +296,13 @@ mod windows_ffi {
                     else {
                         break;
                     };
-                    if offset + elem_size > buf.len() {
+                    if offset + elem_size > buf_len {
                         break;
                     }
                     // SAFETY: Bounds were verified above; unaligned read avoids alignment UB.
                     let entry = unsafe {
                         ptr::read_unaligned(
-                            buf.as_ptr()
-                                .add(offset)
+                            base.add(offset)
                                 .cast::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>(),
                         )
                     };
