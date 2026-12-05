@@ -88,7 +88,8 @@ def command_for(runtime, options, classes, run_dir, binary, wasm, binary_before=
     if runtime.startswith("ristretto-"):
         return [str(binary), str(options.jdk), str(classes), str(options.heap_mib), str(options.workers), runtime.removeprefix("ristretto-"), *workload]
     if runtime.startswith("wasm-"):
-        return [str(options.wasmtime), "run", "-W", "max-wasm-stack=8388608", "-S", "http",
+        return [str(options.wasmtime), "run", "-W", "max-wasm-stack=8388608",
+                "-W", "component-model-async", "-S", "p3", "-S", "http",
                 "--dir", f"{options.jdk}::/jdk", "--dir", f"{classes}::/classes",
                 str(wasm), "/jdk", "/classes", str(options.heap_mib), "0", runtime.removeprefix("wasm-"), *workload]
     base_runtime = runtime.removesuffix("-int")
@@ -242,7 +243,7 @@ def main():
     parser.add_argument("--jdk", type=Path, required=True, help="JDK 24+; same libraries for all runtimes")
     parser.add_argument("--ristretto", type=Path, default=ROOT / "target/release/examples/gc_compare")
     parser.add_argument("--ristretto-before", type=Path, help="frozen prior build for native '-before' rows; both builds need provenance")
-    parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip2/release/examples/gc_compare.wasm")
+    parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip3/release/examples/gc_compare.wasm")
     parser.add_argument("--wasm-before", type=Path, help="frozen prior build for Wasm '-before' rows; both builds need provenance")
     parser.add_argument("--wasmtime", type=Path)
     parser.add_argument("--runtimes", nargs="+", choices=RUNTIMES, default=RUNTIMES[:4])

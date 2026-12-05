@@ -8,7 +8,7 @@
 
 A unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region garbage collector for the Ristretto JVM.
 
-Native hosts run concurrent background GC workers with asynchronous thread-local handshakes, 64 KiB Immix blocks, 256-byte line-hole recycling, TLAB bump-pointer allocation, and a coalescing Large Object Space (LOS). `wasm32-wasip2`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground execute the identical collector state machine cooperatively via `step()` without requiring OS threads or shared Wasm memory.
+Native hosts run concurrent background GC workers with asynchronous thread-local handshakes, 64 KiB Immix blocks, 256-byte line-hole recycling, TLAB bump-pointer allocation, and a coalescing Large Object Space (LOS). `wasm32-wasip3`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground execute the identical collector state machine cooperatively via `step()` without requiring OS threads or shared Wasm memory.
 
 - [Architecture & Invariants](https://github.com/theseus-rs/ristretto/blob/main/ristretto_gc/ARCHITECTURE.md)
 - [Performance Benchmarks vs. All OpenJDK 25 GCs & WASM/WASI](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/gc/PERFORMANCE.md)

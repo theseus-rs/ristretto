@@ -1,6 +1,6 @@
 # Ristretto GC Performance Benchmarks
 
-Measured end-to-end GC performance comparing **Ristretto's unified zero-STW Generational Immix GC** (Native Fast-Path JIT, Native Interpreted, and WebAssembly `wasm32-wasip2` / Wasmtime) against **all six reclaiming OpenJDK 25 HotSpot GC implementations** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`, and `Generational Shenandoah`).
+Measured end-to-end GC performance comparing **Ristretto's unified zero-STW Generational Immix GC** (Native Fast-Path JIT, Native Interpreted, and WebAssembly `wasm32-wasip3` / Wasmtime) against **all six reclaiming OpenJDK 25 HotSpot GC implementations** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`, and `Generational Shenandoah`).
 
 All charts below are vector SVGs generated directly from the recorded JSON datasets using the zero-dependency Python script [`plot_openjdk_comparison.py`](plot_openjdk_comparison.py).
 
@@ -15,7 +15,7 @@ All charts below are vector SVGs generated directly from the recorded JSON datas
 | **OS / Kernel** | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` |
 | **Rust Toolchain** | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
 | **OpenJDK** | `openjdk version "25.0.3" 2026-04-21 LTS` (OpenJDK Runtime Environment Corretto-25.0.3.9.1 (build 25.0.3+9-LTS)) | `openjdk version "25.0.3" 2026-04-21 LTS` |
-| **Wasmtime** | — | `wasmtime 51.0.0 (32656dc48 2026-11-20)` (`wasm32-wasip2`) |
+| **Wasmtime** | — | `wasmtime 51.0.0 (32656dc48 2026-11-20)` (`wasm32-wasip3`) |
 | **CPU Affinity** | Pinned Linux CPUs `[0, 2]` (`-XX:ActiveProcessorCount=2`) | Pinned Linux CPUs `[0, 2]` (`-XX:ActiveProcessorCount=2`) |
 | **Managed Heap Limit** | `64 MiB` (`-Xms64m -Xmx64m`) | `64 MiB` (`-Xms64m -Xmx64m`) |
 | **GC Worker Threads** | `2` (Ristretto native) / HotSpot default on 2 CPUs | `0` (WASI cooperative) / `2` (Ristretto native interp) / HotSpot `-Xint` |
@@ -122,15 +122,15 @@ Measured directly on this host (`Intel Core i9-14900`, pinned CPUs `[0, 2]`, 64 
 
 ---
 
-## 3. WASM/WASI (`wasm32-wasip2` / Wasmtime) & Interpreter-Tier Comparison
+## 3. WASM/WASI (`wasm32-wasip3` / Wasmtime) & Interpreter-Tier Comparison
 
-WebAssembly targets (`wasm32-wasip2` under Wasmtime 51.0.0) run the **exact same `ristretto_gc` Generational Immix collector** in single-threaded cooperative mode (`workers = 0`, 64 KiB aligned slab pool, inline per-block cards) paired with the flat-heap zero-refcount interpreter. To isolate WASI sandbox and cooperative-GC overhead fairly from JIT compilation, `wasm-candidate` is compared side-by-side against native interpreted Ristretto (`ristretto-candidate`, 2 GC workers) and all six OpenJDK 25 GCs in interpreted mode (`-Xint`).
+WebAssembly targets (`wasm32-wasip3` under Wasmtime 51.0.0) run the **exact same `ristretto_gc` Generational Immix collector** in single-threaded cooperative mode (`workers = 0`, 64 KiB aligned slab pool, inline per-block cards) paired with the flat-heap zero-refcount interpreter. To isolate WASI sandbox and cooperative-GC overhead fairly from JIT compilation, `wasm-candidate` is compared side-by-side against native interpreted Ristretto (`ristretto-candidate`, 2 GC workers) and all six OpenJDK 25 GCs in interpreted mode (`-Xint`).
 
 ### Saturation Throughput (`rate = 0`, ops/sec — higher is better)
 
 ![WASI and Interpreter Saturation Throughput](results/graphs/wasi_throughput_saturation.svg)
 
-| Workload | Ristretto WASI (`wasm32-wasip2`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
+| Workload | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `control` | **255,194** | 418,469 | 5,577,870 | 5,753,225 | 6,068,698 | 5,946,927 | 5,438,958 | 5,479,051 |
 | `allocation` | **213,210** | 347,424 | 4,521,497 | 4,522,590 | 4,697,660 | 4,537,825 | 4,259,921 | 4,343,594 |
@@ -146,7 +146,7 @@ WebAssembly targets (`wasm32-wasip2` under Wasmtime 51.0.0) run the **exact same
 
 Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 independent forks (`0` unfinished across all 8 runtimes and all 5 workloads):
 
-| Workload @ Rate | Ristretto WASI (`wasm32-wasip2`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
+| Workload @ Rate | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `control` @ 100,000/s | **5.0 / 106.0** | 5.0 / 91.0 | 3.0 / 72.0 | 2.0 / 70.0 | 2.0 / 48.0 | 3.0 / 46.0 | 2.0 / 16.0 | 3.0 / 23.0 |
 | `allocation` @ 100,000/s | **22.0 / 170.0** | 6.0 / 90.0 | 3.0 / 212.0 | 3.0 / 354.0 | 3.0 / 238.0 | 7.0 / 110.0 | 2.0 / 20.0 | 2.0 / 26.0 |
@@ -187,8 +187,8 @@ All benchmark datasets and graph-generation scripts are checked into this direct
 
 ```sh
 cargo build --release --locked -p ristretto_vm --example gc_compare
-rustup target add wasm32-wasip2
-cargo build --release --locked -p ristretto_vm --target wasm32-wasip2 --example gc_compare
+rustup target add wasm32-wasip3
+cargo build --release --locked -p ristretto_vm --target wasm32-wasip3 --example gc_compare
 ```
 
 ### 2. Run Full Comparisons Against All OpenJDK 25 GCs
@@ -204,11 +204,11 @@ python3 benchmarks/gc/run_openjdk_comparison.py \
   --out-json benchmarks/gc/results/native_results.json \
   --graphs-dir benchmarks/gc/results/graphs
 
-# WASM/WASI (wasm32-wasip2 / Wasmtime) & Interpreter comparison
+# WASM/WASI (wasm32-wasip3 / Wasmtime) & Interpreter comparison
 python3 benchmarks/gc/run_openjdk_comparison.py \
   --mode wasi \
   --jdk "$JAVA_HOME" \
-  --wasm target/wasm32-wasip2/release/examples/gc_compare.wasm \
+  --wasm target/wasm32-wasip3/release/examples/gc_compare.wasm \
   --wasmtime "$(command -v wasmtime)" \
   --cpus 0 2 --workers 2 --heap-mib 64 \
   --warmup 2 --seconds 3 --repeats 3 --timeout 120 --seed 42 \

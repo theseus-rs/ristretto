@@ -19,6 +19,7 @@ def invocation(binary, arguments, runner=None):
     """Keep argv[0] independent of the frozen artifact's location and label."""
     if runner:
         return [str(runner), 'run', '-W', 'max-wasm-stack=8388608',
+                '-W', 'component-model-async', '-S', 'p3',
                 '--argv0', INVOCATION_NAME, str(binary), *arguments], None
     return [INVOCATION_NAME, *arguments], str(binary)
 

@@ -441,9 +441,45 @@ fn jmod_bin() -> PathBuf {
 
 #[cfg(not(target_family = "wasm"))]
 fn local_jdk25_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    (root.join("bin/jmod").is_file() && root.join("jmods").is_dir()).then_some(root)
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home"));
+            }
+            candidates.push(root);
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home));
+    }
+
+    let exe = if cfg!(windows) { "jmod.exe" } else { "jmod" };
+    for root in candidates {
+        let jmod = root.join("bin").join(exe);
+        if jmod.is_file()
+            && root.join("jmods").is_dir()
+            && let Ok(out) = Command::new(&jmod).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("25.")
+        {
+            return Some(root);
+        }
+    }
+    None
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -30,7 +30,7 @@ jobs:
           - { platform: macos-arm, cross: false, audio: true, os: macos-26, target: aarch64-apple-darwin }
           - { platform: macos-x64, cross: false, audio: true, os: macos-26-intel, target: x86_64-apple-darwin }
           - { platform: wasm32, cross: false, disable_tls: true, os: ubuntu-latest, target: wasm32-unknown-unknown }
-          - { platform: wasm32-wasip2, cross: false, disable_tls: true, nightly: true, os: ubuntu-latest, target: wasm32-wasip2 }
+          - { platform: wasm32-wasip3, cross: false, disable_tls: true, os: ubuntu-latest, target: wasm32-wasip3 }
           - { platform: wasm64, cross: false, build_std: true, disable_tls: true, os: ubuntu-latest, target: wasm64-unknown-unknown, rustflags: '-Zcrate-attr=feature(simd_wasm64) -Zcrate-attr=allow(unused_features) --cfg getrandom_backend="unsupported"' }
           - { platform: windows-arm, cross: false, audio: true, os: windows-11-arm, target: aarch64-pc-windows-msvc }
           - { platform: windows-x64, cross: false, audio: true, os: windows-latest, target: x86_64-pc-windows-msvc }

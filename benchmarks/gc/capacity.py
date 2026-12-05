@@ -125,7 +125,7 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--jdk", type=Path, required=True)
     p.add_argument("--ristretto", type=Path, default=ROOT / "target/release/examples/gc_compare")
-    p.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip2/release/examples/gc_compare.wasm")
+    p.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip3/release/examples/gc_compare.wasm")
     p.add_argument("--wasmtime", type=Path)
     p.add_argument("--runtimes", nargs="+", choices=RUNTIMES, default=["ristretto-candidate", "g1", "zgc"])
     p.add_argument("--workloads", nargs="+", choices=["allocation", "roots", "mixed"], default=["allocation", "roots"])

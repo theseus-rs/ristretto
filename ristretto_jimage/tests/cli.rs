@@ -413,10 +413,47 @@ fn cli_binary_executes_successfully() {
 
 #[cfg(not(target_family = "wasm"))]
 fn find_local_jdk25_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    if candidate.join("bin/jimage").is_file() && candidate.join("lib/modules").is_file() {
-        return Some(candidate);
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home"));
+            }
+            candidates.push(root);
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home));
+    }
+
+    let exe = if cfg!(windows) {
+        "jimage.exe"
+    } else {
+        "jimage"
+    };
+    for candidate in candidates {
+        let jimage = candidate.join("bin").join(exe);
+        if jimage.is_file()
+            && candidate.join("lib/modules").is_file()
+            && let Ok(out) = Command::new(&jimage).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("25.")
+        {
+            return Some(candidate);
+        }
     }
     None
 }

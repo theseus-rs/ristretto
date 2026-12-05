@@ -255,10 +255,47 @@ fn cli_reports_syserr_on_stdout_write_failure() {
 
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk25_bin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let bin = PathBuf::from(home).join(".ristretto/linux-x64/25/bin");
-    (bin.join("jdeps").is_file() && bin.join("javac").is_file() && bin.join("jar").is_file())
-        .then_some(bin)
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home/bin"));
+            }
+            candidates.push(root.join("bin"));
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home).join("bin"));
+    }
+
+    for bin in candidates {
+        let jdeps = bin.join(if cfg!(windows) { "jdeps.exe" } else { "jdeps" });
+        let javac = bin.join(if cfg!(windows) { "javac.exe" } else { "javac" });
+        let jar = bin.join(if cfg!(windows) { "jar.exe" } else { "jar" });
+        if jdeps.is_file()
+            && javac.is_file()
+            && jar.is_file()
+            && let Ok(out) = Command::new(&jdeps).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("25.")
+        {
+            return Some(bin);
+        }
+    }
+    None
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -1,6 +1,6 @@
 //! HTTP helpers used by the runtime archive downloader.
 //!
-//! On native targets these wrap `reqwest`. On `wasm32-wasip2` they use `wstd`
+//! On native targets these wrap `reqwest`. On `wasm32-wasip3` they use `wstd`
 //! (which targets the `wasi:http` interface). The same async signatures are
 //! exposed so callers don't need to care.
 

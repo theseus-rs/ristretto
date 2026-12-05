@@ -45,7 +45,8 @@ INVOCATION_NAME = "mechanisms"
 def invocation(binary, arguments, runner=None):
     """Keep argv[0] independent of the frozen binary path."""
     if runner:
-        return [str(runner), "run", "-W", "max-wasm-stack=8388608", "--argv0",
+        return [str(runner), "run", "-W", "max-wasm-stack=8388608",
+                "-W", "component-model-async", "-S", "p3", "--argv0",
                 INVOCATION_NAME, str(binary), *arguments], None
     return [INVOCATION_NAME, *arguments], str(binary)
 

@@ -1,0 +1,736 @@
+//! Low-level raw flat Immix header, field, and array element operations.
+
+use super::GcObject;
+use crate::Error::InvalidValueType;
+use crate::class::FlatFieldKind;
+use crate::{Class, Result, Value};
+use portable_atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU16};
+use ristretto_classfile::BaseType;
+use ristretto_gc::{
+    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY,
+    TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
+    TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY, align_granule,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// Maps a JVM [`BaseType`] to its fixed `TypeTable` primitive array ID (`1..=8`) and element width.
+#[inline]
+#[must_use]
+pub const fn primitive_array_type_info(base_type: &BaseType) -> (u32, usize) {
+    match base_type {
+        BaseType::Boolean => (TYPE_ID_BOOLEAN_ARRAY, 1),
+        BaseType::Byte => (TYPE_ID_BYTE_ARRAY, 1),
+        BaseType::Char => (TYPE_ID_CHAR_ARRAY, 2),
+        BaseType::Short => (TYPE_ID_SHORT_ARRAY, 2),
+        BaseType::Int => (TYPE_ID_INT_ARRAY, 4),
+        BaseType::Long => (TYPE_ID_LONG_ARRAY, 8),
+        BaseType::Float => (TYPE_ID_FLOAT_ARRAY, 4),
+        BaseType::Double => (TYPE_ID_DOUBLE_ARRAY, 8),
+    }
+}
+
+/// Returns the JVM binary class name for a fixed primitive array `type_id` (`1..=8`).
+#[inline]
+#[must_use]
+pub const fn primitive_array_class_name(type_id: u32) -> Option<&'static str> {
+    match type_id {
+        TYPE_ID_BOOLEAN_ARRAY => Some("[Z"),
+        TYPE_ID_BYTE_ARRAY => Some("[B"),
+        TYPE_ID_CHAR_ARRAY => Some("[C"),
+        TYPE_ID_SHORT_ARRAY => Some("[S"),
+        TYPE_ID_INT_ARRAY => Some("[I"),
+        TYPE_ID_LONG_ARRAY => Some("[J"),
+        TYPE_ID_FLOAT_ARRAY => Some("[F"),
+        TYPE_ID_DOUBLE_ARRAY => Some("[D"),
+        _ => None,
+    }
+}
+
+/// Returns the element size in bytes for a fixed primitive array `type_id` (`1..=8`).
+#[inline]
+#[must_use]
+pub const fn primitive_array_element_size(type_id: u32) -> Option<usize> {
+    match type_id {
+        TYPE_ID_BOOLEAN_ARRAY | TYPE_ID_BYTE_ARRAY => Some(1),
+        TYPE_ID_CHAR_ARRAY | TYPE_ID_SHORT_ARRAY => Some(2),
+        TYPE_ID_INT_ARRAY | TYPE_ID_FLOAT_ARRAY => Some(4),
+        TYPE_ID_LONG_ARRAY | TYPE_ID_DOUBLE_ARRAY => Some(8),
+        _ => None,
+    }
+}
+
+/// Computes the aligned flat allocation size for an array of `len` elements of `elem_size` bytes.
+///
+/// # Errors
+/// Returns an out-of-memory error on length/size overflow.
+#[inline]
+pub fn flat_array_alloc_size(len: usize, elem_size: usize) -> Result<(usize, u32)> {
+    let aux = u32::try_from(len).map_err(|_| ristretto_gc::Error::OutOfMemory)?;
+    let payload = len
+        .checked_mul(elem_size)
+        .ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let raw = HEADER_SIZE
+        .checked_add(payload)
+        .ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let aligned = align_granule(raw);
+    if aligned < raw {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    }
+    Ok((aligned, aux))
+}
+
+/// Looks up the pinned [`Arc<Class>`] for any non-primitive flat `ObjectHeader` (lock-free).
+///
+/// # Safety
+/// `header` must be null or point to a live flat JVM object/reference-array belonging to `gc`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_header_class(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+) -> Option<Arc<Class>> {
+    if header.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees `header` is live in `gc`.
+    let type_id = unsafe { (&*header).type_id };
+    let desc = gc.types().get(type_id)?;
+    let owner = desc.klass_owner.as_ref()?;
+    owner.clone().downcast::<Class>().ok()
+}
+
+/// Borrows the pinned [`Class`] for a flat `ObjectHeader` with zero atomic refcount ops.
+///
+/// # Safety
+/// `header` must point to a live flat JVM object/reference-array belonging to `gc`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_header_class_ref(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+) -> Option<&Class> {
+    if header.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees `header` is live in `gc`.
+    let type_id = unsafe { (&*header).type_id };
+    let desc = gc.types().get(type_id)?;
+    if desc.klass_token == 0 {
+        return None;
+    }
+    // SAFETY: `desc.klass_owner` keeps the `Class` allocation alive for the lifetime of `gc`.
+    Some(unsafe { &*(desc.klass_token as *const Class) })
+}
+
+/// Lock-free class name lookup directly from a live [`HeapRef`].
+///
+/// # Errors
+/// Returns an error if the header is null or has an unregistered `type_id`.
+///
+/// # Safety
+/// `href` must point to a live flat JVM object or array in `gc`.
+#[inline]
+pub unsafe fn flat_heap_ref_class_name(gc: &GarbageCollector, href: HeapRef) -> Result<String> {
+    if href.is_null() {
+        return Err(InvalidValueType("Null reference".to_owned()));
+    }
+    // SAFETY: caller guarantees `href` is live in `gc`.
+    let type_id = unsafe { (&*href.0).type_id };
+    if let Some(name) = primitive_array_class_name(type_id) {
+        return Ok(name.to_owned());
+    }
+    // SAFETY: `href` is live in `gc`.
+    let class = unsafe { flat_header_class_ref(gc, href.0) }
+        .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {type_id}")))?;
+    Ok(class.name().to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Direct JMM Atomic Field & Array Element Accessors on Raw `HeapRef`
+// (Shared by Interpreter Fast Paths, `FlatObjectView`, and M3 JIT Helpers)
+// ---------------------------------------------------------------------------
+
+/// Reads a primitive or reference field directly at `byte_offset` from `header` using `ordering`.
+///
+/// # Safety
+/// `header` must be a valid live flat instance in `gc` with a field of `kind` at `byte_offset`.
+#[inline]
+pub unsafe fn flat_read_field_ordered(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    ordering: Ordering,
+    is_referent: bool,
+) -> RawFieldValue {
+    // SAFETY: `byte_offset` is a validated naturally-aligned field offset inside `header`.
+    let ptr = unsafe { header.cast::<u8>().add(byte_offset as usize) };
+    match kind {
+        FlatFieldKind::Boolean | FlatFieldKind::Byte => {
+            // SAFETY: 1-byte aligned inside live flat object.
+            let v = unsafe { (&*ptr.cast::<AtomicI8>()).load(ordering) };
+            RawFieldValue::Int(i32::from(v))
+        }
+        FlatFieldKind::Char => {
+            // SAFETY: 2-byte aligned inside live flat object.
+            let v = unsafe { (&*ptr.cast::<AtomicU16>()).load(ordering) };
+            RawFieldValue::Int(i32::from(v))
+        }
+        FlatFieldKind::Short => {
+            // SAFETY: 2-byte aligned inside live flat object.
+            let v = unsafe { (&*ptr.cast::<AtomicI16>()).load(ordering) };
+            RawFieldValue::Int(i32::from(v))
+        }
+        FlatFieldKind::Int => {
+            // SAFETY: 4-byte aligned inside live flat object.
+            let v = unsafe { (&*ptr.cast::<AtomicI32>()).load(ordering) };
+            RawFieldValue::Int(v)
+        }
+        FlatFieldKind::Float => {
+            // SAFETY: 4-byte aligned inside live flat object.
+            let bits = unsafe { (&*ptr.cast::<AtomicI32>()).load(ordering) };
+            RawFieldValue::Float(f32::from_bits(bits.cast_unsigned()))
+        }
+        FlatFieldKind::Long => {
+            // SAFETY: 8-byte aligned inside live flat object.
+            let v = unsafe { (&*ptr.cast::<AtomicI64>()).load(ordering) };
+            RawFieldValue::Long(v)
+        }
+        FlatFieldKind::Double => {
+            // SAFETY: 8-byte aligned inside live flat object.
+            let bits = unsafe { (&*ptr.cast::<AtomicI64>()).load(ordering) };
+            RawFieldValue::Double(f64::from_bits(bits.cast_unsigned()))
+        }
+        FlatFieldKind::Reference => {
+            let raw = if is_referent {
+                // SAFETY: caller identified this slot as `Reference.referent`.
+                unsafe { gc.read_referent_barrier(header, byte_offset as usize) }
+            } else {
+                // SAFETY: pointer-aligned inside live flat object.
+                unsafe { (&*ptr.cast::<AtomicPtr<ObjectHeader>>()).load(ordering) }
+            };
+            RawFieldValue::Object(HeapRef::from_header(raw))
+        }
+    }
+}
+
+/// Reads a primitive or reference field directly at `byte_offset` from `header`.
+///
+/// # Safety
+/// `header` must be a valid live flat instance in `gc` with a field of `kind` at `byte_offset`.
+#[inline]
+pub unsafe fn flat_read_field_raw(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    volatile: bool,
+    is_referent: bool,
+) -> RawFieldValue {
+    let ord = if volatile {
+        Ordering::SeqCst
+    } else {
+        Ordering::Relaxed
+    };
+    // SAFETY: caller upholds `flat_read_field_ordered` preconditions.
+    unsafe { flat_read_field_ordered(gc, header, byte_offset, kind, ord, is_referent) }
+}
+
+/// Writes a primitive or reference field directly at `byte_offset` inside `header` using
+/// `ordering`, firing the SATB + generational card-mark write barrier for reference stores.
+///
+/// # Errors
+/// Returns `InvalidValueType` if `value` does not match `kind`.
+///
+/// # Safety
+/// `header` must be a valid live flat instance in `gc` with a field of `kind` at `byte_offset`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Java narrowing conversions for boolean/byte/char/short fields"
+)]
+pub unsafe fn flat_write_field_ordered(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    value: RawFieldValue,
+    ordering: Ordering,
+    is_referent: bool,
+) -> Result<()> {
+    // SAFETY: `byte_offset` is a validated naturally-aligned field offset inside `header`.
+    let ptr = unsafe { header.cast::<u8>().add(byte_offset as usize) };
+    match (kind, value) {
+        (FlatFieldKind::Boolean, RawFieldValue::Int(v)) => {
+            let b = i8::from(v != 0);
+            // SAFETY: 1-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI8>()).store(b, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Byte, RawFieldValue::Int(v)) => {
+            // SAFETY: 1-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI8>()).store(v as i8, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Char, RawFieldValue::Int(v)) => {
+            // SAFETY: 2-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicU16>()).store(v as u16, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Short, RawFieldValue::Int(v)) => {
+            // SAFETY: 2-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI16>()).store(v as i16, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Int, RawFieldValue::Int(v)) => {
+            // SAFETY: 4-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI32>()).store(v, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Float, RawFieldValue::Float(v)) => {
+            // SAFETY: 4-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI32>()).store(v.to_bits().cast_signed(), ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Long, RawFieldValue::Long(v)) => {
+            // SAFETY: 8-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI64>()).store(v, ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Double, RawFieldValue::Double(v)) => {
+            // SAFETY: 8-byte aligned inside live flat object.
+            unsafe {
+                (&*ptr.cast::<AtomicI64>()).store(v.to_bits().cast_signed(), ordering);
+            }
+            Ok(())
+        }
+        (FlatFieldKind::Reference, RawFieldValue::Object(new_ref)) => {
+            if is_referent {
+                // SAFETY: caller identified this slot as `Reference.referent`.
+                unsafe {
+                    gc.write_referent_barrier(header, byte_offset as usize, new_ref.0);
+                }
+                return Ok(());
+            }
+            let seq_cst = matches!(ordering, Ordering::SeqCst);
+            // SAFETY: pointer-aligned inside live flat object.
+            let slot = unsafe { &*ptr.cast::<AtomicPtr<ObjectHeader>>() };
+            let old = if gc.satb_is_active() {
+                slot.swap(
+                    new_ref.0,
+                    if seq_cst {
+                        Ordering::SeqCst
+                    } else {
+                        Ordering::AcqRel
+                    },
+                )
+            } else {
+                slot.store(
+                    new_ref.0,
+                    if seq_cst {
+                        Ordering::SeqCst
+                    } else {
+                        Ordering::Release
+                    },
+                );
+                std::ptr::null_mut()
+            };
+            if !old.is_null() || !new_ref.is_null() {
+                let slot_addr = (header as usize).saturating_add(byte_offset as usize);
+                gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
+            }
+            Ok(())
+        }
+        _ => Err(InvalidValueType(format!(
+            "Incompatible value for flat field kind {kind:?}"
+        ))),
+    }
+}
+
+/// Writes a primitive or reference field directly at `byte_offset` inside `header`,
+/// firing the SATB + generational card-mark write barrier for reference stores.
+///
+/// # Errors
+/// Returns `InvalidValueType` if `value` does not match `kind`.
+///
+/// # Safety
+/// `header` must be a valid live flat instance in `gc` with a field of `kind` at `byte_offset`.
+#[inline]
+pub unsafe fn flat_write_field_raw(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    byte_offset: u32,
+    kind: FlatFieldKind,
+    value: RawFieldValue,
+    volatile: bool,
+    is_referent: bool,
+) -> Result<()> {
+    let ord = if volatile {
+        Ordering::SeqCst
+    } else {
+        Ordering::Relaxed
+    };
+    // SAFETY: caller upholds `flat_write_field_ordered` preconditions.
+    unsafe { flat_write_field_ordered(gc, header, byte_offset, kind, value, ord, is_referent) }
+}
+
+/// Reads element `index` from a flat reference array (`AtomicPtr<ObjectHeader>`).
+///
+/// # Safety
+/// `header` must point to a live flat reference array and `index < (*header).aux as usize`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_read_ref_elem(header: *mut ObjectHeader, index: usize) -> HeapRef {
+    // SAFETY: inline payload starts at `header + HEADER_SIZE` and `index < len`.
+    let slot = unsafe {
+        &*ObjectHeader::payload_ptr(header)
+            .cast::<AtomicPtr<ObjectHeader>>()
+            .add(index)
+    };
+    HeapRef::from_header(slot.load(Ordering::Acquire))
+}
+
+/// Writes element `index` in a flat reference array with SATB + generational card barrier.
+///
+/// # Safety
+/// `header` must point to a live flat reference array in `gc` and `index < (*header).aux as usize`.
+#[inline]
+pub unsafe fn flat_write_ref_elem(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    index: usize,
+    new_ref: HeapRef,
+) {
+    // SAFETY: inline payload starts at `header + HEADER_SIZE` and `index < len`.
+    let slot = unsafe {
+        &*ObjectHeader::payload_ptr(header)
+            .cast::<AtomicPtr<ObjectHeader>>()
+            .add(index)
+    };
+    let old = if gc.satb_is_active() {
+        slot.swap(new_ref.0, Ordering::AcqRel)
+    } else {
+        slot.store(new_ref.0, Ordering::Release);
+        std::ptr::null_mut()
+    };
+    if !old.is_null() || !new_ref.is_null() {
+        let slot_addr =
+            (header as usize).saturating_add(HEADER_SIZE + index * size_of::<HeapRef>());
+        gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
+    }
+}
+
+/// Outcome of a lock-free direct flat array access on an unrooted [`HeapRef`].
+#[derive(Clone, Copy, Debug)]
+pub enum FastArrayAccess<T> {
+    /// Element read or written successfully.
+    Ok(T),
+    /// Index was negative or `>= length`.
+    OutOfBounds { index: i32, length: usize },
+    /// Object was not the expected array type (caller formats the error message).
+    WrongType,
+}
+
+/// Outcome of a lock-free fast-path `aastore` on an unrooted [`HeapRef`].
+#[derive(Clone, Copy, Debug)]
+pub enum FastRefStore {
+    /// Store succeeded with SATB + generational card write barrier.
+    Stored,
+    /// Array index was negative or `>= length`.
+    OutOfBounds { index: i32, length: usize },
+    /// Needs full subtype checking or error formatting on the async slow path.
+    SlowPath,
+}
+
+/// Returns the length of any flat primitive or reference array, or `None` for a non-array instance.
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object in `gc`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_array_length_raw(gc: &GarbageCollector, href: HeapRef) -> Option<usize> {
+    // SAFETY: caller guarantees `href` is live in `gc`.
+    let hdr = unsafe { &*href.0 };
+    let type_id = hdr.type_id;
+    if (TYPE_ID_BOOLEAN_ARRAY..=TYPE_ID_DOUBLE_ARRAY).contains(&type_id) {
+        return Some(hdr.aux as usize);
+    }
+    let desc = gc.types().get(type_id)?;
+    matches!(desc.kind, FlatObjectKind::ReferenceArray).then_some(hdr.aux as usize)
+}
+
+/// Lock-free direct primitive array element read on an unrooted [`HeapRef`].
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object.
+#[inline]
+#[must_use]
+pub unsafe fn flat_read_prim_elem_raw<T: Copy>(
+    href: HeapRef,
+    expected_type_id: u32,
+    index: i32,
+) -> FastArrayAccess<T> {
+    // SAFETY: caller guarantees `href` is live.
+    let hdr = unsafe { &*href.0 };
+    if hdr.type_id != expected_type_id {
+        return FastArrayAccess::WrongType;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastArrayAccess::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastArrayAccess::OutOfBounds { index, length };
+    }
+    // SAFETY: `idx < length` inside live primitive array of `T`.
+    let val = unsafe { *ObjectHeader::payload_ptr(href.0).cast::<T>().add(idx) };
+    FastArrayAccess::Ok(val)
+}
+
+/// Lock-free direct primitive array element write on an unrooted [`HeapRef`].
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object.
+#[inline]
+#[must_use]
+pub unsafe fn flat_write_prim_elem_raw<T: Copy>(
+    href: HeapRef,
+    expected_type_id: u32,
+    index: i32,
+    value: T,
+) -> FastArrayAccess<()> {
+    // SAFETY: caller guarantees `href` is live.
+    let hdr = unsafe { &*href.0 };
+    if hdr.type_id != expected_type_id {
+        return FastArrayAccess::WrongType;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastArrayAccess::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastArrayAccess::OutOfBounds { index, length };
+    }
+    // SAFETY: `idx < length` inside live primitive array of `T`.
+    unsafe {
+        ObjectHeader::payload_ptr(href.0)
+            .cast::<T>()
+            .add(idx)
+            .write(value);
+    }
+    FastArrayAccess::Ok(())
+}
+
+/// Lock-free direct `baload` on a flat `byte[]` or `boolean[]` [`HeapRef`].
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object.
+#[inline]
+#[must_use]
+pub unsafe fn flat_read_byte_elem_raw(href: HeapRef, index: i32) -> FastArrayAccess<i8> {
+    // SAFETY: caller guarantees `href` is live.
+    let hdr = unsafe { &*href.0 };
+    if hdr.type_id != TYPE_ID_BYTE_ARRAY && hdr.type_id != TYPE_ID_BOOLEAN_ARRAY {
+        return FastArrayAccess::WrongType;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastArrayAccess::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastArrayAccess::OutOfBounds { index, length };
+    }
+    // SAFETY: `idx < length` inside live byte/boolean array.
+    let val = unsafe { *ObjectHeader::payload_ptr(href.0).cast::<i8>().add(idx) };
+    FastArrayAccess::Ok(val)
+}
+
+/// Lock-free direct `bastore` on a flat `byte[]` or `boolean[]` [`HeapRef`].
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "JVM bastore truncates i32 to i8"
+)]
+pub unsafe fn flat_write_byte_elem_raw(
+    href: HeapRef,
+    index: i32,
+    value: i32,
+) -> FastArrayAccess<()> {
+    // SAFETY: caller guarantees `href` is live.
+    let hdr = unsafe { &*href.0 };
+    let masked = match hdr.type_id {
+        TYPE_ID_BOOLEAN_ARRAY => (value & 1) as i8,
+        TYPE_ID_BYTE_ARRAY => value as i8,
+        _ => return FastArrayAccess::WrongType,
+    };
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastArrayAccess::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastArrayAccess::OutOfBounds { index, length };
+    }
+    // SAFETY: `idx < length` inside live byte/boolean array.
+    unsafe {
+        ObjectHeader::payload_ptr(href.0)
+            .cast::<i8>()
+            .add(idx)
+            .write(masked);
+    }
+    FastArrayAccess::Ok(())
+}
+
+/// Lock-free direct `aaload` on a flat reference array [`HeapRef`].
+///
+/// # Safety
+/// `href` must be non-null and point to a live flat JVM object in `gc`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_read_ref_elem_checked(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    index: i32,
+) -> FastArrayAccess<HeapRef> {
+    // SAFETY: caller guarantees `href` is live in `gc`.
+    let hdr = unsafe { &*href.0 };
+    let type_id = hdr.type_id;
+    if type_id <= TYPE_ID_DOUBLE_ARRAY {
+        return FastArrayAccess::WrongType;
+    }
+    let Some(desc) = gc.types().get(type_id) else {
+        return FastArrayAccess::WrongType;
+    };
+    if !matches!(desc.kind, FlatObjectKind::ReferenceArray) {
+        return FastArrayAccess::WrongType;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastArrayAccess::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastArrayAccess::OutOfBounds { index, length };
+    }
+    // SAFETY: `idx < length` inside live flat reference array.
+    FastArrayAccess::Ok(unsafe { flat_read_ref_elem(href.0, idx) })
+}
+
+/// Lock-free synchronous fast-path `aastore` when the store is trivially type-safe
+/// (`null`, `Object[]`, or exact 1D component class identity match).
+///
+/// # Safety
+/// `arr` must be non-null and live in `gc`; `val` must be null or live in `gc`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_try_write_ref_elem_fast(
+    gc: &GarbageCollector,
+    arr: HeapRef,
+    index: i32,
+    val: HeapRef,
+) -> FastRefStore {
+    // SAFETY: caller guarantees `arr` is live in `gc`.
+    let hdr = unsafe { &*arr.0 };
+    let arr_type_id = hdr.type_id;
+    if arr_type_id <= TYPE_ID_DOUBLE_ARRAY {
+        return FastRefStore::SlowPath;
+    }
+    let Some(desc) = gc.types().get(arr_type_id) else {
+        return FastRefStore::SlowPath;
+    };
+    if !matches!(desc.kind, FlatObjectKind::ReferenceArray) || desc.klass_token == 0 {
+        return FastRefStore::SlowPath;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return FastRefStore::OutOfBounds { index, length };
+    };
+    if idx >= length {
+        return FastRefStore::OutOfBounds { index, length };
+    }
+    if !val.is_null() {
+        // SAFETY: `desc.klass_owner` keeps the array `Class` alive for `gc`.
+        let arr_class = unsafe { &*(desc.klass_token as *const Class) };
+        if arr_class.name() != "[Ljava/lang/Object;" {
+            if arr_class.array_dimensions() != 1 {
+                return FastRefStore::SlowPath;
+            }
+            let Some(base_class) = arr_class.array_base_class() else {
+                return FastRefStore::SlowPath;
+            };
+            // SAFETY: caller guarantees `val` is live in `gc`.
+            let Some(val_class) = (unsafe { flat_header_class_ref(gc, val.0) }) else {
+                return FastRefStore::SlowPath;
+            };
+            if !std::ptr::eq(Arc::as_ptr(base_class), std::ptr::from_ref(val_class)) {
+                return FastRefStore::SlowPath;
+            }
+        }
+    }
+    // SAFETY: `idx < length` and type check passed.
+    unsafe {
+        flat_write_ref_elem(gc, arr.0, idx, val);
+    }
+    FastRefStore::Stored
+}
+
+/// Lightweight unrooted `Copy` value used for direct flat field reads/writes on raw `HeapRef`s.
+#[derive(Clone, Copy, Debug)]
+pub enum RawFieldValue {
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Object(HeapRef),
+}
+
+impl RawFieldValue {
+    /// Converts a [`RawFieldValue`] into a rooted [`Value`].
+    #[inline]
+    #[must_use]
+    pub fn into_value(self, gc: &Arc<GarbageCollector>) -> Value {
+        match self {
+            Self::Int(v) => Value::Int(v),
+            Self::Long(v) => Value::Long(v),
+            Self::Float(v) => Value::Float(v),
+            Self::Double(v) => Value::Double(v),
+            Self::Object(href) => Value::Object(GcObject::from_heap_ref_rooted(gc, href)),
+        }
+    }
+
+    /// Borrows a [`Value`] as an unrooted [`RawFieldValue`].
+    ///
+    /// # Errors
+    /// Returns an error for `Value::Unused`.
+    #[inline]
+    pub fn from_value(value: &Value) -> Result<Self> {
+        match value {
+            Value::Int(v) => Ok(Self::Int(*v)),
+            Value::Long(v) => Ok(Self::Long(*v)),
+            Value::Float(v) => Ok(Self::Float(*v)),
+            Value::Double(v) => Ok(Self::Double(*v)),
+            Value::Object(opt) => Ok(Self::Object(
+                opt.as_ref().map_or(HeapRef::NULL, GcObject::heap_ref),
+            )),
+            Value::Unused => Err(InvalidValueType("Unexpected unused slot value".to_owned())),
+        }
+    }
+}

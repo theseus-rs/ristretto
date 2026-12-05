@@ -315,19 +315,39 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
 
 #[cfg(not(target_family = "wasm"))]
 fn find_local_jdk25() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-        if candidate.join("jmods/java.base.jmod").is_file() && candidate.join("bin/java").is_file()
-        {
-            return Some(candidate);
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home"));
+            }
+            candidates.push(root);
         }
     }
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home);
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home));
+    }
+
+    let java_exe = if cfg!(windows) { "java.exe" } else { "java" };
+    for candidate in candidates {
+        let java = candidate.join("bin").join(java_exe);
         if candidate.join("jmods/java.base.jmod").is_file()
-            && candidate.join("bin/java").is_file()
+            && java.is_file()
             && let Ok(rel) = fs::read_to_string(candidate.join("release"))
             && rel.contains("JAVA_VERSION=\"25.")
+            && let Ok(out) = Command::new(&java).arg("-version").output()
+            && out.status.success()
         {
             return Some(candidate);
         }

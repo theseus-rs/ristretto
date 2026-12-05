@@ -33,3 +33,6 @@ rustflags = ["-C", "link-arg=-zstack-size=8388608"]
 
 [target.wasm32-wasip2]
 rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+
+[target.wasm32-wasip3]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

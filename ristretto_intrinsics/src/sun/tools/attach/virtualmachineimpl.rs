@@ -1251,7 +1251,7 @@ mod tests {
             .await?
             .expect("temp dir")
             .as_string()?;
-        assert!(!tmp.is_empty());
+        assert_ne!(tmp, "");
         assert!(std::path::Path::new(&tmp).is_dir());
 
         let dir = tempfile::tempdir()?;

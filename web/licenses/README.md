@@ -2,7 +2,7 @@
 
 `scripts/licenses.mjs` includes these files in `runtime/THIRD_PARTY_LICENSES.txt`.
 Cargo metadata does not describe the Rust standard library or the native libraries
-bundled with the `wasm32-wasip2` target. These checked-in notices cover that gap
+bundled with the `wasm32-wasip3` target. These checked-in notices cover that gap
 without requiring network access during notice generation.
 
 `toolchain.json` records the Rust release and commit, upstream revisions, file

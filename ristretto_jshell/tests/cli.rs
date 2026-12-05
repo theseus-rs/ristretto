@@ -32,9 +32,46 @@ fn run_cli(args: &[&str], stdin_data: &str) -> Result<Output, Box<dyn Error>> {
 }
 
 fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25/bin/jshell");
-    candidate.is_file().then_some(candidate)
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home/bin"));
+            }
+            candidates.push(root.join("bin"));
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home).join("bin"));
+    }
+
+    let exe = if cfg!(windows) {
+        "jshell.exe"
+    } else {
+        "jshell"
+    };
+    for bin in candidates {
+        let candidate = bin.join(exe);
+        if candidate.is_file()
+            && let Ok(out) = Command::new(&candidate).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("25.")
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn normalize_output(text: &str) -> String {

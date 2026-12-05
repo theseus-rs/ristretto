@@ -57,7 +57,7 @@ class CompilerReceiptTests(unittest.TestCase):
 
             lib = message(library, 'lib')
             example = message(fixture, 'example')
-            self.assertEqual(select(lib, example), (binary, 'gc'))
+            self.assertEqual(select(lib, example), (binary.resolve(), 'gc'))
             for messages in [
                     (example,), (lib,), (lib, example, example),
                     (dict(lib, fresh=True), example), (lib, dict(example, fresh=True)),

@@ -1,0 +1,947 @@
+use super::{
+    ExecutionBoundary, INSTRUCTION_YIELD_COUNT, InterpreterExit, JavaStack, MonitorGuard,
+    STACK_OVERFLOW_RESERVE_SLOTS, Thread,
+};
+use crate::Error::InternalError;
+use crate::JavaError::StackOverflowError;
+use crate::configuration::{DEFAULT_MAX_JAVA_STACK_SIZE, JAVA_STACK_SLOT_SIZE, VerifyMode};
+use crate::frame::{CallParameters, ExecutionResult, FrameState, MethodCall};
+use crate::{ConfigurationBuilder, Frame, IntrinsicMethod, Result, VM};
+use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
+use ristretto_classfile::{
+    CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags,
+};
+use ristretto_classloader::{Class, ClassPath, Method, Object, Value};
+use ristretto_gc::GarbageCollector;
+use ristretto_intrinsics::get_monitor_id;
+use ristretto_types::Assignable;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+#[test]
+fn test_instruction_yield_count_is_thread_based() {
+    let thread = Thread::new(&Weak::new(), 1);
+    let other_thread = Thread::new(&Weak::new(), 2);
+
+    for _ in 1..INSTRUCTION_YIELD_COUNT {
+        assert!(!thread.record_instruction());
+    }
+    assert!(thread.record_instruction());
+
+    assert!(!other_thread.record_instruction());
+    assert!(!thread.record_instruction());
+}
+
+#[test]
+fn test_instruction_budget_matches_individual_accounting() {
+    for start in [0, 4093, 4095, u32::MAX - 2] {
+        let actual = Thread::new(&Weak::new(), 1);
+        let reference = Thread::new(&Weak::new(), 2);
+        actual
+            .instruction_yield_count
+            .store(start, Ordering::Relaxed);
+        reference
+            .instruction_yield_count
+            .store(start, Ordering::Relaxed);
+        for size in [0, 1, 17, 256, 9, 4096, 256, 4096] {
+            {
+                let mut budget = actual.instruction_budget();
+                for _ in 0..size {
+                    let should_yield = budget.record();
+                    assert_eq!(should_yield, reference.record_instruction());
+                    if should_yield {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(actual.instruction_count(), reference.instruction_count());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_interrupt() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+
+    assert!(!thread.is_interrupted(false));
+    thread.interrupt();
+    assert!(thread.is_interrupted(false));
+
+    // Clear the interrupt flag
+    assert!(thread.is_interrupted(true));
+    assert!(!thread.is_interrupted(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_park() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let start_time = std::time::Instant::now();
+    thread.park(false, 100_000_000).await?;
+    let elapsed_time = start_time.elapsed();
+    assert!(elapsed_time >= Duration::from_millis(100));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_park_interrupted() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    thread.interrupt();
+    let mut park = std::pin::pin!(thread.park(false, 100_000_000));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    // An interrupted park must complete without yielding, regardless of scheduler delays.
+    let std::task::Poll::Ready(result) = park.as_mut().poll(&mut context) else {
+        panic!("interrupted park should return immediately");
+    };
+    result?;
+    assert!(thread.is_interrupted(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unpark() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    thread.unpark();
+    Ok(())
+}
+
+fn classes_jar_path() -> PathBuf {
+    let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    cargo_manifest
+        .join("../")
+        .join("classes")
+        .join("classes.jar")
+}
+
+fn classes_jar_class_path() -> ClassPath {
+    let classes_jar_path = classes_jar_path();
+    ClassPath::from(&[classes_jar_path])
+}
+
+async fn test_vm() -> Result<Arc<VM>> {
+    let class_path = classes_jar_class_path();
+    let configuration = ConfigurationBuilder::new()
+        .class_path(class_path.clone())
+        .build()?;
+    VM::new(configuration).await
+}
+
+async fn interpreted_test_thread() -> Result<(Arc<VM>, Arc<Thread>)> {
+    let gc_configuration = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+    let garbage_collector = GarbageCollector::with_config(gc_configuration);
+    let configuration = ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(VerifyMode::None)
+        .garbage_collector(garbage_collector)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 1);
+    Ok((vm, thread))
+}
+
+#[expect(clippy::too_many_lines)]
+async fn recursive_test_class(thread: &Arc<Thread>) -> Result<Arc<Class>> {
+    let mut constant_pool = ConstantPool::default();
+    let super_class = constant_pool.add_class("java/lang/Object")?;
+    let this_class = constant_pool.add_class("InterpreterRecursionTest")?;
+    let stack_overflow_error = constant_pool.add_class("java/lang/StackOverflowError")?;
+    let arithmetic_exception = constant_pool.add_class("java/lang/ArithmeticException")?;
+    let code_index = constant_pool.add_utf8("Code")?;
+    let recurse_name_index = constant_pool.add_utf8("recurse")?;
+    let recurse_descriptor_index = constant_pool.add_utf8("(I)I")?;
+    let recurse_ref = constant_pool.add_method_ref(this_class, "recurse", "(I)I")?;
+    let catch_name_index = constant_pool.add_utf8("catchOverflow")?;
+    let catch_descriptor_index = constant_pool.add_utf8("()I")?;
+    let catch_arithmetic_name_index = constant_pool.add_utf8("catchArithmetic")?;
+    let oversized_name_index = constant_pool.add_utf8("oversized")?;
+    let void_descriptor_index = constant_pool.add_utf8("()V")?;
+
+    let recurse = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: recurse_name_index,
+        descriptor_index: recurse_descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 1,
+            code: vec![
+                Instruction::Iload_0,
+                Instruction::Ifeq(12),
+                Instruction::Iload_0,
+                Instruction::Iconst_1,
+                Instruction::Isub,
+                Instruction::Invokestatic(recurse_ref),
+                Instruction::Iconst_1,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+                Instruction::Iconst_0,
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let catch_overflow = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: catch_name_index,
+        descriptor_index: catch_descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 1,
+            max_locals: 0,
+            code: vec![
+                Instruction::Sipush(1_000),
+                Instruction::Invokestatic(recurse_ref),
+                Instruction::Ireturn,
+                Instruction::Pop,
+                Instruction::Iconst_m1,
+                Instruction::Ireturn,
+            ],
+            exception_table: vec![ExceptionTableEntry {
+                range_pc: 0..7,
+                handler_pc: 7,
+                catch_type: stack_overflow_error,
+            }],
+            attributes: Vec::new(),
+        }],
+    };
+    let catch_arithmetic = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: catch_arithmetic_name_index,
+        descriptor_index: catch_descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 0,
+            code: vec![
+                Instruction::Iconst_1,
+                Instruction::Iconst_0,
+                Instruction::Idiv,
+                Instruction::Ireturn,
+                Instruction::Pop,
+                Instruction::Bipush(42),
+                Instruction::Ireturn,
+            ],
+            exception_table: vec![ExceptionTableEntry {
+                range_pc: 0..4,
+                handler_pc: 4,
+                catch_type: arithmetic_exception,
+            }],
+            attributes: Vec::new(),
+        }],
+    };
+    let oversized = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: oversized_name_index,
+        descriptor_index: void_descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 128,
+            max_locals: 0,
+            code: vec![Instruction::Return],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+
+    let class = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool,
+            this_class,
+            super_class,
+            methods: vec![recurse, catch_overflow, catch_arithmetic, oversized],
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(class.clone()).await?;
+    Ok(class)
+}
+
+#[tokio::test]
+async fn test_configured_java_stack_limit() -> Result<()> {
+    let configuration = ConfigurationBuilder::new()
+        .interpreted(true)
+        .max_java_stack_size(16_384 * JAVA_STACK_SLOT_SIZE + 3)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 1);
+
+    assert_eq!(16_384, thread.stack.read().max_slots);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_batch_stops_at_call() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    let frame = Frame::new(&Arc::downgrade(&thread), &class, &method);
+    let mut state = FrameState::default();
+    state.reset(&class, &method, [Value::Int(10)])?;
+
+    assert_eq!(
+        ExecutionResult::Call(MethodCall {
+            intrinsic: crate::frame::IntrinsicBinding::Unresolved,
+            class,
+            method,
+            parameters: vec![Value::Int(9)].into(),
+            has_return_type: true,
+        }),
+        frame.execute_batch(&thread, &mut state).await?
+    );
+    assert_eq!(7, frame.program_counter());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_synchronous_trampoline_crosses_calls_and_returns() -> Result<()> {
+    let (vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    // Resolve the self-call and initialize its class through the ordinary slow path.
+    assert_eq!(
+        Some(Value::Int(1)),
+        thread.execute(&class, &method, &[Value::Int(1)]).await?
+    );
+    let call = MethodCall {
+        intrinsic: crate::frame::IntrinsicBinding::Unresolved,
+        class,
+        method,
+        parameters: vec![Value::Int(3)].into(),
+        has_return_type: false,
+    };
+    thread.stack.write().push_interpreted(&thread, &vm, call)?;
+    let count = thread.instruction_count();
+    assert!(matches!(
+        thread.run_sync_interpreter(&vm, 0)?,
+        InterpreterExit::Completed(Some(Value::Int(3)))
+    ));
+    // Nine bytecodes per recursive frame and four in the base case, with no replay.
+    assert_eq!(31, thread.instruction_count().wrapping_sub(count));
+    assert!(thread.frames()?.is_empty());
+    assert_eq!(0, thread.stack.read().used_slots);
+    #[cfg(feature = "execution-profile")]
+    {
+        let profile = vm.execution_profile();
+        let method = profile
+            .methods
+            .iter()
+            .find(|m| m.class == "InterpreterRecursionTest" && m.name == "recurse")
+            .expect("recursive method coverage");
+        assert_eq!(
+            method.interpreter_entries, 6,
+            "both dispatch and fast frame pushes must count"
+        );
+        assert_eq!(method.compiled_entries, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_interpreted_target_cache_preserves_intrinsics_and_synchronization() -> Result<()> {
+    let (vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    let mut call = MethodCall {
+        intrinsic: crate::frame::IntrinsicBinding::Unresolved,
+        class,
+        method,
+        parameters: vec![Value::Int(0)].into(),
+        has_return_type: true,
+    };
+    let mut stack = JavaStack::new(64);
+    assert!(stack.can_push_interpreted(&vm, &call));
+    assert!(stack.can_push_interpreted(&vm, &call));
+    call.intrinsic = crate::frame::IntrinsicBinding::Resolved(None);
+    assert!(stack.can_push_interpreted(&vm, &call));
+    let mut definition = call.method.definition().clone();
+    definition.access_flags |= MethodAccessFlags::SYNCHRONIZED;
+    call.method = Arc::new(Method::new_synthetic(
+        definition,
+        "recurse".to_owned(),
+        "(I)I".to_owned(),
+        call.method.parameters().clone(),
+        call.method.return_type().cloned(),
+    ));
+    assert!(!stack.can_push_interpreted(&vm, &call));
+    call.intrinsic = crate::frame::IntrinsicBinding::Unresolved;
+
+    call.class = thread.class("java/lang/Object").await?;
+    let original = call.class.try_get_method("hashCode", "()I")?;
+    let mut definition = original.definition().clone();
+    // Even a Java method with bytecode can have an intrinsic implementation.
+    definition.access_flags.remove(MethodAccessFlags::NATIVE);
+    call.method = Arc::new(Method::new_synthetic(
+        definition,
+        "hashCode".to_owned(),
+        "()I".to_owned(),
+        original.parameters().clone(),
+        original.return_type().cloned(),
+    ));
+    assert!(!stack.can_push_interpreted(&vm, &call));
+    assert!(!stack.can_push_interpreted(&vm, &call));
+    call.intrinsic = crate::frame::IntrinsicBinding::Resolved(
+        vm.method_registry()
+            .method(call.class.name(), "hashCode", "()I")
+            .copied(),
+    );
+    assert!(!stack.can_push_interpreted(&vm, &call));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deep_interpreted_recursion_uses_java_stack() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    let (stack_pointer, stack_capacity) = {
+        let stack = thread.stack.read();
+        (stack.entries.as_ptr(), stack.entries.capacity())
+    };
+
+    let result = thread
+        .try_execute(&class, &method, &[Value::Int(4_000)])
+        .await?;
+
+    assert_eq!(Value::Int(4_000), result);
+    assert!(thread.frames()?.is_empty());
+    {
+        let stack = thread.stack.read();
+        assert_eq!(0, stack.used_slots);
+        assert_eq!(stack_pointer, stack.entries.as_ptr());
+        assert_eq!(stack_capacity, stack.entries.capacity());
+    }
+
+    let result = thread
+        .try_execute(&class, &method, &[Value::Int(4_000)])
+        .await?;
+
+    assert_eq!(Value::Int(4_000), result);
+    let stack = thread.stack.read();
+    assert_eq!(0, stack.used_slots);
+    assert_eq!(stack_pointer, stack.entries.as_ptr());
+    assert_eq!(stack_capacity, stack.entries.capacity());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_java_stack_overflow_is_catchable_and_cleans_up() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    thread.stack.write().max_slots = 64;
+    let catch_method = class.try_get_method("catchOverflow", "()I")?;
+
+    let result = thread
+        .try_execute(&class, &catch_method, &[] as &[Value])
+        .await?;
+
+    assert_eq!(Value::Int(-1), result);
+    assert!(thread.frames()?.is_empty());
+    assert_eq!(0, thread.stack.read().used_slots);
+
+    thread.stack.write().max_slots = DEFAULT_MAX_JAVA_STACK_SIZE / JAVA_STACK_SLOT_SIZE;
+    let recurse = class.try_get_method("recurse", "(I)I")?;
+    let result = thread
+        .try_execute(&class, &recurse, &[Value::Int(10)])
+        .await?;
+    assert_eq!(Value::Int(10), result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_implicit_exception_is_catchable_at_java_stack_limit() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("catchArithmetic", "()I")?;
+    thread.stack.write().max_slots = Frame::stack_slots_for(&method)?;
+
+    let result = thread.try_execute(&class, &method, &[] as &[Value]).await?;
+
+    assert_eq!(Value::Int(42), result);
+    assert!(thread.frames()?.is_empty());
+    let stack = thread.stack.read();
+    assert_eq!(0, stack.used_slots);
+    assert_eq!(0, stack.overflow_reserve_depth);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_oversized_frame_is_rejected_with_stack_overflow() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("oversized", "()V")?;
+    thread.stack.write().max_slots = 64;
+
+    let result = thread.execute(&class, &method, &[] as &[Value]).await;
+
+    assert!(matches!(
+        result,
+        Err(crate::Error::JavaError(StackOverflowError(_)))
+    ));
+    assert!(thread.frames()?.is_empty());
+    assert_eq!(0, thread.stack.read().used_slots);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_frame_pool_preserves_snapshots_and_bounds_retained_storage() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    let other_method = class.try_get_method("catchArithmetic", "()I")?;
+    let mut pool = JavaStack::new(8);
+    let frame = pool.take_frame(&thread.thread, &class, &method);
+    let pointer = Arc::as_ptr(&frame);
+    let mut state = FrameState::default();
+    state.reset(&class, &method, [Value::Int(99)])?;
+    state.stack.push_int(17)?;
+    let capacity = state.capacity();
+    pool.recycle(frame, Some(state));
+    assert_eq!(capacity, pool.pooled_slots);
+    let mut state = pool.take_state();
+    assert!(state.locals.is_empty());
+    assert!(state.stack.is_empty());
+    state.reset(&class, &method, [Value::Int(2)])?;
+    assert_eq!(2, state.locals.get_int(0)?);
+    assert_eq!(capacity, state.capacity());
+    let frame = pool.take_frame(&thread.thread, &class, &other_method);
+    assert_eq!(pointer, Arc::as_ptr(&frame));
+    assert_eq!(0, frame.program_counter());
+    let observer = frame.clone();
+    pool.recycle(frame, Some(state));
+    assert!(pool.free_frames.is_empty());
+    let frame = pool.take_frame(&thread.thread, &class, &method);
+    assert!(!Arc::ptr_eq(&observer, &frame));
+    assert!(Arc::ptr_eq(observer.method(), &other_method));
+    let weak = Arc::downgrade(&frame);
+    pool.recycle(frame, None);
+    assert!(pool.free_frames.is_empty());
+    assert!(weak.upgrade().is_none());
+    // A historical large method must not leave unbounded buffers in the pool.
+    let oversized = FrameState {
+        locals: crate::LocalVariables::with_max_size(2_048),
+        ..FrameState::default()
+    };
+    pool.recycle(observer, Some(oversized));
+    assert_eq!(capacity, pool.pooled_slots);
+    assert!(pool.pooled_slots <= pool.max_slots + STACK_OVERFLOW_RESERVE_SLOTS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancelled_execution_restores_leased_state_and_reuses_stack() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let class = recursive_test_class(&thread).await?;
+    let method = class.try_get_method("recurse", "(I)I")?;
+    {
+        let parameters = [Value::Int(4_000)];
+        let mut execution = std::pin::pin!(thread.execute(&class, &method, &parameters));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(execution.as_mut().poll(&mut context).is_pending());
+        let stack = thread.stack.read();
+        assert!(!stack.entries.is_empty());
+        assert!(stack.entries.iter().any(|entry| entry.state.is_none()));
+    }
+    {
+        let stack = thread.stack.read();
+        assert!(stack.entries.is_empty());
+        assert_eq!(0, stack.used_slots);
+        assert!(!stack.free_states.is_empty());
+        assert!(
+            stack
+                .free_states
+                .iter()
+                .all(|state| state.locals.is_empty() && state.stack.is_empty())
+        );
+    }
+    assert_eq!(
+        Some(Value::Int(10)),
+        thread.execute(&class, &method, &[Value::Int(10)]).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_execution_boundary_releases_frame_monitor() -> Result<()> {
+    let (_vm, thread, class) = crate::test::class().await?;
+    let method = class.try_get_method("test", "()V")?;
+    let frame = Arc::new(Frame::new(&Arc::downgrade(&thread), &class, &method));
+    assert_eq!(1, frame.stack_slots()?);
+
+    let monitor = Arc::new(ristretto_types::monitor::Monitor::new());
+    monitor.acquire(thread.id()).await?;
+    {
+        let _boundary = ExecutionBoundary {
+            thread: &thread,
+            depth: 0,
+            monitor_checkpoint: thread.explicit_monitors.checkpoint(),
+            completed: false,
+        };
+        thread.stack.write().push(
+            frame,
+            FrameState::default(),
+            false,
+            MonitorGuard::held(1, monitor.clone(), thread.id(), Value::Object(None)),
+            None,
+        )?;
+    }
+
+    assert!(thread.frames()?.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), monitor.acquire(thread.id() + 1))
+        .await
+        .map_err(|error| InternalError(error.to_string()))??;
+    monitor.release(thread.id() + 1)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sync_and_async_intrinsic_dispatch_releases_monitor() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java/lang/Object").await?;
+    let object = Value::from_object(vm.garbage_collector(), Object::new(class.clone())?);
+    let monitor_id = {
+        let Value::Object(Some(reference)) = &object else {
+            return Err(InternalError("missing object".into()));
+        };
+        get_monitor_id(reference)
+            .ok_or_else(|| InternalError("object monitor ID missing".to_owned()))?
+    };
+    let monitor = vm.monitor_registry().monitor(monitor_id);
+
+    for (name, descriptor, arguments, asynchronous, succeeds) in [
+        ("hashCode", "()I", vec![object.clone()], false, true),
+        // The receiver acquires the monitor; the invalid trailing operand fails inside
+        // the synchronous intrinsic, exercising cleanup after an intrinsic error.
+        (
+            "hashCode",
+            "()I",
+            vec![object.clone(), Value::Int(1)],
+            false,
+            false,
+        ),
+        ("notify", "()V", vec![object.clone()], false, true),
+        (
+            "getClass",
+            "()Ljava/lang/Class;",
+            vec![object.clone()],
+            true,
+            true,
+        ),
+        (
+            "wait0",
+            "(J)V",
+            vec![object.clone(), Value::Long(1)],
+            true,
+            true,
+        ),
+        (
+            "wait0",
+            "(J)V",
+            vec![object.clone(), Value::Long(-1)],
+            true,
+            false,
+        ),
+    ] {
+        let intrinsic = vm.method_registry().method(class.name(), name, descriptor);
+        assert_eq!(
+            matches!(intrinsic, Some(IntrinsicMethod::Async(_))),
+            asynchronous
+        );
+        assert!(intrinsic.is_some());
+        let original = class.try_get_method(name, descriptor)?;
+        let mut definition = original.definition().clone();
+        definition.access_flags |= MethodAccessFlags::SYNCHRONIZED;
+        let method = Arc::new(Method::new_synthetic(
+            definition,
+            name.to_owned(),
+            descriptor.to_owned(),
+            original.parameters().clone(),
+            original.return_type().cloned(),
+        ));
+        let result = thread.execute(&class, &method, &arguments).await;
+        assert_eq!(succeeds, result.is_ok(), "{name}: {result:?}");
+        if succeeds {
+            assert_eq!(descriptor.ends_with('V'), result?.is_none());
+        }
+        assert!(!monitor.is_owned_by(thread.id()));
+        // Repeat through a cached binding with arguments transferred from the caller stack.
+        let mut caller = FrameState::default();
+        caller.stack.reset(arguments.len());
+        for value in &arguments {
+            caller.stack.push(value.clone())?;
+        }
+        let call = MethodCall {
+            intrinsic: crate::frame::IntrinsicBinding::Resolved(intrinsic.copied()),
+            class: class.clone(),
+            method: method.clone(),
+            parameters: CallParameters::Stack(arguments.len()),
+            has_return_type: !descriptor.ends_with('V'),
+        };
+        let cached = thread.dispatch_method(call, Some(&mut caller)).await;
+        assert_eq!(
+            succeeds,
+            cached.is_ok(),
+            "cached {name}: {:?}",
+            cached.as_ref().err()
+        );
+        assert!(caller.stack.is_empty());
+        assert!(!monitor.is_owned_by(thread.id()));
+        tokio::time::timeout(Duration::from_secs(1), monitor.acquire(thread.id() + 1))
+            .await
+            .map_err(|error| InternalError(error.to_string()))??;
+        monitor.release(thread.id() + 1)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hello_world_class() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let class = thread.class("HelloWorld").await?;
+    assert_eq!("HelloWorld", class.name());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_vm_drop_only() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await.expect("thread");
+    drop(thread);
+    drop(vm);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_spawned_thread_keeps_vm_alive_through_termination() -> Result<()> {
+    let (vm, _) = interpreted_test_thread().await?;
+    let thread = vm.primordial_thread().await?;
+    vm.wait_for_non_daemon_threads().await?;
+    let mut constant_pool = ConstantPool::default();
+    let this_class = constant_pool.add_class("DelayedThread")?;
+    let super_class = constant_pool.add_class("java/lang/Thread")?;
+    let constructor = constant_pool.add_method_ref(super_class, CONSTRUCTOR_NAME, "()V")?;
+    let sleep = constant_pool.add_method_ref(super_class, "sleep", "(J)V")?;
+    let delay = constant_pool.add_long(100)?;
+    let descriptor = constant_pool.add_utf8("()V")?;
+    let code_name = constant_pool.add_utf8("Code")?;
+    let mut methods = Vec::new();
+    for (name, code) in [
+        (
+            CONSTRUCTOR_NAME,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Invokespecial(constructor),
+                Instruction::Return,
+            ],
+        ),
+        (
+            "run",
+            vec![
+                Instruction::Ldc2_w(delay),
+                Instruction::Invokestatic(sleep),
+                Instruction::Return,
+            ],
+        ),
+    ] {
+        methods.push(ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: constant_pool.add_utf8(name)?,
+            descriptor_index: descriptor,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        });
+    }
+    let class = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool,
+            this_class,
+            super_class,
+            methods,
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(class).await?;
+    let object = thread
+        .object("DelayedThread", "", &[] as &[Value])
+        .await
+        .map_err(|error| InternalError(format!("construct delayed thread: {error}")))?;
+    thread
+        .invoke(
+            "java/lang/Thread",
+            "start0()V",
+            std::slice::from_ref(&object),
+        )
+        .await
+        .map_err(|error| InternalError(format!("start delayed thread: {error}")))?;
+    let id = u64::try_from(object.as_object_ref()?.value("eetop")?.as_i64()?)?;
+    let handle = vm
+        .thread_handles()
+        .get_mut(&id)
+        .await
+        .and_then(|mut handle| handle.join_handle.take())
+        .ok_or_else(|| InternalError("Missing spawned thread handle".to_string()))?;
+    let weak_vm = Arc::downgrade(&vm);
+    drop(thread);
+    drop(vm);
+    // The last external VM owner is gone before run() finishes. Its task must
+    // retain the heap through status updates and join notifications, then release it.
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .map_err(|error| InternalError(error.to_string()))?
+        .map_err(|error| InternalError(error.to_string()))?;
+    assert!(weak_vm.upgrade().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_primitive_class() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let class = thread.class("int").await?;
+    assert_eq!("int", class.name());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_class_inheritance() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let hash_map = thread.class("java/util/HashMap").await?;
+    assert_eq!("java/util/HashMap", hash_map.name());
+
+    let abstract_map = hash_map.parent()?.expect("HashMap parent");
+    assert_eq!("java/util/AbstractMap", abstract_map.name());
+
+    let object = abstract_map.parent()?.expect("AbstractMap parent");
+    assert_eq!("java/lang/Object", object.name());
+    assert!(object.parent()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_loaded_class_assignability() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread.class("java.lang.Object").await?;
+    let string = thread.class("java.lang.String").await?;
+    let serializable = thread.class("java.io.Serializable").await?;
+    let int_array = thread.class("[I").await?;
+    let object_array = thread.class("[Ljava/lang/Object;").await?;
+    let string_array = thread.class("[Ljava/lang/String;").await?;
+    let object_matrix = thread.class("[[Ljava/lang/Object;").await?;
+
+    for (target, source, expected) in [
+        (&object, &object, true),
+        (&object, &string, true),
+        (&string, &object, false),
+        (&string, &serializable, false),
+        (&object, &serializable, true),
+        (&object_array, &object, false),
+        (&object, &int_array, true),
+        (&int_array, &int_array, true),
+        (&object, &object_array, true),
+        (&object_array, &object_array, true),
+        (&object_array, &int_array, false),
+        (&int_array, &object_array, false),
+        (&object_array, &string_array, true),
+        (&string_array, &object_array, false),
+        (&object_array, &object_matrix, true),
+        (&object_matrix, &object_array, false),
+    ] {
+        assert_eq!(
+            target.is_assignable_from(thread.as_ref(), source).await?,
+            expected,
+            "{}.isAssignableFrom({})",
+            target.name(),
+            source.name()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_new_object_integer() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let object = thread.object("java/lang/Integer", "I", &[42]).await?;
+    let value = object.as_i32()?;
+    assert_eq!(42, value);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_print_stack_trace() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    thread.print_stack_trace().await;
+    Ok(())
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
+#[test]
+fn test_execute_grows_native_stack_on_small_thread() -> Result<()> {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| InternalError(error.to_string()))?;
+            let (_vm, thread, class, method) = runtime.block_on(async {
+                let (vm, thread) = interpreted_test_thread().await?;
+                let class = thread.class("java.lang.Integer").await?;
+                let method = class.try_get_method("valueOf", "(I)Ljava/lang/Integer;")?;
+                Ok::<_, crate::Error>((vm, thread, class, method))
+            })?;
+            // Run on a 384 KiB segment (below `NATIVE_STACK_RED_ZONE`); `InterpreterFuture`
+            // must grow a fresh segment instead of throwing a spurious `StackOverflowError`.
+            stacker::grow(384 * 1024, || {
+                let result =
+                    runtime.block_on(thread.try_execute(&class, &method, &[Value::Int(42)]))?;
+                assert_eq!(42, result.as_i32()?);
+                Ok(())
+            })
+        })
+        .map_err(|error| InternalError(error.to_string()))?
+        .join()
+        .map_err(|_| InternalError("small-stack test thread panicked".to_string()))?
+}
+
+#[tokio::test]
+async fn test_throwable_error_formatting_after_vm_drop() -> Result<()> {
+    let error = {
+        let configuration = ConfigurationBuilder::new().interpreted(true).build()?;
+        let vm = VM::new(configuration).await?;
+        let result = vm
+            .invoke(
+                "java.lang.Integer",
+                "parseInt(Ljava/lang/String;)I",
+                &["not-a-number"],
+            )
+            .await;
+        drop(vm);
+        match result {
+            Err(error @ crate::Error::Throwable(_)) => error,
+            other => {
+                return Err(InternalError(format!(
+                    "expected Throwable error, got {other:?}"
+                )));
+            }
+        }
+    };
+    let display = format!("{error}");
+    let debug = format!("{error:?}");
+    assert!(
+        display.contains("Throwable"),
+        "unexpected display: {display}"
+    );
+    assert!(debug.contains("Throwable"), "unexpected debug: {debug}");
+    Ok(())
+}

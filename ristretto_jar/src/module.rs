@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 use zip::ZipArchive;
 
 /// Standard `module-info.class` entry name at the root of a modular JAR.
@@ -403,7 +403,7 @@ pub struct ModuleInfoUpdates {
 /// `module-info.class` or invalid automatic module name.
 pub fn describe_module(path: &Path, release: Option<u16>) -> Result<ModuleDescription> {
     let bytes = fs::read(path)?;
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs = absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let file_url = path_to_file_url(&abs);
     let filename = path.file_name().and_then(|n| n.to_str());
     describe_module_bytes(&bytes, Some(&file_url), filename, release)

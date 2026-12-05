@@ -1,6 +1,6 @@
 # Ristretto GC Benchmark Suite
 
-End-to-end GC comparison harness executing identical Java 8 bytecode ([GcBench.java](GcBench.java)) across Ristretto (native JIT, native interpreted, and `wasm32-wasip2` / Wasmtime) and all six reclaiming HotSpot OpenJDK 25 GC implementations (`serial`, `parallel`, `g1`, `zgc`, `shenandoah`, `shenandoah-gen`).
+End-to-end GC comparison harness executing identical Java 8 bytecode ([GcBench.java](GcBench.java)) across Ristretto (native JIT, native interpreted, and `wasm32-wasip3` / Wasmtime) and all six reclaiming HotSpot OpenJDK 25 GC implementations (`serial`, `parallel`, `g1`, `zgc`, `shenandoah`, `shenandoah-gen`).
 
 - [Documented Performance Statistics, Tables & SVG Graphs](PERFORMANCE.md)
 - [Ristretto GC Architecture](../../ristretto_gc/ARCHITECTURE.md)
@@ -24,15 +24,15 @@ Two measurement regimes are supported:
 
 ## Build and Run
 
-Requires Linux, Python 3.11+, GNU `/usr/bin/time`, and a local JDK 25+ installation (and `wasmtime` + `wasm32-wasip2` target for WASI runs).
+Requires Linux, Python 3.11+, GNU `/usr/bin/time`, and a local JDK 25+ installation (and `wasmtime` + `wasm32-wasip3` target for WASI runs).
 
 ```sh
 # Build native benchmark driver
 cargo build --release --locked -p ristretto_vm --example gc_compare
 
 # Build WASI benchmark module (optional)
-rustup target add wasm32-wasip2
-cargo build --release --locked -p ristretto_vm --target wasm32-wasip2 --example gc_compare
+rustup target add wasm32-wasip3
+cargo build --release --locked -p ristretto_vm --target wasm32-wasip3 --example gc_compare
 
 # Run harness unit tests
 python3 -B -m unittest discover -s benchmarks/gc -p 'test_*.py'
@@ -47,10 +47,10 @@ python3 benchmarks/gc/run_openjdk_comparison.py \
   --out-json benchmarks/gc/results/native_results.json \
   --graphs-dir benchmarks/gc/results/graphs
 
-# Run WASM/WASI (wasm32-wasip2 / Wasmtime) & Interpreter comparison + generate SVG graphs
+# Run WASM/WASI (wasm32-wasip3 / Wasmtime) & Interpreter comparison + generate SVG graphs
 python3 benchmarks/gc/run_openjdk_comparison.py \
   --mode wasi --jdk /absolute/path/to/jdk-25 \
-  --wasm target/wasm32-wasip2/release/examples/gc_compare.wasm \
+  --wasm target/wasm32-wasip3/release/examples/gc_compare.wasm \
   --wasmtime "$(command -v wasmtime)" \
   --cpus 0 2 --workers 2 --heap-mib 64 \
   --warmup 2 --seconds 3 --repeats 3 --timeout 120 --seed 42 \

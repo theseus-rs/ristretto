@@ -417,14 +417,26 @@ fn cli_binary_smoke_test() -> TestResult {
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk25_bin() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let base = PathBuf::from(home).join(".ristretto");
-        candidates.push(base.join("linux-x64/25/bin"));
-        candidates.push(base.join("linux-aarch64/25/bin"));
-        candidates.push(base.join("macos-aarch64/25/bin"));
-        candidates.push(base.join("macos-x64/25/bin"));
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home/bin"));
+            }
+            candidates.push(root.join("bin"));
+        }
     }
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
         candidates.push(PathBuf::from(java_home).join("bin"));
     }
 

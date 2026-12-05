@@ -1,6 +1,6 @@
 # Ristretto GC Architecture
 
-`ristretto_gc` is a unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region garbage collector shared across every Ristretto target: the native JVM (interpreter and JIT), `wasm32-wasip2`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground.
+`ristretto_gc` is a unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region garbage collector shared across every Ristretto target: the native JVM (interpreter and JIT), `wasm32-wasip3`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground.
 
 ## Design Goals
 
@@ -257,7 +257,7 @@ stateDiagram-v2
 
 ### Execution Modes: Native vs. WebAssembly
 
-| Aspect | Native (`unix` / `windows`) | WebAssembly (`wasm32-wasip2`, `wasm32`/`wasm64`) |
+| Aspect | Native (`unix` / `windows`) | WebAssembly (`wasm32-wasip3`, `wasm32`/`wasm64`) |
 |---|---|---|
 | Collector threads | 1..=8 background workers (`threads(0)` selects 1) | 0 background threads; cooperative `step()` at allocation/yield points |
 | Heap backing | Contiguous arena on 64-bit Unix, 64 KiB-aligned slabs elsewhere | 64 KiB-aligned slab pool (`alloc_zeroed`) |
@@ -345,4 +345,4 @@ JVM object instances, primitive arrays, and reference arrays allocate directly i
 
 ## Performance Benchmarks
 
-See [benchmarks/gc/PERFORMANCE.md](../benchmarks/gc/PERFORMANCE.md) for measured saturation throughput, scheduled-arrival tail latency (p99.9 / p99.99), peak RSS, zero-STW pause audits, and SVG comparison graphs against all six OpenJDK 25 GC implementations (`Serial`, `Parallel`, `G1`, `ZGC`, `Shenandoah`, `Generational Shenandoah`) as well as `wasm32-wasip2` / Wasmtime cooperative GC measurements.
+See [benchmarks/gc/PERFORMANCE.md](../benchmarks/gc/PERFORMANCE.md) for measured saturation throughput, scheduled-arrival tail latency (p99.9 / p99.99), peak RSS, zero-STW pause audits, and SVG comparison graphs against all six OpenJDK 25 GC implementations (`Serial`, `Parallel`, `G1`, `ZGC`, `Shenandoah`, `Generational Shenandoah`) as well as `wasm32-wasip3` / Wasmtime cooperative GC measurements.

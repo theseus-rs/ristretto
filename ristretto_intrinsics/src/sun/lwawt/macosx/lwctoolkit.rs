@@ -87,8 +87,11 @@ pub fn init_appkit<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _headless = parameters.pop_bool()?;
+    let headless = parameters.pop_bool()?;
     let _appkit_thread_group = parameters.pop_reference()?;
+    if headless {
+        return Ok(None);
+    }
     Err(JavaError::UnsatisfiedLinkError(
         "sun.lwawt.macosx.LWCToolkit.initAppkit(Ljava/lang/ThreadGroup;Z)V".to_string(),
     )
@@ -141,10 +144,7 @@ pub fn is_in_aqua_session<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.lwawt.macosx.LWCToolkit.isInAquaSession()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method("sun/lwawt/macosx/LWCToolkit.loadNativeColors([I[I)V", Any)]
@@ -282,6 +282,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_init_appkit_headless() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_appkit(
+            thread,
+            Parameters::new(vec![Value::Object(None), Value::from(true)]),
+        )?;
+        assert_eq!(result, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_init_ids() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = init_ids(thread, Parameters::default())?;
@@ -320,13 +331,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_is_in_aqua_session() {
-        let (_vm, thread) = crate::test::java11_thread().await.expect("thread");
-        let result = is_in_aqua_session(thread, Parameters::default());
-        assert_eq!(
-            "sun.lwawt.macosx.LWCToolkit.isInAquaSession()Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_is_in_aqua_session() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        let result = is_in_aqua_session(thread, Parameters::default())?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[tokio::test]

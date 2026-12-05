@@ -1,5 +1,11 @@
-import { cli, filesystem, http } from '@bytecodealliance/preview2-shim';
+import { filesystem, http } from '@bytecodealliance/preview2-shim';
 import { WASIShim } from '@bytecodealliance/preview2-shim/instantiation';
+import {
+  cli as preview3Cli,
+  clocks as preview3Clocks,
+  filesystem as preview3Filesystem,
+  random as preview3Random,
+} from '@bytecodealliance/preview3-shim';
 import { unzipSync } from 'fflate';
 import { instantiate, type ImportObject } from '../generated/runner.js';
 import { EventDecoder, OUTPUT_LIMIT, type Event, type Request } from './protocol';
@@ -81,17 +87,17 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   filesystem.types.Descriptor.prototype.readlinkAt = () => {
     throw 'invalid';
   };
-  cli._setCwd('/workspace');
-  cli._setEnv({});
-  cli._setArgs(['ristretto_playground']);
-  cli._setStdin({
+  preview3Cli._setCwd('/workspace');
+  preview3Cli._setEnv({});
+  preview3Cli._setArgs(['ristretto_playground']);
+  preview3Cli._setStdin({
     blockingRead() {
       throw { tag: 'closed' };
     },
   });
-  cli._setStdout({ write: (bytes) => decoder.push(bytes) });
+  preview3Cli._setStdout({ write: (bytes) => decoder.push(bytes) });
   const stderr = new TextDecoder();
-  cli._setStderr({
+  preview3Cli._setStderr({
     write: (bytes) =>
       send({
         id: request.id,
@@ -111,10 +117,39 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
       },
     },
   });
+  const preview2Imports = shim.getImportObject();
+  const preview3Base = {
+    'wasi:cli/environment': preview3Cli.environment,
+    'wasi:cli/exit': preview3Cli.exit,
+    'wasi:cli/stderr': preview3Cli.stderr,
+    'wasi:cli/stdin': preview3Cli.stdin,
+    'wasi:cli/stdout': preview3Cli.stdout,
+    'wasi:cli/terminal-input': preview3Cli.terminalInput,
+    'wasi:cli/terminal-output': preview3Cli.terminalOutput,
+    'wasi:cli/terminal-stderr': preview3Cli.terminalStderr,
+    'wasi:cli/terminal-stdin': preview3Cli.terminalStdin,
+    'wasi:cli/terminal-stdout': preview3Cli.terminalStdout,
+    'wasi:cli/types': {},
+    'wasi:clocks/monotonic-clock': {
+      ...preview2Imports['wasi:clocks/monotonic-clock'],
+      ...preview3Clocks.monotonicClock,
+    },
+    'wasi:clocks/system-clock': preview3Clocks.systemClock,
+    'wasi:clocks/types': preview3Clocks.types,
+    'wasi:filesystem/preopens': preview3Filesystem.preopens,
+    'wasi:filesystem/types': preview3Filesystem.types,
+    'wasi:random/insecure-seed': preview3Random.insecureSeed,
+    'wasi:random/random': preview3Random.random,
+  };
+  const preview3Versioned = Object.fromEntries(
+    Object.entries(preview3Base).map(([key, value]) => [`${key}@0.3.0`, value]),
+  );
   // Jco's JS uses unversioned keys; its declarations also include versioned aliases.
   const imports = {
-    ...shim.getImportObject(),
+    ...preview2Imports,
     ...shim.getImportObject({ asVersion: '0.2.12' }),
+    ...preview3Base,
+    ...preview3Versioned,
   } as unknown as ImportObject;
   const component = await instantiate(async (name) => {
     const bytes = files.get(name);
@@ -158,6 +193,7 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
           turns.port1.close();
           turns.port2.close();
         }
+        await preview3Cli._flush();
         decoder.flush(request.id);
         if (!terminal) throw new Error('Java exited without a result.');
       } catch (error) {

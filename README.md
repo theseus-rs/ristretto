@@ -13,7 +13,7 @@
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
 with `java` runtime, `javac` compiler, and `javap` disassembler written in Rust**—supporting **Java
 8, 11, 17, 21, and 25**, a **zero-STW generational Immix garbage collector**, a **Cranelift
-fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
+fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 
 > **Try it in your browser (zero server, 100% client-side WebAssembly):**
 > [JVM Playground](https://theseus-rs.github.io/ristretto/playground/) (Java 8–25, Kotlin, Groovy,
@@ -25,7 +25,7 @@ fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
 - **Embeddable & Async-Native in Rust:** Embed a JVM directly inside a Rust/Tokio application without
   JNI C-ABI scaffolding. Redirect `stdin`/`stdout`/`stderr`, compile Java source in memory, parse
   Maven POMs (`ristretto_pom`), and resolve dependency graphs asynchronously (`ristretto_resolver`).
-- **Zero-Server Browser & Edge WASM Runtime:** Compiles to `wasm32-wasip2` under permissive
+- **Zero-Server Browser & Edge WASM Runtime:** Compiles to `wasm32-wasip3` under permissive
   MIT/Apache-2.0 licensing, running full JVM languages (Java, Kotlin, Groovy, Scala, Clojure) in the
   browser or WASI sandboxes with no backend execution server.
 - **Zero-STW Generational Immix GC + Cranelift JIT:** Flat packed object/array layout, inline TLAB
@@ -38,7 +38,7 @@ fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
 |--------------------------------------------------|--------------------------------------------|---------------------------------------|---------------------------|----------------------------|
 | **Implementation & License**                     | Rust (MIT / Apache-2.0)                    | C++ (GPLv2+CE)                        | C++ / Java (GFTC / GPLv2) | Closed-source / commercial |
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
-| **Client-Side Browser / WASI (`wasm32-wasip2`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
+| **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
 | **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,300+ conformance tests)         | Industry standard                     | Industry standard         | Broad browser Java         |
 
@@ -73,7 +73,7 @@ and `Generational Shenandoah`).
 | `mixed` peak RSS (saturation)             |                        138.4 MiB |       **95.1 MiB** |            108.6 MiB | 1.27× ZGC, 1.46× G1                                        |
 | `reference-array` peak RSS (saturation)   |                        149.4 MiB |       **81.8 MiB** |            108.5 MiB | 1.38× ZGC, 1.83× G1                                        |
 | Global STW pause audit                    |                 **0 STW events** |                  — |                    — | 0 global STW pauses across **57,841** audited GCs          |
-| WASM/WASI (`wasm32-wasip2`, 0 GC threads) | **22.0 µs** (`allocation` p99.9) |                  — |                    — | **30/30** passed, sub-300 µs p99.9, **63.4–100.1 MiB** RSS |
+| WASM/WASI (`wasm32-wasip3`, 0 GC threads) | **22.0 µs** (`allocation` p99.9) |                  — |                    — | **30/30** passed, sub-300 µs p99.9, **63.4–100.1 MiB** RSS |
 
 See [benchmarks/gc/PERFORMANCE.md](benchmarks/gc/PERFORMANCE.md) for the complete dataset, all six
 OpenJDK 25 collectors, WASI/Wasmtime benchmarks, peak RSS, and full reproduction instructions.
@@ -222,7 +222,7 @@ playback.
 - A unified, zero-STW generational Immix garbage collector with parallel mark/sweep (`ristretto_gc`).
 - Parallel Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, and `riscv64`
   with inline TLAB allocation and bytecode inlining (`ristretto_jit`).
-- WebAssembly (`wasm32-wasip2`) compilation support for client-side browser and edge deployments.
+- WebAssembly (`wasm32-wasip3`) compilation support for client-side browser and edge deployments.
 - Native Maven POM (Project Object Model) parsing (`ristretto_pom`).
 - Asynchronous JVM dependency resolution with graph introspection and extensible artifact storage
   (`ristretto_resolver`).

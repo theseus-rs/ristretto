@@ -1,6 +1,6 @@
 //! Java compliant `jar` archive library and CLI.
 //!
-//! `ristretto_jar` provides pure-Rust, WebAssembly-compatible (`wasm32-wasip2` when compiled with
+//! `ristretto_jar` provides pure-Rust, WebAssembly-compatible (`wasm32-wasip3` when compiled with
 //! `default-features = false`) creation, inspection, extraction, updating, indexing, validation,
 //! and JPMS module description/hashing for Java Archive (`.jar`) files.
 //!
