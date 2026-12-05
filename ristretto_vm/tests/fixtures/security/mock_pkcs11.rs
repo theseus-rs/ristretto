@@ -2154,8 +2154,9 @@ unsafe extern "C" fn c_get_attribute_value(
     let mut final_rv = CKR_OK;
     for i in 0..(ul_count as usize) {
         let mut attr = unsafe { p_tmpl.add(i).read_unaligned() };
+        let attr_type = attr.type_;
         let secret_attr = matches!(
-            attr.type_,
+            attr_type,
             CKA_VALUE
                 | CKA_PRIVATE_EXPONENT
                 | CKA_PRIME_1
@@ -2170,7 +2171,7 @@ unsafe extern "C" fn c_get_attribute_value(
             final_rv = CKR_ATTRIBUTE_SENSITIVE;
             continue;
         }
-        let Some(val) = obj.get(&attr.type_) else {
+        let Some(val) = obj.get(&attr_type) else {
             attr.ul_value_len = CK_UNAVAILABLE_INFORMATION;
             unsafe { p_tmpl.add(i).write_unaligned(attr) };
             if final_rv == CKR_OK {

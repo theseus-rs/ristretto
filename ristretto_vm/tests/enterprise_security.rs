@@ -161,8 +161,25 @@ async fn run_java_program(
     let stdout = String::from_utf8_lossy(stdout_buf.lock().await.get_ref()).into_owned();
     let stderr = String::from_utf8_lossy(stderr_buf.lock().await.get_ref()).into_owned();
     if let Err(err) = invoke_result {
+        let detail = match &err {
+            ristretto_vm::Error::Throwable(value) => value.as_object_ref().ok().map_or_else(
+                || err.to_string(),
+                |object| {
+                    let class = object.class().name().to_string();
+                    let msg = object
+                        .value("detailMessage")
+                        .ok()
+                        .and_then(|v| v.as_string().ok());
+                    match msg {
+                        Some(msg) => format!("{class}: {msg}"),
+                        None => class,
+                    }
+                },
+            ),
+            _ => err.to_string(),
+        };
         return Err(InternalError(format!(
-            "{main_class} failed (Java {java_version}): {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "{main_class} failed (Java {java_version}): {detail}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         )));
     }
     Ok((stdout, stderr))
@@ -674,6 +691,15 @@ public class LiveOsSecurityTest {
     }
 
     public static void main(String[] args) throws Exception {
+        try {
+            runAll();
+        } catch (Throwable t) {
+            t.printStackTrace(System.err);
+            throw t;
+        }
+    }
+
+    private static void runAll() throws Exception {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
 
         // 1. JAAS OS Authentication
