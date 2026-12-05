@@ -25,69 +25,28 @@ jobs:
       matrix:
         include:
           # Native builds.
-          - { platform: linux-arm, cross: false, audio: true, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { platform: linux-x64, cross: false, audio: true, os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { platform: macos-arm, cross: false, audio: true, os: macos-26, target: aarch64-apple-darwin }
-          - { platform: macos-x64, cross: false, audio: true, os: macos-26-intel, target: x86_64-apple-darwin }
-          - { platform: wasm32, cross: false, disable_tls: true, os: ubuntu-latest, target: wasm32-unknown-unknown }
-          - { platform: wasm32-wasip2, cross: false, disable_tls: true, nightly: true, os: ubuntu-latest, target: wasm32-wasip2 }
           - { platform: wasm64, cross: false, build_std: true, disable_tls: true, os: ubuntu-latest, target: wasm64-unknown-unknown, rustflags: '-Zcrate-attr=feature(simd_wasm64) -Zcrate-attr=allow(unused_features) --cfg getrandom_backend="unsupported"' }
-          - { platform: windows-arm, cross: false, audio: true, os: windows-11-arm, target: aarch64-pc-windows-msvc }
-          - { platform: windows-x64, cross: false, audio: true, os: windows-latest, target: x86_64-pc-windows-msvc }
 
           # Cross builds.
-          - { platform: aarch64-android, cross: true, audio: true, os: ubuntu-latest, target: aarch64-linux-android }
-          - { platform: aarch64-linux-musl, cross: true, os: ubuntu-latest, target: aarch64-unknown-linux-musl }
           - { platform: aarch64be-linux-gnu, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: aarch64_be-unknown-linux-gnu, rustflags: "--cfg rustix_use_libc" }
           - { platform: arm-android, cross: true, audio: true, os: ubuntu-latest, target: arm-linux-androideabi }
-          - { platform: arm-linux-gnueabi, cross: true, os: ubuntu-latest, target: arm-unknown-linux-gnueabi }
           - { platform: arm-linux-gnueabihf, cross: true, os: ubuntu-latest, target: arm-unknown-linux-gnueabihf }
           - { platform: arm-linux-musleabi, cross: true, os: ubuntu-latest, target: arm-unknown-linux-musleabi }
           - { platform: arm-linux-musleabihf, cross: true, os: ubuntu-latest, target: arm-unknown-linux-musleabihf }
           - { platform: armv5te-linux-gnueabi, cross: true, os: ubuntu-latest, target: armv5te-unknown-linux-gnueabi }
-          - { platform: armv5te-linux-musleabi, cross: true, os: ubuntu-latest, target: armv5te-unknown-linux-musleabi }
           - { platform: armv7-android, cross: true, audio: true, os: ubuntu-latest, target: armv7-linux-androideabi }
-          - { platform: armv7-linux-gnueabi, cross: true, os: ubuntu-latest, target: armv7-unknown-linux-gnueabi }
-          - { platform: armv7-linux-gnueabihf, cross: true, os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf }
-          - { platform: armv7-linux-musleabi, cross: true, os: ubuntu-latest, target: armv7-unknown-linux-musleabi }
-          - { platform: armv7-linux-musleabihf, cross: true, os: ubuntu-latest, target: armv7-unknown-linux-musleabihf }
-          - { platform: i586-linux-gnu, cross: true, disable_tls: true, os: ubuntu-latest, target: i586-unknown-linux-gnu }
-          - { platform: i586-linux-musl, cross: true, disable_tls: true, os: ubuntu-latest, target: i586-unknown-linux-musl }
-          - { platform: i686-android, cross: true, audio: true, os: ubuntu-latest, target: i686-linux-android }
-          - { platform: i686-freebsd, cross: true, disable_tls: true, os: ubuntu-latest, target: i686-unknown-freebsd }
           - { platform: i686-linux-gnu, cross: true, os: ubuntu-latest, target: i686-unknown-linux-gnu }
           - { platform: i686-linux-musl, cross: true, os: ubuntu-latest, target: i686-unknown-linux-musl }
-          - { platform: i686-windows-gnu, cross: true, audio: true, os: ubuntu-latest, target: i686-pc-windows-gnu, rustflags: "-C link-arg=/opt/wine-stable/lib/wine/i386-windows/libws2_32.a" }
-          - { platform: loongarch64-linux-gnu, cross: true, disable_tls: true, os: ubuntu-latest, target: loongarch64-unknown-linux-gnu }
-          - { platform: loongarch64-linux-musl, cross: true, disable_tls: true, os: ubuntu-latest, target: loongarch64-unknown-linux-musl }
           - { platform: mips-linux-gnu, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips-unknown-linux-gnu }
           - { platform: mips-linux-musl, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips-unknown-linux-musl }
-          - { platform: mips64-linux-gnuabi64, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips64-unknown-linux-gnuabi64 }
-          - { platform: mips64-linux-muslabi64, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips64-unknown-linux-muslabi64 }
-          - { platform: mips64el-linux-gnuabi64, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips64el-unknown-linux-gnuabi64 }
-          - { platform: mips64el-linux-muslabi64, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips64el-unknown-linux-muslabi64 }
-          - { platform: mipsel-linux-gnu, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mipsel-unknown-linux-gnu }
-          - { platform: mipsel-linux-musl, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mipsel-unknown-linux-musl }
-          - { platform: powerpc-linux-gnu, cross: true, os: ubuntu-latest, target: powerpc-unknown-linux-gnu }
-          - { platform: powerpc64-linux-gnu, cross: true, os: ubuntu-latest, target: powerpc64-unknown-linux-gnu }
-          - { platform: powerpc64le-linux-gnu, cross: true, os: ubuntu-latest, target: powerpc64le-unknown-linux-gnu }
-          - { platform: linux-riscv64, cross: true, audio: true, os: ubuntu-latest, target: riscv64gc-unknown-linux-gnu }
-          - { platform: riscv64-linux-musl, cross: true, os: ubuntu-latest, target: riscv64gc-unknown-linux-musl }
           - { platform: linux-s390x, cross: true, audio: true, os: ubuntu-latest, target: s390x-unknown-linux-gnu }
-          - { platform: sparc64-linux-gnu, cross: true, disable_tls: true, os: ubuntu-latest, target: sparc64-unknown-linux-gnu }
           # The Solaris cross images use GNU ld, which needs --gc-sections to discard
           # unused Solaris 11 libc references when dry-run builds disable LTO.
-          - { platform: sparcv9-solaris, cross: true, disable_tls: true, os: ubuntu-latest, target: sparcv9-sun-solaris, rustflags: "-C link-arg=/tmp/ristretto-solaris-compat.o -C link-arg=-Wl,--gc-sections" }
-          - { platform: thumbv7neon-android, cross: true, audio: true, os: ubuntu-latest, target: thumbv7neon-linux-androideabi }
-          - { platform: thumbv7neon-linux-gnueabihf, cross: true, os: ubuntu-latest, target: thumbv7neon-unknown-linux-gnueabihf }
-          - { platform: x86_64-android, cross: true, audio: true, os: ubuntu-latest, target: x86_64-linux-android }
           - { platform: x86_64-dragonfly, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: x86_64-unknown-dragonfly }
           - { platform: x86_64-freebsd, cross: true, disable_tls: true, os: ubuntu-latest, target: x86_64-unknown-freebsd }
           - { platform: x86_64-illumos, cross: true, disable_tls: true, os: ubuntu-latest, target: x86_64-unknown-illumos }
-          - { platform: x86_64-linux-musl, cross: true, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { platform: x86_64-netbsd, cross: true, disable_tls: true, os: ubuntu-latest, target: x86_64-unknown-netbsd }
           - { platform: x86_64-solaris, cross: true, disable_tls: true, os: ubuntu-latest, target: x86_64-pc-solaris, rustflags: "-C link-arg=/tmp/ristretto-solaris-compat.o -C link-arg=-Wl,--gc-sections" }
-          - { platform: x86_64-windows-gnu, cross: true, audio: true, os: ubuntu-latest, target: x86_64-pc-windows-gnu }
 
     runs-on: ${{ matrix.os }}
     env:
