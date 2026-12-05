@@ -4,7 +4,9 @@ use portable_atomic::AtomicU64;
 use ristretto_classloader::Value;
 use ristretto_gc::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the current monotonic `Instant`, or `None` on bare `wasm32-unknown-unknown`.
 #[must_use]

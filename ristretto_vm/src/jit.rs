@@ -34,20 +34,6 @@ use dashmap::DashMap;
     ))
 ))]
 use ristretto_classloader::{Class, Method};
-#[cfg(any(
-    feature = "execution-profile",
-    all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
-    )
-))]
 use std::sync::Arc;
 #[cfg(all(
     not(target_family = "wasm"),

@@ -55,6 +55,7 @@ struct UrlmonApi {
 
 // SAFETY: `UrlmonApi` holds an opened `urlmon.dll` handle and an immutable exported function pointer.
 unsafe impl Send for UrlmonApi {}
+// SAFETY: `UrlmonApi` holds an opened `urlmon.dll` handle and an immutable exported function pointer.
 unsafe impl Sync for UrlmonApi {}
 
 static URLMON_API: OnceLock<Option<UrlmonApi>> = OnceLock::new();

@@ -1,5 +1,6 @@
 //! Shared host OS and per-thread CPU telemetry for `OperatingSystemImpl` and `ThreadImpl`.
 
+#[cfg(not(target_family = "wasm"))]
 use crate::management::state::ManagementState;
 use ristretto_types::VM;
 #[cfg(not(target_family = "wasm"))]
@@ -503,9 +504,9 @@ pub(crate) fn current_thread_user_cpu_time_ns() -> i64 {
             if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } == 0 {
                 // SAFETY: `getrusage` succeeded and initialized `usage`.
                 let u = unsafe { usage.assume_init() };
-                let user_ns = (u.ru_utime.tv_sec as i128)
+                let user_ns = i128::from(u.ru_utime.tv_sec)
                     .saturating_mul(1_000_000_000)
-                    .saturating_add((u.ru_utime.tv_usec as i128).saturating_mul(1_000));
+                    .saturating_add(i128::from(u.ru_utime.tv_usec).saturating_mul(1_000));
                 return i64::try_from(user_ns.max(0)).unwrap_or(i64::MAX);
             }
         }

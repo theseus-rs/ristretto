@@ -1,9 +1,11 @@
 //! Shared cross-platform TCP keepalive and extended socket-option helpers.
 
-use ristretto_types::JavaError::{SocketException, UnsupportedOperationException};
 #[cfg(not(target_family = "wasm"))]
-use ristretto_types::VM;
-use ristretto_types::{Error, Result, Thread};
+use ristretto_types::JavaError::SocketException;
+use ristretto_types::JavaError::UnsupportedOperationException;
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::{Error, VM};
+use ristretto_types::{Result, Thread};
 #[cfg(not(target_family = "wasm"))]
 use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(not(target_family = "wasm"))]

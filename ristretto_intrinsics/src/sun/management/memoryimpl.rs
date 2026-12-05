@@ -64,7 +64,9 @@ pub fn set_verbose_gc<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::{FlatReference, Reference};
+    use ristretto_classloader::FlatReference;
+    #[cfg(not(target_family = "wasm"))]
+    use ristretto_classloader::Reference;
     #[cfg(not(target_family = "wasm"))]
     use std::time::Duration;
 

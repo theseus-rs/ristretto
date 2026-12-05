@@ -415,16 +415,17 @@ mod platform {
         }
     }
 
-    // SAFETY: Function pointers from an open `libgio-2.0` shared library remain valid while `_lib` lives.
     #[expect(
         unsafe_code,
         reason = "libgio-2.0 function pointer table is thread-safe"
     )]
+    // SAFETY: Function pointers from an open `libgio-2.0` shared library remain valid while `_lib` lives.
     unsafe impl Send for GioProxyApi {}
     #[expect(
         unsafe_code,
         reason = "libgio-2.0 function pointer table is thread-safe"
     )]
+    // SAFETY: Function pointers from an open `libgio-2.0` shared library are immutable and safe to share.
     unsafe impl Sync for GioProxyApi {}
 
     impl GioProxyApi {
@@ -682,10 +683,11 @@ mod platform {
         }
     }
 
-    // SAFETY: WinHTTP HINTERNET session handles are thread-safe across calls.
     #[expect(unsafe_code, reason = "WinHTTP session handles are thread-safe")]
+    // SAFETY: WinHTTP HINTERNET session handles are thread-safe across calls.
     unsafe impl Send for WinHttpSession {}
     #[expect(unsafe_code, reason = "WinHTTP session handles are thread-safe")]
+    // SAFETY: WinHTTP HINTERNET session handles are thread-safe across shared references.
     unsafe impl Sync for WinHttpSession {}
 
     impl Drop for WinHttpSession {
@@ -823,14 +825,17 @@ mod platform {
             return None;
         }
         tokio::task::spawn_blocking(move || {
+            // SAFETY: All-zeros is a valid initial representation for this Win32 POD output struct.
             let mut ie_cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
             // SAFETY: `ie_cfg` is a valid zero-initialized output struct.
             if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&raw mut ie_cfg) } == 0 {
                 return None;
             }
+            // SAFETY: All-zeros is a valid initial representation for this Win32 POD output struct.
             let mut proxy_info: WINHTTP_PROXY_INFO = unsafe { std::mem::zeroed() };
             let mut use_auto_result = false;
             if ie_cfg.fAutoDetect != 0 || !ie_cfg.lpszAutoConfigUrl.is_null() {
+                // SAFETY: All-zeros is a valid initial representation for this Win32 POD options struct.
                 let mut opts: WINHTTP_AUTOPROXY_OPTIONS = unsafe { std::mem::zeroed() };
                 if ie_cfg.fAutoDetect != 0 {
                     opts.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
@@ -897,6 +902,10 @@ mod platform {
         false
     }
 
+    #[expect(
+        clippy::unused_async,
+        reason = "matches async signature of native platform::resolve_proxies"
+    )]
     pub(super) async fn resolve_proxies<V: VM + ?Sized>(
         _vm: &V,
         _proto: String,

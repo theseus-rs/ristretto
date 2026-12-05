@@ -78,6 +78,7 @@ pub fn init0<T: Thread + 'static>(
 #[cfg(target_os = "windows")]
 #[expect(
     unsafe_code,
+    clippy::too_many_lines,
     reason = "Win32 Registry and IP Helper DNS configuration queries"
 )]
 fn read_windows_dns_config() -> Result<(String, String)> {
@@ -154,9 +155,11 @@ fn read_windows_dns_config() -> Result<(String, String)> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(wide_buf.len());
-                let s = String::from_utf16_lossy(&wide_buf[..trimmed_len]);
-                if !s.is_empty() {
-                    searchlist.push(s);
+                if let Some(slice) = wide_buf.get(..trimmed_len) {
+                    let s = String::from_utf16_lossy(slice);
+                    if !s.is_empty() {
+                        searchlist.push(s);
+                    }
                 }
             }
         }

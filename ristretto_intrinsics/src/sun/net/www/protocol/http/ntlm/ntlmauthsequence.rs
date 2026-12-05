@@ -185,6 +185,7 @@ pub fn get_credentials_handle<T: Thread + 'static>(
     let p_auth_data = auth_identity
         .as_ref()
         .map_or(std::ptr::null(), |id| std::ptr::from_ref(id).cast());
+    // SAFETY: All-zeros is a valid initial representation for Win32 POD `SecHandle`.
     let mut cred_handle: SecHandle = unsafe { std::mem::zeroed() };
     let mut expiry: i64 = 0;
 
@@ -220,9 +221,10 @@ pub fn get_credentials_handle<T: Thread + 'static>(
 )]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "SSPI buffer sizes fit in u32"
+    clippy::too_many_lines,
+    reason = "SSPI buffer sizes fit in u32 and NTLM handshake manages multiple SSPI buffers"
 )]
-pub async fn get_next_token<T: Thread + 'static>(
+pub fn get_next_token<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
@@ -287,6 +289,7 @@ pub async fn get_next_token<T: Thread + 'static>(
         pBuffers: std::ptr::from_mut(sb),
     });
 
+    // SAFETY: All-zeros is a valid initial representation for Win32 POD `SecHandle`.
     let mut new_ctx: SecHandle = unsafe { std::mem::zeroed() };
     let mut attrs: u32 = 0;
     let mut expiry: i64 = 0;
@@ -432,8 +435,7 @@ mod tests {
                     Value::Object(None),
                     Value::Object(None),
                 ]),
-            )
-            .await?;
+            )?;
             assert!(token.is_some());
         }
         Ok(())

@@ -50,6 +50,7 @@ pub use is_security_supported0 as is_security_supported0_windows_v8;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ristretto_types::JavaObject;
 
     #[tokio::test]
