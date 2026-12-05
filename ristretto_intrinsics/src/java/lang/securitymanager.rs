@@ -1,65 +1,157 @@
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classfile::{JAVA_8, JAVA_21};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{Class, Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Frame, JavaError, JavaObject, Parameters, Result, Thread, VM};
+use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
+
+fn is_skipped_reflection_class(class_name: &str) -> bool {
+    class_name.starts_with("jdk/internal/reflect/") || class_name.starts_with("sun/reflect/")
+}
+
+fn is_security_manager_helper(class_name: &str, method_name: &str) -> bool {
+    class_name == "java/lang/SecurityManager"
+        && matches!(
+            method_name,
+            "classDepth"
+                | "inClass"
+                | "classLoaderDepth"
+                | "classLoaderDepth0"
+                | "currentClassLoader"
+                | "currentClassLoader0"
+                | "currentLoadedClass"
+                | "currentLoadedClass0"
+                | "inClassLoader"
+                | "getClassContext"
+        )
+}
+
+async fn resolve_class_loader<T: Thread + 'static>(
+    thread: &Arc<T>,
+    class: &Arc<Class>,
+) -> Result<Value> {
+    if let Some(class_mirror) = class.object()? {
+        return Ok(class_mirror.as_object_ref()?.value("classLoader")?);
+    }
+    if let Some(loader) = class.class_loader()? {
+        if loader.name() == "bootstrap" {
+            return Ok(Value::Object(None));
+        }
+        if let Some(loader_obj) = loader.object().await {
+            return Ok(loader_obj);
+        }
+        let class_mirror = class.to_object(thread).await?;
+        return Ok(class_mirror.as_object_ref()?.value("classLoader")?);
+    }
+    Ok(Value::Object(None))
+}
+
+async fn find_current_loaded_frame<T: Thread + 'static>(
+    thread: &Arc<T>,
+) -> Result<Option<(usize, Arc<Class>, Value)>> {
+    let frames = thread.frames().await?;
+    let mut depth = 0usize;
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        let class_name = class.name();
+        let method_name = frame.method().name();
+        if is_skipped_reflection_class(class_name)
+            || is_security_manager_helper(class_name, method_name)
+        {
+            continue;
+        }
+        if class_name == "java/security/AccessController" && method_name.starts_with("doPrivileged")
+        {
+            break;
+        }
+        let loader = resolve_class_loader(thread, class).await?;
+        if !loader.is_null() {
+            return Ok(Some((depth, class.clone(), loader)));
+        }
+        depth += 1;
+    }
+    Ok(None)
+}
 
 #[intrinsic_method(
     "java/lang/SecurityManager.classDepth(Ljava/lang/String;)I",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn class_depth<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn class_depth<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _name = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.SecurityManager.classDepth(Ljava/lang/String;)I".to_string(),
-    )
-    .into())
+    let name_ref = parameters.pop_reference()?;
+    let _this = parameters.pop_reference().ok();
+    let Some(name_obj) = name_ref else {
+        return Ok(Some(Value::Int(-1)));
+    };
+    let target_name = Value::Object(Some(name_obj)).as_string()?.replace('.', "/");
+    let frames = thread.frames().await?;
+    let mut depth = 0usize;
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        let class_name = class.name();
+        if is_skipped_reflection_class(class_name)
+            || (class_name == "java/lang/SecurityManager" && frame.method().name() == "classDepth")
+        {
+            continue;
+        }
+        if class_name == target_name {
+            let depth_i32 = i32::try_from(depth)?;
+            return Ok(Some(Value::Int(depth_i32)));
+        }
+        depth += 1;
+    }
+    Ok(Some(Value::Int(-1)))
 }
 
 #[intrinsic_method(
     "java/lang/SecurityManager.classLoaderDepth0()I",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn class_loader_depth_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn class_loader_depth_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.SecurityManager.classLoaderDepth0()I".to_string(),
-    )
-    .into())
+    let _this = parameters.pop_reference().ok();
+    let depth = match find_current_loaded_frame(&thread).await? {
+        Some((depth, _, _)) => i32::try_from(depth)?,
+        None => -1,
+    };
+    Ok(Some(Value::Int(depth)))
 }
 
 #[intrinsic_method(
     "java/lang/SecurityManager.currentClassLoader0()Ljava/lang/ClassLoader;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn current_class_loader_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn current_class_loader_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.SecurityManager.currentClassLoader0()Ljava/lang/ClassLoader;".to_string(),
-    )
-    .into())
+    let _this = parameters.pop_reference().ok();
+    let loader = match find_current_loaded_frame(&thread).await? {
+        Some((_, _, loader)) => loader,
+        None => Value::Object(None),
+    };
+    Ok(Some(loader))
 }
 
 #[intrinsic_method(
     "java/lang/SecurityManager.currentLoadedClass0()Ljava/lang/Class;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn current_loaded_class_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn current_loaded_class_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.lang.SecurityManager.currentLoadedClass0()Ljava/lang/Class;".to_string(),
-    )
-    .into())
+    let _this = parameters.pop_reference().ok();
+    let class_obj = match find_current_loaded_frame(&thread).await? {
+        Some((_, class, _)) => class.to_object(&thread).await?,
+        None => Value::Object(None),
+    };
+    Ok(Some(class_obj))
 }
 
 #[intrinsic_method(
@@ -76,8 +168,7 @@ pub async fn get_class_context<T: Thread + 'static>(
         let class = frame.class();
         let class_name = class.name();
         if (class_name == "java/lang/SecurityManager" && frame.method().name() == "getClassContext")
-            || class_name.starts_with("jdk/internal/reflect/")
-            || class_name.starts_with("sun/reflect/")
+            || is_skipped_reflection_class(class_name)
         {
             continue;
         }
@@ -96,43 +187,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_class_depth() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = class_depth(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "java.lang.SecurityManager.classDepth(Ljava/lang/String;)I",
-            result.unwrap_err().to_string()
-        );
+    async fn test_class_depth() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let null_result =
+            class_depth(thread.clone(), Parameters::new(vec![Value::Object(None)])).await?;
+        assert_eq!(null_result, Some(Value::Int(-1)));
+
+        let target = "java.lang.String".to_object(&thread).await?;
+        let missing = class_depth(thread, Parameters::new(vec![target])).await?;
+        assert_eq!(missing, Some(Value::Int(-1)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_class_loader_depth_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = class_loader_depth_0(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.SecurityManager.classLoaderDepth0()I",
-            result.unwrap_err().to_string()
-        );
+    async fn test_class_loader_depth_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = class_loader_depth_0(thread, Parameters::default()).await?;
+        assert_eq!(result, Some(Value::Int(-1)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_current_class_loader_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = current_class_loader_0(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.SecurityManager.currentClassLoader0()Ljava/lang/ClassLoader;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_current_class_loader_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = current_class_loader_0(thread, Parameters::default()).await?;
+        assert_eq!(result, Some(Value::Object(None)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_current_loaded_class_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = current_loaded_class_0(thread, Parameters::default());
-        assert_eq!(
-            "java.lang.SecurityManager.currentLoadedClass0()Ljava/lang/Class;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_current_loaded_class_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = current_loaded_class_0(thread, Parameters::default()).await?;
+        assert_eq!(result, Some(Value::Object(None)));
+        Ok(())
     }
 
     #[tokio::test]

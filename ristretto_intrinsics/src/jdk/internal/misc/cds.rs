@@ -1,63 +1,264 @@
+use crate::java::lang::class::get_class_no_init;
+#[cfg(not(target_family = "wasm"))]
+use crate::java::lang::invoke::lambdaproxyclassarchive::LambdaProxyArchive;
 use ristretto_classfile::VersionSpecification::{Between, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::Value;
+use ristretto_gc::sync::Mutex;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::ClassRegistry;
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::JavaError::IoException;
+use ristretto_types::JavaError::NullPointerException;
+#[cfg(target_family = "wasm")]
+use ristretto_types::JavaError::UnsupportedOperationException;
+use ristretto_types::{Parameters, Result, Thread, VM};
+#[cfg(not(target_family = "wasm"))]
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::debug;
+
+/// `CDS.IS_DUMPING_ARCHIVE` (`1 << 0`).
+const IS_DUMPING_ARCHIVE: i32 = 1 << 0;
+/// `CDS.IS_DUMPING_DYNAMIC_ARCHIVE` (`1 << 2`).
+const IS_DUMPING_DYNAMIC_ARCHIVE: i32 = 1 << 2;
+/// `CDS.IS_LOGGING_LAMBDA_FORM_INVOKERS` (`1 << 4`).
+const IS_LOGGING_LAMBDA_FORM_INVOKERS: i32 = 1 << 4;
+
+/// Per-VM Class Data Sharing state tracked across `jdk.internal.misc.CDS` and `VM`.
+pub(crate) struct CdsState {
+    config_status: i32,
+    dumping_archive: bool,
+    dumping_class_list: bool,
+    sharing_enabled: bool,
+    archived_modules_defined: AtomicBool,
+    lambda_form_invokers: Mutex<Vec<String>>,
+}
+
+impl CdsState {
+    pub(crate) fn for_vm<V: VM>(vm: &V) -> Result<Arc<Self>> {
+        vm.resource_manager().get_or_init(|| {
+            let mut config_status = 0i32;
+            let mut dumping_archive = false;
+            let mut dumping_class_list = false;
+
+            for arg in vm.runtime_arguments() {
+                if arg == "-Xshare:dump" {
+                    dumping_archive = true;
+                    config_status |= IS_DUMPING_ARCHIVE;
+                } else if arg.starts_with("-XX:DumpLoadedClassList=") {
+                    dumping_class_list = true;
+                    config_status |= IS_LOGGING_LAMBDA_FORM_INVOKERS;
+                } else if arg.starts_with("-XX:ArchiveClassesAtExit=") {
+                    dumping_archive = true;
+                    config_status |= IS_DUMPING_ARCHIVE
+                        | IS_DUMPING_DYNAMIC_ARCHIVE
+                        | IS_LOGGING_LAMBDA_FORM_INVOKERS;
+                }
+            }
+
+            Self {
+                config_status,
+                dumping_archive,
+                dumping_class_list,
+                sharing_enabled: false,
+                archived_modules_defined: AtomicBool::new(false),
+                lambda_form_invokers: Mutex::new(Vec::new()),
+            }
+        })
+    }
+
+    pub(crate) fn initialize_class_from_archive(
+        &self,
+        _class: Option<&ristretto_classloader::GcObject>,
+    ) {
+        // Ristretto does not map a pre-archived heap graph, so class static fields are left
+        // untouched for standard `<clinit>` initialization when sharing is disabled.
+        let _ = self.sharing_enabled;
+    }
+
+    fn log_lambda_form_invoker(&self, line: String) {
+        let mut guard = self.lambda_form_invokers.lock();
+        if !guard.contains(&line) {
+            guard.push(line);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn snapshot_lambda_form_invokers(&self) -> Vec<String> {
+        self.lambda_form_invokers.lock().clone()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn collect_loaded_class_names<V: VM>(vm: &V) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let registry = ClassRegistry::for_vm(vm)?;
+
+    // 1. Built-in class loader hierarchy
+    let mut current = Some(vm.class_loader().read().await.clone());
+    while let Some(loader) = current {
+        for class in loader.loaded_classes().await {
+            if !class.is_primitive() && !class.is_hidden() && !class.is_array() {
+                names.insert(class.name().to_string());
+            }
+        }
+        current = loader.parent().await;
+    }
+
+    // 2. Custom class loaders
+    for loader in registry.all_loaders().await {
+        for class in loader.loaded_classes().await {
+            if !class.is_primitive() && !class.is_hidden() && !class.is_array() {
+                names.insert(class.name().to_string());
+            }
+        }
+    }
+
+    // 3. Any additional mirrored classes
+    for class in registry.all_mirrors() {
+        if !class.is_primitive() && !class.is_hidden() && !class.is_array() {
+            names.insert(class.name().to_string());
+        }
+    }
+
+    Ok(names)
+}
 
 #[intrinsic_method(
     "jdk/internal/misc/CDS.defineArchivedModules(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V",
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn define_archived_modules<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _system_loader = parameters.pop_reference()?;
     let _platform_loader = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("jdk.internal.misc.CDS.defineArchivedModules(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V".to_string()).into())
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    state
+        .archived_modules_defined
+        .store(true, Ordering::Release);
+    Ok(None)
 }
 
 #[intrinsic_method(
     "jdk/internal/misc/CDS.dumpClassList(Ljava/lang/String;)V",
     GreaterThanOrEqual(JAVA_17)
 )]
-pub fn dump_class_list<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn dump_class_list<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _file_name = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.misc.CDS.dumpClassList(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let Some(file_name_ref) = parameters.pop_reference()? else {
+        return Err(NullPointerException(Some("listFileName is null".to_string())).into());
+    };
+    let file_name = Value::Object(Some(file_name_ref)).as_string()?;
+
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (thread, file_name);
+        Err(UnsupportedOperationException(
+            "CDS class list dumping is not supported on WebAssembly".to_string(),
+        )
+        .into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let vm = thread.vm()?;
+        let state = CdsState::for_vm(&*vm)?;
+        let class_names = collect_loaded_class_names(&*vm).await?;
+        let invokers = state.snapshot_lambda_form_invokers();
+
+        let mut output = String::new();
+        for name in class_names {
+            output.push_str(&name);
+            output.push('\n');
+        }
+        for line in invokers {
+            if !line.starts_with('@') {
+                output.push_str("@lambda-form-invoker ");
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+
+        tokio::fs::write(&file_name, output.as_bytes())
+            .await
+            .map_err(|error| IoException(format!("Failed to write CDS class list: {error}")))?;
+        Ok(None)
+    }
 }
 
 #[intrinsic_method(
     "jdk/internal/misc/CDS.dumpDynamicArchive(Ljava/lang/String;)V",
     GreaterThanOrEqual(JAVA_17)
 )]
-pub fn dump_dynamic_archive<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn dump_dynamic_archive<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _archive_name = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.misc.CDS.dumpDynamicArchive(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let Some(archive_name_ref) = parameters.pop_reference()? else {
+        return Err(NullPointerException(Some("archiveFileName is null".to_string())).into());
+    };
+    let archive_name = Value::Object(Some(archive_name_ref)).as_string()?;
+
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (thread, archive_name);
+        Err(UnsupportedOperationException(
+            "CDS dynamic archive dumping is not supported on WebAssembly".to_string(),
+        )
+        .into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let vm = thread.vm()?;
+        let state = CdsState::for_vm(&*vm)?;
+        let class_names = collect_loaded_class_names(&*vm).await?;
+        let invokers = state.snapshot_lambda_form_invokers();
+        let proxies = LambdaProxyArchive::for_vm(&*vm)?.snapshot_descriptions();
+
+        let mut output = String::from("RISTRETTO_CDS_DYNAMIC_ARCHIVE_V1\n");
+        for name in class_names {
+            output.push_str(&name);
+            output.push('\n');
+        }
+        for line in invokers {
+            if !line.starts_with('@') {
+                output.push_str("@lambda-form-invoker ");
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+        for line in proxies {
+            output.push_str(&line);
+            output.push('\n');
+        }
+
+        tokio::fs::write(&archive_name, output.as_bytes())
+            .await
+            .map_err(|error| {
+                IoException(format!("Failed to write CDS dynamic archive: {error}"))
+            })?;
+        Ok(None)
+    }
 }
 
 #[intrinsic_method("jdk/internal/misc/CDS.getCDSConfigStatus()I", GreaterThan(JAVA_21))]
 pub fn get_cds_config_status<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Int(0)))
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    Ok(Some(Value::Int(state.config_status)))
 }
 
 #[intrinsic_method(
@@ -80,10 +281,13 @@ pub fn get_random_seed_for_dumping<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn initialize_from_archive<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _class = parameters.pop_reference()?;
+    let class = parameters.pop_reference()?;
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    state.initialize_class_from_archive(class.as_ref());
     Ok(None)
 }
 
@@ -92,10 +296,12 @@ pub fn initialize_from_archive<T: Thread + 'static>(
     Between(JAVA_17, JAVA_21)
 )]
 pub fn is_dumping_archive_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    Ok(Some(Value::from(state.dumping_archive)))
 }
 
 #[intrinsic_method(
@@ -103,10 +309,12 @@ pub fn is_dumping_archive_0<T: Thread + 'static>(
     Between(JAVA_17, JAVA_21)
 )]
 pub fn is_dumping_class_list_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    Ok(Some(Value::from(state.dumping_class_list)))
 }
 
 #[intrinsic_method(
@@ -114,10 +322,12 @@ pub fn is_dumping_class_list_0<T: Thread + 'static>(
     Between(JAVA_17, JAVA_21)
 )]
 pub fn is_sharing_enabled_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    Ok(Some(Value::from(state.sharing_enabled)))
 }
 
 #[intrinsic_method(
@@ -125,11 +335,17 @@ pub fn is_sharing_enabled_0<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn log_lambda_form_invoker<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let log_line = parameters.pop()?.as_string()?;
+    let Some(line_ref) = parameters.pop_reference()? else {
+        return Ok(None);
+    };
+    let log_line = Value::Object(Some(line_ref)).as_string()?;
     debug!("CDS.logLambdaFormInvoker: {log_line}");
+    let vm = thread.vm()?;
+    let state = CdsState::for_vm(&*vm)?;
+    state.log_lambda_form_invoker(log_line);
     Ok(None)
 }
 
@@ -137,15 +353,16 @@ pub fn log_lambda_form_invoker<T: Thread + 'static>(
     "jdk/internal/misc/CDS.needsClassInitBarrier0(Ljava/lang/Class;)Z",
     GreaterThanOrEqual(JAVA_25)
 )]
-pub fn needs_class_init_barrier_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn needs_class_init_barrier_0<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _c = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "jdk.internal.misc.CDS.needsClassInitBarrier0(Ljava/lang/Class;)Z".to_string(),
-    )
-    .into())
+    let Some(class_ref) = parameters.pop_reference()? else {
+        return Err(NullPointerException(Some("class is null".to_string())).into());
+    };
+    let class = get_class_no_init(&thread, &Value::Object(Some(class_ref))).await?;
+    let needs_barrier = !class.is_initialized()?;
+    Ok(Some(Value::from(needs_barrier)))
 }
 
 #[cfg(test)]
@@ -154,36 +371,73 @@ mod tests {
     use ristretto_types::JavaObject;
 
     #[tokio::test]
-    async fn test_define_archived_modules() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_define_archived_modules() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = define_archived_modules(
             thread,
             Parameters::new(vec![Value::Object(None), Value::Object(None)]),
-        );
-        assert_eq!(
-            "jdk.internal.misc.CDS.defineArchivedModules(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_dump_class_list() {
+    async fn test_dump_class_list_null_throws_npe() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = dump_class_list(thread, Parameters::new(vec![Value::Object(None)]));
+        let result = dump_class_list(thread, Parameters::new(vec![Value::Object(None)])).await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_dump_class_list_and_dynamic_archive() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let invoker = "LF_RESOLVE java.lang.invoke.DirectMethodHandle$Holder invokeStatic L_L"
+            .to_object(&thread)
+            .await?;
+        log_lambda_form_invoker(thread.clone(), Parameters::new(vec![invoker]))?;
+
+        let class_list_file = tempfile::NamedTempFile::new()?;
+        let list_path = class_list_file
+            .path()
+            .to_string_lossy()
+            .to_object(&thread)
+            .await?;
         assert_eq!(
-            "jdk.internal.misc.CDS.dumpClassList(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
+            dump_class_list(thread.clone(), Parameters::new(vec![list_path])).await?,
+            None
         );
+        let list_contents = std::fs::read_to_string(class_list_file.path())?;
+        assert!(list_contents.contains("java/lang/Object"));
+        assert!(list_contents.contains("@lambda-form-invoker LF_RESOLVE"));
+
+        let archive_file = tempfile::NamedTempFile::new()?;
+        let archive_path = archive_file
+            .path()
+            .to_string_lossy()
+            .to_object(&thread)
+            .await?;
+        assert_eq!(
+            dump_dynamic_archive(thread, Parameters::new(vec![archive_path])).await?,
+            None
+        );
+        let archive_contents = std::fs::read_to_string(archive_file.path())?;
+        assert!(archive_contents.starts_with("RISTRETTO_CDS_DYNAMIC_ARCHIVE_V1\n"));
+        assert!(archive_contents.contains("java/lang/Object"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_dump_dynamic_archive() {
+    async fn test_dump_dynamic_archive_null_throws_npe() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = dump_dynamic_archive(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "jdk.internal.misc.CDS.dumpDynamicArchive(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
-        );
+        let result = dump_dynamic_archive(thread, Parameters::new(vec![Value::Object(None)])).await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
     }
 
     #[tokio::test]
@@ -238,7 +492,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_log_lambda_form_invoker() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+        let (_vm, thread) = crate::test::thread().await?;
+        // Null is safely ignored
+        assert_eq!(
+            log_lambda_form_invoker(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
+        );
         let line = "Test log from logLambdaFormInvoker"
             .to_object(&thread)
             .await?;
@@ -249,12 +508,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_needs_class_init_barrier_0() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = needs_class_init_barrier_0(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "jdk.internal.misc.CDS.needsClassInitBarrier0(Ljava/lang/Class;)Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_needs_class_init_barrier_0() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let null_result =
+            needs_class_init_barrier_0(thread.clone(), Parameters::new(vec![Value::Object(None)]))
+                .await;
+        assert!(matches!(
+            null_result,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
+
+        let object_class = thread
+            .class("java.lang.Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let result =
+            needs_class_init_barrier_0(thread, Parameters::new(vec![object_class])).await?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 }

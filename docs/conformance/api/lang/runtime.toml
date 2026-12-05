@@ -250,3 +250,42 @@ jvm_args = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED", "--add-opens=
 contended = true
 timeout_secs = 30
 expect = "jdk.internal.vm.Continuation supports multi-yield freeze/thaw, nested scopes, pin/unpin, stack traces, and exception cleanup with -ea; JDK 25 ThreadSnapshot captures platform and virtual thread snapshots."
+
+[[case]]
+id = "API.LANG.JAVA8_SECURITY_RUNTIME_DTRACE"
+spec = ["lang"]
+java = ["8"]
+evidence = ["Test.java#main"]
+expect = "Java 8 SecurityManager stack inspection, Runtime trace hooks, Compiler controls, AccessController context, and DTrace ProviderFactory fallback work accurately."
+
+[[case]]
+id = "API.LANG.THREAD_STOP_SUSPEND_RESUME"
+spec = ["lang"]
+java = ["8", "11", "17"]
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 60
+expect = "Thread.suspend(), Thread.resume(), and Thread.stop() cooperatively pause, resume, and deliver ThreadDeath to live threads on Java 8-17."
+
+[[case]]
+id = "API.LANG.THREAD_LEGACY_CONTROL_UNSUPPORTED"
+spec = ["lang"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Thread.stop(), Thread.suspend(), and Thread.resume() throw UnsupportedOperationException on Java 21+."
+
+[[case]]
+id = "API.LANG.ACCESS_CONTROLLER_PROTECTION_DOMAIN"
+spec = ["lang"]
+java = ["17", "21"]
+evidence = ["Test.java#main"]
+expect = "AccessController.getContext(), doPrivileged(), and Class.getProtectionDomain() work consistently on Java 17-21."
+
+[[case]]
+id = "API.LANG.JVMCI_SERVICES_AND_RUNTIME"
+spec = ["lang"]
+java = "$jdk25"
+javac_args = ["--add-modules=jdk.internal.vm.ci", "--add-exports=jdk.internal.vm.ci/jdk.vm.ci.services=ALL-UNNAMED"]
+jvm_args = ["--add-modules=jdk.internal.vm.ci", "--add-exports=jdk.internal.vm.ci/jdk.vm.ci.services=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "JDK 25 jdk.vm.ci.services.Services.getSavedProperties() exposes VM system properties and System.setSecurityManager() throws UnsupportedOperationException."

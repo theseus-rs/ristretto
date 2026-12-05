@@ -574,6 +574,7 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
     if cname.starts_with("jdk/internal/reflect/")
         || cname.starts_with("sun/reflect/")
         || cname == "java/security/AccessController"
+        || cname == "java/lang/SecurityManager"
         || cname.starts_with("java/lang/StackWalker")
         || cname.starts_with("java/lang/StackStreamFactory")
         || cname.starts_with("jdk/internal/vm/Continuation")

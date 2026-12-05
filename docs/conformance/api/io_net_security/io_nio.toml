@@ -89,3 +89,10 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "System.console() returns null when standard input/output streams are redirected away from a terminal."
+
+[[case]]
+id = "API.IONIO.MAPPED_BYTE_BUFFER_LOAD_FORCE"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MappedByteBuffer.load() and force() preserve mapped buffer contents and flush modifications back to the backing file."

@@ -191,6 +191,28 @@ pub trait Thread: Send + Sync {
     /// Unpark the thread.
     fn unpark(&self);
 
+    /// Request asynchronous delivery of `throwable` on this thread (`Thread.stop0`).
+    fn request_stop(&self, _throwable: Value) {}
+
+    /// Return `true` if a stop throwable is pending delivery on this thread.
+    fn has_pending_stop(&self) -> bool {
+        false
+    }
+
+    /// Suspend execution of this thread until resumed (`Thread.suspend0`).
+    fn suspend_thread(&self) {}
+
+    /// Resume execution of a suspended thread (`Thread.resume0`).
+    fn resume_thread(&self) {}
+
+    /// Poll pending thread-control events (suspension or asynchronous stop) at a safepoint.
+    ///
+    /// # Errors
+    /// Returns `Error::Throwable` if a pending stop throwable is delivered.
+    fn poll_thread_control(&self) -> crate::BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// Load, link, and initialize a class by name.
     ///
     /// # Errors
@@ -529,6 +551,26 @@ impl<T: Thread> Thread for Arc<T> {
 
     fn unpark(&self) {
         (**self).unpark();
+    }
+
+    fn request_stop(&self, throwable: Value) {
+        (**self).request_stop(throwable);
+    }
+
+    fn has_pending_stop(&self) -> bool {
+        (**self).has_pending_stop()
+    }
+
+    fn suspend_thread(&self) {
+        (**self).suspend_thread();
+    }
+
+    fn resume_thread(&self) {
+        (**self).resume_thread();
+    }
+
+    fn poll_thread_control(&self) -> crate::BoxFuture<'_, Result<()>> {
+        (**self).poll_thread_control()
     }
 
     fn class<'a>(&'a self, class_name: &'a str) -> crate::BoxFuture<'a, Result<Arc<Class>>> {

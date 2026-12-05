@@ -44,14 +44,13 @@ pub fn is_loaded_0<T: Thread + 'static>(
 
 /// `MappedByteBuffer.load0(long address, long length)` (Java <= 11).
 ///
-/// Loads the region into physical memory. In our model memory is always resident, so this is a
-/// no-op. The JVM specification only requires best-effort behavior.
+/// Advises the OS that the mapped region will be accessed soon.
 #[intrinsic_method("java/nio/MappedByteBuffer.load0(JJ)V", LessThanOrEqual(JAVA_11))]
 pub fn load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(None)
+    super::mappedmemoryutils::load_0(thread, parameters)
 }
 
 #[cfg(test)]

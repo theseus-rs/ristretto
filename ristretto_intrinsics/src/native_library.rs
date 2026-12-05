@@ -302,7 +302,8 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
     let stem = library_stem(path);
     matches!(
         stem,
-        "attach"
+        "AppleScriptEngine"
+            | "attach"
             | "awt"
             | "awt_headless"
             | "awt_lwawt"
@@ -322,6 +323,8 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "javajpeg"
             | "jpeg"
             | "jimage"
+            | "jpackage"
+            | "jsdt"
             | "lcms"
             | "le"
             | "management"
@@ -493,6 +496,8 @@ mod tests {
     #[test]
     fn test_is_intrinsic_native_library() {
         for path in [
+            "AppleScriptEngine",
+            "libAppleScriptEngine.dylib",
             "awt",
             "awt_headless",
             "libawt_headless.so",
@@ -527,6 +532,10 @@ mod tests {
             "libjavajpeg.so",
             "javajpeg.dll",
             "jimage",
+            "jpackage",
+            "jpackage.dll",
+            "jsdt",
+            "libjsdt.dylib",
             "lcms",
             "liblcms.dylib",
             "lcms.dll",
