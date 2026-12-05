@@ -42,7 +42,7 @@ pub fn enum_processes<T: Thread + 'static>(
         return Ok(Some(Value::Int(0)));
     }
     let mut pids = vec![0u32; cap];
-    let cb = u32::try_from(cap.saturating_mul(std::mem::size_of::<u32>())).unwrap_or(u32::MAX);
+    let cb = u32::try_from(cap.saturating_mul(size_of::<u32>())).unwrap_or(u32::MAX);
     let mut bytes_returned = 0u32;
     #[expect(
         unsafe_code,
@@ -53,7 +53,7 @@ pub fn enum_processes<T: Thread + 'static>(
     if ok == 0 {
         return Ok(Some(Value::Int(0)));
     }
-    let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(cap);
+    let count = (bytes_returned as usize / size_of::<u32>()).min(cap);
     for (dst, &pid) in slice.iter_mut().zip(pids.iter().take(count)) {
         *dst = pid.cast_signed();
     }
@@ -97,17 +97,15 @@ pub fn is_library_loaded_by_process<T: Thread + 'static>(
         let mut mods: Vec<HMODULE> = vec![std::ptr::null_mut(); 256];
         let mut needed = 0u32;
         let mut matched = false;
-        let mut cap_bytes =
-            u32::try_from(mods.len() * std::mem::size_of::<HMODULE>()).unwrap_or(u32::MAX);
+        let mut cap_bytes = u32::try_from(mods.len() * size_of::<HMODULE>()).unwrap_or(u32::MAX);
         if EnumProcessModules(handle, mods.as_mut_ptr(), cap_bytes, &raw mut needed) != 0 {
             if needed > cap_bytes {
-                let new_len = (needed as usize) / std::mem::size_of::<HMODULE>() + 1;
+                let new_len = (needed as usize) / size_of::<HMODULE>() + 1;
                 mods.resize(new_len, std::ptr::null_mut());
-                cap_bytes =
-                    u32::try_from(mods.len() * std::mem::size_of::<HMODULE>()).unwrap_or(u32::MAX);
+                cap_bytes = u32::try_from(mods.len() * size_of::<HMODULE>()).unwrap_or(u32::MAX);
                 let _ = EnumProcessModules(handle, mods.as_mut_ptr(), cap_bytes, &raw mut needed);
             }
-            let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
+            let count = (needed as usize / size_of::<HMODULE>()).min(mods.len());
             let mut name_buf = [0u16; 260];
             for &hmod in mods.iter().take(count) {
                 let n = GetModuleBaseNameW(

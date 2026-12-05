@@ -32,6 +32,8 @@ use ristretto_types::JavaError::{IndexOutOfBoundsException, IoException, NullPoi
 use ristretto_types::JavaObject;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::Thread;
+#[cfg(target_os = "windows")]
+use ristretto_types::VM;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::{Parameters, Result};
 #[cfg(not(target_family = "wasm"))]
@@ -554,7 +556,7 @@ fn win_create_pipe_impl(
             std::ptr::null_mut(),
         ) != 0;
         let sa = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
@@ -612,7 +614,7 @@ async fn win_enqueue_impl<T: Thread + 'static>(
     if let Some(arr_obj) = args_ref {
         let elems = {
             let guard = arr_obj.as_reference()?;
-            match &*guard {
+            match &guard {
                 FlatReference::Array(arr) => arr.to_vec(),
                 _ => Vec::new(),
             }

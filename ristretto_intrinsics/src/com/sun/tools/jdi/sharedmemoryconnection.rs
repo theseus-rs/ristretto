@@ -4,7 +4,7 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::{IllegalArgumentException, IoException, NullPointerException};
-use ristretto_types::{Parameters, Result, Thread};
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -20,7 +20,8 @@ pub fn close0<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     let state = SharedMemoryState::for_vm(vm.as_ref())?;
-    if let Some(conn) = state.connections.write().remove(&id) {
+    let conn = state.connections.write().remove(&id);
+    if let Some(conn) = conn {
         conn.close();
     }
     Ok(None)
@@ -146,7 +147,7 @@ pub async fn send_packet0<T: Thread + 'static>(
         return Err(IllegalArgumentException("JDWP header is incorrect".to_string()).into());
     };
     let declared_len = i32::from_be_bytes(len_bytes);
-    if declared_len < 11 || usize::try_from(declared_len).is_err_or(|n| n > bytes.len()) {
+    if declared_len < 11 || !usize::try_from(declared_len).is_ok_and(|n| n <= bytes.len()) {
         return Err(IllegalArgumentException("JDWP header is incorrect".to_string()).into());
     }
 

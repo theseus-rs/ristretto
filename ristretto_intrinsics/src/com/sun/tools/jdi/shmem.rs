@@ -1,7 +1,7 @@
 //! Windows JDI Shared Memory Transport (`dt_shmem`) core structures and ring-buffer IPC.
 //!
 //! Implements the exact shared-memory wire layout and host-endian JDWP packet framing used by
-//! OpenJDK's `dt_shmem.dll` (`SharedMemoryTransport`, `SharedStream`, `SharedMemory`).
+//! `OpenJDK`'s `dt_shmem.dll` (`SharedMemoryTransport`, `SharedStream`, `SharedMemory`).
 
 use ristretto_gc::sync::RwLock;
 use ristretto_types::JavaError::{IoException, NullPointerException};
@@ -65,9 +65,9 @@ pub(crate) struct SharedMemoryLayout {
     pub(crate) to_server: SharedStreamLayout,
 }
 
-const _: () = assert!(std::mem::size_of::<SharedMemoryTransportLayout>() == 0xf8);
-const _: () = assert!(std::mem::size_of::<SharedStreamLayout>() == 0x1478);
-const _: () = assert!(std::mem::size_of::<SharedMemoryLayout>() == 0x28f0);
+const _: () = assert!(size_of::<SharedMemoryTransportLayout>() == 0xf8);
+const _: () = assert!(size_of::<SharedStreamLayout>() == 0x1478);
+const _: () = assert!(size_of::<SharedMemoryLayout>() == 0x28f0);
 
 pub(crate) enum ShmemError {
     Timeout(&'static str),
@@ -544,7 +544,7 @@ pub(crate) fn start_listening(
     requested: Option<String>,
 ) -> std::result::Result<Arc<ShmemTransport>, ShmemError> {
     let explicit = requested.filter(|s| !s.is_empty());
-    if let Some(ref name) = explicit
+    if let Some(name) = explicit.as_ref()
         && name.len() >= MAX_IPC_PREFIX
     {
         return Err(ShmemError::Io(
@@ -565,7 +565,7 @@ pub(crate) fn start_listening(
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,
-                u32::try_from(std::mem::size_of::<SharedMemoryTransportLayout>()).unwrap_or(0xf8),
+                u32::try_from(size_of::<SharedMemoryTransportLayout>()).unwrap_or(0xf8),
                 wide.as_ptr(),
             );
             (h, GetLastError())
@@ -602,8 +602,7 @@ pub(crate) fn start_listening(
                     std::ptr::null(),
                     PAGE_READWRITE,
                     0,
-                    u32::try_from(std::mem::size_of::<SharedMemoryTransportLayout>())
-                        .unwrap_or(0xf8),
+                    u32::try_from(size_of::<SharedMemoryTransportLayout>()).unwrap_or(0xf8),
                     wide.as_ptr(),
                 );
                 (h, GetLastError())
@@ -650,7 +649,7 @@ pub(crate) fn start_listening(
         std::ptr::write_bytes(
             view_ptr.cast::<u8>(),
             0,
-            std::mem::size_of::<SharedMemoryTransportLayout>(),
+            size_of::<SharedMemoryTransportLayout>(),
         );
         let layout = &mut *view_ptr.cast::<SharedMemoryTransportLayout>();
         write_c_name(&mut layout.mutex_name, &mutex_name);
@@ -753,10 +752,6 @@ fn open_stream_client(
 }
 
 /// Accepts one incoming shared-memory connection on `transport`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Windows dt_shmem accept creates connection mapping and stream sync objects"
-)]
 pub(crate) fn accept_connection(
     transport: &ShmemTransport,
     timeout: i64,
@@ -796,7 +791,7 @@ pub(crate) fn accept_connection(
             std::ptr::null(),
             PAGE_READWRITE,
             0,
-            u32::try_from(std::mem::size_of::<SharedMemoryLayout>()).unwrap_or(0x28f0),
+            u32::try_from(size_of::<SharedMemoryLayout>()).unwrap_or(0x28f0),
             wide.as_ptr(),
         )
     };
@@ -827,11 +822,7 @@ pub(crate) fn accept_connection(
     #[expect(unsafe_code, reason = "zero-initialize connection SharedMemoryLayout")]
     // SAFETY: `view_ptr` points to writable mapped `SharedMemoryLayout`.
     let (to_client_ptr, to_server_ptr) = unsafe {
-        std::ptr::write_bytes(
-            view_ptr.cast::<u8>(),
-            0,
-            std::mem::size_of::<SharedMemoryLayout>(),
-        );
+        std::ptr::write_bytes(view_ptr.cast::<u8>(), 0, size_of::<SharedMemoryLayout>());
         let mem = view_ptr.cast::<SharedMemoryLayout>();
         (&raw mut (*mem).to_client, &raw mut (*mem).to_server)
     };
