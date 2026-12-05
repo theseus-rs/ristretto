@@ -1,8 +1,9 @@
 ## An Embeddable, Memory-Safe JVM in Rust
 
-Ristretto is an embeddable Java Virtual Machine and `javac` compiler written in Rust, supporting
-**Java 8, 11, 17, 21, and 25** with a **zero-STW generational Immix GC**, a **Cranelift fast-path
-JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
+Ristretto is an embeddable Java Virtual Machine, `javac` compiler, and `javap` bytecode
+disassembler written in Rust, supporting **Java 8, 11, 17, 21, and 25** with a **zero-STW
+generational Immix GC**, a **Cranelift fast-path JIT**, and **client-side WebAssembly
+(`wasm32-wasip2`)** execution.
 
 ### Try JVM Languages in Your Browser
 
@@ -22,8 +23,8 @@ both pages with the dropdown beside the Ristretto name.
 - **Zero-Server Browser & Edge WASM:** Permissively licensed (MIT / Apache-2.0) `wasm32-wasip2`
   execution for browser playgrounds, interactive documentation, and sandboxed edge workloads.
 - **Zero-STW Immix GC + Cranelift JIT:** Flat packed heap layout, inline TLAB allocation, and
-  parallel mark/sweep with zero global stop-the-world pauses across `x86_64`, `aarch64`, `s390x`,
-  and `riscv64`.
+  parallel mark/sweep with zero global stop-the-world pauses across `x86_64`, `aarch64`, and
+  `riscv64`.
 
 ### Performance & Conformance Snapshot
 
@@ -38,9 +39,10 @@ Benchmarked on a 64 MiB bounded heap against all six reclaiming OpenJDK 25 HotSp
 | `reference-array` saturation throughput |           **1.84M ops/s** |        1.43M ops/s |          0.81M ops/s |
 | Global stop-the-world pauses            | **0** (across 57,841 GCs) |                  — |                    — |
 
-Verified by **1,120 specification-anchored differential conformance cases** across **18 suites**
-(JVMS Chapters 1–7, JLS, and Core SE APIs) comparing both interpreter and JIT against OpenJDK 8, 11,
-17, 21, and 25 ([conformance suite](https://github.com/theseus-rs/ristretto/blob/main/docs/conformance/README.md)).
+Verified by **1,302 specification-anchored differential conformance cases** across **38 suites**
+(JVMS Chapters 1–7, JLS, Core SE APIs, and Headless Standard Modules / JPMS) comparing both
+interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
+([conformance suite](https://github.com/theseus-rs/ristretto/blob/main/docs/conformance/README.md)).
 
 ### Install the CLI
 
@@ -48,6 +50,8 @@ Verified by **1,120 specification-anchored differential conformance cases** acro
   for shell, PowerShell, Homebrew, MSI, and Cargo installers.
 - **Ristretto `javac` compiler:** See [ristretto_javac](https://theseus-rs.github.io/ristretto/ristretto_javac/)
   for CLI installation and Rust embedding instructions.
+- **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
+  for class file disassembly CLI installation and Rust library usage.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)
   for CLI installation and Rust library usage.
 - **Source & Rust crates:** Browse the repository on

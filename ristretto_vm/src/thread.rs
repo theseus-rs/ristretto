@@ -10,9 +10,8 @@ use crate::frame::{
     BatchExit, CallParameters, ExecutionResult, FrameState, INSTRUCTION_BATCH_SIZE, MethodCall,
 };
 use crate::java_object::JavaObject;
-use crate::jit_runtime_helpers::ThreadRuntime;
 use crate::rust_value::process_values;
-use crate::{Frame, Result, VM, jit};
+use crate::{Frame, Result, VM};
 
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
@@ -659,6 +658,30 @@ impl JavaStack {
         Ok(())
     }
 
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    fn push_fast_shadow_frame(&mut self, frame: Arc<Frame>) {
+        // Mirror an already-active native Fast-JIT shadow frame without charging Java stack slots,
+        // so stack-trace synchronization still succeeds during StackOverflowError construction.
+        self.entries.push(StackEntry {
+            frame,
+            state: None,
+            slots: 0,
+            has_return_type: false,
+            monitor: MonitorGuard(None),
+            _scoped_access: None,
+        });
+    }
+
     fn pop(&mut self) -> Option<StackEntry> {
         let entry = self.entries.pop()?;
         self.used_slots = self.used_slots.saturating_sub(entry.slots);
@@ -825,7 +848,6 @@ pub struct Thread {
     java_object: Arc<RwLock<Value>>,
     stack: parking_lot::RwLock<JavaStack>,
     instruction_yield_count: AtomicU32,
-    jit_runtime: ThreadRuntime,
     explicit_monitors: ExplicitMonitors,
     gc_context: Option<ristretto_gc::ExecutionContext>,
     /// Tracks (loader, name) pairs currently being loaded on this thread, preventing infinite
@@ -841,6 +863,7 @@ impl Thread {
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -853,13 +876,16 @@ impl Thread {
         self.gc_context.as_ref()
     }
 
-    /// Ensures `caller_class` is at the top of this thread's Java call stack across a slow-path
-    /// fallback from fast-JIT code (which may have been entered via a direct `CallIc` or bytecode
-    /// inlining without pushing a VM `Frame`), so `@CallerSensitive` lookups and stack walks
-    /// observe the true immediate caller class.
+    /// Synchronizes active direct-JIT and inlined `FastShadowFrame`s onto this thread's Java call
+    /// stack across a slow-path or exception boundary so `Throwable.fillInStackTrace()`,
+    /// `StackWalker`, and `@CallerSensitive` lookups observe exact classes, methods, and BCIs.
+    ///
+    /// Updates the existing entry frame's PC to `entry_bci` (if provided) and pushes `extra_frames`
+    /// in outermost-to-innermost order, returning the number of frames pushed.
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -867,36 +893,30 @@ impl Thread {
             target_os = "solaris"
         ))
     ))]
-    pub(crate) fn push_fast_caller_frame_if_needed(
+    pub(crate) fn sync_fast_shadow_frames(
         &self,
-        caller_class: &Arc<Class>,
-        bci: usize,
-    ) -> Result<bool> {
+        entry_bci: Option<usize>,
+        extra_frames: &[(Arc<Class>, Arc<Method>, usize)],
+    ) -> usize {
         let mut stack = self.stack.write();
-        if let Some(top) = stack.entries.last()
-            && Arc::ptr_eq(top.frame.class(), caller_class)
+        if let Some(bci) = entry_bci
+            && let Some(top) = stack.entries.last()
         {
             top.frame.set_program_counter(bci);
-            return Ok(false);
         }
-        let method = caller_class
-            .methods()
-            .into_iter()
-            .find(|m| !jit::is_stack_sensitive_method(caller_class, m))
-            .or_else(|| caller_class.methods().into_iter().next());
-        let Some(method) = method else {
-            return Ok(false);
-        };
-        let frame = stack.take_frame(&self.thread, caller_class, &method);
-        frame.set_program_counter(bci);
-        stack.push_jit(frame, false, MonitorGuard(None))?;
-        Ok(true)
+        for (class, method, bci) in extra_frames {
+            let frame = stack.take_frame(&self.thread, class, method);
+            frame.set_program_counter(*bci);
+            stack.push_fast_shadow_frame(frame);
+        }
+        extra_frames.len()
     }
 
-    /// Pops a caller frame pushed by [`Self::push_fast_caller_frame_if_needed`].
+    /// Pops `pushed` mirrored frames previously added by [`Self::sync_fast_shadow_frames`].
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -904,8 +924,16 @@ impl Thread {
             target_os = "solaris"
         ))
     ))]
-    pub(crate) fn pop_fast_caller_frame(&self) {
-        let _ = self.pop_frame();
+    pub(crate) fn unsync_fast_shadow_frames(&self, pushed: usize) {
+        if pushed == 0 {
+            return;
+        }
+        let mut stack = self.stack.write();
+        for _ in 0..pushed {
+            if let Some(entry) = stack.pop() {
+                stack.recycle(entry.frame, entry.state);
+            }
+        }
     }
 
     /// Create a new thread.
@@ -931,7 +959,6 @@ impl Thread {
             java_object: Arc::new(RwLock::new(java_object)),
             stack: parking_lot::RwLock::new(JavaStack::new(max_stack_slots)),
             instruction_yield_count: AtomicU32::new(0),
-            jit_runtime: ThreadRuntime::default(),
             explicit_monitors: ExplicitMonitors::default(),
             gc_context,
             java_cl_loading: Mutex::new(HashSet::new()),
@@ -960,10 +987,6 @@ impl Thread {
     /// Get the identifier of the thread.
     pub fn id(&self) -> u64 {
         self.id
-    }
-
-    pub(crate) fn jit_runtime(&self) -> &ThreadRuntime {
-        &self.jit_runtime
     }
 
     /// Record a bytecode and return whether the executor should yield.
@@ -2168,9 +2191,51 @@ impl Thread {
         parameters: &[impl RustValue],
         call_site_type: Option<&Value>,
     ) -> Result<Option<Value>> {
+        self.execute_inner(class, method, parameters, call_site_type, true)
+            .await
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) async fn execute_from_fast_jit(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        parameters: &[impl RustValue],
+        call_site_type: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        // Ordinary Java calls routed through Fast-JIT slow paths are bounded by Java stack
+        // capacity (`max_java_stack_size`) and `InterpreterFuture` stack growth rather than
+        // reflective `MAX_NATIVE_REENTRY_DEPTH`, matching interpreted bytecode dispatch.
+        self.execute_inner(class, method, parameters, call_site_type, false)
+            .await
+    }
+
+    async fn execute_inner(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        parameters: &[impl RustValue],
+        call_site_type: Option<&Value>,
+        charge_native_reentry: bool,
+    ) -> Result<Option<Value>> {
         crate::native_stack::InterpreterFuture::new(async {
-            let mut execution =
-                std::pin::pin!(self.execute_in_context(class, method, parameters, call_site_type));
+            let mut execution = std::pin::pin!(self.execute_in_context(
+                class,
+                method,
+                parameters,
+                call_site_type,
+                charge_native_reentry,
+            ));
             std::future::poll_fn(|cx| {
                 if let Some(context) = &self.gc_context {
                     context.with(|| execution.as_mut().poll(cx))
@@ -2215,8 +2280,10 @@ impl Thread {
         method: &Arc<Method>,
         parameters: &[impl RustValue],
         call_site_type: Option<&Value>,
+        charge_native_reentry: bool,
     ) -> Result<Option<Value>> {
-        let _native_reentry = if crate::native_stack::in_compiled_stack() {
+        let _native_reentry = if !charge_native_reentry || crate::native_stack::in_compiled_stack()
+        {
             None
         } else {
             Some(self.enter_native_reentry(class, method)?)
@@ -2334,6 +2401,7 @@ impl Thread {
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",
+            target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
                 target_arch = "mips64",
@@ -2343,12 +2411,7 @@ impl Thread {
         ))]
         let fast_jit_method = if rust_method.is_none() && self.gc_context.is_some() {
             if let Some(compiler) = vm.compiler() {
-                let key = jit::cache_key(&method);
-                if compiler.has_legacy_function(key) {
-                    None
-                } else {
-                    compiler.compile_fast(&vm, self, &class, &method).await
-                }
+                compiler.compile_fast(&vm, self, &class, &method).await
             } else {
                 None
             }
@@ -2358,6 +2421,7 @@ impl Thread {
         #[cfg(not(all(
             not(target_family = "wasm"),
             target_endian = "little",
+            target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
                 target_arch = "mips64",
@@ -2367,16 +2431,6 @@ impl Thread {
         )))]
         let fast_jit_method: Option<()> = None;
 
-        let jit_method = if rust_method.is_none() && fast_jit_method.is_none() {
-            if let Some(compiler) = vm.compiler() {
-                compiler.compile(&class, &method).await?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         if event_enabled!(Level::DEBUG) {
             self.debug_execute(
                 class_name,
@@ -2384,7 +2438,7 @@ impl Thread {
                 method_descriptor,
                 &method,
                 rust_method.is_some(),
-                fast_jit_method.is_some() || jit_method.is_some(),
+                fast_jit_method.is_some(),
             );
         }
 
@@ -2412,6 +2466,7 @@ impl Thread {
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",
+            target_pointer_width = "64",
             not(any(
                 target_arch = "mips",
                 target_arch = "mips64",
@@ -2431,6 +2486,8 @@ impl Thread {
                 stack.push_jit(frame, has_return_type, monitor_guard)?;
             }
             let arguments = parameters.as_values(caller.as_deref())?;
+            #[cfg(feature = "execution-profile")]
+            vm.execution_recorder.compiled(&class, &method);
             let result =
                 crate::fast_jit::execute_fast(&fast_method, &arguments, gc, &vm, &thread).await;
             drop(arguments);
@@ -2445,38 +2502,7 @@ impl Thread {
             return result.map(DispatchResult::Completed);
         }
 
-        if let Some(jit_method) = jit_method {
-            let gc = vm.garbage_collector();
-            let Some(thread) = self.thread.upgrade() else {
-                return Err(InternalError("Call stack is not available".to_string()));
-            };
-            {
-                let mut stack = self.stack.write();
-                // Reject before taking a pooled frame or moving the monitor guard
-                // under the stack lock. Compiled and interpreted frames share one
-                // Java budget; native stack consumption is a separate constraint.
-                stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
-                let frame = stack.take_frame(&self.thread, &class, &method);
-                stack.push_jit(frame, has_return_type, monitor_guard)?;
-            }
-            let arguments = parameters.as_values(caller.as_deref())?;
-            let result =
-                jit::execute_cooperatively(&jit_method, &arguments, gc, &vm, &thread, &class).await;
-            drop(arguments);
-            let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
-            if let CallParameters::Stack(count) = parameters {
-                let caller = caller.ok_or_else(|| {
-                    InternalError("Missing caller for stack arguments".to_owned())
-                })?;
-                drop(caller.stack.drain_values(count)?);
-            }
-            let result = match monitor_result {
-                Ok(()) => result,
-                Err(error) => Err(error),
-            };
-            Self::debug_result(&class, &method, &result);
-            return result.map(DispatchResult::Completed);
-        } else if method.is_native() {
+        if method.is_native() {
             return Err(UnsatisfiedLinkError(
                 ["'", class_name, ".", method_name, method_descriptor, "'"].concat(),
             )
@@ -4035,33 +4061,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(all(
-    test,
-    not(any(
-        target_family = "wasm",
-        target_endian = "big",
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
-#[path = "jit_stack_tests.rs"]
-mod jit_stack_tests;
-
-#[cfg(all(
-    test,
-    not(any(
-        target_family = "wasm",
-        target_endian = "big",
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
-#[path = "jit_monitor_tests.rs"]
-mod jit_monitor_tests;

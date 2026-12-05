@@ -4,41 +4,18 @@ use ristretto_classfile::{ClassFile, ConstantPool, Field, FieldAccessFlags, Fiel
 use ristretto_classloader::{
     Class, GcObject, GcObjectWeak, Object, ObjectArray, Reference, Result, Value,
 };
-use ristretto_gc::{Configuration, GarbageCollector, RootStorage};
+use ristretto_gc::{Configuration, GarbageCollector};
 use std::sync::Arc;
 
 fn collectors() -> impl Iterator<Item = Arc<GarbageCollector>> {
-    std::iter::once(GarbageCollector::with_config(Configuration {
-        allocation_threshold: usize::MAX,
-        incremental_step_size: 8,
-        max_pause_time_us: 0,
-        ..Configuration::default()
-    }))
-    .chain([false, true].into_iter().flat_map(|concurrent| {
-        [false, true].into_iter().flat_map(move |independent| {
-            [RootStorage::Tree, RootStorage::Slots, RootStorage::Contexts]
-                .into_iter()
-                .map(move |storage| {
-                    GarbageCollector::with_config(
-                        Configuration::builder()
-                            .concurrent_publication(concurrent)
-                            .independent_phases(independent)
-                            .independent_marking(independent)
-                            .independent_relocation(independent)
-                            .overlapping_generations(true)
-                            .root_storage(storage)
-                            .compact_heap(true)
-                            .diagnostics(true)
-                            .allocation_threshold(usize::MAX)
-                            .old_collection_interval(usize::MAX)
-                            .full_collection_interval(usize::MAX)
-                            .incremental_step_size(8)
-                            .max_pause_time_us(0)
-                            .build(),
-                    )
-                })
-        })
-    }))
+    std::iter::once(GarbageCollector::with_config(
+        Configuration::builder()
+            .diagnostics(true)
+            .allocation_threshold(usize::MAX)
+            .full_collection_interval(usize::MAX)
+            .incremental_step_size(8)
+            .build(),
+    ))
 }
 
 fn finish(gc: &GarbageCollector) -> Result<()> {
@@ -108,7 +85,6 @@ fn held_array_projection_allows_collection() -> Result<()> {
         gc.stop()?;
         assert!(child_weak.upgrade().is_none());
         assert_eq!(gc.managed_bytes(), 0);
-        assert_eq!(gc.diagnostics().active_payload_guards, 0);
     }
     Ok(())
 }

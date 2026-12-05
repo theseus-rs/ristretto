@@ -124,7 +124,12 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   return {
     async execute(next: Request) {
       if (stopped) {
-        emit({ id: next.id, type: 'error', message: 'Java session stopped. Restart the session.' });
+        emit({
+          id: next.id,
+          type: 'error',
+          message: 'Java session stopped. Restart the session.',
+          fatal: true,
+        });
         return false;
       }
       if (executing) {
@@ -185,7 +190,14 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
         executing = false;
       }
       // A caller may submit the next JShell input as soon as it receives ready.
-      if (terminal) emit(terminal);
+      const finalEvent = terminal as Event | undefined;
+      if (finalEvent) {
+        emit(
+          stopped && (finalEvent.type === 'error' || finalEvent.type === 'done')
+            ? { ...finalEvent, fatal: true }
+            : finalEvent,
+        );
+      }
       return !stopped;
     },
   };

@@ -64,12 +64,11 @@ jobs:
       - name: Check crate publishing
         run: cargo publish --workspace --dry-run --no-verify --locked
 
-      - name: Build the packaged native preview features
+      - name: Build the packaged native features
         run: |
           python3 .github/scripts/check-packaged-features.py \
             ristretto_gc \
-            ristretto_vm/execution-profile ristretto_vm/experimental-reference-dispatch \
-            ristretto_jit/experimental-reference-dispatch
+            ristretto_vm/execution-profile ristretto_vm/pause-recorder ristretto_vm/execution-measurement
 
       - name: Build the packaged WASI interpreter and collector
         run: |
@@ -519,9 +518,11 @@ jobs:
             --exclude ristretto_interpreter_bench \
             --exclude ristretto_java \
             --exclude ristretto_javac \
+            --exclude ristretto_javap \
             --exclude ristretto_playground \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
+            --exclude spring_boot \
             --exclude ristretto_vm
 
       # Keep host benchmark and subprocess helper tests on native runners, as for RISC-V above.
@@ -540,9 +541,11 @@ jobs:
             --exclude ristretto_interpreter_bench \
             --exclude ristretto_java \
             --exclude ristretto_javac \
+            --exclude ristretto_javap \
             --exclude ristretto_playground \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
+            --exclude spring_boot \
             --exclude ristretto_jit \
             --exclude ristretto_vm
 

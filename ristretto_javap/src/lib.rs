@@ -102,8 +102,9 @@ impl Disassembler {
 
     /// Parse and disassemble raw `.class` bytes into a [`String`].
     ///
-    /// When `metadata` is `None` and `-sysinfo` or `-v` is enabled, size and SHA-256 checksum
-    /// metadata are computed automatically from `bytes`.
+    /// When `-sysinfo` or `-v` is enabled, any missing `size` or `sha256` fields on `metadata`
+    /// (or both when `metadata` is `None`) are computed automatically from `bytes` while
+    /// preserving all caller-provided fields.
     ///
     /// # Errors
     ///
@@ -121,6 +122,10 @@ impl Disassembler {
 
     /// Parse raw `.class` bytes and write disassembly into `writer`.
     ///
+    /// When `-sysinfo` or `-v` is enabled, any missing `size` or `sha256` fields on `metadata`
+    /// (or both when `metadata` is `None`) are computed automatically from `bytes` while
+    /// preserving all caller-provided fields.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::ClassFile`] if `bytes` is not a valid class file, [`Error::Fmt`] on
@@ -133,13 +138,25 @@ impl Disassembler {
     ) -> Result<()> {
         let class_file = ClassFile::from_slice(bytes)?;
         let computed;
-        let effective_metadata = if let Some(meta) = metadata {
-            Some(meta)
-        } else if self.options.effective_sysinfo() {
+        let effective_metadata = if !self.options.effective_sysinfo() {
+            metadata
+        } else if let Some(meta) = metadata {
+            if meta.size.is_none() || meta.sha256.is_none() {
+                let mut merged = meta.clone();
+                if merged.size.is_none() {
+                    merged.size = Some(bytes.len());
+                }
+                if merged.sha256.is_none() {
+                    merged.sha256 = Some(options::compute_sha256(bytes));
+                }
+                computed = merged;
+                Some(&computed)
+            } else {
+                Some(meta)
+            }
+        } else {
             computed = ClassMetadata::from_bytes(bytes);
             Some(&computed)
-        } else {
-            None
         };
         self.write_class_file(writer, &class_file, effective_metadata)
     }

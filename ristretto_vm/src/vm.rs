@@ -8,7 +8,6 @@ use crate::flat_fast::AllocRefCache;
 use crate::intrinsic_methods::MethodRegistry;
 use crate::java_object::JavaObject;
 use crate::jit::Compiler;
-use crate::jit_runtime_helpers::SharedRuntime;
 use crate::method_ref_cache::MethodRefCache;
 use crate::module_system::ModuleSystem;
 use crate::monitor::MonitorRegistry;
@@ -76,8 +75,6 @@ pub struct VM {
     compiler: Option<Compiler>,
     #[cfg(feature = "execution-profile")]
     pub(crate) execution_recorder: Arc<crate::execution_profile::Recorder>,
-    /// Metadata shared by JIT runtime contexts in this VM.
-    jit_runtime: SharedRuntime,
     emergency_oom: OnceLock<Value>,
     /// Counter for generating unique hidden class name suffixes
     hidden_class_counter: AtomicU64,
@@ -122,6 +119,10 @@ pub struct VM {
 
 impl Drop for VM {
     fn drop(&mut self) {
+        // Wake threads parked inside synchronous Fast-JIT slow paths before aborting tasks.
+        if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
+            exit_state.begin_shutdown();
+        }
         // Abort all spawned thread tasks (especially daemon threads) before the GC
         // cleans up objects. Daemon tasks hold Gc<T> pointers to GC managed memory;
         // if the GC frees those objects first, the task cancellation code would access
@@ -221,7 +222,6 @@ impl VM {
                     compiler,
                     #[cfg(feature = "execution-profile")]
                     execution_recorder,
-                    jit_runtime: SharedRuntime::new(),
                     emergency_oom: OnceLock::new(),
                     hidden_class_counter: AtomicU64::new(1),
                     next_thread_id: AtomicU64::new(1),
@@ -434,7 +434,7 @@ impl VM {
         {
             // The JIT relies on `tokio::task::block_in_place` to bridge native helper
             // callbacks back into async class loading; that requires a multi-thread runtime.
-            // See `ristretto_vm::jit_runtime_helpers::run_async`.
+            // See `ristretto_vm::fast_jit::run_async_gc_safe`.
             if !matches!(
                 handle.runtime_flavor(),
                 tokio::runtime::RuntimeFlavor::MultiThread
@@ -553,40 +553,6 @@ impl VM {
             .is_some_and(|compiler| !compiler.is_interpreted())
     }
 
-    /// Explicitly prepare a method for experimental reference-bearing JIT dispatch.
-    ///
-    /// Requires the opt-in feature, an enabled native JIT and synchronous compilation.
-    /// Preparation admits only the experimental bytecode capability subset; callees
-    /// use their normal dispatch policy unless separately prepared. This does not
-    /// qualify production eligibility or GC frame-root guarantees.
-    ///
-    /// # Errors
-    /// Returns class/method resolution or compilation errors, capability rejection,
-    /// or an error if an intrinsic would intercept the requested compiled method.
-    #[cfg(feature = "experimental-reference-dispatch")]
-    pub async fn prepare_experimental_jit(
-        &self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Result<()> {
-        let compiler = self.compiler().ok_or_else(|| {
-            InternalError("Native JIT is unavailable for experimental preparation".to_owned())
-        })?;
-        let class = self.class(class_name).await?;
-        let method = class.try_get_method(method_name, descriptor)?;
-        if self
-            .method_registry()
-            .method(class.name(), method.name(), method.descriptor())
-            .is_some()
-        {
-            return Err(InternalError(
-                "An intrinsic intercepts the requested method".to_owned(),
-            ));
-        }
-        compiler.prepare_experimental(&class, &method)
-    }
-
     /// Snapshots lifetime execution/compilation coverage in an instrumented build.
     /// This diagnostic record does not qualify workload coverage or performance.
     #[cfg(feature = "execution-profile")]
@@ -627,7 +593,7 @@ impl VM {
     /// # Errors
     /// Rejects rearming, invalid limits, or an existing profile beyond the limits.
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -640,7 +606,7 @@ impl VM {
 
     /// Takes the terminal or incomplete measurement packet once, without invoking Java.
     #[cfg(all(
-        feature = "experimental-execution-measurement",
+        feature = "execution-measurement",
         target_os = "linux",
         target_has_atomic = "64"
     ))]
@@ -745,10 +711,6 @@ impl VM {
     /// JPMS access checks are performed at resolution time and cached.
     pub(crate) fn method_ref_cache(&self) -> &MethodRefCache {
         &self.method_ref_cache
-    }
-
-    pub(crate) fn jit_runtime(&self) -> &SharedRuntime {
-        &self.jit_runtime
     }
 
     /// Get the monitor registry.
@@ -1520,25 +1482,32 @@ impl VM {
         }
 
         // Abort all remaining threads (daemon threads, or any threads left after halt)
-        let halted = self.exit_code().is_some();
+        self.abort_remaining_threads(self.exit_code().is_none())
+            .await;
+
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn abort_remaining_threads(&self, daemons_only: bool) {
+        if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
+            exit_state.begin_shutdown();
+        }
         let mut remaining_handles = Vec::new();
         {
             let mut handles = self.thread_handles.write().await;
-            for (id, handle) in handles.iter_mut() {
-                if handle.daemon || halted {
+            for handle in handles.values_mut() {
+                if !daemons_only || handle.daemon {
                     handle.abort();
                     if let Some(join_handle) = handle.join_handle.take() {
-                        remaining_handles.push((*id, join_handle));
+                        remaining_handles.push(join_handle);
                     }
                 }
             }
         }
-        // Wait for aborted tasks to finish
-        for (_id, join_handle) in remaining_handles {
-            let _ = join_handle.await; // This will return Err(JoinError::Cancelled) which is expected
+        for join_handle in remaining_handles {
+            let _ = join_handle.await;
         }
-
-        Ok(())
     }
 
     /// Initiates JVM shutdown (e.g. in response to `SIGINT` or `SIGTERM`), invoking registered
@@ -1575,19 +1544,7 @@ impl VM {
         }
 
         // Fallback if java.lang.Shutdown was not loaded or exited without calling halt0.
-        let mut remaining_handles = Vec::new();
-        {
-            let mut handles = self.thread_handles.write().await;
-            for handle in handles.values_mut() {
-                handle.abort();
-                if let Some(join_handle) = handle.join_handle.take() {
-                    remaining_handles.push(join_handle);
-                }
-            }
-        }
-        for join_handle in remaining_handles {
-            let _ = join_handle.await;
-        }
+        self.abort_remaining_threads(false).await;
         Err(crate::Error::Exit(status))
     }
 

@@ -1,16 +1,12 @@
 use crate::Error::InvalidBlockAddress;
 use crate::Result;
-use crate::control_flow_graph::append_block_params;
-use crate::instruction::TRAP_INTERNAL_ERROR;
-use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use ahash::AHashMap;
 use cranelift::frontend::{FunctionBuilder, Switch};
-use cranelift::prelude::{Block, InstBuilder, IntCC, TrapCode, Value, types};
+use cranelift::prelude::{Block, InstBuilder, IntCC, types};
 use ristretto_classfile::attributes::{LookupSwitch, TableSwitch};
 
 const SHORT_BRANCH_BYTES: usize = size_of::<u8>() + size_of::<i16>();
-const WIDE_BRANCH_BYTES: usize = size_of::<u8>() + size_of::<i32>();
 
 /// # References
 ///
@@ -643,140 +639,6 @@ pub(crate) fn goto_w(
 
 /// # References
 ///
-/// - [JVMS §6.5.jsr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.jsr)
-pub(crate) fn jsr(
-    function_builder: &mut FunctionBuilder<'_>,
-    blocks: &AHashMap<usize, Block>,
-    stack: &mut OperandStack,
-    program_counter: usize,
-    address: i16,
-) -> Result<()> {
-    jsr_at(
-        function_builder,
-        blocks,
-        stack,
-        program_counter,
-        i32::from(address),
-        SHORT_BRANCH_BYTES,
-    )
-}
-
-/// # References
-///
-/// - [JVMS §6.5.jsr](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.jsr)
-/// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
-pub(crate) fn jsr_w(
-    function_builder: &mut FunctionBuilder<'_>,
-    blocks: &AHashMap<usize, Block>,
-    stack: &mut OperandStack,
-    program_counter: usize,
-    address: i32,
-) -> Result<()> {
-    jsr_at(
-        function_builder,
-        blocks,
-        stack,
-        program_counter,
-        address,
-        WIDE_BRANCH_BYTES,
-    )
-}
-
-fn jsr_at(
-    function_builder: &mut FunctionBuilder<'_>,
-    blocks: &AHashMap<usize, Block>,
-    stack: &mut OperandStack,
-    program_counter: usize,
-    address: i32,
-    length: usize,
-) -> Result<()> {
-    let next_address = program_counter
-        .checked_add(length)
-        .ok_or_else(|| InvalidBlockAddress(program_counter))?;
-    let value = function_builder
-        .ins()
-        .iconst(types::I32, i64::try_from(next_address)?);
-    stack.push(value)?;
-
-    let address = usize::try_from(i64::try_from(program_counter)? + i64::from(address))?;
-    let block = blocks
-        .get(&address)
-        .ok_or_else(|| InvalidBlockAddress(address))?;
-    let block_arguments = stack.as_block_arguments();
-    function_builder.ins().jump(*block, &block_arguments);
-    Ok(())
-}
-
-/// # References
-///
-/// - [JVMS §6.5.ret](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ret)
-pub(crate) fn ret(
-    function_builder: &mut FunctionBuilder<'_>,
-    blocks: &AHashMap<usize, Block>,
-    locals: &LocalVariables,
-    stack: &OperandStack,
-    index: u8,
-) -> Result<()> {
-    let index = u16::from(index);
-    ret_w(function_builder, blocks, locals, stack, index)
-}
-
-/// # References
-///
-/// - [JVMS §6.5.ret](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ret)
-/// - [JVMS §6.5.wide](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.wide)
-pub(crate) fn ret_w(
-    function_builder: &mut FunctionBuilder<'_>,
-    blocks: &AHashMap<usize, Block>,
-    locals: &LocalVariables,
-    stack: &OperandStack,
-    index: u16,
-) -> Result<()> {
-    let index = usize::from(index);
-    let return_address = locals.get_int(function_builder, index)?;
-
-    let mut sorted_block_entries: Vec<(&usize, &Block)> = blocks.iter().collect();
-    sorted_block_entries.sort_by_key(|(address, _)| *address);
-    let block_arguments = stack.as_block_arguments();
-
-    for (index, (address, block)) in sorted_block_entries.iter().enumerate() {
-        // If the address is 0, it means this is the entry block, which should not be used.
-        if **address == 0 {
-            continue;
-        }
-
-        let stack_types = stack.to_type_vec(function_builder);
-        let else_block = function_builder.create_block();
-        append_block_params(function_builder, else_block, &stack_types);
-
-        let address = i64::try_from(**address)?;
-        let block_address = function_builder.ins().iconst(types::I32, address);
-        let condition_value =
-            function_builder
-                .ins()
-                .icmp(IntCC::Equal, return_address, block_address);
-
-        function_builder.ins().brif(
-            condition_value,
-            **block,
-            &block_arguments,
-            else_block,
-            &block_arguments,
-        );
-
-        function_builder.switch_to_block(else_block);
-        // If this is the last block, create a trap, indicating an invalid RET address.
-        if index == sorted_block_entries.len() - 1 {
-            let trap_code = TrapCode::unwrap_user(TRAP_INTERNAL_ERROR);
-            function_builder.ins().trap(trap_code);
-        }
-    }
-
-    Ok(())
-}
-
-/// # References
-///
 /// - [JVMS §6.5.tableswitch](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.tableswitch)
 pub(crate) fn tableswitch(
     function_builder: &mut FunctionBuilder<'_>,
@@ -867,17 +729,4 @@ fn emit_switch(
         function_builder.ins().jump(target, &arguments);
     }
     Ok(())
-}
-
-/// # References
-///
-/// - [JVMS §6.5.return](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.return)
-pub(crate) fn r#return(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &OperandStack,
-    _return_pointer: Value,
-) {
-    // The caller initializes the result to JitValue::new() for a void return.
-    let stack_values = stack.as_slice();
-    function_builder.ins().return_(stack_values);
 }

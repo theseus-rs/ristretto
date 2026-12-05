@@ -56,7 +56,7 @@ impl Capture {
         })
     }
 
-    #[cfg(feature = "experimental-execution-measurement")]
+    #[cfg(feature = "execution-measurement")]
     pub fn identity(&self) -> Value {
         self.identity.clone()
     }

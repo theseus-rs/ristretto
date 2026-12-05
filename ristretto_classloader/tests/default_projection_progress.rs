@@ -1,6 +1,7 @@
 //! Default VM array projections must not make unrelated reclamation wait for a host guard.
 #![expect(clippy::panic_in_result_fn)]
-use ristretto_classloader::{GcObjectWeak, Reference, Result, Value, flat_array_alloc_size};
+use ristretto_classloader::gc_object::flat_array_alloc_size;
+use ristretto_classloader::{GcObjectWeak, Reference, Result, Value};
 use ristretto_gc::{Configuration, GarbageCollector};
 
 fn configuration(bytes: usize) -> Configuration {
@@ -8,7 +9,6 @@ fn configuration(bytes: usize) -> Configuration {
         max_heap_bytes: bytes,
         allocation_threshold: usize::MAX,
         incremental_step_size: 1,
-        max_pause_time_us: 0,
         ..Configuration::default()
     }
 }

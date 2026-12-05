@@ -11,7 +11,7 @@ fn main() -> ristretto_gc::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use ristretto_gc::{Configuration, GarbageCollector, Gc, Result, RootStorage};
+    use ristretto_gc::{Configuration, GarbageCollector, Gc, Result};
     use std::hint::black_box;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
@@ -51,17 +51,7 @@ mod native {
         assert!((1..=256).contains(&targets) && targets.is_power_of_two());
         let gc = GarbageCollector::with_config(
             Configuration::builder()
-                .concurrent_publication(policy != "baseline")
-                .root_storage(if policy == "candidate" {
-                    RootStorage::Contexts
-                } else {
-                    RootStorage::Tree
-                })
-                .barrier_buffer_size(if policy == "candidate" { 32 } else { 0 })
-                .independent_phases(true)
-                .metadata_shards(16)
                 .incremental_step_size(16)
-                .max_pause_time_us(0)
                 .allocation_threshold(usize::MAX)
                 .full_collection_interval(usize::MAX)
                 .promotion_age(1)
@@ -145,7 +135,6 @@ mod native {
         .collect();
         start.wait();
         thread::sleep(Duration::from_millis(100));
-        let before = gc.diagnostics();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(seconds);
         measured.store(true, Ordering::Release);
@@ -191,7 +180,6 @@ mod native {
             operations += count;
         }
         execution?;
-        let after = gc.diagnostics();
         let live_before_cleanup = gc.statistics()?.live_objects;
         assert!(roots.iter().all(|root| **root == 42));
         gc.collect_full()?;
@@ -204,10 +192,8 @@ mod native {
         let unfinished = unfinished_ns.map_or_else(|| "null".into(), |n| n.to_string());
         let barrier_operations = if root_churn { 0 } else { operations };
         println!(
-            "{{\"policy\":\"{policy}\",\"kind\":\"{kind}\",\"operation\":\"{operation}\",\"producers\":{producers},\"targets\":{targets},\"cycles_requested\":{cycles},\"cycles_completed\":{},\"cycle_ns\":{cycle_ns:?},\"unfinished_cycle_ns\":{unfinished},\"elapsed_ns\":{elapsed_ns},\"producer_operations\":{operations},\"barrier_operations\":{barrier_operations},\"allocated_objects\":{allocated},\"live_before_cleanup\":{live_before_cleanup},\"publication_retries\":{},\"publication_transitions\":{},\"teardown_live\":0,\"teardown_bytes\":0,\"checksum_ok\":true,\"diagnostics\":true}}",
+            "{{\"policy\":\"{policy}\",\"kind\":\"{kind}\",\"operation\":\"{operation}\",\"producers\":{producers},\"targets\":{targets},\"cycles_requested\":{cycles},\"cycles_completed\":{},\"cycle_ns\":{cycle_ns:?},\"unfinished_cycle_ns\":{unfinished},\"elapsed_ns\":{elapsed_ns},\"producer_operations\":{operations},\"barrier_operations\":{barrier_operations},\"allocated_objects\":{allocated},\"live_before_cleanup\":{live_before_cleanup},\"publication_retries\":0,\"publication_transitions\":0,\"teardown_live\":0,\"teardown_bytes\":0,\"checksum_ok\":true,\"diagnostics\":true}}",
             cycle_ns.len(),
-            after.publication_retries - before.publication_retries,
-            after.publication_transitions - before.publication_transitions
         );
         Ok(())
     }

@@ -10,9 +10,9 @@ A unified, zero-stop-the-world (zero-STW) **Generational Immix** mark-region gar
 
 Native hosts run concurrent background GC workers with asynchronous thread-local handshakes, 64 KiB Immix blocks, 256-byte line-hole recycling, TLAB bump-pointer allocation, and a coalescing Large Object Space (LOS). `wasm32-wasip2`, bare `wasm32-unknown-unknown` / `wasm64-unknown-unknown`, and the browser playground execute the identical collector state machine cooperatively via `step()` without requiring OS threads or shared Wasm memory.
 
-- [Architecture & Invariants](ARCHITECTURE.md)
-- [Performance Benchmarks vs. All OpenJDK 25 GCs & WASM/WASI](../benchmarks/gc/PERFORMANCE.md)
-- [GC Benchmark Suite](../benchmarks/gc/README.md)
+- [Architecture & Invariants](https://github.com/theseus-rs/ristretto/blob/main/ristretto_gc/ARCHITECTURE.md)
+- [Performance Benchmarks vs. All OpenJDK 25 GCs & WASM/WASI](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/gc/PERFORMANCE.md)
+- [GC Benchmark Suite](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/gc/README.md)
 
 ## Features
 
@@ -35,7 +35,6 @@ let gc = GarbageCollector::with_config(
         .promotion_age(2)
         .full_collection_interval(16)
         .incremental_step_size(1_000)
-        .max_pause_time_us(100)
         .build(),
 );
 gc.start();
@@ -46,10 +45,12 @@ gc.start();
 - `max_heap_bytes`: Defaults to `usize::MAX` (unlimited); set a finite cap to enforce a managed heap limit.
 - `threads`: `0` (default) spawns one native background worker; positive values select up to 8 workers. Ignored on WebAssembly where callers advance collection cooperatively.
 - `allocation_threshold`: Default 8 MiB (adaptively scaled on smaller bounded heaps).
-- `promotion_age`: Default `2` young cycles before block promotion to old generation.
-- `full_collection_interval`: Default `16` young cycles between scheduled full collections.
-- `incremental_step_size`: Default `1_000` objects/work units per incremental step.
-- `diagnostics(true)`: Enables detailed timing and contention counters via `gc.diagnostics()` (disabled by default to avoid hot-path overhead).
+- `promotion_age`: Default `2` young cycles before block promotion to old generation (minimum `1`).
+- `full_collection_interval`: Default `16` young cycles between scheduled full collections (minimum `1`).
+- `incremental_step_size`: Default `1_000` work units per incremental step.
+- `diagnostics(true)`: Enables allocation-free timing and contention counters via `gc.diagnostics()` (disabled by default).
+- `predictive_collection(true)`: Opts in to sampled full-cycle headroom prediction on bounded heaps (disabled by default).
+- `Configuration::pause_recorder`: Optional `Arc<PauseRecorder>` field available on Linux when the `pause-recorder` feature is enabled.
 
 ## Embedding & Root Discipline
 
@@ -64,15 +65,13 @@ gc.start();
 
 | Feature | Description | Default |
 |---|---|---|
-| `experimental-pause-recorder` | Linux-only preallocated `CLOCK_MONOTONIC` pause & collection-boundary recorder (`PauseRecorder`) | No |
-| `experimental-identity-index` | Alternative identity index backend | No |
-| `experimental-trace-projections` | Compatibility feature alias | No |
+| `pause-recorder` | Linux-only preallocated `CLOCK_MONOTONIC` pause & collection-boundary recorder (`PauseRecorder`) | No |
 
 ## License
 
 Licensed under either of
 
-* Apache License, Version 2.0, ([LICENSE-APACHE](../LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
-* MIT license ([LICENSE-MIT](../LICENSE-MIT) or https://opensource.org/licenses/MIT)
+* Apache License, Version 2.0, ([LICENSE-APACHE](https://github.com/theseus-rs/ristretto/blob/main/LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
+* MIT license ([LICENSE-MIT](https://github.com/theseus-rs/ristretto/blob/main/LICENSE-MIT) or https://opensource.org/licenses/MIT)
 
 at your option.

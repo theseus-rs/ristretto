@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { restoreState } from '../playground/state.ts';
+import { DraftPersistence, restoreState } from '../playground/state.ts';
 import { executionTarget } from '../shared/protocol.ts';
 
 test('migrates the existing Java draft and selected JDK', () => {
@@ -84,4 +84,23 @@ test('restores multi-file Java drafts and clamps invalid active file indices', (
     ],
     activeFile: 0,
   });
+});
+
+test('protects saved drafts while viewing an unedited shared URL', () => {
+  const normal = new DraftPersistence(false);
+  assert.equal(normal.canPersist, true);
+  assert.equal(normal.shouldRememberBeforeLanguageSwitch(), true);
+
+  const shared = new DraftPersistence(true);
+  assert.equal(shared.canPersist, false);
+  assert.equal(shared.shouldRememberBeforeLanguageSwitch(), false);
+
+  shared.markEdited();
+  assert.equal(shared.canPersist, true);
+  assert.equal(shared.shouldRememberBeforeLanguageSwitch(), true);
+
+  const switchedFromShared = new DraftPersistence(true);
+  assert.equal(switchedFromShared.shouldRememberBeforeLanguageSwitch(), false);
+  switchedFromShared.onLanguageSwitched();
+  assert.equal(switchedFromShared.canPersist, true);
 });

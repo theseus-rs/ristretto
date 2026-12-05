@@ -92,105 +92,101 @@ fn monitor(vm: &VM, value: &Value) -> Result<Arc<ristretto_types::monitor::Monit
 )]
 #[tokio::test]
 async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
-    for concurrent in [false, true] {
-        let gc = GarbageCollector::with_config(
-            ristretto_gc::Configuration::builder()
-                .threads(0)
-                .concurrent_publication(concurrent)
-                .root_storage(ristretto_gc::RootStorage::Contexts)
-                .max_heap_bytes(32 * 1024 * 1024)
-                .build(),
-        );
-        let mut config = ConfigurationBuilder::new()
-            .garbage_collector(gc.clone())
-            .class_path(class_path().await?);
-        if let Ok(home) = std::env::var("RISTRETTO_GC_JAVA_HOME") {
-            config = config.java_home(home.into());
-        }
-        let vm = VM::new(config.build()?).await?;
-        gc.stop()?;
-        assert_eq!(gc.registered_workers(), 0);
-        let thread = Thread::new(&Arc::downgrade(&vm), 333);
-        let class = vm.class("PortableMonitor").await?;
-        let method = class.try_get_method("spin", "([I)V")?;
-        assert!(!ristretto_jit::Compiler::can_compile(method.definition()));
-        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![0])).await?;
-        let lock = monitor(&vm, &array)?;
-        let weak = GcObjectWeak::new(owner(&array)?, ReferenceKind::Weak);
-        let parameters = [array];
-        let mut execution = Box::pin(thread.execute(&class, &method, &parameters));
-        assert!(
-            execution
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        assert!(
-            lock.is_owned_by(thread.id()),
-            "the bytecode must acquire its monitor"
-        );
-        let mut contender = Box::pin(lock.acquire(999));
-        assert!(
-            contender
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        let garbage = Value::try_new_object_async(&gc, Reference::IntArray(vec![7])).await?;
-        let garbage_weak = GcObjectWeak::new(owner(&garbage)?, ReferenceKind::Weak);
-        drop(garbage);
-        gc.collect_full()?;
-        gc.collect_full()?;
-        assert!(weak.upgrade().is_some());
-        assert!(garbage_weak.upgrade().is_none());
-        drop(execution);
-        assert!(thread.frames()?.is_empty());
-        assert!(!lock.is_owned_by(thread.id()));
-        assert!(matches!(
-            contender
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(
-            lock.release(999)?,
-            "both recursive entries must be released"
-        );
-        drop(contender);
-        drop(parameters);
-        gc.collect_full()?;
-        gc.collect_full()?;
-        assert!(weak.upgrade().is_none());
-
-        let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![1])).await?;
-        let lock = monitor(&vm, &array)?;
-        lock.acquire(999).await?;
-        let parameters = [array];
-        let mut waiting = Box::pin(thread.execute(&class, &method, &parameters));
-        assert!(
-            waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(waiting);
-        assert!(lock.is_owned_by(999));
-        assert!(lock.release(999)?);
-        assert_eq!(thread.execute(&class, &method, &parameters).await?, None);
-        assert!(!lock.is_owned_by(thread.id()));
-        assert!(thread.frames()?.is_empty());
-
-        let empty = Value::try_new_object_async(&gc, Reference::IntArray(vec![])).await?;
-        let lock = monitor(&vm, &empty)?;
-        let result = thread.execute(&class, &method, &[empty]).await;
-        assert!(
-            matches!(result, Err(ristretto_vm::Error::Throwable(_))),
-            "{result:?}"
-        );
-        assert!(!lock.is_owned_by(thread.id()));
-        lock.acquire(999).await?;
-        assert!(lock.release(999)?);
-        println!("portable monitor cancellation/reclamation passed: concurrent={concurrent}");
+    let gc = GarbageCollector::with_config(
+        ristretto_gc::Configuration::builder()
+            .threads(0)
+            .max_heap_bytes(32 * 1024 * 1024)
+            .build(),
+    );
+    let mut config = ConfigurationBuilder::new()
+        .garbage_collector(gc.clone())
+        .class_path(class_path().await?);
+    if let Ok(home) = std::env::var("RISTRETTO_GC_JAVA_HOME") {
+        config = config.java_home(home.into());
     }
+    let vm = VM::new(config.build()?).await?;
+    gc.stop()?;
+    assert_eq!(gc.registered_workers(), 0);
+    let thread = Thread::new(&Arc::downgrade(&vm), 333);
+    let class = vm.class("PortableMonitor").await?;
+    let method = class.try_get_method("spin", "([I)V")?;
+    assert!(ristretto_jit::rejection_in(class.class_file(), method.definition()).is_some());
+    let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![0])).await?;
+    let lock = monitor(&vm, &array)?;
+    let weak = GcObjectWeak::new(owner(&array)?, ReferenceKind::Weak);
+    let parameters = [array];
+    let mut execution = Box::pin(thread.execute(&class, &method, &parameters));
+    assert!(
+        execution
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(
+        lock.is_owned_by(thread.id()),
+        "the bytecode must acquire its monitor"
+    );
+    let mut contender = Box::pin(lock.acquire(999));
+    assert!(
+        contender
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let garbage = Value::try_new_object_async(&gc, Reference::IntArray(vec![7])).await?;
+    let garbage_weak = GcObjectWeak::new(owner(&garbage)?, ReferenceKind::Weak);
+    drop(garbage);
+    gc.collect_full()?;
+    gc.collect_full()?;
+    assert!(weak.upgrade().is_some());
+    assert!(garbage_weak.upgrade().is_none());
+    drop(execution);
+    assert!(thread.frames()?.is_empty());
+    assert!(!lock.is_owned_by(thread.id()));
+    assert!(matches!(
+        contender
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(
+        lock.release(999)?,
+        "both recursive entries must be released"
+    );
+    drop(contender);
+    drop(parameters);
+    gc.collect_full()?;
+    gc.collect_full()?;
+    assert!(weak.upgrade().is_none());
+
+    let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![1])).await?;
+    let lock = monitor(&vm, &array)?;
+    lock.acquire(999).await?;
+    let parameters = [array];
+    let mut waiting = Box::pin(thread.execute(&class, &method, &parameters));
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(waiting);
+    assert!(lock.is_owned_by(999));
+    assert!(lock.release(999)?);
+    assert_eq!(thread.execute(&class, &method, &parameters).await?, None);
+    assert!(!lock.is_owned_by(thread.id()));
+    assert!(thread.frames()?.is_empty());
+
+    let empty = Value::try_new_object_async(&gc, Reference::IntArray(vec![])).await?;
+    let lock = monitor(&vm, &empty)?;
+    let result = thread.execute(&class, &method, &[empty]).await;
+    assert!(
+        matches!(result, Err(ristretto_vm::Error::Throwable(_))),
+        "{result:?}"
+    );
+    assert!(!lock.is_owned_by(thread.id()));
+    lock.acquire(999).await?;
+    assert!(lock.release(999)?);
+    println!("portable monitor cancellation/reclamation passed");
     Ok(())
 }

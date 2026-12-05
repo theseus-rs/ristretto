@@ -211,13 +211,40 @@ fn build_resolver(options: &Options) -> Result<Resolver, ResolverError> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(
+        env::var_os("HOME"),
+        env::var_os("USERPROFILE"),
+        dirs::home_dir,
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn resolve_home_dir_from(
+    home: Option<OsString>,
+    user_profile: Option<OsString>,
+    fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    home.filter(|value| !value.is_empty())
+        .or_else(|| user_profile.filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .or_else(fallback)
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn local_maven_repository() -> Result<RemoteRepository, ResolverError> {
-    let home = env::var_os("HOME").ok_or_else(|| {
+    let home = resolve_home_dir().ok_or_else(|| {
         ResolverError::InvalidConfiguration(
-            "HOME is not set; cannot locate ~/.m2/repository".to_string(),
+            "home directory could not be determined (set HOME or USERPROFILE); cannot locate ~/.m2/repository"
+                .to_string(),
         )
     })?;
-    let path = PathBuf::from(home).join(".m2").join("repository");
+    local_maven_repository_at(&home)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn local_maven_repository_at(home: &Path) -> Result<RemoteRepository, ResolverError> {
+    let path = home.join(".m2").join("repository");
     if !path.is_dir() {
         return Err(ResolverError::InvalidConfiguration(format!(
             "local Maven repository does not exist: {}",
@@ -450,6 +477,46 @@ async fn wait_for_port(port: u16, timeout: Duration) -> ShowcaseResult {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_home_dir_from_fallback_order() {
+        assert_eq!(
+            resolve_home_dir_from(
+                Some(OsString::from("/unix/home")),
+                Some(OsString::from(r"C:\Users\dev")),
+                || Some(PathBuf::from("/fallback")),
+            ),
+            Some(PathBuf::from("/unix/home"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(
+                Some(OsString::new()),
+                Some(OsString::from(r"C:\Users\dev")),
+                || Some(PathBuf::from("/fallback")),
+            ),
+            Some(PathBuf::from(r"C:\Users\dev"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(None, Some(OsString::new()), || {
+                Some(PathBuf::from("/fallback"))
+            }),
+            Some(PathBuf::from("/fallback"))
+        );
+        assert_eq!(resolve_home_dir_from(None, None, || None), None);
+    }
+
+    #[test]
+    fn test_local_maven_repository_at() -> ShowcaseResult {
+        let temp_home = tempfile::tempdir()?;
+        assert!(local_maven_repository_at(temp_home.path()).is_err());
+
+        let m2_repo = temp_home.path().join(".m2").join("repository");
+        fs::create_dir_all(&m2_repo)?;
+        let repository = local_maven_repository_at(temp_home.path())?;
+        assert_eq!(repository.id, "maven-local");
+        assert!(repository.url.starts_with("file://"));
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires network access"]

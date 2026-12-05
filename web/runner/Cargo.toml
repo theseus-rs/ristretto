@@ -13,10 +13,10 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-ristretto_classfile = { path = "../../ristretto_classfile", version = "0.35.0" }
-ristretto_javac = { path = "../../ristretto_javac", version = "0.35.0", default-features = false }
-ristretto_javap = { path = "../../ristretto_javap", version = "0.35.0" }
-ristretto_vm = { path = "../../ristretto_vm", version = "0.35.0", default-features = false }
+ristretto_classfile = { path = "../../ristretto_classfile" }
+ristretto_javac = { path = "../../ristretto_javac", default-features = false }
+ristretto_javap = { path = "../../ristretto_javap" }
+ristretto_vm = { path = "../../ristretto_vm", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -25,5 +25,5 @@ tokio = { workspace = true }
 wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }
 
 [dev-dependencies]
-ristretto_classloader = { path = "../../ristretto_classloader", version = "0.35.0" }
+ristretto_classloader = { path = "../../ristretto_classloader" }
 tempfile = { workspace = true }

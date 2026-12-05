@@ -2,8 +2,8 @@
 authors.workspace = true
 categories.workspace = true
 description = "A Java compiler (javac) library and CLI."
-documentation = "https://theseus-rs.github.io/ristretto/ristretto_javac/"
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_javac/"
 keywords = ["java", "javac", "compiler", "cli"]
 license.workspace = true
 name = "ristretto_javac"

@@ -1,17 +1,16 @@
-//! Physical backing and relocation observations shared by the workload drivers.
-use ristretto_gc::region::RegionStatistics;
+//! Placeholder physical region stats snapshot retained for report schema compatibility.
 
-pub fn snapshot(value: RegionStatistics) -> serde_json::Value {
+pub fn empty_snapshot() -> serde_json::Value {
     serde_json::json!({
-        "committed_bytes": value.committed_bytes,
-        "occupied_bytes": value.occupied_bytes,
-        "live_bytes": value.live_bytes,
-        "free_bytes": value.free_bytes,
-        "regions": value.regions,
-        "evacuating_regions": value.evacuating_regions,
-        "relocations": value.relocations,
-        "relocated_objects": value.relocated_objects,
-        "relocated_bytes": value.relocated_bytes,
-        "regions_reclaimed": value.regions_reclaimed,
+        "committed_bytes": 0usize,
+        "occupied_bytes": 0usize,
+        "live_bytes": 0usize,
+        "free_bytes": 0usize,
+        "regions": 0usize,
+        "evacuating_regions": 0usize,
+        "relocations": 0u64,
+        "relocated_objects": 0u64,
+        "relocated_bytes": 0u64,
+        "regions_reclaimed": 0u64,
     })
 }

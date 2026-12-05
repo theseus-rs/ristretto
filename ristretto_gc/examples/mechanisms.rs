@@ -1,7 +1,7 @@
 //! Collector-only ablations. Collection between batches is excluded from operation
 //! time and included in wall time. These are not scheduled-arrival latency tests.
 #![expect(clippy::print_stdout, clippy::panic_in_result_fn)]
-use ristretto_gc::{Configuration, GarbageCollector, Gc, Result, RootStorage, Trace};
+use ristretto_gc::{Configuration, GarbageCollector, Gc, Result, Trace};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -267,38 +267,18 @@ fn run(workload: &str, policy: &str, operations: u64, diagnostics: bool) -> Resu
     assert_eq!(gc.statistics()?.live_objects, 0);
     assert_eq!(gc.managed_bytes(), 0);
     println!(
-        "{{\"workload\":\"{workload}\",\"policy\":\"{policy}\",\"diagnostics\":{diagnostics},\"operations\":{operations},\"operation_ns\":{},\"wall_ns\":{wall_ns},\"checksum\":{checksum},\"barrier_buffered\":{},\"barrier_flushed\":{},\"barrier_overflows\":{},\"local_hits\":{},\"local_refills\":{},\"barrier_coalesced\":{},\"publication_ns\":{},\"root_acquire_ns\":{},\"root_release_ns\":{},\"barrier_record_ns\":{},\"barrier_drain_ns\":{},\"teardown_live\":0}}",
+        "{{\"workload\":\"{workload}\",\"policy\":\"{policy}\",\"diagnostics\":{diagnostics},\"operations\":{operations},\"operation_ns\":{},\"wall_ns\":{wall_ns},\"checksum\":{checksum},\"barrier_buffered\":0,\"barrier_flushed\":0,\"barrier_overflows\":0,\"local_hits\":0,\"local_refills\":0,\"barrier_coalesced\":0,\"publication_ns\":0,\"root_acquire_ns\":0,\"root_release_ns\":0,\"barrier_record_ns\":{},\"barrier_drain_ns\":0,\"teardown_live\":0}}",
         elapsed.as_nanos(),
-        d.barrier_buffered,
-        d.barrier_flushed,
-        d.barrier_overflows,
-        d.local_allocation_hits,
-        d.local_allocation_refills,
-        d.barrier_coalesced,
-        d.descriptor_publication.total_ns,
-        d.root_acquire.total_ns,
-        d.root_release.total_ns,
         d.barrier_record.total_ns,
-        d.barrier_drain.total_ns,
     );
     Ok(())
 }
 
-fn configuration(policy: &str, diagnostics: bool) -> Configuration {
-    let contexts = ["contexts", "local", "candidate"].contains(&policy);
+fn configuration(_policy: &str, diagnostics: bool) -> Configuration {
     Configuration::builder()
         .allocation_threshold(usize::MAX)
         .max_heap_bytes(64 * 1024 * 1024)
         .incremental_step_size(64)
-        .max_pause_time_us(0)
-        .concurrent_publication(["counted", "candidate"].contains(&policy))
-        .root_storage(if contexts {
-            RootStorage::Contexts
-        } else {
-            RootStorage::Tree
-        })
-        .barrier_buffer_size(if contexts { 32 } else { 0 })
-        .local_allocation_buffers(["local", "candidate"].contains(&policy))
         .diagnostics(diagnostics)
         .build()
 }

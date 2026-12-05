@@ -12,9 +12,11 @@
 
 #![allow(unsafe_code)]
 
+#[doc(hidden)]
 pub mod arena;
-mod buffer;
+#[doc(hidden)]
 pub mod cell;
+#[doc(hidden)]
 pub mod clock;
 mod collector;
 mod config;
@@ -22,28 +24,31 @@ mod diagnostics;
 mod error;
 mod finalizer;
 mod gc;
+#[doc(hidden)]
 pub mod handles;
+#[doc(hidden)]
 pub mod handshake;
+#[doc(hidden)]
 pub mod header;
 mod identity;
 #[cfg(all(
-    feature = "experimental-pause-recorder",
+    feature = "pause-recorder",
     target_os = "linux",
     target_has_atomic = "64"
 ))]
 pub mod pause_recorder;
-pub mod region;
 mod root_guard;
+#[doc(hidden)]
 pub mod sync;
+#[doc(hidden)]
 pub mod tlab;
 mod trace_owner;
 mod weak;
 
-pub use buffer::HeapBuffer;
 pub use collector::{
     CollectionKind, GarbageCollector, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
 };
-pub use config::{Configuration, ConfigurationBuilder, RootStorage, Statistics};
+pub use config::{Configuration, ConfigurationBuilder, Statistics};
 pub use diagnostics::{Diagnostics, TimingStatistics};
 pub use error::{Error, Result};
 pub use finalizer::Finalize;

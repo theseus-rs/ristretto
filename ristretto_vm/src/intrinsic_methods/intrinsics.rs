@@ -11,7 +11,7 @@ macro_rules! registry {
                 let mut registry = IntrinsicRegistry::new(&$version);
                 ristretto_intrinsics::register(&mut registry)?;
                 #[cfg(all(
-                    feature = "experimental-pause-recorder",
+                    feature = "pause-recorder",
                     target_os = "linux",
                     target_has_atomic = "64"
                 ))]

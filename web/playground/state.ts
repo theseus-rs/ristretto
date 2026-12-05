@@ -26,6 +26,31 @@ export type PlaygroundState = {
 export const storageKey = 'ristretto-playground-source-v2';
 export const legacyStorageKey = 'ristretto-playground-source-v1';
 
+/** Protects saved localStorage drafts while viewing an unedited shared `#code=...` URL. */
+export class DraftPersistence {
+  private dirty: boolean;
+
+  constructor(fromSharedUrl: boolean) {
+    this.dirty = !fromSharedUrl;
+  }
+
+  get canPersist(): boolean {
+    return this.dirty;
+  }
+
+  markEdited(): void {
+    this.dirty = true;
+  }
+
+  shouldRememberBeforeLanguageSwitch(): boolean {
+    return this.dirty;
+  }
+
+  onLanguageSwitched(): void {
+    this.dirty = true;
+  }
+}
+
 export function sanitizeExtraFiles(raw: unknown): SourceFile[] {
   if (!Array.isArray(raw)) return [];
   const result: SourceFile[] = [];

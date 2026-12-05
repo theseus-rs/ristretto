@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 #![expect(clippy::print_stdout, clippy::panic_in_result_fn)]
 use portable_atomic::AtomicU64;
-use ristretto_gc::{Configuration, GarbageCollector, Gc, RootStorage, Trace};
+use ristretto_gc::{Configuration, GarbageCollector, Gc, Trace};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::Ordering;
 
@@ -94,7 +94,7 @@ unsafe impl Trace for Payload {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     let policy = args.get(1).map_or("candidate", String::as_str);
-    let candidate = match policy {
+    let _candidate = match policy {
         "baseline" => false,
         "candidate" => true,
         _ => return Err("expected baseline or candidate".into()),
@@ -116,15 +116,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Configuration::builder()
             .allocation_threshold(usize::MAX)
             .max_heap_bytes(64 * 1024 * 1024)
-            .max_pause_time_us(0)
-            .root_storage(if candidate {
-                RootStorage::Contexts
-            } else {
-                RootStorage::Tree
-            })
-            .barrier_buffer_size(if candidate { 32 } else { 0 })
-            .local_allocation_buffers(candidate)
-            .concurrent_publication(candidate)
             .build(),
     );
     let context = gc.register_context();

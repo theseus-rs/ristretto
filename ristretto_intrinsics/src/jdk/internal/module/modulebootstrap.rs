@@ -216,17 +216,24 @@ async fn populate_module_edges<T: Thread + 'static>(
     module_map: &HashMap<String, Value>,
 ) -> Result<()> {
     // Populate reads sets
+    let mut read_all_unnamed_modules = Vec::new();
     for rm in resolved_config.modules() {
         if let Some(module_value) = module_map.get(rm.name()) {
-            let reads_set = create_java_set_from_values(
-                thread,
-                rm.reads()
-                    .iter()
-                    .filter_map(|read_name| module_map.get(read_name)),
-            )
-            .await?;
+            let mut reads = Vec::new();
+            let mut reads_all_unnamed = rm.descriptor().is_automatic();
+            for read_name in rm.reads() {
+                if read_name == "ALL-UNNAMED" {
+                    reads_all_unnamed = true;
+                } else if let Some(target) = module_map.get(read_name) {
+                    reads.push(target);
+                }
+            }
+            let reads_set = create_java_set_from_values(thread, reads.into_iter()).await?;
             let mut module_ref = module_value.as_object_mut()?;
             module_ref.set_value_unchecked("reads", reads_set)?;
+            if reads_all_unnamed {
+                read_all_unnamed_modules.push(module_value.clone());
+            }
         }
     }
     debug!("Populated module reads");
@@ -275,6 +282,19 @@ async fn populate_module_edges<T: Thread + 'static>(
             )
             .await?;
         }
+    }
+
+    // `java.lang.Module.canRead(other)` only checks `Module$ReflectionData.reads` (not
+    // `Module.reads`) when `other` is unnamed, so register `ALL-UNNAMED` read edges via
+    // `Module.implAddReadsAllUnnamed()` just as OpenJDK's `ModuleBootstrap` does.
+    for module_value in read_all_unnamed_modules {
+        thread
+            .invoke(
+                "java.lang.Module",
+                "implAddReadsAllUnnamed()V",
+                std::slice::from_ref(&module_value),
+            )
+            .await?;
     }
 
     Ok(())

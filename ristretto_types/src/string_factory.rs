@@ -406,16 +406,13 @@ mod tests {
         test_utils::class("java/lang/String", fields)
     }
 
-    fn collector(compact: bool, limit: usize) -> Arc<GarbageCollector> {
+    fn collector(_compact: bool, limit: usize) -> Arc<GarbageCollector> {
         GarbageCollector::with_config(
             ristretto_gc::Configuration::builder()
-                .compact_heap(compact)
                 .diagnostics(true)
-                .region_layout(128 * 1024, 4096)
                 .max_heap_bytes(limit)
                 .allocation_threshold(usize::MAX)
                 .incremental_step_size(1)
-                .max_pause_time_us(0)
                 .build(),
         )
     }
@@ -424,11 +421,6 @@ mod tests {
         gc.collect_full()?;
         gc.collect_full()?;
         assert_eq!(gc.managed_bytes(), 0);
-        assert_eq!(gc.diagnostics().allocation_waiters, 0);
-        if let Some(heap) = gc.region_heap() {
-            let stats = heap.statistics();
-            assert_eq!(stats.occupied_bytes, 0);
-        }
         Ok(())
     }
 
@@ -526,7 +518,6 @@ mod tests {
                 assert!(source.as_byte_vec_ref()?.iter().all(|&byte| byte == 7));
                 assert!(gc.diagnostics().async_allocation_recovery.count > 0);
                 assert_eq!(gc.diagnostics().allocation_recovery.count, 0);
-                assert_eq!(gc.diagnostics().allocation_waiters, 0);
                 drop(source);
                 assert_released(&gc)?;
             }

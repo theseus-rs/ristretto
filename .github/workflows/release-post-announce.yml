@@ -14,7 +14,7 @@ on:
 
 # Keep all nightly builds on the same toolchain and avoid channel updates during a run.
 env:
-  NIGHTLY_TOOLCHAIN: nightly-2026-09-04
+  NIGHTLY_TOOLCHAIN: nightly-2026-12-03
 
 jobs:
   upload-assets:

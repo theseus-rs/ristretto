@@ -29,7 +29,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Configuration::builder()
             .allocation_threshold(usize::MAX)
             .incremental_step_size(128)
-            .max_pause_time_us(100)
             .full_collection_interval(usize::MAX)
             .build(),
     );

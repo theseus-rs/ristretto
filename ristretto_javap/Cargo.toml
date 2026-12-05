@@ -2,8 +2,8 @@
 authors.workspace = true
 categories.workspace = true
 description = "A Java 25 compliant javap disassembler library and CLI."
-documentation = "https://theseus-rs.github.io/ristretto/ristretto_javap/"
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_javap/"
 keywords = ["java", "javap", "disassembler", "bytecode", "cli"]
 license.workspace = true
 name = "ristretto_javap"

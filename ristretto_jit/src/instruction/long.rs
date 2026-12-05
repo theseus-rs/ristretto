@@ -1,8 +1,8 @@
+use crate::Result;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use crate::{Result, jit_value};
 use cranelift::frontend::FunctionBuilder;
-use cranelift::prelude::{InstBuilder, IntCC, Value, types};
+use cranelift::prelude::{InstBuilder, IntCC, types};
 
 const SHIFT_DISTANCE_MASK: i64 = (i64::BITS - 1) as i64;
 
@@ -222,44 +222,6 @@ pub(crate) fn lmul(
 }
 
 /// # References
-/// - [JVMS §6.5.ldiv](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.ldiv)
-pub(crate) fn ldiv(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-) -> Result<()> {
-    let value2 = stack.pop_long(function_builder)?;
-    let value1 = stack.pop_long(function_builder)?;
-    let value = function_builder.ins().sdiv(value1, value2);
-    // TODO: Handle division by zero
-    // stack.push_long(
-    //     value1
-    //         .checked_div(value2)
-    //         .ok_or(ArithmeticException("/ by zero".to_string()))?,
-    // )?;
-    stack.push_long(function_builder, value)?;
-    Ok(())
-}
-
-/// # References
-/// - [JVMS §6.5.lrem](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lrem)
-pub(crate) fn lrem(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-) -> Result<()> {
-    let value2 = stack.pop_long(function_builder)?;
-    let value1 = stack.pop_long(function_builder)?;
-    let value = function_builder.ins().srem(value1, value2);
-    // TODO: Handle division by zero
-    // stack.push_long(
-    //     value1
-    //         .checked_rem(value2)
-    //         .ok_or(ArithmeticException("/ by zero".to_string()))?,
-    // )?;
-    stack.push_long(function_builder, value)?;
-    Ok(())
-}
-
-/// # References
 /// - [JVMS §6.5.lneg](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lneg)
 pub(crate) fn lneg(
     function_builder: &mut FunctionBuilder<'_>,
@@ -385,15 +347,4 @@ pub(crate) fn lcmp(
     let result = function_builder.ins().select(is_greater, one, result);
     stack.push_int(function_builder, result)?;
     Ok(())
-}
-
-/// # References
-/// - [JVMS §6.5.lreturn](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lreturn)
-pub(crate) fn lreturn(
-    function_builder: &mut FunctionBuilder<'_>,
-    stack: &mut OperandStack,
-    return_pointer: Value,
-) -> Result<()> {
-    let value = stack.pop_long(function_builder)?;
-    super::emit_value_return(function_builder, return_pointer, jit_value::I64, value)
 }

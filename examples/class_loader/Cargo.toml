@@ -10,7 +10,7 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-ristretto_classloader = { path = "../../ristretto_classloader", version = "0.35.0" }
+ristretto_classloader = { path = "../../ristretto_classloader" }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { workspace = true }

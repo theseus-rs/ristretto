@@ -24,7 +24,7 @@ Two measurement regimes are supported:
 
 ## Build and Run
 
-Requires Linux, Python 3.11+, GNU `/usr/bin/time`, and a local JDK 24+ installation (and `wasmtime` + `wasm32-wasip2` target for WASI runs).
+Requires Linux, Python 3.11+, GNU `/usr/bin/time`, and a local JDK 25+ installation (and `wasmtime` + `wasm32-wasip2` target for WASI runs).
 
 ```sh
 # Build native benchmark driver

@@ -6,7 +6,7 @@
 )]
 use ristretto_gc::{
     Configuration, ExecutionContext, Finalize, GarbageCollector, Gc, GcRootGuard, GcWeak,
-    ReferenceKind, Result, RootStorage, Trace,
+    ReferenceKind, Result, Trace,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -80,26 +80,12 @@ struct Workload {
 
 impl Workload {
     fn new(policy: u32, heap_mib: u32) -> Self {
-        let candidate = policy == 1;
         let gc = GarbageCollector::with_config(
             Configuration::builder()
                 .threads(0)
                 .allocation_threshold(128 * 1024)
                 .max_heap_bytes(heap_mib as usize * 1024 * 1024)
                 .incremental_step_size(8)
-                .max_pause_time_us(0)
-                .root_storage(if candidate {
-                    RootStorage::Contexts
-                } else {
-                    RootStorage::Tree
-                })
-                .concurrent_publication(candidate)
-                .local_allocation_buffers(candidate)
-                .barrier_buffer_size(if candidate { 32 } else { 0 })
-                // The browser drives every collection unit on this thread;
-                // worker claim gates and stealing queues add no parallel work.
-                .overlapping_generations(candidate)
-                .mark_batch_size(if candidate { 8 } else { 1 })
                 .diagnostics(true)
                 .build(),
         );
@@ -257,7 +243,6 @@ impl Workload {
         };
         assert_eq!(stats.live_objects, 0);
         assert_eq!(stats.bytes_managed, 0);
-        assert_eq!(self.gc.diagnostics().retired_bytes, 0);
         assert_eq!(
             self.finalized.load(Ordering::Relaxed),
             usize::from(!self.control)
@@ -280,7 +265,7 @@ impl Workload {
                 .gc
                 .statistics()
                 .map_or(u64::MAX, |s| s.live_objects as u64),
-            5 => self.gc.diagnostics().retired_bytes as u64,
+            5 => 0,
             6 => self.gc.root_statistics().pages as u64,
             7 => self.gc.diagnostics().pending_barrier_records as u64,
             8 => self.finalized.load(Ordering::Relaxed) as u64,

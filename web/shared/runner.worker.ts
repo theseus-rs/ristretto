@@ -35,6 +35,7 @@ scope.onmessage = async ({
       id: request.id,
       type: 'error',
       message: error instanceof Error ? error.message : String(error),
+      fatal: true,
     });
   } finally {
     activeId = undefined;

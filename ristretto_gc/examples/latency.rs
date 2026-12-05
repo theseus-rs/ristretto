@@ -26,7 +26,6 @@ fn main() -> Result<()> {
     let gc = GarbageCollector::with_config(
         Configuration::builder()
             .allocation_threshold(256 * 1024)
-            .max_pause_time_us(100)
             .incremental_step_size(128)
             .full_collection_interval(64)
             .build(),
@@ -64,7 +63,6 @@ fn main() -> Result<()> {
     let cooperative = GarbageCollector::with_config(
         Configuration::builder()
             .allocation_threshold(usize::MAX)
-            .max_pause_time_us(100)
             .incremental_step_size(128)
             .build(),
     );

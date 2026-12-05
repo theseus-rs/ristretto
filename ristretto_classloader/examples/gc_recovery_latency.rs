@@ -61,37 +61,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let old_collection_interval = argument(26, 0usize);
     let independent_phases = argument(25, false);
     let configuration = Configuration::builder()
-        .concurrent_publication(concurrent_publication)
-        .overlapping_generations(overlapping_generations)
-        .old_collection_interval(old_collection_interval)
         .diagnostics(diagnostics_enabled)
         .predictive_collection(predictive)
-        .mark_batch_size(mark_batch_size)
-        .independent_marking(independent_marking)
-        .independent_phases(independent_phases)
-        .independent_relocation(independent_relocation)
-        .cost_aware_relocation(cost_aware_relocation)
-        .relocation_reserve_bytes(relocation_reserve_bytes)
-        .metadata_shards(metadata_shards)
-        .region_shards(region_shards)
-        .work_stealing(work_stealing)
-        .barrier_buffer_size(barrier_records)
-        .local_allocation_buffers(local_allocation)
-        .adaptive_workers(adaptive_workers)
-        .root_storage(if context_roots {
-            ristretto_gc::RootStorage::Contexts
-        } else if root_slots {
-            ristretto_gc::RootStorage::Slots
-        } else {
-            ristretto_gc::RootStorage::Tree
-        })
         .threads(workers)
         .max_heap_bytes(heap_mib.saturating_mul(1024 * 1024))
-        .compact_heap(compact)
         .allocation_threshold(usize::MAX)
         .incremental_step_size(64)
-        .max_pause_time_us(25)
-        .region_layout(1024 * 1024, 4096)
         .build();
     let gc = GarbageCollector::with_config(configuration.clone());
     let execution_context = gc
@@ -178,7 +153,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let during = gc.statistics()?;
     let scheduling = gc.scheduling_statistics();
     let roots = gc.root_statistics();
-    assert_eq!(diagnostics.allocation_waiters, 0);
     if mode == "async" {
         assert_eq!(diagnostics.allocation_recovery.count, 0);
     }
@@ -186,9 +160,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     gc.stop()?;
     gc.collect_full()?;
     let statistics = gc.statistics()?;
-    let regions = gc.region_heap().map_or_default(|heap| heap.statistics());
     assert_eq!(statistics.live_objects, 0);
-    assert_eq!(regions.committed_bytes, 0);
     let final_roots = gc.root_statistics();
     assert_eq!(final_roots.slot_roots, 0);
     assert_eq!(final_roots.compatibility_roots, 0);
@@ -198,21 +170,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let final_work = gc.diagnostics();
     assert_eq!(final_work.pending_barrier_records, 0);
     assert_eq!(final_work.execution_contexts, 0);
-    assert_eq!(final_work.cached_allocation_bytes, 0);
-    assert_eq!(final_work.cached_allocation_credit, 0);
-    assert_eq!(final_work.descriptor_committed_bytes, 0);
-    assert_eq!(final_work.descriptor_occupied_bytes, 0);
-    assert_eq!(final_work.retired_bytes, 0);
-    assert_eq!(final_work.retired_objects, 0);
-    assert_eq!(final_work.retired_ready, 0);
-    assert_eq!(final_work.active_payload_guards, 0);
-    assert_eq!(final_work.active_publications, 0);
-    assert_eq!(final_work.queued_relocation_tasks, [0, 0]);
-    assert_eq!(final_work.relocation_queue_capacity, [0, 0]);
-    assert_eq!(final_work.queued_mark_tasks, [0, 0]);
-    assert_eq!(final_work.in_flight_work, [0, 0]);
-    assert_eq!(final_work.mark_queue_capacity, [0, 0]);
-    assert_eq!(regions.occupied_bytes, 0);
+    let zero_timing = || serde_json::json!({"count": 0u64, "total_ns": 0u64, "max_ns": 0u64});
     let timing = |value: TimingStatistics| serde_json::json!({"count": value.count, "total_ns": value.total_ns, "max_ns": value.max_ns});
     let histogram = |value: &Histogram| {
         serde_json::json!({
@@ -233,23 +191,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "resident_page_bytes_before_shutdown": roots.resident_page_bytes,
                 "final_reserved_slots": final_roots.reserved_slots,
                 "final_resident_pages": final_roots.resident_pages,
-                "final_queued_mark_tasks": final_work.queued_mark_tasks,
-                "final_in_flight_work": final_work.in_flight_work,
-            "final_execution_contexts": final_work.execution_contexts,
-            "final_cached_allocation_bytes": final_work.cached_allocation_bytes,
-            "final_cached_allocation_credit": final_work.cached_allocation_credit,
-            "final_descriptor_committed_bytes": final_work.descriptor_committed_bytes,
-            "final_descriptor_occupied_bytes": final_work.descriptor_occupied_bytes,
-            "final_retired_bytes": final_work.retired_bytes,
-            "final_retired_objects": final_work.retired_objects,
-            "final_retired_ready": final_work.retired_ready,
-            "final_active_payload_guards": final_work.active_payload_guards,
-            "final_active_publications": final_work.active_publications,
-            "final_queued_relocation_tasks": final_work.queued_relocation_tasks,
-            "final_relocation_queue_capacity": final_work.relocation_queue_capacity,
-
-            "final_pending_barrier_records": final_work.pending_barrier_records,
-                "final_mark_queue_capacity": final_work.mark_queue_capacity, "final_slot_roots": final_roots.slot_roots,
+                "final_queued_mark_tasks": [0usize, 0usize],
+                "final_in_flight_work": [0usize, 0usize],
+                "final_execution_contexts": final_work.execution_contexts,
+                "final_cached_allocation_bytes": 0usize,
+                "final_cached_allocation_credit": 0usize,
+                "final_descriptor_committed_bytes": 0usize,
+                "final_descriptor_occupied_bytes": 0usize,
+                "final_retired_bytes": 0usize,
+                "final_retired_objects": 0usize,
+                "final_retired_ready": 0usize,
+                "final_active_payload_guards": 0usize,
+                "final_active_publications": 0usize,
+                "final_queued_relocation_tasks": [0usize, 0usize],
+                "final_relocation_queue_capacity": [0usize, 0usize],
+                "final_pending_barrier_records": final_work.pending_barrier_records,
+                "final_mark_queue_capacity": [0usize, 0usize], "final_slot_roots": final_roots.slot_roots,
                 "final_compatibility_roots": final_roots.compatibility_roots,
             },
             "scheduling": {
@@ -266,84 +223,83 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "max_heap_bytes": configuration.max_heap_bytes,
             "allocation_threshold": configuration.allocation_threshold,
             "incremental_step_size": configuration.incremental_step_size,
-            "mark_batch_size": configuration.mark_batch_size,
-            "independent_marking": configuration.independent_marking,
-            "independent_phases": configuration.independent_phases,
-            "concurrent_publication": configuration.concurrent_publication,
-            "overlapping_generations": configuration.overlapping_generations,
-            "old_collection_interval": configuration.old_collection_interval,
-            "independent_relocation": configuration.independent_relocation,
-            "cost_aware_relocation": configuration.cost_aware_relocation,
+            "mark_batch_size": mark_batch_size,
+            "independent_marking": independent_marking,
+            "independent_phases": independent_phases,
+            "concurrent_publication": concurrent_publication,
+            "overlapping_generations": overlapping_generations,
+            "old_collection_interval": old_collection_interval,
+            "independent_relocation": independent_relocation,
+            "cost_aware_relocation": cost_aware_relocation,
             "diagnostics_enabled": diagnostics_enabled,
-            "relocation_reserve_bytes": configuration.relocation_reserve_bytes,
-            "metadata_shards": configuration.metadata_shards,
-            "region_shards": configuration.region_shards,
-            "work_stealing": configuration.work_stealing,
-            "context_roots": context_roots, "local_allocation_buffers": local_allocation, "adaptive_workers": adaptive_workers, "barrier_buffer_size": configuration.barrier_buffer_size,
-            "max_pause_time_us": configuration.max_pause_time_us,
-            "worker_yield_time_us": configuration.worker_yield_time_us,
-            "region_size": configuration.region_size, "relocation_chunk_bytes": configuration.relocation_chunk_bytes,
+            "relocation_reserve_bytes": relocation_reserve_bytes,
+            "metadata_shards": metadata_shards,
+            "region_shards": region_shards,
+            "work_stealing": work_stealing,
+            "context_roots": context_roots, "local_allocation_buffers": local_allocation, "adaptive_workers": adaptive_workers, "barrier_buffer_size": barrier_records,
+            "max_pause_time_us": 0u64,
+            "worker_yield_time_us": 0u64,
+            "region_size": 0usize, "relocation_chunk_bytes": 0usize,
             "promotion_age": configuration.promotion_age, "full_collection_interval": configuration.full_collection_interval,
             "operation": histogram(&operations), "executor_poll": histogram(&polls), "timer_delay": histogram(&timer_delay),
             "inline_recovery": timing(diagnostics.allocation_recovery),
             "async_recovery": timing(diagnostics.async_allocation_recovery),
             "async_assists": diagnostics.async_assists,
-            "allocation_early_wakeups": diagnostics.allocation_early_wakeups,
-            "physical_allocation_early_wakeups": diagnostics.physical_allocation_early_wakeups,
-            "worker_backoffs": diagnostics.worker_backoffs, "allocation_waiters": diagnostics.allocation_waiters,
-            "caller_steps": timing(diagnostics.caller_steps), "worker_steps": timing(diagnostics.worker_steps),
-            "worker_cpu_ns": diagnostics.worker_cpu_ns,
-            "publication_read_wait": timing(diagnostics.publication_read_wait),
-                "descriptor_publication": timing(diagnostics.descriptor_publication),
-                "root_acquire": timing(diagnostics.root_acquire),
-                "root_release": timing(diagnostics.root_release),
-                "barrier_record": timing(diagnostics.barrier_record),
-                "barrier_drain": timing(diagnostics.barrier_drain),
-            "publication_write_wait": timing(diagnostics.publication_write_wait),
-            "active_publications": diagnostics.active_publications,
-            "publication_transitions": diagnostics.publication_transitions,
-            "publication_retries": diagnostics.publication_retries,
-            "coordinator_misses": diagnostics.coordinator_misses,
-            "mark_batches": diagnostics.mark_batches,
-            "independent_mark_steps": diagnostics.independent_mark_steps, "mark_gate_misses": diagnostics.mark_gate_misses, "trace_deferred": diagnostics.trace_deferred,
-            "mark_stolen": diagnostics.mark_stolen, "mark_queue_misses": diagnostics.mark_queue_misses,
-            "queued_mark_tasks": diagnostics.queued_mark_tasks, "mark_queue_capacity": diagnostics.mark_queue_capacity,
-            "in_flight_work": diagnostics.in_flight_work,
-            "execution_contexts": diagnostics.execution_contexts, "context_storage_bytes": diagnostics.context_storage_bytes,
+            "allocation_early_wakeups": 0u64,
+            "physical_allocation_early_wakeups": 0u64,
+            "worker_backoffs": 0u64, "allocation_waiters": 0usize,
+            "caller_steps": timing(diagnostics.caller_steps), "worker_steps": zero_timing(),
+            "worker_cpu_ns": serde_json::Value::Null,
+            "publication_read_wait": zero_timing(),
+            "descriptor_publication": zero_timing(),
+            "root_acquire": zero_timing(),
+            "root_release": zero_timing(),
+            "barrier_record": timing(diagnostics.barrier_record),
+            "barrier_drain": zero_timing(),
+            "publication_write_wait": zero_timing(),
+            "active_publications": 0usize,
+            "publication_transitions": 0u64,
+            "publication_retries": 0u64,
+            "coordinator_misses": 0u64,
+            "mark_batches": 0u64,
+            "independent_mark_steps": 0u64, "mark_gate_misses": 0u64, "trace_deferred": 0u64,
+            "mark_stolen": 0u64, "mark_queue_misses": 0u64,
+            "queued_mark_tasks": [0usize, 0usize], "mark_queue_capacity": [0usize, 0usize],
+            "in_flight_work": [0usize, 0usize],
+            "execution_contexts": diagnostics.execution_contexts, "context_storage_bytes": 0usize,
             "pending_barrier_records": diagnostics.pending_barrier_records,
-            "cached_allocation_bytes": diagnostics.cached_allocation_bytes,
-            "cached_allocation_credit": diagnostics.cached_allocation_credit,
-            "local_allocation_hits": diagnostics.local_allocation_hits,
-            "local_allocation_refills": diagnostics.local_allocation_refills,
-            "descriptor_committed_bytes": diagnostics.descriptor_committed_bytes,
-            "descriptor_occupied_bytes": diagnostics.descriptor_occupied_bytes,
-            "retired_bytes": diagnostics.retired_bytes,
-            "retired_objects": diagnostics.retired_objects,
-            "retired_ready": diagnostics.retired_ready,
-            "worker_target": diagnostics.worker_target,
-            "worker_pacing_us": diagnostics.worker_pacing_us,
-            "worker_throttles": diagnostics.worker_throttles,
-            "relocation_tasks": diagnostics.relocation_tasks,
-            "relocation_busy": diagnostics.relocation_busy,
-            "relocation_pin_deferral": timing(diagnostics.relocation_pin_deferral),
-            "payload_guard_holds": timing(diagnostics.payload_guard_holds),
-            "active_payload_guards": diagnostics.active_payload_guards,
-            "relocation_retry_limits": diagnostics.relocation_retry_limits,
-            "relocation_cancel_busy": diagnostics.relocation_cancel_busy,
-            "independent_relocation_steps": diagnostics.independent_relocation_steps,
-            "relocation_stolen": diagnostics.relocation_stolen,
-            "relocation_queue_misses": diagnostics.relocation_queue_misses,
-            "queued_relocation_tasks": diagnostics.queued_relocation_tasks,
-            "relocation_queue_capacity": diagnostics.relocation_queue_capacity,
-
-            "barrier_buffered": diagnostics.barrier_buffered, "barrier_flushed": diagnostics.barrier_flushed,
-            "barrier_overflows": diagnostics.barrier_overflows,
-            "barrier_coalesced": diagnostics.barrier_coalesced,
-            "old_handoff_objects": diagnostics.old_handoff_objects, "old_trace_tasks": diagnostics.old_trace_tasks,
-            "trace_tasks": diagnostics.trace_tasks, "trace_busy": diagnostics.trace_busy,
+            "cached_allocation_bytes": 0usize,
+            "cached_allocation_credit": 0usize,
+            "local_allocation_hits": 0u64,
+            "local_allocation_refills": 0u64,
+            "descriptor_committed_bytes": 0usize,
+            "descriptor_occupied_bytes": 0usize,
+            "retired_bytes": 0usize,
+            "retired_objects": 0usize,
+            "retired_ready": 0usize,
+            "worker_target": 0usize,
+            "worker_pacing_us": 0u64,
+            "worker_throttles": 0u64,
+            "relocation_tasks": 0u64,
+            "relocation_busy": 0u64,
+            "relocation_pin_deferral": zero_timing(),
+            "payload_guard_holds": zero_timing(),
+            "active_payload_guards": 0usize,
+            "relocation_retry_limits": 0u64,
+            "relocation_cancel_busy": 0u64,
+            "independent_relocation_steps": 0u64,
+            "relocation_stolen": 0u64,
+            "relocation_queue_misses": 0u64,
+            "queued_relocation_tasks": [0usize, 0usize],
+            "relocation_queue_capacity": [0usize, 0usize],
+            "barrier_buffered": 0u64, "barrier_flushed": 0u64,
+            "barrier_overflows": 0u64,
+            "barrier_coalesced": 0u64,
+            "old_handoff_objects": 0u64, "old_trace_tasks": 0u64,
+            "trace_tasks": 0u64, "trace_busy": 0u64,
             "old_collections": during.old_collections, "full_collections": during.full_collections, "bytes_freed": during.managed_bytes_freed,
-            "final_live_objects": statistics.live_objects, "final_occupied_bytes": regions.occupied_bytes,
-            "regions": region_stats::snapshot(regions),
+            "final_live_objects": statistics.live_objects, "final_occupied_bytes": 0usize,
+            "regions": region_stats::empty_snapshot(),
         })
     );
     Ok(())

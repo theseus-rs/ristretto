@@ -48,15 +48,6 @@ pub const HANDLE_REGISTERED_BIT: u64 = 1 << 7;
 pub const REF_ENQUEUED_BIT: u64 = 1 << 8;
 /// Bit 9: flat `java.lang.ref.Reference` referent has been cleared.
 pub const REF_CLEARED_BIT: u64 = 1 << 9;
-/// Bits 8..10: legacy young-cycle mark mask (superseded by per-block `mark_bitmap`).
-pub const YOUNG_MARK_SHIFT: u32 = 8;
-pub const YOUNG_MARK_MASK: u64 = 0b11 << YOUNG_MARK_SHIFT;
-/// Young-cycle color A (pre-shifted).
-pub const YOUNG_MARK_A: u64 = 0b01 << YOUNG_MARK_SHIFT;
-/// Young-cycle color B (pre-shifted).
-pub const YOUNG_MARK_B: u64 = 0b10 << YOUNG_MARK_SHIFT;
-/// Union of full and young mark bitfields.
-pub const ANY_MARK_MASK: u64 = FULL_MARK_MASK | YOUNG_MARK_MASK;
 
 /// Fixed `TypeTable` ID for `boolean[]` (`[Z`).
 pub const TYPE_ID_BOOLEAN_ARRAY: u32 = 1;
@@ -90,10 +81,10 @@ pub const EXTERNAL_LOS_BIT: u64 = 1 << 15;
 pub const ID_HASH_SHIFT: u32 = 16;
 pub const ID_HASH_MASK: u64 = !((1u64 << ID_HASH_SHIFT) - 1);
 
-/// Mask + color value pair for cycle-scoped marking (separate bitfields for Young vs Full cycles).
+/// Mask + color value pair for full-cycle header marking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarkColor {
-    /// Bitmask selecting either `FULL_MARK_MASK` or `YOUNG_MARK_MASK`.
+    /// Bitmask selecting `FULL_MARK_MASK`.
     pub mask: u64,
     /// Pre-shifted nonzero color bits within `mask`.
     pub bits: u64,
@@ -109,16 +100,6 @@ impl MarkColor {
     pub const FULL_B: Self = Self {
         mask: FULL_MARK_MASK,
         bits: MARK_COLOR_B,
-    };
-    /// Young-cycle color A.
-    pub const YOUNG_A: Self = Self {
-        mask: YOUNG_MARK_MASK,
-        bits: YOUNG_MARK_A,
-    };
-    /// Young-cycle color B.
-    pub const YOUNG_B: Self = Self {
-        mask: YOUNG_MARK_MASK,
-        bits: YOUNG_MARK_B,
     };
 }
 
@@ -465,7 +446,9 @@ impl TypeDescriptor {
 }
 
 const TYPE_PAGE_SIZE: usize = 256;
-const MAX_TYPE_PAGES: usize = 256;
+const TYPE_DIR_SIZE: usize = 256;
+const MAX_TYPE_DIRS: usize = 256;
+const MAX_TYPE_IDS: usize = MAX_TYPE_DIRS * TYPE_DIR_SIZE * TYPE_PAGE_SIZE;
 
 struct TypePage {
     entries: [AtomicPtr<TypeDescriptor>; TYPE_PAGE_SIZE],
@@ -479,18 +462,30 @@ impl TypePage {
     }
 }
 
+struct TypePageDir {
+    pages: [AtomicPtr<TypePage>; TYPE_DIR_SIZE],
+}
+
+impl TypePageDir {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
+    }
+}
+
 /// Append-only, lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`].
 ///
-/// Uses fixed-size 256-entry atomic pointer pages so GC marking, sweeping, and JIT/VM lookups
-/// take zero locks (2 `Acquire` pointer loads).
+/// Uses a two-level radix directory of 256-entry atomic pointer pages (up to 16,777,216 types) so
+/// GC marking, sweeping, and JIT/VM lookups take zero locks.
 pub struct TypeTable {
-    pages: [AtomicPtr<TypePage>; MAX_TYPE_PAGES],
+    dirs: [AtomicPtr<TypePageDir>; MAX_TYPE_DIRS],
     next_id: AtomicU32,
 }
 
-// SAFETY: `TypeDescriptor` and `TypePage` allocations are immutable once published and freed in `Drop`.
+// SAFETY: `TypeDescriptor`, `TypePage`, and `TypePageDir` allocations are immutable once published and freed in `Drop`.
 unsafe impl Send for TypeTable {}
-// SAFETY: all slot and page accesses are atomic.
+// SAFETY: all slot, page, and directory accesses are atomic.
 unsafe impl Sync for TypeTable {}
 
 impl std::fmt::Debug for TypeTable {
@@ -506,17 +501,24 @@ impl std::fmt::Debug for TypeTable {
 
 impl Drop for TypeTable {
     fn drop(&mut self) {
-        for page_slot in &mut self.pages {
-            let page_ptr = *page_slot.get_mut();
-            if !page_ptr.is_null() {
-                // SAFETY: `page_ptr` was allocated via `Box::into_raw(TypePage::new_boxed())`.
-                let mut page = unsafe { Box::from_raw(page_ptr) };
-                for entry_slot in &mut page.entries {
-                    let desc_ptr = *entry_slot.get_mut();
-                    if !desc_ptr.is_null() {
-                        // SAFETY: `desc_ptr` was allocated via `Box::into_raw(Box::new(descriptor))`.
-                        unsafe {
-                            drop(Box::from_raw(desc_ptr));
+        for dir_slot in &mut self.dirs {
+            let dir_ptr = *dir_slot.get_mut();
+            if !dir_ptr.is_null() {
+                // SAFETY: `dir_ptr` was allocated via `Box::into_raw(TypePageDir::new_boxed())`.
+                let mut dir = unsafe { Box::from_raw(dir_ptr) };
+                for page_slot in &mut dir.pages {
+                    let page_ptr = *page_slot.get_mut();
+                    if !page_ptr.is_null() {
+                        // SAFETY: `page_ptr` was allocated via `Box::into_raw(TypePage::new_boxed())`.
+                        let mut page = unsafe { Box::from_raw(page_ptr) };
+                        for entry_slot in &mut page.entries {
+                            let desc_ptr = *entry_slot.get_mut();
+                            if !desc_ptr.is_null() {
+                                // SAFETY: `desc_ptr` was allocated via `Box::into_raw(Box::new(descriptor))`.
+                                unsafe {
+                                    drop(Box::from_raw(desc_ptr));
+                                }
+                            }
                         }
                     }
                 }
@@ -536,7 +538,7 @@ impl TypeTable {
     #[must_use]
     pub fn new() -> Self {
         let table = Self {
-            pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            dirs: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             next_id: AtomicU32::new(FIRST_DYNAMIC_TYPE_ID),
         };
         let primitives: [(u32, u8); 8] = [
@@ -549,7 +551,7 @@ impl TypeTable {
             (TYPE_ID_FLOAT_ARRAY, 4),
             (TYPE_ID_DOUBLE_ARRAY, 8),
         ];
-        if let Some(page) = table.ensure_page(0) {
+        if let Some(page) = table.ensure_page(0, 0) {
             for (id, element_size) in primitives {
                 let desc = TypeDescriptor {
                     kind: FlatObjectKind::PrimitiveArray { element_size },
@@ -568,8 +570,34 @@ impl TypeTable {
         table
     }
 
-    fn ensure_page(&self, page_idx: usize) -> Option<&TypePage> {
-        let slot = self.pages.get(page_idx)?;
+    fn ensure_dir(&self, dir_idx: usize) -> Option<&TypePageDir> {
+        let slot = self.dirs.get(dir_idx)?;
+        let mut ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let fresh = Box::into_raw(TypePageDir::new_boxed());
+            match slot.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published.
+                    unsafe {
+                        drop(Box::from_raw(fresh));
+                    }
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `ptr` lives until `TypeTable::drop`.
+        Some(unsafe { &*ptr })
+    }
+
+    fn ensure_page(&self, dir_idx: usize, page_idx: usize) -> Option<&TypePage> {
+        let dir = self.ensure_dir(dir_idx)?;
+        let slot = dir.pages.get(page_idx)?;
         let mut ptr = slot.load(Ordering::Acquire);
         if ptr.is_null() {
             let fresh = Box::into_raw(TypePage::new_boxed());
@@ -594,17 +622,37 @@ impl TypeTable {
     }
 
     /// Registers a new flat JVM type descriptor and returns its nonzero `u32` ID.
+    ///
+    /// # Panics
+    /// Panics if the table capacity (`16,777,216` registered types) is exceeded.
     pub fn register(&self, descriptor: TypeDescriptor) -> u32 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let index = id as usize;
-        let page_idx = index / TYPE_PAGE_SIZE;
+        assert!(
+            index < MAX_TYPE_IDS,
+            "TypeTable capacity exceeded (max {MAX_TYPE_IDS} types)"
+        );
+        let page_total = index / TYPE_PAGE_SIZE;
+        let dir_idx = page_total / TYPE_DIR_SIZE;
+        let page_idx = page_total % TYPE_DIR_SIZE;
         let slot_idx = index % TYPE_PAGE_SIZE;
-        if let Some(page) = self.ensure_page(page_idx)
-            && let Some(slot) = page.entries.get(slot_idx)
-        {
-            let raw = Box::into_raw(Box::new(descriptor));
-            slot.store(raw, Ordering::Release);
-        }
+        #[expect(
+            clippy::expect_used,
+            reason = "index < MAX_TYPE_IDS guarantees dir_idx, page_idx, and slot_idx are in bounds"
+        )]
+        let page = self
+            .ensure_page(dir_idx, page_idx)
+            .expect("TypeTable directory/page index verified within bounds");
+        #[expect(
+            clippy::expect_used,
+            reason = "index < MAX_TYPE_IDS guarantees slot_idx is in bounds"
+        )]
+        let slot = page
+            .entries
+            .get(slot_idx)
+            .expect("TypeTable slot index verified within bounds");
+        let raw = Box::into_raw(Box::new(descriptor));
+        slot.store(raw, Ordering::Release);
         id
     }
 
@@ -613,9 +661,17 @@ impl TypeTable {
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&TypeDescriptor> {
         let index = id as usize;
-        let page_idx = index / TYPE_PAGE_SIZE;
+        let page_total = index / TYPE_PAGE_SIZE;
+        let dir_idx = page_total / TYPE_DIR_SIZE;
+        let page_idx = page_total % TYPE_DIR_SIZE;
         let slot_idx = index % TYPE_PAGE_SIZE;
-        let page_ptr = self.pages.get(page_idx)?.load(Ordering::Acquire);
+        let dir_ptr = self.dirs.get(dir_idx)?.load(Ordering::Acquire);
+        if dir_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: published `TypePageDir` lives until `TypeTable::drop`.
+        let dir = unsafe { &*dir_ptr };
+        let page_ptr = dir.pages.get(page_idx)?.load(Ordering::Acquire);
         if page_ptr.is_null() {
             return None;
         }
@@ -702,7 +758,9 @@ unsafe fn rust_external_size<T: Trace>(payload: *const u8) -> usize {
 }
 
 const RUST_TYPE_PAGE_SIZE: usize = 256;
-const MAX_RUST_TYPE_PAGES: usize = 64;
+const RUST_TYPE_DIR_SIZE: usize = 256;
+const MAX_RUST_TYPE_DIRS: usize = 64;
+const MAX_RUST_TYPE_IDS: usize = MAX_RUST_TYPE_DIRS * RUST_TYPE_DIR_SIZE * RUST_TYPE_PAGE_SIZE;
 
 struct RustTypePage {
     entries: [AtomicPtr<RustTypeDescriptor>; RUST_TYPE_PAGE_SIZE],
@@ -716,13 +774,25 @@ impl RustTypePage {
     }
 }
 
+struct RustTypePageDir {
+    pages: [AtomicPtr<RustTypePage>; RUST_TYPE_DIR_SIZE],
+}
+
+impl RustTypePageDir {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
+    }
+}
+
 struct GlobalRustTypes {
     by_key: RwLock<HashMap<(TypeId, bool), u32>>,
-    pages: [AtomicPtr<RustTypePage>; MAX_RUST_TYPE_PAGES],
+    dirs: [AtomicPtr<RustTypePageDir>; MAX_RUST_TYPE_DIRS],
     next_id: AtomicU32,
 }
 
-// SAFETY: process-lifetime `RustTypeDescriptor` and `RustTypePage` entries are immutable once published.
+// SAFETY: process-lifetime `RustTypeDescriptor`, `RustTypePage`, and `RustTypePageDir` entries are immutable once published.
 unsafe impl Send for GlobalRustTypes {}
 // SAFETY: all lookup fields are atomic; rare registrations synchronize via `by_key` write lock.
 unsafe impl Sync for GlobalRustTypes {}
@@ -732,12 +802,15 @@ static RUST_TYPES: OnceLock<GlobalRustTypes> = OnceLock::new();
 fn rust_types() -> &'static GlobalRustTypes {
     RUST_TYPES.get_or_init(|| GlobalRustTypes {
         by_key: RwLock::new(HashMap::new()),
-        pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        dirs: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
         next_id: AtomicU32::new(1),
     })
 }
 
 /// Returns (registering once per process) the compact `u32` ID for Rust `Gc<T>`.
+///
+/// # Panics
+/// Panics if the process-wide Rust type table capacity (`4,194,304` types) is exceeded.
 pub(crate) fn rust_type_id<T: Trace + 'static>(finalize_fn: Option<FinalizerFn>) -> u32 {
     let table = rust_types();
     let key = (TypeId::of::<T>(), finalize_fn.is_some());
@@ -776,21 +849,55 @@ pub(crate) fn rust_type_id<T: Trace + 'static>(finalize_fn: Option<FinalizerFn>)
     };
     let id = table.next_id.fetch_add(1, Ordering::Relaxed);
     let index = id.saturating_sub(1) as usize;
-    let page_idx = index / RUST_TYPE_PAGE_SIZE;
+    assert!(
+        index < MAX_RUST_TYPE_IDS,
+        "GlobalRustTypes capacity exceeded (max {MAX_RUST_TYPE_IDS} types)"
+    );
+    let page_total = index / RUST_TYPE_PAGE_SIZE;
+    let dir_idx = page_total / RUST_TYPE_DIR_SIZE;
+    let page_idx = page_total % RUST_TYPE_DIR_SIZE;
     let slot_idx = index % RUST_TYPE_PAGE_SIZE;
-    if let Some(page_slot) = table.pages.get(page_idx) {
-        let mut page_ptr = page_slot.load(Ordering::Acquire);
-        if page_ptr.is_null() {
-            let fresh = Box::into_raw(RustTypePage::new_boxed());
-            page_slot.store(fresh, Ordering::Release);
-            page_ptr = fresh;
-        }
-        // SAFETY: process-lifetime `RustTypePage` initialized under `by_key` write lock.
-        let page = unsafe { &*page_ptr };
-        if let Some(entry_slot) = page.entries.get(slot_idx) {
-            entry_slot.store(Box::into_raw(Box::new(descriptor)), Ordering::Release);
-        }
+    #[expect(
+        clippy::expect_used,
+        reason = "index < MAX_RUST_TYPE_IDS guarantees dir_idx is in bounds"
+    )]
+    let dir_slot = table
+        .dirs
+        .get(dir_idx)
+        .expect("GlobalRustTypes directory index verified within bounds");
+    let mut dir_ptr = dir_slot.load(Ordering::Acquire);
+    if dir_ptr.is_null() {
+        let fresh = Box::into_raw(RustTypePageDir::new_boxed());
+        dir_slot.store(fresh, Ordering::Release);
+        dir_ptr = fresh;
     }
+    // SAFETY: process-lifetime `RustTypePageDir` initialized under `by_key` write lock.
+    let dir = unsafe { &*dir_ptr };
+    #[expect(
+        clippy::expect_used,
+        reason = "index < MAX_RUST_TYPE_IDS guarantees page_idx is in bounds"
+    )]
+    let page_slot = dir
+        .pages
+        .get(page_idx)
+        .expect("GlobalRustTypes page index verified within bounds");
+    let mut page_ptr = page_slot.load(Ordering::Acquire);
+    if page_ptr.is_null() {
+        let fresh = Box::into_raw(RustTypePage::new_boxed());
+        page_slot.store(fresh, Ordering::Release);
+        page_ptr = fresh;
+    }
+    // SAFETY: process-lifetime `RustTypePage` initialized under `by_key` write lock.
+    let page = unsafe { &*page_ptr };
+    #[expect(
+        clippy::expect_used,
+        reason = "index < MAX_RUST_TYPE_IDS guarantees slot_idx is in bounds"
+    )]
+    let entry_slot = page
+        .entries
+        .get(slot_idx)
+        .expect("GlobalRustTypes slot index verified within bounds");
+    entry_slot.store(Box::into_raw(Box::new(descriptor)), Ordering::Release);
     guard.insert(key, id);
     id
 }
@@ -801,9 +908,17 @@ pub(crate) fn rust_type_id<T: Trace + 'static>(finalize_fn: Option<FinalizerFn>)
 pub(crate) fn rust_type_descriptor(id: u32) -> Option<RustTypeDescriptor> {
     let table = RUST_TYPES.get()?;
     let index = id.checked_sub(1)? as usize;
-    let page_idx = index / RUST_TYPE_PAGE_SIZE;
+    let page_total = index / RUST_TYPE_PAGE_SIZE;
+    let dir_idx = page_total / RUST_TYPE_DIR_SIZE;
+    let page_idx = page_total % RUST_TYPE_DIR_SIZE;
     let slot_idx = index % RUST_TYPE_PAGE_SIZE;
-    let page_ptr = table.pages.get(page_idx)?.load(Ordering::Acquire);
+    let dir_ptr = table.dirs.get(dir_idx)?.load(Ordering::Acquire);
+    if dir_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published process-lifetime `RustTypePageDir`.
+    let dir = unsafe { &*dir_ptr };
+    let page_ptr = dir.pages.get(page_idx)?.load(Ordering::Acquire);
     if page_ptr.is_null() {
         return None;
     }
@@ -822,4 +937,30 @@ pub(crate) fn rust_type_descriptor(id: u32) -> Option<RustTypeDescriptor> {
 #[must_use]
 pub(crate) fn rust_type_matches<T: 'static>(id: u32) -> bool {
     rust_type_descriptor(id).is_some_and(|desc| desc.type_id == TypeId::of::<T>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_table_registers_past_legacy_65k_cap() {
+        let table = TypeTable::new();
+        let target_count = 66_000usize;
+        let mut last_id = 0;
+        for i in 0..target_count {
+            last_id = table.register(TypeDescriptor {
+                kind: FlatObjectKind::Instance,
+                instance_size: 16,
+                ref_offsets: Box::new([]),
+                reference_kind: None,
+                referent_offset: 0,
+                klass_token: i + 1,
+                klass_owner: None,
+            });
+        }
+        assert!(last_id > 65_536);
+        let desc = table.get(last_id).expect("descriptor beyond 65k cap");
+        assert_eq!(desc.klass_token, target_count);
+    }
 }

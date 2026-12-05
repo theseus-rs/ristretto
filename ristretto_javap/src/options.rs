@@ -170,17 +170,11 @@ impl ClassMetadata {
     /// Compute size and SHA-256 digest metadata from raw `.class` bytes.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let digest = Sha256::digest(bytes);
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-        }
         Self {
             source: None,
             last_modified: None,
             size: Some(bytes.len()),
-            sha256: Some(hex),
+            sha256: Some(compute_sha256(bytes)),
         }
     }
 
@@ -197,4 +191,15 @@ impl ClassMetadata {
         self.last_modified = Some(last_modified);
         self
     }
+}
+
+/// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
+pub(crate) fn compute_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }

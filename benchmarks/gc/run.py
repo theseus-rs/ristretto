@@ -261,7 +261,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True, help="new directory; existing evidence is never overwritten")
     parser.add_argument("--pause-recording", action="store_true",
-                        help="diagnostic publication capture; requires experimental-pause-recorder build")
+                        help="diagnostic publication capture; requires pause-recorder build")
     parser.add_argument("--pause-capacity", type=int, default=65536,
                         help="fixed pause slots per diagnostic process; overflow stays incomplete")
     parser.add_argument("--acceptance-policy", type=Path,

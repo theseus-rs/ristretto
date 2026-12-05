@@ -809,6 +809,164 @@ fn cli_resolver_jimage_jmods_modules_rt_jar_bootclasspath_and_urls() {
     assert_eq!(EXIT_ERROR, code);
 }
 
+fn build_empty_class_bytes(class_name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class(class_name)?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let cf = ClassFile {
+        version: JAVA_25,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        super_class,
+        ..ClassFile::default()
+    };
+    let mut bytes = Vec::new();
+    cf.to_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[test]
+fn cli_multi_release_runtime_resolves_system_jdk_version() {
+    let dir = create_tempdir().unwrap();
+    let base_bytes = include_bytes!("../../classes/Minimum.class");
+    let v17_bytes = include_bytes!("../../classes/Simple.class");
+    let v21_bytes = build_empty_class_bytes("V21Demo").unwrap();
+
+    let jar_path = dir.path().join("mr-runtime.jar");
+    create_zip(
+        &jar_path,
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nMulti-Release: true\n",
+            ),
+            ("Demo.class", base_bytes),
+            ("META-INF/versions/17/Demo.class", v17_bytes),
+            ("META-INF/versions/21/Demo.class", &v21_bytes),
+        ],
+    )
+    .unwrap();
+    let jar_str = jar_path.to_str().unwrap();
+
+    // Fake JDK 17 -> `--multi-release=runtime` selects version 17 (`Simple`), NOT version 21
+    let jdk17 = dir.path().join("jdk17");
+    fs::create_dir_all(&jdk17).unwrap();
+    fs::write(jdk17.join("release"), "JAVA_VERSION=\"17.0.9\"\n").unwrap();
+    let (code, out, err) = run_cli(&[
+        &format!("--system={}", jdk17.display()),
+        "-cp",
+        jar_str,
+        "--multi-release=runtime",
+        "Demo",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class Simple implements SimpleInterface {"));
+
+    // Fake JDK 21 -> `--multi-release=runtime` selects version 21 (`V21Demo`)
+    let jdk21 = dir.path().join("jdk21");
+    fs::create_dir_all(&jdk21).unwrap();
+    fs::write(jdk21.join("release"), "JAVA_VERSION=\"21.0.9\"\n").unwrap();
+    let (code, out, err) = run_cli(&[
+        &format!("--system={}", jdk21.display()),
+        "-cp",
+        jar_str,
+        "--multi-release=runtime",
+        "Demo",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class V21Demo {"));
+
+    // Fake JDK 8 -> `--multi-release=runtime` selects base (`Minimum`)
+    let jdk8 = dir.path().join("jdk8");
+    fs::create_dir_all(&jdk8).unwrap();
+    fs::write(jdk8.join("release"), "JAVA_VERSION=\"1.8.0_402\"\n").unwrap();
+    let (code, out, err) = run_cli(&[
+        &format!("--system={}", jdk8.display()),
+        "-cp",
+        jar_str,
+        "--multi-release=runtime",
+        "Demo",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class Minimum {"));
+
+    // `--system=none` -> no JDK version available, falls back to 25 -> selects version 21 (`V21Demo`)
+    let (code, out, err) = run_cli(&[
+        "--system=none",
+        "-cp",
+        jar_str,
+        "--multi-release=runtime",
+        "Demo",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class V21Demo {"));
+}
+
+#[test]
+fn cli_module_path_automatic_module_manifest_and_filename() {
+    let dir = create_tempdir().unwrap();
+    let min_bytes = include_bytes!("../../classes/Minimum.class");
+    let simple_bytes = include_bytes!("../../classes/Simple.class");
+
+    let mp_dir = dir.path().join("auto_mods");
+    fs::create_dir_all(&mp_dir).unwrap();
+
+    // JAR with multi-line `Automatic-Module-Name` attribute
+    let manifest_jar = mp_dir.join("some-artifact-3.2.1.jar");
+    create_zip(
+        &manifest_jar,
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nAutomatic-Module-Name: com.example.\r\n manifest.mod\r\n",
+            ),
+            ("ManifestClass.class", simple_bytes),
+        ],
+    )
+    .unwrap();
+
+    // Versioned JAR with JPMS-derived automatic module name (`my.cool.lib`)
+    let derived_jar = mp_dir.join("my-cool_lib-1.2.3-SNAPSHOT.jar");
+    create_zip(&derived_jar, &[("DerivedClass.class", min_bytes)]).unwrap();
+
+    let mp_str = mp_dir.to_str().unwrap();
+
+    let (code, out, err) = run_cli(&[
+        "--system=none",
+        "--module-path",
+        mp_str,
+        "-m",
+        "com.example.manifest.mod",
+        "ManifestClass",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class Simple"));
+
+    // Filename-derived name should NOT match when `Automatic-Module-Name` is present
+    let (code, _, _) = run_cli(&[
+        "--system=none",
+        "--module-path",
+        mp_str,
+        "-m",
+        "some.artifact",
+        "ManifestClass",
+    ]);
+    assert_eq!(EXIT_ERROR, code);
+
+    // Derived JPMS automatic module name matches versioned JAR
+    let (code, out, err) = run_cli(&[
+        "--system=none",
+        "--module-path",
+        mp_str,
+        "-m",
+        "my.cool.lib",
+        "DerivedClass",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("public class Minimum"));
+}
+
 fn path_to_file_url(path: &Path) -> String {
     let raw = path.display().to_string().replace('\\', "/");
     if raw.starts_with('/') {

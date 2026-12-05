@@ -1,44 +1,26 @@
 //! `ExecutionContext` lifecycle, async `.await` detach/reattach, cross-thread polling,
 //! unwind safety, and SATB snapshot preservation on the Generational Immix collector.
 #![expect(clippy::panic_in_result_fn)]
-use ristretto_gc::{
-    Configuration, GarbageCollector, Gc, GcWeak, ReferenceKind, Result, RootStorage,
-};
+use ristretto_gc::{Configuration, GarbageCollector, Gc, GcWeak, ReferenceKind, Result};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Waker};
 
-fn collector_with_publication(records: usize, concurrent: bool) -> Arc<GarbageCollector> {
+fn collector_with_publication(_records: usize, _concurrent: bool) -> Arc<GarbageCollector> {
     GarbageCollector::with_config(
         Configuration::builder()
-            .concurrent_publication(concurrent)
-            .root_storage(RootStorage::Contexts)
-            .barrier_buffer_size(records)
             .diagnostics(true)
-            .metadata_shards(16)
-            .independent_marking(true)
-            .work_stealing(true)
-            .mark_batch_size(8)
             .threads(4)
             .allocation_threshold(usize::MAX)
             .full_collection_interval(usize::MAX)
             .incremental_step_size(1)
-            .max_pause_time_us(0)
             .build(),
     )
 }
 
 #[test]
-fn execution_contexts_are_always_enabled_and_config_buffers_are_bounded() {
+fn execution_contexts_are_always_enabled() {
     assert!(GarbageCollector::new().execution_contexts_enabled());
-    assert_eq!(Configuration::default().barrier_buffer_size, 0);
-    assert_eq!(
-        Configuration::builder()
-            .barrier_buffer_size(usize::MAX)
-            .build()
-            .barrier_buffer_size,
-        64
-    );
     assert!(collector_with_publication(usize::MAX, false).execution_contexts_enabled());
 }
 

@@ -2,7 +2,13 @@ import { EditorView, basicSetup } from 'codemirror';
 import { keymap } from '@codemirror/view';
 import { Compartment, Prec } from '@codemirror/state';
 import { languageNames, languageIcons, languageSupport } from './languages';
-import { MAX_EXTRA_FILES, restoreState, storageKey, legacyStorageKey } from './state';
+import {
+  DraftPersistence,
+  MAX_EXTRA_FILES,
+  restoreState,
+  storageKey,
+  legacyStorageKey,
+} from './state';
 import {
   buildEmbedHtml,
   buildShareUrl,
@@ -25,6 +31,7 @@ import {
   JAVA_VERSIONS,
   LANGUAGES,
   executionTarget,
+  shouldKeepWorker,
   type BytecodeClass,
   type Language,
   type ScalaVersion,
@@ -100,6 +107,7 @@ const elapsed = element<HTMLSpanElement>('elapsed');
 const fileTabs = element<HTMLDivElement>('file-tabs');
 const tabConsole = element<HTMLButtonElement>('tab-console');
 const tabBytecode = element<HTMLButtonElement>('tab-bytecode');
+const clearButton = element<HTMLButtonElement>('clear');
 const panelConsole = element<HTMLDivElement>('panel-console');
 const panelBytecode = element<HTMLDivElement>('panel-bytecode');
 const bytecodeCount = element<HTMLSpanElement>('bytecode-count');
@@ -131,6 +139,7 @@ try {
 }
 
 const sharedInitial = decodeShareHash(location.hash);
+const persistence = new DraftPersistence(Boolean(sharedInitial));
 if (sharedInitial) {
   state.language = sharedInitial.language;
   if (sharedInitial.scalaVersion) state.scalaVersion = sharedInitial.scalaVersion;
@@ -209,6 +218,7 @@ function rememberDraft() {
 
 function persist() {
   clearTimeout(saveTimer);
+  if (!persistence.canPersist) return;
   rememberDraft();
   try {
     localStorage.setItem(storageKey, JSON.stringify(state));
@@ -219,6 +229,7 @@ function persist() {
 
 function save() {
   clearTimeout(saveTimer);
+  if (!persistence.canPersist) return;
   saveTimer = setTimeout(persist, 200);
 }
 
@@ -264,6 +275,7 @@ const editor = new EditorView({
     }),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && !syncingEditor) {
+        persistence.markEdited();
         syncActiveFileFromEditor();
         save();
       }
@@ -412,6 +424,7 @@ function updateClassControls() {
   const editingExtra = isJava && activeFileIndex > 0;
   element('main-class-control').hidden = !isJava || editingExtra;
   element('extra-class-control').hidden = !editingExtra;
+  className.disabled = active;
   if (editingExtra) {
     extraClassName.value = extraFiles[activeFileIndex - 1]?.className ?? '';
     extraClassName.disabled = active;
@@ -441,6 +454,7 @@ function nextHelperName(): string {
 
 function addExtraFile() {
   if (active || language !== 'java' || extraFiles.length >= MAX_EXTRA_FILES) return;
+  persistence.markEdited();
   syncActiveFileFromEditor();
   const next = nextHelperName();
   extraFiles.push({
@@ -453,6 +467,7 @@ function addExtraFile() {
 
 function removeExtraFile(extraIndex: number) {
   if (active || extraIndex < 0 || extraIndex >= extraFiles.length) return;
+  persistence.markEdited();
   syncActiveFileFromEditor();
   extraFiles.splice(extraIndex, 1);
   if (activeFileIndex === extraIndex + 1) {
@@ -475,6 +490,7 @@ function setOutputTab(tab: 'console' | 'bytecode') {
   tabBytecode.setAttribute('aria-selected', String(showBytecode));
   panelConsole.hidden = showBytecode;
   panelBytecode.hidden = !showBytecode;
+  clearButton.textContent = showBytecode ? 'Clear bytecode' : 'Clear output';
 }
 
 function renderBytecodeView() {
@@ -482,6 +498,8 @@ function renderBytecodeView() {
     bytecodeCount.hidden = true;
     bytecodeCount.textContent = '';
     bytecodeControls.hidden = true;
+    bytecodeClassPicker.replaceChildren();
+    bytecodeSize.textContent = '';
     emptyBytecode.hidden = false;
     bytecodeOutput.textContent = '';
     return;
@@ -607,7 +625,7 @@ function finish(text: string, stateName = 'ready', keepWorker = false) {
   stopButton.disabled = true;
   versionPicker.disabled = language !== 'java';
   languagePicker.disabled = scalaPicker.disabled = examplePicker.disabled = false;
-  extraClassName.disabled = false;
+  className.disabled = extraClassName.disabled = false;
   renderFileTabs();
   flushOutput();
   setStatus(text, stateName);
@@ -690,16 +708,12 @@ function handleWorkerMessage({ data: event }: MessageEvent<Event>) {
               ? 'Finished successfully'
               : `Exited with code ${event.exitCode}`,
         'ready',
-        activeLanguage === 'java',
+        shouldKeepWorker(activeLanguage, event),
       );
       break;
     case 'error': {
       if (!event.reported) append(`\n${event.message}\n`, 'stderr');
-      const fatal =
-        event.message.includes('Output exceeded') ||
-        event.message.includes('already running') ||
-        event.message.includes('Missing Java runtime assets');
-      finish('Could not complete · try again', 'error', activeLanguage === 'java' && !fatal);
+      finish('Could not complete · try again', 'error', shouldKeepWorker(activeLanguage, event));
       break;
     }
   }
@@ -745,7 +759,7 @@ async function start(action: Request['action']) {
 
   languagePicker.disabled = scalaPicker.disabled = examplePicker.disabled = true;
   versionPicker.disabled = true;
-  extraClassName.disabled = true;
+  className.disabled = extraClassName.disabled = true;
   active = true;
   renderFileTabs();
   phaseDurations = {};
@@ -862,7 +876,7 @@ function populateExamples() {
 }
 
 function switchLanguage() {
-  rememberDraft();
+  if (persistence.shouldRememberBeforeLanguageSwitch()) rememberDraft();
   terminateWorker();
   language = state.language = languagePicker.value as Language;
   state.scalaVersion = scalaPicker.value as ScalaVersion;
@@ -898,6 +912,7 @@ function switchLanguage() {
   clearBytecode();
   elapsed.textContent = '';
   setStatus('Ready when you are');
+  persistence.onLanguageSwitched();
   persist();
 }
 
@@ -925,6 +940,7 @@ versionPicker.onchange = () => {
   );
   mainSource = nextSource;
   if (activeFileIndex === 0) setEditorContent(mainSource);
+  clearBytecode();
   updateVersion();
   save();
 };
@@ -934,8 +950,12 @@ stopButton.onclick = () => {
   append('\nStopped.\n', 'notice');
   finish('Stopped', 'ready', false);
 };
-element('clear').onclick = clearOutput;
+clearButton.onclick = () => {
+  if (activeOutputTab === 'bytecode') clearBytecode();
+  else clearOutput();
+};
 className.oninput = () => {
+  persistence.markEdited();
   className.setCustomValidity('');
   renderFileTabs();
   save();
@@ -943,6 +963,7 @@ className.oninput = () => {
 extraClassName.oninput = () => {
   extraClassName.setCustomValidity('');
   if (activeFileIndex > 0 && extraFiles[activeFileIndex - 1]) {
+    persistence.markEdited();
     extraFiles[activeFileIndex - 1].className = extraClassName.value;
     renderFileTabs();
     save();
@@ -955,8 +976,10 @@ examplePicker.onchange = () => {
   activeFileIndex = 0;
   setEditorContent(mainSource);
   className.value = 'Main';
+  clearBytecode();
   updateClassControls();
   renderFileTabs();
+  persistence.markEdited();
   save();
   editor.focus();
 };

@@ -4,7 +4,7 @@
 mod ownership;
 use ownership::collectors;
 use ristretto_gc::cell::RwLock;
-use ristretto_gc::{GarbageCollector, Gc, GcWeak, HeapBuffer, ReferenceKind, Result, Trace};
+use ristretto_gc::{GarbageCollector, Gc, GcWeak, ReferenceKind, Result, Trace};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,11 +46,6 @@ fn nested_container_cells_root_values_before_mutable_escape() -> Result<()> {
             check_container(&gc, |c| (c, 7u64), |v| &v.0)?;
             check_container(&gc, |c| (7u64, c, 9u64), |v| &v.1)?;
             check_container(&gc, |c| HashMap::from([(7u64, c)]), |v| &v[&7])?;
-            check_container(
-                &gc,
-                |c| HeapBuffer::from(vec![c]),
-                |v| v.first().expect("cell"),
-            )?;
             Ok(())
         })?;
         drop(context);

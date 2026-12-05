@@ -4,6 +4,7 @@
 use crate::error::{Error, Result};
 use crate::options::ClassMetadata;
 use ristretto_jimage::Image;
+use std::cmp::Reverse;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
@@ -11,12 +12,17 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use zip::ZipArchive;
 
+/// Fallback Java release version when `--multi-release runtime` cannot determine a JDK version.
+const DEFAULT_RUNTIME_RELEASE: u16 = 25;
+
 /// Target multi-release JAR selection configured via `--multi-release`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MultiRelease {
     /// Only read unversioned base entries (default when `--multi-release` is not set or `base`).
     #[default]
     Base,
+    /// Resolve against the discovered/configured `--system` JDK major version (falling back to 25).
+    Runtime,
     /// Check `META-INF/versions/<N>/` from `version` down to 9, then fall back to base.
     Version(u16),
 }
@@ -48,13 +54,24 @@ pub(crate) struct ClassResolver {
 }
 
 impl ClassResolver {
-    pub(crate) fn new(config: ResolverConfig) -> Result<Self> {
+    pub(crate) fn new(mut config: ResolverConfig) -> Result<Self> {
         let system_home = resolve_system_home(config.system.as_deref())?;
         let jimage = system_home
             .as_ref()
             .map(|home| home.join("lib").join("modules"))
             .filter(|path| path.is_file())
             .and_then(|path| Image::from_file(&path).ok());
+        if config.multi_release == MultiRelease::Runtime {
+            let major = system_home
+                .as_deref()
+                .and_then(|home| detect_jdk_major_version(home, jimage.as_ref()))
+                .unwrap_or(DEFAULT_RUNTIME_RELEASE);
+            config.multi_release = if major >= 9 {
+                MultiRelease::Version(major)
+            } else {
+                MultiRelease::Base
+            };
+        }
         Ok(Self {
             config,
             system_home,
@@ -538,25 +555,48 @@ fn zip_entry_modified(entry: &zip::read::ZipFile<'_, File>) -> Option<SystemTime
     }
 }
 
-fn is_multi_release_jar(jar_path: &Path) -> bool {
-    let Ok(file) = File::open(jar_path) else {
-        return false;
-    };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
-    };
-    let Ok(mut manifest) = archive.by_name("META-INF/MANIFEST.MF") else {
-        return false;
-    };
+fn read_manifest_main_attribute(jar_path: &Path, attr_name: &str) -> Option<String> {
+    let file = File::open(jar_path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut manifest = archive.by_name("META-INF/MANIFEST.MF").ok()?;
     let mut text = String::new();
-    if manifest.read_to_string(&mut text).is_err() {
-        return false;
+    manifest.read_to_string(&mut text).ok()?;
+    parse_manifest_main_attribute(&text, attr_name)
+}
+
+fn parse_manifest_main_attribute(manifest: &str, attr_name: &str) -> Option<String> {
+    let manifest = manifest.strip_prefix('\u{feff}').unwrap_or(manifest);
+    let mut unfolded: Vec<String> = Vec::new();
+    for raw_line in manifest.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(continuation) = line.strip_prefix(' ') {
+            if let Some(prev) = unfolded.last_mut() {
+                prev.push_str(continuation);
+            }
+        } else {
+            unfolded.push(line.to_string());
+        }
     }
-    text.lines().any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("Multi-Release") && v.trim().eq_ignore_ascii_case("true")
-        })
-    })
+
+    for line in unfolded {
+        if let Some((key, value)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case(attr_name)
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_multi_release_jar(jar_path: &Path) -> bool {
+    read_manifest_main_attribute(jar_path, "Multi-Release")
+        .is_some_and(|val| val.eq_ignore_ascii_case("true"))
 }
 
 fn jar_matches_module(jar_path: &Path, expected_module: &str) -> bool {
@@ -565,11 +605,50 @@ fn jar_matches_module(jar_path: &Path, expected_module: &str) -> bool {
     {
         return name == expected_module;
     }
-    // Automatic module name fallback from JAR file stem.
-    jar_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem == expected_module)
+    if let Some(auto_name) = read_manifest_main_attribute(jar_path, "Automatic-Module-Name") {
+        return auto_name == expected_module;
+    }
+    derive_automatic_module_name(jar_path).is_some_and(|name| name == expected_module)
+}
+
+fn derive_automatic_module_name(jar_path: &Path) -> Option<String> {
+    let file_name = jar_path.file_name()?.to_str()?;
+    derive_automatic_module_name_from_filename(file_name)
+}
+
+fn derive_automatic_module_name_from_filename(file_name: &str) -> Option<String> {
+    let stem = if file_name.len() >= 4
+        && file_name
+            .get(file_name.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".jar"))
+    {
+        file_name.get(..file_name.len() - 4)?
+    } else {
+        file_name
+    };
+
+    let without_version = stem
+        .as_bytes()
+        .windows(2)
+        .position(|window| matches!(window, [b'-', b'0'..=b'9']))
+        .and_then(|pos| stem.get(..pos))
+        .unwrap_or(stem);
+
+    let mut name = String::with_capacity(without_version.len());
+    let mut pending_dot = false;
+    for ch in without_version.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dot && !name.is_empty() {
+                name.push('.');
+            }
+            pending_dot = false;
+            name.push(ch);
+        } else {
+            pending_dot = true;
+        }
+    }
+
+    if name.is_empty() { None } else { Some(name) }
 }
 
 fn dir_matches_module(dir: &Path, expected_module: &str) -> bool {
@@ -651,36 +730,166 @@ fn is_jdk_home(path: &Path) -> bool {
         || path.join("lib").join("rt.jar").is_file()
 }
 
+fn detect_jdk_major_version(home: &Path, jimage: Option<&Image>) -> Option<u16> {
+    if let Ok(release) = fs::read_to_string(home.join("release"))
+        && let Some(major) = parse_release_file_major_version(&release)
+    {
+        return Some(major);
+    }
+    if let Ok(version_txt) = fs::read_to_string(home.join("version.txt"))
+        && let Some(major) = parse_java_major_version(&version_txt)
+    {
+        return Some(major);
+    }
+    if let Some(image) = jimage
+        && let Ok(resource) = image.get_resource("/java.base/java/lang/Object.class")
+    {
+        let data = resource.data();
+        if data.get(..4) == Some(&[0xCA, 0xFE, 0xBA, 0xBE])
+            && let (Some(&hi), Some(&lo)) = (data.get(6), data.get(7))
+        {
+            let class_major = u16::from_be_bytes([hi, lo]);
+            if class_major >= 45 {
+                return Some(class_major - 44);
+            }
+        }
+    }
+    None
+}
+
+fn parse_release_file_major_version(contents: &str) -> Option<u16> {
+    let mut runtime_fallback = None;
+    for line in contents.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key == "JAVA_VERSION"
+            && let Some(ver) = parse_java_major_version(value)
+        {
+            return Some(ver);
+        }
+        if key == "JAVA_RUNTIME_VERSION" && runtime_fallback.is_none() {
+            runtime_fallback = parse_java_major_version(value);
+        }
+    }
+    runtime_fallback
+}
+
+fn parse_java_major_version(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    let version_part = trimmed.strip_prefix("1.").unwrap_or(trimmed);
+    let digits: String = version_part
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u16>().ok().filter(|&v| v > 0)
+}
+
+fn host_platform_dir() -> &'static str {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "x86_64") => "macos-x64",
+        ("macos", _) => "macos-aarch64",
+        ("windows", "x86") => "windows-x86",
+        ("windows", _) => "windows-x64",
+        (_, "aarch64") if cfg!(target_env = "musl") => "alpine-linux-aarch64",
+        (_, _) if cfg!(target_env = "musl") => "alpine-linux-x64",
+        (_, "aarch64") => "linux-aarch64",
+        _ => "linux-x64",
+    }
+}
+
+fn resolve_jdk_home_candidate(dir: &Path) -> Option<PathBuf> {
+    if is_jdk_home(dir) {
+        return Some(dir.to_path_buf());
+    }
+    let macos_home = dir.join("Contents").join("Home");
+    if is_jdk_home(&macos_home) {
+        return Some(macos_home);
+    }
+    None
+}
+
+fn parse_version_components(name: &str) -> Vec<u64> {
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Vec::new();
+    }
+    name.split('.')
+        .map_while(|part| {
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u64>().ok()
+            }
+        })
+        .collect()
+}
+
+fn find_best_jdk_in_platform_dir(platform_dir: &Path) -> Option<(Vec<u64>, String, PathBuf)> {
+    let entries = fs::read_dir(platform_dir).ok()?;
+    let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(jdk_home) = resolve_jdk_home_candidate(&path) else {
+            continue;
+        };
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let version_key = parse_version_components(&dir_name);
+        let replace = best.as_ref().is_none_or(|(best_ver, best_name, _)| {
+            (&version_key, &dir_name) > (best_ver, best_name)
+        });
+        if replace {
+            best = Some((version_key, dir_name, jdk_home));
+        }
+    }
+    best
+}
+
 fn find_ristretto_cached_jdk() -> Option<PathBuf> {
     let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
     let base = PathBuf::from(home).join(".ristretto");
+    find_cached_jdk_in(&base, host_platform_dir())
+}
+
+fn find_cached_jdk_in(base: &Path, host_platform: &str) -> Option<PathBuf> {
     if !base.is_dir() {
         return None;
     }
-    let platform_dirs = fs::read_dir(&base).ok()?;
-    let mut candidates = Vec::new();
+    let host_dir = base.join(host_platform);
+    if host_dir.is_dir()
+        && let Some((_, _, jdk_home)) = find_best_jdk_in_platform_dir(&host_dir)
+    {
+        return Some(jdk_home);
+    }
+
+    let platform_dirs = fs::read_dir(base).ok()?;
+    let mut best: Option<(Vec<u64>, Reverse<String>, String, PathBuf)> = None;
     for entry in platform_dirs.flatten() {
         let platform_path = entry.path();
         if !platform_path.is_dir() {
             continue;
         }
-        for preferred in ["25", "21", "17", "11", "8"] {
-            let jdk = platform_path.join(preferred);
-            if is_jdk_home(&jdk) {
-                return Some(jdk);
-            }
+        let platform_name = entry.file_name().to_string_lossy().into_owned();
+        if platform_name == host_platform {
+            continue;
         }
-        if let Ok(sub) = fs::read_dir(&platform_path) {
-            for child in sub.flatten() {
-                let p = child.path();
-                if is_jdk_home(&p) {
-                    candidates.push(p);
-                }
-            }
+        let Some((version_key, dir_name, jdk_home)) = find_best_jdk_in_platform_dir(&platform_path)
+        else {
+            continue;
+        };
+        let candidate_key = (version_key, Reverse(platform_name), dir_name);
+        let replace = best.as_ref().is_none_or(|(bv, bp, bd, _)| {
+            (&candidate_key.0, &candidate_key.1, &candidate_key.2) > (bv, bp, bd)
+        });
+        if replace {
+            best = Some((candidate_key.0, candidate_key.1, candidate_key.2, jdk_home));
         }
     }
-    candidates.sort();
-    candidates.pop()
+    best.map(|(_, _, _, path)| path)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -713,5 +922,252 @@ const fn hex_digit(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            tempfile::tempdir_in("/tmp")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    fn write_jar(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, data) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn create_fake_jdk_modules(dir: &Path) {
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("lib").join("modules"), b"fake").unwrap();
+    }
+
+    #[test]
+    fn parse_java_major_version_variants() {
+        assert_eq!(parse_java_major_version("25"), Some(25));
+        assert_eq!(parse_java_major_version("\"25.0.3\""), Some(25));
+        assert_eq!(parse_java_major_version("21-ea"), Some(21));
+        assert_eq!(parse_java_major_version("17+35"), Some(17));
+        assert_eq!(parse_java_major_version("11.0.9.1"), Some(11));
+        assert_eq!(parse_java_major_version("\"1.8.0_492\""), Some(8));
+        assert_eq!(parse_java_major_version("8.492.09.2"), Some(8));
+        assert_eq!(parse_java_major_version(""), None);
+        assert_eq!(parse_java_major_version("0"), None);
+        assert_eq!(parse_java_major_version("invalid"), None);
+    }
+
+    #[test]
+    fn parse_release_file_major_version_variants() {
+        let jdk21 = "IMPLEMENTOR=\"Amazon.com Inc.\"\nJAVA_VERSION=\"21.0.9\"\n";
+        assert_eq!(parse_release_file_major_version(jdk21), Some(21));
+
+        let runtime_only = "JAVA_RUNTIME_VERSION=\"17.0.9+8-LTS\"\n";
+        assert_eq!(parse_release_file_major_version(runtime_only), Some(17));
+
+        let jdk8 = "JAVA_VERSION=\"1.8.0_402\"\n";
+        assert_eq!(parse_release_file_major_version(jdk8), Some(8));
+
+        assert_eq!(
+            parse_release_file_major_version("IMPLEMENTOR=\"Test\"\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_jdk_major_version_reads_release_and_version_txt() {
+        let dir = create_tempdir().unwrap();
+
+        let jdk17 = dir.path().join("jdk17");
+        fs::create_dir_all(&jdk17).unwrap();
+        fs::write(jdk17.join("release"), "JAVA_VERSION=\"17.0.9\"\n").unwrap();
+        assert_eq!(detect_jdk_major_version(&jdk17, None), Some(17));
+
+        let jdk8 = dir.path().join("jdk8");
+        fs::create_dir_all(&jdk8).unwrap();
+        fs::write(jdk8.join("version.txt"), "8.492.09.2\n").unwrap();
+        assert_eq!(detect_jdk_major_version(&jdk8, None), Some(8));
+
+        let empty = dir.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_jdk_major_version(&empty, None), None);
+    }
+
+    #[test]
+    fn parse_manifest_main_attribute_handles_continuations_and_sections() {
+        let manifest = concat!(
+            "Manifest-Version: 1.0\r\n",
+            "Automatic-Module-Name: com.example.very.long.\r\n",
+            " module.name.\r\n",
+            " continued\r\n",
+            "Multi-Release: true\r\n",
+            "\r\n",
+            "Name: some/Entry.class\r\n",
+            "Entry-Only: ignored\r\n",
+        );
+        assert_eq!(
+            parse_manifest_main_attribute(manifest, "Automatic-Module-Name").as_deref(),
+            Some("com.example.very.long.module.name.continued")
+        );
+        assert_eq!(
+            parse_manifest_main_attribute(manifest, "automatic-module-name").as_deref(),
+            Some("com.example.very.long.module.name.continued")
+        );
+        assert_eq!(
+            parse_manifest_main_attribute(manifest, "Multi-Release").as_deref(),
+            Some("true")
+        );
+        assert_eq!(parse_manifest_main_attribute(manifest, "Entry-Only"), None);
+
+        // Continuation immediately after the colon
+        let after_colon = "Manifest-Version: 1.0\nAutomatic-Module-Name:\n org.example.split\n";
+        assert_eq!(
+            parse_manifest_main_attribute(after_colon, "Automatic-Module-Name").as_deref(),
+            Some("org.example.split")
+        );
+
+        // Empty value returns None
+        let empty_val = "Manifest-Version: 1.0\nAutomatic-Module-Name:   \n";
+        assert_eq!(
+            parse_manifest_main_attribute(empty_val, "Automatic-Module-Name"),
+            None
+        );
+    }
+
+    #[test]
+    fn derive_automatic_module_name_from_filename_jpms_rules() {
+        assert_eq!(
+            derive_automatic_module_name_from_filename("foo-1.0.jar").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("foo-bar-1.2.3-SNAPSHOT.jar").as_deref(),
+            Some("foo.bar")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("commons-lang3-3.14.0.jar").as_deref(),
+            Some("commons.lang3")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("guava-33.0.0-jre.JAR").as_deref(),
+            Some("guava")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("--my__lib..name---2.0.jar").as_deref(),
+            Some("my.lib.name")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename(".leading.trailing..jar").as_deref(),
+            Some("leading.trailing")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("automod.jar").as_deref(),
+            Some("automod")
+        );
+        assert_eq!(
+            derive_automatic_module_name_from_filename("javax.inject-1.jar").as_deref(),
+            Some("javax.inject")
+        );
+        assert_eq!(derive_automatic_module_name_from_filename("-1.0.jar"), None);
+        assert_eq!(derive_automatic_module_name_from_filename("---.jar"), None);
+        assert_eq!(derive_automatic_module_name_from_filename(".jar"), None);
+    }
+
+    #[test]
+    fn jar_matches_module_supports_manifest_and_derived_names() {
+        let dir = create_tempdir().unwrap();
+
+        // JAR with multi-line `Automatic-Module-Name` overrides filename derivation
+        let manifest_jar = dir.path().join("legacy-artifact-2.1.0.jar");
+        write_jar(
+            &manifest_jar,
+            &[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nAutomatic-Module-Name: com.example.\r\n custom.mod\r\n",
+            )],
+        );
+        assert!(jar_matches_module(&manifest_jar, "com.example.custom.mod"));
+        assert!(!jar_matches_module(&manifest_jar, "legacy.artifact"));
+
+        // Plain versioned JAR derives JPMS automatic module name from filename
+        let derived_jar = dir.path().join("my-cool_lib-1.2.3-SNAPSHOT.jar");
+        write_jar(&derived_jar, &[("Dummy.class", b"")]);
+        assert!(jar_matches_module(&derived_jar, "my.cool.lib"));
+        assert!(!jar_matches_module(
+            &derived_jar,
+            "my-cool_lib-1.2.3-SNAPSHOT"
+        ));
+    }
+
+    #[test]
+    fn find_cached_jdk_prefers_host_platform_and_highest_version() {
+        let dir = create_tempdir().unwrap();
+        let base = dir.path();
+
+        // Non-JDK directory should be ignored
+        fs::create_dir_all(base.join("languages")).unwrap();
+
+        // Populate multiple platform directories with different versions
+        create_fake_jdk_modules(&base.join("windows-x64").join("25"));
+        create_fake_jdk_modules(&base.join("linux-x64").join("8.512.09.1"));
+        create_fake_jdk_modules(&base.join("linux-x64").join("17"));
+        create_fake_jdk_modules(&base.join("linux-x64").join("21"));
+        create_fake_jdk_modules(&base.join("linux-x64").join("25.0.4.7.1"));
+        create_fake_jdk_modules(&base.join("linux-x64").join("25.0.4.10.1"));
+        create_fake_jdk_modules(
+            &base
+                .join("macos-aarch64")
+                .join("21.0.5")
+                .join("Contents")
+                .join("Home"),
+        );
+
+        // Prefers host platform (`linux-x64`) and picks highest numeric version (`25.0.4.10.1` > `25.0.4.7.1` > `8.512.09.1`)
+        assert_eq!(
+            find_cached_jdk_in(base, "linux-x64"),
+            Some(base.join("linux-x64").join("25.0.4.10.1"))
+        );
+
+        // Prefers host platform (`macos-aarch64`) even though `linux-x64` has JDK 25, and resolves `Contents/Home`
+        assert_eq!(
+            find_cached_jdk_in(base, "macos-aarch64"),
+            Some(
+                base.join("macos-aarch64")
+                    .join("21.0.5")
+                    .join("Contents")
+                    .join("Home")
+            )
+        );
+
+        // When host platform is absent, falls back deterministically to highest version across platforms
+        assert_eq!(
+            find_cached_jdk_in(base, "linux-aarch64"),
+            Some(base.join("linux-x64").join("25.0.4.10.1"))
+        );
+
+        // Deterministic tie-breaking by platform directory name when versions match
+        let tie_dir = create_tempdir().unwrap();
+        create_fake_jdk_modules(&tie_dir.path().join("zeta-x64").join("21"));
+        create_fake_jdk_modules(&tie_dir.path().join("alpha-x64").join("21"));
+        assert_eq!(
+            find_cached_jdk_in(tie_dir.path(), "other-x64"),
+            Some(tie_dir.path().join("alpha-x64").join("21"))
+        );
     }
 }

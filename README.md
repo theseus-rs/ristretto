@@ -11,9 +11,9 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
-and `javac` compiler written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, a **zero-STW
-generational Immix garbage collector**, a **Cranelift fast-path JIT**, and **client-side
-WebAssembly (`wasm32-wasip2`)** execution.
+with `java` runtime, `javac` compiler, and `javap` disassembler written in Rust**—supporting **Java
+8, 11, 17, 21, and 25**, a **zero-STW generational Immix garbage collector**, a **Cranelift
+fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip2`)** execution.
 
 > **Try it in your browser (zero server, 100% client-side WebAssembly):**
 > [JVM Playground](https://theseus-rs.github.io/ristretto/playground/) (Java 8–25, Kotlin, Groovy,
@@ -30,7 +30,7 @@ WebAssembly (`wasm32-wasip2`)** execution.
   browser or WASI sandboxes with no backend execution server.
 - **Zero-STW Generational Immix GC + Cranelift JIT:** Flat packed object/array layout, inline TLAB
   allocation, parallel mark/sweep with zero global stop-the-world pauses, and Cranelift JIT
-  compilation for `x86_64`, `aarch64`, `s390x`, and `riscv64`.
+  compilation for `x86_64`, `aarch64`, and `riscv64`.
 
 ### How Ristretto Compares
 
@@ -40,7 +40,7 @@ WebAssembly (`wasm32-wasip2`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip2`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,120+ conformance tests)         | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,300+ conformance tests)         | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -84,12 +84,13 @@ Ristretto is verified against an executable, specification-anchored differential
 comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases (**Java 8, 11, 17, 21, and
 25**):
 
-| Conformance Layer       | Suites |     Cases | Scope                                                                                                      |
-|-------------------------|-------:|----------:|------------------------------------------------------------------------------------------------------------|
-| **JVMS (Chapters 1–7)** |      7 |   **988** | Class file parsing & verification, linking, loading, all opcodes & instructions                            |
-| **JLS**                 |      4 |    **42** | Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                  |
-| **Core SE APIs**        |      7 |    **90** | Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Runtime, Intrinsics |
-| **Total**               | **18** | **1,120** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                              |
+| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                      |
+|--------------------------------------|-------:|----------:|--------------------------------------------------------------------------------------------------------------------------------------------|
+| **JVMS (Chapters 1–7)**              |      7 | **1,004** | Class file parsing & verification, linking, loading, all opcodes & instructions                                                            |
+| **JLS**                              |      7 |   **106** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching |
+| **Core SE APIs**                     |     18 |   **175** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), I/O, NIO, Net, Security/Crypto, Intrinsics |
+| **Headless Standard Modules & JPMS** |      6 |    **17** | JPMS, `java.management`, `java.logging`, `java.xml`, `java.sql`, `java.net.http`                                                           |
+| **Total**                            | **38** | **1,302** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                                                              |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -176,6 +177,26 @@ async fn main() -> Result<()> {
 }
 ```
 
+### Class File Disassembler (`javap`) CLI & Rust API
+
+The `javap` disassembler is available as a separate Cargo package:
+
+```shell
+cargo install ristretto_javap
+javap -v -p HelloWorld.class
+```
+
+Rust applications can also disassemble `.class` bytes directly:
+
+```rust
+use ristretto_javap::{Options, Visibility, format_bytes};
+
+let bytes = std::fs::read("HelloWorld.class")?;
+let options = Options::verbose().with_visibility(Visibility::Private);
+let disassembly = format_bytes(&bytes, &options)?;
+println!("{disassembly}");
+```
+
 ### More Examples
 
 See [`examples/`](examples/README.md) for runnable Rust examples covering class file reading and
@@ -189,7 +210,8 @@ playback.
   (Java 8, 11, 17, 21, and 25).
 - Flexible class loading from directories, JARs, JMODs, JImage files, in-memory buffers, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode (`ristretto_classfile`).
-- A `javac`-compatible CLI and reusable file or in-memory Rust compiler API.
+- A `javac`-compatible CLI (`ristretto_javac`) and reusable file or in-memory Rust compiler API.
+- A `javap`-compatible Java 25 class file disassembler CLI and reusable Rust library (`ristretto_javap`).
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
 - Fully asynchronous, non-blocking execution using Rust async/await for:
@@ -198,7 +220,7 @@ playback.
     - `java.io` & `java.nio`
     - `java.net`
 - A unified, zero-STW generational Immix garbage collector with parallel mark/sweep (`ristretto_gc`).
-- Parallel Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, `s390x`, and `riscv64`
+- Parallel Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, and `riscv64`
   with inline TLAB allocation and bytecode inlining (`ristretto_jit`).
 - WebAssembly (`wasm32-wasip2`) compilation support for client-side browser and edge deployments.
 - Native Maven POM (Project Object Model) parsing (`ristretto_pom`).

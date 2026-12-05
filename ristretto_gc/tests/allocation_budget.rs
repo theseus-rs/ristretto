@@ -31,44 +31,15 @@ impl Drop for Payload {
 }
 
 #[test]
-fn clearing_a_heap_buffer_without_element_destructors_runs_no_element_hooks() {
-    struct Leaf;
-    // SAFETY: this leaf contains no managed edges.
-    #[expect(unsafe_code)]
-    unsafe impl Trace for Leaf {
-        fn may_contain_gc_references() -> bool {
-            panic!("retirement invoked the element's tracing policy")
-        }
-
-        fn trace(&self, _: &GarbageCollector) {}
-    }
-
-    let mut buffer = ristretto_gc::HeapBuffer::from(vec![Leaf, Leaf]);
-    assert!(ristretto_gc::HeapBuffer::<Leaf>::has_bounded_cleanup());
-    assert_eq!(
-        buffer.clear_step(0, 1),
-        ristretto_gc::TraceProgress::Complete
-    );
-    assert!(buffer.is_empty());
-}
-
-#[test]
 fn element_retirement_requires_bounded_destruction_before_clearing() {
-    use ristretto_gc::HeapBuffer;
-
     assert!(Vec::<Option<String>>::has_bounded_cleanup());
-    assert!(HeapBuffer::<Vec<u8>>::has_bounded_cleanup());
     assert!(!Vec::<Vec<String>>::has_bounded_cleanup());
-    assert!(HeapBuffer::<u8>::has_bounded_cleanup());
-    assert!(!Vec::<HeapBuffer<u8>>::has_bounded_cleanup());
-    assert!(!HeapBuffer::<Payload>::has_bounded_cleanup());
 }
 
 #[test]
 fn nested_container_backing_is_charged_before_admission_and_refunded_after_drop()
 -> ristretto_gc::Result<()> {
-    use ristretto_gc::HeapBuffer;
-    let value = || HeapBuffer::from(vec![Some(String::with_capacity(4096)), None]);
+    let value = || vec![Some(String::with_capacity(4096)), None];
     let buffer = value();
     let expected = buffer.capacity() * size_of::<Option<String>>()
         + buffer.iter().flatten().map(String::capacity).sum::<usize>();
@@ -107,10 +78,6 @@ fn nested_storage_size_overflow_is_rejected_before_reservation() {
     let values = || vec![Large(usize::MAX), Large(1)];
     assert!(matches!(
         Gc::allocation_size(&values()),
-        Err(Error::OutOfMemory)
-    ));
-    assert!(matches!(
-        Gc::allocation_size(&ristretto_gc::HeapBuffer::from(values())),
         Err(Error::OutOfMemory)
     ));
     assert!(matches!(

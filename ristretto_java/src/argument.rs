@@ -144,21 +144,13 @@ pub struct Arguments {
     )]
     pub limit_modules: Option<Vec<String>>,
 
-    #[arg(
-        long = "add-reads",
-        help = "add read edges (SOURCE=TARGET,...)",
-        value_delimiter = ','
-    )]
+    #[arg(long = "add-reads", help = "add read edges (SOURCE=TARGET,...)")]
     pub add_reads: Option<Vec<String>>,
 
     #[arg(long = "add-exports", help = "add exports (SOURCE/PACKAGE=TARGET,...)")]
     pub add_exports: Option<Vec<String>>,
 
-    #[arg(
-        long = "add-opens",
-        help = "add opens (SOURCE/PACKAGE=TARGET,...)",
-        value_delimiter = ','
-    )]
+    #[arg(long = "add-opens", help = "add opens (SOURCE/PACKAGE=TARGET,...)")]
     pub add_opens: Option<Vec<String>>,
 
     #[arg(long = "patch-module", help = "patch module (MODULE=PATH)")]
@@ -251,6 +243,7 @@ impl Arguments {
                 if option.starts_with("--jar=")
                     || option.starts_with("--module=")
                     || option.starts_with("-m=")
+                    || (option.starts_with("-m") && option.len() > 2)
                 {
                     split_index = Some(index + 1);
                     break;
@@ -305,7 +298,17 @@ impl Arguments {
             s if s == OsStr::new("-Xverify:none") => {
                 *argument = OsString::from("--Xverify=none");
             }
-            _ => {}
+            _ => {
+                // Rewrite single-dash `=` forms (`-jar=app.jar`, `-classpath=a:b`, etc.).
+                if let Some(text) = argument.to_str() {
+                    for prefix in ["-jar=", "-classpath=", "-class-path=", "-cp="] {
+                        if text.starts_with(prefix) {
+                            *argument = OsString::from(format!("-{text}"));
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -417,6 +420,46 @@ mod tests {
     }
 
     #[test]
+    fn single_dash_jar_and_classpath_with_shielded_app_flags() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-classpath",
+            "lib/a.jar",
+            "-jar",
+            "app.jar",
+            "--version",
+            "-h",
+            "-Dapp.flag=1",
+            "-jar",
+            "nested.jar",
+        ])?;
+        assert_eq!(Some(OsStr::new("lib/a.jar")), cli.classpath.as_deref());
+        assert_eq!(Some(OsStr::new("app.jar")), cli.jar.as_deref());
+        assert!(cli.mainclass.is_none());
+        assert!(!cli.version);
+        assert!(!cli.help);
+        assert!(cli.properties.is_none());
+        assert_eq!(
+            Some(vec![
+                "--version".into(),
+                "-h".into(),
+                "-Dapp.flag=1".into(),
+                "-jar".into(),
+                "nested.jar".into(),
+            ]),
+            cli.parameters
+        );
+
+        let cli_eq =
+            Arguments::try_parse_args(["java", "-class-path", "out", "-jar=app.jar", "--version"])?;
+        assert_eq!(Some(OsStr::new("out")), cli_eq.classpath.as_deref());
+        assert_eq!(Some(OsStr::new("app.jar")), cli_eq.jar.as_deref());
+        assert!(!cli_eq.version);
+        assert_eq!(Some(vec!["--version".into()]), cli_eq.parameters);
+        Ok(())
+    }
+
+    #[test]
     fn parse_module_and_preserve_program_arguments() -> Result<(), clap::Error> {
         let cli = Arguments::try_parse_args([
             "java",
@@ -445,6 +488,39 @@ mod tests {
             Some(vec!["--flag".to_owned(), "value".to_owned()]),
             cli.parameters
         );
+        Ok(())
+    }
+
+    #[test]
+    fn module_target_shields_trailing_program_flags() -> Result<(), clap::Error> {
+        for argv in [
+            vec!["java", "-m", "my.mod/com.Main", "--version", "-h", "arg1"],
+            vec![
+                "java",
+                "--module",
+                "my.mod/com.Main",
+                "--version",
+                "-h",
+                "arg1",
+            ],
+            vec![
+                "java",
+                "--module=my.mod/com.Main",
+                "--version",
+                "-h",
+                "arg1",
+            ],
+        ] {
+            let cli = Arguments::try_parse_args(argv)?;
+            assert_eq!(Some("my.mod/com.Main"), cli.module.as_deref());
+            assert!(cli.mainclass.is_none());
+            assert!(!cli.version);
+            assert!(!cli.help);
+            assert_eq!(
+                Some(vec!["--version".into(), "-h".into(), "arg1".into()]),
+                cli.parameters
+            );
+        }
         Ok(())
     }
 

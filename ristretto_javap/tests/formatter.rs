@@ -2031,3 +2031,95 @@ fn options_builders_metadata_months_and_bytes_helpers() {
             .unwrap();
     assert!(pre_out.contains("Last modified Dec"));
 }
+
+#[test]
+fn format_class_file_verbose_without_metadata_omits_orphaned_indent() {
+    let min_bytes = include_bytes!("../../classes/Minimum.class");
+    let cf = ClassFile::from_slice(min_bytes).unwrap();
+
+    // `metadata == None` in `-v` mode: no `Classfile ...` header, so `Compiled from` must not be indented.
+    let verbose_no_meta = format_class_file(&cf, &Options::verbose()).unwrap();
+    assert!(
+        verbose_no_meta.starts_with("Compiled from \"Minimum.java\"\npublic class Minimum\n"),
+        "unexpected verbose output without metadata:\n{verbose_no_meta}"
+    );
+    assert!(!verbose_no_meta.contains("  Compiled from \"Minimum.java\""));
+
+    // `metadata == None` in `-sysinfo` mode: likewise unindented.
+    let sysinfo_no_meta =
+        format_class_file_with_metadata(&cf, None, &Options::new().with_sysinfo(true)).unwrap();
+    assert!(
+        sysinfo_no_meta.starts_with("Compiled from \"Minimum.java\"\npublic class Minimum {"),
+        "unexpected sysinfo output without metadata:\n{sysinfo_no_meta}"
+    );
+
+    // `format_bytes` without `source`: no `Classfile` header, so `size`, `SHA-256`, and `Compiled from`
+    // align consistently at column 0.
+    let bytes_no_source = format_bytes(min_bytes, &Options::verbose()).unwrap();
+    assert!(bytes_no_source.starts_with(&format!("size {} bytes\n", min_bytes.len())));
+    assert!(bytes_no_source.contains("\nSHA-256 checksum "));
+    assert!(bytes_no_source.contains("\nCompiled from \"Minimum.java\"\npublic class Minimum\n"));
+}
+
+#[test]
+fn disassemble_bytes_fills_missing_size_and_sha256_on_partial_metadata() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let min_bytes = include_bytes!("../../classes/Minimum.class");
+    let full = ClassMetadata::from_bytes(min_bytes);
+    let expected_sha256 = full.sha256.as_deref().unwrap();
+
+    // Partial metadata with only `source`: `size` and `sha256` are auto-filled while keeping `source`.
+    let partial = ClassMetadata::default().with_source("X.class");
+    let disassembler = Disassembler::new(Options::verbose());
+    let out = disassembler
+        .disassemble_bytes(min_bytes, Some(&partial))
+        .unwrap();
+    assert!(out.starts_with("Classfile X.class\n"), "out:\n{out}");
+    assert!(
+        out.contains(&format!("  size {} bytes\n", min_bytes.len())),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(&format!("  SHA-256 checksum {expected_sha256}\n")),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("  Compiled from \"Minimum.java\"\n"),
+        "out:\n{out}"
+    );
+
+    // Partial metadata with `source`, `last_modified`, and custom `size` preserves all provided fields
+    // and fills only the missing `sha256`.
+    let mut with_size = ClassMetadata::default()
+        .with_source("Custom.class")
+        .with_last_modified(UNIX_EPOCH + Duration::from_hours(473_700));
+    with_size.size = Some(999);
+    let size_out = format_bytes_with_metadata(
+        min_bytes,
+        Some(&with_size),
+        &Options::new().with_sysinfo(true),
+    )
+    .unwrap();
+    assert!(size_out.starts_with("Classfile Custom.class\n"));
+    assert!(size_out.contains("  Last modified Jan "));
+    assert!(size_out.contains("; size 999 bytes\n"));
+    assert!(size_out.contains(&format!("  SHA-256 checksum {expected_sha256}\n")));
+
+    // Partial metadata with caller-provided `sha256` only preserves `sha256` and fills `size`.
+    let with_sha = ClassMetadata {
+        source: Some("Hashed.class".to_string()),
+        last_modified: None,
+        size: None,
+        sha256: Some("deadbeef".to_string()),
+    };
+    let sha_out = format_bytes_with_metadata(
+        min_bytes,
+        Some(&with_sha),
+        &Options::new().with_sysinfo(true),
+    )
+    .unwrap();
+    assert!(sha_out.starts_with("Classfile Hashed.class\n"));
+    assert!(sha_out.contains(&format!("  size {} bytes\n", min_bytes.len())));
+    assert!(sha_out.contains("  SHA-256 checksum deadbeef\n"));
+}

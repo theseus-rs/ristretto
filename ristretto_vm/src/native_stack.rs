@@ -3,6 +3,7 @@
 //! The JIT checks the generated frame's backend size before native entry. This
 //! module reserves room for outer entry and exception construction. Arbitrary
 //! native helpers and interpreter-only native reentry need separate qualification.
+#[cfg(not(target_family = "wasm"))]
 use crate::Result;
 use std::future::Future;
 use std::pin::Pin;
@@ -11,10 +12,12 @@ use std::task::{Context, Poll};
 /// A suspended call owns a boxed future, never a native stack segment. Polling
 /// and recursive cancellation each obtain temporary stack room when needed.
 /// Java frame/slot limits remain the bound on logical recursion.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) struct CallFuture<F> {
     future: Option<Pin<Box<F>>>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl<F> CallFuture<F> {
     pub(crate) fn new(future: F) -> Self {
         Self {
@@ -23,6 +26,7 @@ impl<F> CallFuture<F> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl<F: Future<Output = Result<T>>, T> Future for CallFuture<F> {
     type Output = Result<T>;
     #[expect(
@@ -35,30 +39,23 @@ impl<F: Future<Output = Result<T>>, T> Future for CallFuture<F> {
             .future
             .as_mut()
             .expect("call future remains owned until drop");
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if COMPILED_DEPTH.get() != 0 {
-                if let Err(error) = check_entry() {
-                    return Poll::Ready(Err(error));
-                }
-                return future.as_mut().poll(cx);
+        if COMPILED_DEPTH.get() != 0 {
+            if let Err(error) = check_entry() {
+                return Poll::Ready(Err(error));
             }
-            stacker::maybe_grow(EXCEPTION_RED_ZONE, EXCEPTION_STACK_BYTES, || {
-                future.as_mut().poll(cx)
-            })
+            return future.as_mut().poll(cx);
         }
-        #[cfg(target_family = "wasm")]
-        future.as_mut().poll(cx)
+        stacker::maybe_grow(EXCEPTION_RED_ZONE, EXCEPTION_STACK_BYTES, || {
+            future.as_mut().poll(cx)
+        })
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl<F> Drop for CallFuture<F> {
     fn drop(&mut self) {
         let future = self.future.take();
-        #[cfg(not(target_family = "wasm"))]
         stacker::maybe_grow(EXCEPTION_RED_ZONE, EXCEPTION_STACK_BYTES, || drop(future));
-        #[cfg(target_family = "wasm")]
-        drop(future);
     }
 }
 
@@ -68,10 +65,10 @@ thread_local! {
     static COMPILED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, target_os = "linux"))]
 struct CompiledEntry(usize);
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for CompiledEntry {
     fn drop(&mut self) {
         COMPILED_DEPTH.set(self.0);
@@ -79,7 +76,7 @@ impl Drop for CompiledEntry {
 }
 
 #[cfg(not(target_family = "wasm"))]
-const ENTRY_RED_ZONE: usize = ristretto_jit::Function::STACK_RESERVE_BYTES;
+const ENTRY_RED_ZONE: usize = 256 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const EXCEPTION_RED_ZONE: usize = 2 * ENTRY_RED_ZONE;
 #[cfg(not(target_family = "wasm"))]
@@ -171,6 +168,7 @@ pub(crate) fn check_entry() -> Result<()> {
 
 /// Give the outermost compiled entry room even when entered from deep bootstrap
 /// code. Nested entries consume this bounded segment and reject low capacity.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn with_compiled_stack<T>(
     frame_bytes: usize,
     execute: impl FnOnce() -> Result<T>,

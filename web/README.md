@@ -12,7 +12,7 @@ top-level statements. Each language and Scala generation retains its own draft a
 Java 25 examples use JEP 512 compact source files with `void main()` and `IO.println()`.
 Switching Java versions adapts unedited examples and preserves custom code.
 
-**Compile** checks Java and populates the **Bytecode** tab with `javap` disassembly for every generated class. Use the `+` tab above the Java editor to compile multiple Java files together. Repeat Java compilations reuse a warm in-browser `javac` session for the active JDK. **Check** compiles Kotlin, Groovy, and Scala scripts without running
+**Compile** and **Run** both compile Java and populate the **Bytecode** tab with `javap` disassembly for every generated class. Use the `+` tab above the Java editor to compile multiple Java files together. Repeat Java compilations reuse a warm in-browser `javac` session for the active JDK. **Check** compiles Kotlin, Groovy, and Scala scripts without running
 the script body. Clojure Check validates reader syntax only, with reader evaluation disabled;
 name resolution and evaluation happen during **Run**. Run starts a fresh program without a separate Check step. Cmd+Enter
 and Ctrl+Enter run from the editor. JShell displays elapsed time while submissions are running.
@@ -71,7 +71,9 @@ Additional checks:
   with SHA-256 and cached in memory, including for offline use. Browser storage retains assets
   across visits when available. Reloading the site still requires a connection.
 - Files exist only in memory under `/jdk`, `/languages`, `/workspace`, and `/tmp`. Programs cannot access host
-  files or environment variables. Java allocations remain until the VM shuts down.
+  files or environment variables. Java allocations are reclaimed cooperatively during browser and
+  WASI runs by Ristretto's Generational Immix GC (driven via `gc.step()` without requiring
+  background threads or shared WebAssembly memory).
 - Runtime loading is limited to 120 seconds. Script checking and execution have a 15 minute limit;
   Java compilation and each JShell submission have a 10 minute limit. Script Run includes any compilation required to execute the source, without a separate Check step. Java program execution has a 30 second limit. Combined stdout and stderr are
   limited to 1 MiB per request. Exceeding a limit ends the worker and its session.
@@ -80,4 +82,4 @@ Additional checks:
 - Multi-file script projects, dependency directives, external dependencies, interactive standard input, GUI, networking, and subprocesses are
   unavailable. Standard input returns EOF; program arguments are empty. Some Java APIs are not
   yet implemented.
-- Nonzero `System.exit` values are reported as failures without preserving the exit code.
+- Nonzero `System.exit` values are reported as failures with their exit code (`Java exited unsuccessfully (code N).`).

@@ -40,11 +40,11 @@ fn boundary(thread: &Thread, begin: bool) -> Result<Option<Value>> {
             )
         })
     };
-    #[cfg(feature = "experimental-execution-measurement")]
+    #[cfg(feature = "execution-measurement")]
     let timestamp = vm
         .execution_recorder
         .measurement_boundary(thread.id(), begin, stamp)?;
-    #[cfg(not(feature = "experimental-execution-measurement"))]
+    #[cfg(not(feature = "execution-measurement"))]
     let timestamp = stamp()?;
     Ok(Some(Value::Long(timestamp.cast_signed())))
 }
