@@ -62,7 +62,8 @@ fn marshal_upcall_args_aarch64(
     }
 
     for (arg_idx, arg_ty) in cif.arg_types.iter().enumerate() {
-        let is_macos_vararg = cfg!(target_os = "macos") && arg_idx >= cif.nfixedargs;
+        let is_macos_vararg =
+            cfg!(target_os = "macos") && cif.nfixedargs.is_some_and(|fixed| arg_idx >= fixed);
         let bytes: Vec<u8> = match arg_ty {
             FfiTypeDesc::Void => Vec::new(),
             FfiTypeDesc::F32 => {

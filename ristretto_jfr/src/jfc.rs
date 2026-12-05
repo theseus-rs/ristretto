@@ -2,10 +2,10 @@
 
 use crate::error::{Error, Result};
 use indexmap::IndexMap;
-use quick_xml::Reader;
-use quick_xml::escape::escape;
+use quick_xml::escape::{escape, resolve_xml_entity};
 use quick_xml::events::{BytesStart, Event as XmlEvent};
-use std::collections::HashMap;
+use quick_xml::{Reader, XmlVersion};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -63,21 +63,33 @@ impl ConditionExpr {
     /// Evaluates this predicate against current control option values.
     #[must_use]
     pub fn evaluate(&self, env: &HashMap<String, String>) -> bool {
+        self.evaluate_with(&mut |name| env.get(name).cloned())
+            .unwrap_or(false)
+    }
+
+    fn evaluate_with(&self, lookup: &mut impl FnMut(&str) -> Option<String>) -> Option<bool> {
         match self {
             Self::Test {
                 name,
                 operator,
                 value,
             } => {
-                let actual = env.get(name).map_or("", String::as_str);
-                match operator.as_str() {
-                    "notEqual" => actual != value,
-                    _ => actual == value,
-                }
+                let actual = lookup(name)?;
+                Some(if operator == "notEqual" {
+                    actual != *value
+                } else {
+                    actual == *value
+                })
             }
-            Self::And(children) => children.iter().all(|c| c.evaluate(env)),
-            Self::Or(children) => children.iter().any(|c| c.evaluate(env)),
-            Self::Not(inner) => !inner.evaluate(env),
+            Self::And(children) => children
+                .iter()
+                .filter_map(|c| c.evaluate_with(lookup))
+                .reduce(|a, b| a && b),
+            Self::Or(children) => children
+                .iter()
+                .filter_map(|c| c.evaluate_with(lookup))
+                .reduce(|a, b| a || b),
+            Self::Not(child) => child.evaluate_with(lookup).map(|value| !value),
         }
     }
 }
@@ -185,7 +197,6 @@ impl Configuration {
     /// Returns [`Error::InvalidJfc`] if the XML is malformed or missing `<configuration>`.
     pub fn parse_xml(xml: &str) -> Result<Self> {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
 
         let mut config = Self::empty();
         let mut saw_root = false;
@@ -412,57 +423,15 @@ impl Configuration {
     ///
     /// Returns a list of `(event_name, setting_name, old_value, new_value)` changes.
     pub fn apply_controls(&mut self) -> Vec<(String, String, String, String)> {
-        let mut selection_names: HashMap<String, String> = HashMap::new();
-        let mut resolved_values: HashMap<String, String> = HashMap::new();
-
-        for ctrl in &self.controls {
-            match ctrl {
-                ControlElement::Selection {
-                    name,
-                    selected,
-                    options,
-                    ..
-                } => {
-                    selection_names.insert(name.clone(), selected.clone());
-                    let val = options
-                        .iter()
-                        .find(|o| o.name == *selected)
-                        .map_or_else(|| selected.clone(), |o| o.value.clone());
-                    resolved_values.insert(name.clone(), val);
-                }
-                ControlElement::Flag { name, value, .. } => {
-                    let s = value.to_string();
-                    selection_names.insert(name.clone(), s.clone());
-                    resolved_values.insert(name.clone(), s);
-                }
-                ControlElement::Text { name, value, .. } => {
-                    selection_names.insert(name.clone(), value.clone());
-                    resolved_values.insert(name.clone(), value.clone());
-                }
-                ControlElement::Condition {
-                    name,
-                    true_value,
-                    false_value,
-                    expr,
-                } => {
-                    let matched = expr.as_ref().is_some_and(|e| e.evaluate(&selection_names));
-                    if matched {
-                        if let Some(tv) = true_value {
-                            resolved_values.insert(name.clone(), tv.clone());
-                        }
-                    } else if let Some(fv) = false_value {
-                        resolved_values.insert(name.clone(), fv.clone());
-                    }
-                }
-            }
-        }
-
+        let mut resolved = HashMap::new();
+        let mut visiting = HashSet::new();
         let mut changes = Vec::new();
         for ev in self.events.values_mut() {
             for (sname, sval) in &mut ev.settings {
                 if let Some(ctrl_ref) = &sval.control
-                    && let Some(new_val) = resolved_values.get(ctrl_ref)
-                    && *new_val != sval.value
+                    && let Some(new_val) =
+                        resolve_control(ctrl_ref, &self.controls, &mut visiting, &mut resolved)
+                    && new_val != sval.value
                 {
                     changes.push((
                         ev.name.clone(),
@@ -470,7 +439,7 @@ impl Configuration {
                         sval.value.clone(),
                         new_val.clone(),
                     ));
-                    sval.value = new_val.clone();
+                    sval.value = new_val;
                 }
             }
         }
@@ -594,7 +563,55 @@ pub fn built_in_profile_jfc() -> Configuration {
     cfg
 }
 
-fn control_name(ctrl: &ControlElement) -> &str {
+// JFC settings use the first producer with a value. Conditions may depend on
+// controls declared later and on the results of other conditions.
+fn resolve_control(
+    name: &str,
+    controls: &[ControlElement],
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(value) = resolved.get(name) {
+        return value.clone();
+    }
+    if !visiting.insert(name.to_string()) {
+        return None;
+    }
+    let value = controls
+        .iter()
+        .filter(|ctrl| control_name(ctrl) == name)
+        .find_map(|ctrl| match ctrl {
+            ControlElement::Selection {
+                selected, options, ..
+            } => options
+                .iter()
+                .find(|option| option.name == *selected)
+                .or_else(|| options.first())
+                .map(|option| option.value.clone()),
+            ControlElement::Flag { value, .. } => Some(value.to_string()),
+            ControlElement::Text { value, .. } => Some(value.clone()),
+            ControlElement::Condition {
+                true_value,
+                false_value,
+                expr,
+                ..
+            } => {
+                let matched = expr.as_ref()?.evaluate_with(&mut |dependency| {
+                    resolve_control(dependency, controls, visiting, resolved)
+                })?;
+                if matched {
+                    true_value.clone()
+                } else {
+                    false_value.clone()
+                }
+            }
+        });
+    visiting.remove(name);
+    resolved.insert(name.to_string(), value.clone());
+    value
+}
+
+pub(crate) fn control_name(ctrl: &ControlElement) -> &str {
     match ctrl {
         ControlElement::Selection { name, .. }
         | ControlElement::Flag { name, .. }
@@ -615,23 +632,12 @@ fn get_attr(e: &BytesStart<'_>, attr_name: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == attr_name {
             return attr
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .normalized_value(XmlVersion::Implicit1_0)
                 .ok()
                 .map(Into::into);
         }
     }
     None
-}
-
-fn resolve_entity(name: &str) -> Option<String> {
-    match name {
-        "lt" => Some("<".to_string()),
-        "gt" => Some(">".to_string()),
-        "amp" => Some("&".to_string()),
-        "quot" => Some("\"".to_string()),
-        "apos" => Some("'".to_string()),
-        _ => None,
-    }
 }
 
 fn parse_configuration_attrs(e: &BytesStart<'_>, config: &mut Configuration) {
@@ -650,7 +656,6 @@ fn parse_event_block(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Resu
         .ok_or_else(|| Error::InvalidJfc("<event> missing name attribute".to_string()))?;
     let mut settings = IndexMap::new();
     let mut buf = Vec::new();
-    let mut cur_setting: Option<(String, Option<String>, String)> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -659,7 +664,14 @@ fn parse_event_block(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Resu
                     Error::InvalidJfc(format!("<setting> in event '{name}' missing name"))
                 })?;
                 let ctrl = get_attr(&e, "control");
-                cur_setting = Some((sname, ctrl, String::new()));
+                let value = read_simple_text(reader, "setting")?;
+                settings.insert(
+                    sname,
+                    SettingValue {
+                        value,
+                        control: ctrl,
+                    },
+                );
             }
             Ok(XmlEvent::Empty(e)) if tag_name(&e) == "setting" => {
                 if let Some(sname) = get_attr(&e, "name") {
@@ -672,34 +684,7 @@ fn parse_event_block(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Resu
                     );
                 }
             }
-            Ok(XmlEvent::Text(t)) => {
-                if let Some((_, _, ref mut val)) = cur_setting {
-                    val.push_str(t.as_ref());
-                }
-            }
-            Ok(XmlEvent::GeneralRef(r)) => {
-                if let Some((_, _, ref mut val)) = cur_setting
-                    && let Some(resolved) = resolve_entity(r.as_ref())
-                {
-                    val.push_str(&resolved);
-                }
-            }
-            Ok(XmlEvent::End(e)) => {
-                let end_name = e.name().as_ref().to_string();
-                if end_name == "setting" {
-                    if let Some((sname, ctrl, val)) = cur_setting.take() {
-                        settings.insert(
-                            sname,
-                            SettingValue {
-                                value: val,
-                                control: ctrl,
-                            },
-                        );
-                    }
-                } else if end_name == "event" {
-                    break;
-                }
-            }
+            Ok(XmlEvent::End(e)) if e.name().as_ref() == "event" => break,
             Ok(XmlEvent::Eof) => break,
             Err(err) => return Err(Error::InvalidJfc(format!("XML error in <event>: {err}"))),
             _ => {}
@@ -767,7 +752,6 @@ fn parse_selection_block(
     let selected = get_attr(start, "default").unwrap_or_default();
     let label = get_attr(start, "label").unwrap_or_else(|| name.clone());
     let mut options = Vec::new();
-    let mut cur_opt: Option<(String, String, String)> = None;
     let mut buf = Vec::new();
 
     loop {
@@ -775,7 +759,11 @@ fn parse_selection_block(
             Ok(XmlEvent::Start(e)) if tag_name(&e) == "option" => {
                 let oname = get_attr(&e, "name").unwrap_or_default();
                 let olabel = get_attr(&e, "label").unwrap_or_else(|| oname.clone());
-                cur_opt = Some((oname, olabel, String::new()));
+                options.push(SelectionOption {
+                    name: oname,
+                    label: olabel,
+                    value: read_simple_text(reader, "option")?,
+                });
             }
             Ok(XmlEvent::Empty(e)) if tag_name(&e) == "option" => {
                 let oname = get_attr(&e, "name").unwrap_or_default();
@@ -786,32 +774,7 @@ fn parse_selection_block(
                     value: String::new(),
                 });
             }
-            Ok(XmlEvent::Text(t)) => {
-                if let Some((_, _, ref mut val)) = cur_opt {
-                    val.push_str(t.as_ref());
-                }
-            }
-            Ok(XmlEvent::GeneralRef(r)) => {
-                if let Some((_, _, ref mut val)) = cur_opt
-                    && let Some(resolved) = resolve_entity(r.as_ref())
-                {
-                    val.push_str(&resolved);
-                }
-            }
-            Ok(XmlEvent::End(e)) => {
-                let end = e.name().as_ref().to_string();
-                if end == "option" {
-                    if let Some((oname, olabel, val)) = cur_opt.take() {
-                        options.push(SelectionOption {
-                            name: oname,
-                            label: olabel,
-                            value: val,
-                        });
-                    }
-                } else if end == "selection" {
-                    break;
-                }
-            }
+            Ok(XmlEvent::End(e)) if e.name().as_ref() == "selection" => break,
             Ok(XmlEvent::Eof) => break,
             Err(err) => {
                 return Err(Error::InvalidJfc(format!(
@@ -866,14 +829,24 @@ fn read_simple_text(reader: &mut Reader<&[u8]>, end_tag: &str) -> Result<String>
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(XmlEvent::Text(t)) => text.push_str(t.as_ref()),
+            Ok(XmlEvent::Text(t)) => text.push_str(&t.xml_content(XmlVersion::Implicit1_0)),
+            Ok(XmlEvent::CData(t)) => text.push_str(&t.xml_content(XmlVersion::Implicit1_0)),
             Ok(XmlEvent::GeneralRef(r)) => {
-                if let Some(resolved) = resolve_entity(r.as_ref()) {
-                    text.push_str(&resolved);
+                if let Some(value) = r
+                    .resolve_char_ref()
+                    .map_err(|e| Error::InvalidJfc(e.to_string()))?
+                {
+                    text.push(value);
+                } else {
+                    let name = r.as_ref();
+                    let value = resolve_xml_entity(name).ok_or_else(|| {
+                        Error::InvalidJfc(format!("unknown entity '&{name};' in <{end_tag}>"))
+                    })?;
+                    text.push_str(value);
                 }
             }
             Ok(XmlEvent::End(e)) if e.name().as_ref() == end_tag => break,
-            Ok(XmlEvent::Eof) => break,
+            Ok(XmlEvent::Eof) => return Err(Error::InvalidJfc(format!("unclosed <{end_tag}>"))),
             Err(err) => {
                 return Err(Error::InvalidJfc(format!(
                     "XML error in <{end_tag}>: {err}"

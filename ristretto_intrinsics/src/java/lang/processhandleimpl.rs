@@ -257,6 +257,51 @@ pub fn parent_0<T: Thread + 'static>(
     }
 }
 
+/// Wait for this POSIX child, optionally leaving its status available to another waiter.
+#[cfg(unix)]
+pub(super) async fn wait_for_child(pid: i64, reap: bool) -> Result<i32> {
+    if pid <= 0 {
+        return Ok(-1);
+    }
+    // FreeBSD and DragonFly use the same signed 64-bit representation as a Java long.
+    #[cfg(not(any(target_os = "dragonfly", target_os = "freebsd")))]
+    let pid = libc::id_t::try_from(pid)?;
+    tokio::task::spawn_blocking(move || {
+        let options = if reap {
+            libc::WEXITED
+        } else {
+            libc::WEXITED | libc::WNOWAIT
+        };
+        loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            #[expect(unsafe_code)]
+            // SAFETY: waitid writes SIGCHLD information into the supplied buffer. The positive
+            // pid selects one child, and WEXITED without WNOHANG waits for a terminal status.
+            let result = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), options) };
+            if result == 0 {
+                #[expect(unsafe_code)]
+                // SAFETY: waitid succeeded and the selected SIGCHLD event has a valid si_status.
+                let (code, status) = unsafe {
+                    let info = info.assume_init();
+                    (info.si_code, info.si_status())
+                };
+                return if matches!(code, libc::CLD_KILLED | libc::CLD_DUMPED) {
+                    128 + status
+                } else {
+                    status
+                };
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::ECHILD) => return -2, // ProcessHandleImpl.NOT_A_CHILD
+                _ => return -1,
+            }
+        }
+    })
+    .await
+    .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))
+}
+
 #[intrinsic_method(
     "java/lang/ProcessHandleImpl.waitForProcessExit0(JZ)I",
     GreaterThanOrEqual(JAVA_11)
@@ -265,7 +310,13 @@ pub async fn wait_for_process_exit_0<T: Thread + 'static>(
     _thread: Arc<T>,
     #[cfg_attr(target_family = "wasm", expect(unused_mut))] mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(unix)]
+    {
+        let reap = parameters.pop_bool()?;
+        let pid = parameters.pop_long()?;
+        Ok(Some(Value::Int(wait_for_child(pid, reap).await?)))
+    }
+    #[cfg(not(any(unix, target_family = "wasm")))]
     {
         let _reap_status = parameters.pop_bool()?;
         let pid = parameters.pop_long()?;
@@ -278,11 +329,13 @@ pub async fn wait_for_process_exit_0<T: Thread + 'static>(
             system.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
 
             let Some(process) = system.process(sys_pid) else {
-                return Ok(0);
+                return Ok(-1);
             };
 
-            process.wait();
-            Ok(0)
+            Ok(process
+                .wait()
+                .and_then(|status| status.code())
+                .unwrap_or(-1))
         })
         .await
         .map_err(|e| ristretto_types::Error::InternalError(e.to_string()))??;
@@ -312,13 +365,13 @@ mod tests {
         #[cfg(windows)]
         let mut command = {
             let mut command = tokio::process::Command::new("cmd.exe");
-            command.args(["/C", "set /p line="]);
+            command.args(["/C", "set /p line= & exit /b 23"]);
             command
         };
         #[cfg(not(windows))]
         let mut command = {
             let mut command = tokio::process::Command::new("/bin/sh");
-            command.args(["-c", "read line"]);
+            command.args(["-c", "read line; exit 23"]);
             command
         };
         command
@@ -427,7 +480,7 @@ mod tests {
             wait_for_process_exit_0(thread, Parameters::new(vec![pid, Value::from(false)]),)
                 .await
                 .expect("wait for missing process"),
-            Some(Value::Int(0))
+            Some(Value::Int(if cfg!(unix) { -2 } else { -1 }))
         );
     }
 
@@ -448,9 +501,22 @@ mod tests {
             ),
             release_child,
         );
-        assert_eq!(result.expect("wait for child"), Some(Value::Int(0)));
-        // sysinfo may already have reaped the child on Unix.
+        assert_eq!(result.expect("wait for child"), Some(Value::Int(23)));
+        // The Unix intrinsic reaps the child.
         let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observing_a_signalled_child_preserves_its_status_for_reaping() -> Result<()> {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -TERM $$"])
+            .spawn()?;
+        let pid = i64::from(child.id());
+        assert_eq!(wait_for_child(pid, false).await?, 128 + libc::SIGTERM);
+        assert_eq!(wait_for_child(pid, true).await?, 128 + libc::SIGTERM);
+        assert_eq!(wait_for_child(pid, true).await?, -2);
+        Ok(())
     }
 
     #[tokio::test]

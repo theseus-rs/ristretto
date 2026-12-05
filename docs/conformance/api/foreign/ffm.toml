@@ -85,7 +85,7 @@ spec = ["foreign"]
 java = "$jdk25"
 jvm_args = ["--enable-native-access=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
-expect = "Linker upcallStub invokes Java MethodHandles from native C qsort/bsearch callbacks while preserving confined Arena thread ownership and freeing stubs on Arena close."
+expect = "Linker upcallStub invokes Java MethodHandles from native C qsort/bsearch callbacks while preserving confined Arena thread ownership and freeing stubs on Arena close. Scalar callbacks preserve signed and unsigned narrow values, floating-point values and native addresses."
 
 [[case]]
 id = "API.FOREIGN.LINKER_NESTED_UPCALLS_AND_CRITICAL_ARRAYS"

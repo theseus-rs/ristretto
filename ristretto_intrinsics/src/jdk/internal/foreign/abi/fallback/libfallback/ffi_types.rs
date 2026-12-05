@@ -196,7 +196,7 @@ impl FfiTypeDesc {
 pub(super) struct PreparedCif {
     pub(super) rtype: FfiTypeDesc,
     pub(super) arg_types: Vec<FfiTypeDesc>,
-    pub(super) nfixedargs: usize,
+    pub(super) nfixedargs: Option<usize>,
 }
 
 #[derive(Debug, Default)]

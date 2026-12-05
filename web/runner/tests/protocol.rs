@@ -544,3 +544,101 @@ async fn compile_with_include_dependencies_emits_jdeps_event() -> Result<(), Box
     assert!(!without_deps.iter().any(|e| e["type"] == "dependencies"));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn jshell_reload_preserves_live_snippets_and_drops() -> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path();
+    fs::create_dir_all(workspace.join("classes"))?;
+    fs::write(
+        workspace.join("BrowserJShell.java"),
+        include_bytes!("../java/BrowserJShell.java"),
+    )?;
+    // Package the real browser bridge against its Java 11 API and run it in a linked JShell image.
+    for (tool, args) in [
+        (
+            "javac",
+            &["--release", "11", "-d", "classes", "BrowserJShell.java"][..],
+        ),
+        (
+            "jlink",
+            &[
+                "--add-modules",
+                "jdk.jshell,jdk.zipfs",
+                "--output",
+                "runtime",
+            ],
+        ),
+        (
+            "jar",
+            &[
+                "--create",
+                "--file",
+                "runtime/browser-jshell.jar",
+                "-C",
+                "classes",
+                ".",
+            ],
+        ),
+    ] {
+        let build = Command::new(ristretto_test_util::jdk::tool_path(&jdk, tool))
+            .current_dir(workspace)
+            .args(args)
+            .output()?;
+        assert!(
+            build.status.success(),
+            "{tool} failed: {}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+
+    let operations = [
+        ("input", "int answer = 21;"),
+        ("input", "int removed = 1;"),
+        ("input", "/drop removed"),
+        ("input", "if (true) {"),
+        ("cancel", ""),
+        ("complete", "/relo"),
+        ("input", "/reload"),
+        ("input", "answer * 2"),
+        ("input", "/vars"),
+        ("input", "/exit"),
+    ];
+    let requests: Vec<_> = operations
+        .iter()
+        .enumerate()
+        .map(|(id, (op, source))| {
+            json!({"id": id, "action": "jshell", "javaVersion": 25, "className": "Main",
+               "source": source, "operation": op, "cursor": source.len()})
+        })
+        .collect();
+    let events = run_interactive(workspace, &workspace.join("runtime"), &requests)?;
+    let for_id = |id: usize| {
+        events
+            .iter()
+            .filter(|event| event["id"] == id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for (id, (op, _)) in operations.iter().enumerate() {
+        let responses = for_id(id);
+        assert_eq!(output(&responses, "stderr")?, "");
+        let last = responses.last().ok_or("missing shell response")?;
+        if *op == "complete" {
+            assert_eq!(last["type"], "completions");
+            assert_eq!(last["anchor"], 0);
+            assert_eq!(last["suggestions"], json!(["/reload"]));
+        } else {
+            assert_eq!(last["type"], "ready", "{last}");
+            assert_eq!(last["continuation"], id == 3);
+            assert_eq!(last["closed"], id == 9);
+        }
+    }
+    assert!(output(&for_id(7), "stdout")?.contains("==> 42"));
+    let variables = output(&for_id(8), "stdout")?;
+    assert!(variables.contains("int answer = 21"));
+    assert!(!variables.contains("removed"));
+    Ok(())
+}

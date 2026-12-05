@@ -149,37 +149,24 @@ pub async fn close_0<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/io/FileDescriptor.getAppend(I)Z", GreaterThanOrEqual(JAVA_11))]
-#[expect(clippy::match_same_arms)]
 pub async fn get_append<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_int()?;
-    let append = match handle {
-        0 => {
-            // true if stdin is in append mode
-            false
-        }
-        1 => {
-            // true if stdout is in append mode
-            false
-        }
-        2 => {
-            // true if stderr is in append mode
-            false
-        }
-        _ => {
-            let vm = thread.vm()?;
-            let file_handles = vm.file_handles();
-            let fd = i64::from(handle);
-            let file_handle = file_handles
-                .get(&fd)
-                .await
-                .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-            file_handle.append
-        }
-    };
-    Ok(Some(Value::from(append)))
+    if (0..=2).contains(&handle) {
+        return Ok(Some(Value::from(false)));
+    }
+    let vm = thread.vm()?;
+    if let Some(file) = vm.file_handles().get(&i64::from(handle)).await {
+        return Ok(Some(Value::from(file.append)));
+    }
+    // InheritedChannel constructs a FileDescriptor around a duplicated Unix socket.
+    #[cfg(unix)]
+    if vm.socket_handles().get(&handle).await.is_some() {
+        return Ok(Some(Value::from(false)));
+    }
+    Err(IoException(format!("File handle not found: {handle}")).into())
 }
 
 #[intrinsic_method("java/io/FileDescriptor.getHandle(I)J", GreaterThanOrEqual(JAVA_11))]

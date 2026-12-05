@@ -464,8 +464,15 @@ fn build_jimage_resolved(
 fn load_file(path: &Path) -> Result<ResolvedClass> {
     let bytes = fs::read(path)?;
     let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut metadata =
-        ClassMetadata::from_bytes(&bytes).with_source(abs_path.display().to_string());
+    // javap displays URI.getPath(), including the leading slash on Windows drive paths.
+    #[cfg(windows)]
+    let source = url::Url::from_file_path(&abs_path).map_or_else(
+        |()| abs_path.display().to_string(),
+        |url| percent_decode(url.path()),
+    );
+    #[cfg(not(windows))]
+    let source = abs_path.display().to_string();
+    let mut metadata = ClassMetadata::from_bytes(&bytes).with_source(source);
     if let Ok(meta) = fs::metadata(path)
         && let Ok(modified) = meta.modified()
     {

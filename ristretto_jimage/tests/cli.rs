@@ -8,10 +8,10 @@ use ristretto_jimage::cli::{EXIT_ABNORMAL, EXIT_CMDERR, EXIT_ERROR, EXIT_OK, run
 use ristretto_jimage::{
     Compression, Endian, Error, Image, ImageWriter, IncludeFilter, ResourceEntry,
 };
+#[cfg(not(target_family = "wasm"))]
+use ristretto_test_util::jdk::tool_path;
 use std::fs;
 use std::io::Write;
-#[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
@@ -51,7 +51,7 @@ impl Write for FailingWriter {
 }
 
 #[test]
-fn cli_help_version_and_error_exit_codes() {
+fn cli_help_and_version() {
     // No arguments -> short usage on stdout, exit 4
     let (code, out, err) = run_cli(&[]);
     assert_eq!(EXIT_ABNORMAL, code);
@@ -117,7 +117,10 @@ fn cli_help_version_and_error_exit_codes() {
     let (code, out, _) = run_cli(&["--version", "--help"]);
     assert_eq!(EXIT_OK, code);
     assert!(out.contains("Possible options include:"));
+}
 
+#[test]
+fn cli_errors_and_exit_codes() {
     // Unknown task -> exit 2
     let (code, out, _) = run_cli(&["bogus"]);
     assert_eq!(EXIT_CMDERR, code);
@@ -131,12 +134,17 @@ fn cli_help_version_and_error_exit_codes() {
     assert!(out.contains("Error: no jimage provided"));
 
     // Nonexistent jimage -> exit 2
-    let (code, out, _) = run_cli(&["info", "/definitely/missing/modules"]);
+    let dir = create_tempdir().unwrap();
+    let missing = dir.path().join("missing.modules");
+    let argument = format!("{}/missing.modules", dir.path().display());
+    let (code, out, _) = run_cli(&["info", &argument]);
     assert_eq!(EXIT_CMDERR, code);
-    assert!(out.contains("Error: not a jimage file: /definitely/missing/modules"));
+    assert_eq!(
+        out,
+        format!("Error: not a jimage file: {}\n", missing.display())
+    );
 
     // Directory passed as jimage -> exit 2
-    let dir = create_tempdir().unwrap();
     let dir_str = dir.path().to_str().unwrap();
     let (code, out, _) = run_cli(&["info", dir_str]);
     assert_eq!(EXIT_CMDERR, code);
@@ -412,22 +420,27 @@ fn cli_binary_executes_successfully() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25_home() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_home(&["jimage"], &["lib/modules"])
+fn jdk_text(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
+    Ok(String::from_utf8(bytes)?.replace("\r\n", "\n"))
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn differential_parity_with_openjdk_25_jimage() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["jimage", "jlink", "java"],
+        &["lib/modules"],
+    ) else {
         // OpenJDK 25 is not pre-installed in every CI container; skip gracefully.
         return;
     };
-    let jdk_jimage = ristretto_test_util::jdk::tool_path(&jdk25, "jimage");
+    let jdk_jimage = tool_path(&jdk25, "jimage");
     let modules_path = jdk25.join("lib/modules");
     let modules_str = modules_path.to_str().unwrap();
 
     // 1. Help & usage & error parity
+    let missing_dir = create_tempdir().unwrap();
+    let missing_image = missing_dir.path().join("missing.modules");
     let cases: &[&[&str]] = &[
         &[],
         &["--help"],
@@ -439,7 +452,7 @@ fn differential_parity_with_openjdk_25_jimage() {
         &["verify", "--help"],
         &["bogus"],
         &["info"],
-        &["info", "/nonexistent/modules"],
+        &["info", missing_image.to_str().unwrap()],
         &["list", "--bogus"],
         &["extract", "--dir"],
         &["extract", "--dir", "--foo"],
@@ -447,12 +460,8 @@ fn differential_parity_with_openjdk_25_jimage() {
     for args in cases {
         let jdk_out = Command::new(&jdk_jimage).args(*args).output().unwrap();
         let expected_code = u8::try_from(jdk_out.status.code().unwrap()).unwrap();
-        let expected_stdout = String::from_utf8(jdk_out.stdout)
-            .unwrap()
-            .replace("\r\n", "\n");
-        let expected_stderr = String::from_utf8(jdk_out.stderr)
-            .unwrap()
-            .replace("\r\n", "\n");
+        let expected_stdout = jdk_text(jdk_out.stdout).unwrap();
+        let expected_stderr = jdk_text(jdk_out.stderr).unwrap();
 
         let (actual_code, actual_stdout, actual_stderr) = run_cli(args);
         assert_eq!(
@@ -476,9 +485,7 @@ fn differential_parity_with_openjdk_25_jimage() {
     ] {
         let jdk_out = Command::new(&jdk_jimage).args(args).output().unwrap();
         assert!(jdk_out.status.success());
-        let expected = String::from_utf8(jdk_out.stdout)
-            .unwrap()
-            .replace("\r\n", "\n");
+        let expected = jdk_text(jdk_out.stdout).unwrap();
 
         let (code, actual, err) = run_cli(args);
         assert_eq!(EXIT_OK, code, "err={err}");
@@ -513,13 +520,24 @@ fn differential_parity_with_openjdk_25_jimage() {
             jdk_out.status.success(),
             "OpenJDK jimage failed for {args:?}"
         );
-        let expected = String::from_utf8(jdk_out.stdout)
-            .unwrap()
-            .replace("\r\n", "\n");
+        let expected = jdk_text(jdk_out.stdout).unwrap();
 
         let (code, actual, err) = run_cli(args);
         assert_eq!(EXIT_OK, code, "our jimage failed for {args:?}: {err}");
-        assert_eq!(expected, actual, "list mismatch for {args:?}");
+        let mut lines = actual.split_inclusive('\n');
+        for (index, expected_line) in expected.split_inclusive('\n').enumerate() {
+            assert_eq!(
+                Some(expected_line),
+                lines.next(),
+                "list line {} for {args:?}",
+                index + 1
+            );
+        }
+        assert_eq!(
+            None,
+            lines.next(),
+            "unexpected trailing output for {args:?}"
+        );
     }
 
     // 4. `jimage extract` parity on a filtered subset of JDK 25 `lib/modules`
@@ -546,12 +564,7 @@ fn differential_parity_with_openjdk_25_jimage() {
         modules_str,
     ]);
     assert_eq!(EXIT_OK, code, "out={out} err={err}");
-    assert_eq!(
-        String::from_utf8(jdk_out.stdout)
-            .unwrap()
-            .replace("\r\n", "\n"),
-        out
-    );
+    assert_eq!(jdk_text(jdk_out.stdout).unwrap(), out);
     for rel in [
         "java.base/java/lang/Object.class",
         "java.base/java/lang/String.class",
@@ -573,9 +586,7 @@ fn differential_parity_with_openjdk_25_jimage() {
         .output()
         .unwrap();
     assert!(jdk_verify.status.success());
-    let expected_verify = String::from_utf8(jdk_verify.stdout)
-        .unwrap()
-        .replace("\r\n", "\n");
+    let expected_verify = jdk_text(jdk_verify.stdout).unwrap();
 
     let (code, actual_verify, err) = run_cli(&[
         "verify",
@@ -593,11 +604,14 @@ fn differential_parity_with_openjdk_25_jimage() {
     reason = "verifies uncompressed, zip-6, jlink zip-6, and HotSpot JVM boot parity against OpenJDK 25"
 )]
 fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["jimage", "jlink", "java"],
+        &["lib/modules"],
+    ) else {
         return;
     };
-    let jdk_jimage = ristretto_test_util::jdk::tool_path(&jdk25, "jimage");
-    let jdk_jlink = ristretto_test_util::jdk::tool_path(&jdk25, "jlink");
+    let jdk_jimage = tool_path(&jdk25, "jimage");
+    let jdk_jlink = tool_path(&jdk25, "jlink");
     let min_bytes = include_bytes!("../../classes/Minimum.class");
     let simple_bytes = include_bytes!("../../classes/Simple.class");
     let dir = create_tempdir().unwrap();
@@ -667,9 +681,7 @@ fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
                 String::from_utf8_lossy(&jdk_out.stdout),
                 String::from_utf8_lossy(&jdk_out.stderr)
             );
-            let expected = String::from_utf8(jdk_out.stdout)
-                .unwrap()
-                .replace("\r\n", "\n");
+            let expected = jdk_text(jdk_out.stdout).unwrap();
 
             let (code, actual, err) = run_cli(sub_args);
             assert_eq!(
@@ -743,9 +755,7 @@ fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
         ] {
             let jdk_out = Command::new(&jdk_jimage).args(sub_args).output().unwrap();
             assert!(jdk_out.status.success());
-            let expected = String::from_utf8(jdk_out.stdout)
-                .unwrap()
-                .replace("\r\n", "\n");
+            let expected = jdk_text(jdk_out.stdout).unwrap();
 
             let (code, actual, err) = run_cli(sub_args);
             assert_eq!(EXIT_OK, code, "err={err}");
@@ -781,7 +791,7 @@ fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
         drop(compressed_img);
         rebuilt.write_to_file(&compressed_modules).unwrap();
 
-        let boot_java = ristretto_test_util::jdk::tool_path(&linked_dir, "java");
+        let boot_java = tool_path(&linked_dir, "java");
         let version_out = Command::new(&boot_java).arg("-version").output().unwrap();
         assert!(
             version_out.status.success(),

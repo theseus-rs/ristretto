@@ -876,7 +876,7 @@ pub async fn send_oob<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let byte = parameters.pop_int()?.to_ne_bytes()[0];
+    let byte = parameters.pop_int()?.to_le_bytes()[0];
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;

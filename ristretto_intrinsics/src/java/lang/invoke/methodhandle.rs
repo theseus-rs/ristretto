@@ -1830,6 +1830,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lambda_form_zeros_match_their_basic_types() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let class = thread
+            .class("java/lang/invoke/LambdaForm$BasicType")
+            .await?;
+        for (name, ordinal, zero) in [
+            ("L_TYPE", 0, Value::Object(None)),
+            ("I_TYPE", 1, Value::Int(0)),
+            ("J_TYPE", 2, Value::Long(0)),
+            ("F_TYPE", 3, Value::Float(0.0)),
+            ("D_TYPE", 4, Value::Double(0.0)),
+            ("V_TYPE", 5, Value::Object(None)),
+        ] {
+            for basic_type in [Value::Int(ordinal), class.static_value(name)?] {
+                assert_eq!(get_zero_value(&basic_type), zero, "{name}");
+                assert_eq!(is_object_type(&basic_type), name == "L_TYPE", "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lambda_form_constant_arguments_retain_their_primitive_values() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        for (value, wrapper) in [
+            (Value::Int(-120), "java/lang/Integer"),
+            (Value::Long(i64::MAX - 1), "java/lang/Long"),
+            (Value::Float(-1.5), "java/lang/Float"),
+            (Value::Double(1.0 / 16.0), "java/lang/Double"),
+        ] {
+            let boxed = box_primitive(&thread, value.clone()).await?;
+            assert_eq!(get_object_class_name(&boxed).as_deref(), Some(wrapper));
+            assert_eq!(resolve_lambda_form_argument(&boxed, &[])?, value);
+        }
+        for value in [Value::Object(None), "reference".to_object(&thread).await?] {
+            assert_eq!(box_primitive(&thread, value.clone()).await?, value);
+            assert_eq!(resolve_lambda_form_argument(&value, &[])?, value);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_constructor_class_helpers() -> Result<()> {
         assert_eq!(
             Some("java/lang/String".to_string()),

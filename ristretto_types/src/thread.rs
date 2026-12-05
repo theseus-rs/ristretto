@@ -721,6 +721,88 @@ mod tests {
     use ristretto_classfile::JAVA_17;
 
     #[tokio::test]
+    async fn test_thread_without_continuations_uses_carrier_frames_and_waits() -> Result<()> {
+        let thread = test_utils::MockThread::new(test_utils::MockVm::new(JAVA_17));
+        let frame = Arc::new(test_utils::MockFrame::new(
+            test_utils::class("FrameOwner", &[])?,
+            test_utils::method("run", "()V"),
+            12,
+        ));
+        thread.push_frame(frame.clone());
+        let scope = Value::Object(None);
+        assert_eq!(thread.continuation_is_pinned(&scope), 0);
+        assert!(thread.continuation_frames(&scope).await?.is_empty());
+        for scope in [None, Some(&scope)] {
+            let frames = thread.frames_for_current_continuation(scope).await?;
+            assert_eq!(frames.len(), 1);
+            assert!(Arc::ptr_eq(&frames[0], &frame));
+        }
+        assert!(
+            !thread
+                .try_unmount_for_wait(Arc::new(Monitor::new()), 1)
+                .await?
+        );
+        for (method, error) in [
+            (
+                "enterSpecial(Ljdk/internal/vm/Continuation;ZZ)V",
+                thread
+                    .continuation_enter_special(scope, false, true)
+                    .await
+                    .unwrap_err(),
+            ),
+            ("doYield()I", thread.continuation_do_yield().unwrap_err()),
+            ("pin()V", thread.continuation_pin().unwrap_err()),
+            ("unpin()V", thread.continuation_unpin().unwrap_err()),
+        ] {
+            assert!(matches!(error, crate::Error::JavaError(
+                crate::JavaError::UnsatisfiedLinkError(message)
+            ) if message == format!("jdk.internal.vm.Continuation.{method}")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_thread_without_instrumentation_preserves_class_bytes() -> Result<()> {
+        let thread = test_utils::MockThread::new(test_utils::MockVm::new(JAVA_17));
+        let null = Value::Object(None);
+        let bytes = vec![0xca, 0xfe, 0xba, 0xbe];
+        for is_retransform in [false, true] {
+            let (transformed, retransform_base) = thread
+                .transform_class_file_bytes(crate::ClassTransformRequest {
+                    class_loader: &null,
+                    module: &null,
+                    class_name: "Test",
+                    class_being_redefined: &null,
+                    protection_domain: &null,
+                    classfile_buffer: bytes.clone(),
+                    is_retransform,
+                })
+                .await?;
+            assert_eq!(transformed, bytes);
+            assert_eq!(retransform_base, bytes);
+        }
+        let class = test_utils::class("Test", &[])?;
+        for error in [
+            thread
+                .redefine_classes(1, vec![(class.clone(), bytes)])
+                .await
+                .unwrap_err(),
+            thread
+                .retransform_classes(1, vec![class])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                crate::Error::JavaError(crate::JavaError::UnsupportedOperationException(_))
+            ));
+        }
+        assert!(matches!(thread.load_agent("agent.jar", None, true).await,
+            Err(crate::Error::InternalError(message)) if message.contains("loadAgent")));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_arc_thread_delegates_to_inner_thread() -> Result<()> {
         let vm = test_utils::MockVm::new(JAVA_17);
         let inner = test_utils::MockThread::new_with_id(vm, 123);

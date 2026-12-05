@@ -33,6 +33,7 @@ workspace = true
 indexmap = { workspace = true }
 regex = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+ristretto_jar = { path = "../ristretto_jar", version = "0.35.0", default-features = false, optional = true }
 ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", optional = true }
 thiserror = { workspace = true }
 zip = { workspace = true, features = ["deflate"], optional = true }
@@ -44,4 +45,4 @@ tempfile = { workspace = true }
 
 [features]
 default = ["cli"]
-cli = ["dep:ristretto_jimage", "dep:zip"]
+cli = ["dep:ristretto_jar", "dep:ristretto_jimage", "dep:zip"]

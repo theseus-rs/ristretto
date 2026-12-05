@@ -27,5 +27,6 @@ tokio = { workspace = true }
 wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }
 
 [dev-dependencies]
+ristretto_test_util = { path = "../../ristretto_test_util" }
 ristretto_classloader = { path = "../../ristretto_classloader" }
 tempfile = { workspace = true }

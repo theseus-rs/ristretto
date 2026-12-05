@@ -390,8 +390,9 @@ impl Sg2dDrawContext {
         };
         let composite = CompositeOp::from_composite_value(&comp_val);
 
+        // eargb already incorporates AlphaComposite.extraAlpha. Blend the original foreground.
         let color_argb = obj
-            .value("color")
+            .value("foregroundColor")
             .ok()
             .filter(|v| !v.is_null())
             .and_then(|v| {

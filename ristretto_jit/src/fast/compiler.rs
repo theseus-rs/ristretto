@@ -669,12 +669,18 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_call_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
+    fn next_call_ic(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        initial_state: u32,
+    ) -> Result<Value> {
         let ptr = self
             .ic_table
             .calls
             .get(self.cursors.call)
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
+        ptr.state
+            .store(initial_state, std::sync::atomic::Ordering::Relaxed);
         self.cursors.call += 1;
         Ok(builder
             .ins()

@@ -70,9 +70,10 @@ def validate(result, options):
     completed = result['warmup']['completed'] + result['measurement']['completed']
     if (final['completed'] != completed or final['checksum'] != 42 * completed
             or final['finalizations'] != int(options['policy'] != 'control')
+            or final['root_pages'] != result.get('initial_root_pages', 0)
             or final['finished'] != 1
             or any(final[key] for key in ['errors', 'live_objects', 'managed_bytes', 'retired_bytes',
-                                         'root_pages', 'pending_barriers', 'pending_request'])):
+                                         'pending_barriers', 'pending_request'])):
         raise ValueError('content, finalization or cooperative teardown failed')
     if result['final_memory_bytes'] < result['initial_memory_bytes']:
         raise ValueError('invalid Wasm linear-memory observation')

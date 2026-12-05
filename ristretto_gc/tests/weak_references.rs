@@ -139,3 +139,32 @@ fn weak_clearing_includes_reference_objects_reachable_only_through_finalization(
     assert_eq!(gc.take_pending_reference::<u64>()?.as_deref(), Some(&7));
     Ok(())
 }
+
+#[test]
+fn cloned_weak_handles_share_clearing_and_owner_updates() -> Result<()> {
+    let gc = GarbageCollector::new();
+    let target = Gc::new(&gc, 41u64).into_rooted();
+    let owner = Gc::new(&gc, 42u64).into_rooted();
+    let old_owner = Gc::new(&gc, 43u64).into_rooted();
+    let weak = GcWeak::new(&target, ReferenceKind::Weak, old_owner.as_ptr() as usize);
+    let alias = weak.clone();
+    assert!(alias.refers_to(&target));
+    assert!(!weak.refers_to(&owner));
+    alias.set_owner(0);
+    alias.set_owner(owner.as_ptr() as usize);
+    drop(target);
+    gc.collect_full()?;
+    assert!(weak.is_cleared());
+    assert_eq!(gc.take_pending_reference::<u64>()?.as_deref(), Some(&42));
+    assert!(!gc.has_pending_references());
+    let explicit = GcWeak::new(&owner, ReferenceKind::Weak, 0);
+    let alias = explicit.clone();
+    alias.clear();
+    assert!(explicit.is_cleared());
+    assert!(!explicit.refers_to(&owner));
+    assert!(explicit.upgrade().is_none());
+    drop((owner, old_owner, gc));
+    explicit.clear();
+    assert!(alias.upgrade().is_none());
+    Ok(())
+}

@@ -57,27 +57,36 @@ pub fn rasterize_trapezoids_native<T: Thread + 'static>(
     let trap_pos: Vec<i32> = trap_pos_val.as_int_vec_ref()?.to_vec();
     let count = usize::try_from(trap_cnt).unwrap_or(0).min(trap_pos.len());
 
+    // TrapezoidList stores a five-int header followed by ten 16.16 coordinates per trap.
+    // The tile's indices are relative to the first trapezoid.
+    let records = traps.get(5..).unwrap_or_default().as_chunks::<10>().0;
+    let trap_count = traps
+        .first()
+        .and_then(|n| usize::try_from(*n).ok())
+        .unwrap_or_default();
     let mut tile = [0u8; (TILE_SIZE * TILE_SIZE) as usize];
     for &raw_idx in trap_pos.iter().take(count) {
-        let Ok(base) = usize::try_from(raw_idx) else {
+        let Ok(index) = usize::try_from(raw_idx) else {
             continue;
         };
-        if base + 9 >= traps.len() {
+        let Some(coords) = records.get(index).filter(|_| index < trap_count) else {
             continue;
-        }
-        let top = f64::from(traps.get(base).copied().unwrap_or(0)) / 65_536.0;
-        let bottom = f64::from(traps.get(base + 1).copied().unwrap_or(0)) / 65_536.0;
-        let left_top_x = f64::from(traps.get(base + 2).copied().unwrap_or(0)) / 65_536.0;
-        let left_top_y = f64::from(traps.get(base + 3).copied().unwrap_or(0)) / 65_536.0;
-        let left_bot_x = f64::from(traps.get(base + 4).copied().unwrap_or(0)) / 65_536.0;
-        let left_bot_y = f64::from(traps.get(base + 5).copied().unwrap_or(0)) / 65_536.0;
-        let right_top_x = f64::from(traps.get(base + 6).copied().unwrap_or(0)) / 65_536.0;
-        let right_top_y = f64::from(traps.get(base + 7).copied().unwrap_or(0)) / 65_536.0;
-        let right_bot_x = f64::from(traps.get(base + 8).copied().unwrap_or(0)) / 65_536.0;
-        let right_bot_y = f64::from(traps.get(base + 9).copied().unwrap_or(0)) / 65_536.0;
+        };
+        let [
+            top,
+            bottom,
+            left_top_x,
+            left_top_y,
+            left_bot_x,
+            left_bot_y,
+            right_top_x,
+            right_top_y,
+            right_bot_x,
+            right_bot_y,
+        ] = coords.map(|fixed| f64::from(fixed) / 65_536.0);
 
         for ty in 0..TILE_SIZE {
-            let py = f64::from(y_off + ty);
+            let py = f64::from(y_off) + f64::from(ty);
             let y_cov = (bottom.min(py + 1.0) - top.max(py)).clamp(0.0, 1.0);
             if y_cov <= 0.0 {
                 continue;
@@ -100,7 +109,7 @@ pub fn rasterize_trapezoids_native<T: Thread + 'static>(
                 ) / (right_bot_y - right_top_y)
             };
             for tx in 0..TILE_SIZE {
-                let px = f64::from(x_off + tx);
+                let px = f64::from(x_off) + f64::from(tx);
                 let x_cov = (rx.min(px + 1.0) - lx.max(px)).clamp(0.0, 1.0);
                 if x_cov <= 0.0 {
                     continue;
@@ -125,6 +134,62 @@ pub fn rasterize_trapezoids_native<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tile_indices_select_trapezoids_and_preserve_antialias_coverage() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let gc = vm.garbage_collector();
+        // The selected rectangle covers x=[4.5, 6), y=[3.5, 4.5) in a tile at (4, 3).
+        // The first rectangle is opaque across the tile and must never contribute.
+        let mut data = vec![2i32, 4, 3, 36, 35];
+        data.extend([3, 35, 4, 3, 4, 35, 36, 3, 36, 35].map(|n| n * 65_536));
+        data.extend([7, 9, 9, 7, 9, 9, 12, 7, 12, 9].map(|n| n * 32_768));
+        let traps = Value::new_object(gc, Reference::from(data));
+        let positions = Value::new_object(gc, Reference::from(vec![1i32]));
+        let buffer = Value::new_object(gc, Reference::from(vec![0i8; 1024]));
+        let mut handle = 0;
+        for _ in 0..2 {
+            let value = rasterize_trapezoids_native(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    traps.clone(),
+                    positions.clone(),
+                    Value::Int(1),
+                    buffer.clone(),
+                    Value::Int(4),
+                    Value::Int(3),
+                ]),
+            )?
+            .unwrap();
+            let returned = value.as_i64()?;
+            assert_ne!(returned, 0);
+            if handle != 0 {
+                assert_eq!(returned, handle);
+            }
+            handle = returned;
+            let pixels = buffer.as_byte_vec_ref()?;
+            for (i, byte) in pixels.iter().enumerate() {
+                let expected = match i {
+                    0 | 32 => 64,
+                    1 | 33 => 128,
+                    _ => 0,
+                };
+                assert_eq!(byte.cast_unsigned(), expected, "tile pixel {i}");
+            }
+        }
+        free_pixman_img_ptr(thread, Parameters::new(vec![Value::Long(handle)]))?;
+        assert!(
+            !Java2DState::for_vm(vm.as_ref())?
+                .pixman_handles
+                .read()
+                .contains_key(&handle)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_free_pixman_img_ptr() -> Result<()> {

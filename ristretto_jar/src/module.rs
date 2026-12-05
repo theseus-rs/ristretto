@@ -302,18 +302,6 @@ impl ModuleDescription {
             let _ = writeln!(out, "provides {} with {}", prov.service, impls.join(" "));
         }
 
-        // Unqualified opens (sorted)
-        let mut unqual_opens: Vec<&str> = self
-            .opens
-            .iter()
-            .filter(|o| o.targets.is_empty())
-            .map(|o| o.package.as_str())
-            .collect();
-        unqual_opens.sort_unstable();
-        for pkg in unqual_opens {
-            let _ = writeln!(out, "opens {pkg}");
-        }
-
         // Qualified exports (sorted by package)
         let mut qual_exports: Vec<&ModuleExport> = self
             .exports
@@ -330,6 +318,18 @@ impl ModuleDescription {
                 exp.package,
                 targets.join(" ")
             );
+        }
+
+        // Unqualified opens (sorted)
+        let mut unqual_opens: Vec<&str> = self
+            .opens
+            .iter()
+            .filter(|o| o.targets.is_empty())
+            .map(|o| o.package.as_str())
+            .collect();
+        unqual_opens.sort_unstable();
+        for pkg in unqual_opens {
+            let _ = writeln!(out, "opens {pkg}");
         }
 
         // Qualified opens (sorted by package)

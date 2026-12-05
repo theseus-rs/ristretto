@@ -28,7 +28,8 @@ const CLI_DEBUGGEE: &str = r#"public class CliApp {
         int total = a + b;
         int t = triple(total); // STOP_HERE
         this.counter = t;
-        System.out.println("CLI_DONE total=" + total + " counter=" + this.counter);
+        System.out.println("CLI_DONE total=" + total + " counter=" + this.counter
+            + " interrupted=" + Thread.currentThread().isInterrupted());
     }
 
     public static void main(String[] args) {
@@ -54,10 +55,10 @@ fn line_of(source: &str, marker: &str) -> Option<i32> {
     i32::try_from(idx + 1).ok()
 }
 
-fn compile_cli_app(javac: &Path) -> std::io::Result<TempDir> {
+fn compile_app(javac: &Path, class_name: &str, source: &str) -> std::io::Result<TempDir> {
     let dir = TempDir::new()?;
-    let src = dir.path().join("CliApp.java");
-    std::fs::write(&src, CLI_DEBUGGEE)?;
+    let src = dir.path().join(format!("{class_name}.java"));
+    std::fs::write(&src, source)?;
     let out = Command::new(javac).arg("-g").arg(&src).output()?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
@@ -110,7 +111,7 @@ fn test_cli_launch_interactive_full_session() {
     let Some((java, javac)) = find_jdk_bin() else {
         return;
     };
-    let dir = compile_cli_app(&javac).expect("compile CliApp");
+    let dir = compile_app(&javac, "CliApp", CLI_DEBUGGEE).expect("compile CliApp");
     let stop_line = line_of(CLI_DEBUGGEE, "STOP_HERE").expect("stop line");
 
     let script = format!(
@@ -125,7 +126,12 @@ print a + b
 eval this.triple(5)
 dump this
 dump this.nums
-set total = 10
+set this.counter = 11
+set CliApp.shared = 19
+set this.nums[1] = 12
+print this.greeting + this.nums[1]
+eval new CliApp().triple(3)
+set total = counter + CliApp.shared + this.nums[1]
 print total
 step
 locals
@@ -170,42 +176,217 @@ cont
         "jdb exited with {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
         output.status.code()
     );
+    for expected in [
+        "Deferring breakpoint CliApp:",
+        "Breakpoint hit: \"thread=main\", CliApp.work()",
+        "[1] CliApp.work (CliApp.java:",
+        "total = 7",
+        "a + b = 7",
+        "this.triple(5) = 15",
+        "greeting: \"hello\"",
+        "{ 2, 4, 6 }",
+        r#"this.greeting + this.nums[1] = "hello12""#,
+        "new CliApp().triple(3) = 9",
+        "total = 42",
+        "CliApp.triple()",
+        "v = 42",
+        "** classes list **",
+        "Class: CliApp",
+        "CliApp triple(int)",
+        "int counter",
+        "Field (CliApp.counter) is modified, will be 126:",
+        "The application exited",
+        "CLI_DONE total=42 counter=126",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in debugger output:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn deferred_events_identify_field_access_exception_and_monitor_owner() {
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let source = r#"public class EventApp {
+    static class Problem extends RuntimeException {}
+    int value;
+    synchronized void change() {
+        value += 7;
+        try { throw new Problem(); }
+        catch (Problem expected) { value = 8; }
+    }
+    public static void main(String[] args) {
+        EventApp app = new EventApp();
+        app.change();
+        System.out.println("EVENT_DONE " + app.value);
+    }
+}
+"#;
+    let dir = compile_app(&javac, "EventApp", source).expect("compile event fixture");
+    let mut child = Command::new(JDB_BIN)
+        .env("JDB_JAVA_BIN", java)
+        .arg("-classpath")
+        .arg(dir.path())
+        .arg("EventApp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch debugger");
+    let script = b"watch all EventApp.value
+catch caught EventApp$Problem
+monitor threadlocks
+run
+lock this
+cont
+unwatch all EventApp.value
+cont
+print this.value
+ignore caught EventApp$Problem
+unmonitor 1
+trace method exits
+cont
+untrace methods
+cont
+";
+    child
+        .stdin
+        .take()
+        .expect("debugger stdin")
+        .write_all(script)
+        .expect("write debugger commands");
+    let output = child.wait_with_output().expect("wait for debugger");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Deferring breakpoint CliApp:"),
-        "stdout:\n{stdout}"
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        stdout.contains("Breakpoint hit: \"thread=main\", CliApp.work()"),
-        "stdout:\n{stdout}"
+    for message in [
+        "Set deferred watchpoint EventApp.value",
+        "Field (EventApp.value) access encountered",
+        "Field (EventApp.value) is modified, will be 7",
+        "Owned by: main, entry count: 1",
+        "Removed: watchpoint EventApp.value",
+        "Exception occurred: EventApp$Problem (caught)",
+        "this.value = 7",
+        "Removed: exception catch EventApp$Problem",
+        "Method exited: return value = <void value>, \"thread=main\", EventApp.change()",
+        "EVENT_DONE 8",
+    ] {
+        assert!(stdout.contains(message), "missing {message} in {stdout}");
+    }
+    assert_eq!(
+        stdout
+            .matches("Owned monitor: instance of EventApp")
+            .count(),
+        3,
+        "{stdout}"
     );
-    assert!(
-        stdout.contains("[1] CliApp.work (CliApp.java:"),
-        "stdout:\n{stdout}"
+    assert_eq!(
+        stdout.matches("Field (EventApp.value)").count(),
+        2,
+        "{stdout}"
     );
-    assert!(stdout.contains("total = 7"), "stdout:\n{stdout}");
-    assert!(stdout.contains("a + b = 7"), "stdout:\n{stdout}");
-    assert!(stdout.contains("this.triple(5) = 15"), "stdout:\n{stdout}");
-    assert!(stdout.contains("greeting: \"hello\""), "stdout:\n{stdout}");
-    assert!(stdout.contains("{ 2, 4, 6 }"), "stdout:\n{stdout}");
-    assert!(stdout.contains("total = 10"), "stdout:\n{stdout}");
-    assert!(stdout.contains("CliApp.triple()"), "stdout:\n{stdout}");
-    assert!(stdout.contains("v = 10"), "stdout:\n{stdout}");
-    assert!(stdout.contains("** classes list **"), "stdout:\n{stdout}");
-    assert!(stdout.contains("Class: CliApp"), "stdout:\n{stdout}");
-    assert!(stdout.contains("CliApp triple(int)"), "stdout:\n{stdout}");
-    assert!(stdout.contains("int counter"), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("Field (CliApp.counter) is modified, will be 30:"),
-        "stdout:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("The application exited"),
-        "stdout:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("CLI_DONE total=10 counter=30"),
-        "stdout:\n{stdout}"
-    );
+}
+
+#[test]
+fn read_and_write_watchpoints_can_be_removed_independently() {
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let source = r#"public class Fields {
+        static int value;
+        public static void main(String[] args) {
+            value = 13;
+            value += 4;
+            System.out.println("final value " + value);
+        }
+    }"#;
+    let dir = compile_app(&javac, "Fields", source).expect("compile watchpoint fixture");
+    for (initial, clear, reinstall, expected) in [
+        (
+            "watch all Fields.value",
+            "unwatch access Fields.value",
+            "watch access Fields.value",
+            "is modified, will be 13",
+        ),
+        (
+            "watch access Fields.value\nwatch Fields.value",
+            "unwatch Fields.value",
+            "watch Fields.value",
+            "access encountered",
+        ),
+    ] {
+        let mut child = Command::new(JDB_BIN)
+            .env("JDB_JAVA_BIN", &java)
+            .arg("-classpath")
+            .arg(dir.path())
+            .arg("Fields")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch debugger");
+        // Reinstall the other watch while suspended, then remove both active requests.
+        let script =
+            format!("{initial}\n{clear}\nrun\n{reinstall}\nunwatch all Fields.value\ncont\n");
+        child
+            .stdin
+            .take()
+            .expect("debugger stdin")
+            .write_all(script.as_bytes())
+            .expect("commands");
+        let output = child.wait_with_output().expect("wait for debugger");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{text}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains(&format!("Field (Fields.value) {expected}")),
+            "{text}"
+        );
+        assert_eq!(text.matches("Field (Fields.value)").count(), 1, "{text}");
+        assert!(text.contains("final value 17"), "{text}");
+    }
+}
+
+#[test]
+fn removing_a_monitor_preserves_the_other_monitor_ids() {
+    let Some(bin) = ristretto_test_util::jdk::find_openjdk_25_bin(&["java", "jdb"]) else {
+        return;
+    };
+    let java = ristretto_test_util::jdk::tool_in_bin(&bin, "java");
+    let reference = ristretto_test_util::jdk::tool_in_bin(&bin, "jdb");
+    let script = b"monitor print 11\nmonitor print 22\nunmonitor 1\nmonitor print 33\nmonitor\nunmonitor 2\nunmonitor 3\nmonitor print 44\nmonitor\nquit\n";
+    for debugger in [reference.as_path(), Path::new(JDB_BIN)] {
+        let mut child = Command::new(debugger)
+            .env("JDB_JAVA_BIN", &java)
+            .args(["-launch", "com.sun.tools.javac.Main"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch debugger");
+        child
+            .stdin
+            .take()
+            .expect("debugger stdin")
+            .write_all(script)
+            .expect("send monitor commands");
+        let output = child.wait_with_output().expect("wait for debugger");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(output.status.success(), "{debugger:?}: {output:?}");
+        for expected in ["2: print 22", "3: print 33", "4: print 44"] {
+            assert!(normalized.contains(expected), "{debugger:?}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -213,7 +394,7 @@ fn test_cli_attach_to_hotspot() {
     let Some((java, javac)) = find_jdk_bin() else {
         return;
     };
-    let dir = compile_cli_app(&javac).expect("compile CliApp");
+    let dir = compile_app(&javac, "CliApp", CLI_DEBUGGEE).expect("compile CliApp");
     let stop_line = line_of(CLI_DEBUGGEE, "STOP_HERE").expect("stop line");
 
     let mut jvm = Command::new(&java)
@@ -271,7 +452,7 @@ fn test_cli_listenany_from_hotspot() {
     let Some((java, javac)) = find_jdk_bin() else {
         return;
     };
-    let dir = compile_cli_app(&javac).expect("compile CliApp");
+    let dir = compile_app(&javac, "CliApp", CLI_DEBUGGEE).expect("compile CliApp");
     let stop_line = line_of(CLI_DEBUGGEE, "STOP_HERE").expect("stop line");
 
     let mut jdb = Command::new(JDB_BIN)
@@ -337,11 +518,87 @@ fn test_cli_listenany_from_hotspot() {
 }
 
 #[test]
+fn attached_session_selects_threads_groups_and_frames() {
+    use ristretto_jdb::{DebugSession, JdwpClient, LaunchConfig, LaunchingConnector};
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let dir = compile_app(&javac, "CliApp", CLI_DEBUGGEE).expect("compile CliApp");
+    let mut cfg = LaunchConfig::new("CliApp");
+    cfg.java_bin = Some(java);
+    cfg.vm_options = vec!["-cp".into(), dir.path().to_string_lossy().into_owned()];
+    let (transport, debuggee) = LaunchingConnector::launch(&cfg).expect("launch");
+    let client = JdwpClient::connect(Box::new(transport)).expect("JDWP");
+    let mut session = DebugSession::new(client);
+    let timeout = Some(Duration::from_secs(10));
+    session.wait_for_stop(timeout).expect("VM start");
+    let line = line_of(CLI_DEBUGGEE, "STOP_HERE").expect("breakpoint line");
+    session
+        .set_breakpoint_at_line("CliApp", line)
+        .expect("breakpoint");
+    session.cont().expect("resume");
+    session.wait_for_stop(timeout).expect("breakpoint event");
+    let thread = session.current_thread().expect("event thread");
+    let script = format!(
+        "threadgroup main
+threads
+thread 0x{thread:x}
+suspend
+suspend 0x{thread:x}
+resume 0x{thread:x}
+resume
+where 0x{thread:x}
+wherei all
+threadgroup missing-group
+threadgroup
+interrupt 0x{thread:x}
+print total
+cont
+"
+    );
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    assert_eq!(
+        ristretto_jdb::cli::run_with_session(
+            session,
+            Cursor::new(script),
+            &mut output,
+            &mut errors
+        ),
+        0
+    );
+    let stdout = String::from_utf8(output).expect("debugger output");
+    for expected in [
+        "Current threadgroup set to main",
+        "Group main:",
+        "Current thread set to \"main\"",
+        "CliApp.work (CliApp.java:",
+        "CliApp.main (CliApp.java:",
+        "ThreadGroup 'missing-group' not found",
+        "Current threadgroup reset to top-level.",
+        "All threads suspended.",
+        "All threads resumed.",
+        "Interrupted thread 0x",
+        "total = 7",
+        "The application exited",
+    ] {
+        assert!(stdout.contains(expected), "{expected} in {stdout}");
+    }
+    assert_eq!(String::from_utf8_lossy(&errors), "");
+    let (status, out, _) = debuggee.wait_with_output().expect("wait for debuggee");
+    assert!(status.success());
+    assert!(String::from_utf8_lossy(&out).contains("CLI_DONE total=7 counter=21 interrupted=true"));
+}
+
+#[test]
 fn test_cli_meta_and_advanced_commands() {
     let Some((java, javac)) = find_jdk_bin() else {
         return;
     };
-    let dir = compile_cli_app(&javac).expect("compile CliApp");
+    let dir = compile_app(&javac, "CliApp", CLI_DEBUGGEE).expect("compile CliApp");
     let stop_line = line_of(CLI_DEBUGGEE, "STOP_HERE").expect("stop line");
     let class_file = dir.path().join("CliApp.class");
 

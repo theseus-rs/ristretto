@@ -1,3 +1,4 @@
+use super::iovec::parse_iovecs;
 use crate::bounds;
 use crate::java::io::socketfiledescriptor::get_fd;
 use crate::sun::nio::fs::managed_files;
@@ -13,84 +14,10 @@ use ristretto_types::Error::InternalError;
 use ristretto_types::Thread;
 use ristretto_types::native_memory::NativeMemory;
 use ristretto_types::{Parameters, Result, VM};
-use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Duration;
 
 const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-
-#[cfg(windows)]
-#[expect(unsafe_code)]
-fn wait_windows_socket(
-    raw_socket: std::os::windows::io::RawSocket,
-    write: bool,
-) -> std::io::Result<bool> {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Networking::WinSock::{
-        FD_ACCEPT, FD_CLOSE, FD_READ, FD_WRITE, FIONBIO, SOCKET_ERROR, WSA_INVALID_EVENT,
-        WSA_WAIT_FAILED, WSA_WAIT_TIMEOUT, WSACloseEvent, WSACreateEvent, WSAEventSelect,
-        WSAGetLastError, WSAWaitForMultipleEvents, ioctlsocket,
-    };
-
-    let raw_socket = usize::try_from(raw_socket).unwrap_or(usize::MAX);
-    // SAFETY: WSACreateEvent has no pointer arguments.
-    let event = unsafe { WSACreateEvent() };
-    if event == WSA_INVALID_EVENT {
-        // SAFETY: WSAGetLastError has no pointer arguments.
-        let code = unsafe { WSAGetLastError() };
-        return Err(std::io::Error::from_raw_os_error(code));
-    }
-
-    let network_events = if write {
-        FD_WRITE | FD_CLOSE
-    } else {
-        FD_READ | FD_ACCEPT | FD_CLOSE
-    };
-    // SAFETY: raw_socket is live for this worker call and event is valid.
-    let registration = unsafe { WSAEventSelect(raw_socket, event, network_events.cast_signed()) };
-    if registration == SOCKET_ERROR {
-        // SAFETY: WSAGetLastError has no pointer arguments.
-        let code = unsafe { WSAGetLastError() };
-        // SAFETY: `event` is a valid event handle created by `WSACreateEvent`.
-        unsafe {
-            WSACloseEvent(event);
-        }
-        return Err(std::io::Error::from_raw_os_error(code));
-    }
-
-    let event_handle = event as HANDLE;
-    // SAFETY: event points to one live Winsock event for this call.
-    let wait_result = unsafe {
-        WSAWaitForMultipleEvents(
-            1,
-            std::ptr::from_ref(&event_handle),
-            0,
-            u32::try_from(SIGNAL_CHECK_INTERVAL.as_millis()).unwrap_or(100),
-            0,
-        )
-    };
-    let wait_error = (wait_result == WSA_WAIT_FAILED).then(|| {
-        // SAFETY: WSAGetLastError has no pointer arguments.
-        unsafe { WSAGetLastError() }
-    });
-
-    // WSAEventSelect switches the socket to non-blocking mode. Remove the
-    // registration and restore blocking mode before the caller performs I/O.
-    let mut non_blocking = 0u32;
-    // SAFETY: raw_socket and event are valid for cleanup; non_blocking is a
-    // writable u32 consumed synchronously by ioctlsocket.
-    unsafe {
-        WSAEventSelect(raw_socket, WSA_INVALID_EVENT, 0);
-        ioctlsocket(raw_socket, FIONBIO, &raw mut non_blocking);
-        WSACloseEvent(event);
-    }
-
-    if let Some(code) = wait_error {
-        Err(std::io::Error::from_raw_os_error(code))
-    } else {
-        Ok(wait_result != WSA_WAIT_TIMEOUT)
-    }
-}
 
 pub(super) async fn socket_wait_interrupted<T: Thread + 'static>(
     thread: &Arc<T>,
@@ -130,31 +57,17 @@ pub(super) async fn wait_raw_socket<T: Thread + 'static>(
         };
         let ready = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
-            {
-                let mut descriptor = libc::pollfd {
-                    fd: raw_socket,
-                    events: if write { libc::POLLOUT } else { libc::POLLIN },
-                    revents: 0,
-                };
-                #[expect(unsafe_code)]
-                // SAFETY: descriptor points to one initialized pollfd value.
-                let result = unsafe {
-                    libc::poll(
-                        &raw mut descriptor,
-                        1,
-                        i32::try_from(SIGNAL_CHECK_INTERVAL.as_millis()).unwrap_or(100),
-                    )
-                };
-                if result == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(result > 0)
-                }
-            }
+            use libc::{POLLIN, POLLOUT};
             #[cfg(windows)]
-            {
-                wait_windows_socket(raw_socket, write)
-            }
+            use windows_sys::Win32::Networking::WinSock::{POLLIN, POLLOUT};
+
+            let events = if write { POLLOUT } else { POLLIN };
+            super::net::poll::poll_socket_once(
+                raw_socket,
+                events,
+                i32::try_from(SIGNAL_CHECK_INTERVAL.as_millis()).unwrap_or(100),
+            )
+            .map(|ready| ready != 0)
         })
         .await
         .map_err(|error| InternalError(format!("socket poll task failed: {error}")))?;
@@ -172,83 +85,6 @@ pub(super) async fn wait_raw_socket<T: Thread + 'static>(
             }
         }
     }
-}
-
-/// Parses an array of `IOVec` entries from native memory.
-/// Each entry matches the native `iovec` layout: a pointer-sized base address
-/// followed by a pointer-sized length (e.g. 16 bytes on 64-bit, 8 bytes on 32-bit).
-pub(super) fn parse_iovecs(
-    memory: &NativeMemory,
-    address: i64,
-    count: i32,
-) -> Result<Vec<(i64, usize)>> {
-    let count =
-        usize::try_from(count).map_err(|_| InternalError("negative iovec count".to_string()))?;
-    let ptr_size = size_of::<usize>();
-    let entry_size = ptr_size * 2;
-    let entry_size_i64 = i64::try_from(entry_size).map_err(|e| InternalError(e.to_string()))?;
-    let ptr_size_i64 = i64::try_from(ptr_size).map_err(|e| InternalError(e.to_string()))?;
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(count)
-        .map_err(|error| InternalError(format!("iovec allocation failed: {error}")))?;
-    for i in 0..count {
-        let offset = i64::try_from(i)
-            .ok()
-            .and_then(|index| index.checked_mul(entry_size_i64))
-            .ok_or_else(|| InternalError("iovec address overflow".to_string()))?;
-        let entry_addr = address
-            .checked_add(offset)
-            .ok_or_else(|| InternalError("iovec address overflow".to_string()))?;
-        let length_addr = entry_addr
-            .checked_add(ptr_size_i64)
-            .ok_or_else(|| InternalError("iovec address overflow".to_string()))?;
-        let base_bytes = memory
-            .try_read_bytes(entry_addr, ptr_size)
-            .ok_or_else(|| InternalError("invalid iovec base address".to_string()))?;
-        let len_bytes = memory
-            .try_read_bytes(length_addr, ptr_size)
-            .ok_or_else(|| InternalError("invalid iovec length address".to_string()))?;
-        let base = match ptr_size {
-            8 => i64::from_ne_bytes(
-                base_bytes
-                    .try_into()
-                    .map_err(|_| InternalError("iov base".into()))?,
-            ),
-            4 => i64::from(u32::from_ne_bytes(
-                base_bytes
-                    .try_into()
-                    .map_err(|_| InternalError("iov base".into()))?,
-            )),
-            _ => {
-                return Err(InternalError(format!(
-                    "unsupported pointer size: {ptr_size}"
-                )));
-            }
-        };
-        let len_usize = match ptr_size {
-            8 => {
-                let len = i64::from_ne_bytes(
-                    len_bytes
-                        .try_into()
-                        .map_err(|_| InternalError("iov len".into()))?,
-                );
-                usize::try_from(len).map_err(|e| InternalError(e.to_string()))?
-            }
-            4 => u32::from_ne_bytes(
-                len_bytes
-                    .try_into()
-                    .map_err(|_| InternalError("iov len".into()))?,
-            ) as usize,
-            _ => {
-                return Err(InternalError(format!(
-                    "unsupported pointer size: {ptr_size}"
-                )));
-            }
-        };
-        entries.push((base, len_usize));
-    }
-    Ok(entries)
 }
 
 pub(super) fn native_bytes(
@@ -949,11 +785,23 @@ pub async fn close0_windows_le_v11<T: Thread + 'static>(
     "sun/nio/ch/SocketDispatcher.preClose0(Ljava/io/FileDescriptor;)V",
     LessThanOrEqual(JAVA_11)
 )]
-pub fn pre_close0<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn pre_close0<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _fdo = parameters.pop_reference()?;
+    let descriptor = Value::Object(parameters.pop_reference()?);
+    if !descriptor.is_null() {
+        let fd = get_fd(&descriptor)?;
+        let vm = thread.vm()?;
+        if let Some(handle) = vm.socket_handles().get(&fd).await {
+            let socket = crate::net_helpers::socket_from_type(&handle.socket_type);
+            // Selection keys can defer the final close. Send FIN now unless the
+            // application's linger setting delegates the disconnect to close.
+            if matches!(socket.linger(), Ok(None)) {
+                let _ = socket.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -1138,8 +986,53 @@ mod tests {
     #[tokio::test]
     async fn test_pre_close0() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = pre_close0(thread, Parameters::new(vec![Value::Object(None)]));
+        let result = pre_close0(thread, Parameters::new(vec![Value::Object(None)])).await;
         assert_eq!(result.expect("pre_close0"), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_registered_socket_pre_close() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use tokio::io::AsyncReadExt;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        for (fd, linger) in [(41, None), (42, Some(Duration::from_secs(1)))] {
+            let (client, (accepted, _)) = tokio::try_join!(
+                tokio::net::TcpStream::connect(listener.local_addr()?),
+                listener.accept()
+            )?;
+            let mut peer = client;
+            let accepted = Arc::new(accepted);
+            socket2::SockRef::from(accepted.as_ref()).set_linger(linger)?;
+            vm.socket_handles()
+                .insert(
+                    fd,
+                    SocketHandle::new(SocketType::TcpStream(accepted.clone())),
+                )
+                .await?;
+            let descriptor = thread
+                .object("java.io.FileDescriptor", "", &[] as &[Value])
+                .await?;
+            set_fd(&descriptor, fd)?;
+            pre_close0(thread.clone(), Parameters::new(vec![descriptor])).await?;
+            let mut byte = [0];
+            if linger.is_some() {
+                accepted.writable().await?;
+                assert_eq!(accepted.try_write(b"L")?, 1);
+                peer.read_exact(&mut byte).await?;
+                assert_eq!(byte, *b"L");
+            } else {
+                let count = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut byte))
+                    .await
+                    .map_err(std::io::Error::other)??;
+                assert_eq!(count, 0);
+            }
+            assert!(vm.socket_handles().remove(&fd).await.is_some());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]

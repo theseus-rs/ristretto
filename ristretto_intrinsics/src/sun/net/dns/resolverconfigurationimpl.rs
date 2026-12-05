@@ -274,8 +274,12 @@ pub async fn load_dnsconfig0<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let (sl, ns) = read_windows_dns_config()?;
+    // A native static method receives its declaring class after initialization.
+    // Looking up the fields must not start the JDK's address-change listener.
     let class = thread
-        .class("sun/net/dns/ResolverConfigurationImpl")
+        .load_and_link_class(ristretto_classfile::JavaStr::try_from_str(
+            "sun/net/dns/ResolverConfigurationImpl",
+        )?)
         .await?;
     let sl_val = sl.to_object(thread.as_ref()).await?;
     let ns_val = ns.to_object(thread.as_ref()).await?;

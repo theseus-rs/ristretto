@@ -47,28 +47,9 @@ pub fn init<T: Thread + 'static>(
 )]
 pub async fn pre_close_0<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let fd = parameters.pop().ok().and_then(|fd_value| {
-            let guard = fd_value.as_reference().ok()?;
-            let ristretto_classloader::FlatReference::Object(object) = &*guard else {
-                return None;
-            };
-            object.value("fd").ok()?.as_i32().ok()
-        });
-        if let Some(fd) = fd {
-            let vm = thread.vm()?;
-            if let Some(socket_guard) = vm.socket_handles().get(&fd).await {
-                let socket = crate::net_helpers::socket_from_type(&socket_guard.socket_type);
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-            }
-        }
-    }
-    #[cfg(target_family = "wasm")]
-    let _ = (thread, &mut parameters);
-    Ok(None)
+    super::filedispatcherimpl::pre_close_0(thread, parameters).await
 }
 
 #[cfg(test)]

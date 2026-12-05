@@ -771,41 +771,18 @@ fn load_jar_archive(
 }
 
 fn read_jar_manifest(zip: &mut ZipArchive<File>) -> (bool, Option<String>) {
-    let Ok(mut manifest) = zip.by_name("META-INF/MANIFEST.MF") else {
-        return (false, None);
-    };
-    let mut text = String::new();
-    if manifest.read_to_string(&mut text).is_err() {
-        return (false, None);
-    }
-
-    // Unfold RFC 822 / JAR manifest continuation lines (lines starting with a single space).
-    let mut unfolded: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(cont) = line.strip_prefix(' ') {
-            if let Some(last) = unfolded.last_mut() {
-                last.push_str(cont);
-            }
-        } else {
-            unfolded.push(line.to_string());
-        }
-    }
-
-    let mut is_multi_release = false;
-    let mut automatic_module_name = None;
-    for line in unfolded {
-        if let Some((key, value)) = line.split_once(':') {
-            let k = key.trim();
-            let v = value.trim();
-            if k.eq_ignore_ascii_case("Multi-Release") && v.eq_ignore_ascii_case("true") {
-                is_multi_release = true;
-            } else if k.eq_ignore_ascii_case("Automatic-Module-Name") && !v.is_empty() {
-                automatic_module_name = Some(v.to_string());
-            }
-        }
-    }
-    (is_multi_release, automatic_module_name)
+    let mut bytes = Vec::new();
+    let manifest = zip
+        .by_name(ristretto_jar::MANIFEST_ENTRY_NAME)
+        .ok()
+        .and_then(|mut entry| entry.read_to_end(&mut bytes).ok())
+        .and_then(|_| ristretto_jar::Manifest::from_bytes(&bytes).ok());
+    manifest.map_or((false, None), |manifest| {
+        (
+            manifest.is_multi_release(),
+            manifest.automatic_module_name().map(str::to_owned),
+        )
+    })
 }
 
 fn parse_service_provider_file(content: &str) -> Vec<String> {

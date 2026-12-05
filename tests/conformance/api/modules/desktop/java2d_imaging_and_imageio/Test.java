@@ -5,8 +5,11 @@ import java.awt.image.AffineTransformOp;
 import java.awt.image.BufferedImage;
 import java.awt.image.ByteLookupTable;
 import java.awt.image.ConvolveOp;
+import java.awt.image.DataBuffer;
 import java.awt.image.Kernel;
 import java.awt.image.LookupOp;
+import java.awt.image.Raster;
+import java.awt.image.WritableRaster;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import javax.imageio.ImageIO;
@@ -18,7 +21,52 @@ public class Test {
         }
     }
 
+    private static void checkRasterFilters(int dataType) {
+        WritableRaster src = Raster.createInterleavedRaster(dataType, 7, 5, 3, null);
+        int scale = dataType == DataBuffer.TYPE_USHORT ? 257 : 1;
+        for (int y = 0; y < 5; y++) {
+            for (int x = 0; x < 7; x++) {
+                for (int b = 0; b < 3; b++) {
+                    src.setSample(x, y, b, (11 * x + 7 * y + 21 * b + 3) * scale);
+                }
+            }
+        }
+        Kernel identity = new Kernel(3, 3, new float[]{0, 0, 0, 0, 1, 0, 0, 0, 0});
+        for (int edge : new int[]{ConvolveOp.EDGE_NO_OP, ConvolveOp.EDGE_ZERO_FILL}) {
+            WritableRaster dst = new ConvolveOp(identity, edge, null).filter(src, null);
+            for (int y = 0; y < 5; y++) {
+                for (int x = 0; x < 7; x++) {
+                    boolean border = x == 0 || y == 0 || x == 6 || y == 4;
+                    for (int b = 0; b < 3; b++) {
+                        int expected = border && edge == ConvolveOp.EDGE_ZERO_FILL ? 0 : src.getSample(x, y, b);
+                        assertNear("convolution raster sample", dst.getSample(x, y, b), expected, 0);
+                    }
+                }
+            }
+        }
+        for (int interpolation : new int[]{AffineTransformOp.TYPE_NEAREST_NEIGHBOR,
+                AffineTransformOp.TYPE_BILINEAR}) {
+            WritableRaster dst = new AffineTransformOp(new AffineTransform(), interpolation).filter(src, null);
+            for (int b = 0; b < 3; b++) {
+                assertNear("affine raster sample", dst.getSample(2, 3, b), src.getSample(2, 3, b), 0);
+            }
+        }
+        if (dataType == DataBuffer.TYPE_BYTE) {
+            byte[][] tables = new byte[3][256];
+            for (int b = 0; b < 3; b++) {
+                for (int i = 0; i < 256; i++) tables[b][i] = (byte) (i ^ (b + 1));
+            }
+            WritableRaster dst = new LookupOp(new ByteLookupTable(0, tables), null).filter(src, src.createCompatibleWritableRaster());
+            for (int b = 0; b < 3; b++) {
+                assertNear("lookup raster sample", dst.getSample(2, 3, b), src.getSample(2, 3, b) ^ (b + 1), 0);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        checkRasterFilters(DataBuffer.TYPE_BYTE);
+        checkRasterFilters(DataBuffer.TYPE_USHORT);
+
         // 1. ImagingLib ConvolveOp (3x3 uniform box blur with EDGE_NO_OP & EDGE_ZERO_FILL)
         BufferedImage src = new BufferedImage(12, 12, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = src.createGraphics();

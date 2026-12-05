@@ -447,7 +447,8 @@ pub async fn set_length_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = u64::try_from(parameters.pop_long()?)?;
+    let length = u64::try_from(parameters.pop_long()?)
+        .map_err(|_| IoException("Negative file length".to_string()))?;
     let random_access_file = parameters.pop()?;
     let file_descriptor = {
         let random_access_file = random_access_file.as_object_ref()?;
@@ -459,11 +460,11 @@ pub async fn set_length_0<T: Thread + 'static>(
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
     }
-    let file_handle = file_handles
+    let mut file_handle = file_handles
         .get_mut(&fd)
         .await
         .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &file_handle.file;
+    let file = &mut file_handle.file;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
@@ -472,13 +473,35 @@ pub async fn set_length_0<T: Thread + 'static>(
     }
 
     #[cfg(target_os = "wasi")]
-    file.set_len(length)
-        .map_err(|error| IoException(error.to_string()))?;
+    {
+        file.set_len(length)
+            .map_err(|error| IoException(error.to_string()))?;
+        if file
+            .stream_position()
+            .map_err(|error| IoException(error.to_string()))?
+            > length
+        {
+            file.seek(SeekFrom::Start(length))
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+    }
 
     #[cfg(not(target_family = "wasm"))]
-    file.set_len(length)
-        .await
-        .map_err(|error| IoException(error.to_string()))?;
+    {
+        file.set_len(length)
+            .await
+            .map_err(|error| IoException(error.to_string()))?;
+        if file
+            .stream_position()
+            .await
+            .map_err(|error| IoException(error.to_string()))?
+            > length
+        {
+            file.seek(SeekFrom::Start(length))
+                .await
+                .map_err(|error| IoException(error.to_string()))?;
+        }
+    }
 
     Ok(None)
 }

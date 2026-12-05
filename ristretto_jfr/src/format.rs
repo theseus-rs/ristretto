@@ -199,7 +199,23 @@ fn write_event_text(
     out: &mut String,
 ) {
     let _ = writeln!(out, "{} {{", event.type_name);
-    for (field_name, value) in &event.fields {
+    let ordinary = event
+        .fields
+        .iter()
+        .filter(|(name, value)| match name.as_str() {
+            "eventThread" | "stackTrace" => false,
+            "duration" => value.as_i64() != Some(0),
+            _ => true,
+        });
+    let trailing = ["eventThread", "stackTrace"]
+        .into_iter()
+        .filter_map(|name| {
+            event
+                .fields
+                .get_key_value(name)
+                .filter(|(_, value)| !value.is_null())
+        });
+    for (field_name, value) in ordinary.chain(trailing) {
         let field_desc = type_desc.and_then(|td| td.field(field_name));
         let formatted = format_field_text(
             value,
@@ -222,7 +238,11 @@ fn format_field_text(
     options: &PrintOptions,
     indent_level: usize,
 ) -> String {
-    if value.is_null() {
+    if value.is_null()
+        || value
+            .as_f64()
+            .is_some_and(|v| v.is_nan() || v == f64::NEG_INFINITY)
+    {
         return "N/A".to_string();
     }
 
@@ -239,14 +259,13 @@ fn format_field_text(
         Value::Null => "N/A".to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::Byte(v) => v.to_string(),
-        Value::Char(v) => char::from_u32(u32::from(*v))
-            .map_or_else(|| format!("\\u{v:04x}"), |c| format!("'{c}'")),
+        Value::Char(_) => scalar_to_plain_string(value),
         Value::Short(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::Long(v) => v.to_string(),
-        Value::Float(v) => format!("{v}"),
-        Value::Double(v) => format!("{v}"),
-        Value::String(s) => format!("\"{}\"", escape_text_string(s)),
+        Value::Float(v) => format_recorded_float(*v),
+        Value::Double(v) => format_recorded_float(*v),
+        Value::String(s) => format!("\"{s}\""),
         Value::Struct(sv) => format_struct_text(sv, header, metadata, options, indent_level),
         Value::Array(items) => {
             if items.is_empty() {
@@ -312,9 +331,9 @@ fn format_thread_text(sv: &StructValue) -> String {
         parts.push("virtual".to_string());
     }
     if parts.is_empty() {
-        format!("\"{}\"", escape_text_string(name))
+        format!("\"{name}\"")
     } else {
-        format!("\"{}\" ({})", escape_text_string(name), parts.join(", "))
+        format!("\"{name}\" ({})", parts.join(", "))
     }
 }
 
@@ -360,7 +379,7 @@ fn format_stack_trace_text(sv: &StructValue, stack_depth: usize, indent_level: u
     buf
 }
 
-fn format_content_value_text(
+pub(crate) fn format_content_value_text(
     value: &Value,
     ct: ContentType,
     header: &ChunkHeader,
@@ -420,7 +439,7 @@ fn format_content_value_text(
             if bits == i64::MIN {
                 return "N/A".to_string();
             }
-            format!("{bits} bits")
+            format_data_amount(bits, exact, "bit", "bit")
         }
         ContentType::Percentage => {
             let Some(v) = value.as_f64() else {
@@ -429,7 +448,7 @@ fn format_content_value_text(
             if v.is_nan() || v.is_infinite() {
                 return "N/A".to_string();
             }
-            format!("{:.2}%", v * 100.0)
+            format!("{:.*}%", if exact { 9 } else { 2 }, v * 100.0)
         }
         ContentType::Frequency => {
             let Some(hz) = value.as_i64() else {
@@ -441,7 +460,7 @@ fn format_content_value_text(
             let Some(addr) = value.as_i64() else {
                 return "N/A".to_string();
             };
-            format!("0x{:016X}", addr.cast_unsigned())
+            format!("0x{:08X}", addr.cast_unsigned())
         }
     }
 }
@@ -477,6 +496,10 @@ pub fn timespan_to_nanos(raw: i64, ct: ContentType, header: &ChunkHeader) -> i64
 #[must_use]
 #[expect(clippy::cast_precision_loss)]
 pub fn format_duration_text(nanos: i64, exact: bool) -> String {
+    const SECOND: u64 = 1_000_000_000;
+    const MINUTE: u64 = 60 * SECOND;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
     if nanos == i64::MAX {
         return "Forever".to_string();
     }
@@ -490,43 +513,69 @@ pub fn format_duration_text(nanos: i64, exact: bool) -> String {
         let rem = abs % 1_000_000_000;
         return format!("{sign}{secs}.{rem:09} s");
     }
-    let abs = nanos.unsigned_abs();
-    if abs < 1_000 {
-        format!("{nanos} ns")
-    } else if abs < 1_000_000 {
-        format!("{:.2} us", (nanos as f64) / 1_000.0)
-    } else if abs < 1_000_000_000 {
-        format!("{:.2} ms", (nanos as f64) / 1_000_000.0)
-    } else if abs < 60_000_000_000 {
-        format!("{:.2} s", (nanos as f64) / 1_000_000_000.0)
-    } else if abs < 3_600_000_000_000 {
-        format!("{:.2} m", (nanos as f64) / 60_000_000_000.0)
+    let magnitude = nanos.unsigned_abs();
+    if magnitude == 0 {
+        return "0 s".to_string();
+    }
+    // Round sub-minute durations to three significant figures; longer durations
+    // show the two largest units. Select the display units after rounding.
+    let step = if magnitude < MINUTE {
+        10u64.pow(magnitude.ilog10().saturating_sub(2))
+    } else if magnitude < HOUR {
+        SECOND
+    } else if magnitude < DAY {
+        MINUTE
     } else {
-        format!("{:.2} h", (nanos as f64) / 3_600_000_000_000.0)
+        HOUR
+    };
+    let rounded = (magnitude + step / 2) / step * step;
+    let sign = if nanos < 0 { "-" } else { "" };
+    if rounded < SECOND {
+        let precision = 8u32.saturating_sub(rounded.ilog10()).min(6) as usize;
+        format!("{sign}{:.*} ms", precision, rounded as f64 / 1_000_000.0)
+    } else if rounded < MINUTE {
+        let precision = if rounded < 10 * SECOND { 2 } else { 1 };
+        format!("{sign}{:.*} s", precision, rounded as f64 / SECOND as f64)
+    } else if rounded < HOUR {
+        format!(
+            "{sign}{} m {} s",
+            rounded / MINUTE,
+            rounded % MINUTE / SECOND
+        )
+    } else if rounded < DAY {
+        format!("{sign}{} h {} m", rounded / HOUR, rounded % HOUR / MINUTE)
+    } else {
+        format!("{sign}{} d {} h", rounded / DAY, rounded % DAY / HOUR)
     }
 }
 
 /// Formats a byte count for human-readable output (`16.0 kB`, `4.2 MB`, `0 bytes`).
 #[must_use]
-#[expect(clippy::cast_precision_loss)]
 pub fn format_bytes_text(bytes: i64, exact: bool) -> String {
-    if exact {
-        return if bytes.abs() == 1 {
-            format!("{bytes} byte")
-        } else {
-            format!("{bytes} bytes")
-        };
+    format_data_amount(bytes, exact, "byte", "B")
+}
+
+#[expect(clippy::cast_precision_loss)]
+fn format_data_amount(value: i64, exact: bool, unit: &str, symbol: &str) -> String {
+    if value == i64::MIN {
+        return "N/A".to_string();
     }
-    let abs = bytes.unsigned_abs();
-    if abs < 1_024 {
-        format!("{bytes} bytes")
-    } else if abs < 1_024 * 1_024 {
-        format!("{:.1} kB", (bytes as f64) / 1_024.0)
-    } else if abs < 1_024 * 1_024 * 1_024 {
-        format!("{:.1} MB", (bytes as f64) / (1_024.0 * 1_024.0))
-    } else {
-        format!("{:.1} GB", (bytes as f64) / (1_024.0 * 1_024.0 * 1_024.0))
+    let magnitude = value.unsigned_abs();
+    if exact || magnitude < 1024 {
+        let plural = if exact { value > 1 } else { magnitude != 1 };
+        return format!("{value} {unit}{}", if plural { "s" } else { "" });
     }
+    let exponent = magnitude.ilog2() / 10;
+    let prefix = match exponent {
+        1 => "k",
+        2 => "M",
+        3 => "G",
+        4 => "T",
+        5 => "P",
+        _ => "E",
+    };
+    let scaled = value as f64 / (1u64 << (10 * exponent)) as f64;
+    format!("{scaled:.1} {prefix}{symbol}")
 }
 
 /// Formats an epoch-nanosecond timestamp as `YYYY-MM-DD HH:MM:SS` in UTC (used by `jfr summary`).
@@ -601,21 +650,27 @@ pub fn format_iso_timestamp(epoch_nanos: i64, region: &Region) -> String {
     let secs = region.total_offset_seconds();
     let offset = Offset::from_seconds(secs).unwrap_or(Offset::UTC);
     let dt = offset.to_datetime(ts);
-    let subsec = dt.subsec_nanosecond();
+    let nanos = dt.subsec_nanosecond().unsigned_abs();
     let mut out = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}T{:02}:{:02}",
         dt.year(),
         dt.month(),
         dt.day(),
         dt.hour(),
-        dt.minute(),
-        dt.second()
+        dt.minute()
     );
-    if subsec > 0 {
-        let frac = format!("{subsec:09}");
-        let trimmed = frac.trim_end_matches('0');
-        out.push('.');
-        out.push_str(trimmed);
+    if dt.second() != 0 || nanos != 0 {
+        let _ = write!(out, ":{:02}", dt.second());
+    }
+    // OffsetDateTime prints the fraction in groups of three digits.
+    if nanos != 0 {
+        if nanos.is_multiple_of(1_000_000) {
+            let _ = write!(out, ".{:03}", nanos / 1_000_000);
+        } else if nanos.is_multiple_of(1_000) {
+            let _ = write!(out, ".{:06}", nanos / 1_000);
+        } else {
+            let _ = write!(out, ".{nanos:09}");
+        }
     }
     if secs == 0 {
         out.push('Z');
@@ -625,6 +680,10 @@ pub fn format_iso_timestamp(epoch_nanos: i64, region: &Region) -> String {
         let h = abs / 3600;
         let m = (abs % 3600) / 60;
         let _ = write!(out, "{sign}{h:02}:{m:02}");
+        let seconds = abs % 60;
+        if seconds != 0 {
+            let _ = write!(out, ":{seconds:02}");
+        }
     }
     out
 }
@@ -635,7 +694,7 @@ pub fn format_iso_duration(nanos: i64) -> String {
     if nanos == 0 {
         return "PT0S".to_string();
     }
-    let neg = nanos < 0;
+    let sign = if nanos < 0 { "-" } else { "" };
     let abs = nanos.unsigned_abs();
     let total_secs = abs / 1_000_000_000;
     let rem_nanos = abs % 1_000_000_000;
@@ -643,20 +702,20 @@ pub fn format_iso_duration(nanos: i64) -> String {
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
 
-    let mut out = String::from(if neg { "-PT" } else { "PT" });
+    let mut out = String::from("PT");
     if hours > 0 {
-        let _ = write!(out, "{hours}H");
+        let _ = write!(out, "{sign}{hours}H");
     }
     if mins > 0 {
-        let _ = write!(out, "{mins}M");
+        let _ = write!(out, "{sign}{mins}M");
     }
     if secs > 0 || rem_nanos > 0 || (hours == 0 && mins == 0) {
         if rem_nanos > 0 {
             let frac = format!("{rem_nanos:09}");
             let trimmed = frac.trim_end_matches('0');
-            let _ = write!(out, "{secs}.{trimmed}S");
+            let _ = write!(out, "{sign}{secs}.{trimmed}S");
         } else {
-            let _ = write!(out, "{secs}S");
+            let _ = write!(out, "{sign}{secs}S");
         }
     }
     out
@@ -767,7 +826,6 @@ fn write_value_json(
     }
 
     match value {
-        Value::Null => out.push_str("null"),
         Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Byte(v) => {
             let _ = write!(out, "{v}");
@@ -786,20 +844,9 @@ fn write_value_json(
         Value::Long(v) => {
             let _ = write!(out, "{v}");
         }
-        Value::Float(v) => {
-            if v.is_finite() {
-                let _ = write!(out, "{v}");
-            } else {
-                let _ = write!(out, "\"{v}\"");
-            }
-        }
-        Value::Double(v) => {
-            if v.is_finite() {
-                let _ = write!(out, "{v}");
-            } else {
-                let _ = write!(out, "\"{v}\"");
-            }
-        }
+        Value::Float(v) if v.is_finite() => out.push_str(&format_recorded_float(*v)),
+        Value::Double(v) if v.is_finite() => out.push_str(&format_recorded_float(*v)),
+        Value::Null | Value::Float(_) | Value::Double(_) => out.push_str("null"),
         Value::String(s) => {
             let _ = write!(out, "\"{}\"", escape_json_string(s));
         }
@@ -883,11 +930,7 @@ fn format_events_xml(
     for chunk in recording.chunks() {
         for event in sorted_chunk_events(chunk, &options.filter)? {
             let td = chunk.metadata.get_by_id(event.type_id);
-            let _ = writeln!(
-                out,
-                "    <event type=\"{}\">",
-                escape_xml_attr(&event.type_name)
-            );
+            let _ = writeln!(out, "    <event type=\"{}\">", escape_xml(&event.type_name));
             for (field_name, value) in &event.fields {
                 let fd = td.and_then(|d| d.field(field_name));
                 write_field_xml(
@@ -925,7 +968,7 @@ fn write_field_xml(
     out: &mut String,
 ) {
     let pad = "  ".repeat(indent);
-    let name_attr = name.map_or_else(String::new, |n| format!(" name=\"{}\"", escape_xml_attr(n)));
+    let name_attr = name.map_or_else(String::new, |n| format!(" name=\"{}\"", escape_xml(n)));
 
     if value.is_null() {
         let is_struct_field = field_desc
@@ -956,11 +999,7 @@ fn write_field_xml(
             _ => None,
         };
         if let Some(s) = text {
-            let _ = writeln!(
-                out,
-                "{pad}<value{name_attr}>{}</value>",
-                escape_xml_text(&s)
-            );
+            let _ = writeln!(out, "{pad}<value{name_attr}>{}</value>", escape_xml(&s));
             return;
         }
     }
@@ -1034,11 +1073,7 @@ fn write_field_xml(
             } else {
                 scalar_to_plain_string(scalar)
             };
-            let _ = writeln!(
-                out,
-                "{pad}<value{name_attr}>{}</value>",
-                escape_xml_text(&text)
-            );
+            let _ = writeln!(out, "{pad}<value{name_attr}>{}</value>", escape_xml(&text));
         }
     }
 }
@@ -1058,6 +1093,37 @@ fn is_primitive_or_string(type_name: &str) -> bool {
     )
 }
 
+fn format_recorded_float<T: Copy + Into<f64> + std::fmt::Display + std::fmt::UpperExp>(
+    value: T,
+) -> String {
+    let number = value.into();
+    if number.is_infinite() {
+        return if number.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_string();
+    }
+    if number.is_nan() {
+        return "NaN".to_string();
+    }
+    if number != 0.0 && !(0.001..10_000_000.0).contains(&number.abs()) {
+        let scientific = format!("{value:E}");
+        if let Some((mantissa, exponent)) = scientific.split_once('E')
+            && !mantissa.contains('.')
+        {
+            return format!("{mantissa}.0E{exponent}");
+        }
+        return scientific;
+    }
+    let mut decimal = value.to_string();
+    if !decimal.contains('.') {
+        decimal.push_str(".0");
+    }
+    decimal
+}
+
 fn scalar_to_plain_string(value: &Value) -> String {
     match value {
         Value::Null | Value::Struct(_) | Value::Array(_) => String::new(),
@@ -1069,24 +1135,10 @@ fn scalar_to_plain_string(value: &Value) -> String {
         Value::Short(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::Long(v) => v.to_string(),
-        Value::Float(v) => format!("{v}"),
-        Value::Double(v) => format!("{v}"),
+        Value::Float(v) => format_recorded_float(*v),
+        Value::Double(v) => format_recorded_float(*v),
         Value::String(s) => s.clone(),
     }
-}
-
-fn escape_text_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn escape_json_string(s: &str) -> String {
@@ -1109,20 +1161,7 @@ fn escape_json_string(s: &str) -> String {
     out
 }
 
-fn escape_xml_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn escape_xml_attr(s: &str) -> String {
+fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -1131,8 +1170,39 @@ fn escape_xml_attr(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if !c.is_ascii() => {
+                let _ = write!(out, "&#{};", u32::from(c));
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_timestamps_use_offset_date_time_precision() {
+        let region = Region::default();
+        for (nanos, expected) in [
+            (0, "1970-01-01T00:00Z"),
+            (1_000_000_000, "1970-01-01T00:00:01Z"),
+            (100_000_000, "1970-01-01T00:00:00.100Z"),
+            (120_000, "1970-01-01T00:00:00.000120Z"),
+            (100, "1970-01-01T00:00:00.000000100Z"),
+            (-1, "1969-12-31T23:59:59.999999999Z"),
+        ] {
+            assert_eq!(format_iso_timestamp(nanos, &region), expected);
+        }
+        let region = Region {
+            gmt_offset_ms: -3_630_000,
+            ..region
+        };
+        assert_eq!(
+            format_iso_timestamp(0, &region),
+            "1969-12-31T22:59:30-01:00:30"
+        );
+    }
 }

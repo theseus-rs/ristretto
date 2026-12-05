@@ -3,9 +3,7 @@
 use super::TruncateMode;
 use crate::chunk::Chunk;
 use crate::event::{RecordedEvent, extract_method_parts, format_jvm_class_name};
-use crate::format::{
-    format_bytes_text, format_duration_text, format_local_time_hms, timespan_to_nanos,
-};
+use crate::format::{format_content_value_text, format_local_time_hms};
 use crate::metadata::{ContentType, FieldDescriptor, Metadata};
 use crate::value::Value;
 use std::fmt::Write as _;
@@ -38,56 +36,31 @@ pub(super) fn format_cell_value(
                     );
                 }
             }
-            ContentType::TimespanTicks
-            | ContentType::TimespanNanos
-            | ContentType::TimespanMicros
-            | ContentType::TimespanMillis
-            | ContentType::TimespanSeconds => {
-                if let Some(r) = value.as_i64() {
-                    return format_duration_text(timespan_to_nanos(r, ct, &chunk.header), false);
-                }
-            }
-            ContentType::DataAmountBytes => {
-                if let Some(b) = value.as_i64() {
-                    return format_bytes_text(b, false);
-                }
-            }
-            ContentType::Percentage => {
-                if let Some(p) = value.as_f64() {
-                    return format!("{:.2}%", p * 100.0);
-                }
-            }
-            ContentType::Frequency => {
-                if let Some(hz) = value.as_i64() {
-                    return format!("{hz} Hz");
-                }
-            }
-            ContentType::MemoryAddress => {
-                if let Some(addr) = value.as_i64() {
-                    return format!("0x{:016X}", addr.cast_unsigned());
-                }
-            }
-            ContentType::DataAmountBits => {
-                if let Some(b) = value.as_i64() {
-                    return format!("{b} bits");
-                }
+            _ => {
+                return format_content_value_text(
+                    value,
+                    ct,
+                    &chunk.header,
+                    &chunk.metadata.region,
+                    false,
+                );
             }
         }
     }
 
     match value {
-        Value::Null => "N/A".to_string(),
+        Value::Null | Value::Int(i32::MIN) | Value::Long(i64::MIN) => "N/A".to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::Byte(v) => v.to_string(),
         Value::Char(v) => {
             char::from_u32(u32::from(*v)).map_or_else(|| format!("\\u{v:04x}"), |c| c.to_string())
         }
-        Value::Short(v) => v.to_string(),
-        Value::Int(v) => v.to_string(),
-        Value::Long(v) => v.to_string(),
-        Value::Float(v) => format!("{v:.2}"),
-        Value::Double(v) => format!("{v:.2}"),
-        Value::String(s) => s.replace('\n', " "),
+        Value::Short(v) => format_grouped_int(i64::from(*v)),
+        Value::Int(v) => format_grouped_int(i64::from(*v)),
+        Value::Long(v) => format_grouped_int(*v),
+        Value::Float(v) => format_view_decimal(f64::from(*v)),
+        Value::Double(v) => format_view_decimal(*v),
+        Value::String(s) => s.replace(['\t', '\n', '\r'], " "),
         Value::Struct(sv) => match sv.type_name.as_str() {
             "java.lang.Thread" => sv
                 .get_str("javaName")
@@ -169,7 +142,7 @@ pub(super) fn format_table(
         let Some((idx, &max_col)) = widths.iter().enumerate().max_by_key(|&(_, w)| *w) else {
             break;
         };
-        if max_col <= 6 {
+        if max_col <= 3 {
             break;
         }
         if let Some(slot) = widths.get_mut(idx) {
@@ -234,7 +207,7 @@ fn truncate_cell(text: &str, max_chars: usize, mode: TruncateMode) -> String {
         return text.to_string();
     }
     if max_chars <= 3 {
-        return chars.iter().take(max_chars).collect();
+        return ".".repeat(max_chars);
     }
     let keep = max_chars - 3;
     match mode {
@@ -303,17 +276,36 @@ pub(super) fn top_frame_label(event: &RecordedEvent) -> String {
 }
 
 pub(super) fn format_grouped_int(n: i64) -> String {
-    let neg = n < 0;
-    let digits = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (idx, ch) in digits.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
+    group_decimal_digits(&n.to_string())
+}
+
+fn format_view_decimal(value: f64) -> String {
+    if value.is_nan() || value == f64::NEG_INFINITY {
+        return "N/A".to_string();
+    }
+    if value == f64::INFINITY {
+        return "∞".to_string();
+    }
+    let digits = format!("{value:.3}");
+    group_decimal_digits(digits.trim_end_matches('0').trim_end_matches('.'))
+}
+
+fn group_decimal_digits(value: &str) -> String {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let digits = whole.trim_start_matches('-');
+    let mut grouped = String::with_capacity(value.len() + digits.len() / 3);
+    if whole.starts_with('-') {
+        grouped.push('-');
+    }
+    for (i, digit) in digits.char_indices() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
         }
-        out.push(ch);
+        grouped.push(digit);
     }
-    if neg {
-        out.push('-');
+    if !fraction.is_empty() {
+        grouped.push('.');
+        grouped.push_str(fraction);
     }
-    out.chars().rev().collect()
+    grouped
 }

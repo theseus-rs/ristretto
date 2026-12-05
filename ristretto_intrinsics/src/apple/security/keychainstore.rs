@@ -1009,6 +1009,71 @@ mod security_ffi {
         // SAFETY: `item` is a valid retained `SecKeychainItemRef`.
         unsafe { SecKeychainItemDelete(item.as_ptr().cast_mut()) }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn basic_x509_trust_setting_preserves_policy_oid_and_entry_boundary() {
+            let key: Vec<u16> = "kSecTrustSettingsPolicy".encode_utf16().collect();
+            let key = create_cf_string_from_utf16(&key).expect("policy key");
+            // SAFETY: this creates an owned policy without accessing a keychain.
+            let policy = RetainedCf::from_owned(unsafe { SecPolicyCreateBasicX509() }.cast())
+                .expect("X.509 policy");
+            let keys = [key.as_ptr()];
+            let values = [policy.as_ptr()];
+            // SAFETY: both pointers supply one live CF object, retained by the callbacks.
+            let settings = unsafe {
+                CFDictionaryCreate(
+                    kCFAllocatorDefault,
+                    keys.as_ptr().cast_mut(),
+                    values.as_ptr().cast_mut(),
+                    1,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                )
+            };
+            let settings = RetainedCf::from_owned(settings.cast()).expect("trust settings");
+            let values = [settings.as_ptr()];
+            // SAFETY: the array retains the single dictionary supplied by the values pointer.
+            let array = unsafe {
+                CFArrayCreate(
+                    kCFAllocatorDefault,
+                    values.as_ptr().cast_mut(),
+                    1,
+                    &raw const kCFTypeArrayCallBacks,
+                )
+            };
+            let array = RetainedCf::from_owned(array.cast()).expect("trust settings array");
+            assert_eq!(
+                flatten_trust_settings(array.as_ptr().cast()),
+                vec![
+                    Some("SecPolicyOid".to_string()),
+                    Some("1.2.840.113635.100.1.2".to_string()),
+                    None,
+                ]
+            );
+        }
+
+        #[test]
+        fn keychain_creation_date_uses_utc_milliseconds() {
+            assert_eq!(
+                parse_keychain_creation_date(b"20000229123456Z\0unused"),
+                951_827_696_000
+            );
+            assert_eq!(parse_keychain_creation_date(b"19691231235959Z"), -1000);
+            for invalid in [
+                b"".as_slice(),
+                b"bad-date-value",
+                b"20241301120000",
+                b"20240101246000",
+                &[0xff; 14],
+            ] {
+                assert_eq!(parse_keychain_creation_date(invalid), 0);
+            }
+        }
+    }
 }
 
 struct KeychainState {

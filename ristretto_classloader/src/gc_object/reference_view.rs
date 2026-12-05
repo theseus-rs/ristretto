@@ -393,10 +393,7 @@ impl Hash for FlatReference<'_> {
             Self::Array(a) => {
                 8u8.hash(state);
                 a.class.name().hash(state);
-                a.len.hash(state);
-                for v in a.to_vec() {
-                    v.hash(state);
-                }
+                a.to_vec().hash(state);
             }
             Self::Object(o) => {
                 9u8.hash(state);
