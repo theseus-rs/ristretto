@@ -694,6 +694,7 @@ fn marshal_downcall_sysv(
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+#[expect(clippy::too_many_lines)]
 fn marshal_downcall_win64(
     cif: &PreparedCif,
     native_mem: &NativeMemory,
