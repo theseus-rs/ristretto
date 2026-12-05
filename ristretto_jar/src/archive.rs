@@ -1522,6 +1522,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_jar_from_disk_preserves_resources_and_reports_missing_inputs() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let temp = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let temp = tempfile::tempdir()?;
+        let resources = temp.path().join("images");
+        fs::create_dir_all(&resources)?;
+        fs::write(resources.join("banner.txt"), b"hello")?;
+        let config = temp.path().join("options.cfg");
+        fs::write(&config, b"enabled")?;
+        let output = temp.path().join("application.jar");
+        let events = create_jar(&output, &[resources, config], Some("demo.Main"))?;
+        assert!(events.contains(&ArchiveEvent::AddedManifest));
+        let bytes = fs::read(&output)?;
+        let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+        let names = list_jar(&output)?;
+        for (suffix, expected) in [("images/banner.txt", "hello"), ("options.cfg", "enabled")] {
+            let entry = names
+                .iter()
+                .find(|entry| entry.name.ends_with(suffix))
+                .expect("resource");
+            assert!(!entry.is_dir);
+            let mut content = String::new();
+            archive.by_name(&entry.name)?.read_to_string(&mut content)?;
+            assert_eq!(content, expected);
+        }
+        let mut manifest = Vec::new();
+        archive
+            .by_name(MANIFEST_ENTRY_NAME)?
+            .read_to_end(&mut manifest)?;
+        assert_eq!(
+            Manifest::from_bytes(&manifest)?.main_class(),
+            Some("demo.Main")
+        );
+        assert!(create_jar(&output, &[temp.path().join("missing")], None).is_err());
+        assert_eq!(fs::read(output)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn test_in_memory_create_list_update_and_reproducible_date() -> Result<()> {
         let ts = JarTimestamp::parse_iso8601("2022-02-12T12:30:00Z")?;
         let jar1 = JarBuilder::new()
@@ -1562,6 +1602,140 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "com/example/Extra.txt")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn round_trip_versioned_resource_directories_through_a_stream() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let temp = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir_all(input.join("assets/empty"))?;
+        fs::write(input.join("assets/icon.txt"), b"override")?;
+        let mut builder = JarBuilder::new()
+            .compression(Compression::Stored)
+            .add_directory("assets/empty")
+            .add_bytes("assets/icon.txt", b"base");
+        builder.push_directory("assets/empty", Some(17));
+        builder.add_path(Some(&input), Path::new("assets"), Some(17))?;
+        let mut bytes = Vec::new();
+        let created = builder.finish_to_writer(&mut bytes)?;
+        let versioned = "META-INF/versions/17/assets/icon.txt";
+        assert!(created.contains(&ArchiveEvent::Adding {
+            name: versioned.to_string(),
+            uncompressed: 8,
+            compressed: 8,
+            stored: true,
+        }));
+        let entries = list_jar_reader(bytes.as_slice())?;
+        for dir in ["assets/empty/", "META-INF/versions/17/assets/empty/"] {
+            assert_eq!(
+                entries.iter().filter(|e| e.is_dir && e.name == dir).count(),
+                1
+            );
+        }
+        let archive = temp.path().join("resources.jar");
+        fs::write(&archive, bytes)?;
+        assert_eq!(entries, list_jar(&archive)?);
+        let output = temp.path().join("output");
+        let extracted = extract_jar(
+            &archive,
+            &ExtractOptions {
+                target_dir: output.clone(),
+                ..Default::default()
+            },
+        )?;
+        assert!(extracted.contains(&ArchiveEvent::Extracted(versioned.to_string())));
+        assert!(output.join("META-INF/versions/17/assets/empty").is_dir());
+        assert_eq!(fs::read(output.join("assets/icon.txt"))?, b"base");
+        assert_eq!(fs::read(output.join(versioned))?, b"override");
+        Ok(())
+    }
+
+    #[test]
+    fn updating_a_multi_release_jar_replaces_only_the_requested_version() -> Result<()> {
+        let embedded = b"Manifest-Version: 1.0\r\nMain-Class: demo.Main\r\n\r\nName: data.txt\r\nX-Origin: original\r\n\r\n";
+        let bytes = JarBuilder::new()
+            .add_bytes(MANIFEST_ENTRY_NAME, embedded.as_slice())
+            .add_bytes("data.txt", b"base")
+            .add_bytes_for_release(11, "data.txt", b"eleven")?
+            .add_bytes_for_release(17, "data.txt", b"seventeen")?
+            .finish_bytes()?;
+        let mut updated_manifest = Manifest::default_jar();
+        updated_manifest.set_section_attribute("data.txt", "X-Updated", "yes");
+        let mut update = UpdateOptions {
+            manifest: Some(updated_manifest),
+            compression: Some(Compression::Stored),
+            ..Default::default()
+        };
+        update.add_bytes("data.txt", b"new eleven", Some(11))?;
+        let (updated, events) = update_jar_bytes(&bytes, update)?;
+        assert!(events.contains(&ArchiveEvent::UpdatedManifest));
+        let mut archive = ZipArchive::new(Cursor::new(updated))?;
+        for (path, expected) in [
+            ("data.txt", "base"),
+            ("META-INF/versions/11/data.txt", "new eleven"),
+            ("META-INF/versions/17/data.txt", "seventeen"),
+        ] {
+            let mut entry = archive.by_name(path)?;
+            if path.contains("/11/") {
+                assert_eq!(entry.compression(), CompressionMethod::Stored);
+            }
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents)?;
+            assert_eq!(contents, expected);
+        }
+        let mut data = Vec::new();
+        archive
+            .by_name(MANIFEST_ENTRY_NAME)?
+            .read_to_end(&mut data)?;
+        let manifest = Manifest::from_bytes(&data)?;
+        assert!(manifest.is_multi_release());
+        assert_eq!(manifest.main_class(), Some("demo.Main"));
+        assert_eq!(
+            manifest.section_attribute("data.txt", "X-Origin"),
+            Some("original")
+        );
+        assert_eq!(
+            manifest.section_attribute("data.txt", "X-Updated"),
+            Some("yes")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_archive_updates_preserve_the_original_file() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("app.jar");
+        let data = create_jar_bytes([("data.txt", b"keep".as_slice())], Some("demo.Main"))?;
+        fs::create_dir_all(dir.path().join("nested"))?;
+        fs::write(&path, &data)?;
+        let mut manifest = Manifest::default_jar();
+        manifest.set_attribute(MAIN_CLASS, "demo.First");
+        let conflict = UpdateOptions {
+            strict_main_class_conflict: true,
+            main_class: Some("demo.Other".to_string()),
+            manifest: Some(manifest),
+            ..Default::default()
+        };
+        assert!(matches!(
+            update_jar(&path, conflict),
+            Err(Error::ConflictingOptions(_))
+        ));
+        let non_modular = UpdateOptions {
+            module_version: Some("2".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            update_jar(&path, non_modular),
+            Err(Error::InvalidModule(_))
+        ));
+        assert_eq!(fs::read(&path)?, data);
         Ok(())
     }
 

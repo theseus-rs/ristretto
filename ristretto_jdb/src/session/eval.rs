@@ -661,33 +661,47 @@ impl DebugSession {
             return Ok(TaggedValue::String(sid));
         }
 
-        // Reference / boolean equality.
-        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-            if let (Some(l_id), Some(r_id)) = (left.as_object_id(), right.as_object_id()) {
-                let eq = l_id == r_id;
-                return Ok(TaggedValue::Boolean(if op == BinaryOp::Eq {
-                    eq
-                } else {
-                    !eq
-                }));
-            }
-            if let (TaggedValue::Boolean(l), TaggedValue::Boolean(r)) = (left, right) {
-                let eq = l == r;
-                return Ok(TaggedValue::Boolean(if op == BinaryOp::Eq {
-                    eq
-                } else {
-                    !eq
-                }));
-            }
+        if let (TaggedValue::Boolean(l), TaggedValue::Boolean(r)) = (left, right) {
+            let result = match op {
+                BinaryOp::BitAnd => *l && *r,
+                BinaryOp::BitOr => *l || *r,
+                BinaryOp::BitXor | BinaryOp::Ne => l != r,
+                BinaryOp::Eq => l == r,
+                _ => {
+                    return Err(Error::Evaluation(format!(
+                        "invalid boolean operator {op:?}"
+                    )));
+                }
+            };
+            return Ok(TaggedValue::Boolean(result));
+        }
+
+        // Reference equality.
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && let (Some(l_id), Some(r_id)) = (left.as_object_id(), right.as_object_id())
+        {
+            let eq = l_id == r_id;
+            return Ok(TaggedValue::Boolean(if op == BinaryOp::Eq {
+                eq
+            } else {
+                !eq
+            }));
         }
 
         // Numeric operations (Java binary numeric promotion).
         let (ln, rn) = (to_numeric(left)?, to_numeric(right)?);
         match (ln, rn) {
-            (Numeric::Double(a), b) => eval_float_binary(op, a, b.as_f64(), false),
-            (a, Numeric::Double(b)) => eval_float_binary(op, a.as_f64(), b, false),
-            (Numeric::Float(a), b) => eval_float_binary(op, f64::from(a), b.as_f64(), true),
-            (a, Numeric::Float(b)) => eval_float_binary(op, a.as_f64(), f64::from(b), true),
+            // JLS 15.19 promotes shift operands independently. A long shift distance
+            // does not widen an int left operand, and only its low five bits matter.
+            (Numeric::Int(a), Numeric::Long(b))
+                if matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr) =>
+            {
+                eval_int_binary(op, a, i32::from(b.to_le_bytes()[0]))
+            }
+            (Numeric::Double(a), b) => eval_float_binary(op, a, b.as_f64(), TaggedValue::Double),
+            (a, Numeric::Double(b)) => eval_float_binary(op, a.as_f64(), b, TaggedValue::Double),
+            (Numeric::Float(a), b) => eval_float_binary(op, a, b.as_f32(), TaggedValue::Float),
+            (a, Numeric::Float(b)) => eval_float_binary(op, a.as_f32(), b, TaggedValue::Float),
             (Numeric::Long(a), b) => eval_long_binary(op, a, b.as_i64()),
             (a, Numeric::Long(b)) => eval_long_binary(op, a.as_i64(), b),
             (Numeric::Int(a), Numeric::Int(b)) => eval_int_binary(op, a, b),

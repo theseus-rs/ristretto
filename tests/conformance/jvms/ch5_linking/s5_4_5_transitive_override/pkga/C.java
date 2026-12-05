@@ -8,6 +8,11 @@ public class C extends B {
         return "C";
     }
 
+    @Override
+    public String widened() {
+        return "C";
+    }
+
     public static String callOnC(C c) {
         return c.secret();
     }

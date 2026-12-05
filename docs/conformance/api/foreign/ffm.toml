@@ -5,6 +5,7 @@ id_prefix = "API.FOREIGN."
 inventory = true
 
 [spec]
+clinker = "https://docs.oracle.com/en/java/javase/17/docs/api/jdk.incubator.foreign/jdk/incubator/foreign/CLinker.html"
 foreign = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/package-summary.html"
 
 [[case]]
@@ -85,7 +86,7 @@ spec = ["foreign"]
 java = "$jdk25"
 jvm_args = ["--enable-native-access=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
-expect = "Linker upcallStub invokes Java MethodHandles from native C qsort/bsearch callbacks while preserving confined Arena thread ownership and freeing stubs on Arena close."
+expect = "Linker upcallStub invokes Java MethodHandles from native C qsort/bsearch callbacks while preserving confined Arena thread ownership and freeing stubs on Arena close. Scalar callbacks preserve signed and unsigned narrow values, floating-point values and native addresses."
 
 [[case]]
 id = "API.FOREIGN.LINKER_NESTED_UPCALLS_AND_CRITICAL_ARRAYS"
@@ -94,3 +95,12 @@ java = "$jdk25"
 jvm_args = ["--enable-native-access=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "Nested downcall->upcall->downcall re-entrancy, critical(true) heap segments across primitive array types, and Linker.canonicalLayouts match OpenJDK."
+
+[[case]]
+id = "API.FOREIGN.LINKER_BUFFERED_UPCALLS"
+spec = ["clinker"]
+java = ["17"]
+javac_args = ["--add-modules", "jdk.incubator.foreign"]
+jvm_args = ["--add-modules", "jdk.incubator.foreign", "--enable-native-access=ALL-UNNAMED", "-Djdk.internal.foreign.ProgrammableUpcallHandler.USE_INTRINSICS=false", "-Djdk.internal.foreign.ProgrammableInvoker.USE_INTRINSICS=false"]
+evidence = ["Test.java#main"]
+expect = "JDK 17 CLinker callbacks preserve mixed integer and floating-point values, including arguments passed on the stack, through the buffered downcall and upcall adapters."

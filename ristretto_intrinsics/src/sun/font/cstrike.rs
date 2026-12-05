@@ -224,6 +224,125 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn registered_mac_font_maps_utf16_and_rasterizes_a_scaled_strike() -> Result<()> {
+        use crate::sun::font::{cchartoglyphmapper, cfont};
+        use ristretto_classloader::Reference;
+        use ristretto_types::JavaObject;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/RistrettoTestFont.ttf");
+        let manager = vm
+            .try_invoke(
+                "sun/font/FontManagerFactory",
+                "getInstance()Lsun/font/FontManager;",
+                &[] as &[Value],
+            )
+            .await?;
+        vm.invoke(
+            "sun/font/CFontManager",
+            "loadNativeDirFonts(Ljava/lang/String;)V",
+            &[
+                manager.clone(),
+                path.to_string_lossy().as_ref().to_object(&thread).await?,
+            ],
+        )
+        .await?;
+        let name = "RistrettoTestFont".to_object(&thread).await?;
+        let registered = vm
+            .try_invoke(
+                "sun/font/SunFontManager",
+                "findFont2D(Ljava/lang/String;II)Lsun/font/Font2D;",
+                &[manager, name.clone(), 0.into(), 0.into()],
+            )
+            .await?;
+        assert_eq!(
+            registered.as_object_ref()?.value("fullName")?.as_string()?,
+            "RistrettoTestFont"
+        );
+        let font =
+            cfont::create_native_font(thread.clone(), Parameters::new(vec![name, 0.into()]))?
+                .expect("font handle");
+        let gc = vm.garbage_collector();
+        let chars = Value::new_object(
+            gc,
+            Reference::CharArray("A \u{10fffd}".encode_utf16().collect()),
+        );
+        let glyphs = Value::new_object(gc, Reference::from(vec![-1i32; 5]));
+        cchartoglyphmapper::native_chars_to_glyphs(
+            thread.clone(),
+            Parameters::new(vec![font.clone(), 4.into(), chars, glyphs.clone()]),
+        )?;
+        assert_eq!(glyphs.as_int_vec_ref()?.to_vec(), [2, 1, 0, 0xffff, -1]);
+
+        let matrix = Value::new_object(gc, Reference::from(vec![20.0, 0.0, 0.0, 20.0]));
+        let strike = create_native_strike_ptr(
+            thread.clone(),
+            Parameters::new(vec![
+                font.clone(),
+                matrix,
+                Value::Object(None),
+                2.into(),
+                2.into(),
+            ]),
+        )?
+        .expect("strike handle");
+        let a = Value::Int(2);
+        let advance = get_native_glyph_advance(
+            thread.clone(),
+            Parameters::new(vec![strike.clone(), a.clone()]),
+        )?;
+        assert_eq!(advance, Some(Value::Float(12.0)));
+        let pointers = Value::new_object(gc, Reference::from(vec![-1i64; 3]));
+        get_glyph_image_ptrs_native(
+            thread.clone(),
+            Parameters::new(vec![strike.clone(), pointers.clone(), glyphs, 2.into()]),
+        )?;
+        let pointers = pointers.as_long_vec_ref()?.to_vec();
+        let [a_ptr, space_ptr, sentinel]: [i64; 3] =
+            pointers.try_into().expect("three image slots");
+        assert_eq!(sentinel, -1);
+        let bitmap = strikecache::read_glyph_info(vm.as_ref(), a_ptr).expect("A bitmap");
+        let space = strikecache::read_glyph_info(vm.as_ref(), space_ptr).expect("space bitmap");
+        assert!(bitmap.width > 0 && bitmap.height > 0);
+        assert_eq!((space.width, space.height), (0, 0));
+        let rect = vm
+            .object("java/awt/geom/Rectangle2D$Float", "", &[] as &[Value])
+            .await?;
+        get_native_glyph_image_bounds(
+            thread.clone(),
+            Parameters::new(vec![
+                strike.clone(),
+                a,
+                rect.clone(),
+                Value::Double(0.0),
+                Value::Double(0.0),
+            ]),
+        )?;
+        for (field, expected) in [
+            ("x", bitmap.top_left_x),
+            ("y", bitmap.top_left_y),
+            ("width", f32::from(bitmap.width)),
+            ("height", f32::from(bitmap.height)),
+        ] {
+            assert_eq!(
+                rect.as_object_ref()?.value(field)?,
+                Value::Float(expected),
+                "{field}"
+            );
+        }
+        for ptr in [a_ptr, space_ptr] {
+            strikecache::free_long_pointer(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(ptr)]),
+            )?;
+        }
+        dispose_native_strike_ptr(thread.clone(), Parameters::new(vec![strike]))?;
+        cfont::dispose_native_font(thread, Parameters::new(vec![font]))?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_create_native_strike_ptr_invalid() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = create_native_strike_ptr(

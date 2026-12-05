@@ -21,14 +21,27 @@ public class Test {
             .requires("java.base")
             .exports("dyn.pkg")
             .build();
+        String classEntry = "dyn/pkg/Probe.class";
+        String resource = "dyn/pkg/probe.bin";
+        URI classUri = Objects.requireNonNull(Test.class.getResource("/" + classEntry)).toURI();
+        Map<String, byte[]> contents;
+        try (InputStream in = classUri.toURL().openStream()) {
+            byte[] bytecode = in.readAllBytes();
+            contents = Map.of(classEntry, bytecode, resource, bytecode);
+        }
         ModuleReference dynRef = new ModuleReference(dynDesc, URI.create("mem:///dyn.child")) {
             @Override
             public ModuleReader open() {
                 return new ModuleReader() {
-                    @Override public Optional<URI> find(String name) { return Optional.empty(); }
-                    @Override public Optional<InputStream> open(String name) { return Optional.empty(); }
-                    @Override public Optional<ByteBuffer> read(String name) { return Optional.empty(); }
-                    @Override public Stream<String> list() { return Stream.empty(); }
+                    @Override public Optional<URI> find(String name) { return contents.containsKey(name)
+                        ? Optional.of(classUri) : Optional.empty(); }
+                    @Override public Optional<InputStream> open(String name) {
+                        return Optional.ofNullable(contents.get(name)).map(ByteArrayInputStream::new);
+                    }
+                    @Override public Optional<ByteBuffer> read(String name) {
+                        return Optional.ofNullable(contents.get(name)).map(ByteBuffer::wrap);
+                    }
+                    @Override public Stream<String> list() { return contents.keySet().stream(); }
                     @Override public void close() {}
                 };
             }
@@ -53,6 +66,24 @@ public class Test {
         Checks.assertTrue(found.get().isExported("dyn.pkg"), "dyn.pkg exported");
         Checks.assertEquals(child.parents().size(), 1, "one parent layer");
         Checks.assertTrue(child.parents().get(0) == boot, "parent is boot layer");
+
+        Class<?> first = Class.forName(found.get(), "dyn.pkg.Probe");
+        Checks.assertTrue(first != null && first.getModule() == found.get(), "class belongs to child module");
+        Checks.assertTrue(first.getClassLoader() == child.findLoader("dyn.child"), "class belongs to child loader");
+        Checks.assertEquals(first.getMethod("moduleName").invoke(null), "dyn.child", "reflective named module");
+        Checks.assertTrue(Class.forName(found.get(), "java.lang.Object") == null, "lookup is limited to its module");
+
+        ModuleLayer.Controller controller = ModuleLayer.defineModulesWithManyLoaders(cf, List.of(boot), Test.class.getClassLoader());
+        Module sibling = controller.layer().findModule("dyn.child").orElseThrow();
+        Class<?> second = Class.forName(sibling, "dyn.pkg.Probe");
+        Checks.assertTrue(second != null && second != first && second.getModule() == sibling, "independent class identity");
+        Checks.assertTrue(!first.isAssignableFrom(second), "independent layer types");
+        Checks.assertTrue(sibling.getResourceAsStream(resource) == null, "resource is encapsulated");
+        controller.addOpens(sibling, "dyn.pkg", Test.class.getModule());
+        try (InputStream in = sibling.getResourceAsStream(resource)) {
+            Checks.assertTrue(in != null && Arrays.equals(in.readAllBytes(), contents.get(resource)), "open resource contents");
+        }
+        Checks.assertTrue(found.get().getResourceAsStream(resource) == null, "opening a sibling does not affect the first layer");
 
         System.out.println("API.MODULES.JPMS_DYNAMIC_LAYER passed");
     }

@@ -785,12 +785,6 @@ impl JvmtiManager {
         Ok(())
     }
 
-    /// Clears all registered bytecode breakpoints.
-    pub(crate) fn clear_all_breakpoints(&self) {
-        self.breakpoints.clear();
-        self.has_breakpoints.store(false, Ordering::Release);
-    }
-
     /// Checks whether a breakpoint exists at `(class, method, bci)`.
     #[inline]
     pub(crate) fn has_breakpoint_at(&self, class: &Class, method: &Method, bci: usize) -> bool {
@@ -1165,4 +1159,74 @@ impl JvmtiNotifier for ManagerHookAdapter {
     }
 
     fn on_virtual_thread_hide_frames(&self, _carrier_thread_id: u64, _hide: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_watches_last_until_the_final_matching_request_is_cleared() {
+        let manager = JvmtiManager::new();
+        let field = FieldWatchKey::new("example/Counter", "value");
+        manager.set_field_access_watch(field.clone()).unwrap();
+        manager.add_field_access_watch_ref(field.clone());
+        manager.add_field_modification_watch_ref(field.clone());
+        manager.add_field_modification_watch_ref(field.clone());
+        assert_eq!(
+            manager.set_field_access_watch(field.clone()),
+            Err(JvmtiError::Duplicate)
+        );
+        assert_eq!(
+            manager.set_field_modification_watch(field.clone()),
+            Err(JvmtiError::Duplicate)
+        );
+        manager.clear_field_access_watch(&field).unwrap();
+        manager.clear_field_modification_watch(&field).unwrap();
+        assert!(manager.is_field_access_watched("example/Counter", "value"));
+        assert!(manager.is_field_modification_watched("example/Counter", "value"));
+        assert!(!manager.is_field_access_watched("example/Other", "value"));
+        manager.clear_field_access_watch(&field).unwrap();
+        assert!(!manager.is_field_access_watched("example/Counter", "value"));
+        assert!(manager.has_field_watches());
+        assert_eq!(
+            manager.clear_field_access_watch(&field),
+            Err(JvmtiError::NotFound)
+        );
+        manager.clear_field_modification_watch(&field).unwrap();
+        assert!(!manager.has_field_watches());
+        assert_eq!(
+            manager.clear_field_modification_watch(&field),
+            Err(JvmtiError::NotFound)
+        );
+    }
+
+    #[test]
+    fn nested_suspensions_preserve_frames_until_the_last_resume() {
+        let manager = JvmtiManager::new();
+        let original = manager.thread_state(1);
+        let initial_generation = original.frame_generation();
+        manager.suspend_all_threads(&[1]);
+        manager.suspend_all_threads(&[1]);
+        let late = manager.thread_state(2);
+        assert_eq!(late.suspend_count(), 2);
+        original.set_suspend_disabled(true);
+        original.set_suspend_disabled(true);
+        original.set_suspend_disabled(false);
+        assert!(!original.should_suspend());
+        assert!(late.should_suspend());
+        original.enter_invoke();
+        original.set_suspend_disabled(false);
+        assert!(!original.should_suspend());
+        original.exit_invoke();
+        assert!(original.should_suspend());
+        manager.resume_all_threads(&[1, 2]);
+        assert_eq!(original.frame_generation(), initial_generation);
+        assert_eq!(late.suspend_count(), 1);
+        assert!(original.should_suspend());
+        manager.resume_all_threads(&[1, 2]);
+        assert!(!late.should_suspend());
+        assert!(!original.should_suspend());
+        assert_eq!(original.frame_generation(), initial_generation + 1);
+    }
 }

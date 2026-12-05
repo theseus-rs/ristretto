@@ -54,7 +54,7 @@ id = "API.LANG.SYSTEM_RUNTIME_ENV"
 spec = ["lang"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "System timing, identityHashCode, property mutation, env access, and Runtime memory/processor queries satisfy invariants."
+expect = "The os.arch property matches OpenJDK on the host. Timing, identityHashCode, property mutation, environment access, and Runtime memory and processor queries satisfy their invariants."
 
 [[case]]
 id = "API.LANG.STRING_MODERN_API"
@@ -69,3 +69,10 @@ spec = ["lang"]
 java = "$jdk21_plus"
 evidence = ["Test.java#main"]
 expect = "JDK 21+ Math.clamp, divideExact, floorDivExact, ceilDiv, ceilMod, and unsignedMultiplyHigh match OpenJDK."
+
+[[case]]
+id = "API.LANG.HELPFUL_NULL_POINTER_MESSAGES"
+spec = ["lang"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Helpful NullPointerException messages identify the failed field, array, method, throw or monitor operation and include nested field names, array subscripts, and overloaded method signatures, including when argument evaluation assigns a field or array element. User-constructed exceptions retain their explicit message."

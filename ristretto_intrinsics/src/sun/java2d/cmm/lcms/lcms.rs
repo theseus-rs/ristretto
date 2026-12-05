@@ -992,6 +992,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gray_scanlines_preserve_padding_across_short_double_and_int_layouts() -> Result<()> {
+        const GRAY: i32 = (3 << 16) | (1 << 3);
+        const DOUBLE: i32 = GRAY | (1 << 22);
+        const PAD: i16 = 1234;
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let profile = IccProfile::from_bytes(&minimal_gray_icc()).expect("gray profile");
+        let id = state(thread.as_ref())?.insert_profile(profile);
+        let profiles = Value::new_object(gc, Reference::from(vec![id, id]));
+        let samples = [PAD, 0, 16384, PAD, -1, i16::MIN, PAD];
+        let short = Value::new_object(gc, Reference::from(samples.to_vec()));
+        let doubles = Value::new_object(gc, Reference::from(vec![-2.0f64; 7]));
+        let ints = Value::new_object(gc, Reference::from(vec![-777i32; 7]));
+        let recovered = Value::new_object(gc, Reference::from(vec![PAD; 7]));
+        for (src, src_type, src_format, src_bytes, dst, dst_type, dst_format, dst_bytes) in [
+            (
+                &short,
+                DT_SHORT,
+                GRAY | 2,
+                2,
+                &doubles,
+                DT_DOUBLE,
+                DOUBLE,
+                8,
+            ),
+            (&doubles, DT_DOUBLE, DOUBLE, 8, &ints, DT_INT, GRAY | 4, 4),
+            (
+                &ints,
+                DT_INT,
+                GRAY | 4,
+                4,
+                &recovered,
+                DT_SHORT,
+                GRAY | 2,
+                2,
+            ),
+        ] {
+            let transform = create_transform_impl(&thread, &profiles, 0, src_format, dst_format)
+                .await?
+                .expect("transform")
+                .as_i64()?;
+            color_convert_impl(
+                &thread,
+                transform,
+                2,
+                2,
+                src_bytes,
+                3 * src_bytes,
+                dst_bytes,
+                3 * dst_bytes,
+                src,
+                dst,
+                src_type,
+                dst_type,
+            )
+            .await?;
+        }
+        let floating = doubles.as_double_vec_ref()?;
+        let unsigned = ints.as_int_vec_ref()?;
+        for ((sample, floating), &unsigned) in
+            samples.iter().zip(floating.iter()).zip(unsigned.iter())
+        {
+            if *sample == PAD {
+                assert!((floating + 2.0).abs() < f64::EPSILON);
+                assert_eq!(unsigned, -777);
+            } else {
+                let normalized = f64::from(sample.cast_unsigned()) / f64::from(u16::MAX);
+                assert!((floating - normalized).abs() < 1e-7);
+                assert!(
+                    (f64::from(unsigned.cast_unsigned()) / f64::from(u32::MAX) - normalized).abs()
+                        < 1e-7
+                );
+            }
+        }
+        assert_eq!(&*recovered.as_short_vec_ref()?, &samples);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_java_colorspace_and_icc_profile_java25() -> Result<()> {
         let (vm, _thread) = crate::test::thread().await?;
         // Test real JDK 25 ColorSpace.getInstance(CS_sRGB) -> toCIEXYZ([1, 1, 1]) == D50

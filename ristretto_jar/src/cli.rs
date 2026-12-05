@@ -9,11 +9,9 @@ use crate::archive::{
 use crate::error::{Error, Result};
 use crate::index::generate_index;
 use crate::manifest::Manifest;
-use crate::module::{
-    ModuleResolutionFlags, WarnIfResolved, describe_module, describe_module_bytes,
-};
+use crate::module::{ModuleArchive, ModuleResolutionFlags, WarnIfResolved, path_to_file_url};
 use crate::timestamp::JarTimestamp;
-use crate::validate::{ValidationSeverity, validate_jar_bytes};
+use crate::validate::validate_jar_bytes;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -293,15 +291,17 @@ pub fn run<RIn: Read, WOut: Write, WErr: Write>(
         Mode::Extract => run_extract(&parsed, stdin, stdout, stderr),
         Mode::Update => run_update(&parsed, stdin, stdout, stderr),
         Mode::GenerateIndex => run_generate_index(&parsed, stderr),
-        Mode::DescribeModule => run_describe_module(&parsed, stdin, stdout, stderr),
-        Mode::Validate => run_validate(&parsed, stdin, stdout, stderr),
+        Mode::DescribeModule => match write_module_description(&parsed, stdin, stdout, stderr) {
+            Ok(()) => EXIT_OK,
+            Err(error) => {
+                let _ = writeln!(stderr, "{error}");
+                EXIT_ERROR
+            }
+        },
+        Mode::Validate => run_validate(&parsed, stdin, stderr),
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles manifest, module-info, validation, file output, and stdout streaming"
-)]
 fn run_create<WOut: Write, WErr: Write>(
     parsed: &ParsedArgs,
     stdout: &mut WOut,
@@ -408,11 +408,6 @@ fn run_create<WOut: Write, WErr: Write>(
             return EXIT_ERROR;
         }
         let _ = stdout.flush();
-        if parsed.verbose {
-            for event in events {
-                let _ = writeln!(stderr, "{event}");
-            }
-        }
     }
 
     EXIT_OK
@@ -625,11 +620,6 @@ fn run_update<RIn: Read, WOut: Write, WErr: Write>(
             return EXIT_ERROR;
         }
         let _ = stdout.flush();
-        if parsed.verbose {
-            for event in events {
-                let _ = writeln!(stderr, "{event}");
-            }
-        }
     }
 
     EXIT_OK
@@ -660,42 +650,50 @@ fn run_generate_index<WErr: Write>(parsed: &ParsedArgs, stderr: &mut WErr) -> u8
     }
 }
 
-fn run_describe_module<RIn: Read, WOut: Write, WErr: Write>(
+fn write_module_description<RIn: Read, WOut: Write, WErr: Write>(
     parsed: &ParsedArgs,
     stdin: &mut RIn,
     stdout: &mut WOut,
     stderr: &mut WErr,
-) -> u8 {
-    let result = if let Some(file) = &parsed.file {
-        describe_module(file, parsed.release_for_describe)
-    } else {
-        let mut bytes = Vec::new();
-        if let Err(error) = stdin.read_to_end(&mut bytes) {
-            let _ = writeln!(stderr, "{error}");
-            return EXIT_ERROR;
-        }
-        describe_module_bytes(&bytes, None, None, parsed.release_for_describe)
-    };
-
-    match result {
-        Ok(desc) => {
-            if let Err(error) = stdout.write_all(desc.format_openjdk().as_bytes()) {
-                let _ = writeln!(stderr, "{error}");
-                return EXIT_ERROR;
+) -> Result<()> {
+    let file = parsed.file.as_deref();
+    let bytes = read_input_archive(file, stdin)?;
+    let mut archive = ModuleArchive::open(&bytes)?;
+    let releases: Vec<_> = archive
+        .releases()
+        .map(|release| release.to_string())
+        .collect();
+    if !releases.is_empty() {
+        writeln!(stdout, "releases: {}\n", releases.join(" "))?;
+    }
+    let release = parsed.release_for_describe;
+    if archive.descriptor_index(release).is_none() {
+        if !releases.is_empty() {
+            if let Some(release) = release {
+                writeln!(stdout, "No operative descriptor for release: {release}")?;
+                writeln!(stderr, "Module descriptor not found")?;
+            } else {
+                writeln!(stdout, "No root module descriptor, specify --release")?;
             }
-            EXIT_OK
+            return Ok(());
         }
-        Err(error) => {
-            let _ = writeln!(stderr, "{error}");
-            EXIT_ERROR
+        if file.is_none() {
+            writeln!(stderr, "Module descriptor not found")?;
+            return Ok(());
         }
     }
+    let file_url = file.map(path_to_file_url);
+    let filename = file
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let desc = archive.describe(file_url.as_deref(), filename, release)?;
+    stdout.write_all(desc.format_openjdk().as_bytes())?;
+    Ok(())
 }
 
-fn run_validate<RIn: Read, WOut: Write, WErr: Write>(
+fn run_validate<RIn: Read, WErr: Write>(
     parsed: &ParsedArgs,
     stdin: &mut RIn,
-    stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> u8 {
     let bytes = match read_input_archive(parsed.file.as_deref(), stdin) {
@@ -715,14 +713,7 @@ fn run_validate<RIn: Read, WOut: Write, WErr: Write>(
     };
 
     for issue in &report.issues {
-        match issue.severity {
-            ValidationSeverity::Warning => {
-                let _ = writeln!(stdout, "{}", issue.message);
-            }
-            ValidationSeverity::Error => {
-                let _ = writeln!(stderr, "{}", issue.message);
-            }
-        }
+        let _ = writeln!(stderr, "{}", issue.message);
     }
 
     if report.is_valid() {

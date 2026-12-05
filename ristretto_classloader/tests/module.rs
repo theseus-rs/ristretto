@@ -233,3 +233,92 @@ fn test_access_check_result() {
     assert!(!AccessCheckResult::NotOpened.is_allowed());
     assert!(AccessCheckResult::NotOpened.is_denied());
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn openjdk_service_module_preserves_its_descriptor_on_the_upgrade_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ristretto_classloader::module::{ModuleFinder, ModulePathFinder, ModuleSource};
+    use ristretto_test_util::jdk::{find_openjdk_25_bin, tool_in_bin};
+    use std::{fs, process::Command};
+
+    let Some(bin) = find_openjdk_25_bin(&["javac", "jar"]) else {
+        return Ok(());
+    };
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    let classes = temp.path().join("classes");
+    let jar = temp.path().join("distribution.jar");
+    let mut javac = Command::new(tool_in_bin(&bin, "javac"));
+    javac.arg("-d").arg(&classes);
+    for (name, code) in [
+        (
+            "module-info.java",
+            "module fixture.service { exports fixture.api; provides java.lang.Runnable with fixture.impl.Worker; }",
+        ),
+        (
+            "fixture/api/Marker.java",
+            "package fixture.api; public interface Marker {}",
+        ),
+        (
+            "fixture/impl/Worker.java",
+            "package fixture.impl; public class Worker implements Runnable { public void run() {} public static void main(String[] args) {} }",
+        ),
+    ] {
+        let file = src.join(name);
+        fs::create_dir_all(file.parent().ok_or("missing source directory")?)?;
+        fs::write(&file, code)?;
+        javac.arg(file);
+    }
+    let compiled = javac.output()?;
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let packed = Command::new(tool_in_bin(&bin, "jar"))
+        .args(["--create", "--file"])
+        .arg(&jar)
+        .args(["--main-class", "fixture.impl.Worker", "-C"])
+        .arg(&classes)
+        .arg(".")
+        .output()?;
+    assert!(
+        packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+
+    let exploded = ModulePathFinder::new(std::slice::from_ref(&classes)).await?;
+    let upgraded = ModulePathFinder::from_upgrade_path(std::slice::from_ref(&jar)).await?;
+    let original = exploded
+        .find("fixture.service")
+        .ok_or("missing exploded module")?;
+    let replacement = upgraded
+        .find("fixture.service")
+        .ok_or("missing upgraded module")?;
+    assert_eq!(original.source(), &ModuleSource::ModulePath);
+    assert_eq!(replacement.source(), &ModuleSource::Upgrade);
+    assert_eq!(replacement.location(), Some(&jar));
+    let descriptor = replacement.descriptor();
+    assert_eq!(
+        descriptor.packages,
+        ["fixture/api".to_owned(), "fixture/impl".to_owned()].into()
+    );
+    assert_eq!(descriptor.packages, original.descriptor().packages);
+    assert_eq!(descriptor.exports, original.descriptor().exports);
+    assert_eq!(
+        descriptor.provides,
+        [Provides {
+            service: "java/lang/Runnable".to_owned(),
+            implementations: vec!["fixture/impl/Worker".to_owned()],
+        }]
+    );
+    assert_eq!(descriptor.provides, original.descriptor().provides);
+    assert_eq!(
+        descriptor.main_class.as_deref(),
+        Some("fixture/impl/Worker")
+    );
+    assert!(original.descriptor().main_class.is_none());
+    Ok(())
+}

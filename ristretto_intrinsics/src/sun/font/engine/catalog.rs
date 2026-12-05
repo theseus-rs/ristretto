@@ -539,3 +539,76 @@ fn parse_fontconfig_aa_xml(xml: &str, antialias: &mut Option<bool>, rgba: &mut O
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FontFace, TEST_FONT};
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn discovers_the_same_face_on_disk_and_in_memory() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/RistrettoTestFont.ttf");
+        let memory = inspect_font_bytes(&path, TEST_FONT);
+        assert_eq!(memory.len(), 1);
+        let metadata = memory.first().expect("single SFNT face");
+        assert_eq!(metadata.family_name, "RistrettoTestFont");
+        assert_eq!(metadata.face_index, 0);
+        assert!(inspect_font_bytes(&path, b"ttcf").is_empty());
+        assert!(FontFace::from_bytes(Arc::from(TEST_FONT), 1).is_none());
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let disk = inspect_font_file(&path);
+            let disk = disk.first().expect("on-disk face");
+            assert_eq!(disk.ps_name, metadata.ps_name);
+            assert_eq!(disk.full_name, metadata.full_name);
+            assert_eq!(disk.weight_class, metadata.weight_class);
+        }
+    }
+
+    #[test]
+    fn xlfd_families_preserve_style_and_fallback() {
+        for (name, family, style) in [
+            (
+                "-misc-Fixed-bold-o-normal--13-120-75-75-c-70-iso10646-1",
+                "Fixed",
+                3,
+            ),
+            ("-adobe-Times-medium-i-normal", "Times", 2),
+            ("-vendor-*-demi-r-normal", "SansSerif", 1),
+            (" Dialog ", "Dialog", 0),
+        ] {
+            assert_eq!(parse_xlfd(name), (family.to_string(), style));
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn fontconfig_edits_override_previous_antialias_and_subpixel_order() {
+        let (mut aa, mut rgba) = (None, None);
+        for (value, expected) in [
+            ("rgb", AA_LCD_HRGB),
+            ("bgr", AA_LCD_HBGR),
+            ("vrgb", AA_LCD_VRGB),
+            ("vbgr", AA_LCD_VBGR),
+            ("none", AA_ON),
+        ] {
+            let xml = format!("<edit name='rgba'><const>{value}</const></edit>");
+            parse_fontconfig_aa_xml(&xml, &mut aa, &mut rgba);
+            assert_eq!(rgba, Some(expected));
+        }
+        parse_fontconfig_aa_xml(
+            "<edit name='antialias'><bool>true</bool></edit>",
+            &mut aa,
+            &mut rgba,
+        );
+        assert_eq!(aa, Some(true));
+        parse_fontconfig_aa_xml(
+            "<edit name='antialias'><bool>false</bool></edit><edit",
+            &mut aa,
+            &mut rgba,
+        );
+        assert_eq!((aa, rgba), (Some(false), Some(AA_ON)));
+    }
+}

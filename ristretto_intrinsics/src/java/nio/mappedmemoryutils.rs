@@ -174,13 +174,16 @@ pub fn register_natives<T: Thread + 'static>(
 /// discarding anonymous heap contents (`POSIX_MADV_DONTNEED`, never Linux `MADV_DONTNEED`).
 #[intrinsic_method("java/nio/MappedMemoryUtils.unload0(JJ)V", GreaterThanOrEqual(JAVA_17))]
 pub fn unload_0<T: Thread + 'static>(
-    #[cfg_attr(not(unix), expect(unused_variables))] thread: Arc<T>,
+    #[cfg_attr(not(all(unix, not(target_os = "android"))), expect(unused_variables))] thread: Arc<
+        T,
+    >,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let length = parameters.pop_long()?;
     let address = parameters.pop_long()?;
 
-    #[cfg(unix)]
+    // Bionic lacks posix_madvise. MADV_DONTNEED would discard anonymous backing data.
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let vm = thread.vm()?;
         if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
@@ -195,7 +198,7 @@ pub fn unload_0<T: Thread + 'static>(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_os = "android"))))]
     let _ = (address, length);
 
     Ok(None)

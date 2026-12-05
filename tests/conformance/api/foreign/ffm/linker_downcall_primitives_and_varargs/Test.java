@@ -140,12 +140,14 @@ public class Test {
 
         // 5. Multi-arena independent SymbolLookup.libraryLookup lifecycles
         String bootLibPath = System.getProperty("sun.boot.library.path");
-        Path syslookupPath = Path.of(bootLibPath, System.mapLibraryName("syslookup"));
+        Path libraryPath = System.getProperty("os.name").startsWith("Windows")
+            ? Path.of(System.getenv("SystemRoot"), "System32", "ucrtbase.dll")
+            : Path.of(bootLibPath, System.mapLibraryName("syslookup"));
         Arena arena1 = Arena.ofConfined();
         Arena arena2 = Arena.ofConfined();
         try {
-            SymbolLookup lib1 = SymbolLookup.libraryLookup(syslookupPath, arena1);
-            SymbolLookup lib2 = SymbolLookup.libraryLookup(syslookupPath, arena2);
+            SymbolLookup lib1 = SymbolLookup.libraryLookup(libraryPath, arena1);
+            SymbolLookup lib2 = SymbolLookup.libraryLookup(libraryPath, arena2);
             MemorySegment sym1 = lib1.find("strlen").orElseThrow();
             MemorySegment sym2 = lib2.find("strlen").orElseThrow();
             System.out.println("liblookup_found=" + (sym1.address() != 0 && sym2.address() != 0));

@@ -474,6 +474,110 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn scaled_glyph_vector_preserves_advances_and_contour_points() -> Result<()> {
+        use crate::sun::font::engine::{AA_ON, TEST_FONT};
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("fixture face");
+        let a = i32::from(face.map_char(u32::from('A')));
+        let space = i32::from(face.map_char(u32::from(' ')));
+        let handle = Value::Long(engine.insert_face(Arc::new(face)));
+        let matrix = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![20.0, 0.0, 0.0, 20.0]),
+        );
+        let context = create_scaler_context_native(
+            thread.clone(),
+            Parameters::new(vec![
+                handle.clone(),
+                matrix,
+                AA_ON.into(),
+                2.into(),
+                Value::Float(1.0),
+                Value::Float(0.0),
+            ]),
+        )?
+        .expect("scaler context");
+        assert_ne!(context, Value::Long(0));
+        let point = vm
+            .object("java/awt/geom/Point2D$Float", "", &[] as &[Value])
+            .await?;
+        for (glyph, advance) in [(a, 12.0), (space, 8.0)] {
+            get_glyph_metrics_native(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    context.clone(),
+                    handle.clone(),
+                    Value::Int(glyph),
+                    point.clone(),
+                ]),
+            )?;
+            let metrics = point.as_object_ref()?;
+            assert_eq!(metrics.value("x")?, Value::Float(advance));
+            assert_eq!(metrics.value("y")?, Value::Float(0.0));
+        }
+        let contour = get_glyph_point_native(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                context.clone(),
+                handle.clone(),
+                Value::Int(a),
+                1.into(),
+            ]),
+        )
+        .await?
+        .expect("second contour point");
+        let contour = contour.as_object_ref()?;
+        assert_eq!(contour.value("x")?, Value::Float(1.0));
+        assert_eq!(contour.value("y")?, Value::Float(-14.0));
+        drop(contour);
+
+        // The two 10 x 14 outlines are separated by the advances of the A and the space.
+        let glyphs = Value::new_object(vm.garbage_collector(), Reference::from(vec![a, space, a]));
+        let path = get_glyph_vector_outline_native(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                context,
+                handle,
+                glyphs,
+                3.into(),
+                Value::Float(3.0),
+                Value::Float(5.0),
+            ]),
+        )
+        .await?
+        .expect("positioned outline");
+        let bounds = vm
+            .try_invoke(
+                "java/awt/geom/Path2D$Float",
+                "getBounds2D()Ljava/awt/geom/Rectangle2D;",
+                &[path],
+            )
+            .await?;
+        for (getter, expected) in [
+            ("getX()D", 4.0),
+            ("getY()D", -9.0),
+            ("getWidth()D", 30.0),
+            ("getHeight()D", 14.0),
+        ] {
+            let value = vm
+                .try_invoke(
+                    "java/awt/geom/Rectangle2D",
+                    getter,
+                    std::slice::from_ref(&bounds),
+                )
+                .await?;
+            assert_eq!(value, Value::Double(expected), "{getter}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_create_scaler_context_native_invalid() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = create_scaler_context_native(

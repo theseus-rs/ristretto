@@ -14,12 +14,16 @@ const EDGE_NO_OP: i32 = 1;
 struct RawRasterInfo {
     width: usize,
     height: usize,
-    num_bands: usize,
     pixel_stride: usize,
     scanline_stride: usize,
-    data_offsets: Vec<usize>,
+    bands: Vec<RasterBand>,
     data: Value,
     kind: RasterDataKind,
+}
+
+struct RasterBand {
+    offset: usize,
+    mask: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,12 +76,34 @@ fn inspect_raw_raster(raster: &Value) -> Result<Option<RawRasterInfo>> {
         })
         .unwrap_or_default();
 
-    if width == 0
-        || height == 0
-        || num_bands == 0
-        || data.is_null()
-        || data_offsets.len() < num_bands
-    {
+    if width == 0 || height == 0 || num_bands == 0 || data.is_null() {
+        return Ok(None);
+    }
+    // A SinglePixelPackedSampleModel stores all bands at one data offset.
+    let packed_masks = obj
+        .value("sampleModel")?
+        .as_object_ref()?
+        .value("bitMasks")
+        .ok();
+    let bands = if let Some(masks) = packed_masks {
+        let masks = masks.as_int_vec_ref()?;
+        let Some(&offset) = data_offsets.first() else {
+            return Ok(None);
+        };
+        masks
+            .iter()
+            .map(|mask| RasterBand {
+                offset,
+                mask: Some(mask.cast_unsigned()),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        data_offsets
+            .into_iter()
+            .map(|offset| RasterBand { offset, mask: None })
+            .collect()
+    };
+    if bands.len() != num_bands {
         return Ok(None);
     }
     let kind = if data.as_byte_vec_ref().is_ok() {
@@ -92,129 +118,110 @@ fn inspect_raw_raster(raster: &Value) -> Result<Option<RawRasterInfo>> {
     Ok(Some(RawRasterInfo {
         width,
         height,
-        num_bands,
         pixel_stride,
         scanline_stride,
-        data_offsets,
+        bands,
         data,
         kind,
     }))
 }
 
-fn snapshot_raster_bands(info: &RawRasterInfo) -> Result<Vec<f64>> {
-    let mut out = vec![0.0f64; info.width * info.height * info.num_bands];
-    match info.kind {
-        RasterDataKind::Byte => {
-            let data = info.data.as_byte_vec_ref()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = data.get(base + off).copied().unwrap_or(0).cast_unsigned();
-                        if let Some(slot) = out.get_mut((y * info.width + x) * info.num_bands + b) {
-                            *slot = f64::from(v);
-                        }
-                    }
-                }
-            }
-        }
-        RasterDataKind::Short => {
-            let data = info.data.as_short_vec_ref()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = data.get(base + off).copied().unwrap_or(0).cast_unsigned();
-                        if let Some(slot) = out.get_mut((y * info.width + x) * info.num_bands + b) {
-                            *slot = f64::from(v);
-                        }
-                    }
-                }
-            }
-        }
-        RasterDataKind::Int => {
-            let data = info.data.as_int_vec_ref()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = data.get(base + off).copied().unwrap_or(0);
-                        if let Some(slot) = out.get_mut((y * info.width + x) * info.num_bands + b) {
-                            *slot = f64::from(v);
-                        }
-                    }
+impl RawRasterInfo {
+    fn visit_samples(&self, mut visit: impl FnMut(usize, Option<u32>)) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let base = y * self.scanline_stride + x * self.pixel_stride;
+                for band in &self.bands {
+                    visit(base + band.offset, band.mask);
                 }
             }
         }
     }
-    Ok(out)
+
+    fn read_samples<T: Copy>(&self, data: &[T], to_int: impl Fn(T) -> i32) -> Vec<f64> {
+        let mut samples = Vec::with_capacity(self.width * self.height * self.bands.len());
+        self.visit_samples(|offset, mask| {
+            let value = data.get(offset).copied().map_or(0, &to_int);
+            samples.push(match mask {
+                Some(mask) => {
+                    f64::from((value.cast_unsigned() & mask).wrapping_shr(mask.trailing_zeros()))
+                }
+                None => f64::from(value),
+            });
+        });
+        samples
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "sample values are clamped to their storage width"
+    )]
+    fn write_samples<T: Copy>(
+        &self,
+        data: &mut [T],
+        values: &[f64],
+        to_int: impl Fn(T) -> i32,
+        from_int: impl Fn(i32) -> T,
+    ) {
+        let (min, max) = match self.kind {
+            RasterDataKind::Byte => (0, i32::from(u8::MAX)),
+            RasterDataKind::Short => (0, i32::from(u16::MAX)),
+            RasterDataKind::Int => (i32::MIN, i32::MAX),
+        };
+        let mut samples = values.iter();
+        self.visit_samples(|offset, mask| {
+            let sample = samples.next().copied().unwrap_or_default().round();
+            let Some(slot) = data.get_mut(offset) else {
+                return;
+            };
+            let updated = match mask {
+                Some(mask) => {
+                    let shift = mask.trailing_zeros();
+                    let max_sample = mask.wrapping_shr(shift);
+                    let bits = sample.clamp(0.0, f64::from(max_sample)) as u32;
+                    ((to_int(*slot).cast_unsigned() & !mask) | bits.wrapping_shl(shift))
+                        .cast_signed()
+                }
+                None => sample.clamp(f64::from(min), f64::from(max)) as i32,
+            };
+            *slot = from_int(updated);
+        });
+    }
 }
 
+fn snapshot_raster_bands(info: &RawRasterInfo) -> Result<Vec<f64>> {
+    Ok(match info.kind {
+        RasterDataKind::Byte => info.read_samples(&info.data.as_byte_vec_ref()?, |v| {
+            i32::from(v.cast_unsigned())
+        }),
+        RasterDataKind::Short => info.read_samples(&info.data.as_short_vec_ref()?, |v| {
+            i32::from(v.cast_unsigned())
+        }),
+        RasterDataKind::Int => info.read_samples(&info.data.as_int_vec_ref()?, |v| v),
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "write_samples restricts each word to its storage width"
+)]
 fn write_raster_bands(info: &RawRasterInfo, values: &[f64]) -> Result<()> {
     match info.kind {
-        RasterDataKind::Byte => {
-            let mut data = info.data.as_byte_vec_mut()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = values
-                            .get((y * info.width + x) * info.num_bands + b)
-                            .copied()
-                            .unwrap_or(0.0);
-                        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let clamped = (v + 0.5).clamp(0.0, 255.0) as u8;
-                        if let Some(slot) = data.get_mut(base + off) {
-                            *slot = clamped.cast_signed();
-                        }
-                    }
-                }
-            }
-        }
-        RasterDataKind::Short => {
-            let mut data = info.data.as_short_vec_mut()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = values
-                            .get((y * info.width + x) * info.num_bands + b)
-                            .copied()
-                            .unwrap_or(0.0);
-                        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let clamped = (v + 0.5).clamp(0.0, 65535.0) as u16;
-                        if let Some(slot) = data.get_mut(base + off) {
-                            *slot = clamped.cast_signed();
-                        }
-                    }
-                }
-            }
-        }
+        RasterDataKind::Byte => info.write_samples(
+            &mut info.data.as_byte_vec_mut()?,
+            values,
+            |v| i32::from(v.cast_unsigned()),
+            |v| v as i8,
+        ),
+        RasterDataKind::Short => info.write_samples(
+            &mut info.data.as_short_vec_mut()?,
+            values,
+            |v| i32::from(v.cast_unsigned()),
+            |v| v as i16,
+        ),
         RasterDataKind::Int => {
-            let mut data = info.data.as_int_vec_mut()?;
-            for y in 0..info.height {
-                for x in 0..info.width {
-                    let base = y * info.scanline_stride + x * info.pixel_stride;
-                    for b in 0..info.num_bands {
-                        let off = info.data_offsets.get(b).copied().unwrap_or(0);
-                        let v = values
-                            .get((y * info.width + x) * info.num_bands + b)
-                            .copied()
-                            .unwrap_or(0.0);
-                        #[expect(clippy::cast_possible_truncation)]
-                        let clamped =
-                            v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-                        if let Some(slot) = data.get_mut(base + off) {
-                            *slot = clamped;
-                        }
-                    }
-                }
-            }
+            info.write_samples(&mut info.data.as_int_vec_mut()?, values, |v| v, |v| v);
         }
     }
     Ok(())
@@ -350,14 +357,14 @@ pub fn convolve_raster<T: Thread + 'static>(
     let Some(dst_info) = inspect_raw_raster(&dst_val)? else {
         return Ok(Some(Value::Int(0)));
     };
-    if src_info.num_bands != dst_info.num_bands {
+    if src_info.bands.len() != dst_info.bands.len() {
         return Ok(Some(Value::Int(0)));
     }
 
     let src_vals = snapshot_raster_bands(&src_info)?;
     let w = src_info.width.min(dst_info.width);
     let h = src_info.height.min(dst_info.height);
-    let nb = src_info.num_bands;
+    let nb = src_info.bands.len();
     let x_right = kw.saturating_sub(1).saturating_sub(x_orig);
     let y_bottom = kh.saturating_sub(1).saturating_sub(y_orig);
 
@@ -524,18 +531,18 @@ pub fn lookup_byte_raster<T: Thread + 'static>(
     };
     if !matches!(src_info.kind, RasterDataKind::Byte)
         || !matches!(dst_info.kind, RasterDataKind::Byte)
-        || src_info.num_bands != dst_info.num_bands
+        || src_info.bands.len() != dst_info.bands.len()
     {
         return Ok(Some(Value::Int(0)));
     }
-    if luts.len() != 1 && luts.len() != src_info.num_bands {
+    if luts.len() != 1 && luts.len() != src_info.bands.len() {
         return Ok(Some(Value::Int(0)));
     }
 
     let src_vals = snapshot_raster_bands(&src_info)?;
     let w = src_info.width.min(dst_info.width);
     let h = src_info.height.min(dst_info.height);
-    let nb = src_info.num_bands;
+    let nb = src_info.bands.len();
     let mut dst_vals = vec![0.0f64; dst_info.width * dst_info.height * nb];
 
     for y in 0..h {
@@ -612,19 +619,16 @@ pub fn transform_bi<T: Thread + 'static>(
     let src_width = src_snap.width as f64;
     #[expect(clippy::cast_precision_loss)]
     let src_height = src_snap.height as f64;
-    let is_smooth = interp_type == INTERP_BILINEAR || interp_type == INTERP_BICUBIC;
 
     dst_desc.with_writer(|writer| {
         for y in 0..writer.height() {
-            let dy = f64::from(y);
+            let dy = f64::from(y) + 0.5;
             for x in 0..writer.width() {
-                let dx = f64::from(x);
+                let dx = f64::from(x) + 0.5;
                 let sx = f64::mul_add(inv[2], dy, inv[0] * dx) + inv[4];
                 let sy = f64::mul_add(inv[3], dy, inv[1] * dx) + inv[5];
                 if sx >= 0.0 && sx < src_width && sy >= 0.0 && sy < src_height {
-                    let sample_x = if is_smooth { sx + 0.5 } else { sx };
-                    let sample_y = if is_smooth { sy + 0.5 } else { sy };
-                    let px = src_snap.sample(sample_x, sample_y, interp_type);
+                    let px = src_snap.sample(sx, sy, interp_type);
                     writer.write_argb(x, y, px);
                 } else {
                     writer.write_argb(x, y, 0);
@@ -660,12 +664,12 @@ pub fn transform_raster<T: Thread + 'static>(
     let Some(dst_info) = inspect_raw_raster(&dst_val)? else {
         return Ok(Some(Value::Int(0)));
     };
-    if src_info.num_bands != dst_info.num_bands {
+    if src_info.bands.len() != dst_info.bands.len() {
         return Ok(Some(Value::Int(0)));
     }
 
     let src_vals = snapshot_raster_bands(&src_info)?;
-    let nb = src_info.num_bands;
+    let nb = src_info.bands.len();
     #[expect(clippy::cast_precision_loss)]
     let src_width = src_info.width as f64;
     #[expect(clippy::cast_precision_loss)]
@@ -683,10 +687,10 @@ pub fn transform_raster<T: Thread + 'static>(
 
     for y in 0..dst_info.height {
         #[expect(clippy::cast_precision_loss)]
-        let dy = y as f64;
+        let dy = y as f64 + 0.5;
         for x in 0..dst_info.width {
             #[expect(clippy::cast_precision_loss)]
-            let dx = x as f64;
+            let dx = x as f64 + 0.5;
             let sx = f64::mul_add(inv[2], dy, inv[0] * dx) + inv[4];
             let sy = f64::mul_add(inv[3], dy, inv[1] * dx) + inv[5];
             if sx < 0.0 || sx >= src_width || sy < 0.0 || sy >= src_height {
@@ -694,6 +698,8 @@ pub fn transform_raster<T: Thread + 'static>(
             }
             let dst_base = (y * dst_info.width + x) * nb;
             if interp_type == INTERP_BILINEAR || interp_type == INTERP_BICUBIC {
+                let sx = (sx - 0.5).max(0.0);
+                let sy = (sy - 0.5).max(0.0);
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let x0 = sx.floor() as usize;
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

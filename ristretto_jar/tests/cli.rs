@@ -297,7 +297,7 @@ fn cli_create_list_update_extract_compat_stream_argfile_and_index() -> TestResul
     fs::write(
         &argfile,
         format!(
-            "# create from argfile\n--create\n--file \"{}\"\n-C \"{}\" top.txt\n",
+            "# create from argfile\r\n\"--cre\\\r\n   ate\r\n--file \"{}\"\n-C \"{}\" top.txt\n",
             at_jar.display().to_string().replace('\\', "\\\\"),
             input_dir.display().to_string().replace('\\', "\\\\"),
         ),
@@ -662,15 +662,30 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
     // Build dependent module com.beta using OpenJDK javac & OpenJDK jar
     let beta_src = root.join("beta_src/com/beta");
     let beta_cls = root.join("beta_cls");
-    fs::create_dir_all(&beta_src)?;
+    fs::create_dir_all(beta_src.join("detail"))?;
     fs::create_dir_all(&beta_cls)?;
     fs::write(
         root.join("beta_src/module-info.java"),
-        "module com.beta {\n    requires com.alpha;\n    exports com.beta to com.alpha;\n}\n",
+        "module com.beta {
+            requires transitive com.alpha;
+            requires static java.logging;
+            exports com.beta to com.alpha;
+            opens com.beta to java.logging, com.alpha;
+            opens com.beta.detail;
+            uses java.lang.Runnable;
+            provides java.lang.Runnable with com.beta.Beta.Second, com.beta.Beta.First;
+        }",
     )?;
     fs::write(
         beta_src.join("Beta.java"),
-        "package com.beta;\npublic class Beta {}\n",
+        "package com.beta; public class Beta {
+            public static class First implements Runnable { public void run() {} }
+            public static class Second implements Runnable { public void run() {} }
+        }",
+    )?;
+    fs::write(
+        beta_src.join("detail/Marker.java"),
+        "package com.beta.detail; public class Marker {}",
     )?;
     assert!(
         run_tool(
@@ -685,6 +700,10 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
                     .to_str()
                     .ok_or("non-utf8")?,
                 beta_src.join("Beta.java").to_str().ok_or("non-utf8")?,
+                beta_src
+                    .join("detail/Marker.java")
+                    .to_str()
+                    .ok_or("non-utf8")?,
             ],
         )?
         .status
@@ -935,5 +954,434 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
         r_auto_desc
     );
 
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn multi_release_module_dependencies_match_openjdk_validation() -> TestResult {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let source = work.path().join("module-info.java");
+    let classes = work.path().join("classes");
+    let dependency = work.path().join("dependency");
+    let compile = |body: &str, dest: &Path| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fs::write(&source, body)?;
+        fs::create_dir_all(dest)?;
+        let output = run_tool(
+            &bin,
+            "javac",
+            &[
+                "--release",
+                "11",
+                "--module-path",
+                dependency.to_str().ok_or("module path")?,
+                "-d",
+                dest.to_str().ok_or("classes path")?,
+                source.to_str().ok_or("source path")?,
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(fs::read(dest.join("module-info.class"))?)
+    };
+    compile("module demo.dep {}", &dependency)?;
+    let plain = compile("module demo {}", &classes)?;
+    let open = compile("open module demo {}", &classes)?;
+    let uses = compile("module demo { uses java.lang.Runnable; }", &classes)?;
+    let platform = compile("module demo { requires java.sql; }", &classes)?;
+    let transitive = compile("module demo { requires transitive java.sql; }", &classes)?;
+    let other = compile("module demo { requires demo.dep; }", &classes)?;
+
+    for (base, overlay, valid) in [
+        (&plain, &open, true),
+        (&plain, &uses, true),
+        (&uses, &plain, true),
+        (&plain, &platform, true),
+        (&platform, &plain, true),
+        (&plain, &transitive, false),
+        (&plain, &other, false),
+        (&other, &plain, false),
+    ] {
+        // A modular multi-release JAR may place its first descriptor under META-INF/versions.
+        for first in [
+            "module-info.class",
+            "META-INF/versions/11/module-info.class",
+        ] {
+            let archive = work.path().join("demo.jar");
+            let mut zip = ZipWriter::new(fs::File::create(&archive)?);
+            let options = SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", options)?;
+            zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+            zip.start_file(first, options)?;
+            zip.write_all(base)?;
+            zip.start_file("META-INF/versions/21/module-info.class", options)?;
+            zip.write_all(overlay)?;
+            zip.finish()?;
+            let args = [
+                "--validate",
+                "--file",
+                archive.to_str().ok_or("archive path")?,
+            ];
+            let reference = run_tool(&bin, "jar", &args)?;
+            assert_eq!(
+                reference.status.success(),
+                valid,
+                "{}",
+                String::from_utf8_lossy(&reference.stderr)
+            );
+            let (code, _, err) = run_cli(&args);
+            assert_eq!(code == EXIT_OK, valid, "{first}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn new_versioned_classes_respect_module_package_visibility() -> TestResult {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let root = work.path();
+    let descriptor = root.join("module-info.java");
+    fs::write(&descriptor, "module example { exports api; opens spi; }")?;
+    let mut args = vec![descriptor];
+    for pkg in ["api", "spi", "impl"] {
+        fs::create_dir_all(root.join(pkg))?;
+        for (name, visibility) in [("Anchor", "public"), ("Extra", "public"), ("Helper", "")] {
+            let path = root.join(pkg).join(format!("{name}.java"));
+            fs::write(
+                &path,
+                format!("package {pkg}; {visibility} class {name} {{}}"),
+            )?;
+            args.push(path);
+        }
+    }
+    let compilation = Command::new(ristretto_test_util::jdk::tool_in_bin(&bin, "javac"))
+        .args(["--release", "11"])
+        .args(&args)
+        .output()?;
+    assert!(
+        compilation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let packaged = root.join("base.jar");
+    let mut jar = Command::new(ristretto_test_util::jdk::tool_in_bin(&bin, "jar"));
+    jar.args(["--create", "--file"]).arg(&packaged);
+    for name in [
+        "module-info.class",
+        "api/Anchor.class",
+        "spi/Anchor.class",
+        "impl/Anchor.class",
+    ] {
+        jar.arg("-C").arg(root).arg(name);
+    }
+    let output = jar.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut base = zip::ZipArchive::new(fs::File::open(packaged)?)?;
+    let mut descriptor_with_packages = Vec::new();
+    std::io::Read::read_to_end(
+        &mut base.by_name("module-info.class")?,
+        &mut descriptor_with_packages,
+    )?;
+    let bare_descriptor = fs::read(root.join("module-info.class"))?;
+    for (pkg, class, descriptor, valid) in [
+        ("api", "Extra", &descriptor_with_packages, false),
+        ("spi", "Extra", &descriptor_with_packages, false),
+        ("impl", "Extra", &descriptor_with_packages, true),
+        ("impl", "Anchor", &descriptor_with_packages, true),
+        ("impl", "Extra", &bare_descriptor, false),
+        ("api", "Helper", &bare_descriptor, true),
+    ] {
+        let path = root.join("versioned.jar");
+        let options = SimpleFileOptions::default();
+        let mut zip = ZipWriter::new(fs::File::create(&path)?);
+        zip.start_file("META-INF/MANIFEST.MF", options)?;
+        zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+        zip.start_file("module-info.class", options)?;
+        zip.write_all(descriptor)?;
+        for name in ["api/Anchor.class", "spi/Anchor.class", "impl/Anchor.class"] {
+            zip.start_file(name, options)?;
+            zip.write_all(&fs::read(root.join(name))?)?;
+        }
+        let entry = format!("{pkg}/{class}.class");
+        zip.start_file(format!("META-INF/versions/11/{entry}"), options)?;
+        zip.write_all(&fs::read(root.join(&entry))?)?;
+        drop(zip.finish()?);
+        assert_versioned_class_validation(&bin, &path, &entry, valid)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_versioned_class_validation(
+    bin: &Path,
+    path: &Path,
+    entry: &str,
+    valid: bool,
+) -> TestResult {
+    let reference = run_tool(
+        bin,
+        "jar",
+        &["--validate", "--file", path.to_str().ok_or("jar path")?],
+    )?;
+    assert_eq!(
+        reference.status.success(),
+        valid,
+        "{entry}: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let report = validate_jar(path)?;
+    assert_eq!(report.is_valid(), valid, "{entry}: {report:?}");
+    if valid {
+        let (status, out, err) =
+            run_cli(&["--validate", "--file", path.to_str().ok_or("jar path")?]);
+        assert_eq!(status, EXIT_OK);
+        assert_eq!(out.as_bytes(), reference.stdout);
+        assert_eq!(
+            err,
+            String::from_utf8_lossy(&reference.stderr).replace("\r\n", "\n")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn versioned_class_member_modifiers_and_exceptions_match_openjdk() -> TestResult {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let dir = create_tempdir()?;
+    let source = dir.path().join("Api.java");
+    let compile = |field: &str,
+                   method: &str,
+                   exceptions: &str,
+                   body: &str|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fs::write(
+            &source,
+            format!(
+                "public class Api {{ public {field} int count; public {method} int value() throws {exceptions} {{ {body} }} }}"
+            ),
+        )?;
+        let result = run_tool(
+            &bin,
+            "javac",
+            &["--release", "11", source.to_str().ok_or("source path")?],
+        )?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(fs::read(dir.path().join("Api.class"))?)
+    };
+    let exceptions = "java.io.IOException, java.sql.SQLException";
+    let base = compile("volatile", "synchronized", exceptions, "return 1;")?;
+    for (field, method, thrown, valid) in [
+        (
+            "volatile",
+            "synchronized",
+            "java.sql.SQLException, java.io.IOException",
+            true,
+        ),
+        ("volatile", "synchronized", "java.io.IOException", false),
+        ("volatile", "", exceptions, false),
+        ("", "synchronized", exceptions, false),
+    ] {
+        let versioned = compile(field, method, thrown, "return 2;")?;
+        let archive = dir.path().join("release.jar");
+        let mut writer = ZipWriter::new(fs::File::create(&archive)?);
+        let options = SimpleFileOptions::default();
+        writer.start_file("META-INF/MANIFEST.MF", options)?;
+        writer.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+        writer.start_file("Api.class", options)?;
+        writer.write_all(&base)?;
+        writer.start_file("META-INF/versions/11/Api.class", options)?;
+        writer.write_all(&versioned)?;
+        drop(writer.finish()?);
+        let reference = run_tool(
+            &bin,
+            "jar",
+            &[
+                "--validate",
+                "--file",
+                archive.to_str().ok_or("archive path")?,
+            ],
+        )?;
+        assert_eq!(
+            reference.status.success(),
+            valid,
+            "{field} {method} throws {thrown}: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let report = validate_jar(&archive)?;
+        assert_eq!(
+            report.is_valid(),
+            valid,
+            "{field} {method} throws {thrown}: {report:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn verbose_archive_streams_preserve_existing_entries_and_replace_requested_files() -> TestResult {
+    let dir = create_tempdir()?;
+    let root = dir.path().to_str().ok_or("non-UTF-8 test directory")?;
+    fs::write(dir.path().join("keep"), b"unchanged")?;
+    fs::write(dir.path().join("replace"), b"old")?;
+    let (code, bytes, err) = run_cli_bytes(&["cv", "-C", root, "keep", "-C", root, "replace"], &[]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.is_empty(), "{err}");
+
+    fs::write(dir.path().join("replace"), b"updated")?;
+    fs::write(dir.path().join("extra"), b"new")?;
+    let (code, updated, err) = run_cli_bytes(
+        &[
+            "--update",
+            "--verbose",
+            "--no-compress",
+            "-C",
+            root,
+            "replace",
+            "-C",
+            root,
+            "extra",
+        ],
+        &bytes,
+    );
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.is_empty(), "{err}");
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(updated))?;
+    for (name, contents, compression) in [
+        ("keep", "unchanged", zip::CompressionMethod::Deflated),
+        ("replace", "updated", zip::CompressionMethod::Stored),
+        ("extra", "new", zip::CompressionMethod::Stored),
+    ] {
+        let mut entry = archive.by_name(name)?;
+        assert_eq!(entry.compression(), compression, "{name}");
+        let mut actual = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut actual)?;
+        assert_eq!(actual, contents, "{name}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn describe_module_selects_versioned_descriptors_from_files_and_streams() -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let source = work.path().join("module-info.java");
+    fs::write(&source, "module demo {}")?;
+    let compile = |version: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let output = run_tool(
+            &bin,
+            "javac",
+            &[
+                "--release",
+                version,
+                "--module-version",
+                version,
+                "-d",
+                work.path().to_str().ok_or("classes path")?,
+                source.to_str().ok_or("source path")?,
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(fs::read(work.path().join("module-info.class"))?)
+    };
+    let base = compile("9")?;
+    let v17 = compile("17")?;
+    let v25 = compile("25")?;
+
+    let path = work.path().join("demo #archive.jar");
+    let path_arg = path.to_str().ok_or("archive path")?;
+    for (with_root, manifest_flag) in [(true, true), (false, true), (false, false)] {
+        let mut archive = ZipWriter::new(fs::File::create(&path)?);
+        let options = SimpleFileOptions::default();
+        archive.start_file("META-INF/MANIFEST.MF", options)?;
+        write!(
+            archive,
+            "Manifest-Version: 1.0\r\nMulti-Release: {manifest_flag}\r\n\r\n"
+        )?;
+        for (bytes, entry) in [
+            (&v25, "META-INF/versions/25/module-info.class"),
+            (&v17, "META-INF/versions/17/module-info.class"),
+        ] {
+            archive.start_file(entry, options)?;
+            archive.write_all(bytes)?;
+        }
+        if with_root {
+            archive.start_file("module-info.class", options)?;
+            archive.write_all(&base)?;
+        }
+        archive.finish()?;
+        for release in [None, Some("9"), Some("21"), Some("25")] {
+            for from_stdin in [false, true] {
+                let mut args = vec!["--describe-module"];
+                if !from_stdin {
+                    args.extend(["--file", path_arg]);
+                }
+                if let Some(v) = release {
+                    args.extend(["--release", v]);
+                }
+                let mut oracle = Command::new(ristretto_test_util::jdk::tool_in_bin(&bin, "jar"));
+                oracle.args(&args);
+                if from_stdin {
+                    oracle.stdin(Stdio::from(fs::File::open(&path)?));
+                }
+                let expected = oracle.output()?;
+                let (status, stdout, stderr) = run_cli_bytes(&args, &fs::read(&path)?);
+                assert_eq!(expected.status.code(), Some(i32::from(status)));
+                assert_eq!(
+                    String::from_utf8(stdout)?,
+                    String::from_utf8(expected.stdout)?.replace("\r\n", "\n"),
+                    "{args:?}"
+                );
+                assert_eq!(
+                    stderr,
+                    String::from_utf8(expected.stderr)?.replace("\r\n", "\n"),
+                    "{args:?}"
+                );
+            }
+        }
+    }
     Ok(())
 }

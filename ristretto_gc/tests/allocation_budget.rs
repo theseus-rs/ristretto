@@ -65,6 +65,35 @@ fn nested_container_backing_is_charged_before_admission_and_refunded_after_drop(
 }
 
 #[test]
+fn admission_accounts_for_locked_payloads_in_a_tuple() -> ristretto_gc::Result<()> {
+    let bytes = Vec::<u8>::with_capacity(127);
+    let strings = vec![String::with_capacity(211), String::with_capacity(317)];
+    let tag = String::with_capacity(53);
+    let expected = tag.capacity()
+        + bytes.capacity()
+        + strings.capacity() * size_of::<String>()
+        + strings.iter().map(String::capacity).sum::<usize>();
+    let value = (
+        Some(tag),
+        ristretto_gc::sync::Mutex::new(bytes),
+        std::sync::RwLock::new(strings),
+    );
+    assert_eq!(value.external_size(), expected);
+    let size = Gc::allocation_size(&value)?;
+    let heap = GarbageCollector::with_config(Configuration::builder().max_heap_bytes(size).build());
+    let root = Gc::try_new(&heap, value)?;
+    assert_eq!(heap.managed_bytes(), size);
+    assert!(matches!(
+        Gc::try_new_once(&heap, 1u8),
+        Err((Error::OutOfMemory, 1))
+    ));
+    drop(root);
+    heap.collect_full()?;
+    assert_eq!(heap.managed_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn nested_storage_size_overflow_is_rejected_before_reservation() {
     struct Large(usize);
     // SAFETY: this accounting fixture has no managed edges.

@@ -571,6 +571,59 @@ fn test_trace_performance() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn standard_locks_keep_tracing_and_releasing_edges_after_poisoning() -> Result<()> {
+    use ristretto_gc::{GcWeak, ReferenceKind, TraceProgress};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Mutex, RwLock as StdRwLock};
+
+    let gc = GarbageCollector::new();
+    gc.start();
+    let first = Gc::try_new(&gc, 1u32)?.into_rooted();
+    let second = Gc::try_new(&gc, 2u32)?.into_rooted();
+    let first_weak = GcWeak::new(&first, ReferenceKind::Weak, 0);
+    let second_weak = GcWeak::new(&second, ReferenceKind::Weak, 0);
+    let mut mutex = Mutex::new(vec![first.clone(), second.clone()]);
+    let mut rwlock = StdRwLock::new(vec![first, second]);
+
+    {
+        let _mutex_guard = mutex.lock()?;
+        let _write_guard = rwlock.write()?;
+        assert_eq!(mutex.trace_step(&gc, 0, 1), TraceProgress::Busy);
+        assert_eq!(rwlock.trace_step(&gc, 0, 1), TraceProgress::Busy);
+    }
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _mutex_guard = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _write_guard = rwlock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("simulate an interrupted writer");
+        }))
+        .is_err()
+    );
+    assert!(mutex.is_poisoned() && rwlock.is_poisoned());
+
+    for lock in [&mut mutex as &mut dyn Trace, &mut rwlock] {
+        lock.trace(&gc);
+        assert_eq!(lock.trace_step(&gc, 0, 1), TraceProgress::Continue(1));
+        assert_eq!(lock.trace_step(&gc, 1, 1), TraceProgress::Complete);
+        assert_eq!(lock.clear_step(0, 1), TraceProgress::Continue(0));
+    }
+    gc.collect_full()?;
+    assert!(first_weak.upgrade().is_some());
+    assert!(second_weak.upgrade().is_none());
+    assert_eq!(mutex.clear_step(0, 1), TraceProgress::Complete);
+    assert_eq!(rwlock.clear_step(0, 1), TraceProgress::Complete);
+    gc.collect_full()?;
+    assert!(first_weak.upgrade().is_none());
+    gc.stop()?;
+    Ok(())
+}
+
+#[test]
 fn reference_free_buffers_do_not_walk_primitive_elements_but_drop_values_in_batches() {
     use ristretto_gc::{GarbageCollector, TraceProgress};
     use std::sync::atomic::{AtomicUsize, Ordering};

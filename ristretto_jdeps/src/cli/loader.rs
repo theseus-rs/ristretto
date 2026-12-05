@@ -513,8 +513,7 @@ fn load_directory_archive(dir: &Path, is_root: bool) -> Result<ArchiveInput> {
         if cls.is_module_info {
             let mut desc = cls.module_descriptor;
             if let Some(d) = &mut desc {
-                let abs = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                d.location = Some(path_to_file_uri(&abs, true));
+                d.location = Some(path_to_file_uri(dir, true));
             }
             module_descriptor = desc;
         } else {
@@ -606,8 +605,7 @@ fn load_jmod_archive(path: &Path, is_root: bool) -> Result<ArchiveInput> {
             if cls.is_module_info {
                 let mut desc = cls.module_descriptor;
                 if let Some(d) = &mut desc {
-                    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                    d.location = Some(path_to_file_uri(&abs, false));
+                    d.location = Some(path_to_file_uri(path, false));
                 }
                 module_descriptor = desc;
             } else {
@@ -745,8 +743,7 @@ fn load_jar_archive(
         if cls.is_module_info {
             let mut desc = cls.module_descriptor;
             if let Some(d) = &mut desc {
-                let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                d.location = Some(path_to_file_uri(&abs, false));
+                d.location = Some(path_to_file_uri(path, false));
             }
             module_descriptor = desc;
         } else {
@@ -771,41 +768,18 @@ fn load_jar_archive(
 }
 
 fn read_jar_manifest(zip: &mut ZipArchive<File>) -> (bool, Option<String>) {
-    let Ok(mut manifest) = zip.by_name("META-INF/MANIFEST.MF") else {
-        return (false, None);
-    };
-    let mut text = String::new();
-    if manifest.read_to_string(&mut text).is_err() {
-        return (false, None);
-    }
-
-    // Unfold RFC 822 / JAR manifest continuation lines (lines starting with a single space).
-    let mut unfolded: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(cont) = line.strip_prefix(' ') {
-            if let Some(last) = unfolded.last_mut() {
-                last.push_str(cont);
-            }
-        } else {
-            unfolded.push(line.to_string());
-        }
-    }
-
-    let mut is_multi_release = false;
-    let mut automatic_module_name = None;
-    for line in unfolded {
-        if let Some((key, value)) = line.split_once(':') {
-            let k = key.trim();
-            let v = value.trim();
-            if k.eq_ignore_ascii_case("Multi-Release") && v.eq_ignore_ascii_case("true") {
-                is_multi_release = true;
-            } else if k.eq_ignore_ascii_case("Automatic-Module-Name") && !v.is_empty() {
-                automatic_module_name = Some(v.to_string());
-            }
-        }
-    }
-    (is_multi_release, automatic_module_name)
+    let mut bytes = Vec::new();
+    let manifest = zip
+        .by_name(ristretto_jar::MANIFEST_ENTRY_NAME)
+        .ok()
+        .and_then(|mut entry| entry.read_to_end(&mut bytes).ok())
+        .and_then(|_| ristretto_jar::Manifest::from_bytes(&bytes).ok());
+    manifest.map_or((false, None), |manifest| {
+        (
+            manifest.is_multi_release(),
+            manifest.automatic_module_name().map(str::to_owned),
+        )
+    })
 }
 
 fn parse_service_provider_file(content: &str) -> Vec<String> {
@@ -820,17 +794,30 @@ fn parse_service_provider_file(content: &str) -> Vec<String> {
 }
 
 fn path_to_file_uri(path: &Path, trailing_slash: bool) -> String {
-    let raw = path.display().to_string().replace('\\', "/");
-    let prefix = if raw.starts_with('/') {
-        "file://"
+    let absolute = std::path::absolute(path).ok();
+    let path = absolute.as_deref().unwrap_or(path);
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    if let Ok(uri) = if trailing_slash {
+        url::Url::from_directory_path(path)
     } else {
-        "file:///"
-    };
-    if trailing_slash && !raw.ends_with('/') {
-        format!("{prefix}{raw}/")
-    } else {
-        format!("{prefix}{raw}")
+        url::Url::from_file_path(path)
+    } {
+        return uri.into();
     }
+
+    let mut uri = String::from("file:///");
+    for segment in path.iter().filter(|segment| *segment != "/") {
+        if !uri.ends_with('/') {
+            uri.push('/');
+        }
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(segment.as_encoded_bytes()).collect();
+        uri.push_str(&encoded.replace('+', "%20"));
+    }
+    if trailing_slash && !uri.ends_with('/') {
+        uri.push('/');
+    }
+    uri
 }
 
 fn resolve_system_home(explicit: Option<&str>) -> Result<Option<PathBuf>> {

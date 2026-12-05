@@ -8,8 +8,6 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
-#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -989,18 +987,21 @@ fn cli_binary_executes_successfully() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25_home() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_home(&["javap"], &["lib/modules"])
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[test]
 fn differential_parity_with_openjdk_25_javap() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::find_openjdk_25_home(&["javap"], &["lib/modules"])
+    else {
         // OpenJDK 25 is not pre-installed in every CI container; skip gracefully.
         return;
     };
     let jdk_javap = ristretto_test_util::jdk::tool_path(&jdk25, "javap");
+    // The in-memory CLI returns UTF-8. A redirected Windows JDK can otherwise
+    // replace Unicode constants with question marks in its native encoding.
+    let reference_javap = || {
+        let mut command = Command::new(&jdk_javap);
+        command.arg("-J-Dstdout.encoding=UTF-8");
+        command
+    };
     let system_arg = format!("--system={}", jdk25.display());
 
     let classes = [
@@ -1019,7 +1020,7 @@ fn differential_parity_with_openjdk_25_javap() {
 
     for class_name in classes {
         for flags in flag_sets {
-            let jdk_output = Command::new(&jdk_javap)
+            let jdk_output = reference_javap()
                 .args(*flags)
                 .arg(class_name)
                 .output()
@@ -1028,9 +1029,7 @@ fn differential_parity_with_openjdk_25_javap() {
                 jdk_output.status.success(),
                 "OpenJDK javap failed on {class_name}"
             );
-            let expected = String::from_utf8(jdk_output.stdout)
-                .unwrap()
-                .replace("\r\n", "\n");
+            let expected = String::from_utf8(jdk_output.stdout).unwrap();
 
             let mut our_args: Vec<&str> = vec![&system_arg];
             our_args.extend_from_slice(flags);
@@ -1045,33 +1044,30 @@ fn differential_parity_with_openjdk_25_javap() {
     }
 
     // Also verify non-verbose module-info disassembly parity on java.base.
-    let jdk_mod = Command::new(&jdk_javap)
+    let jdk_mod = reference_javap()
         .args(["--module", "java.base", "module-info"])
         .output()
         .unwrap();
     assert!(jdk_mod.status.success());
-    let expected_mod = String::from_utf8(jdk_mod.stdout)
-        .unwrap()
-        .replace("\r\n", "\n");
+    let expected_mod = String::from_utf8(jdk_mod.stdout).unwrap();
     let (code, actual_mod, err) = run_cli(&[&system_arg, "--module", "java.base", "module-info"]);
     assert_eq!(EXIT_OK, code, "module-info failed: {err}");
     assert_eq!(expected_mod, actual_mod);
 
     // Verify local fixture classes match OpenJDK 25 javap byte-for-byte too.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["../classes/Minimum.class", "../classes/Simple.class"] {
-        let path = std::path::absolute(manifest_dir.join(rel)).unwrap();
+    let classes_dir = manifest_dir.parent().unwrap().join("classes");
+    for file in ["Minimum.class", "Simple.class"] {
+        let path = classes_dir.join(file);
         let path_str = path.to_str().unwrap();
-        let jdk_out = Command::new(&jdk_javap)
+        let jdk_out = reference_javap()
             .args(["-v", "-p", path_str])
             .output()
             .unwrap();
         assert!(jdk_out.status.success());
-        let expected = String::from_utf8(jdk_out.stdout)
-            .unwrap()
-            .replace("\r\n", "\n");
+        let expected = String::from_utf8(jdk_out.stdout).unwrap();
         let (code, actual, err) = run_cli(&["-v", "-p", path_str]);
-        assert_eq!(EXIT_OK, code, "fixture {rel} failed: {err}");
-        assert_eq!(expected, actual, "fixture {rel} mismatch");
+        assert_eq!(EXIT_OK, code, "fixture {file} failed: {err}");
+        assert_eq!(expected, actual, "fixture {file} mismatch");
     }
 }

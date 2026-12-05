@@ -155,6 +155,17 @@ async fn resolve_derivation_class<T: Thread + 'static>(
     }
 }
 
+fn class_byte_range(offset: i32, length: i32, size: i32) -> Result<std::ops::Range<usize>> {
+    let end = offset
+        .checked_add(length)
+        .filter(|&end| offset >= 0 && length >= 0 && end <= size)
+        .ok_or(IndexOutOfBoundsException {
+            index: offset,
+            size,
+        })?;
+    Ok(usize::try_from(offset)?..usize::try_from(end)?)
+}
+
 /// Create a `java.lang.Class` object from a byte array.
 /// This method is used by the `defineClass0`, `defineClass1`, and `defineClass2` native methods.
 /// The `defineClass0` method is used by Java 8 and earlier versions.
@@ -174,29 +185,8 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     protection_domain: Value,
     is_hidden: bool,
 ) -> Result<Value> {
-    let bytes_length = i32::try_from(bytes.len())?;
-    let end = offset
-        .checked_add(length)
-        .ok_or(IndexOutOfBoundsException {
-            index: offset,
-            size: bytes_length,
-        })?;
-    if offset < 0 || length < 0 || end > bytes_length {
-        return Err(IndexOutOfBoundsException {
-            index: offset,
-            size: bytes_length,
-        }
-        .into());
-    }
-    let offset = usize::try_from(offset)?;
-    let length = usize::try_from(length)?;
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| IndexOutOfBoundsException {
-            index: i32::try_from(offset).unwrap_or(i32::MAX),
-            size: bytes_length,
-        })?;
-    let bytes = bounds::range(bytes, offset..end, "ClassLoader.defineClass bytes")?;
+    let range = class_byte_range(offset, length, i32::try_from(bytes.len())?)?;
+    let bytes = bounds::range(bytes, range, "ClassLoader.defineClass bytes")?;
     let vm = thread.vm()?;
     let upgraded_loader = defining_class_loader.as_ref().and_then(Weak::upgrade);
     let mut retransform_base_bytes: Option<Vec<u8>> = None;
@@ -476,46 +466,10 @@ pub async fn define_class_1_0<T: Thread + 'static>(
 )]
 pub async fn define_class_2_0<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let source_file = parameters.pop_reference()?;
-    let protection_domain = parameters.pop()?;
-    let length = parameters.pop_int()?;
-    let offset = parameters.pop_int()?;
-    let byte_buffer = parameters.pop()?;
-    let (buffer, buffer_offset) = {
-        let byte_buffer = byte_buffer.as_object_ref()?;
-        let buffer = byte_buffer.value("hb")?;
-        let buffer_offset = byte_buffer.value("offset")?.as_usize()?;
-        (buffer, buffer_offset)
-    };
-    let buffer = {
-        let buffer = buffer.as_byte_vec_ref()?;
-        let buffer: &[u8] = transmute_ref!(&*buffer);
-        buffer.to_vec()
-    };
-
-    let bytes: Vec<u8> = buffer.iter().copied().skip(buffer_offset).collect();
-    let expected_class_name = parameters
-        .pop_reference()?
-        .map(|name| name.as_reference()?.as_string())
-        .transpose()?;
-    let class_loader = parameters.pop()?;
-    let defining_loader = defining_class_loader(&thread, &class_loader).await?;
-    let class = class_object_from_bytes(
-        &thread,
-        expected_class_name,
-        source_file,
-        &bytes,
-        offset,
-        length,
-        defining_loader,
-        protection_domain,
-        false,
-    )
-    .await?;
-    set_defining_class_loader(&class, &class_loader)?;
-    Ok(Some(class))
+    // Java 8 takes the loader as its receiver. Later JDKs pass it as the first argument.
+    define_class_2_1(thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -644,19 +598,29 @@ pub async fn define_class_2_1<T: Thread + 'static>(
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
     let byte_buffer = parameters.pop()?;
-    let (buffer, buffer_offset) = {
-        let byte_buffer = byte_buffer.as_object_ref()?;
-        let buffer = byte_buffer.value("hb")?;
-        let buffer_offset = byte_buffer.value("offset")?.as_usize()?;
-        (buffer, buffer_offset)
+    let bytes = {
+        let buffer = byte_buffer.as_object_ref()?;
+        let capacity = buffer.value("capacity")?.as_i32()?;
+        let range = class_byte_range(offset, length, capacity)?;
+        let array = buffer.value("hb")?;
+        if array.is_null() {
+            let base = buffer.value("address")?.as_i64()?;
+            let address = base.checked_add(i64::from(offset)).ok_or_else(|| {
+                ClassFormatError("Invalid direct class buffer address".to_string())
+            })?;
+            thread
+                .vm()?
+                .native_memory()
+                .try_read_bytes(address, range.len())
+                .ok_or_else(|| ClassFormatError("Unreadable direct class buffer".to_string()))?
+        } else {
+            let base = usize::try_from(buffer.value("offset")?.as_i32()?)?;
+            let array = array.as_byte_vec_ref()?;
+            let raw: &[u8] = transmute_ref!(&*array);
+            let view = bounds::range_from(raw, base.., "ClassLoader buffer offset")?;
+            bounds::range(view, range, "ClassLoader buffer bytes")?.to_vec()
+        }
     };
-    let buffer = {
-        let buffer = buffer.as_byte_vec_ref()?;
-        let buffer: &[u8] = transmute_ref!(&*buffer);
-        buffer.to_vec()
-    };
-
-    let bytes: Vec<u8> = buffer.iter().copied().skip(buffer_offset).collect();
     let name_value = parameters.pop()?;
     let expected_name = if name_value.is_null() {
         None
@@ -670,7 +634,7 @@ pub async fn define_class_2_1<T: Thread + 'static>(
         expected_name,
         source_file,
         &bytes,
-        offset,
+        0,
         length,
         defining_loader,
         protection_domain,
@@ -897,6 +861,58 @@ pub async fn retrieve_directives<T: Thread + 'static>(
 mod tests {
     use super::*;
     use ristretto_classloader::{ClassLoaderType, Reference};
+
+    #[tokio::test]
+    async fn define_class_from_heap_buffer_with_nonzero_array_offset() -> Result<()> {
+        let (vm, thread) = crate::test::java25_thread().await?;
+        let bytes = include_bytes!("../../../../classes/Minimum.class");
+        let mut payload = vec![0i8; 5];
+        payload.extend(bytes.iter().map(|byte| byte.cast_signed()));
+        payload.push(0);
+        let array = Value::new_object(vm.garbage_collector(), Reference::ByteArray(payload));
+        let length = i32::try_from(bytes.len())?;
+        let parent = thread
+            .try_invoke(
+                "java/nio/ByteBuffer",
+                "wrap([BII)Ljava/nio/ByteBuffer;",
+                &[array, Value::Int(2), Value::Int(length + 3)],
+            )
+            .await?;
+        let view = thread
+            .try_invoke(
+                "java/nio/HeapByteBuffer",
+                "slice()Ljava/nio/ByteBuffer;",
+                &[parent],
+            )
+            .await?;
+        assert_eq!(view.as_object_ref()?.value("offset")?.as_i32()?, 2);
+        let parameters = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            view,
+            Value::Int(3),
+            Value::Int(length),
+            Value::Object(None),
+            Value::Object(None),
+        ]);
+        let class = define_class_2_1(thread.clone(), parameters)
+            .await?
+            .expect("defined class");
+        assert_eq!(get_class_no_init(&*thread, &class).await?.name(), "Minimum");
+        Ok(())
+    }
+
+    #[test]
+    fn class_byte_ranges_check_position_and_length() -> Result<()> {
+        assert_eq!(3..8, class_byte_range(3, 5, 8)?);
+        assert_eq!(8..8, class_byte_range(8, 0, 8)?);
+        for (offset, length, size) in [(-1, 1, 8), (1, -1, 8), (3, 6, 8), (i32::MAX, 1, i32::MAX)] {
+            assert!(matches!(class_byte_range(offset, length, size),
+                Err(ristretto_types::Error::JavaError(IndexOutOfBoundsException { index, size: capacity }))
+                    if index == offset && capacity == size));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_native_definition_preserves_builtin_loader_identity() -> Result<()> {

@@ -876,7 +876,7 @@ pub async fn send_oob<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let byte = parameters.pop_int()?.to_ne_bytes()[0];
+    let byte = parameters.pop_int()?.to_le_bytes()[0];
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
@@ -1012,6 +1012,118 @@ pub async fn socket_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn raw_listener_returns_the_accepted_peer_address_and_port() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let listener_fd = vm.next_nio_fd();
+        let mut handle = SocketHandle::new(SocketType::Raw(listener.into()));
+        handle.non_blocking = true;
+        vm.socket_handles().insert(listener_fd, handle).await?;
+        let server = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&server, listener_fd)?;
+        let accepted = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        let addresses = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/net/InetSocketAddress;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        );
+        let arguments =
+            || Parameters::new(vec![server.clone(), accepted.clone(), addresses.clone()]);
+        assert_eq!(
+            accept(thread.clone(), arguments()).await?,
+            Some(Value::Int(IOS_UNAVAILABLE))
+        );
+        let peer = tokio::net::TcpStream::connect(address).await?;
+        assert_eq!(
+            accept(thread.clone(), arguments()).await?,
+            Some(Value::Int(1))
+        );
+        let remote = peer.local_addr()?;
+        let peer_port = Value::Int(i32::from(remote.port()));
+        let args = || Parameters::new(vec![accepted.clone()]);
+        assert_eq!(
+            local_port(thread.clone(), args()).await?,
+            Some(Value::Int(i32::from(address.port())))
+        );
+        assert_eq!(
+            remote_port(thread.clone(), args()).await?,
+            Some(peer_port.clone())
+        );
+        let inet = remote_inet_address(thread.clone(), args())
+            .await?
+            .expect("peer address");
+        let endpoint = addresses
+            .as_class_vec_ref()?
+            .1
+            .first()
+            .expect("accepted address")
+            .clone();
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/InetSocketAddress",
+                    "getPort()I",
+                    std::slice::from_ref(&endpoint)
+                )
+                .await?,
+            peer_port
+        );
+        let address_from_accept = thread
+            .try_invoke(
+                "java/net/InetSocketAddress",
+                "getAddress()Ljava/net/InetAddress;",
+                &[endpoint],
+            )
+            .await?;
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/InetAddress",
+                    "equals(Ljava/lang/Object;)Z",
+                    &[inet, address_from_accept]
+                )
+                .await?,
+            Value::from(true)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_ipv6_address_retains_the_interface_index() -> Result<()> {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let scoped = SockAddr::from(SocketAddrV6::new(address, 0, 0, 7));
+        let inet = inet_address_value(&thread, &scoped).await?;
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/Inet6Address",
+                    "getScopeId()I",
+                    std::slice::from_ref(&inet)
+                )
+                .await?,
+            Value::Int(7)
+        );
+        let bytes = thread
+            .try_invoke("java/net/Inet6Address", "getAddress()[B", &[inet])
+            .await?;
+        assert_eq!(
+            &*bytes.as_byte_vec_ref()?,
+            &address.octets().map(u8::cast_signed)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_accept() {

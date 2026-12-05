@@ -254,11 +254,6 @@ fn cli_reports_syserr_on_stdout_write_failure() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_openjdk25_bin() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_bin(&["jdeps", "javac", "jar"])
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::expect_used,
     reason = "integration test helper fails immediately if a subprocess binary cannot spawn"
@@ -282,7 +277,11 @@ fn run_bin(binary: &Path, args: &[&str]) -> (i32, String, String) {
     reason = "builds Java 25 test fixtures and verifies full differential parity across 29 modes"
 )]
 fn differential_parity_against_openjdk25_jdeps() {
-    let Some(jdk_bin) = find_openjdk25_bin() else {
+    let Some(jdk_bin) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["jdeps", "javac", "jar"],
+        &["lib/modules"],
+    )
+    .map(|home| home.join("bin")) else {
         return;
     };
     let jdk_jdeps = ristretto_test_util::jdk::tool_in_bin(&jdk_bin, "jdeps");
@@ -563,6 +562,46 @@ fn differential_parity_against_openjdk25_jdeps() {
             ],
         ),
         (
+            "inverse package",
+            vec![
+                "--system",
+                jdk_home,
+                "--inverse",
+                "-p",
+                "com.lib",
+                "-cp",
+                lib_str,
+                app_str,
+            ],
+        ),
+        (
+            "inverse transitive references",
+            vec![
+                "--system",
+                jdk_home,
+                "--inverse",
+                "-e",
+                "java[.]sql[.]Connection",
+                "-cp",
+                lib_str,
+                app_str,
+            ],
+        ),
+        (
+            "inverse API references",
+            vec![
+                "--system",
+                jdk_home,
+                "--inverse",
+                "-apionly",
+                "-e",
+                "java[.]sql[.]Connection",
+                "-cp",
+                lib_str,
+                app_str,
+            ],
+        ),
+        (
             "-p com.lib",
             vec![
                 "--system", jdk_home, "-p", "com.lib", "-cp", lib_str, app_str,
@@ -694,6 +733,35 @@ fn differential_parity_against_openjdk25_jdeps() {
     }
 
     // 6. Differential parity on `--generate-module-info` and `--generate-open-module`
+    let providers = lib_src.join("Tasks.java");
+    fs::write(
+        &providers,
+        "package com.lib;
+            public class Tasks {
+                public interface Work extends Runnable {}
+                public static class First implements Work { public void run() {} }
+                public static class Second extends First {}
+            }",
+    )
+    .unwrap();
+    let (code, _, err) = run_bin(
+        &jdk_javac,
+        &["-d", lib_out.to_str().unwrap(), providers.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{err}");
+    let services = lib_out.join("META-INF/services");
+    fs::create_dir_all(&services).unwrap();
+    fs::write(
+        services.join("java.lang.Runnable"),
+        "# registered tasks\ncom.lib.Tasks$Second\ncom.lib.Tasks$First # fallback\n",
+    )
+    .unwrap();
+    fs::write(services.join("com.lib.Tasks$Work"), "com.lib.Tasks$First\n").unwrap();
+    let (code, _, err) = run_bin(
+        &jdk_jar,
+        &["uf", lib_str, "-C", lib_out.to_str().unwrap(), "."],
+    );
+    assert_eq!(code, 0, "{err}");
     for flag in ["--generate-module-info", "--generate-open-module"] {
         let jdk_gen = root.join(format!("jdk_{flag}"));
         let our_gen = root.join(format!("our_{flag}"));
@@ -735,4 +803,328 @@ fn differential_parity_against_openjdk25_jdeps() {
             "module-info.java mismatch for {flag}"
         );
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn automatic_module_resolution_uses_only_main_manifest_attributes() {
+    use ristretto_test_util::jdk::{find_openjdk_25_home, tool_path};
+
+    let Some(jdk) = find_openjdk_25_home(&["javac", "jdeps"], &["lib/modules"]) else {
+        return;
+    };
+    let dir = create_tempdir().unwrap();
+    let src = dir.path().join("Client.java");
+    fs::write(
+        &src,
+        "package demo; public class Client { public java.util.List<String> values; }",
+    )
+    .unwrap();
+    let (status, _, err) = run_bin(
+        &tool_path(&jdk, "javac"),
+        &["-d", dir.path().to_str().unwrap(), src.to_str().unwrap()],
+    );
+    assert_eq!(status, 0, "{err}");
+    let class = fs::read(dir.path().join("demo/Client.class")).unwrap();
+    let archive = dir.path().join("client-data-1.2.jar");
+    let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+    let options = SimpleFileOptions::default();
+    zip.start_file("META-INF/MANIFEST.MF", options).unwrap();
+    zip.write_all(b"Manifest-Version: 1.0\r\nAutomatic-Module-Name: demo.\r\n client\r\n\r\nName: demo/Client.class\r\nMulti-Release: true\r\nAutomatic-Module-Name: other.client\r\n\r\n").unwrap();
+    zip.start_file("demo/Client.class", options).unwrap();
+    zip.write_all(&class).unwrap();
+    drop(zip.finish().unwrap());
+
+    for mode in ["-s", "--print-module-deps"] {
+        let args = [
+            "--system",
+            jdk.to_str().unwrap(),
+            "--module-path",
+            archive.to_str().unwrap(),
+            mode,
+            "-m",
+            "demo.client",
+        ];
+        let (status, expected, err) = run_bin(&tool_path(&jdk, "jdeps"), &args);
+        assert_eq!(status, 0, "{err}");
+        assert!(expected.contains("java.base"), "{expected}");
+        let (status, actual, err) = run_cli(&args);
+        assert_eq!(status, EXIT_OK, "{err}");
+        assert_eq!(actual, expected, "{mode}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_module_locations(jdk: &Path, modules: &Path) {
+    let args = [
+        "--system",
+        &jdk.to_string_lossy(),
+        "--module-path",
+        &modules.to_string_lossy(),
+        "--check",
+        "demo.api,demo.app",
+    ];
+    let (status, expected, err) =
+        run_bin(&ristretto_test_util::jdk::tool_path(jdk, "jdeps"), &args);
+    assert_eq!(status, 0, "{err}");
+    let (status, actual, err) = run_cli(&args);
+    assert_eq!(status, EXIT_OK, "{err}");
+    for name in ["demo.api", "demo.app"] {
+        let prefix = format!("{name} (file:");
+        let header = expected.lines().find(|line| line.starts_with(&prefix));
+        assert!(
+            header.is_some_and(|line| line.contains("modules%20%231")),
+            "{expected}"
+        );
+        assert_eq!(
+            actual.lines().find(|line| line.starts_with(&prefix)),
+            header,
+            "{actual}"
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn module_path_finds_dependencies_in_jars_and_exploded_modules() {
+    use ristretto_test_util::jdk::{find_openjdk_25_home, tool_path};
+    let Some(jdk) = find_openjdk_25_home(&["jdeps", "javac", "jar", "jmod"], &["lib/modules"])
+    else {
+        return;
+    };
+    let workspace = create_tempdir().unwrap();
+    let src = workspace.path().join("src");
+    for (file, content) in [
+        (
+            "demo.api/module-info.java",
+            "module demo.api { exports demo.api; }",
+        ),
+        (
+            "demo.api/demo/api/Service.java",
+            "package demo.api; public interface Service { String greet(); }",
+        ),
+        (
+            "demo.app/module-info.java",
+            "module demo.app { requires demo.api; uses demo.api.Service; }",
+        ),
+        (
+            "demo.app/demo/app/Client.java",
+            "package demo.app; public class Client { public demo.api.Service service; }",
+        ),
+    ] {
+        let path = src.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let classes = workspace.path().join("classes");
+    let (code, _, err) = run_bin(
+        &tool_path(&jdk, "javac"),
+        &[
+            "--module-source-path",
+            src.to_str().unwrap(),
+            "-d",
+            classes.to_str().unwrap(),
+            "-m",
+            "demo.api,demo.app",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let modules = workspace.path().join("modules #1");
+    fs::create_dir_all(&modules).unwrap();
+    let app = modules.join("demo.app");
+    fs::rename(classes.join("demo.app"), &app).unwrap();
+    let archive = modules.join("api.jar");
+    let (code, _, err) = run_bin(
+        &tool_path(&jdk, "jar"),
+        &[
+            "--create",
+            "--file",
+            archive.to_str().unwrap(),
+            "-C",
+            classes.join("demo.api").to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_module_locations(&jdk, &modules);
+    #[cfg(unix)]
+    {
+        let alias = workspace.path().join("linked modules #1");
+        std::os::unix::fs::symlink(&modules, &alias).unwrap();
+        assert_module_locations(&jdk, &alias);
+    }
+    let explicit = std::env::join_paths([&app, &archive]).unwrap();
+    for path in [modules.to_str().unwrap(), explicit.to_str().unwrap()] {
+        for mode in ["-s", "--list-deps", "--print-module-deps"] {
+            let args = [
+                "--system",
+                jdk.to_str().unwrap(),
+                "--module-path",
+                path,
+                mode,
+                "-m",
+                "demo.app",
+            ];
+            let (jdk_status, expected, jdk_error) = run_bin(&tool_path(&jdk, "jdeps"), &args);
+            assert_eq!(jdk_status, 0, "{jdk_error}");
+            assert!(expected.contains("demo.api"), "{expected}");
+            let (status, out, err) = run_cli(&args);
+            assert_eq!(status, EXIT_OK, "{err}");
+            assert_eq!(out, expected, "{mode} {path}");
+        }
+    }
+
+    assert_jmod_dependencies(&jdk, &app, &archive, workspace.path());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_jmod_dependencies(jdk: &Path, app: &Path, archive: &Path, workspace: &Path) {
+    use ristretto_test_util::jdk::tool_path;
+
+    // Ristretto also accepts a packaged JMOD as a target. Compare its class section
+    // with the same exploded module analyzed by the reference jdeps.
+    let jmod = workspace.join("demo.app.jmod");
+    let app_path = app.to_string_lossy();
+    let module_path = archive.to_string_lossy();
+    let system = jdk.to_string_lossy();
+    let jmod_path = jmod.to_string_lossy();
+    let (status, _, err) = run_bin(
+        &tool_path(jdk, "jmod"),
+        &["create", "--class-path", &app_path, &jmod_path],
+    );
+    assert_eq!(status, 0, "{err}");
+    for mode in ["--list-deps", "--list-reduced-deps", "--print-module-deps"] {
+        let args = |target| {
+            [
+                mode,
+                "--system",
+                &system,
+                "--module-path",
+                &module_path,
+                target,
+            ]
+        };
+        let (status, reference, err) = run_bin(&tool_path(jdk, "jdeps"), &args(&app_path));
+        assert_eq!(status, 0, "{err}");
+        assert!(reference.contains("demo.api"), "{reference}");
+        let (status, result, err) = run_cli(&args(&jmod_path));
+        assert_eq!(status, EXIT_OK, "{err}");
+        assert_eq!(result, reference, "{mode}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn upgrade_module_path_takes_precedence_over_the_application_module() {
+    use ristretto_test_util::jdk::{find_openjdk_25_home, tool_path};
+    let Some(jdk) = find_openjdk_25_home(&["jdeps", "javac"], &["lib/modules"]) else {
+        return;
+    };
+    let workspace = create_tempdir().unwrap();
+    for (variant, dependency, field_type) in [
+        ("base", "java.sql", "java.sql.Connection"),
+        ("upgrade", "java.logging", "java.util.logging.Logger"),
+    ] {
+        let variant = workspace.path().join(variant);
+        let src = variant.join("src");
+        fs::create_dir_all(src.join("demo/api")).unwrap();
+        let descriptor = src.join("module-info.java");
+        let class = src.join("demo/api/Api.java");
+        fs::write(
+            &descriptor,
+            format!("module demo.api {{ requires {dependency}; exports demo.api; }}"),
+        )
+        .unwrap();
+        fs::write(
+            &class,
+            format!("package demo.api; public class Api {{ public {field_type} value; }}"),
+        )
+        .unwrap();
+        let (status, _, err) = run_bin(
+            &tool_path(&jdk, "javac"),
+            &[
+                "-d",
+                variant.join("module").to_str().unwrap(),
+                descriptor.to_str().unwrap(),
+                class.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(status, 0, "{err}");
+    }
+
+    let base = workspace.path().join("base/module");
+    let upgrade = workspace.path().join("upgrade/module");
+    for (option, argument, dependency) in [
+        ("--add-modules", "demo.api", "java.sql"),
+        (
+            "--upgrade-module-path",
+            upgrade.to_str().unwrap(),
+            "java.logging",
+        ),
+    ] {
+        let args = [
+            "--system",
+            jdk.to_str().unwrap(),
+            "--print-module-deps",
+            "--module-path",
+            base.to_str().unwrap(),
+            option,
+            argument,
+            "-m",
+            "demo.api",
+        ];
+        let (status, reference, err) = run_bin(&tool_path(&jdk, "jdeps"), &args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(reference.trim(), format!("java.base,{dependency}"));
+        let (status, our_output, err) = run_cli(&args);
+        assert_eq!(status, EXIT_OK, "{err}");
+        assert_eq!(our_output, reference, "{option}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts CLI output while propagating filesystem errors"
+)]
+fn cached_system_modules_match_an_explicit_jdk() -> std::io::Result<()> {
+    let Some(bin) = ristretto_test_util::jdk::find_openjdk_25_bin(&["jdeps"]) else {
+        return Ok(());
+    };
+    let jdk = bin.parent().expect("JDK home");
+    let home = create_tempdir()?;
+    let cache = home.path().join(".ristretto");
+    let platform = cache.join("platform");
+    fs::create_dir_all(platform.join("incomplete"))?;
+    fs::write(cache.join("download.lock"), "")?;
+    let binary = env!("CARGO_BIN_EXE_jdeps");
+    let run = |explicit| {
+        let mut command = Command::new(binary);
+        command.env("HOME", home.path()).env_remove("JAVA_HOME");
+        if explicit {
+            command.arg("--system").arg(jdk);
+        }
+        command.args(["--check", "java.logging"]).output()
+    };
+    let expected = run(true)?;
+    assert!(
+        expected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    assert!(String::from_utf8_lossy(&expected.stdout).contains("jrt:/java.logging"));
+    for version in ["25.0.1+8", "25"] {
+        let cached = platform.join(version);
+        std::os::unix::fs::symlink(jdk, &cached)?;
+        let actual = run(false)?;
+        assert!(
+            actual.status.success(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected.stdout, "cached JDK {version}");
+        fs::remove_file(cached)?;
+    }
+    Ok(())
 }
