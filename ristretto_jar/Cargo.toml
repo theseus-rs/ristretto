@@ -1,0 +1,47 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jar archive library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jar/"
+edition.workspace = true
+keywords = ["java", "jar", "archive", "zip", "cli"]
+license.workspace = true
+name = "ristretto_jar"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "2537C935-3319-460D-883A-CA0B1D310B3E"
+path-guid = "5554504C-9136-4C19-A77A-402FAE45A60A"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jar"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+jiff = { workspace = true }
+regex = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[dev-dependencies]
+indoc = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = []

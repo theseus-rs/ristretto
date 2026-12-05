@@ -4,6 +4,7 @@
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_jar::{JarBuilder, list_jar_bytes};
 use ristretto_javac::{CompiledClasses, Compiler, Error as CompilerError, JavaSource};
 use ristretto_javap::{
     ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
@@ -59,6 +60,8 @@ struct Request {
     files: Vec<SourceFile>,
     #[serde(default)]
     include_bytecode: bool,
+    #[serde(default)]
+    include_jar: bool,
     #[serde(default)]
     measure_collections: bool,
     #[serde(default)]
@@ -214,6 +217,89 @@ fn disassemble_classes(classes: &CompiledClasses) -> Vec<serde_json::Value> {
     entries
 }
 
+struct PackagedJar {
+    filename: String,
+    size: usize,
+    entries: Vec<String>,
+    base64: String,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let idx0 = ((n >> 18) & 0x3F) as usize;
+        let idx1 = ((n >> 12) & 0x3F) as usize;
+        let idx2 = ((n >> 6) & 0x3F) as usize;
+        let idx3 = (n & 0x3F) as usize;
+        out.push(char::from(TABLE.get(idx0).copied().unwrap_or(b'A')));
+        out.push(char::from(TABLE.get(idx1).copied().unwrap_or(b'A')));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE.get(idx2).copied().unwrap_or(b'A')));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE.get(idx3).copied().unwrap_or(b'A')));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn package_jar(
+    main_class: &str,
+    classes: &CompiledClasses,
+) -> Result<PackagedJar, Box<dyn std::error::Error>> {
+    let mut builder = JarBuilder::new().main_class(main_class);
+    let mut class_entries: Vec<(String, &[u8])> = classes
+        .iter()
+        .map(|(name, bytes)| (format!("{}.class", name.replace('.', "/")), bytes))
+        .collect();
+    class_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (entry_name, bytes) in class_entries {
+        builder.push_bytes(entry_name, bytes.to_vec(), None);
+    }
+    let jar_bytes = builder.finish_bytes()?;
+    let entries: Vec<String> = list_jar_bytes(&jar_bytes)?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    let simple_name = main_class
+        .rsplit('.')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("app");
+    Ok(PackagedJar {
+        filename: format!("{simple_name}.jar"),
+        size: jar_bytes.len(),
+        entries,
+        base64: encode_base64(&jar_bytes),
+    })
+}
+
+fn emit_packaged_jar(
+    id: u32,
+    main_class: &str,
+    classes: &CompiledClasses,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let packaged = package_jar(main_class, classes)?;
+    emit(&json!({
+        "id": id,
+        "type": "jar",
+        "filename": packaged.filename,
+        "size": packaged.size,
+        "entries": packaged.entries,
+        "base64": packaged.base64,
+    }))?;
+    Ok(())
+}
+
 async fn new_compiler(
     request: &Request,
     paths: &RuntimePaths,
@@ -293,6 +379,9 @@ async fn execute(
             "type": "bytecode",
             "classes": disassemble_classes(&classes),
         }))?;
+    }
+    if request.include_jar {
+        emit_packaged_jar(id, &request.class_name, &classes)?;
     }
     let mut done =
         serde_json::Map::from_iter([("id".into(), id.into()), ("type".into(), "done".into())]);

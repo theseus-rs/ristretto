@@ -1,0 +1,968 @@
+//! Integration tests for the `ristretto_jar` `OpenJDK` 25 compatible CLI and differential
+//! cross-tool parity checks against local `OpenJDK` 25 `jar`/`javac`/`java` when installed.
+
+#![cfg(feature = "cli")]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "integration tests assert observable CLI and archive behavior"
+)]
+
+use ristretto_jar::cli::{EXIT_ERROR, EXIT_OK, run};
+use ristretto_jar::{INDEX_ENTRY_NAME, MANIFEST_ENTRY_NAME, Manifest, list_jar, validate_jar};
+use std::fs;
+use std::io::Cursor;
+#[cfg(not(target_family = "wasm"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::process::Command;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn run_cli(args: &[&str]) -> (u8, String, String) {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run(&owned, &mut stdin, &mut stdout, &mut stderr);
+    (
+        code,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn run_cli_bytes(args: &[&str], input: &[u8]) -> (u8, Vec<u8>, String) {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut stdin = Cursor::new(input);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run(&owned, &mut stdin, &mut stdout, &mut stderr);
+    (code, stdout, String::from_utf8_lossy(&stderr).into_owned())
+}
+
+fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_family = "wasm")]
+    {
+        tempfile::tempdir_in("/tmp")
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tempfile::tempdir()
+    }
+}
+
+#[test]
+fn cli_help_version_and_error_exit_codes() {
+    // No args -> usage on stderr, exit 1
+    let (code, out, err) = run_cli(&[]);
+    assert_eq!(EXIT_ERROR, code);
+    assert_eq!(out, "");
+    assert!(err.contains("Usage: jar"));
+    assert!(err.contains("Try `jar --help' for more information."));
+
+    // Help flags -> stdout, exit 0
+    for flag in ["--help", "-h", "-?"] {
+        let (code, out, err) = run_cli(&[flag]);
+        assert_eq!(EXIT_OK, code, "flag {flag}");
+        assert!(out.contains("--create"));
+        assert!(out.contains("--keep-old-files"));
+        assert!(out.contains("--dir"));
+        assert!(out.contains("--validate"));
+        assert_eq!(err, "");
+    }
+
+    // Compatibility help
+    let (code, out, err) = run_cli(&["--help:compat"]);
+    assert_eq!(EXIT_OK, code);
+    assert!(out.contains("Compatibility Interface:"));
+    assert_eq!(err, "");
+
+    // Extra help
+    let (code, out, err) = run_cli(&["--help-extra"]);
+    assert_eq!(EXIT_OK, code);
+    assert!(out.contains("--do-not-resolve-by-default"));
+    assert!(out.contains("--warn-if-resolved"));
+    assert_eq!(err, "");
+
+    // Version
+    let (code, out, err) = run_cli(&["--version"]);
+    assert_eq!(EXIT_OK, code);
+    assert!(out.starts_with("jar 25."));
+    assert_eq!(err, "");
+
+    // Unknown option -> exit 1
+    let (code, _out, err) = run_cli(&["--unknown-flag"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("unrecognized option : --unknown-flag"));
+
+    // Conflicting modes -> exit 1
+    let (code, _out, err) = run_cli(&["-c", "-t", "-f", "a.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("You may not specify more than one '-cuxtid' options"));
+
+    // Missing mode -> exit 1
+    let (code, _out, err) = run_cli(&["-f", "a.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("One of options -{ctxuid} must be specified."));
+
+    // Invalid --date -> exit 1
+    let (code, _out, err) = run_cli(&["-c", "--date=not-a-date", "-f", "a.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("not a valid ISO-8601"));
+
+    // Invalid --release (< 9) -> exit 1
+    let (code, _out, err) = run_cli(&["-c", "--release", "8", "-f", "a.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("release 8 not valid"));
+
+    // Missing file for -t -> exit 1
+    let (code, _out, err) = run_cli(&["-t", "-f", "/definitely/nonexistent/archive.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert_ne!(err, "");
+
+    // Update without manifest, -e, or files -> exit 1
+    let (code, _out, err) = run_cli(&["-u", "-f", "a.jar"]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("'u' flag requires manifest, 'e' flag or input files to be specified!"));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end CLI workflow covering create, list, update, extract, compat, streaming, argfile, index, zip-slip, and validate"
+)]
+fn cli_create_list_update_extract_compat_stream_argfile_and_index() -> TestResult {
+    let dir = create_tempdir()?;
+    let input_dir = dir.path().join("input");
+    fs::create_dir_all(input_dir.join("com/demo"))?;
+    fs::write(input_dir.join("com/demo/hello.txt"), b"hello world")?;
+    fs::write(input_dir.join("top.txt"), b"top-level")?;
+
+    // 1. Create in nested non-existent parent directory with --date, -e, -v, -J
+    let jar_path = dir.path().join("nested/dir/app.jar");
+    let jar_str = jar_path.to_str().ok_or("non-utf8 path")?;
+    let input_str = input_dir.to_str().ok_or("non-utf8 path")?;
+    let (code, out, err) = run_cli(&[
+        "-J-Xmx128m",
+        "--create",
+        "--verbose",
+        "--file",
+        jar_str,
+        "--main-class=com.demo.Main",
+        "--date=2022-02-12T12:30:00Z",
+        "-C",
+        input_str,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("added manifest"));
+    assert!(out.contains("adding: com/demo/hello.txt"));
+    assert!(jar_path.is_file());
+
+    // 2. List (-t and -tvf)
+    let (code, out, err) = run_cli(&["-t", "-f", jar_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("META-INF/MANIFEST.MF\n"));
+    assert!(out.contains("com/demo/hello.txt\n"));
+
+    let (code, out_v, err) = run_cli(&["tvf", jar_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out_v.contains("2022 META-INF/MANIFEST.MF"));
+    assert!(out_v.contains("11 "));
+
+    // 3. Update (-u) adding a new resource and merging a manifest
+    let extra_file = dir.path().join("extra.txt");
+    fs::write(&extra_file, b"extra-content")?;
+    let mf_file = dir.path().join("custom.mf");
+    fs::write(&mf_file, b"Implementation-Title: Demo\n")?;
+    let (code, out, err) = run_cli(&[
+        "--update",
+        "-v",
+        "-f",
+        jar_str,
+        "-m",
+        mf_file.to_str().ok_or("non-utf8")?,
+        "-C",
+        dir.path().to_str().ok_or("non-utf8")?,
+        "extra.txt",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("updated manifest"));
+    assert!(out.contains("adding: extra.txt"));
+
+    // 4. Generate index (-i)
+    let (code, _out, err) = run_cli(&["-i", jar_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(err.contains("deprecated"));
+    let entries = list_jar(&jar_path)?;
+    assert!(entries.iter().any(|e| e.name == INDEX_ENTRY_NAME));
+
+    // 5. Extract with --dir and -k (--keep-old-files)
+    let extract_dir = dir.path().join("extracted");
+    let extract_str = extract_dir.to_str().ok_or("non-utf8")?;
+    let (code, out, err) = run_cli(&["-x", "-v", "-f", jar_str, "--dir", extract_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("extracting to directory:"));
+    assert!(out.contains("inflated: com/demo/hello.txt"));
+    assert_eq!(
+        fs::read(extract_dir.join("com/demo/hello.txt"))?,
+        b"hello world"
+    );
+
+    // Modify extracted file and re-extract with -k -> must preserve existing file
+    fs::write(extract_dir.join("com/demo/hello.txt"), b"modified")?;
+    let (code, out, err) = run_cli(&["-x", "-v", "-k", "-f", jar_str, "--dir", extract_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(out.contains("  skipped: com/demo/hello.txt exists"));
+    assert_eq!(
+        fs::read(extract_dir.join("com/demo/hello.txt"))?,
+        b"modified"
+    );
+
+    // Extract conflict: both --dir and -C
+    let (code, _out, err) =
+        run_cli(&["-x", "-f", jar_str, "--dir", extract_str, "-C", extract_str]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("more than one '--dir' or '-C'"));
+
+    // 6. Legacy compatibility mode: cvfme conflict & cvfm / cvfe / -M / -0
+    let conflict_mf = dir.path().join("conflict.mf");
+    fs::write(&conflict_mf, b"Main-Class: old.Main\n")?;
+    let (code, _out, err) = run_cli(&[
+        "cvfme",
+        dir.path().join("bad.jar").to_str().ok_or("non-utf8")?,
+        conflict_mf.to_str().ok_or("non-utf8")?,
+        "new.Main",
+        "-C",
+        input_str,
+        "top.txt",
+    ]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("cannot be specified together"));
+
+    let compat_jar = dir.path().join("compat.jar");
+    let compat_str = compat_jar.to_str().ok_or("non-utf8")?;
+    let (code, _out, err) = run_cli(&[
+        "c0fme",
+        compat_str,
+        mf_file.to_str().ok_or("non-utf8")?,
+        "com.demo.CompatMain",
+        "-C",
+        input_str,
+        "top.txt",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    let compat_entries = list_jar(&compat_jar)?;
+    assert!(
+        compat_entries
+            .iter()
+            .all(|e| e.compression == ristretto_jar::Compression::Stored)
+    );
+
+    let nomf_jar = dir.path().join("nomf.jar");
+    let (code, _out, err) = run_cli(&[
+        "cMf",
+        nomf_jar.to_str().ok_or("non-utf8")?,
+        "-C",
+        input_str,
+        "top.txt",
+    ]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    let nomf_entries = list_jar(&nomf_jar)?;
+    assert!(!nomf_entries.iter().any(|e| e.name == MANIFEST_ENTRY_NAME));
+
+    // 7. Stdin / stdout archive streaming (create -> list -> validate -> extract)
+    let (code, streamed_jar, err) = run_cli_bytes(&["-c", "-C", input_str, "top.txt"], &[]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert_ne!(streamed_jar.len(), 0);
+
+    let (code, list_bytes, err) = run_cli_bytes(&["-t"], &streamed_jar);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(String::from_utf8(list_bytes)?.contains("top.txt"));
+
+    let (code, _out, err) = run_cli_bytes(&["--validate"], &streamed_jar);
+    assert_eq!(EXIT_OK, code, "err={err}");
+
+    let stream_ext = dir.path().join("stream_ext");
+    let (code, _out, err) = run_cli_bytes(
+        &["-x", "-C", stream_ext.to_str().ok_or("non-utf8")?],
+        &streamed_jar,
+    );
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert_eq!(fs::read(stream_ext.join("top.txt"))?, b"top-level");
+
+    // 8. `@argfile` expansion
+    let argfile = dir.path().join("jar.args");
+    let at_jar = dir.path().join("from_argfile.jar");
+    fs::write(
+        &argfile,
+        format!(
+            "# create from argfile\n--create\n--file \"{}\"\n-C \"{}\" top.txt\n",
+            at_jar.display().to_string().replace('\\', "\\\\"),
+            input_dir.display().to_string().replace('\\', "\\\\"),
+        ),
+    )?;
+    let (code, _out, err) = run_cli(&[&format!("@{}", argfile.display())]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(list_jar(&at_jar)?.iter().any(|e| e.name == "top.txt"));
+
+    // Verify manifest merged properly in app.jar
+    let mut app_zip = zip::ZipArchive::new(fs::File::open(&jar_path)?)?;
+    let mut mf_text = String::new();
+    std::io::Read::read_to_string(&mut app_zip.by_name(MANIFEST_ENTRY_NAME)?, &mut mf_text)?;
+    let parsed_mf = Manifest::parse(&mf_text)?;
+    assert_eq!(parsed_mf.main_class(), Some("com.demo.Main"));
+    assert_eq!(parsed_mf.attribute("Implementation-Title"), Some("Demo"));
+
+    // Validate passes cleanly on app.jar
+    assert!(validate_jar(&jar_path)?.is_valid());
+
+    // 9. Zip-slip protection via CLI `-x`
+    let evil_jar = dir.path().join("evil.jar");
+    {
+        let f = fs::File::create(&evil_jar)?;
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("../escaped.txt", opts)?;
+        std::io::Write::write_all(&mut z, b"evil")?;
+        z.finish()?;
+    }
+    let safe_out = dir.path().join("safe_out");
+    fs::create_dir_all(&safe_out)?;
+    let (code, _out, err) = run_cli(&[
+        "-x",
+        "-f",
+        evil_jar.to_str().ok_or("non-utf8")?,
+        "--dir",
+        safe_out.to_str().ok_or("non-utf8")?,
+    ]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("path traversal"));
+    assert!(!dir.path().join("escaped.txt").exists());
+
+    // 10. Validate rejects duplicate ZIP entries (craft raw ZIP with two `dup.txt` entries by
+    // renaming `duq.txt` -> `dup.txt` in both local file header and central directory).
+    let dup_jar = dir.path().join("dup.jar");
+    {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("dup.txt", opts)?;
+            std::io::Write::write_all(&mut z, b"one")?;
+            z.start_file("duq.txt", opts)?;
+            std::io::Write::write_all(&mut z, b"two")?;
+            z.finish()?;
+        }
+        let mut raw = cursor.into_inner();
+        let needle = b"duq.txt";
+        let replacement = b"dup.txt";
+        let mut i = 0usize;
+        while i + needle.len() <= raw.len() {
+            if raw.get(i..i + needle.len()) == Some(needle.as_slice()) {
+                if let Some(slot) = raw.get_mut(i..i + needle.len()) {
+                    slot.copy_from_slice(replacement);
+                }
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        fs::write(&dup_jar, raw)?;
+    }
+    let (code, _out, err) = run_cli(&["--validate", "-f", dup_jar.to_str().ok_or("non-utf8")?]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("central directory entries found for dup.txt"));
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cli_binary_smoke_test() -> TestResult {
+    let dir = create_tempdir()?;
+    let jar_bin = env!("CARGO_BIN_EXE_jar");
+
+    let ver = Command::new(jar_bin).arg("--version").output()?;
+    assert!(ver.status.success());
+    assert!(String::from_utf8(ver.stdout)?.starts_with("jar 25."));
+
+    let src = dir.path().join("sample.txt");
+    fs::write(&src, b"binary-smoke")?;
+    let out_jar = dir.path().join("smoke.jar");
+
+    let create = Command::new(jar_bin)
+        .args([
+            "cf",
+            out_jar.to_str().ok_or("non-utf8")?,
+            "-C",
+            dir.path().to_str().ok_or("non-utf8")?,
+            "sample.txt",
+        ])
+        .output()?;
+    assert!(
+        create.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let list = Command::new(jar_bin)
+        .args(["tf", out_jar.to_str().ok_or("non-utf8")?])
+        .output()?;
+    assert!(list.status.success());
+    assert!(String::from_utf8(list.stdout)?.contains("sample.txt"));
+    Ok(())
+}
+
+/// Locate a locally installed `OpenJDK` 25 JDK bin directory (if available).
+#[cfg(not(target_family = "wasm"))]
+fn find_openjdk25_bin() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home).join(".ristretto");
+        candidates.push(base.join("linux-x64/25/bin"));
+        candidates.push(base.join("linux-aarch64/25/bin"));
+        candidates.push(base.join("macos-aarch64/25/bin"));
+        candidates.push(base.join("macos-x64/25/bin"));
+    }
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home).join("bin"));
+    }
+
+    for bin in candidates {
+        let jar = bin.join(if cfg!(windows) { "jar.exe" } else { "jar" });
+        let javac = bin.join(if cfg!(windows) { "javac.exe" } else { "javac" });
+        let java = bin.join(if cfg!(windows) { "java.exe" } else { "java" });
+        if jar.is_file()
+            && javac.is_file()
+            && java.is_file()
+            && let Ok(out) = Command::new(&jar).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains(" 25.")
+        {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_tool(bin: &Path, tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let exe = bin.join(if cfg!(windows) {
+        format!("{tool}.exe")
+    } else {
+        tool.to_string()
+    });
+    Command::new(exe).args(args).output()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end differential parity test across executable, multi-release, modular, and hashed JARs against OpenJDK 25"
+)]
+fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
+    let Some(jdk_bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let dir = create_tempdir()?;
+    let root = dir.path();
+
+    // -------------------------------------------------------------------------
+    // 1. Executable JAR created by ristretto_jar -> verified & run by OpenJDK 25
+    // -------------------------------------------------------------------------
+    let hello_src = root.join("hello_src/com/example");
+    let hello_cls = root.join("hello_cls");
+    fs::create_dir_all(&hello_src)?;
+    fs::create_dir_all(&hello_cls)?;
+    let hello_java = hello_src.join("Hello.java");
+    fs::write(
+        &hello_java,
+        "package com.example;\npublic class Hello {\n    public static void main(String[] args) {\n        System.out.println(\"HELLO-RISTRETTO-JAR\");\n    }\n}\n",
+    )?;
+    let javac = run_tool(
+        &jdk_bin,
+        "javac",
+        &[
+            "-d",
+            hello_cls.to_str().ok_or("non-utf8")?,
+            hello_java.to_str().ok_or("non-utf8")?,
+        ],
+    )?;
+    assert!(
+        javac.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let r_hello_jar = root.join("r-hello-1.0.jar");
+    let r_hello_str = r_hello_jar.to_str().ok_or("non-utf8")?;
+    let (code, _out, err) = run_cli(&[
+        "--create",
+        "--file",
+        r_hello_str,
+        "--main-class",
+        "com.example.Hello",
+        "--date=2024-06-15T08:00:00Z",
+        "-C",
+        hello_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "ristretto create failed: {err}");
+
+    // Verify with OpenJDK 25 `jar -tf`, `jar --validate`, `jar -d`, and `java -jar`!
+    let jdk_list = run_tool(&jdk_bin, "jar", &["-tf", r_hello_str])?;
+    assert!(jdk_list.status.success());
+    let (r_code, r_list, _) = run_cli(&["-tf", r_hello_str]);
+    assert_eq!(EXIT_OK, r_code);
+    assert_eq!(
+        String::from_utf8(jdk_list.stdout)?.replace("\r\n", "\n"),
+        r_list
+    );
+
+    let jdk_validate = run_tool(&jdk_bin, "jar", &["--validate", "-f", r_hello_str])?;
+    assert!(
+        jdk_validate.status.success(),
+        "OpenJDK validate failed: {}",
+        String::from_utf8_lossy(&jdk_validate.stderr)
+    );
+
+    let jdk_desc = run_tool(&jdk_bin, "jar", &["-d", "-f", r_hello_str])?;
+    assert!(jdk_desc.status.success());
+    let (desc_code, r_desc, desc_err) = run_cli(&["-d", "-f", r_hello_str]);
+    assert_eq!(EXIT_OK, desc_code, "err={desc_err}");
+    assert_eq!(
+        String::from_utf8(jdk_desc.stdout)?.replace("\r\n", "\n"),
+        r_desc,
+        "automatic module --describe-module parity mismatch"
+    );
+
+    let java_run = run_tool(&jdk_bin, "java", &["-jar", r_hello_str])?;
+    assert!(
+        java_run.status.success(),
+        "java -jar failed: {}",
+        String::from_utf8_lossy(&java_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(java_run.stdout)?.trim(),
+        "HELLO-RISTRETTO-JAR"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Multi-Release JAR created by ristretto_jar -> validated & run by OpenJDK 25
+    // -------------------------------------------------------------------------
+    let mr_base_src = root.join("mr_base_src/com/mr");
+    let mr_21_src = root.join("mr_21_src/com/mr");
+    let mr_base_cls = root.join("mr_base_cls");
+    let mr_21_cls = root.join("mr_21_cls");
+    fs::create_dir_all(&mr_base_src)?;
+    fs::create_dir_all(&mr_21_src)?;
+    fs::create_dir_all(&mr_base_cls)?;
+    fs::create_dir_all(&mr_21_cls)?;
+    fs::write(
+        mr_base_src.join("Ver.java"),
+        "package com.mr;\npublic class Ver {\n    public static String tag() { return \"base-11\"; }\n    public static void main(String[] args) { System.out.println(tag()); }\n}\n",
+    )?;
+    fs::write(
+        mr_21_src.join("Ver.java"),
+        "package com.mr;\npublic class Ver {\n    public static String tag() { return \"mr-21\"; }\n    public static void main(String[] args) { System.out.println(tag()); }\n}\n",
+    )?;
+
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "javac",
+            &[
+                "--release",
+                "11",
+                "-d",
+                mr_base_cls.to_str().ok_or("non-utf8")?,
+                mr_base_src.join("Ver.java").to_str().ok_or("non-utf8")?,
+            ],
+        )?
+        .status
+        .success()
+    );
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "javac",
+            &[
+                "--release",
+                "21",
+                "-d",
+                mr_21_cls.to_str().ok_or("non-utf8")?,
+                mr_21_src.join("Ver.java").to_str().ok_or("non-utf8")?,
+            ],
+        )?
+        .status
+        .success()
+    );
+
+    let mr_jar = root.join("mr.jar");
+    let mr_str = mr_jar.to_str().ok_or("non-utf8")?;
+    let (code, _out, err) = run_cli(&[
+        "--create",
+        "--file",
+        mr_str,
+        "--main-class",
+        "com.mr.Ver",
+        "-C",
+        mr_base_cls.to_str().ok_or("non-utf8")?,
+        ".",
+        "--release",
+        "21",
+        "-C",
+        mr_21_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "MR create failed: {err}");
+
+    let jdk_mr_val = run_tool(&jdk_bin, "jar", &["--validate", "-f", mr_str])?;
+    assert!(
+        jdk_mr_val.status.success(),
+        "OpenJDK MR validate failed: {}",
+        String::from_utf8_lossy(&jdk_mr_val.stderr)
+    );
+    let java_mr_run = run_tool(&jdk_bin, "java", &["-jar", mr_str])?;
+    assert!(java_mr_run.status.success());
+    assert_eq!(String::from_utf8(java_mr_run.stdout)?.trim(), "mr-21");
+
+    // -------------------------------------------------------------------------
+    // 3. Modular JAR + --hash-modules + ModuleResolution created by ristretto_jar
+    //    -> byte-exact SHA-256 hash & --describe-module parity + java -m execution!
+    // -------------------------------------------------------------------------
+    let mods_dir = root.join("mods");
+    fs::create_dir_all(&mods_dir)?;
+
+    let alpha_src = root.join("alpha_src/com/alpha/api");
+    let alpha_int = root.join("alpha_src/com/alpha/internal");
+    let alpha_cls = root.join("alpha_cls");
+    fs::create_dir_all(&alpha_src)?;
+    fs::create_dir_all(&alpha_int)?;
+    fs::create_dir_all(&alpha_cls)?;
+    fs::write(
+        root.join("alpha_src/module-info.java"),
+        "open module com.alpha {\n    exports com.alpha.api;\n}\n",
+    )?;
+    fs::write(
+        alpha_src.join("Api.java"),
+        "package com.alpha.api;\nimport com.alpha.internal.Helper;\npublic class Api {\n    public static void main(String[] args) {\n        System.out.println(Helper.msg());\n    }\n}\n",
+    )?;
+    fs::write(
+        alpha_int.join("Helper.java"),
+        "package com.alpha.internal;\npublic class Helper {\n    public static String msg() { return \"MODULAR-OK\"; }\n}\n",
+    )?;
+
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "javac",
+            &[
+                "-d",
+                alpha_cls.to_str().ok_or("non-utf8")?,
+                root.join("alpha_src/module-info.java")
+                    .to_str()
+                    .ok_or("non-utf8")?,
+                alpha_src.join("Api.java").to_str().ok_or("non-utf8")?,
+                alpha_int.join("Helper.java").to_str().ok_or("non-utf8")?,
+            ],
+        )?
+        .status
+        .success()
+    );
+
+    let alpha_jar = mods_dir.join("alpha.jar");
+    let alpha_str = alpha_jar.to_str().ok_or("non-utf8")?;
+    let (code, _out, err) = run_cli(&[
+        "--create",
+        "--file",
+        alpha_str,
+        "--module-version",
+        "1.2.3",
+        "--main-class",
+        "com.alpha.api.Api",
+        "-C",
+        alpha_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "alpha jar create failed: {err}");
+
+    // Build dependent module com.beta using OpenJDK javac & OpenJDK jar
+    let beta_src = root.join("beta_src/com/beta");
+    let beta_cls = root.join("beta_cls");
+    fs::create_dir_all(&beta_src)?;
+    fs::create_dir_all(&beta_cls)?;
+    fs::write(
+        root.join("beta_src/module-info.java"),
+        "module com.beta {\n    requires com.alpha;\n    exports com.beta to com.alpha;\n}\n",
+    )?;
+    fs::write(
+        beta_src.join("Beta.java"),
+        "package com.beta;\npublic class Beta {}\n",
+    )?;
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "javac",
+            &[
+                "--module-path",
+                mods_dir.to_str().ok_or("non-utf8")?,
+                "-d",
+                beta_cls.to_str().ok_or("non-utf8")?,
+                root.join("beta_src/module-info.java")
+                    .to_str()
+                    .ok_or("non-utf8")?,
+                beta_src.join("Beta.java").to_str().ok_or("non-utf8")?,
+            ],
+        )?
+        .status
+        .success()
+    );
+    let beta_jar = mods_dir.join("beta.jar");
+    let beta_str = beta_jar.to_str().ok_or("non-utf8")?;
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "jar",
+            &[
+                "--create",
+                "--file",
+                beta_str,
+                "--module-version",
+                "2.0",
+                "-C",
+                beta_cls.to_str().ok_or("non-utf8")?,
+                ".",
+            ],
+        )?
+        .status
+        .success()
+    );
+
+    // Recreate alpha.jar with ristretto_jar --hash-modules + --do-not-resolve-by-default + --warn-if-resolved
+    fs::remove_file(&alpha_jar)?;
+    let (code, _out, err) = run_cli(&[
+        "--create",
+        "--file",
+        alpha_str,
+        "--module-version",
+        "1.2.3",
+        "--main-class",
+        "com.alpha.api.Api",
+        "--module-path",
+        mods_dir.to_str().ok_or("non-utf8")?,
+        "--hash-modules",
+        r"com\.beta",
+        "--do-not-resolve-by-default",
+        "--warn-if-resolved",
+        "deprecated",
+        "-C",
+        alpha_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "alpha hashed jar create failed: {err}");
+
+    // Compare OpenJDK `jar -d` vs ristretto_jar `-d` on BOTH ristretto-built alpha.jar and
+    // OpenJDK-built beta.jar!
+    for target in [alpha_str, beta_str] {
+        let jdk_d = run_tool(&jdk_bin, "jar", &["-d", "-f", target])?;
+        assert!(
+            jdk_d.status.success(),
+            "OpenJDK -d failed for {target}: {}",
+            String::from_utf8_lossy(&jdk_d.stderr)
+        );
+        let (mod_code, r_d, mod_err) = run_cli(&["-d", "-f", target]);
+        assert_eq!(
+            EXIT_OK, mod_code,
+            "ristretto -d failed for {target}: {mod_err}"
+        );
+        assert_eq!(
+            String::from_utf8(jdk_d.stdout)?.replace("\r\n", "\n"),
+            r_d,
+            "describe-module parity mismatch for {target}"
+        );
+    }
+
+    // Verify OpenJDK `jar --create --hash-modules` produces the EXACT SAME SHA-256 hash for com.beta!
+    let jdk_alpha_jar = root.join("jdk-alpha.jar");
+    let jdk_alpha_str = jdk_alpha_jar.to_str().ok_or("non-utf8")?;
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "jar",
+            &[
+                "--create",
+                "--file",
+                jdk_alpha_str,
+                "--module-version",
+                "1.2.3",
+                "--main-class",
+                "com.alpha.api.Api",
+                "--module-path",
+                mods_dir.to_str().ok_or("non-utf8")?,
+                "--hash-modules",
+                r"com\.beta",
+                "-C",
+                alpha_cls.to_str().ok_or("non-utf8")?,
+                ".",
+            ],
+        )?
+        .status
+        .success()
+    );
+    let (_, r_alpha_desc, _) = run_cli(&["-d", "-f", alpha_str]);
+    let (_, jdk_alpha_desc, _) = run_cli(&["-d", "-f", jdk_alpha_str]);
+    let extract_hash_line = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with("hashes com.beta "))
+            .map(ToOwned::to_owned)
+    };
+    assert_eq!(
+        extract_hash_line(&r_alpha_desc),
+        extract_hash_line(&jdk_alpha_desc),
+        "SHA-256 ModuleHashes digest must match OpenJDK 25 byte-for-byte"
+    );
+
+    // Execute the ristretto_jar-built modular JAR on OpenJDK 25 JVM with `java -p ... -m com.alpha`!
+    let java_mod_run = run_tool(
+        &jdk_bin,
+        "java",
+        &[
+            "--module-path",
+            mods_dir.to_str().ok_or("non-utf8")?,
+            "-m",
+            "com.alpha",
+        ],
+    )?;
+    assert!(
+        java_mod_run.status.success(),
+        "java -m com.alpha failed: {}",
+        String::from_utf8_lossy(&java_mod_run.stderr)
+    );
+    assert_eq!(String::from_utf8(java_mod_run.stdout)?.trim(), "MODULAR-OK");
+
+    // -------------------------------------------------------------------------
+    // 4. OpenJDK 25 created JAR -> list, validate, update, extract with ristretto_jar
+    // -------------------------------------------------------------------------
+    let (code, jdk_beta_list, err) = run_cli(&["-tf", beta_str]);
+    assert_eq!(EXIT_OK, code, "err={err}");
+    assert!(jdk_beta_list.contains("module-info.class"));
+    assert!(jdk_beta_list.contains("com/beta/Beta.class"));
+
+    let (code, _out, err) = run_cli(&["--validate", "-f", beta_str]);
+    assert_eq!(EXIT_OK, code, "validate beta failed: {err}");
+
+    let beta_ext = root.join("beta_ext");
+    let (code, _out, err) = run_cli(&[
+        "-x",
+        "-f",
+        beta_str,
+        "--dir",
+        beta_ext.to_str().ok_or("non-utf8")?,
+    ]);
+    assert_eq!(EXIT_OK, code, "extract beta failed: {err}");
+    assert!(beta_ext.join("com/beta/Beta.class").is_file());
+
+    let extra_note = root.join("note.txt");
+    fs::write(&extra_note, b"added-by-ristretto")?;
+    let (code, _out, err) = run_cli(&[
+        "-u",
+        "-f",
+        beta_str,
+        "-C",
+        root.to_str().ok_or("non-utf8")?,
+        "note.txt",
+    ]);
+    assert_eq!(EXIT_OK, code, "update beta failed: {err}");
+    let jdk_reval = run_tool(&jdk_bin, "jar", &["--validate", "-f", beta_str])?;
+    assert!(
+        jdk_reval.status.success(),
+        "OpenJDK validate after ristretto update failed: {}",
+        String::from_utf8_lossy(&jdk_reval.stderr)
+    );
+    let jdk_relist = run_tool(&jdk_bin, "jar", &["-tf", beta_str])?;
+    assert!(String::from_utf8(jdk_relist.stdout)?.contains("note.txt"));
+
+    // -------------------------------------------------------------------------
+    // 5. Invalid MR JAR creation abort + stdin -d + Automatic-Module-Name parity
+    // -------------------------------------------------------------------------
+    let extra_src = root.join("extra_mr_src/com/mr");
+    let extra_cls = root.join("extra_mr_cls");
+    fs::create_dir_all(&extra_src)?;
+    fs::create_dir_all(&extra_cls)?;
+    fs::write(
+        extra_src.join("NewPublic.java"),
+        "package com.mr;\npublic class NewPublic {}\n",
+    )?;
+    assert!(
+        run_tool(
+            &jdk_bin,
+            "javac",
+            &[
+                "--release",
+                "21",
+                "-d",
+                extra_cls.to_str().ok_or("non-utf8")?,
+                extra_src
+                    .join("NewPublic.java")
+                    .to_str()
+                    .ok_or("non-utf8")?,
+            ],
+        )?
+        .status
+        .success()
+    );
+    let invalid_mr = root.join("invalid_mr.jar");
+    let (code, _out, err) = run_cli(&[
+        "--create",
+        "--file",
+        invalid_mr.to_str().ok_or("non-utf8")?,
+        "-C",
+        mr_base_cls.to_str().ok_or("non-utf8")?,
+        ".",
+        "--release",
+        "21",
+        "-C",
+        extra_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_ERROR, code);
+    assert!(err.contains("new public class not found in base entries"));
+    assert!(!invalid_mr.exists());
+
+    // Stdin --describe-module on modular JAR (no location URI)
+    let beta_bytes = fs::read(&beta_jar)?;
+    let (code, stdin_desc_bytes, err) = run_cli_bytes(&["-d"], &beta_bytes);
+    assert_eq!(EXIT_OK, code, "stdin -d failed: {err}");
+    let stdin_desc = String::from_utf8(stdin_desc_bytes)?;
+    assert!(stdin_desc.starts_with("com.beta@2.0\n"));
+    assert!(stdin_desc.contains("qualified exports com.beta to com.alpha\n"));
+
+    // Automatic-Module-Name manifest header parity
+    let auto_mf = root.join("auto.mf");
+    fs::write(&auto_mf, b"Automatic-Module-Name: org.ristretto.custom\n")?;
+    let auto_jar = root.join("weird-name-3.4.jar");
+    let auto_str = auto_jar.to_str().ok_or("non-utf8")?;
+    let (code, _out, err) = run_cli(&[
+        "-c",
+        "-f",
+        auto_str,
+        "-m",
+        auto_mf.to_str().ok_or("non-utf8")?,
+        "-C",
+        hello_cls.to_str().ok_or("non-utf8")?,
+        ".",
+    ]);
+    assert_eq!(EXIT_OK, code, "auto jar create failed: {err}");
+    let jdk_auto_desc = run_tool(&jdk_bin, "jar", &["-d", "-f", auto_str])?;
+    assert!(jdk_auto_desc.status.success());
+    let (r_auto_code, r_auto_desc, _) = run_cli(&["-d", "-f", auto_str]);
+    assert_eq!(EXIT_OK, r_auto_code);
+    assert_eq!(
+        String::from_utf8(jdk_auto_desc.stdout)?.replace("\r\n", "\n"),
+        r_auto_desc
+    );
+
+    Ok(())
+}

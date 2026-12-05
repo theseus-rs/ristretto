@@ -1,0 +1,883 @@
+//! JAR archive validation (`--validate`) matching `OpenJDK` `jar --validate`.
+//!
+//! Validates:
+//! - Duplicate central directory entries and duplicate local file headers
+//! - Invalid entry names (leading `/`, `..`, backslashes, empty names)
+//! - `META-INF/MANIFEST.MF` syntax
+//! - Class file structural integrity and package/name correspondence
+//! - Multi-Release JAR rules (`META-INF/versions/<N>/`, class file versions, public/protected API
+//!   consistency across releases, identical duplicate classes, new public classes not in base)
+//! - Modular JAR `module-info.class` consistency across base and versioned entries
+
+use crate::error::Result;
+use crate::manifest::{MANIFEST_ENTRY_NAME, Manifest};
+use crate::module::{MODULE_INFO_ENTRY_NAME, find_module_attr, parse_module_class_file};
+use ristretto_classfile::{ClassAccessFlags, ClassFile, FieldAccessFlags, MethodAccessFlags};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+/// Severity level for a [`ValidationIssue`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValidationSeverity {
+    /// Informational warning that does not fail validation on its own.
+    Warning,
+    /// Validation failure causing `jar --validate` to return a non-zero exit code.
+    Error,
+}
+
+/// A single diagnostic produced by [`validate_jar`] or [`validate_jar_bytes`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidationIssue {
+    /// Severity of the issue.
+    pub severity: ValidationSeverity,
+    /// Human-readable OpenJDK-style diagnostic message.
+    pub message: String,
+}
+
+/// Aggregated result of validating a JAR archive.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidationReport {
+    /// All warnings and errors collected during validation.
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    /// Return `true` if no [`ValidationSeverity::Error`] issues were recorded.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self
+            .issues
+            .iter()
+            .any(|issue| issue.severity == ValidationSeverity::Error)
+    }
+
+    /// Return all error messages in order.
+    #[must_use]
+    pub fn errors(&self) -> Vec<&str> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == ValidationSeverity::Error)
+            .map(|issue| issue.message.as_str())
+            .collect()
+    }
+
+    /// Return all warning messages in order.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<&str> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == ValidationSeverity::Warning)
+            .map(|issue| issue.message.as_str())
+            .collect()
+    }
+
+    fn push_error(&mut self, message: impl Into<String>) {
+        self.issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: message.into(),
+        });
+    }
+
+    fn push_warning(&mut self, message: impl Into<String>) {
+        self.issues.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            message: message.into(),
+        });
+    }
+}
+
+/// Validate a JAR file on disk.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is not a readable ZIP archive.
+pub fn validate_jar(path: &Path) -> Result<ValidationReport> {
+    let bytes = fs::read(path)?;
+    validate_jar_bytes(&bytes)
+}
+
+/// Validate raw JAR archive bytes according to `OpenJDK` `jar --validate` rules.
+///
+/// # Errors
+///
+/// Returns an error if `bytes` cannot be opened as a ZIP archive.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential JAR validation phases matching OpenJDK Validator"
+)]
+pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
+    let mut report = ValidationReport::default();
+
+    // 1. Check duplicate central directory entries and duplicate local file headers directly on
+    //    the raw ZIP structures before ZipArchive may deduplicate or reject them.
+    let cd_counts = count_central_directory_headers(bytes);
+    let lfh_counts = count_local_file_headers(bytes);
+    let mut seen_dup_names: BTreeSet<&str> = BTreeSet::new();
+    for (name, &count) in &cd_counts {
+        if count > 1 {
+            seen_dup_names.insert(name.as_str());
+            report.push_error(format!(
+                "Warning: There were {count} central directory entries found for {name}"
+            ));
+        }
+        if let Some(&lcount) = lfh_counts.get(name)
+            && lcount > 1
+        {
+            seen_dup_names.insert(name.as_str());
+            report.push_error(format!(
+                "Warning: There were {lcount} local file headers found for {name}"
+            ));
+        }
+    }
+    for (name, &lcount) in &lfh_counts {
+        if lcount > 1 && !seen_dup_names.contains(name.as_str()) {
+            report.push_error(format!(
+                "Warning: There were {lcount} local file headers found for {name}"
+            ));
+        }
+    }
+
+    let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
+        Ok(archive) => archive,
+        Err(err) => {
+            if !report.is_valid() {
+                return Ok(report);
+            }
+            return Err(err.into());
+        }
+    };
+
+    // 2. Check entry names and read manifest, base entries, and versioned entries.
+    let mut manifest: Option<Manifest> = None;
+    let mut base_classes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut versioned_entries: BTreeMap<u16, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    let mut base_module_info: Option<Vec<u8>> = None;
+    let mut versioned_module_infos: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut has_versions_dir = false;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name()?.into_owned();
+
+        if !is_valid_jar_entry_name(&name) {
+            report.push_error(format!("Warning: entry name {name} is not valid"));
+            continue;
+        }
+
+        if entry.is_dir() {
+            if name.starts_with("META-INF/versions/") {
+                has_versions_dir = true;
+            }
+            continue;
+        }
+
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content)?;
+
+        if name.eq_ignore_ascii_case(MANIFEST_ENTRY_NAME) {
+            match Manifest::from_bytes(&content) {
+                Ok(parsed) => manifest = Some(parsed),
+                Err(err) => report.push_error(format!("invalid manifest: {err}")),
+            }
+            continue;
+        }
+
+        if let Some(rest) = name.strip_prefix("META-INF/versions/") {
+            has_versions_dir = true;
+            let Some((ver_str, inner)) = rest.split_once('/') else {
+                report.push_error(format!(
+                    "entry: {name}, invalid versioned entry outside release directory"
+                ));
+                continue;
+            };
+            let Ok(ver) = ver_str.parse::<u16>() else {
+                report.push_error(format!(
+                    "entry: {name}, invalid release version directory '{ver_str}'"
+                ));
+                continue;
+            };
+            if inner.is_empty() {
+                continue;
+            }
+            if inner == MODULE_INFO_ENTRY_NAME {
+                versioned_module_infos.insert(ver, content);
+            } else {
+                versioned_entries
+                    .entry(ver)
+                    .or_default()
+                    .insert(inner.to_string(), content);
+            }
+            continue;
+        }
+
+        if name == MODULE_INFO_ENTRY_NAME {
+            base_module_info = Some(content);
+        } else if !name.starts_with("META-INF/") && is_class_entry(&name) {
+            base_classes.insert(name, content);
+        }
+    }
+
+    // 3. Validate base module-info.class if present (and record exported packages for MR check).
+    let mut base_module_snapshot: Option<ModuleApiSnapshot> = None;
+    let mut exported_packages: Option<BTreeSet<String>> = None;
+    if let Some(mi_bytes) = &base_module_info {
+        match parse_module_class_file(mi_bytes) {
+            Ok(cf) => match ModuleApiSnapshot::from_class_file(&cf) {
+                Ok(snap) => {
+                    exported_packages = Some(snap.exported_packages.clone());
+                    base_module_snapshot = Some(snap);
+                }
+                Err(err) => report.push_error(format!("invalid module-info.class: {err}")),
+            },
+            Err(err) => report.push_error(format!("invalid module-info.class: {err}")),
+        }
+    }
+
+    // 4. Parse base classes and verify internal class name matches entry path.
+    let mut base_api: BTreeMap<String, ClassApiSnapshot> = BTreeMap::new();
+    for (entry_name, cls_bytes) in &base_classes {
+        match ClassFile::from_slice(cls_bytes) {
+            Ok(cf) => {
+                if let Err(msg) = verify_class_path_matches(&cf, entry_name, entry_name) {
+                    report.push_error(msg);
+                    continue;
+                }
+                if let Ok(snap) = ClassApiSnapshot::from_class_file(&cf) {
+                    base_api.insert(entry_name.clone(), snap);
+                }
+            }
+            Err(err) => {
+                report.push_error(format!("entry: {entry_name}, invalid class file: {err}"));
+            }
+        }
+    }
+
+    // 5. Validate versioned module-info.class entries.
+    for (&ver, mi_bytes) in &versioned_module_infos {
+        let full_name = format!("META-INF/versions/{ver}/{MODULE_INFO_ENTRY_NAME}");
+        if ver < 9 {
+            report.push_error(format!(
+                "{full_name} has invalid target release {ver} (must be >= 9)"
+            ));
+            continue;
+        }
+        match parse_module_class_file(mi_bytes) {
+            Ok(cf) => {
+                let max_major = 44u16.saturating_add(ver);
+                if cf.version.major() > max_major {
+                    report.push_error(format!(
+                        "{full_name} has class file version {}, but class file version {max_major} or less is required to target release {ver} of the Java Platform",
+                        cf.version.major()
+                    ));
+                    continue;
+                }
+                if let Ok(ver_snap) = ModuleApiSnapshot::from_class_file(&cf)
+                    && let Some(base_snap) = &base_module_snapshot
+                {
+                    if ver_snap.name != base_snap.name {
+                        report.push_error(format!(
+                            "entry: {full_name}, module name {} differs from base module {}",
+                            ver_snap.name, base_snap.name
+                        ));
+                    }
+                    if ver_snap.open != base_snap.open
+                        || ver_snap.exports != base_snap.exports
+                        || ver_snap.opens != base_snap.opens
+                        || ver_snap.uses != base_snap.uses
+                        || ver_snap.provides != base_snap.provides
+                    {
+                        report.push_error(format!(
+                            "entry: {full_name}, contains a module descriptor with different api from earlier version"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                report.push_error(format!(
+                    "entry: {full_name}, invalid module-info.class: {err}"
+                ));
+            }
+        }
+    }
+
+    // 6. Validate versioned classes across releases.
+    if has_versions_dir {
+        let is_mr = manifest.as_ref().is_some_and(Manifest::is_multi_release);
+        for (&ver, entries) in &versioned_entries {
+            let max_major = 44u16.saturating_add(ver);
+            for (rel_path, cls_bytes) in entries {
+                if !is_class_entry(rel_path) {
+                    continue;
+                }
+                let full_name = format!("META-INF/versions/{ver}/{rel_path}");
+                let cf = match ClassFile::from_slice(cls_bytes) {
+                    Ok(cf) => cf,
+                    Err(err) => {
+                        report.push_error(format!("entry: {full_name}, invalid class file: {err}"));
+                        continue;
+                    }
+                };
+
+                if cf.version.major() > max_major {
+                    report.push_error(format!(
+                        "{full_name} has class file version {}, but class file version {max_major} or less is required to target release {ver} of the Java Platform",
+                        cf.version.major()
+                    ));
+                    continue;
+                }
+                if ver < 9 {
+                    report.push_error(format!(
+                        "{full_name} has invalid target release {ver} (must be >= 9)"
+                    ));
+                    continue;
+                }
+
+                if let Err(msg) = verify_class_path_matches(&cf, rel_path, &full_name) {
+                    report.push_error(msg);
+                    continue;
+                }
+
+                // Compare against base entry if one exists.
+                if let Some(base_bytes) = base_classes.get(rel_path) {
+                    if base_bytes == cls_bytes {
+                        report.push_warning(format!(
+                            "Warning: entry {full_name} contains a class that\nis identical to an entry already in the jar"
+                        ));
+                    } else if is_mr
+                        && let (Some(base_snap), Ok(ver_snap)) = (
+                            base_api.get(rel_path),
+                            ClassApiSnapshot::from_class_file(&cf),
+                        )
+                        && base_snap != &ver_snap
+                    {
+                        report.push_error(format!(
+                            "entry: {full_name}, contains a class with different api from earlier version"
+                        ));
+                    }
+                } else if is_mr && cf.access_flags.contains(ClassAccessFlags::PUBLIC) {
+                    // New public class in versioned directory without a base counterpart.
+                    let is_concealed = exported_packages.as_ref().is_some_and(|exported| {
+                        let pkg = rel_path
+                            .rsplit_once('/')
+                            .map_or("", |(dir, _)| dir)
+                            .replace('/', ".");
+                        !exported.contains(&pkg)
+                    });
+                    if !is_concealed {
+                        report.push_error(format!(
+                            "entry: {full_name}, contains a new public class not found in base entries"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "JVM class files in JAR archives always use lowercase .class"
+)]
+fn is_class_entry(name: &str) -> bool {
+    name.ends_with(".class")
+}
+
+/// Return `true` if `name` is a valid, safe JAR archive entry name.
+#[must_use]
+pub fn is_valid_jar_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let trimmed = name.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject Windows drive letter prefixes such as `C:foo`.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        return false;
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scan ZIP central directory headers (`PK\x01\x02`) via the End of Central Directory record
+/// (`PK\x05\x06`) to count occurrences of each entry name, matching `OpenJDK`
+/// `Validator.checkDuplicateEntries`.
+fn count_central_directory_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    let mut counts = BTreeMap::new();
+    if bytes.len() < 22 {
+        return counts;
+    }
+
+    let min_eocd = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if bytes.get(pos..pos + 4) == Some(EOCD_SIG.as_slice()) {
+            eocd_pos = Some(pos);
+            break;
+        }
+        if pos == min_eocd {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd_pos else {
+        return counts;
+    };
+
+    let cd_size = u32::from_le_bytes([
+        bytes.get(eocd + 12).copied().unwrap_or(0),
+        bytes.get(eocd + 13).copied().unwrap_or(0),
+        bytes.get(eocd + 14).copied().unwrap_or(0),
+        bytes.get(eocd + 15).copied().unwrap_or(0),
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes.get(eocd + 16).copied().unwrap_or(0),
+        bytes.get(eocd + 17).copied().unwrap_or(0),
+        bytes.get(eocd + 18).copied().unwrap_or(0),
+        bytes.get(eocd + 19).copied().unwrap_or(0),
+    ]) as usize;
+    let cd_end = cd_offset.saturating_add(cd_size).min(bytes.len());
+
+    let mut offset = cd_offset;
+    while offset + 46 <= cd_end {
+        let Some(hdr) = bytes.get(offset..offset + 46) else {
+            break;
+        };
+        if hdr.get(0..4) != Some(CD_SIG.as_slice()) {
+            break;
+        }
+        let name_len = usize::from(u16::from_le_bytes([
+            hdr.get(28).copied().unwrap_or(0),
+            hdr.get(29).copied().unwrap_or(0),
+        ]));
+        let extra_len = usize::from(u16::from_le_bytes([
+            hdr.get(30).copied().unwrap_or(0),
+            hdr.get(31).copied().unwrap_or(0),
+        ]));
+        let comment_len = usize::from(u16::from_le_bytes([
+            hdr.get(32).copied().unwrap_or(0),
+            hdr.get(33).copied().unwrap_or(0),
+        ]));
+        let name_start = offset + 46;
+        let Some(name_bytes) = bytes.get(name_start..name_start + name_len) else {
+            break;
+        };
+        if let Ok(name) = std::str::from_utf8(name_bytes) {
+            *counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+        offset = name_start + name_len + extra_len + comment_len;
+    }
+
+    counts
+}
+
+/// Scan ZIP local file headers directly (`PK\x03\x04`) to count occurrences of each entry name,
+/// matching `OpenJDK` `Validator.checkDuplicateEntries`.
+fn count_local_file_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
+    const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+    let mut counts = BTreeMap::new();
+    let mut offset = 0usize;
+
+    while let Some(header) = bytes.get(offset..offset + 30) {
+        if header.get(0..4) != Some(LFH_SIG.as_slice()) {
+            break;
+        }
+        let flags = u16::from_le_bytes([
+            header.get(6).copied().unwrap_or(0),
+            header.get(7).copied().unwrap_or(0),
+        ]);
+        let compressed_size = u32::from_le_bytes([
+            header.get(18).copied().unwrap_or(0),
+            header.get(19).copied().unwrap_or(0),
+            header.get(20).copied().unwrap_or(0),
+            header.get(21).copied().unwrap_or(0),
+        ]) as usize;
+        let name_len = usize::from(u16::from_le_bytes([
+            header.get(26).copied().unwrap_or(0),
+            header.get(27).copied().unwrap_or(0),
+        ]));
+        let extra_len = usize::from(u16::from_le_bytes([
+            header.get(28).copied().unwrap_or(0),
+            header.get(29).copied().unwrap_or(0),
+        ]));
+
+        let name_start = offset + 30;
+        let Some(name_bytes) = bytes.get(name_start..name_start + name_len) else {
+            break;
+        };
+        if let Ok(name) = std::str::from_utf8(name_bytes) {
+            *counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+
+        let data_start = name_start + name_len + extra_len;
+        if (flags & 0x0008) != 0 {
+            // Data descriptor present: scan forward for next ZIP header signature.
+            let Some(next) = find_next_zip_signature(bytes, data_start) else {
+                break;
+            };
+            offset = next;
+        } else {
+            offset = data_start.saturating_add(compressed_size);
+        }
+    }
+
+    counts
+}
+
+fn find_next_zip_signature(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    while let Some(window) = bytes.get(pos..pos + 4) {
+        if window == [0x50, 0x4B, 0x03, 0x04] || window == [0x50, 0x4B, 0x01, 0x02] {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn verify_class_path_matches(
+    cf: &ClassFile<'_>,
+    rel_entry_path: &str,
+    display_entry_name: &str,
+) -> std::result::Result<(), String> {
+    let expected_internal = rel_entry_path
+        .strip_suffix(".class")
+        .unwrap_or(rel_entry_path);
+    let actual_internal = cf
+        .class_name()
+        .map_err(|err| format!("entry: {display_entry_name}, invalid class name: {err}"))?
+        .to_str_lossy();
+    if actual_internal != expected_internal {
+        return Err(format!(
+            "entry: {display_entry_name}, class name {actual_internal} does not match path {expected_internal}"
+        ));
+    }
+    Ok(())
+}
+
+/// Public/protected API fingerprint of a class file for multi-release JAR validation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClassApiSnapshot {
+    api_flags: u16,
+    super_class: Option<String>,
+    interfaces: BTreeSet<String>,
+    fields: BTreeSet<(String, String, u16)>,
+    methods: BTreeSet<(String, String, u16)>,
+}
+
+impl ClassApiSnapshot {
+    fn from_class_file(cf: &ClassFile<'_>) -> Result<Self> {
+        let cp = &cf.constant_pool;
+        let api_flag_mask = ClassAccessFlags::PUBLIC
+            | ClassAccessFlags::FINAL
+            | ClassAccessFlags::INTERFACE
+            | ClassAccessFlags::ABSTRACT
+            | ClassAccessFlags::ANNOTATION
+            | ClassAccessFlags::ENUM;
+        let api_flags = (cf.access_flags & api_flag_mask).bits();
+
+        let super_class = if cf.super_class == 0 {
+            None
+        } else {
+            Some(cp.try_get_class(cf.super_class)?.to_string())
+        };
+
+        let mut interfaces = BTreeSet::new();
+        for &iface_idx in &cf.interfaces {
+            interfaces.insert(cp.try_get_class(iface_idx)?.to_string());
+        }
+
+        let field_vis_mask = FieldAccessFlags::PUBLIC | FieldAccessFlags::PROTECTED;
+        let field_api_mask = FieldAccessFlags::PUBLIC
+            | FieldAccessFlags::PROTECTED
+            | FieldAccessFlags::STATIC
+            | FieldAccessFlags::FINAL;
+        let mut fields = BTreeSet::new();
+        for field in &cf.fields {
+            if field.access_flags.intersects(field_vis_mask) {
+                let name = cp.try_get_utf8(field.name_index)?.to_string();
+                let desc = cp.try_get_utf8(field.descriptor_index)?.to_string();
+                fields.insert((name, desc, (field.access_flags & field_api_mask).bits()));
+            }
+        }
+
+        let method_vis_mask = MethodAccessFlags::PUBLIC | MethodAccessFlags::PROTECTED;
+        let method_api_mask = MethodAccessFlags::PUBLIC
+            | MethodAccessFlags::PROTECTED
+            | MethodAccessFlags::STATIC
+            | MethodAccessFlags::FINAL
+            | MethodAccessFlags::ABSTRACT;
+        let mut methods = BTreeSet::new();
+        for method in &cf.methods {
+            if method.access_flags.intersects(method_vis_mask) {
+                let name = cp.try_get_utf8(method.name_index)?.to_string();
+                let desc = cp.try_get_utf8(method.descriptor_index)?.to_string();
+                methods.insert((name, desc, (method.access_flags & method_api_mask).bits()));
+            }
+        }
+
+        Ok(Self {
+            api_flags,
+            super_class,
+            interfaces,
+            fields,
+            methods,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModuleApiSnapshot {
+    name: String,
+    open: bool,
+    exported_packages: BTreeSet<String>,
+    exports: BTreeMap<String, BTreeSet<String>>,
+    opens: BTreeMap<String, BTreeSet<String>>,
+    uses: BTreeSet<String>,
+    provides: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ModuleApiSnapshot {
+    fn from_class_file(cf: &ClassFile<'_>) -> Result<Self> {
+        let cp = &cf.constant_pool;
+        let module = find_module_attr(cf).ok_or_else(|| {
+            crate::error::Error::InvalidModule("missing Module attribute".to_string())
+        })?;
+        let name = cp.try_get_module(module.module_name_index)?.to_string();
+        let open = module
+            .flags
+            .contains(ristretto_classfile::attributes::ModuleAccessFlags::OPEN);
+
+        let mut exported_packages = BTreeSet::new();
+        let mut exports = BTreeMap::new();
+        for exp in &module.exports {
+            let pkg = cp.try_get_package(exp.index)?.to_string().replace('/', ".");
+            exported_packages.insert(pkg.clone());
+            let mut targets = BTreeSet::new();
+            for &t in &exp.to_index {
+                targets.insert(cp.try_get_module(t)?.to_string());
+            }
+            exports.insert(pkg, targets);
+        }
+
+        let mut opens = BTreeMap::new();
+        for op in &module.opens {
+            let pkg = cp.try_get_package(op.index)?.to_string().replace('/', ".");
+            let mut targets = BTreeSet::new();
+            for &t in &op.to_index {
+                targets.insert(cp.try_get_module(t)?.to_string());
+            }
+            opens.insert(pkg, targets);
+        }
+
+        let mut uses = BTreeSet::new();
+        for &u in &module.uses {
+            uses.insert(cp.try_get_class(u)?.to_string());
+        }
+
+        let mut provides = BTreeMap::new();
+        for prov in &module.provides {
+            let service = cp.try_get_class(prov.index)?.to_string();
+            let mut impls = BTreeSet::new();
+            for &w in &prov.with_index {
+                impls.insert(cp.try_get_class(w)?.to_string());
+            }
+            provides.insert(service, impls);
+        }
+
+        Ok(Self {
+            name,
+            open,
+            exported_packages,
+            exports,
+            opens,
+            uses,
+            provides,
+        })
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests assert validation diagnostics"
+)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{
+        BaseType, ConstantPool, Field, FieldType, JAVA_11, JAVA_21, Method, Version,
+    };
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn synthetic_class(
+        internal_name: &str,
+        version: Version,
+        flags: ClassAccessFlags,
+        method_desc: &str,
+    ) -> Result<Vec<u8>> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(internal_name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let m_name = cp.add_utf8("value")?;
+        let m_desc = cp.add_utf8(method_desc)?;
+        let f_name = cp.add_utf8("count")?;
+        let f_desc = cp.add_utf8("I")?;
+        let cf = ClassFile {
+            version,
+            constant_pool: cp,
+            access_flags: flags,
+            this_class,
+            super_class,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: vec![],
+            }],
+            methods: vec![Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![],
+            }],
+            ..ClassFile::default()
+        };
+        let mut bytes = Vec::new();
+        cf.to_bytes(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn raw_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in entries {
+                zip.start_file(*name, opts)?;
+                zip.write_all(data)?;
+            }
+            zip.finish()?;
+        }
+        Ok(cursor.into_inner())
+    }
+
+    #[test]
+    fn test_validate_multi_release_api_consistency_and_errors() -> Result<()> {
+        let base_foo = synthetic_class("com/mr/Foo", JAVA_11, ClassAccessFlags::PUBLIC, "()I")?;
+        let v21_ok = synthetic_class("com/mr/Foo", JAVA_21, ClassAccessFlags::PUBLIC, "()I")?;
+        let v21_bad_api = synthetic_class(
+            "com/mr/Foo",
+            JAVA_21,
+            ClassAccessFlags::PUBLIC,
+            "()Ljava/lang/String;",
+        )?;
+        let v21_new_public =
+            synthetic_class("com/mr/Extra", JAVA_21, ClassAccessFlags::PUBLIC, "()I")?;
+        let mr_manifest = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+
+        // Valid multi-release JAR
+        let ok_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", mr_manifest),
+            ("com/mr/Foo.class", &base_foo),
+            ("META-INF/versions/21/com/mr/Foo.class", &v21_ok),
+        ])?;
+        let ok_report = validate_jar_bytes(&ok_jar)?;
+        assert!(ok_report.is_valid(), "{:?}", ok_report.issues);
+
+        // API mismatch across releases -> Error
+        let bad_api_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", mr_manifest),
+            ("com/mr/Foo.class", &base_foo),
+            ("META-INF/versions/21/com/mr/Foo.class", &v21_bad_api),
+        ])?;
+        let bad_api_report = validate_jar_bytes(&bad_api_jar)?;
+        assert!(!bad_api_report.is_valid());
+        assert!(
+            bad_api_report
+                .errors()
+                .iter()
+                .any(|m| m.contains("different api from earlier version"))
+        );
+
+        // New public class in versioned dir not in base -> Error
+        let new_pub_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", mr_manifest),
+            ("com/mr/Foo.class", &base_foo),
+            ("META-INF/versions/21/com/mr/Extra.class", &v21_new_public),
+        ])?;
+        let new_pub_report = validate_jar_bytes(&new_pub_jar)?;
+        assert!(!new_pub_report.is_valid());
+        assert!(
+            new_pub_report
+                .errors()
+                .iter()
+                .any(|m| m.contains("new public class not found in base entries"))
+        );
+
+        // Classfile version too high for release 11 -> Error
+        let bad_ver_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", mr_manifest),
+            ("com/mr/Foo.class", &base_foo),
+            ("META-INF/versions/11/com/mr/Foo.class", &v21_ok),
+        ])?;
+        let bad_ver_report = validate_jar_bytes(&bad_ver_jar)?;
+        assert!(!bad_ver_report.is_valid());
+        assert!(
+            bad_ver_report
+                .errors()
+                .iter()
+                .any(|m| m.contains("has class file version 65"))
+        );
+
+        // Identical class produces a Warning (still valid)
+        let dup_cls_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", mr_manifest),
+            ("com/mr/Foo.class", &base_foo),
+            ("META-INF/versions/21/com/mr/Foo.class", &base_foo),
+        ])?;
+        let dup_cls_report = validate_jar_bytes(&dup_cls_jar)?;
+        assert!(dup_cls_report.is_valid());
+        assert!(
+            dup_cls_report
+                .warnings()
+                .iter()
+                .any(|m| m.contains("identical to an entry already in the jar"))
+        );
+
+        // Invalid entry name (`..`) -> Error
+        let bad_name_jar = raw_zip(&[
+            ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n"),
+            ("../evil.txt", b"nope"),
+        ])?;
+        let bad_name_report = validate_jar_bytes(&bad_name_jar)?;
+        assert!(!bad_name_report.is_valid());
+        assert!(
+            bad_name_report
+                .errors()
+                .iter()
+                .any(|m| m.contains("entry name ../evil.txt is not valid"))
+        );
+
+        Ok(())
+    }
+}

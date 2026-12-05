@@ -374,3 +374,83 @@ async fn multi_file_bytecode_and_warm_compiler_reuse() -> Result<(), Box<dyn Err
     assert!(third.iter().any(|event| event["type"] == "bytecode"));
     Ok(())
 }
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let val = |byte: u8| -> Result<u8, Box<dyn Error>> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte: {byte}").into()),
+        }
+    };
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for &[c0, c1, c2, c3] in bytes.as_chunks::<4>().0 {
+        let a = val(c0)?;
+        let b = val(c1)?;
+        out.push((a << 2) | (b >> 4));
+        if c2 != b'=' {
+            let c = val(c2)?;
+            out.push((b << 4) | (c >> 2));
+            if c3 != b'=' {
+                let d = val(c3)?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn compile_with_include_jar_emits_valid_runnable_jar() -> Result<(), Box<dyn Error>> {
+    let (java_home, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let requests = [json!({
+        "id": 9,
+        "action": "compile",
+        "javaVersion": 25,
+        "className": "example.Main",
+        "source": "package example;\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"jar-ok\");\n    }\n}\n",
+        "includeJar": true,
+    })];
+
+    let events = run_interactive(directory.path(), &java_home, &requests)?;
+    assert_eq!("done", events.last().ok_or("missing done event")?["type"]);
+    let jar_event = events
+        .iter()
+        .find(|event| event["type"] == "jar")
+        .ok_or("missing jar event")?;
+    assert_eq!("Main.jar", jar_event["filename"]);
+    let size = usize::try_from(jar_event["size"].as_u64().ok_or("missing jar size")?)?;
+    assert!(size > 0);
+    let entries = jar_event["entries"]
+        .as_array()
+        .ok_or("jar entries not array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(entries.contains(&"META-INF/MANIFEST.MF"));
+    assert!(entries.contains(&"example/Main.class"));
+
+    let b64 = jar_event["base64"].as_str().ok_or("missing jar base64")?;
+    let jar_bytes = decode_base64(b64)?;
+    assert_eq!(size, jar_bytes.len());
+
+    let listed = ristretto_jar::list_jar_bytes(&jar_bytes)?;
+    assert!(listed.iter().any(|e| e.name == "example/Main.class"));
+    let report = ristretto_jar::validate_jar_bytes(&jar_bytes)?;
+    assert!(
+        report.is_valid(),
+        "unexpected jar issues: {:?}",
+        report.issues
+    );
+    let desc = ristretto_jar::describe_module_bytes(&jar_bytes, None, Some("Main.jar"), None)?;
+    assert_eq!(desc.main_class.as_deref(), Some("example.Main"));
+    Ok(())
+}
