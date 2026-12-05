@@ -47,6 +47,7 @@ tokio = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 walkdir = { workspace = true }
 

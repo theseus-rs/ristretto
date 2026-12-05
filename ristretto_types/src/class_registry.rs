@@ -1,10 +1,10 @@
 use crate::{Result, Thread, VM};
 use ahash::{AHashMap, AHashSet};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use ristretto_classfile::{JAVA_8, JavaStr};
 use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, GcObject, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_gc::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, Notify};
 

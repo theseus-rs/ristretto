@@ -14,9 +14,9 @@ def evidence():
                 'series': [{'offered': 100, 'completed': completed, 'backlog': 100 - completed}]}
     final = dict.fromkeys(['errors', 'live_objects', 'managed_bytes', 'retired_bytes', 'root_pages',
                           'pending_barriers', 'pending_request'], 0)
-    final.update(completed=197, checksum=197 * 42, finalizations=1, finished=1)
+    final.update(root_pages=16, completed=197, checksum=197 * 42, finalizations=1, finished=1)
     return options, {'schema': 1, 'options': options, 'cross_origin_isolated': True,
-        'warmup': phase(100), 'measurement': phase(97), 'after_teardown': final,
+        'initial_root_pages': 16, 'warmup': phase(100), 'measurement': phase(97), 'after_teardown': final,
         'initial_memory_bytes': 65536, 'final_memory_bytes': 131072}
 
 
@@ -31,6 +31,7 @@ class BrowserEvidenceTests(unittest.TestCase):
         mutations = [lambda r: r['measurement'].__setitem__('unfinished', 0),
             lambda r: r['measurement']['histograms']['arrival'].__setitem__('count', 98),
             lambda r: r['after_teardown'].__setitem__('retired_bytes', 1),
+            lambda r: r['after_teardown'].__setitem__('root_pages', 17),
             lambda r: r['after_teardown'].__setitem__('finalizations', 0),
             lambda r: r.__setitem__('cross_origin_isolated', False),
             lambda r: r['measurement']['histograms'].pop('poll'),

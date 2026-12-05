@@ -7,6 +7,8 @@
 
 use crate::management::dcmd;
 use crate::management::state::{ManagementState, VmFlagOrigin, VmFlagValue};
+#[cfg(target_family = "unix")]
+use portable_atomic::{AtomicI32, AtomicU64, Ordering};
 use ristretto_classloader::{Object, Value};
 use ristretto_gc::sync::RwLock;
 #[cfg(target_family = "unix")]
@@ -15,8 +17,6 @@ use ristretto_types::{JavaObject, Result, Thread, VM};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-#[cfg(target_family = "unix")]
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Maximum API v2 command frame payload accepted by the Attach Listener (1 MiB).

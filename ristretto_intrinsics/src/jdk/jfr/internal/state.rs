@@ -4,11 +4,11 @@
 //! required on `ristretto_vm::VM`.
 
 use crate::jdk::jfr::internal::metadata::MetadataSchema;
+use portable_atomic::{AtomicU64, Ordering};
 use ristretto_classloader::{Class, Value};
 use ristretto_types::Error::InternalError;
 use ristretto_types::{Result, VM};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;

@@ -373,7 +373,7 @@ pub(crate) fn compare_exchange<const N: usize>(
     if let Ok(addr) = usize::try_from(address)
         && addr >= MIN_FOREIGN_HOST_ADDRESS
     {
-        use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+        use portable_atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
         match N {
             1 => {

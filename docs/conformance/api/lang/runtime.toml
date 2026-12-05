@@ -250,3 +250,12 @@ jvm_args = ["--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED", "--add-opens=
 contended = true
 timeout_secs = 30
 expect = "jdk.internal.vm.Continuation supports multi-yield freeze/thaw, nested scopes, pin/unpin, stack traces, and exception cleanup with -ea; JDK 25 ThreadSnapshot captures platform and virtual thread snapshots."
+
+[[case]]
+id = "API.LANG.PROCESS_EXIT_STATUS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Concurrent short-lived children preserve distinct exit codes when waited on in reverse order, and repeated waitFor and exitValue calls agree."

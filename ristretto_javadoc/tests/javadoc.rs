@@ -266,17 +266,6 @@ fn assert_geometry_html_docs(out_dir: &Path) -> Result<(String, String), Box<dyn
     Ok((type_index, member_index))
 }
 
-fn local_openjdk_25_javadoc() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let binary = PathBuf::from(home)
-        .join(".ristretto")
-        .join("linux-x64")
-        .join("25")
-        .join("bin")
-        .join("javadoc");
-    binary.is_file().then_some(binary)
-}
-
 #[tokio::test]
 async fn test_generate_html_docs_reuse_and_openjdk_parity() -> Result<(), Box<dyn Error>> {
     let temp_dir = tempfile::tempdir()?;
@@ -327,7 +316,7 @@ async fn test_generate_html_docs_reuse_and_openjdk_parity() -> Result<(), Box<dy
     );
 
     // Differential parity against local OpenJDK 25 javadoc when installed.
-    if let Some(openjdk_javadoc) = local_openjdk_25_javadoc() {
+    if let Some(openjdk_javadoc) = ristretto_test_util::jdk::jdk25_tool("javadoc") {
         let jdk_out_dir = temp_dir.path().join("docs-jdk");
         let jdk_options = JavadocOptions::new()
             .output_directory(&jdk_out_dir)

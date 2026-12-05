@@ -121,6 +121,8 @@ pub struct Compiler {
         ))
     ))]
     retired_fast_functions: std::sync::Mutex<Vec<Arc<ristretto_jit::fast::FastFunction>>>,
+    /// Compilations which span a class redefinition cannot publish their old inline targets.
+    generation: std::sync::atomic::AtomicUsize,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
@@ -207,6 +209,7 @@ impl Compiler {
                 fast_cache: Arc::new(DashMap::new()),
                 fast_invocations: DashMap::new(),
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
+                generation: std::sync::atomic::AtomicUsize::new(0),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
                 metrics,
@@ -268,6 +271,8 @@ impl Compiler {
                 .retired_fast_functions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             for existing in retired.iter() {
                 existing.ic_table().reset_calls();
             }
@@ -277,9 +282,9 @@ impl Compiler {
                     retired.push(func.clone());
                 }
             }
-            drop(retired);
             self.fast_cache.clear();
             self.fast_invocations.clear();
+            drop(retired);
         }
     }
 
@@ -401,6 +406,7 @@ impl Compiler {
         {
             return None;
         }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let key = cache_key(method);
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.clone();
@@ -477,8 +483,16 @@ impl Compiler {
                 None
             }
         };
-        self.fast_cache.insert(key, compiled.clone());
-        compiled
+        // Publish under the same lock as invalidation. Concurrent compilations of the
+        // same method must share one cached function so every active IC remains reachable.
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return None;
+        }
+        self.fast_cache.entry(key).or_insert(compiled).clone()
     }
 }
 
@@ -635,6 +649,7 @@ struct VmInlineProvider<'a> {
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
+    target_pointer_width = "64",
     not(any(
         target_arch = "mips",
         target_arch = "mips64",

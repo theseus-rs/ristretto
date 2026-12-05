@@ -9,7 +9,6 @@
 use ristretto_javac::Compiler;
 use ristretto_jshell::{ConfigurationBuilder, FeedbackMode, JShell, JShellError, JShellOptions};
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -28,12 +27,6 @@ fn normalize_jshell_output(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25/bin/jshell");
-    candidate.is_file().then_some(candidate)
 }
 
 #[tokio::test]
@@ -341,7 +334,7 @@ async fn library_run_and_run_with_options_use_virtualized_vm_streams()
 
 #[tokio::test]
 async fn differential_parity_against_openjdk_25() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(openjdk_jshell) = openjdk_25_jshell_path() else {
+    let Some(openjdk_jshell) = ristretto_test_util::jdk::jdk25_tool("jshell") else {
         return Ok(());
     };
 

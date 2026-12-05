@@ -28,6 +28,8 @@ expect = "KeyPairGenerator (RSA/DSA), Signature (SHA256withRSA/SHA256withDSA) si
 
 [[case]]
 id = "API.SECURITY.EC_SIGNATURES_AND_ECDH"
+# Pure Java EC on instrumented Linux runners can exceed the default two minutes.
+timeout_secs = 300
 spec = ["sec", "crypto"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
@@ -74,3 +76,11 @@ spec = ["smartcardio", "sec"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "javax.smartcardio TerminalFactory, CommandAPDU, ResponseAPDU, and ATR conform to PC/SC and ISO 7816-4 specifications."
+
+[[case]]
+id = "API.SECURITY.JGSS_EXPORTED_NAMES"
+spec = ["jgss"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "sun.security.jgss.native" = "true" }
+expect = "Kerberos mechanism names keep their identity across GSS export and import. Distinct principals compare unequal, and an invalid exported-name token is rejected."
