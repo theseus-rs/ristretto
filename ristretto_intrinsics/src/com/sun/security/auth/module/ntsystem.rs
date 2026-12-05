@@ -337,8 +337,7 @@ mod windows_ffi {
         if let Ok(mut handles) = state.handles.lock() {
             handles.push(raw_usize);
         }
-        #[expect(clippy::cast_possible_wrap)]
-        Ok(raw_usize as i64)
+        Ok(u64::try_from(raw_usize).unwrap_or(0).cast_signed())
     }
 }
 
@@ -414,7 +413,7 @@ fn get_impersonation_token_impl<T: Thread + 'static>(
 )]
 pub async fn get_current<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
     #[cfg(target_os = "windows")]
     {
@@ -422,6 +421,7 @@ pub async fn get_current<T: Thread + 'static>(
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let mut parameters = parameters;
         let _debug = parameters.pop_bool()?;
         let _receiver = parameters.pop().ok();
         let _ = thread;
@@ -438,7 +438,7 @@ pub async fn get_current<T: Thread + 'static>(
 )]
 pub fn get_impersonation_token_0<T: Thread + 'static>(
     thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
     #[cfg(target_os = "windows")]
     {
@@ -446,6 +446,7 @@ pub fn get_impersonation_token_0<T: Thread + 'static>(
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let mut parameters = parameters;
         let _receiver = parameters.pop().ok();
         let _ = thread;
         Err(JavaError::UnsatisfiedLinkError(

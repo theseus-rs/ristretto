@@ -573,32 +573,6 @@ mod windows_lsa {
         ticket_to_creds(&resp.Ticket)
     }
 
-    fn extract_addresses(addresses_ptr: *mut *mut Krb5Address) -> Vec<(i32, Vec<u8>)> {
-        let mut addrs = Vec::new();
-        if addresses_ptr.is_null() {
-            return addrs;
-        }
-        let mut idx = 0usize;
-        loop {
-            // SAFETY: `addresses` is a NULL-terminated array of pointers.
-            let addr_ptr = unsafe { *addresses_ptr.add(idx) };
-            if addr_ptr.is_null() {
-                break;
-            }
-            // SAFETY: `addr_ptr` points to a valid `Krb5Address`.
-            let addr = unsafe { ptr::read_unaligned(addr_ptr) };
-            if !addr.contents.is_null() && addr.length > 0 {
-                let alen = usize::try_from(addr.length).unwrap_or(0);
-                // SAFETY: `addr.contents` has `alen` bytes.
-                let abytes = unsafe { std::slice::from_raw_parts(addr.contents, alen) }.to_vec();
-                addrs.push((addr.addrtype, abytes));
-            }
-            idx += 1;
-        }
-        addrs
-    }
-
-    #[expect(clippy::too_many_lines)]
     pub(super) fn acquire_default_tgt(e_types: &[i32]) -> Option<AcquiredCreds> {
         if e_types.is_empty() {
             return None;

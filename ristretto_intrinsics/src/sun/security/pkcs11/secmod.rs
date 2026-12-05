@@ -48,9 +48,7 @@ mod native {
         }
         #[cfg(windows)]
         {
-            // SAFETY: Queries an already-loaded Windows module via `GetModuleHandleExW`.
-            let lib =
-                unsafe { libloading::os::windows::Library::open_already_loaded(name) }.ok()?;
+            let lib = libloading::os::windows::Library::open_already_loaded(name).ok()?;
             Some(Library::from(lib))
         }
         #[cfg(not(any(unix, windows)))]

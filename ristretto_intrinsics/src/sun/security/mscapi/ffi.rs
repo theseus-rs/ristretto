@@ -62,15 +62,9 @@ pub(crate) async fn new_byte_array<T: Thread + 'static>(
 }
 
 pub(crate) fn handle_from_jlong(handle: i64) -> usize {
-    #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    {
-        handle as usize
-    }
+    usize::try_from(handle.cast_unsigned()).unwrap_or(0)
 }
 
 pub(crate) fn jlong_from_handle(handle: usize) -> i64 {
-    #[expect(clippy::cast_possible_wrap)]
-    {
-        handle as i64
-    }
+    u64::try_from(handle).unwrap_or(0).cast_signed()
 }
