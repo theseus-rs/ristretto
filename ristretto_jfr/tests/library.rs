@@ -548,7 +548,7 @@ fn build_synthetic_chunk(compressed: bool, start_nanos: i64, duration_nanos: i64
     {
         let mut body = Vec::new();
         write_i64(&mut body, 104, compressed);
-        write_i64(&mut body, 5_000_000, compressed);
+        write_i64(&mut body, 3_000_000, compressed); // same end tick as ObjectAllocationSample
         write_string(&mut body, Some("java.vendor"), compressed);
         write_string(&mut body, Some("Ristretto"), compressed);
         write_sized_record(&mut chunk, &body, compressed);
@@ -711,6 +711,31 @@ fn test_synthetic_compressed_and_uncompressed_round_trip() {
 }
 
 #[test]
+fn recording_scans_metadata_and_checkpoints_without_header_offsets() {
+    let mut indexed = Vec::new();
+    let mut unindexed = Vec::new();
+    for (start, compressed) in [(0, true), (1_000_000_000, false)] {
+        let mut chunk = build_synthetic_chunk(compressed, start, 1_000_000_000);
+        indexed.extend_from_slice(&chunk);
+        let mut header = ChunkHeader::parse(&chunk).expect("chunk header");
+        header.metadata_offset = 0;
+        header.constant_pool_offset = 0;
+        chunk
+            .get_mut(..CHUNK_HEADER_SIZE)
+            .expect("complete header")
+            .copy_from_slice(&header.encode());
+        unindexed.extend_from_slice(&chunk);
+    }
+    let expected = Recording::from_bytes(&indexed)
+        .expect("indexed recording")
+        .events()
+        .expect("indexed events");
+    assert_eq!(expected.len(), 12);
+    let scanned = Recording::from_bytes(&unindexed).expect("unindexed recording");
+    assert_eq!(scanned.events().expect("scanned events"), expected);
+}
+
+#[test]
 fn test_print_formats_text_exact_json_xml() {
     let bytes = build_synthetic_chunk(true, 1_700_000_000_000_000_000, 1_000_000_000);
     let recording = Recording::from_bytes(&bytes).expect("parse recording");
@@ -729,7 +754,7 @@ fn test_print_formats_text_exact_json_xml() {
     assert!(text.contains("uval = 4294967295"));
     assert!(text.contains("fval = 42.50%"));
     assert!(text.contains("freq = 1000 Hz"));
-    assert!(text.contains("addr = 0x000000007FFF1234"));
+    assert!(text.contains("addr = 0x7FFF1234"));
     assert!(text.contains("strCp = \"pooled-string-value\""));
     assert!(text.contains("strNull = N/A"));
 
@@ -762,36 +787,28 @@ fn test_print_formats_text_exact_json_xml() {
         .pointer("/recording/events")
         .and_then(serde_json::Value::as_array)
         .expect("events array");
-    assert_eq!(arr.len(), 6);
-    // Events are sorted per chunk by endTimeTicks (startTime + duration), matching OpenJDK:
-    // JVMInformation (1ms), ExecutionSample (2ms), ObjectAllocationSample (3ms),
-    // InitialSystemProperty (5ms), FileRead (6ms + 12ms = 18ms), AllTypes (4ms + 25ms = 29ms).
+    // Preserve the file order for tied end ticks. AllTypes starts fourth and finishes last.
+    let printed_types: Vec<_> = arr
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
     assert_eq!(
-        arr.first().and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String("jdk.JVMInformation".to_string()))
+        printed_types,
+        [
+            "jdk.JVMInformation",
+            "jdk.ExecutionSample",
+            "jdk.ObjectAllocationSample",
+            "jdk.InitialSystemProperty",
+            "jdk.FileRead",
+            "com.example.AllTypes",
+        ]
     );
     assert_eq!(
-        arr.get(3).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String(
-            "jdk.InitialSystemProperty".to_string()
-        ))
-    );
-    assert_eq!(
-        arr.get(4).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String("jdk.FileRead".to_string()))
-    );
-    assert_eq!(
-        arr.get(5).and_then(|v| v.get("type")),
-        Some(&serde_json::Value::String(
-            "com.example.AllTypes".to_string()
-        ))
-    );
-    assert_eq!(
-        arr.get(5).and_then(|v| v.pointer("/values/uval")),
+        arr.last().and_then(|v| v.pointer("/values/uval")),
         Some(&serde_json::json!(4_294_967_295u64))
     );
     assert_eq!(
-        arr.get(5).and_then(|v| v.pointer("/values/strNull")),
+        arr.last().and_then(|v| v.pointer("/values/strNull")),
         Some(&serde_json::Value::Null)
     );
     assert_eq!(
@@ -818,6 +835,36 @@ fn test_print_formats_text_exact_json_xml() {
     assert!(xml.contains("<event type=\"jdk.JVMInformation\">"));
     assert!(xml.contains("xsi:nil=\"true\""));
     assert!(!xml.contains("com.example.AllTypes"));
+}
+
+#[test]
+fn single_event_text_matches_the_filtered_recording() {
+    let bytes = build_synthetic_chunk(true, 1_700_000_000_000_000_000, 1_000_000_000);
+    let recording = Recording::from_bytes(&bytes).expect("recording");
+    let options = PrintOptions {
+        exact: true,
+        filter: EventFilter {
+            events: vec!["AllTypes".to_string()],
+            categories: Vec::new(),
+        },
+        ..PrintOptions::default()
+    };
+    let mut text = String::new();
+    format_events(&recording, &options, &mut text).expect("filtered recording");
+    let chunk = recording.chunks().first().expect("recording chunk");
+    let sample = chunk
+        .events()
+        .expect("decoded events")
+        .into_iter()
+        .find(|event| event.type_name == "com.example.AllTypes")
+        .expect("AllTypes event");
+    let single = ristretto_jfr::format_event(
+        &sample,
+        chunk.metadata.get_by_id(sample.type_id),
+        chunk,
+        &options,
+    );
+    assert_eq!(single.trim_end(), text.trim_end());
 }
 
 #[test]
@@ -980,6 +1027,41 @@ fn test_disassemble_and_assemble_round_trip() {
 }
 
 #[test]
+fn existing_recordings_survive_assemble_and_disassemble() {
+    let tmp = create_tempdir().expect("temporary repository");
+    let repo = tmp.path().join("repository");
+    let parts = tmp.path().join("disassembled");
+    std::fs::create_dir_all(&repo).expect("repository");
+    std::fs::create_dir_all(&parts).expect("output directory");
+    let first = build_synthetic_chunk(true, 1_700_000_000_000_000_000, 1_000_000_000);
+    let second = build_synthetic_chunk(true, 1_700_000_001_000_000_000, 1_000_000_000);
+    std::fs::write(repo.join("first.jfr"), &first).expect("first chunk");
+    std::fs::write(repo.join("second.jfr"), &second).expect("second chunk");
+    let joined = tmp.path().join("session.jfr");
+    std::fs::write(&joined, b"existing recording").expect("existing destination");
+    assert!(assemble(&repo, &joined).is_err());
+    assert_eq!(
+        std::fs::read(&joined).expect("preserved destination"),
+        b"existing recording"
+    );
+
+    std::fs::write(&joined, [first, second].concat()).expect("two-chunk recording");
+    let collision = parts.join("session_1.jfr");
+    std::fs::write(&collision, b"existing chunk").expect("existing chunk");
+    let options = DisassembleOptions {
+        output_dir: parts.clone(),
+        max_chunks: Some(1),
+        max_size: None,
+    };
+    assert!(disassemble(&joined, &options).is_err());
+    assert!(!parts.join("session_0.jfr").exists());
+    assert_eq!(
+        std::fs::read(&collision).expect("preserved chunk"),
+        b"existing chunk"
+    );
+}
+
+#[test]
 fn test_views_comprehensive() {
     let bytes = build_synthetic_chunk(true, 1_700_000_000_000_000_000, 1_000_000_000);
     let recording = Recording::from_bytes(&bytes).expect("parse");
@@ -1065,6 +1147,107 @@ fn test_jfc_profile_merge_and_error_cases() {
     assert!(def.set_option("gc", "bogus").is_err());
     assert!(def.set_option("class-loading", "maybe").is_err());
     assert!(Configuration::parse_xml("<not-jfc/>").is_err());
+}
+
+#[test]
+fn derived_controls_resolve_forward_references_and_use_selected_values() {
+    let xml = r#"<configuration version="2.0" label="Controls">
+        <event name="jdk.JavaMonitorEnter">
+            <setting name="enabled" control="monitor">false</setting>
+            <setting name="threshold" control="threshold">0 ns</setting>
+        </event>
+        <control>
+            <condition name="threshold" true="5 ms" false="20 ms">
+                <test name="monitor" operator="equal" value="true"/>
+            </condition>
+            <condition name="monitor" true="true" false="false">
+                <test name="mode" operator="equal" value="true"/>
+            </condition>
+            <selection name="mode" label="Mode" default="off">
+                <option name="off" label="Off">false</option>
+                <option name="on" label="On">true</option>
+            </selection>
+        </control></configuration>"#;
+
+    let mut config = Configuration::parse_xml(xml).expect("valid profile");
+    for (option, enabled, threshold) in [("on", "true", "5 ms"), ("off", "false", "20 ms")] {
+        config.set_option("mode", option).expect("selection");
+        let event = config.events.get("jdk.JavaMonitorEnter").expect("event");
+        assert_eq!(
+            event.settings.get("enabled").expect("enabled").value,
+            enabled
+        );
+        assert_eq!(
+            event.settings.get("threshold").expect("threshold").value,
+            threshold
+        );
+    }
+}
+
+#[test]
+fn configuration_preserves_setting_text_and_control_values() {
+    let xml = r#"<configuration version="2.0" label="text">
+      <event name="example.Event">
+        <setting name="message">  left &amp; right &#38; &#x2603; <![CDATA[<raw>]]>  </setting>
+        <setting name="choice" control="format"/>
+        <setting name="note" control="label"></setting>
+      </event>
+      <control>
+        <selection name="format" default="plain">
+          <option name="plain"/>
+          <option name="quoted">&lt;tag&gt; &quot;x&quot; &apos;y&apos;</option>
+        </selection>
+        <text name="label"><![CDATA[A<B]]> &#x26; C</text>
+      </control>
+    </configuration>"#;
+    let mut config = Configuration::parse_xml(xml).expect("parse configuration");
+    let settings = &config.events.get("example.Event").expect("event").settings;
+    assert_eq!(settings["message"].value, "  left & right & ☃ <raw>  ");
+    assert_eq!(settings["choice"].value, "");
+    config
+        .set_option("format", "quoted")
+        .expect("select format");
+    let settings = &config.events.get("example.Event").expect("event").settings;
+    assert_eq!(settings["choice"].value, "<tag> \"x\" 'y'");
+    assert_eq!(settings["note"].value, "A<B & C");
+    let reparsed = Configuration::parse_xml(&config.to_xml()).expect("round trip");
+    assert_eq!(config, reparsed);
+}
+
+#[test]
+fn malformed_setting_text_reports_the_xml_error() {
+    for body in ["&unknown;", "&#x110000;", "&#xZZ;"] {
+        let xml = format!(
+            r#"<configuration version="2.0"><event name="A"><setting name="value">{body}</setting></event></configuration>"#
+        );
+        assert!(Configuration::parse_xml(&xml).is_err(), "{body}");
+    }
+    assert!(
+        Configuration::parse_xml(
+            r#"<configuration version="2.0"><event name="A"><setting name="value">unfinished"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn configuration_rejects_incomplete_events_and_controls() {
+    for body in [
+        "",
+        "<event name='sample'/>",
+        "<event name='sample'><setting name='threshold'>10 ms</setting>",
+        "<control><selection name='mode'><option name='fast'>Fast</option></selection>",
+        "<control><condition name='on'><and><test name='mode' value='fast'/>",
+    ] {
+        let xml = format!("<configuration version='2.0' label='sample'>{body}");
+        assert!(Configuration::parse_xml(&xml).is_err(), "{xml}");
+    }
+    for valid in [
+        "<configuration version='2.0'/>",
+        "<configuration version='2.0'><control/></configuration>",
+    ] {
+        assert!(Configuration::parse_xml(valid).is_ok(), "{valid}");
+    }
 }
 
 #[test]

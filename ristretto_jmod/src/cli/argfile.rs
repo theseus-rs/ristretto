@@ -60,7 +60,11 @@ fn tokenize_argfile(content: &str) -> Vec<String> {
 
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == q {
+            if matches!(ch, '\n' | '\r') {
+                quote = None;
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            } else if ch == q {
                 quote = None;
             } else if ch == '\\' {
                 if let Some(escaped) = chars.next() {

@@ -92,11 +92,13 @@ impl InteractiveShell {
 
     pub(super) fn cmd_monitor<W1: Write>(&mut self, rest: &str, stdout: &mut W1) {
         if rest.trim().is_empty() {
-            for (idx, cmd) in self.monitors.iter().enumerate() {
-                let _ = writeln!(stdout, "{}: {cmd}", idx + 1);
+            for (id, cmd) in &self.monitors {
+                let _ = writeln!(stdout, "{id}: {cmd}");
             }
         } else {
-            self.monitors.push(rest.trim().to_string());
+            self.monitors
+                .insert(self.next_monitor_id, rest.trim().to_string());
+            self.next_monitor_id += 1;
         }
     }
 
@@ -105,10 +107,10 @@ impl InteractiveShell {
             .trim()
             .parse::<usize>()
             .map_err(|_| Error::InvalidCommand("Usage: unmonitor <monitor#>".to_string()))?;
-        if num == 0 || num > self.monitors.len() {
-            return Err(Error::NotFound(format!("monitor #{num} not found")));
-        }
-        let removed = self.monitors.remove(num - 1);
+        let removed = self
+            .monitors
+            .remove(&num)
+            .ok_or_else(|| Error::NotFound(format!("monitor #{num} not found")))?;
         let _ = writeln!(stdout, "Unmonitoring {num}: {removed}");
         Ok(())
     }
@@ -428,19 +430,29 @@ impl InteractiveShell {
         let (kind, class_name, field_name) = parse_watch_args(rest)?;
         if let Some(session) = self.session.as_mut() {
             session.clear_watchpoint(&class_name, &field_name, kind)?;
-            let _ = writeln!(stdout, "Removed: watchpoint {class_name}.{field_name}");
-        } else if let Some(idx) = self
-            .pending_watchpoints
-            .iter()
-            .position(|(c, f, _)| c == &class_name && f == &field_name)
-        {
-            self.pending_watchpoints.remove(idx);
-            let _ = writeln!(stdout, "Removed: watchpoint {class_name}.{field_name}");
         } else {
-            return Err(Error::NotFound(format!(
-                "Not found: watchpoint {class_name}.{field_name}"
-            )));
+            let mut found = false;
+            self.pending_watchpoints
+                .retain_mut(|(class, field, active)| {
+                    if class != &class_name || field != &field_name {
+                        return true;
+                    }
+                    let remaining = active.without(kind);
+                    found |= remaining != Some(*active);
+                    if let Some(remaining) = remaining {
+                        *active = remaining;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !found {
+                return Err(Error::NotFound(format!(
+                    "Not found: watchpoint {class_name}.{field_name}"
+                )));
+            }
         }
+        let _ = writeln!(stdout, "Removed: watchpoint {class_name}.{field_name}");
         Ok(())
     }
 

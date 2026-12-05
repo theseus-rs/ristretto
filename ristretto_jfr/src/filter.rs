@@ -2,6 +2,7 @@
 
 use crate::event::RecordedEvent;
 use crate::metadata::{Metadata, TypeDescriptor};
+use crate::value::Value;
 
 /// Matches `text` against an OpenJDK-style glob `pattern` supporting `*` (zero or more chars)
 /// and `?` (single char).
@@ -142,7 +143,7 @@ pub enum FilterTarget {
     Event,
     /// Match against `@Category` annotations.
     Category,
-    /// Match against thread names referenced by the event.
+    /// Match the Java name of the thread that committed the event.
     Thread,
 }
 
@@ -170,22 +171,23 @@ impl FilterRule {
             FilterTarget::Event => matches_event_name(&self.patterns, &event.type_name),
             FilterTarget::Category => type_desc
                 .is_some_and(|td| matches_categories(&self.patterns, &td.categories(metadata))),
-            FilterTarget::Thread => {
-                let threads = event.referenced_thread_names();
-                threads
-                    .iter()
-                    .any(|t| self.patterns.iter().any(|p| matches_glob(p, t)))
-            }
+            FilterTarget::Thread => event
+                .fields
+                .get("eventThread")
+                .and_then(Value::as_struct)
+                .and_then(|thread| thread.fields.get("javaName"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    self.patterns
+                        .iter()
+                        .any(|pattern| matches_glob(pattern, name))
+                }),
         }
     }
 }
 
-/// Ordered include/exclude filter chain used by `jfr scrub`.
-///
-/// Matches `OpenJDK` `jfr scrub` semantics:
-/// - If any include rule is present before the first exclude rule (or if only include rules exist),
-///   an event starts excluded unless an include rule matches it; otherwise it starts included.
-/// - Subsequent rules are applied in the exact order specified.
+/// Include and exclude rules for `jfr scrub`. An event must satisfy each rule.
+/// Within a rule, any of its patterns can match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrubFilter {
     /// Ordered sequence of include and exclude rules.
@@ -212,21 +214,13 @@ impl ScrubFilter {
         type_desc: Option<&TypeDescriptor>,
         metadata: &Metadata,
     ) -> bool {
-        if self.rules.is_empty() {
-            return true;
-        }
-        // Per OpenJDK ScrubCommand: if the first rule is an include rule, start with `false`;
-        // if the first rule is an exclude rule, start with `true`.
-        let mut keep = self
-            .rules
-            .first()
-            .is_some_and(|r| r.action == FilterAction::Exclude);
-        for rule in &self.rules {
-            if rule.matches(event, type_desc, metadata) {
-                keep = rule.action == FilterAction::Include;
+        self.rules.iter().all(|rule| {
+            let matched = rule.matches(event, type_desc, metadata);
+            match rule.action {
+                FilterAction::Include => matched,
+                FilterAction::Exclude => !matched,
             }
-        }
-        keep
+        })
     }
 }
 

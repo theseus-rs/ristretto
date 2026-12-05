@@ -944,6 +944,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_cycle_colors_preserve_survival_age_identity_and_generation() {
+        let header = ObjectHeader {
+            mark_word: AtomicU64::new(IS_REFERENCE_BIT),
+            type_id: FIRST_DYNAMIC_TYPE_ID,
+            aux: 0,
+        };
+        assert_eq!(header.mark_color(), 0);
+        assert_eq!(header.get_or_init_id(|| 47), 47);
+        for (color, age) in [
+            (MarkColor::FULL_A, 1),
+            (MarkColor::FULL_B, 2),
+            (MarkColor::FULL_A, 3),
+            (MarkColor::FULL_B, 3),
+        ] {
+            assert!(!header.is_marked(color));
+            assert!(header.try_mark(color));
+            assert!(!header.try_mark(color));
+            assert_eq!(header.bump_age(), age);
+            assert_eq!(header.mark_color(), color.bits);
+            assert_eq!(header.existing_id(), Some(47));
+            assert!(header.is_reference_object());
+        }
+        header.set_old();
+        assert!(header.try_mark(MarkColor::FULL_A));
+        assert!(header.is_old());
+        assert_eq!(header.bump_age(), 3);
+    }
+
+    #[test]
     fn type_table_registers_past_legacy_65k_cap() {
         let table = TypeTable::new();
         let target_count = 66_000usize;

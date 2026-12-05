@@ -1,5 +1,8 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.jar.*;
 import java.util.zip.*;
 import support.Checks;
@@ -60,6 +63,90 @@ public class Test {
         crc.update("123456789".getBytes(StandardCharsets.US_ASCII));
         Checks.assertEquals(crc.getValue(), 0xCBF43926L, "CRC32 known vector");
 
+        randomAccessZip(payload);
+        legacyEncodedZip();
         System.out.println("API.IONIO.ZIP_JAR_GZIP passed");
+    }
+
+    private static void legacyEncodedZip() throws Exception {
+        Path path = Files.createTempFile("zip-latin1", ".zip");
+        String[] names = {"café", "cafè", "ascii"};
+        try {
+            try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(path), StandardCharsets.ISO_8859_1)) {
+                out.setComment("résumé");
+                for (int i = 0; i < names.length; i++) {
+                    ZipEntry entry = new ZipEntry(names[i]);
+                    entry.setComment("pièce " + i);
+                    out.putNextEntry(entry);
+                    out.write(i + 1);
+                    out.closeEntry();
+                }
+            }
+            try (ZipFile zip = new ZipFile(path.toFile(), StandardCharsets.ISO_8859_1)) {
+                Checks.assertEquals("résumé", zip.getComment(), "archive comment in the requested charset");
+                for (int i = 0; i < names.length; i++) {
+                    ZipEntry entry = zip.getEntry(names[i]);
+                    Checks.assertEquals(names[i], entry.getName(), "exact legacy-encoded name");
+                    try (InputStream input = zip.getInputStream(entry)) {
+                        Checks.assertEquals(i + 1, input.read(), "payload for each distinct name");
+                        Checks.assertEquals(-1, input.read(), "end of entry");
+                    }
+                    Checks.assertEquals("pièce " + i, entry.getComment(), "entry comment in the requested charset");
+                }
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void randomAccessZip(byte[] payload) throws Exception {
+        Path file = Files.createTempFile("zip-access", ".zip");
+        try {
+            CRC32 checksum = new CRC32();
+            checksum.update(payload);
+            byte[] extra = {0x34, 0x12, 2, 0, 4, 5};
+            try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(file))) {
+                out.setComment("archive comment");
+                out.putNextEntry(new ZipEntry("assets/"));
+                out.closeEntry();
+                for (int method : new int[] {ZipEntry.STORED, ZipEntry.DEFLATED}) {
+                    ZipEntry entry = new ZipEntry("assets/café-" + method);
+                    entry.setMethod(method);
+                    entry.setSize(payload.length);
+                    entry.setCrc(checksum.getValue());
+                    entry.setComment("entry comment");
+                    entry.setExtra(extra);
+                    out.putNextEntry(entry);
+                    out.write(payload);
+                    out.closeEntry();
+                }
+            }
+            try (ZipFile zip = new ZipFile(file.toFile())) {
+                Checks.assertEquals(3, zip.size(), "central directory size");
+                Checks.assertEquals("archive comment", zip.getComment(), "archive comment");
+                Checks.assertTrue(zip.getEntry("assets").isDirectory(), "directory lookup without slash");
+                Checks.assertTrue(zip.getEntry("absent") == null, "absent entry");
+                for (int method : new int[] {ZipEntry.STORED, ZipEntry.DEFLATED}) {
+                    ZipEntry e = zip.getEntry("assets/café-" + method);
+                    Checks.assertEquals(method, e.getMethod(), "compression method");
+                    Checks.assertEquals((long) payload.length, e.getSize(), "uncompressed size");
+                    Checks.assertEquals(checksum.getValue(), e.getCrc(), "entry CRC");
+                    Checks.assertEquals("entry comment", e.getComment(), "entry comment");
+                    Checks.assertTrue(Arrays.equals(extra, e.getExtra()), "extra field");
+                    try (InputStream input = zip.getInputStream(e)) {
+                        Checks.assertEquals(2L, input.skip(2), "skip prefix");
+                        byte[] slice = new byte[9];
+                        Checks.assertEquals(4, input.read(slice, 3, 4), "partial read");
+                        Checks.assertTrue(Arrays.equals(Arrays.copyOfRange(payload, 2, 6),
+                                Arrays.copyOfRange(slice, 3, 7)), "partial contents");
+                        Checks.assertTrue(Arrays.equals(Arrays.copyOfRange(payload, 6, payload.length),
+                                Checks.readAllBytes(input)), "remaining contents");
+                        Checks.assertEquals(-1, input.read(), "end of entry");
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
     }
 }

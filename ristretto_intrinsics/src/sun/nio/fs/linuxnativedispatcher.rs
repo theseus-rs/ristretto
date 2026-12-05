@@ -245,12 +245,7 @@ pub async fn endmntent<T: Thread + 'static>(
 
 /// `LinuxNativeDispatcher.posix_fadvise(IJJI)I`
 ///
-/// Issues a `posix_fadvise` advice hint on the supplied file descriptor. On non-Linux
-/// platforms we return 0 (success) since the advice is purely advisory. On Linux, errors
-/// are surfaced as a `UnixException`.
-///
-/// Note that the JDK passes the descriptor as a managed handle; on platforms where it does
-/// not correspond to a real OS file descriptor we simply ignore the call.
+/// Returns the native advice status on Linux, preserving Java long offsets on 32-bit glibc.
 #[intrinsic_method(
     "sun/nio/fs/LinuxNativeDispatcher.posix_fadvise(IJJI)I",
     GreaterThanOrEqual(JAVA_21)
@@ -266,10 +261,15 @@ pub fn posix_fadvise<T: Thread + 'static>(
 
     #[cfg(target_os = "linux")]
     {
+        #[cfg(not(all(target_env = "gnu", target_pointer_width = "32")))]
+        use libc::posix_fadvise as advise;
+        #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+        use libc::posix_fadvise64 as advise;
+
         #[expect(unsafe_code)]
         // SAFETY: `posix_fadvise` takes only scalar arguments and returns an error code on invalid
         // descriptors or parameters.
-        let result = unsafe { libc::posix_fadvise(fd, offset, len, advice) };
+        let result = unsafe { advise(fd, offset, len, advice) };
         Ok(Some(Value::Int(result)))
     }
     #[cfg(not(target_os = "linux"))]

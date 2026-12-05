@@ -1,7 +1,7 @@
 use ahash::AHashMap;
 use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-use ristretto_classloader::{GcObject, Value};
+use ristretto_classloader::{Class, GcObject, Value};
 use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result, Thread, VM};
@@ -79,7 +79,7 @@ fn describe_method_type(value: Option<&GcObject>) -> String {
         .value("rtype")
         .ok()
         .and_then(|v| match v {
-            Value::Object(opt) => Some(describe_class(opt.as_ref())),
+            Value::Object(opt) => Some(Class::convert_to_descriptor(&describe_class(opt.as_ref()))),
             _ => None,
         })
         .unwrap_or_else(|| "V".to_string());
@@ -87,12 +87,9 @@ fn describe_method_type(value: Option<&GcObject>) -> String {
     if let Ok(ptypes) = view.value("ptypes")
         && let Ok((_, elements)) = ptypes.as_class_vec_ref()
     {
-        for (i, elem) in elements.iter().enumerate() {
-            if i > 0 {
-                params.push(',');
-            }
+        for elem in &elements {
             if let Value::Object(opt) = elem {
-                params.push_str(&describe_class(opt.as_ref()));
+                params.push_str(&Class::convert_to_descriptor(&describe_class(opt.as_ref())));
             }
         }
     }
@@ -284,6 +281,79 @@ mod tests {
             ]),
         )?;
         assert_eq!(found, Some(proxy_class));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_lookup_survives_method_descriptor_caching() -> Result<()> {
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        let method_type = async |descriptor: &str| -> Result<Value> {
+            let value = thread.invoke(
+                "java/lang/invoke/MethodType",
+                "fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+                &[descriptor.to_object(&thread).await?, Value::Object(None)],
+            ).await?;
+            Ok(value.expect("MethodType"))
+        };
+        let caller = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let proxy = thread
+            .class("java/util/function/BiFunction")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let implementation_type = method_type("(II)Ljava/lang/String;").await?;
+        let implementation = thread
+            .object(
+                "java/lang/invoke/MemberName",
+                "Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;B",
+                &[
+                    caller.clone(),
+                    "substring".to_object(&thread).await?,
+                    implementation_type.clone(),
+                    Value::Int(5),
+                ],
+            )
+            .await?;
+        let factory = method_type("(Ljava/lang/String;)Ljava/util/function/BiFunction;").await?;
+        let erased =
+            method_type("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;").await?;
+        let instantiated =
+            method_type("(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/String;").await?;
+        let arguments = vec![
+            caller,
+            "apply".to_object(&thread).await?,
+            factory.clone(),
+            erased,
+            implementation,
+            instantiated,
+        ];
+        let mut registration = arguments.clone();
+        registration.push(proxy.clone());
+        add_to_archive(thread.clone(), Parameters::new(registration))?;
+        for ty in [factory, implementation_type] {
+            thread
+                .invoke(
+                    "java/lang/invoke/MethodType",
+                    "toMethodDescriptorString()Ljava/lang/String;",
+                    &[ty],
+                )
+                .await?;
+        }
+        let found = find_from_archive(thread.clone(), Parameters::new(arguments.clone()))?;
+        assert_eq!(found, Some(proxy));
+        let mut different = arguments;
+        different.pop();
+        different.push(
+            method_type("(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/CharSequence;").await?,
+        );
+        assert_eq!(
+            find_from_archive(thread, Parameters::new(different))?,
+            Some(Value::Object(None))
+        );
         Ok(())
     }
 

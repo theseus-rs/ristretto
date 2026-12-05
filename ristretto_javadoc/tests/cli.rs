@@ -36,12 +36,20 @@ fn collect_relative_files(root: &Path) -> Result<BTreeSet<String>, Box<dyn Error
 fn test_cli_help_version_and_error_exit_codes() -> Result<(), Box<dyn Error>> {
     // --version with -J options
     let version = Command::new(JAVADOC_BIN)
+        .env("RISTRETTO_LOG", "ristretto_vm::vm::bootstrap=debug")
         .args(["-J-Duser.language=en", "-J-Xmx256m", "--version"])
         .output()?;
     assert_eq!(Some(0), version.status.code());
     let version_stdout = String::from_utf8_lossy(&version.stdout);
     assert!(
-        version_stdout.contains("javadoc"),
+        version_stdout.contains("Class file version Java "),
+        "{version_stdout}"
+    );
+    assert!(!version_stdout.contains('\x1b'));
+    assert!(
+        version_stdout
+            .lines()
+            .any(|line| line.starts_with("javadoc ")),
         "unexpected --version output: {version_stdout:?}"
     );
 

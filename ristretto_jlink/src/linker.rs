@@ -14,7 +14,7 @@ use crate::plugin::{
 use crate::release::{generate_release_file, is_windows_target};
 use crate::resolver::{ModuleGraph, ServiceBinding};
 use crate::source::{ModuleSource, discover_modules, validate_safe_relative_path};
-use ristretto_jimage::{ImageWriter, ResourceEntry};
+use ristretto_jimage::{Endian, ImageWriter, ResourceEntry};
 use ristretto_jmod::JmodSection;
 use std::fmt;
 use std::fs;
@@ -135,10 +135,10 @@ impl ImageLinker {
         fs::create_dir_all(output_dir)?;
 
         let (jimage_resources, jimage_size) = write_jimage(output_dir, &pool, self.options.endian)?;
-        let image_files = write_section_files(output_dir, &pool)?;
+        let windows_target = is_windows_target(&graph);
+        let image_files = write_section_files(output_dir, &pool, windows_target)?;
 
         // 8. Generate launcher scripts under `$OUTPUT/bin/` (after strip-native-commands).
-        let windows_target = is_windows_target(&graph);
         let mut launchers_created = Vec::with_capacity(resolved_launchers.len());
         for launcher in &resolved_launchers {
             let path =
@@ -278,11 +278,7 @@ const fn category_rank(category: PluginCategory) -> u8 {
     }
 }
 
-fn write_jimage(
-    output_dir: &Path,
-    pool: &ResourcePool,
-    endian: ristretto_jimage::Endian,
-) -> Result<(usize, u64)> {
+fn write_jimage(output_dir: &Path, pool: &ResourcePool, endian: Endian) -> Result<(usize, u64)> {
     let lib_dir = output_dir.join("lib");
     fs::create_dir_all(&lib_dir)?;
 
@@ -309,7 +305,11 @@ fn write_jimage(
     Ok((count, size))
 }
 
-fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> {
+fn write_section_files(
+    output_dir: &Path,
+    pool: &ResourcePool,
+    windows_target: bool,
+) -> Result<usize> {
     let mut written = 0usize;
 
     for entry in pool.entries() {
@@ -318,7 +318,7 @@ fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> 
         }
         validate_safe_relative_path(&entry.path)?;
 
-        let target = resolve_output_path(output_dir, entry)?;
+        let target = resolve_output_path(output_dir, entry, windows_target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -330,13 +330,25 @@ fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> 
     Ok(written)
 }
 
-fn resolve_output_path(output_dir: &Path, entry: &ResourcePoolEntry) -> Result<PathBuf> {
+fn resolve_output_path(
+    output_dir: &Path,
+    entry: &ResourcePoolEntry,
+    windows_target: bool,
+) -> Result<PathBuf> {
     let mut target = output_dir.to_path_buf();
     match entry.kind {
         ResourceKind::LegalNotice => {
             target.push("legal");
             validate_safe_relative_path(&entry.module)?;
             target.push(&entry.module);
+        }
+        ResourceKind::NativeLibrary
+            if windows_target
+                && [".dll", ".diz", ".pdb", ".map"]
+                    .iter()
+                    .any(|suffix| entry.path.ends_with(suffix)) =>
+        {
+            target.push("bin");
         }
         ResourceKind::Top => {}
         other => {
@@ -442,6 +454,43 @@ fn synthesize_saved_args(options: &JlinkOptions) -> Vec<String> {
     if options.bind_services {
         args.push("--bind-services".to_string());
     }
+    args.push(format!(
+        "--endian={}",
+        match options.endian {
+            Endian::Little => "little",
+            Endian::Big => "big",
+        }
+    ));
+    if options.ignore_signing_information {
+        args.push("--ignore-signing-information".to_string());
+    }
+    for (flag, patterns) in [
+        ("--exclude-files", &options.plugins.exclude_files),
+        ("--exclude-resources", &options.plugins.exclude_resources),
+    ] {
+        if !patterns.is_empty() {
+            args.push(format!("{flag}={}", patterns.option_value()));
+        }
+    }
+    if !options.plugins.include_locales.is_empty() {
+        args.push(format!(
+            "--include-locales={}",
+            options.plugins.include_locales.join(",")
+        ));
+    }
+    if options.plugins.dedup_legal_notices {
+        args.push(
+            if options.plugins.dedup_legal_notices_error_on_diff {
+                "--dedup-legal-notices=error-if-not-same-content"
+            } else {
+                "--dedup-legal-notices"
+            }
+            .to_string(),
+        );
+    }
+    for plugin in &options.plugins.disabled_plugins {
+        args.push(format!("--disable-plugin={plugin}"));
+    }
     if options.plugins.strip_debug {
         args.push("--strip-debug".to_string());
     }
@@ -500,4 +549,35 @@ fn quote_argfile_token(token: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_libraries_follow_the_target_image_layout() -> Result<()> {
+        let image = Path::new("image");
+        for (file, directory) in [
+            ("jli.dll", "bin"),
+            ("server/jvm.dll", "bin"),
+            ("server/jvm.diz", "bin"),
+            ("server/jvm.pdb", "bin"),
+            ("server/jvm.map", "bin"),
+            ("jvm.cfg", "lib"),
+            ("server/classes.jsa", "lib"),
+        ] {
+            let entry =
+                ResourcePoolEntry::new("java.base", file, ResourceKind::NativeLibrary, vec![]);
+            assert_eq!(
+                resolve_output_path(image, &entry, true)?,
+                image.join(directory).join(file)
+            );
+            assert_eq!(
+                resolve_output_path(image, &entry, false)?,
+                image.join("lib").join(file)
+            );
+        }
+        Ok(())
+    }
 }

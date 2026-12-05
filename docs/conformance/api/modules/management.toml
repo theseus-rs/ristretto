@@ -26,7 +26,7 @@ id = "API.MODULES.MANAGEMENT_THREADS"
 spec = ["mgmt"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "ThreadMXBean reports live threads, current thread ThreadInfo, thread counts, and deadlock checks accurately."
+expect = "ThreadMXBean preserves order and duplicates in zero-depth snapshots and reports CPU and user time for live, unknown and terminated threads. It also reports thread counts and deadlocks."
 
 [[case]]
 id = "API.MODULES.MANAGEMENT_RUNTIME_ARGUMENTS"
@@ -48,13 +48,14 @@ id = "API.MODULES.MANAGEMENT_DIAGNOSTIC_COMMANDS"
 spec = ["mgmt"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Platform DiagnosticCommand MBean exposes command metadata and executes help, vmVersion, vmUptime, vmFlags, and threadPrint."
+expect = "The platform DiagnosticCommand MBean advertises callable signatures, describes commands and flags, reports live system properties and threads, and performs an explicit collection."
 
 [[case]]
 id = "API.MODULES.MANAGEMENT_THREAD_DEADLOCK_AND_MONITORS"
 spec = ["mgmt"]
 java = "$all"
 contended = true
-timeout_secs = 30
+# Instrumented JIT startup and a full monitor dump can exceed 30s on a shared runner.
+timeout_secs = 60
 evidence = ["Test.java#main"]
-expect = "ThreadMXBean.dumpAllThreads reports held object monitors and contention counts accurately across threads."
+expect = "ThreadMXBean.dumpAllThreads reports held object monitors and contention counts accurately across threads. The management bean identifies both participants and their owners during an interruptible synchronizer deadlock."

@@ -1,3 +1,4 @@
+import java.io.FileInputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
@@ -55,6 +56,11 @@ public class Test {
             if (!windows) {
                 channel.truncate(5);
             }
+            MappedByteBuffer readOnly;
+            try (FileInputStream input = new FileInputStream(path.toFile())) {
+                readOnly = input.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, 2);
+            }
+            System.out.println("File mapped after input close: " + (char) readOnly.get(0));
             System.out.println("File gathered bytes: " + written);
             System.out.println("File scattered bytes: " + read);
             System.out.println("File payload: " + payload);

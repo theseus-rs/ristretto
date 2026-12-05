@@ -123,3 +123,29 @@ fn weak_target_in_allocating_block_retains_its_sweepable_children() -> Result<()
     assert!(weak.is_cleared());
     Ok(())
 }
+
+#[test]
+fn scheduling_headroom_tracks_managed_bytes_across_a_full_collection() {
+    const LIMIT: usize = 1024 * 1024;
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .max_heap_bytes(LIMIT)
+            .predictive_collection(true)
+            .build(),
+    );
+    let initial = gc.scheduling_statistics();
+    assert!(initial.enabled);
+    assert_eq!(initial.headroom_bytes, LIMIT);
+    let value = Vec::from([31u32; 8]);
+    let charge = Gc::allocation_size(&value).expect("managed charge");
+    let root = Gc::try_new(&gc, value).expect("allocate vector");
+    gc.collect_full().expect("complete collection");
+    let live = gc.scheduling_statistics();
+    assert_eq!(live.live_bytes, charge);
+    assert_eq!(live.headroom_bytes, LIMIT - charge);
+    drop(root);
+    gc.collect_full().expect("complete collection");
+    let retired = gc.scheduling_statistics();
+    assert_eq!(retired.live_bytes, 0);
+    assert_eq!(retired.headroom_bytes, initial.headroom_bytes);
+}

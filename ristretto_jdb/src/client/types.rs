@@ -158,6 +158,12 @@ pub struct MethodInfo {
 }
 
 impl MethodInfo {
+    /// Returns `true` if the final parameter accepts variable arguments (`ACC_VARARGS`).
+    #[must_use]
+    pub fn is_varargs(&self) -> bool {
+        (self.mod_bits & 0x0080) != 0
+    }
+
     /// Returns `true` if `ACC_STATIC` (`0x0008`) is set.
     #[must_use]
     pub fn is_static(&self) -> bool {

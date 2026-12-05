@@ -671,6 +671,18 @@ async fn run_test(
     // format that unrooted GC reference across the thread-shutdown await.
     let mut invocation_error = match vm.invoke_main(arguments).await {
         Ok(_) | Err(ristretto_vm::Error::Exit(0)) => None,
+        Err(ristretto_vm::Error::Throwable(thrown)) => {
+            let object = thrown.as_object_ref()?;
+            let class = object.class();
+            let message = object
+                .value("detailMessage")
+                .ok()
+                .and_then(|value| value.as_string().ok());
+            Some(message.map_or_else(
+                || class.name().to_string(),
+                |message| format!("{}: {message}", class.name()),
+            ))
+        }
         Err(error) => Some(error.to_string()),
     };
 

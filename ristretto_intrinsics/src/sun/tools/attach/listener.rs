@@ -7,6 +7,8 @@
 
 use crate::management::dcmd;
 use crate::management::state::{ManagementState, VmFlagOrigin, VmFlagValue};
+#[cfg(target_family = "unix")]
+use portable_atomic::{AtomicI32, AtomicU64, Ordering};
 use ristretto_classloader::{Object, Value};
 use ristretto_gc::sync::RwLock;
 #[cfg(target_family = "unix")]
@@ -15,8 +17,6 @@ use ristretto_types::{JavaObject, Result, Thread, VM};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-#[cfg(target_family = "unix")]
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Maximum API v2 command frame payload accepted by the Attach Listener (1 MiB).
@@ -499,14 +499,7 @@ async fn dispatch_properties<V: VM + 'static>(
     thread: &Arc<V::ThreadType>,
     agent_props: bool,
 ) -> Vec<u8> {
-    let method = if agent_props {
-        "serializeAgentPropertiesToByteArray()[B"
-    } else {
-        "serializePropertiesToByteArray()[B"
-    };
-    if let Ok(val) = thread
-        .try_invoke("jdk.internal.vm.VMSupport", method, &[] as &[Value])
-        .await
+    if let Ok(val) = crate::properties::serialized(thread, agent_props).await
         && let Ok(bytes) = val.as_byte_vec_ref()
     {
         let mut out = Vec::with_capacity(2 + bytes.len());

@@ -127,6 +127,9 @@ fn verify_tool_is_openjdk_25(tool_bin: &Path, is_java: bool) -> bool {
 #[must_use]
 pub fn find_openjdk_25_home(required_tools: &[&str], required_paths: &[&str]) -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(home) = env::var_os("RISTRETTO_JDK_25_HOME") {
+        expand_jdk_home_candidates(PathBuf::from(home), &mut candidates);
+    }
 
     if let (Some(home), Some(platform)) = (user_home_dir(), host_ristretto_platform()) {
         let platform_dir = home.join(".ristretto").join(platform);

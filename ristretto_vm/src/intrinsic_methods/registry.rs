@@ -196,9 +196,20 @@ mod tests {
 
     /// Get all the intrinsic methods for a given Java runtime targeting the specified OS / arch.
     async fn get_intrinsic_methods(version: &str, os: &str, arch: &str) -> Result<Vec<String>> {
-        let (_java_home, _java_version, class_loader) =
+        let (java_home, _java_version, class_loader) =
             runtime::version_class_loader_for_os(version, os, arch).await?;
-        let class_path = class_loader.class_path();
+        let mut entries: Vec<_> = class_loader.class_path().iter().cloned().collect();
+        if version == JAVA_8_VERSION {
+            // Java 8 installs the SunEC native declarations in its extension provider.
+            entries.push(ristretto_classloader::ClassPathEntry::new(
+                java_home
+                    .join("jre")
+                    .join("lib")
+                    .join("ext")
+                    .join("sunec.jar"),
+            ));
+        }
+        let class_path = ristretto_classloader::ClassPath::new(entries);
         let class_names = class_path.class_names().await?;
         let mut intrinsic_methods = Vec::new();
         for class_name in class_names {
@@ -252,6 +263,12 @@ mod tests {
         ];
 
         if version_major >= JAVA_11.java() {
+            // This Java fallback needs the primitive zero value supplied by the compiled
+            // try-finally adapter when a target throws.
+            required_methods.push(
+                "java/lang/invoke/MethodHandleImpl.tryFinally(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;"
+                    .to_string(),
+            );
             // Unsafe's Java implementations round field offsets to machine words. Ristretto
             // resolves these two exchanges against the addressed storage slot instead.
             required_methods.extend([
@@ -307,6 +324,11 @@ mod tests {
         if version_major == JAVA_17.java() {
             required_methods
                 .push("jdk/jfr/internal/JVM.setMethodSamplingInterval(JJ)V".to_string());
+            // The registry inventory groups architectures by OS. Windows ARM supplies a
+            // Java-level initializer for the JDK 17 system symbol lookup.
+            if os == "windows" {
+                required_methods.push("jdk/internal/foreign/SystemLookup.<clinit>()V".to_string());
+            }
             if os == "macos" {
                 required_methods
                     .push("jdk/net/MacOSXSocketOptions.getTcpkeepAliveProbes0(I)I".to_string());

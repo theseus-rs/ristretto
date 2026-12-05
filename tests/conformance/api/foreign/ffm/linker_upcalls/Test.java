@@ -26,6 +26,41 @@ public class Test {
         return Double.compare(da, db);
     }
 
+    private static long weightedSum(long a, long b, long c, long d, long e, long f, long g, long h, long i) {
+        return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;
+    }
+
+    private static MethodHandle nativeIdentity(Linker linker, Arena arena, ValueLayout layout) {
+        FunctionDescriptor signature = FunctionDescriptor.of(layout, layout);
+        MemorySegment callback = linker.upcallStub(MethodHandles.identity(layout.carrier()), signature, arena);
+        return linker.downcallHandle(callback, signature);
+    }
+
+    private static void checkScalarCallbacks(Linker linker, Arena arena) throws Throwable {
+        MethodHandle flag = nativeIdentity(linker, arena, ValueLayout.JAVA_BOOLEAN);
+        MethodHandle octet = nativeIdentity(linker, arena, ValueLayout.JAVA_BYTE);
+        MethodHandle half = nativeIdentity(linker, arena, ValueLayout.JAVA_SHORT);
+        MethodHandle codeUnit = nativeIdentity(linker, arena, ValueLayout.JAVA_CHAR);
+        if ((boolean) flag.invokeExact(false) || !(boolean) flag.invokeExact(true)
+                || (byte) octet.invokeExact((byte) -120) != -120
+                || (short) half.invokeExact((short) -30000) != -30000
+                || (char) codeUnit.invokeExact('\ufffe') != '\ufffe') {
+            throw new AssertionError("narrow integer callback");
+        }
+        MethodHandle single = nativeIdentity(linker, arena, ValueLayout.JAVA_FLOAT);
+        MethodHandle wide = nativeIdentity(linker, arena, ValueLayout.JAVA_DOUBLE);
+        if (Float.floatToRawIntBits((float) single.invokeExact(-0.0f)) != Float.floatToRawIntBits(-0.0f)
+                || (double) wide.invokeExact(-125.5) != -125.5) {
+            throw new AssertionError("floating point callback");
+        }
+        MemorySegment segment = arena.allocate(8);
+        MethodHandle pointer = nativeIdentity(linker, arena, ValueLayout.ADDRESS);
+        if (((MemorySegment) pointer.invokeExact(segment)).address() != segment.address()
+                || ((MemorySegment) pointer.invokeExact(MemorySegment.NULL)).address() != 0L) {
+            throw new AssertionError("address callback");
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
         Linker linker = Linker.nativeLinker();
         SymbolLookup stdlib = linker.defaultLookup();
@@ -123,6 +158,17 @@ public class Test {
                    .append(pairs.get(ValueLayout.JAVA_DOUBLE, i * 16L + 8L));
             }
             System.out.println("qsort_pairs=" + out);
+        }
+
+        // Nine arguments exercise stack slots in both directions on all supported ABIs.
+        try (Arena arena = Arena.ofConfined()) {
+            checkScalarCallbacks(linker, arena);
+            ValueLayout.OfLong l = ValueLayout.JAVA_LONG;
+            FunctionDescriptor desc = FunctionDescriptor.of(l, l, l, l, l, l, l, l, l, l);
+            MethodHandle target = MethodHandles.lookup().findStatic(Test.class, "weightedSum", desc.toMethodType());
+            MethodHandle roundTrip = linker.downcallHandle(linker.upcallStub(target, desc, arena), desc);
+            long sum = (long) roundTrip.invokeExact(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+            if (sum != 285L) throw new AssertionError("stack arguments: " + sum);
         }
 
         // 3. Repeated upcall stub creation and Arena.close() cleanup

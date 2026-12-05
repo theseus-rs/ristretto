@@ -155,9 +155,8 @@ pub async fn open_0<T: Thread + 'static>(
 
                 {
                     let mut file_descriptor = file_descriptor.as_object_mut()?;
-                    file_descriptor.set_value("fd", Value::Int(i32::try_from(fd)?))?;
+                    filedescriptor::set_file_descriptor(vm.as_ref(), &mut file_descriptor, fd)?;
                     if vm.java_class_file_version() >= &JAVA_11 {
-                        file_descriptor.set_value("handle", Value::Long(fd))?;
                         file_descriptor.set_value("append", Value::from(append))?;
                     }
                 }

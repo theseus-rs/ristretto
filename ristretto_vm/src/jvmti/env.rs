@@ -510,6 +510,11 @@ impl JvmtiEnv {
             .get(&thread_id)
             .await
             .ok_or(JvmtiError::InvalidThread)?;
+        // JDK 14 and later read Thread.isInterrupted() from the Java object.
+        // Older JDKs use the native interrupt flag for both reads and waits.
+        if let Ok(mut object) = handle.thread.java_object().await.as_object_mut() {
+            let _ = object.set_value("interrupted", Value::from(true));
+        }
         handle.thread.interrupt();
         Ok(())
     }
@@ -1349,19 +1354,17 @@ fn read_thread_metadata(thread_obj: &Value) -> (i32, Option<Value>, Option<Value
 }
 
 fn map_redefinition_error(msg: &str) -> JvmtiError {
-    if msg.contains("class names do not match") {
+    if msg.starts_with("class name changed") {
         JvmtiError::NamesDontMatch
-    } else if msg.contains("hierarchy") || msg.contains("superclass") || msg.contains("interface") {
+    } else if msg.starts_with("superclass changed") || msg.starts_with("interfaces changed") {
         JvmtiError::UnsupportedRedefinitionHierarchyChanged
-    } else if msg.contains("field") || msg.contains("schema") {
-        JvmtiError::UnsupportedRedefinitionSchemaChanged
-    } else if msg.contains("method added") {
+    } else if msg.starts_with("method added") {
         JvmtiError::UnsupportedRedefinitionMethodAdded
-    } else if msg.contains("method deleted") {
+    } else if msg.starts_with("method deleted") {
         JvmtiError::UnsupportedRedefinitionMethodDeleted
-    } else if msg.contains("class modifiers") {
+    } else if msg.starts_with("class modifiers") {
         JvmtiError::UnsupportedRedefinitionClassModifiersChanged
-    } else if msg.contains("method modifiers") {
+    } else if msg.starts_with("method modifiers") {
         JvmtiError::UnsupportedRedefinitionMethodModifiersChanged
     } else {
         JvmtiError::UnsupportedRedefinitionSchemaChanged

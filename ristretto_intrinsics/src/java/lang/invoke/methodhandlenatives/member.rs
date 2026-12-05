@@ -107,8 +107,8 @@ pub async fn get_members<T: Thread + 'static>(
     let mut classes_to_search = Vec::new();
     classes_to_search.push(class.clone());
 
-    // Add superclasses to search if SUPERCLASSES flag is set
-    if match_flags.contains(MemberNameFlags::SUPERCLASSES) {
+    // An interface search also visits the superclass chain.
+    if match_flags.intersects(MemberNameFlags::SUPERCLASSES | MemberNameFlags::INTERFACES) {
         let mut current_class = class.clone();
         while let Some(parent) = current_class.parent()? {
             classes_to_search.push(parent.clone());
@@ -129,8 +129,9 @@ pub async fn get_members<T: Thread + 'static>(
                 {
                     continue;
                 }
+                let descriptor = field.field_type().descriptor();
                 if let Some(sig) = &match_sig
-                    && field.field_type().to_string() != *sig
+                    && descriptor != *sig
                 {
                     continue;
                 }
@@ -142,7 +143,7 @@ pub async fn get_members<T: Thread + 'static>(
                 members.push((
                     class.clone(),
                     field.name().to_string(),
-                    field.field_type().to_string(),
+                    descriptor,
                     field.access_flags().bits(),
                     MemberNameFlags::IS_FIELD,
                     reference_kind,
@@ -210,6 +211,8 @@ pub async fn get_members<T: Thread + 'static>(
     };
 
     let skip = usize::try_from(skip).unwrap_or(0);
+    // The Java factory requests another page when the remaining count exceeds its buffer.
+    let remaining = members.len().saturating_sub(skip);
     let mut resolved_members = Vec::new();
 
     for (class, name, descriptor, modifiers, flags, reference_kind) in
@@ -229,13 +232,10 @@ pub async fn get_members<T: Thread + 'static>(
         return Err(InternalError("results is not an array".to_string()));
     };
 
-    let mut count = 0;
-    for (class_val, name_val, type_val, flags_val) in resolved_members {
-        if count >= results_array.len() {
-            break;
-        }
-
-        if let Some(Value::Object(Some(member_name_ref))) = results_array.get(count) {
+    for (index, (class_val, name_val, type_val, flags_val)) in
+        resolved_members.into_iter().enumerate()
+    {
+        if let Some(Value::Object(Some(member_name_ref))) = results_array.get(index) {
             let mut member_name = member_name_ref.as_reference_mut()?;
             if let FlatReferenceMut::Object(ref mut object) = member_name {
                 object.set_value("clazz", class_val)?;
@@ -244,10 +244,9 @@ pub async fn get_members<T: Thread + 'static>(
                 object.set_value("flags", flags_val)?;
             }
         }
-        count += 1;
     }
 
-    Ok(Some(Value::Int(i32::try_from(count)?)))
+    Ok(Some(Value::Int(i32::try_from(remaining)?)))
 }
 
 #[intrinsic_method(

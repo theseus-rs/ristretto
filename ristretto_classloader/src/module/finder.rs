@@ -262,13 +262,28 @@ impl ModulePathFinder {
         Ok(Self { modules })
     }
 
+    /// Loads module replacements from the launcher's upgrade module path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a module on the upgrade path cannot be read.
+    pub async fn from_upgrade_path(paths: &[PathBuf]) -> Result<Self> {
+        let mut finder = Self::new(paths).await?;
+        for reference in finder.modules.values_mut() {
+            reference.source = ModuleSource::Upgrade;
+        }
+        Ok(finder)
+    }
+
     /// Loads modules from paths (sync implementation).
     fn load_from_paths(paths: &[PathBuf]) -> Result<HashMap<String, ModuleReference>> {
         let mut modules = HashMap::new();
 
         for path in paths {
             if let Some(reference) = Self::read_module(path)? {
-                modules.insert(reference.name().to_string(), reference);
+                modules
+                    .entry(reference.name().to_string())
+                    .or_insert(reference);
             } else if path.is_dir() && !path.join("module-info.class").exists() {
                 Self::load_from_directory(path, &mut modules)?;
             }
@@ -285,9 +300,17 @@ impl ModulePathFinder {
         let Ok(entries) = std::fs::read_dir(path) else {
             return Ok(());
         };
+        let mut names = BTreeSet::new();
         for entry in entries.flatten() {
             if let Some(reference) = Self::read_module(&entry.path())? {
-                modules.insert(reference.name().to_string(), reference);
+                let name = reference.name();
+                if !names.insert(name.to_string()) {
+                    return Err(ModuleError::ResolutionFailed(format!(
+                        "Two versions of module {name} found in {}",
+                        path.display()
+                    )));
+                }
+                modules.entry(name.to_string()).or_insert(reference);
             }
         }
         Ok(())
@@ -385,13 +408,11 @@ impl ModulePathFinder {
         let mut content = String::new();
         std::io::Read::read_to_string(&mut manifest, &mut content).ok()?;
 
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(value) = line.strip_prefix("Automatic-Module-Name:") {
-                return Some(value.trim().to_string());
-            }
-        }
-        None
+        content
+            .parse::<crate::Manifest>()
+            .ok()?
+            .attribute("Automatic-Module-Name")
+            .map(str::to_owned)
     }
 
     fn read_exploded_module(path: &Path) -> Result<Option<ModuleReference>> {
@@ -616,6 +637,66 @@ mod tests {
             ["automatic.JAR", "child.module", "direct", "direct.module"]
                 .map(str::to_string)
                 .into()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn automatic_module_search_respects_manifest_scope_and_path_order() -> Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("one.jar");
+        let second = temp.path().join("two.jar");
+        let fallback = temp.path().join("file-name-2.0.jar");
+        for (path, manifest, pkg) in [
+            (
+                &first,
+                "automatic-module-name: selected.\r\n module\r\n",
+                "first",
+            ),
+            (
+                &second,
+                "Automatic-Module-Name: selected.module\r\n",
+                "second",
+            ),
+            (
+                &fallback,
+                "\r\nName: fixture\r\nAutomatic-Module-Name: entry.only\r\n",
+                "third",
+            ),
+        ] {
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(path)?);
+            let options = SimpleFileOptions::default();
+            jar.start_file("META-INF/MANIFEST.MF", options).unwrap();
+            write!(jar, "Manifest-Version: 1.0\r\n{manifest}\r\n")?;
+            jar.start_file(format!("{pkg}/Fixture.class"), options)
+                .unwrap();
+            jar.finish().unwrap();
+        }
+        for (winner, shadowed, pkg) in [(&first, &second, "first"), (&second, &first, "second")] {
+            let finder =
+                ModulePathFinder::new(&[winner.clone(), shadowed.clone(), fallback.clone()])
+                    .await?;
+            let selected = finder.find("selected.module").expect("manifest module");
+            assert_eq!(selected.location(), Some(winner));
+            assert!(selected.is_automatic());
+            assert_eq!(selected.descriptor().packages, [pkg.to_string()].into());
+            assert_eq!(
+                finder
+                    .find("file.name")
+                    .expect("filename module")
+                    .location(),
+                Some(&fallback)
+            );
+            assert!(finder.find("entry.only").is_none());
+            assert_eq!(finder.find_all().len(), 2);
+        }
+        assert!(
+            matches!(ModulePathFinder::new(&[temp.path().to_path_buf()]).await,
+            Err(ModuleError::ResolutionFailed(message)) if message.contains("selected.module"))
         );
         Ok(())
     }
