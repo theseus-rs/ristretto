@@ -25,6 +25,8 @@ expect = "KeyPairGenerator (RSA/DSA), Signature (SHA256withRSA/SHA256withDSA) si
 
 [[case]]
 id = "API.SECURITY.EC_SIGNATURES_AND_ECDH"
+# Pure Java EC on instrumented Linux runners can exceed the default two minutes.
+timeout_secs = 300
 spec = ["sec", "crypto"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]

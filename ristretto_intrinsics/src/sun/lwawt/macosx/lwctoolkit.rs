@@ -87,8 +87,11 @@ pub fn init_appkit<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _headless = parameters.pop_bool()?;
+    let headless = parameters.pop_bool()?;
     let _appkit_thread_group = parameters.pop_reference()?;
+    if headless {
+        return Ok(None);
+    }
     Err(JavaError::UnsatisfiedLinkError(
         "sun.lwawt.macosx.LWCToolkit.initAppkit(Ljava/lang/ThreadGroup;Z)V".to_string(),
     )
@@ -269,8 +272,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_appkit() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_init_appkit() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let headless = init_appkit(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::from(true)]),
+        )?;
+        assert_eq!(headless, None);
         let result = init_appkit(
             thread,
             Parameters::new(vec![Value::Object(None), Value::from(false)]),
@@ -279,6 +287,7 @@ mod tests {
             "sun.lwawt.macosx.LWCToolkit.initAppkit(Ljava/lang/ThreadGroup;Z)V",
             result.unwrap_err().to_string()
         );
+        Ok(())
     }
 
     #[tokio::test]

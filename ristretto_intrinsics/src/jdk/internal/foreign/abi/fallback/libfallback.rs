@@ -212,7 +212,7 @@ impl FfiTypeDesc {
 struct PreparedCif {
     rtype: FfiTypeDesc,
     arg_types: Vec<FfiTypeDesc>,
-    nfixedargs: usize,
+    nfixedargs: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -444,7 +444,10 @@ fn marshal_downcall_aarch64(
     indirect_ret_buf: &mut Vec<u8>,
 ) -> Result<bool> {
     let ptr_size = i64::try_from(size_of::<usize>())?;
-    let mut next_gpr = 0usize;
+    // Windows lays out all arguments to a variadic function in consecutive stack slots.
+    // After layout, the first eight slots are passed in x0 through x7.
+    let windows_variadic = cfg!(target_os = "windows") && cif.nfixedargs.is_some();
+    let mut next_gpr = if windows_variadic { 8 } else { 0 };
     let mut next_vec = 0usize;
     let mut stack_off = 0usize;
     // Large non-HFA struct return uses indirect pointer in x8.
@@ -470,11 +473,12 @@ fn marshal_downcall_aarch64(
             args.avalues_addr + i64::try_from(arg_idx)? * ptr_size,
         )
         .unwrap_or(0);
-        let is_macos_vararg = cfg!(target_os = "macos") && arg_idx >= cif.nfixedargs;
+        let is_macos_vararg =
+            cfg!(target_os = "macos") && cif.nfixedargs.is_some_and(|fixed| arg_idx >= fixed);
 
         match arg_ty {
             FfiTypeDesc::Void => {}
-            FfiTypeDesc::F32 => {
+            FfiTypeDesc::F32 if !windows_variadic => {
                 let bits = foreign_memory::read_f32(native_mem, val_ptr)
                     .unwrap_or(0.0)
                     .to_bits();
@@ -489,7 +493,7 @@ fn marshal_downcall_aarch64(
                     push_aligned_stack(stack_bytes, &mut stack_off, align, &bits.to_ne_bytes());
                 }
             }
-            FfiTypeDesc::F64 => {
+            FfiTypeDesc::F64 if !windows_variadic => {
                 let bits = foreign_memory::read_f64(native_mem, val_ptr)
                     .unwrap_or(0.0)
                     .to_bits();
@@ -511,7 +515,7 @@ fn marshal_downcall_aarch64(
                 } else {
                     (*alignment).max(8)
                 };
-                if let Some((is_double, count)) = arg_ty.hfa_info() {
+                if !windows_variadic && let Some((is_double, count)) = arg_ty.hfa_info() {
                     if !is_macos_vararg && next_vec + count <= 8 {
                         let elem_size = if is_double { 8 } else { 4 };
                         for k in 0..count {
@@ -595,6 +599,16 @@ fn marshal_downcall_aarch64(
                 }
             }
         }
+    }
+    if windows_variadic {
+        stack_bytes.resize(stack_off.next_multiple_of(8), 0);
+        for (reg, word) in frame.gpr_in[..8]
+            .iter_mut()
+            .zip(stack_bytes.as_chunks::<8>().0)
+        {
+            *reg = u64::from_ne_bytes(*word);
+        }
+        stack_bytes.drain(..stack_bytes.len().min(64));
     }
     Ok(used_indirect_ret)
 }
@@ -1119,7 +1133,8 @@ fn marshal_upcall_args_aarch64(
     }
 
     for (arg_idx, arg_ty) in cif.arg_types.iter().enumerate() {
-        let is_macos_vararg = cfg!(target_os = "macos") && arg_idx >= cif.nfixedargs;
+        let is_macos_vararg =
+            cfg!(target_os = "macos") && cif.nfixedargs.is_some_and(|fixed| arg_idx >= fixed);
         let bytes: Vec<u8> = match arg_ty {
             FfiTypeDesc::Void => Vec::new(),
             FfiTypeDesc::F32 => {
@@ -1798,7 +1813,7 @@ fn prep_cif_common<V: VM + ?Sized>(
     vm: &V,
     cif_addr: i64,
     abi: i32,
-    nfixedargs: i32,
+    nfixedargs: Option<i32>,
     ntotalargs: i32,
     rtype_ptr: i64,
     atypes_ptr: i64,
@@ -1806,7 +1821,8 @@ fn prep_cif_common<V: VM + ?Sized>(
     if abi != FFI_DEFAULT_ABI {
         return Ok(FFI_BAD_ABI);
     }
-    if cif_addr == 0 || nfixedargs < 0 || ntotalargs < nfixedargs {
+    if cif_addr == 0 || ntotalargs < 0 || nfixedargs.is_some_and(|n| !(0..=ntotalargs).contains(&n))
+    {
         return Ok(FFI_BAD_TYPEDEF);
     }
     let native_mem = vm.native_memory();
@@ -1814,7 +1830,7 @@ fn prep_cif_common<V: VM + ?Sized>(
         return Ok(FFI_BAD_TYPEDEF);
     };
     let ntotal = usize::try_from(ntotalargs)?;
-    let nfixed = usize::try_from(nfixedargs)?;
+    let nfixed = nfixedargs.map(usize::try_from).transpose()?;
     let ptr_size = i64::try_from(size_of::<usize>())?;
     let mut arg_types = Vec::with_capacity(ntotal);
     for idx in 0..ntotal {
@@ -1855,7 +1871,7 @@ pub fn ffi_prep_cif<T: Thread + 'static>(
     let abi = parameters.pop_int()?;
     let cif = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let status = prep_cif_common(vm.as_ref(), cif, abi, nargs, nargs, rtype, atypes)?;
+    let status = prep_cif_common(vm.as_ref(), cif, abi, None, nargs, rtype, atypes)?;
     Ok(Some(Value::Int(status)))
 }
 
@@ -1874,7 +1890,15 @@ pub fn ffi_prep_cif_var<T: Thread + 'static>(
     let abi = parameters.pop_int()?;
     let cif = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let status = prep_cif_common(vm.as_ref(), cif, abi, nfixedargs, ntotalargs, rtype, atypes)?;
+    let status = prep_cif_common(
+        vm.as_ref(),
+        cif,
+        abi,
+        Some(nfixedargs),
+        ntotalargs,
+        rtype,
+        atypes,
+    )?;
     Ok(Some(Value::Int(status)))
 }
 

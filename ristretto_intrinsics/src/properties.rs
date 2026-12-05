@@ -121,6 +121,11 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     let (language_owned, country_owned) = detect_default_locale();
     let country_owned = country_owned.unwrap_or_default();
 
+    #[cfg(target_os = "macos")]
+    if class_file_version.java() <= 11 {
+        properties.insert("awt.toolkit", "sun.lwawt.macosx.LWCToolkit".into());
+    }
+
     properties.insert("file.encoding", "UTF-8".into());
     properties.insert("file.separator", MAIN_SEPARATOR_STR.into());
 

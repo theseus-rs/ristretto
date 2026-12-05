@@ -52,7 +52,20 @@ pub(crate) fn find_signal_number(name: &str) -> i32 {
         "WINCH" => libc::SIGWINCH,
         "IO" => libc::SIGIO,
         "SYS" => libc::SIGSYS,
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "android",
+            all(
+                target_os = "linux",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "mips32r6",
+                    target_arch = "mips64r6",
+                    target_arch = "sparc",
+                    target_arch = "sparc64",
+                ))
+            )
+        ))]
         "STKFLT" => libc::SIGSTKFLT,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         "PWR" => libc::SIGPWR,
