@@ -13,6 +13,7 @@ pub mod opengl;
 #[cfg(target_os = "macos")]
 pub mod osxoffscreensurfacedata;
 pub mod pipe;
+pub(crate) mod software;
 pub mod surfacedata;
 #[cfg(target_os = "windows")]
 pub mod windows;

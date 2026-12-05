@@ -150,6 +150,11 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties
         .entry("sun.boot.library.path".to_string())
         .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
+    // Route JDK 25+ text layout through SunLayoutEngine native intrinsics rather than FFM lookup
+    // of symbols in the intrinsic-intercepted fontmanager library.
+    system_properties
+        .entry("sun.font.layout.ffm".to_string())
+        .or_insert_with(|| "false".to_string());
 
     let mut properties: Vec<Value> = Vec::with_capacity(system_properties.len());
     for (key, value) in system_properties {

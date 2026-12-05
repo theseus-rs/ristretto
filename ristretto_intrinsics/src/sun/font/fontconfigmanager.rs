@@ -1,3 +1,6 @@
+use crate::sun::font::engine::{
+    DiscoveredFace, FontEngine, detect_fontconfig_aa_hint, inspect_font_file,
+};
 use ristretto_classfile::JAVA_8;
 #[cfg(target_os = "linux")]
 use ristretto_classfile::JAVA_11;
@@ -20,6 +23,9 @@ const FONTCONFIG_VERSION: i32 = 21400;
 
 /// Number of cache directory slots allocated in `FontConfigManager$FontConfigInfo.cacheDirs`.
 const FONTCONFIG_CACHE_DIR_SLOTS: usize = 4;
+
+/// Maximum number of fallback fonts added to `FcCompFont.allFonts`.
+const MAX_FALLBACK_FONTS: usize = 8;
 
 #[derive(Clone, Debug)]
 struct DiscoveredFont {
@@ -49,7 +55,7 @@ impl FontFamilyKind {
     }
 }
 
-/// Discovers existing system font directories containing TrueType or OpenType font files.
+/// Discovers existing system font directories containing `TrueType` or `OpenType` font files.
 #[must_use]
 pub(crate) fn discover_font_dirs(java_home: &Path) -> Vec<PathBuf> {
     let mut dirs = BTreeSet::new();
@@ -114,30 +120,23 @@ fn collect_font_files(java_home: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn score_font_path(path: &Path, kind: FontFamilyKind, style: i32) -> i32 {
-    let file_name = path
+fn score_face(face: &DiscoveredFace, kind: FontFamilyKind, style: i32) -> i32 {
+    let file_name = face
+        .path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let full_lower = path.to_string_lossy().to_ascii_lowercase();
     let want_bold = (style & 1) != 0;
     let want_italic = (style & 2) != 0;
-    let is_bold = file_name.contains("bold") || file_name.contains("-bd");
-    let is_italic = file_name.contains("italic")
-        || file_name.contains("oblique")
-        || file_name.contains("-it")
-        || file_name.contains("-ob");
     let is_variable = file_name.contains('[');
-    let is_mono = file_name.contains("mono") || full_lower.contains("mono");
-    let is_sans = file_name.contains("sans") || full_lower.contains("sans");
-    let is_serif = file_name.contains("serif") && !is_sans;
 
-    let mut score = 0;
+    let mut score = 0i32;
 
-    // Prefer classic static TTF fonts (DejaVu/Liberation/FreeFont/Noto) that Java 8-25 parse reliably.
-    if Path::new(&file_name)
+    if face
+        .path
         .extension()
+        .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf"))
     {
         score += 40;
@@ -159,44 +158,43 @@ fn score_font_path(path: &Path, kind: FontFamilyKind, style: i32) -> i32 {
 
     match kind {
         FontFamilyKind::Monospace => {
-            if is_mono {
-                score += 100;
+            if face.is_fixed_pitch {
+                score += 110;
             } else {
                 score -= 50;
             }
         }
         FontFamilyKind::Serif => {
-            if is_serif && !is_mono {
-                score += 100;
-            } else if is_mono {
+            if face.is_serif && !face.is_fixed_pitch {
+                score += 110;
+            } else if face.is_fixed_pitch {
                 score -= 60;
             } else {
                 score -= 30;
             }
         }
         FontFamilyKind::Sans => {
-            if is_sans && !is_mono {
-                score += 100;
-            } else if is_mono {
+            if face.is_sans && !face.is_fixed_pitch {
+                score += 110;
+            } else if face.is_fixed_pitch {
                 score -= 60;
-            } else if is_serif {
+            } else if face.is_serif {
                 score -= 30;
             }
         }
     }
 
-    if is_bold == want_bold {
-        score += 30;
+    if face.is_bold == want_bold {
+        score += 35;
     } else {
-        score -= 20;
+        score -= 25;
     }
-    if is_italic == want_italic {
-        score += 30;
+    if face.is_italic == want_italic {
+        score += 35;
     } else {
-        score -= 20;
+        score -= 25;
     }
 
-    // Avoid condensed/fallback/symbol/regional script fonts when generic Latin fonts exist.
     for penalty in [
         "condensed",
         "narrow",
@@ -224,145 +222,58 @@ fn score_font_path(path: &Path, kind: FontFamilyKind, style: i32) -> i32 {
     score
 }
 
-fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_be_bytes([*slice.first()?, *slice.get(1)?]))
-}
-
-fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_be_bytes([
-        *slice.first()?,
-        *slice.get(1)?,
-        *slice.get(2)?,
-        *slice.get(3)?,
-    ]))
-}
-
-fn decode_name_bytes(bytes: &[u8], platform_id: u16) -> Option<String> {
-    if platform_id == 3 || platform_id == 0 {
-        if !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&chunk| u16::from_be_bytes(chunk))
-            .collect();
-        let decoded = String::from_utf16_lossy(&units);
-        let trimmed = decoded.trim_matches('\0').trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    } else if platform_id == 1 {
-        let decoded: String = bytes.iter().map(|&b| char::from(b)).collect();
-        let trimmed = decoded.trim_matches('\0').trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    } else {
-        None
-    }
-}
-
-fn parse_ttf_names(path: &Path) -> Option<(String, String, String)> {
-    let bytes = fs::read(path).ok()?;
-    let sfnt_offset = if bytes.get(0..4) == Some(b"ttcf") {
-        usize::try_from(read_be_u32(&bytes, 12)?).ok()?
-    } else {
-        0
-    };
-    let num_tables = usize::from(read_be_u16(&bytes, sfnt_offset.checked_add(4)?)?);
-    let mut name_table_offset = None;
-    for i in 0..num_tables {
-        let record_offset = sfnt_offset
-            .checked_add(12)?
-            .checked_add(i.checked_mul(16)?)?;
-        if bytes.get(record_offset..record_offset.checked_add(4)?) == Some(b"name") {
-            name_table_offset =
-                Some(usize::try_from(read_be_u32(&bytes, record_offset.checked_add(8)?)?).ok()?);
-            break;
-        }
-    }
-    let table_offset = name_table_offset?;
-    let count = usize::from(read_be_u16(&bytes, table_offset.checked_add(2)?)?);
-    let storage_offset = table_offset.checked_add(usize::from(read_be_u16(
-        &bytes,
-        table_offset.checked_add(4)?,
-    )?))?;
-
-    let mut family: Option<(u8, String)> = None;
-    let mut style: Option<(u8, String)> = None;
-    let mut full: Option<(u8, String)> = None;
-
-    for i in 0..count {
-        let rec = table_offset
-            .checked_add(6)?
-            .checked_add(i.checked_mul(12)?)?;
-        let platform_id = read_be_u16(&bytes, rec)?;
-        let language_id = read_be_u16(&bytes, rec.checked_add(4)?)?;
-        let name_id = read_be_u16(&bytes, rec.checked_add(6)?)?;
-        if !matches!(name_id, 1 | 2 | 4) {
-            continue;
-        }
-        let length = usize::from(read_be_u16(&bytes, rec.checked_add(8)?)?);
-        let offset = usize::from(read_be_u16(&bytes, rec.checked_add(10)?)?);
-        let start = storage_offset.checked_add(offset)?;
-        let end = start.checked_add(length)?;
-        let raw = bytes.get(start..end)?;
-        let Some(text) = decode_name_bytes(raw, platform_id) else {
-            continue;
-        };
-        let priority = match (platform_id, language_id) {
-            (3, 0x0409) => 4,
-            (3, _) => 3,
-            (0, _) | (1, 0) => 2,
-            _ => 1,
-        };
-        let slot = match name_id {
-            1 => &mut family,
-            2 => &mut style,
-            4 => &mut full,
-            _ => continue,
-        };
-        if slot.as_ref().is_none_or(|(best, _)| priority > *best) {
-            *slot = Some((priority, text));
-        }
-    }
-
-    let family_name = family.map(|(_, s)| s)?;
-    let style_name = style.map_or_else(|| "Regular".to_string(), |(_, s)| s);
-    let full_name = full.map_or_else(|| family_name.clone(), |(_, s)| s);
-    Some((family_name, style_name, full_name))
-}
-
-fn font_from_path(path: &Path) -> DiscoveredFont {
-    let font_file = path.to_string_lossy().into_owned();
-    if let Some((family_name, style_name, full_name)) = parse_ttf_names(path) {
-        return DiscoveredFont {
-            family_name,
-            style_name,
-            full_name,
-            font_file,
-        };
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("SansSerif")
-        .to_string();
+fn to_discovered_font(face: &DiscoveredFace) -> DiscoveredFont {
     DiscoveredFont {
-        family_name: stem.clone(),
-        style_name: "Regular".to_string(),
-        full_name: stem,
-        font_file,
+        family_name: face.family_name.clone(),
+        style_name: face.style_name.clone(),
+        full_name: face.full_name.clone(),
+        font_file: face.path.to_string_lossy().into_owned(),
     }
 }
 
-fn select_font(files: &[PathBuf], kind: FontFamilyKind, style: i32) -> Option<DiscoveredFont> {
-    files
+fn select_ranked_fonts(
+    faces: &[DiscoveredFace],
+    kind: FontFamilyKind,
+    style: i32,
+    max_count: usize,
+) -> Vec<DiscoveredFont> {
+    let mut scored: Vec<(i32, &DiscoveredFace)> = faces
         .iter()
-        .max_by_key(|path| score_font_path(path, kind, style))
-        .map(|path| font_from_path(path))
+        .map(|face| (score_face(face, kind, style), face))
+        .collect();
+    scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+
+    let mut seen_files = ahash::AHashSet::new();
+    let mut selected = Vec::new();
+    for (_, face) in scored {
+        if seen_files.insert(face.path.clone()) {
+            selected.push(to_discovered_font(face));
+            if selected.len() >= max_count {
+                break;
+            }
+        }
+    }
+    selected
 }
 
+async fn make_fc_font_object<T: Thread + 'static>(
+    thread: &Arc<T>,
+    fc_font_class: &Arc<ristretto_classloader::Class>,
+    font: &DiscoveredFont,
+) -> Result<Value> {
+    let vm = thread.vm()?;
+    let mut fc_font_object = Object::new(fc_font_class.clone())?;
+    fc_font_object.set_value("familyName", font.family_name.to_object(thread).await?)?;
+    fc_font_object.set_value("styleStr", font.style_name.to_object(thread).await?)?;
+    fc_font_object.set_value("fullName", font.full_name.to_object(thread).await?)?;
+    fc_font_object.set_value("fontFile", font.font_file.to_object(thread).await?)?;
+    Ok(Value::new_object(
+        vm.garbage_collector(),
+        Reference::Object(fc_font_object),
+    ))
+}
+
+#[expect(clippy::too_many_lines)]
 async fn populate_font_config<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -399,6 +310,18 @@ async fn populate_font_config<T: Thread + 'static>(
         return Ok(None);
     }
 
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let catalog = engine.os_catalog(Some(&java_home));
+    let mut parsed_faces: Vec<DiscoveredFace> = catalog.faces.clone();
+    if parsed_faces.is_empty() {
+        for path in &files {
+            parsed_faces.extend(inspect_font_file(path));
+        }
+    }
+    if parsed_faces.is_empty() {
+        return Ok(None);
+    }
+
     let comp_elements: Vec<Value> = {
         let (_class, elements) = fc_comp_font_array.as_class_vec_ref()?;
         elements.clone()
@@ -431,27 +354,33 @@ async fn populate_font_config<T: Thread + 'static>(
         };
 
         let kind = FontFamilyKind::from_fc_family(&fc_family);
-        let Some(selected) = select_font(&files, kind, style) else {
+        let max_count = if include_fallbacks {
+            MAX_FALLBACK_FONTS
+        } else {
+            1
+        };
+        let ranked = select_ranked_fonts(&parsed_faces, kind, style, max_count);
+        let Some(primary) = ranked.first() else {
             continue;
         };
+        let first_font = make_fc_font_object(&thread, &fc_font_class, primary).await?;
 
-        let mut fc_font_object = Object::new(fc_font_class.clone())?;
-        fc_font_object.set_value("familyName", selected.family_name.to_object(&thread).await?)?;
-        fc_font_object.set_value("styleStr", selected.style_name.to_object(&thread).await?)?;
-        fc_font_object.set_value("fullName", selected.full_name.to_object(&thread).await?)?;
-        fc_font_object.set_value("fontFile", selected.font_file.to_object(&thread).await?)?;
-        let first_font =
-            Value::new_object(vm.garbage_collector(), Reference::Object(fc_font_object));
-
-        let all_fonts = include_fallbacks.then(|| {
-            Value::new_object(
+        let all_fonts = if include_fallbacks {
+            let mut elems = Vec::with_capacity(ranked.len());
+            elems.push(first_font.clone());
+            for fallback in ranked.iter().skip(1) {
+                elems.push(make_fc_font_object(&thread, &fc_font_class, fallback).await?);
+            }
+            Some(Value::new_object(
                 vm.garbage_collector(),
                 Reference::Array(ristretto_classloader::ObjectArray {
                     class: fc_font_array_class.clone(),
-                    elements: vec![first_font.clone()],
+                    elements: elems,
                 }),
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         let mut object = element.as_object_mut()?;
         object.set_value("firstFont", first_font)?;
@@ -461,6 +390,16 @@ async fn populate_font_config<T: Thread + 'static>(
     }
 
     Ok(None)
+}
+
+fn get_font_config_aa_settings_impl(mut parameters: Parameters) -> Result<Option<Value>> {
+    let fc_name_str = parameters.pop()?;
+    let _locale_str = parameters.pop()?;
+    if fc_name_str.is_null() {
+        return Ok(Some(Value::Int(-1)));
+    }
+    let hint = detect_fontconfig_aa_hint();
+    Ok(Some(Value::Int(hint)))
 }
 
 #[intrinsic_method(
@@ -480,11 +419,9 @@ pub async fn get_font_config<T: Thread + 'static>(
 )]
 pub fn get_font_config_aa_settings<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _fc_name_str = parameters.pop_reference()?;
-    let _locale_str = parameters.pop_reference()?;
-    Ok(Some(Value::Int(-1)))
+    get_font_config_aa_settings_impl(parameters)
 }
 
 #[intrinsic_method(
@@ -517,11 +454,9 @@ pub async fn get_font_config_linux_ge_v11<T: Thread + 'static>(
 )]
 pub fn get_font_config_aasettings_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _fc_name_str = parameters.pop_reference()?;
-    let _locale_str = parameters.pop_reference()?;
-    Ok(Some(Value::Int(-1)))
+    get_font_config_aa_settings_impl(parameters)
 }
 
 #[cfg(target_os = "linux")]
@@ -561,10 +496,15 @@ mod tests {
     async fn test_get_font_config_aa_settings() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
         let result = get_font_config_aa_settings(
-            thread,
+            thread.clone(),
             Parameters::new(vec![Value::Object(None), Value::Object(None)]),
         )?;
         assert_eq!(result, Some(Value::Int(-1)));
+
+        let locale = "en".to_object(&thread).await?;
+        let fc_name = "sans".to_object(&thread).await?;
+        let result = get_font_config_aa_settings(thread, Parameters::new(vec![locale, fc_name]))?;
+        assert!(matches!(result, Some(Value::Int(v)) if v >= 1));
         Ok(())
     }
 

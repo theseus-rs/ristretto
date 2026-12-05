@@ -1,9 +1,9 @@
+use crate::sun::java2d::software::rasterizer::{parallelogram_bounds, point_in_parallelogram};
+use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -11,20 +11,73 @@ use std::sync::Arc;
     Any
 )]
 pub fn draw_parallelogram<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _lw2 = parameters.pop_double()?;
-    let _lw1 = parameters.pop_double()?;
-    let _dy2 = parameters.pop_double()?;
-    let _dx2 = parameters.pop_double()?;
-    let _dy1 = parameters.pop_double()?;
-    let _dx1 = parameters.pop_double()?;
-    let _y = parameters.pop_double()?;
-    let _x = parameters.pop_double()?;
-    let _dest = parameters.pop_reference()?;
-    let _sg = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.DrawParallelogram.DrawParallelogram(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;DDDDDDDD)V".to_string()).into())
+    let lw2 = parameters.pop_double()?;
+    let lw1 = parameters.pop_double()?;
+    let dy2 = parameters.pop_double()?;
+    let dx2 = parameters.pop_double()?;
+    let dy1 = parameters.pop_double()?;
+    let dx1 = parameters.pop_double()?;
+    let y = parameters.pop_double()?;
+    let x = parameters.pop_double()?;
+    let dest = parameters.pop()?;
+    let sg = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if sg.is_null() || dest.is_null() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let Some(dst_desc) = SurfaceDesc::from_surface_data(vm.as_ref(), &dest)? else {
+        return Ok(None);
+    };
+    let ctx = Sg2dDrawContext::from_sg2d(&sg, None)?;
+    if ctx.clip.is_empty() {
+        return Ok(None);
+    }
+
+    let solid_fill = lw1 >= 1.0 || lw2 >= 1.0;
+    let inner_x = f64::mul_add(lw2, dx2, f64::mul_add(lw1, dx1, x));
+    let inner_y = f64::mul_add(lw2, dy2, f64::mul_add(lw1, dy1, y));
+    let inner_first_x = dx1 * 2.0f64.mul_add(-lw1, 1.0);
+    let inner_first_y = dy1 * 2.0f64.mul_add(-lw1, 1.0);
+    let inner_second_x = dx2 * 2.0f64.mul_add(-lw2, 1.0);
+    let inner_second_y = dy2 * 2.0f64.mul_add(-lw2, 1.0);
+
+    let [bx0, by0, bx1, by1] = parallelogram_bounds(x, y, dx1, dy1, dx2, dy2);
+    dst_desc.with_writer(|writer| {
+        let rx0 = bx0.max(0);
+        let ry0 = by0.max(0);
+        let rx1 = bx1.min(writer.width());
+        let ry1 = by1.min(writer.height());
+        ctx.clip
+            .for_each_clipped_rect(rx0, ry0, rx1, ry1, |cx0, cy0, cx1, cy1| {
+                for py in cy0..cy1 {
+                    let cy = f64::from(py) + 0.5;
+                    for px in cx0..cx1 {
+                        let cx = f64::from(px) + 0.5;
+                        if point_in_parallelogram(cx, cy, x, y, dx1, dy1, dx2, dy2)
+                            && (solid_fill
+                                || !point_in_parallelogram(
+                                    cx,
+                                    cy,
+                                    inner_x,
+                                    inner_y,
+                                    inner_first_x,
+                                    inner_first_y,
+                                    inner_second_x,
+                                    inner_second_y,
+                                ))
+                        {
+                            writer.blend_pixel(px, py, ctx.color_argb, ctx.composite, 255);
+                        }
+                    }
+                }
+            });
+    })?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -32,8 +85,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_draw_parallelogram() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_draw_parallelogram_null() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = draw_parallelogram(
             thread,
             Parameters::new(vec![
@@ -48,10 +101,8 @@ mod tests {
                 Value::Double(0.0),
                 Value::Double(0.0),
             ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.DrawParallelogram.DrawParallelogram(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;DDDDDDDD)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

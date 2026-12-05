@@ -260,14 +260,12 @@ mod tests {
                 "jdk/internal/misc/Unsafe.compareAndExchangeShort(Ljava/lang/Object;JSS)S"
                     .to_string(),
             ]);
-            required_methods.push(
+            required_methods.extend([
                 "jdk/internal/loader/BootLoader.findResource(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"
                     .to_string(),
-            );
-            required_methods.push(
                 "jdk/internal/loader/BootLoader.findResourceAsStream(Ljava/lang/String;Ljava/lang/String;)Ljava/io/InputStream;"
                     .to_string(),
-            );
+            ]);
         }
         // Java 11 update releases changed these native signatures. The registry must retain both
         // datagram send variants, the early NativeLibrary signature, and the pre-cgroupv2

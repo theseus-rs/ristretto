@@ -304,10 +304,14 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
         stem,
         "attach"
             | "awt"
+            | "awt_headless"
+            | "awt_lwawt"
+            | "awt_xawt"
             | "dt_shmem"
             | "extnet"
             | "fontmanager"
             | "freetype"
+            | "harfbuzz"
             | "instrument"
             | "j2gss"
             | "j2pcsc"
@@ -318,9 +322,11 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "javajpeg"
             | "jpeg"
             | "jimage"
+            | "lcms"
             | "le"
             | "management"
             | "management_ext"
+            | "mlib_image"
             | "net"
             | "nio"
             | "osx"
@@ -488,6 +494,11 @@ mod tests {
     fn test_is_intrinsic_native_library() {
         for path in [
             "awt",
+            "awt_headless",
+            "libawt_headless.so",
+            "awt_lwawt",
+            "libawt_lwawt.dylib",
+            "awt_xawt",
             "extnet",
             "/java/lib/libextnet.dylib",
             "libextnet.so",
@@ -499,6 +510,8 @@ mod tests {
             "fontmanager.dll",
             "freetype",
             "freetype.dll",
+            "harfbuzz",
+            "libharfbuzz.dylib",
             "j2gss",
             "libj2gss.dylib",
             "j2pcsc",
@@ -514,6 +527,9 @@ mod tests {
             "libjavajpeg.so",
             "javajpeg.dll",
             "jimage",
+            "lcms",
+            "liblcms.dylib",
+            "lcms.dll",
             "le",
             "lible.so",
             "le.dll",
@@ -522,6 +538,9 @@ mod tests {
             "management_ext",
             "libmanagement_ext.dylib",
             "management_ext.dll",
+            "mlib_image",
+            "libmlib_image.so",
+            "mlib_image.dll",
             "net",
             "nio.dll",
             "osx",

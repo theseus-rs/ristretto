@@ -1,3 +1,8 @@
+use crate::sun::font::engine::{
+    FontEngine, INVISIBLE_GLYPH_THRESHOLD, StrikeMetricsData, build_strike_metrics,
+    rasterize_to_glyph_info_ptr,
+};
+use crate::sun::font::strikecache;
 use ristretto_classfile::JAVA_8;
 #[cfg(target_os = "linux")]
 use ristretto_classfile::JAVA_11;
@@ -6,69 +11,168 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
-#[intrinsic_method("sun/font/NativeFont.countGlyphs([BI)I", LessThanOrEqual(JAVA_8))]
-pub fn count_glyphs<T: Thread + 'static>(
-    _thread: Arc<T>,
+fn decode_byte_array_str(val: &Value) -> Result<Option<String>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let bytes = val.as_byte_vec_ref()?;
+    let raw: Vec<u8> = bytes.iter().map(|&b| b.cast_unsigned()).collect();
+    let trimmed = raw
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(raw.as_slice(), |pos| raw.get(..pos).unwrap_or_default());
+    Ok(Some(String::from_utf8_lossy(trimmed).into_owned()))
+}
+
+fn count_glyphs_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _pt_size = parameters.pop_int()?;
-    let _platform_name_bytes = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.NativeFont.countGlyphs([BI)I".to_string()).into())
+    let platform_name_bytes = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let Some(xlfd) = decode_byte_array_str(&platform_name_bytes)? else {
+        return Ok(Some(Value::Int(0)));
+    };
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let count = engine
+        .load_xlfd_font(&xlfd, Some(vm.java_home()))
+        .map_or(0, |face| i32::from(face.num_glyphs.min(256)));
+    Ok(Some(Value::Int(count)))
+}
+
+fn font_exists_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let xlfd_val = parameters.pop()?;
+    let Some(xlfd) = decode_byte_array_str(&xlfd_val)? else {
+        return Ok(Some(Value::from(false)));
+    };
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let exists = engine.xlfd_exists(&xlfd, Some(vm.java_home()));
+    Ok(Some(Value::from(exists)))
+}
+
+async fn get_font_metrics_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let p_scaler_context = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let metrics = engine
+        .get_context(p_scaler_context)
+        .map_or_else(StrikeMetricsData::default, |ctx| {
+            ctx.compute_strike_metrics(false)
+        });
+    let obj = build_strike_metrics(thread, &metrics).await?;
+    Ok(Some(obj))
+}
+
+fn get_glyph_advance_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let glyph_code = parameters.pop_int()?;
+    let p_context = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    if !(0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        return Ok(Some(Value::Float(0.0)));
+    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let adv = engine
+        .get_context(p_context)
+        .and_then(|ctx| {
+            u16::try_from(glyph_code)
+                .ok()
+                .map(|gid| ctx.glyph_advance(gid, false).0)
+        })
+        .unwrap_or(0.0);
+    Ok(Some(Value::Float(adv)))
+}
+
+fn get_glyph_image_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+    allow_default: bool,
+) -> Result<Option<Value>> {
+    let glyph_code = parameters.pop_int()?;
+    let p_scaler_context = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let Some(ctx) = engine.get_context(p_scaler_context) else {
+        return if allow_default {
+            Ok(Some(Value::Long(strikecache::invisible_glyph_pointer(
+                vm.as_ref(),
+            )?)))
+        } else {
+            Ok(Some(Value::Long(0)))
+        };
+    };
+    if !allow_default && glyph_code <= 0 {
+        return Ok(Some(Value::Long(0)));
+    }
+    let ptr = rasterize_to_glyph_info_ptr(vm.as_ref(), &ctx, glyph_code, (0.0, 0.0))?;
+    Ok(Some(Value::Long(ptr)))
+}
+
+fn have_bitmap_fonts_impl(mut parameters: Parameters) -> Result<Option<Value>> {
+    let _xlfd = parameters.pop()?;
+    // Prefer TrueType/OpenType rasterization via FreetypeFontScaler over legacy X11 bitmap fonts.
+    Ok(Some(Value::from(false)))
+}
+
+#[intrinsic_method("sun/font/NativeFont.countGlyphs([BI)I", LessThanOrEqual(JAVA_8))]
+pub fn count_glyphs<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    count_glyphs_impl(&thread, parameters)
 }
 
 #[intrinsic_method("sun/font/NativeFont.fontExists([B)Z", LessThanOrEqual(JAVA_8))]
 pub fn font_exists<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xlfd = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.NativeFont.fontExists([B)Z".to_string()).into())
+    font_exists_impl(&thread, parameters)
 }
 
 #[intrinsic_method(
     "sun/font/NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_font_metrics<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+pub async fn get_font_metrics<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;".to_string(),
-    )
-    .into())
+    get_font_metrics_impl(&thread, parameters).await
 }
 
 #[intrinsic_method("sun/font/NativeFont.getGlyphAdvance(JI)F", LessThanOrEqual(JAVA_8))]
 pub fn get_glyph_advance<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_context = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.font.NativeFont.getGlyphAdvance(JI)F".to_string())
-            .into(),
-    )
+    get_glyph_advance_impl(&thread, parameters)
 }
 
 #[intrinsic_method("sun/font/NativeFont.getGlyphImage(JI)J", LessThanOrEqual(JAVA_8))]
 pub fn get_glyph_image<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.font.NativeFont.getGlyphImage(JI)J".to_string())
-            .into(),
-    )
+    get_glyph_image_impl(&thread, parameters, true)
 }
 
 #[intrinsic_method(
@@ -76,48 +180,36 @@ pub fn get_glyph_image<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn get_glyph_image_no_default<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.NativeFont.getGlyphImageNoDefault(JI)J".to_string(),
-    )
-    .into())
+    get_glyph_image_impl(&thread, parameters, false)
 }
 
 #[intrinsic_method("sun/font/NativeFont.haveBitmapFonts([B)Z", LessThanOrEqual(JAVA_8))]
 pub fn have_bitmap_fonts<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xlfd = parameters.pop_reference()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.font.NativeFont.haveBitmapFonts([B)Z".to_string())
-            .into(),
-    )
+    have_bitmap_fonts_impl(parameters)
 }
 
 #[cfg(target_os = "linux")]
 #[intrinsic_method("sun/font/NativeFont.countGlyphs([BI)I", GreaterThanOrEqual(JAVA_11))]
 pub fn count_glyphs_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _pt_size = parameters.pop_int()?;
-    let _platform_name_bytes = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun/font/NativeFont.countGlyphs([BI)I".to_string()).into())
+    count_glyphs_impl(&thread, parameters)
 }
 
 #[cfg(target_os = "linux")]
 #[intrinsic_method("sun/font/NativeFont.fontExists([B)Z", GreaterThanOrEqual(JAVA_11))]
 pub fn font_exists_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xlfd = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun/font/NativeFont.fontExists([B)Z".to_string()).into())
+    font_exists_impl(&thread, parameters)
 }
 
 #[cfg(target_os = "linux")]
@@ -125,15 +217,11 @@ pub fn font_exists_linux_ge_v11<T: Thread + 'static>(
     "sun/font/NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;",
     GreaterThanOrEqual(JAVA_11)
 )]
-pub fn get_font_metrics_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+pub async fn get_font_metrics_linux_ge_v11<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/font/NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;".to_string(),
-    )
-    .into())
+    get_font_metrics_impl(&thread, parameters).await
 }
 
 #[cfg(target_os = "linux")]
@@ -142,29 +230,19 @@ pub fn get_font_metrics_linux_ge_v11<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn get_glyph_advance_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_context = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/font/NativeFont.getGlyphAdvance(JI)F".to_string())
-            .into(),
-    )
+    get_glyph_advance_impl(&thread, parameters)
 }
 
 #[cfg(target_os = "linux")]
 #[intrinsic_method("sun/font/NativeFont.getGlyphImage(JI)J", GreaterThanOrEqual(JAVA_11))]
 pub fn get_glyph_image_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/font/NativeFont.getGlyphImage(JI)J".to_string())
-            .into(),
-    )
+    get_glyph_image_impl(&thread, parameters, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -173,15 +251,10 @@ pub fn get_glyph_image_linux_ge_v11<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn get_glyph_image_no_default_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/font/NativeFont.getGlyphImageNoDefault(JI)J".to_string(),
-    )
-    .into())
+    get_glyph_image_impl(&thread, parameters, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -191,13 +264,9 @@ pub fn get_glyph_image_no_default_linux_ge_v11<T: Thread + 'static>(
 )]
 pub fn have_bitmap_fonts_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
-    mut parameters: Parameters,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xlfd = parameters.pop_reference()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/font/NativeFont.haveBitmapFonts([B)Z".to_string())
-            .into(),
-    )
+    have_bitmap_fonts_impl(parameters)
 }
 
 #[cfg(test)]
@@ -205,169 +274,142 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_count_glyphs() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
+    async fn test_count_glyphs() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
         let result = count_glyphs(
             thread,
-            Parameters::new(vec![Value::Object(None), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun.font.NativeFont.countGlyphs([BI)I",
-            result.unwrap_err().to_string()
-        );
+            Parameters::new(vec![Value::Object(None), Value::Int(12)]),
+        )?;
+        assert_eq!(result, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_font_exists() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = font_exists(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun.font.NativeFont.fontExists([B)Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_font_exists() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = font_exists(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_font_metrics() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_font_metrics(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.font.NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_font_metrics() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = get_font_metrics(thread, Parameters::new(vec![Value::Long(0)])).await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_advance() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
+    async fn test_get_glyph_advance() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
         let result =
-            get_glyph_advance(thread, Parameters::new(vec![Value::Long(0), Value::Int(0)]));
-        assert_eq!(
-            "sun.font.NativeFont.getGlyphAdvance(JI)F",
-            result.unwrap_err().to_string()
-        );
+            get_glyph_advance(thread, Parameters::new(vec![Value::Long(0), Value::Int(0)]))?;
+        assert_eq!(result, Some(Value::Float(0.0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_image() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_glyph_image(thread, Parameters::new(vec![Value::Long(0), Value::Int(0)]));
-        assert_eq!(
-            "sun.font.NativeFont.getGlyphImage(JI)J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_glyph_image() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = get_glyph_image(thread, Parameters::new(vec![Value::Long(0), Value::Int(0)]))?;
+        assert!(matches!(result, Some(Value::Long(ptr)) if ptr != 0));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_image_no_default() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
+    async fn test_get_glyph_image_no_default() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
         let result = get_glyph_image_no_default(
             thread,
             Parameters::new(vec![Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun.font.NativeFont.getGlyphImageNoDefault(JI)J",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::Long(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_have_bitmap_fonts() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = have_bitmap_fonts(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun.font.NativeFont.haveBitmapFonts([B)Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_have_bitmap_fonts() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = have_bitmap_fonts(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_count_glyphs_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_count_glyphs_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = count_glyphs_linux_ge_v11(
             thread,
-            Parameters::new(vec![Value::Object(None), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/font/NativeFont.countGlyphs([BI)I",
-            result.unwrap_err().to_string()
-        );
+            Parameters::new(vec![Value::Object(None), Value::Int(12)]),
+        )?;
+        assert_eq!(result, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_font_exists_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = font_exists_linux_ge_v11(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/font/NativeFont.fontExists([B)Z",
-            result.unwrap_err().to_string()
-        );
+    async fn test_font_exists_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = font_exists_linux_ge_v11(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_get_font_metrics_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_font_metrics_linux_ge_v11(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun/font/NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_font_metrics_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result =
+            get_font_metrics_linux_ge_v11(thread, Parameters::new(vec![Value::Long(0)])).await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_get_glyph_advance_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_advance_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_advance_linux_ge_v11(
             thread,
             Parameters::new(vec![Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/font/NativeFont.getGlyphAdvance(JI)F",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::Float(0.0)));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_get_glyph_image_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_image_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_image_linux_ge_v11(
             thread,
             Parameters::new(vec![Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/font/NativeFont.getGlyphImage(JI)J",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert!(matches!(result, Some(Value::Long(ptr)) if ptr != 0));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_get_glyph_image_no_default_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_image_no_default_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_image_no_default_linux_ge_v11(
             thread,
             Parameters::new(vec![Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/font/NativeFont.getGlyphImageNoDefault(JI)J",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::Long(0)));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_have_bitmap_fonts_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_have_bitmap_fonts_linux_ge_v11() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result =
-            have_bitmap_fonts_linux_ge_v11(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/font/NativeFont.haveBitmapFonts([B)Z",
-            result.unwrap_err().to_string()
-        );
+            have_bitmap_fonts_linux_ge_v11(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, Some(Value::from(false)));
+        Ok(())
     }
 }
