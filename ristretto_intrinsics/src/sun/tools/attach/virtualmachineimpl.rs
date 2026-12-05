@@ -24,11 +24,11 @@ use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use ristretto_types::Error;
+#[cfg(target_family = "unix")]
+use ristretto_types::JavaError::FileNotFoundException;
 #[cfg(not(target_family = "wasm"))]
-use ristretto_types::JavaError::{
-    FileNotFoundException, IndexOutOfBoundsException, IoException, NullPointerException,
-};
-#[cfg(target_os = "macos")]
+use ristretto_types::JavaError::{IndexOutOfBoundsException, IoException, NullPointerException};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use ristretto_types::JavaObject;
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::Thread;
@@ -66,7 +66,6 @@ async fn throw_attach_exception<T: Thread + 'static>(
     class_name: &str,
     message: &str,
 ) -> Error {
-    use ristretto_types::JavaObject;
     let Ok(msg_val) = message.to_object(thread).await else {
         return IoException(message.to_string()).into();
     };
@@ -498,10 +497,19 @@ pub async fn check_catches_and_send_quit_to<T: Thread + 'static>(
 }
 
 #[cfg(target_os = "windows")]
-fn win_create_pipe_impl<T: Thread + 'static>(
-    _thread: &Arc<T>,
+fn handle_to_i64(handle: windows_sys::Win32::Foundation::HANDLE) -> i64 {
+    u64::try_from(handle as usize).unwrap_or(0).cast_signed()
+}
+
+#[cfg(target_os = "windows")]
+fn i64_to_handle_usize(raw: i64) -> usize {
+    usize::try_from(raw.cast_unsigned()).unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+fn win_create_pipe_impl(
     ver: i32,
-    pipename_ref: Option<ristretto_classloader::GcObject>,
+    pipename_ref: Option<&ristretto_classloader::GcObject>,
 ) -> Result<Option<Value>> {
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -534,9 +542,9 @@ fn win_create_pipe_impl<T: Thread + 'static>(
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
     };
 
+    #[expect(unsafe_code, reason = "create Windows named pipe for Attach API")]
     // SAFETY: `wide_name` and `sddl` are valid NUL-terminated UTF-16 buffers; `sd` is freed
     // immediately after `CreateNamedPipeW` via `LocalFree`.
-    #[expect(unsafe_code, reason = "create Windows named pipe for Attach API")]
     let handle = unsafe {
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -566,14 +574,14 @@ fn win_create_pipe_impl<T: Thread + 'static>(
             lp_sa,
         );
         if has_sd && !sd.is_null() {
-            LocalFree(sd);
+            let _ = LocalFree(sd);
         }
         h
     };
     if handle == INVALID_HANDLE_VALUE {
         return Err(IoException("CreateNamedPipe failed".to_string()).into());
     }
-    Ok(Some(Value::Long((handle as usize).cast_signed() as i64)))
+    Ok(Some(Value::Long(handle_to_i64(handle))))
 }
 
 #[cfg(target_os = "windows")]
@@ -581,9 +589,9 @@ async fn win_enqueue_impl<T: Thread + 'static>(
     thread: &Arc<T>,
     h_process: i64,
     ver: i32,
-    cmd_ref: Option<ristretto_classloader::GcObject>,
-    pipename_ref: Option<ristretto_classloader::GcObject>,
-    args_ref: Option<ristretto_classloader::GcObject>,
+    cmd_ref: Option<&ristretto_classloader::GcObject>,
+    pipename_ref: Option<&ristretto_classloader::GcObject>,
+    args_ref: Option<&ristretto_classloader::GcObject>,
 ) -> Result<Option<Value>> {
     use crate::sun::tools::attach::listener::spawn_windows_self_attach;
     use ristretto_classloader::FlatReference;
@@ -649,11 +657,11 @@ pub fn close_pipe<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let h_pipe = parameters.pop_long()?;
     if h_pipe != 0 && h_pipe != -1 {
-        // SAFETY: closing a valid Windows pipe handle owned by `VirtualMachineImpl`.
         #[expect(unsafe_code, reason = "close Windows named pipe handle")]
+        // SAFETY: closing a valid Windows pipe handle owned by `VirtualMachineImpl`.
         unsafe {
             let _ = windows_sys::Win32::Foundation::CloseHandle(
-                h_pipe as usize as windows_sys::Win32::Foundation::HANDLE,
+                i64_to_handle_usize(h_pipe) as windows_sys::Win32::Foundation::HANDLE
             );
         }
     }
@@ -674,11 +682,11 @@ pub fn close_process<T: Thread + 'static>(
     let state = AttachState::for_vm(vm.as_ref())?;
     state.processes.write().remove(&h_process);
     if h_process != 0 && h_process != -1 {
-        // SAFETY: closing a Windows process handle opened by `openProcess`.
         #[expect(unsafe_code, reason = "close Windows process handle")]
+        // SAFETY: closing a Windows process handle opened by `openProcess`.
         unsafe {
             let _ = windows_sys::Win32::Foundation::CloseHandle(
-                h_process as usize as windows_sys::Win32::Foundation::HANDLE,
+                i64_to_handle_usize(h_process) as windows_sys::Win32::Foundation::HANDLE
             );
         }
     }
@@ -698,19 +706,19 @@ pub async fn connect_pipe<T: Thread + 'static>(
     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
 
     let h_pipe = parameters.pop_long()?;
-    let handle_raw = h_pipe as usize;
+    let handle_raw = i64_to_handle_usize(h_pipe);
     let res = tokio::task::spawn_blocking(move || {
-        // SAFETY: `ConnectNamedPipe` blocks on a valid pipe handle created by `createPipe`.
         #[expect(unsafe_code, reason = "wait for Windows named pipe client connection")]
+        // SAFETY: `ConnectNamedPipe` blocks on a valid pipe handle created by `createPipe`.
         let ok = unsafe { ConnectNamedPipe(handle_raw as HANDLE, std::ptr::null_mut()) };
         if ok != 0 {
             return Ok(());
         }
-        // SAFETY: `GetLastError` reads thread-local Win32 error code immediately after failure.
         #[expect(
             unsafe_code,
             reason = "query Win32 GetLastError after ConnectNamedPipe"
         )]
+        // SAFETY: `GetLastError` reads thread-local Win32 error code immediately after failure.
         let err = unsafe { GetLastError() };
         if err == ERROR_PIPE_CONNECTED {
             Ok(())
@@ -733,12 +741,12 @@ pub async fn connect_pipe<T: Thread + 'static>(
     Equal(JAVA_25)
 )]
 pub fn create_pipe<T: Thread + 'static>(
-    thread: Arc<T>,
+    _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let pipename = parameters.pop_reference()?;
     let ver = parameters.pop_int()?;
-    win_create_pipe_impl(&thread, ver, pipename)
+    win_create_pipe_impl(ver, pipename.as_ref())
 }
 
 #[cfg(target_os = "windows")]
@@ -747,11 +755,11 @@ pub fn create_pipe<T: Thread + 'static>(
     Between(JAVA_11, JAVA_21)
 )]
 pub fn create_pipe_windows_v11_v21_v1<T: Thread + 'static>(
-    thread: Arc<T>,
+    _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let pipename = parameters.pop_reference()?;
-    win_create_pipe_impl(&thread, 1, pipename)
+    win_create_pipe_impl(1, pipename.as_ref())
 }
 
 #[cfg(target_os = "windows")]
@@ -769,7 +777,15 @@ pub async fn enqueue<T: Thread + 'static>(
     let ver = parameters.pop_int()?;
     let _stub = parameters.pop_reference()?;
     let handle = parameters.pop_long()?;
-    win_enqueue_impl(&thread, handle, ver, cmd, pipename, args).await
+    win_enqueue_impl(
+        &thread,
+        handle,
+        ver,
+        cmd.as_ref(),
+        pipename.as_ref(),
+        args.as_ref(),
+    )
+    .await
 }
 
 #[cfg(target_os = "windows")]
@@ -786,7 +802,15 @@ pub async fn enqueue_windows_v11_v21_v1<T: Thread + 'static>(
     let cmd = parameters.pop_reference()?;
     let _stub = parameters.pop_reference()?;
     let handle = parameters.pop_long()?;
-    win_enqueue_impl(&thread, handle, 1, cmd, pipename, args).await
+    win_enqueue_impl(
+        &thread,
+        handle,
+        1,
+        cmd.as_ref(),
+        pipename.as_ref(),
+        args.as_ref(),
+    )
+    .await
 }
 
 #[cfg(target_os = "windows")]
@@ -840,29 +864,29 @@ pub async fn open_process<T: Thread + 'static>(
         return Err(IoException("no such process".to_string()).into());
     }
     let pid_u32 = pid.cast_unsigned();
-    // SAFETY: `GetCurrentProcessId` is a lock-free Win32 query.
     #[expect(unsafe_code, reason = "query current Windows process ID")]
+    // SAFETY: `GetCurrentProcessId` is a lock-free Win32 query.
     let current_pid = unsafe { GetCurrentProcessId() };
     let is_self = pid_u32 == current_pid;
 
-    // SAFETY: Win32 handle duplication / `OpenProcess` with immediate error checking.
     #[expect(unsafe_code, reason = "open Windows process handle for Attach API")]
+    // SAFETY: Win32 handle duplication / `OpenProcess` with immediate error checking.
     let (handle, last_err) = unsafe {
         if is_self {
             let cur = GetCurrentProcess();
             let mut dup: HANDLE = std::ptr::null_mut();
             let ok = DuplicateHandle(cur, cur, cur, &raw mut dup, 0, 0, DUPLICATE_SAME_ACCESS);
-            if ok != 0 {
-                (dup, 0)
-            } else {
+            if ok == 0 {
                 (std::ptr::null_mut(), GetLastError())
+            } else {
+                (dup, 0)
             }
         } else {
             let h = OpenProcess(PROCESS_ALL_ACCESS, 0, pid_u32);
-            if !h.is_null() {
-                (h, 0)
-            } else {
+            if h.is_null() {
                 (std::ptr::null_mut(), GetLastError())
+            } else {
+                (h, 0)
             }
         }
     };
@@ -878,12 +902,12 @@ pub async fn open_process<T: Thread + 'static>(
 
     // Reject 32-bit WOW64 target processes from 64-bit host (matches OpenJDK).
     let mut is_wow64 = 0i32;
-    // SAFETY: `handle` is a valid non-null Windows process handle.
     #[expect(unsafe_code, reason = "check WOW64 status of opened target process")]
+    // SAFETY: `handle` is a valid non-null Windows process handle.
     let wow_ok = unsafe { IsWow64Process(handle, &raw mut is_wow64) };
     if wow_ok != 0 && is_wow64 != 0 {
-        // SAFETY: closing rejected handle.
         #[expect(unsafe_code, reason = "close WOW64 process handle before throwing")]
+        // SAFETY: closing rejected handle.
         unsafe {
             let _ = CloseHandle(handle);
         }
@@ -895,7 +919,7 @@ pub async fn open_process<T: Thread + 'static>(
         .await);
     }
 
-    let handle_i64 = (handle as usize).cast_signed() as i64;
+    let handle_i64 = handle_to_i64(handle);
     let vm = thread.vm()?;
     let state = AttachState::for_vm(vm.as_ref())?;
     state.processes.write().insert(
@@ -946,13 +970,13 @@ pub async fn read_pipe<T: Thread + 'static>(
         return Ok(Some(Value::Int(0)));
     }
 
-    let handle_raw = h_pipe as usize;
+    let handle_raw = i64_to_handle_usize(h_pipe);
     let to_read = u32::try_from(len_u.min(4096)).unwrap_or(4096);
     let read_res = tokio::task::spawn_blocking(move || {
         let mut tmp = vec![0u8; to_read as usize];
         let mut read = 0u32;
-        // SAFETY: `tmp` has capacity `to_read` and `handle_raw` is a valid pipe handle.
         #[expect(unsafe_code, reason = "read from Windows named pipe via ReadFile")]
+        // SAFETY: `tmp` has capacity `to_read` and `handle_raw` is a valid pipe handle.
         let ok = unsafe {
             ReadFile(
                 handle_raw as HANDLE,
@@ -963,8 +987,8 @@ pub async fn read_pipe<T: Thread + 'static>(
             )
         };
         if ok == 0 {
-            // SAFETY: query thread-local error immediately after `ReadFile` failure.
             #[expect(unsafe_code, reason = "query GetLastError after ReadFile")]
+            // SAFETY: query thread-local error immediately after `ReadFile` failure.
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE {
                 return Ok(None);
@@ -1037,14 +1061,14 @@ pub async fn write_pipe<T: Thread + 'static>(
         slice.to_vec()
     };
 
-    let handle_raw = h_pipe as usize;
+    let handle_raw = i64_to_handle_usize(h_pipe);
     let res = tokio::task::spawn_blocking(move || {
         let mut pos = 0usize;
         while pos < payload.len() {
             let mut written = 0u32;
             let rem = u32::try_from(payload.len() - pos).unwrap_or(u32::MAX);
-            // SAFETY: `payload` at `pos..` has at least `rem` valid bytes.
             #[expect(unsafe_code, reason = "write to Windows named pipe via WriteFile")]
+            // SAFETY: `payload` at `pos..` has at least `rem` valid bytes.
             let ok = unsafe {
                 WriteFile(
                     handle_raw as HANDLE,
@@ -1055,8 +1079,8 @@ pub async fn write_pipe<T: Thread + 'static>(
                 )
             };
             if ok == 0 || written == 0 {
-                // SAFETY: query thread-local error immediately after `WriteFile` failure.
                 #[expect(unsafe_code, reason = "query GetLastError after WriteFile")]
+                // SAFETY: query thread-local error immediately after `WriteFile` failure.
                 let err = unsafe { GetLastError() };
                 return Err(err);
             }
@@ -1109,7 +1133,7 @@ pub use read_pipe as read_pipe_windows_ge_v11;
 #[cfg(target_os = "windows")]
 pub use write_pipe as write_pipe_windows_v25;
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, target_family = "unix"))]
 mod tests {
     use super::*;
 
@@ -1225,7 +1249,7 @@ mod tests {
             .await?
             .expect("temp dir")
             .as_string()?;
-        assert_ne!(tmp, "");
+        assert!(!tmp.is_empty());
         assert!(std::path::Path::new(&tmp).is_dir());
 
         let dir = tempfile::tempdir()?;

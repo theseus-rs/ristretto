@@ -9,11 +9,13 @@ use crate::management::dcmd;
 use crate::management::state::{ManagementState, VmFlagOrigin, VmFlagValue};
 use ristretto_classloader::{Object, Value};
 use ristretto_gc::sync::RwLock;
+#[cfg(target_family = "unix")]
 use ristretto_types::JavaError::IoException;
 use ristretto_types::{JavaObject, Result, Thread, VM};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
+#[cfg(target_family = "unix")]
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -547,6 +549,10 @@ async fn dispatch_properties<V: VM + 'static>(
 /// `VirtualMachineImpl.createPipe`, reads v2 frames (or uses v1 `(cmd, args)`), dispatches the
 /// command, writes the response, and closes the pipe handle.
 #[cfg(target_os = "windows")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Windows self-attach worker opens pipe, parses v2 frame, dispatches, and writes response"
+)]
 pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
     vm: &Arc<V>,
     version: i32,
@@ -572,11 +578,11 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
 
         // Open client side of named pipe in a blocking task so `connectPipe` unblocks cleanly.
         let handle_raw = tokio::task::spawn_blocking(move || {
-            // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 pipe path.
             #[expect(
                 unsafe_code,
                 reason = "Windows CreateFileW client open for self-attach pipe"
             )]
+            // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 pipe path.
             let h = unsafe {
                 CreateFileW(
                     wide_name.as_ptr(),
@@ -609,8 +615,8 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
                     let mut byte = [0u8; 1];
                     loop {
                         let mut read = 0u32;
-                        // SAFETY: valid open pipe handle and 1-byte stack buffer.
                         #[expect(unsafe_code, reason = "Windows ReadFile for v2 attach frame")]
+                        // SAFETY: valid open pipe handle and 1-byte stack buffer.
                         let ok = unsafe {
                             ReadFile(h, byte.as_mut_ptr(), 1, &raw mut read, std::ptr::null_mut())
                         };
@@ -638,8 +644,8 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
                 while total < size {
                     let mut read = 0u32;
                     let rem = u32::try_from(size - total).unwrap_or(u32::MAX);
-                    // SAFETY: `payload` slice at `total..size` is valid and within allocation.
                     #[expect(unsafe_code, reason = "Windows ReadFile for v2 attach payload")]
+                    // SAFETY: `payload` slice at `total..size` is valid and within allocation.
                     let ok = unsafe {
                         ReadFile(
                             h,
@@ -674,8 +680,8 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
             while offset < response.len() {
                 let mut written = 0u32;
                 let rem = u32::try_from(response.len() - offset).unwrap_or(u32::MAX);
-                // SAFETY: `response` slice at `offset..` is valid and within allocation.
                 #[expect(unsafe_code, reason = "Windows WriteFile for self-attach response")]
+                // SAFETY: `response` slice at `offset..` is valid and within allocation.
                 let ok = unsafe {
                     WriteFile(
                         h,
@@ -690,11 +696,11 @@ pub(crate) fn spawn_windows_self_attach<V: VM + 'static>(
                 }
                 offset += written as usize;
             }
-            // SAFETY: valid open pipe handle owned exclusively by this task.
             #[expect(
                 unsafe_code,
                 reason = "Windows FlushFileBuffers and CloseHandle cleanup"
             )]
+            // SAFETY: valid open pipe handle owned exclusively by this task.
             unsafe {
                 let _ = FlushFileBuffers(h);
                 let _ = CloseHandle(h);

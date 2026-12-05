@@ -142,11 +142,11 @@ pub async fn send_packet0<T: Thread + 'static>(
     let _ = parameters.pop_reference(); // instance receiver `this`
 
     let bytes = pkt_obj.as_bytes()?.to_vec();
-    let Some(len_bytes) = bytes.get(..4) else {
+    let Some(len_bytes) = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
         return Err(IllegalArgumentException("JDWP header is incorrect".to_string()).into());
     };
-    let declared_len = i32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-    if declared_len < 11 || usize::try_from(declared_len).map_or(true, |n| n > bytes.len()) {
+    let declared_len = i32::from_be_bytes(len_bytes);
+    if declared_len < 11 || usize::try_from(declared_len).is_err_or(|n| n > bytes.len()) {
         return Err(IllegalArgumentException("JDWP header is incorrect".to_string()).into());
     }
 

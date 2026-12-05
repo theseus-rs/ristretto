@@ -10,10 +10,11 @@ use crate::jdk::jfr::internal::leb128::{
     write_u64,
 };
 use crate::jdk::jfr::internal::metadata::{FieldSchema, MetadataSchema, TypeSchema};
+#[cfg(not(target_family = "wasm"))]
+use crate::jdk::jfr::internal::state::epoch_nanos_now;
 use crate::jdk::jfr::internal::state::{
     ClassEntry, ClassLoaderEntry, ConstantPools, JfrInner, MethodEntry, ModuleEntry, PackageEntry,
     StackFrameEntry, StackTraceEntry, TICKS_PER_SECOND, ThreadEntry, ThreadGroupEntry,
-    epoch_nanos_now,
 };
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::Error::InternalError;
@@ -549,6 +550,13 @@ pub fn drain_all_thread_buffers(inner: &mut JfrInner, native_memory: &NativeMemo
 ///
 /// # Errors
 /// Returns an error if the output file cannot be created or written.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "chunk file I/O returns errors on native targets"
+    )
+)]
 pub fn open_chunk_file(inner: &mut JfrInner, path: &str) -> Result<()> {
     inner.chunk.output_path = Some(path.to_string());
     inner.chunk.file_size = CHUNK_HEADER_SIZE;
@@ -597,6 +605,13 @@ pub fn open_chunk_file(inner: &mut JfrInner, path: &str) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error if writing or seeking the active chunk file fails.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "chunk file I/O returns errors on native targets"
+    )
+)]
 pub fn flush_chunk(inner: &mut JfrInner, native_memory: &NativeMemory) -> Result<()> {
     drain_all_thread_buffers(inner, native_memory);
 
@@ -616,6 +631,13 @@ pub fn flush_chunk(inner: &mut JfrInner, native_memory: &NativeMemory) -> Result
 ///
 /// # Errors
 /// Returns an error if writing or finalizing the active chunk file fails.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "chunk file I/O returns errors on native targets"
+    )
+)]
 pub fn finalize_chunk(inner: &mut JfrInner, native_memory: &NativeMemory) -> Result<()> {
     drain_all_thread_buffers(inner, native_memory);
 

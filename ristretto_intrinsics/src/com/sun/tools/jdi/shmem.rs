@@ -129,8 +129,8 @@ fn create_unique_mutex(base: &str) -> std::result::Result<(HANDLE, String), Shme
             format!("{base}.mutex.{idx}")
         };
         let wide = to_wide(&candidate);
-        // SAFETY: `wide` is NUL-terminated UTF-16; returns a new or existing mutex handle.
         #[expect(unsafe_code, reason = "create Windows named mutex for dt_shmem")]
+        // SAFETY: `wide` is NUL-terminated UTF-16; returns a new or existing mutex handle.
         let (h, err) = unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             let err = GetLastError();
@@ -138,8 +138,8 @@ fn create_unique_mutex(base: &str) -> std::result::Result<(HANDLE, String), Shme
         };
         if !h.is_null() {
             if err == ERROR_ALREADY_EXISTS {
-                // SAFETY: closing colliding handle before retrying with suffix.
                 #[expect(unsafe_code, reason = "close colliding mutex handle")]
+                // SAFETY: closing colliding handle before retrying with suffix.
                 unsafe {
                     let _ = CloseHandle(h);
                 }
@@ -162,11 +162,11 @@ fn create_unique_event(
             format!("{base}.{suffix}.{idx}")
         };
         let wide = to_wide(&candidate);
-        // SAFETY: `wide` is NUL-terminated UTF-16; creates an auto-reset unnamed-initial event.
         #[expect(
             unsafe_code,
             reason = "create Windows named auto-reset event for dt_shmem"
         )]
+        // SAFETY: `wide` is NUL-terminated UTF-16; creates an auto-reset unnamed-initial event.
         let (h, err) = unsafe {
             let h = CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr());
             let err = GetLastError();
@@ -174,8 +174,8 @@ fn create_unique_event(
         };
         if !h.is_null() {
             if err == ERROR_ALREADY_EXISTS {
-                // SAFETY: closing colliding handle before retrying.
                 #[expect(unsafe_code, reason = "close colliding event handle")]
+                // SAFETY: closing colliding handle before retrying.
                 unsafe {
                     let _ = CloseHandle(h);
                 }
@@ -188,8 +188,8 @@ fn create_unique_event(
 }
 
 fn create_manual_shutdown_event() -> std::result::Result<HANDLE, ShmemError> {
-    // SAFETY: unnamed manual-reset event initialized to nonsignaled.
     #[expect(unsafe_code, reason = "create Windows shutdown event for dt_shmem")]
+    // SAFETY: unnamed manual-reset event initialized to nonsignaled.
     let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if h.is_null() {
         Err(ShmemError::Io("CreateEventW(shutdown) failed".to_string()))
@@ -208,26 +208,13 @@ pub(crate) struct ShmemTransport {
     shutdown_event: usize,
 }
 
-// SAFETY: Windows kernel handles and shared memory mappings are process-wide and thread-safe.
-#[expect(
-    unsafe_code,
-    reason = "Windows HANDLEs and mapped views are safe to share across threads"
-)]
-unsafe impl Send for ShmemTransport {}
-// SAFETY: access to the mapped view is synchronized by the Windows named mutex and events.
-#[expect(
-    unsafe_code,
-    reason = "Windows HANDLEs and mapped views are safe to share across threads"
-)]
-unsafe impl Sync for ShmemTransport {}
-
 impl Drop for ShmemTransport {
     fn drop(&mut self) {
-        // SAFETY: unmap view and close handles owned exclusively by `ShmemTransport`.
         #[expect(
             unsafe_code,
             reason = "cleanup Windows shared memory transport handles"
         )]
+        // SAFETY: unmap view and close handles owned exclusively by `ShmemTransport`.
         unsafe {
             if self.view != 0 {
                 let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -252,16 +239,16 @@ impl Drop for ShmemTransport {
 impl ShmemTransport {
     pub(crate) fn stop(&self) {
         if self.view != 0 {
-            // SAFETY: `view` points to a valid mapped `SharedMemoryTransportLayout`.
             #[expect(unsafe_code, reason = "mark transport no longer listening")]
+            // SAFETY: `view` points to a valid mapped `SharedMemoryTransportLayout`.
             unsafe {
                 let layout = &mut *(self.view as *mut SharedMemoryTransportLayout);
                 layout.is_listening = 0;
             }
         }
         if self.shutdown_event != 0 {
-            // SAFETY: wake any thread waiting in `accept0`.
             #[expect(unsafe_code, reason = "signal transport shutdown event")]
+            // SAFETY: wake any thread waiting in `accept0`.
             unsafe {
                 let _ = SetEvent(self.shutdown_event as HANDLE);
             }
@@ -286,26 +273,13 @@ pub(crate) struct ShmemConnection {
     outgoing: StreamHandles,
 }
 
-// SAFETY: Windows kernel handles and mapped views are process-wide and synchronized via Win32 mutexes.
-#[expect(
-    unsafe_code,
-    reason = "Windows HANDLEs and mapped views are safe to share across threads"
-)]
-unsafe impl Send for ShmemConnection {}
-// SAFETY: stream operations coordinate access through Win32 named mutexes and atomic state.
-#[expect(
-    unsafe_code,
-    reason = "Windows HANDLEs and mapped views are safe to share across threads"
-)]
-unsafe impl Sync for ShmemConnection {}
-
 impl Drop for ShmemConnection {
     fn drop(&mut self) {
-        // SAFETY: release view and all Win32 kernel handles owned by `ShmemConnection`.
         #[expect(
             unsafe_code,
             reason = "cleanup Windows shared memory connection handles"
         )]
+        // SAFETY: release view and all Win32 kernel handles owned by `ShmemConnection`.
         unsafe {
             if self.view != 0 {
                 let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -336,8 +310,8 @@ impl ShmemConnection {
         self.incoming.state.store(STATE_CLOSED, Ordering::Release);
         self.outgoing.state.store(STATE_CLOSED, Ordering::Release);
         if self.shutdown_event != 0 {
-            // SAFETY: wake any blocked send/receive wait immediately.
             #[expect(unsafe_code, reason = "signal connection shutdown event")]
+            // SAFETY: wake any blocked send/receive wait immediately.
             unsafe {
                 let _ = SetEvent(self.shutdown_event as HANDLE);
             }
@@ -350,18 +324,18 @@ impl ShmemConnection {
             self.other_process as HANDLE,
             self.shutdown_event as HANDLE,
         ];
-        let count = if self.other_process != 0 { 3 } else { 2 };
-        let wait_arr = if self.other_process != 0 {
-            handles
-        } else {
+        let count = if self.other_process == 0 { 2 } else { 3 };
+        let wait_arr = if self.other_process == 0 {
             [
                 target as HANDLE,
                 self.shutdown_event as HANDLE,
                 std::ptr::null_mut(),
             ]
+        } else {
+            handles
         };
-        // SAFETY: `wait_arr` contains `count` valid kernel handles.
         #[expect(unsafe_code, reason = "wait on dt_shmem synchronization handle")]
+        // SAFETY: `wait_arr` contains `count` valid kernel handles.
         let rc = unsafe { WaitForMultipleObjects(count, wait_arr.as_ptr(), 0, timeout_ms) };
         if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED_0 {
             Ok(())
@@ -382,11 +356,11 @@ impl ShmemConnection {
         let mut pos = 0usize;
         while pos < dst.len() {
             self.wait_sync(stream.mutex, INFINITE)?;
-            // SAFETY: mutex is held; `stream.ptr` points to mapped `SharedStreamLayout`.
             #[expect(
                 unsafe_code,
                 reason = "read from shared memory ring buffer under mutex"
             )]
+            // SAFETY: mutex is held; `stream.ptr` points to mapped `SharedStreamLayout`.
             let step = unsafe {
                 if stream.state.load(Ordering::Acquire) != STATE_OPEN {
                     let _ = ReleaseMutex(stream.mutex as HANDLE);
@@ -429,18 +403,15 @@ impl ShmemConnection {
         let mut pos = 0usize;
         while pos < src.len() {
             self.wait_sync(stream.mutex, INFINITE)?;
-            // SAFETY: mutex is held; `stream.ptr` points to mapped `SharedStreamLayout`.
             #[expect(unsafe_code, reason = "write to shared memory ring buffer under mutex")]
+            // SAFETY: mutex is held; `stream.ptr` points to mapped `SharedStreamLayout`.
             let step = unsafe {
                 if stream.state.load(Ordering::Acquire) != STATE_OPEN {
                     let _ = ReleaseMutex(stream.mutex as HANDLE);
                     return Err(ShmemError::Io("stream closed".to_string()));
                 }
                 let s = &mut *(stream.ptr as *mut SharedStreamLayout);
-                if s.is_full != 0 {
-                    let _ = ReleaseMutex(stream.mutex as HANDLE);
-                    None
-                } else {
+                if s.is_full == 0 {
                     let r = usize::try_from(s.read_offset).unwrap_or(0) % SHARED_BUFFER_SIZE;
                     let w = usize::try_from(s.write_offset).unwrap_or(0) % SHARED_BUFFER_SIZE;
                     let space = if w < r { r - w } else { SHARED_BUFFER_SIZE - w };
@@ -458,6 +429,9 @@ impl ShmemConnection {
                     let _ = SetEvent(stream.has_data as HANDLE);
                     let _ = ReleaseMutex(stream.mutex as HANDLE);
                     Some(put)
+                } else {
+                    let _ = ReleaseMutex(stream.mutex as HANDLE);
+                    None
                 }
             };
             match step {
@@ -470,7 +444,7 @@ impl ShmemConnection {
 
     /// Sends a big-endian Java JDWP packet in `dt_shmem` host-endian wire framing.
     pub(crate) fn send_packet(&self, pkt: &[u8]) -> std::result::Result<(), ShmemError> {
-        let Some(head) = pkt.get(..11) else {
+        let Some(head) = pkt.get(..11).and_then(|s| <[u8; 11]>::try_from(s).ok()) else {
             return Err(ShmemError::Io("JDWP packet too short".to_string()));
         };
         let len_be = i32::from_be_bytes([head[0], head[1], head[2], head[3]]);
@@ -483,17 +457,14 @@ impl ShmemConnection {
             return Err(ShmemError::Io("JDWP packet truncated".to_string()));
         };
 
-        let mut wire_hdr = [0u8; 11];
-        wire_hdr[0..4].copy_from_slice(&id_be.to_ne_bytes());
-        wire_hdr[4] = flags;
-        if (flags & 0x80) != 0 {
-            let err_be = u16::from_be_bytes([head[9], head[10]]);
-            wire_hdr[5..7].copy_from_slice(&err_be.to_ne_bytes());
+        let [i0, i1, i2, i3] = id_be.to_ne_bytes();
+        let [b5, b6] = if (flags & 0x80) == 0 {
+            [head[9], head[10]]
         } else {
-            wire_hdr[5] = head[9];
-            wire_hdr[6] = head[10];
-        }
-        wire_hdr[7..11].copy_from_slice(&data_len.to_ne_bytes());
+            u16::from_be_bytes([head[9], head[10]]).to_ne_bytes()
+        };
+        let [d0, d1, d2, d3] = data_len.to_ne_bytes();
+        let wire_hdr = [i0, i1, i2, i3, flags, b5, b6, d0, d1, d2, d3];
 
         self.send_bytes(&wire_hdr)?;
         if !payload.is_empty() {
@@ -515,18 +486,18 @@ impl ShmemConnection {
             .checked_add(11)
             .ok_or_else(|| ShmemError::Io("JDWP packet length overflow".to_string()))?;
 
+        let [l0, l1, l2, l3] = total_len.to_be_bytes();
+        let [i0, i1, i2, i3] = id.to_be_bytes();
+        let [b9, b10] = if (flags & 0x80) == 0 {
+            [wire_hdr[5], wire_hdr[6]]
+        } else {
+            u16::from_ne_bytes([wire_hdr[5], wire_hdr[6]]).to_be_bytes()
+        };
+        let out_hdr = [l0, l1, l2, l3, i0, i1, i2, i3, flags, b9, b10];
+
         let mut out = vec![0u8; 11 + data_len_u];
         if let Some(hdr) = out.get_mut(..11) {
-            hdr[0..4].copy_from_slice(&total_len.to_be_bytes());
-            hdr[4..8].copy_from_slice(&id.to_be_bytes());
-            hdr[8] = flags;
-            if (flags & 0x80) != 0 {
-                let err_code = u16::from_ne_bytes([wire_hdr[5], wire_hdr[6]]);
-                hdr[9..11].copy_from_slice(&err_code.to_be_bytes());
-            } else {
-                hdr[9] = wire_hdr[5];
-                hdr[10] = wire_hdr[6];
-            }
+            hdr.copy_from_slice(&out_hdr);
         }
         if data_len_u > 0
             && let Some(body) = out.get_mut(11..)
@@ -565,6 +536,10 @@ impl SharedMemoryState {
 }
 
 /// Starts listening on a new Windows shared-memory transport address.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Windows dt_shmem listener setup handles explicit/auto names and sync objects"
+)]
 pub(crate) fn start_listening(
     requested: Option<String>,
 ) -> std::result::Result<Arc<ShmemTransport>, ShmemError> {
@@ -579,11 +554,11 @@ pub(crate) fn start_listening(
 
     let (mapping, name) = if let Some(name) = explicit {
         let wide = to_wide(&name);
-        // SAFETY: creates a page-file backed shared memory mapping of size 0xf8.
         #[expect(
             unsafe_code,
             reason = "create Windows file mapping for dt_shmem listener"
         )]
+        // SAFETY: creates a page-file backed shared memory mapping of size 0xf8.
         let (h, err) = unsafe {
             let h = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
@@ -599,8 +574,8 @@ pub(crate) fn start_listening(
             return Err(ShmemError::Io("CreateFileMappingW failed".to_string()));
         }
         if err == ERROR_ALREADY_EXISTS {
-            // SAFETY: close duplicate mapping handle.
             #[expect(unsafe_code, reason = "close duplicate file mapping handle")]
+            // SAFETY: close duplicate mapping handle.
             unsafe {
                 let _ = CloseHandle(h);
             }
@@ -616,11 +591,11 @@ pub(crate) fn start_listening(
                 format!("{DEFAULT_ADDRESS}.{idx}")
             };
             let wide = to_wide(&candidate);
-            // SAFETY: creates a page-file backed shared memory mapping of size 0xf8.
             #[expect(
                 unsafe_code,
                 reason = "create auto-named Windows file mapping for dt_shmem"
             )]
+            // SAFETY: creates a page-file backed shared memory mapping of size 0xf8.
             let (h, err) = unsafe {
                 let h = CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
@@ -635,8 +610,8 @@ pub(crate) fn start_listening(
             };
             if !h.is_null() {
                 if err == ERROR_ALREADY_EXISTS {
-                    // SAFETY: close colliding mapping handle and retry.
                     #[expect(unsafe_code, reason = "close colliding auto-named mapping handle")]
+                    // SAFETY: close colliding mapping handle and retry.
                     unsafe {
                         let _ = CloseHandle(h);
                     }
@@ -649,15 +624,15 @@ pub(crate) fn start_listening(
         chosen.ok_or_else(|| ShmemError::Io("CreateFileMappingW failed".to_string()))?
     };
 
-    // SAFETY: `mapping` is a valid non-null mapping handle of size `SharedMemoryTransportLayout`.
     #[expect(
         unsafe_code,
         reason = "map SharedMemoryTransportLayout into process address space"
     )]
+    // SAFETY: `mapping` is a valid non-null mapping handle of size `SharedMemoryTransportLayout`.
     let view_ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0).Value };
     if view_ptr.is_null() {
-        // SAFETY: close mapping on failure.
         #[expect(unsafe_code, reason = "close file mapping after MapViewOfFile failure")]
+        // SAFETY: close mapping on failure.
         unsafe {
             let _ = CloseHandle(mapping);
         }
@@ -669,8 +644,8 @@ pub(crate) fn start_listening(
     let (attach_event, attach_name) = create_unique_event(&name, "attach")?;
     let shutdown_event = create_manual_shutdown_event()?;
 
-    // SAFETY: `view_ptr` points to writable mapped memory of size `SharedMemoryTransportLayout`.
     #[expect(unsafe_code, reason = "initialize SharedMemoryTransportLayout fields")]
+    // SAFETY: `view_ptr` points to writable mapped memory of size `SharedMemoryTransportLayout`.
     unsafe {
         std::ptr::write_bytes(
             view_ptr.cast::<u8>(),
@@ -703,11 +678,11 @@ fn init_stream_server(
     let (mutex, mname) = create_unique_mutex(base)?;
     let (has_data, dname) = create_unique_event(base, "hasData")?;
     let (has_space, sname) = create_unique_event(base, "hasSpace")?;
-    // SAFETY: `ptr` points inside a newly mapped `SharedMemoryLayout`.
     #[expect(
         unsafe_code,
         reason = "initialize server SharedStreamLayout synchronization names"
     )]
+    // SAFETY: `ptr` points inside a newly mapped `SharedMemoryLayout`.
     unsafe {
         let s = &mut *ptr;
         write_c_name(&mut s.mutex_name, &mname);
@@ -729,11 +704,11 @@ fn init_stream_server(
 fn open_stream_client(
     ptr: *mut SharedStreamLayout,
 ) -> std::result::Result<StreamHandles, ShmemError> {
-    // SAFETY: `ptr` points inside a mapped `SharedMemoryLayout` initialized by server.
     #[expect(
         unsafe_code,
         reason = "read client SharedStreamLayout synchronization names"
     )]
+    // SAFETY: `ptr` points inside a mapped `SharedMemoryLayout` initialized by server.
     let (mname, dname, sname) = unsafe {
         let s = &*ptr;
         (
@@ -745,8 +720,8 @@ fn open_stream_client(
     let mw = to_wide(&mname);
     let dw = to_wide(&dname);
     let sw = to_wide(&sname);
-    // SAFETY: open named Win32 mutex and events created by the server process.
     #[expect(unsafe_code, reason = "open dt_shmem client synchronization handles")]
+    // SAFETY: open named Win32 mutex and events created by the server process.
     let (mutex, has_data, has_space) = unsafe {
         (
             OpenMutexW(MUTEX_ALL_ACCESS, 0, mw.as_ptr()),
@@ -755,8 +730,8 @@ fn open_stream_client(
         )
     };
     if mutex.is_null() || has_data.is_null() || has_space.is_null() {
-        // SAFETY: close any partially opened handles before returning error.
         #[expect(unsafe_code, reason = "cleanup partial dt_shmem client handles")]
+        // SAFETY: close any partially opened handles before returning error.
         unsafe {
             for h in [mutex, has_data, has_space] {
                 if !h.is_null() {
@@ -778,6 +753,10 @@ fn open_stream_client(
 }
 
 /// Accepts one incoming shared-memory connection on `transport`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Windows dt_shmem accept creates connection mapping and stream sync objects"
+)]
 pub(crate) fn accept_connection(
     transport: &ShmemTransport,
     timeout: i64,
@@ -786,8 +765,8 @@ pub(crate) fn accept_connection(
         transport.attach_event as HANDLE,
         transport.shutdown_event as HANDLE,
     ];
-    // SAFETY: `wait_handles` contains two valid Windows event handles.
     #[expect(unsafe_code, reason = "wait for client attach event in accept0")]
+    // SAFETY: `wait_handles` contains two valid Windows event handles.
     let rc = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, timeout_to_ms(timeout)) };
     if rc == WAIT_TIMEOUT {
         return Err(ShmemError::Timeout(
@@ -798,19 +777,19 @@ pub(crate) fn accept_connection(
         return Err(ShmemError::Io("transport closed".to_string()));
     }
 
-    // SAFETY: `transport.view` is mapped for the lifetime of `transport`.
     #[expect(unsafe_code, reason = "read attaching_pid from transport layout")]
+    // SAFETY: `transport.view` is mapped for the lifetime of `transport`.
     let attaching_pid = unsafe {
         let layout = &*(transport.view as *const SharedMemoryTransportLayout);
         layout.attaching_pid
     };
     let conn_name = format!("{}.{attaching_pid}", transport.name);
     let wide = to_wide(&conn_name);
-    // SAFETY: creates shared memory region of size `SharedMemoryLayout` (0x28f0).
     #[expect(
         unsafe_code,
         reason = "create connection shared memory mapping in accept0"
     )]
+    // SAFETY: creates shared memory region of size `SharedMemoryLayout` (0x28f0).
     let mapping = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -827,15 +806,15 @@ pub(crate) fn accept_connection(
             "CreateFileMappingW(connection) failed".to_string(),
         ));
     }
-    // SAFETY: `mapping` is valid and non-null.
     #[expect(unsafe_code, reason = "map connection SharedMemoryLayout in accept0")]
+    // SAFETY: `mapping` is valid and non-null.
     let view_ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0).Value };
     if view_ptr.is_null() {
-        // SAFETY: cleanup mapping on failure.
         #[expect(
             unsafe_code,
             reason = "close connection mapping on MapViewOfFile failure"
         )]
+        // SAFETY: cleanup mapping on failure.
         unsafe {
             let _ = CloseHandle(mapping);
         }
@@ -845,8 +824,8 @@ pub(crate) fn accept_connection(
         ));
     }
 
-    // SAFETY: `view_ptr` points to writable mapped `SharedMemoryLayout`.
     #[expect(unsafe_code, reason = "zero-initialize connection SharedMemoryLayout")]
+    // SAFETY: `view_ptr` points to writable mapped `SharedMemoryLayout`.
     let (to_client_ptr, to_server_ptr) = unsafe {
         std::ptr::write_bytes(
             view_ptr.cast::<u8>(),
@@ -862,11 +841,11 @@ pub(crate) fn accept_connection(
     let outgoing = init_stream_server(to_client_ptr, &stoc_base)?;
     let incoming = init_stream_server(to_server_ptr, &ctos_base)?;
     let shutdown_event = create_manual_shutdown_event()?;
-    // SAFETY: open peer process with `SYNCHRONIZE` to detect peer termination.
     #[expect(
         unsafe_code,
         reason = "open attaching peer process handle for liveness monitoring"
     )]
+    // SAFETY: open peer process with `SYNCHRONIZE` to detect peer termination.
     let other_process = unsafe {
         u32::try_from(attaching_pid)
             .ok()
@@ -885,8 +864,8 @@ pub(crate) fn accept_connection(
 }
 
 fn signal_accept(transport: &ShmemTransport, accepted: bool) {
-    // SAFETY: `transport.view` and `accept_event` are valid for `transport`'s lifetime.
     #[expect(unsafe_code, reason = "write is_accepted and signal accept_event")]
+    // SAFETY: `transport.view` and `accept_event` are valid for `transport`'s lifetime.
     unsafe {
         let layout = &mut *(transport.view as *mut SharedMemoryTransportLayout);
         layout.is_accepted = u8::from(accepted);
@@ -895,6 +874,10 @@ fn signal_accept(transport: &ShmemTransport, accepted: bool) {
 }
 
 /// Attaches to an existing listening shared-memory transport at `address`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Windows dt_shmem attach performs full mutex handshake and stream mapping"
+)]
 pub(crate) fn attach_connection(
     address: &str,
     timeout: i64,
@@ -905,20 +888,20 @@ pub(crate) fn attach_connection(
         ));
     }
     let wide = to_wide(address);
-    // SAFETY: opens existing transport shared memory mapping created by server.
     #[expect(unsafe_code, reason = "open existing dt_shmem transport mapping")]
+    // SAFETY: opens existing transport shared memory mapping created by server.
     let t_mapping = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, wide.as_ptr()) };
     if t_mapping.is_null() {
         return Err(ShmemError::Io(format!(
             "shmemBase_attach failed for {address}"
         )));
     }
-    // SAFETY: `t_mapping` is a valid non-null mapping handle.
     #[expect(unsafe_code, reason = "map existing dt_shmem transport layout")]
+    // SAFETY: `t_mapping` is a valid non-null mapping handle.
     let t_view = unsafe { MapViewOfFile(t_mapping, FILE_MAP_WRITE, 0, 0, 0).Value };
     if t_view.is_null() {
-        // SAFETY: close handle on error.
         #[expect(unsafe_code, reason = "close transport mapping handle on failure")]
+        // SAFETY: close handle on error.
         unsafe {
             let _ = CloseHandle(t_mapping);
         }
@@ -927,8 +910,8 @@ pub(crate) fn attach_connection(
         ));
     }
 
-    // SAFETY: `t_view` points to a mapped `SharedMemoryTransportLayout`.
     #[expect(unsafe_code, reason = "read transport sync object names")]
+    // SAFETY: `t_view` points to a mapped `SharedMemoryTransportLayout`.
     let (mname, accept_name, attach_name) = unsafe {
         let layout = &*t_view.cast::<SharedMemoryTransportLayout>();
         (
@@ -940,11 +923,11 @@ pub(crate) fn attach_connection(
     let mw = to_wide(&mname);
     let acw = to_wide(&accept_name);
     let atw = to_wide(&attach_name);
-    // SAFETY: open transport mutex and handshake events.
     #[expect(
         unsafe_code,
         reason = "open transport handshake synchronization handles"
     )]
+    // SAFETY: open transport mutex and handshake events.
     let (t_mutex, t_accept, t_attach) = unsafe {
         (
             OpenMutexW(MUTEX_ALL_ACCESS, 0, mw.as_ptr()),
@@ -954,8 +937,8 @@ pub(crate) fn attach_connection(
     };
 
     let cleanup_transport = |release_mutex: bool| {
-        // SAFETY: cleanup all temporary transport handles opened during attach handshake.
         #[expect(unsafe_code, reason = "cleanup transport handshake handles")]
+        // SAFETY: cleanup all temporary transport handles opened during attach handshake.
         unsafe {
             if release_mutex && !t_mutex.is_null() {
                 let _ = ReleaseMutex(t_mutex);
@@ -977,8 +960,8 @@ pub(crate) fn attach_connection(
     }
 
     let ms = timeout_to_ms(timeout);
-    // SAFETY: wait on transport mutex to serialize attach handshakes.
     #[expect(unsafe_code, reason = "lock transport handshake mutex")]
+    // SAFETY: wait on transport mutex to serialize attach handshakes.
     let lock_rc = unsafe { WaitForMultipleObjects(1, &raw const t_mutex, 0, ms) };
     if lock_rc == WAIT_TIMEOUT {
         cleanup_transport(false);
@@ -991,8 +974,8 @@ pub(crate) fn attach_connection(
         ));
     }
 
-    // SAFETY: transport mutex is held; write attaching PID and wake server.
     #[expect(unsafe_code, reason = "perform dt_shmem attach handshake under mutex")]
+    // SAFETY: transport mutex is held; write attaching PID and wake server.
     let (self_pid, listening) = unsafe {
         let layout = &mut *t_view.cast::<SharedMemoryTransportLayout>();
         let listening = layout.is_listening != 0;
@@ -1009,8 +992,8 @@ pub(crate) fn attach_connection(
         return Err(ShmemError::Io("transport is not listening".to_string()));
     }
 
-    // SAFETY: wait for server to signal `accept_event`.
     #[expect(unsafe_code, reason = "wait for server accept event")]
+    // SAFETY: wait for server to signal `accept_event`.
     let acc_rc = unsafe { WaitForMultipleObjects(1, &raw const t_accept, 0, ms) };
     if acc_rc == WAIT_TIMEOUT {
         cleanup_transport(true);
@@ -1021,11 +1004,11 @@ pub(crate) fn attach_connection(
         return Err(ShmemError::Io("attach handshake failed".to_string()));
     }
 
-    // SAFETY: transport mutex is still held; read server acceptance and PID.
     #[expect(
         unsafe_code,
         reason = "read accept result and server PID from transport layout"
     )]
+    // SAFETY: transport mutex is still held; read server acceptance and PID.
     let (accepted, accepting_pid) = unsafe {
         let layout = &*t_view.cast::<SharedMemoryTransportLayout>();
         (layout.is_accepted != 0, layout.accepting_pid)
@@ -1040,23 +1023,23 @@ pub(crate) fn attach_connection(
 
     let conn_name = format!("{address}.{self_pid}");
     let conn_wide = to_wide(&conn_name);
-    // SAFETY: open connection mapping created by server during `accept0`.
     #[expect(unsafe_code, reason = "open connection shared memory mapping")]
+    // SAFETY: open connection mapping created by server during `accept0`.
     let c_mapping = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, conn_wide.as_ptr()) };
     if c_mapping.is_null() {
         return Err(ShmemError::Io(
             "OpenFileMappingW(connection) failed".to_string(),
         ));
     }
-    // SAFETY: `c_mapping` is valid and non-null.
     #[expect(unsafe_code, reason = "map connection SharedMemoryLayout")]
+    // SAFETY: `c_mapping` is valid and non-null.
     let c_view = unsafe { MapViewOfFile(c_mapping, FILE_MAP_WRITE, 0, 0, 0).Value };
     if c_view.is_null() {
-        // SAFETY: close handle on error.
         #[expect(
             unsafe_code,
             reason = "close connection mapping on MapViewOfFile failure"
         )]
+        // SAFETY: close handle on error.
         unsafe {
             let _ = CloseHandle(c_mapping);
         }
@@ -1065,11 +1048,11 @@ pub(crate) fn attach_connection(
         ));
     }
 
-    // SAFETY: `c_view` maps `SharedMemoryLayout`.
     #[expect(
         unsafe_code,
         reason = "obtain pointers to to_client and to_server streams"
     )]
+    // SAFETY: `c_view` maps `SharedMemoryLayout`.
     let (to_client_ptr, to_server_ptr) = unsafe {
         let mem = c_view.cast::<SharedMemoryLayout>();
         (&raw mut (*mem).to_client, &raw mut (*mem).to_server)
@@ -1077,11 +1060,11 @@ pub(crate) fn attach_connection(
     let incoming = open_stream_client(to_client_ptr)?;
     let outgoing = open_stream_client(to_server_ptr)?;
     let shutdown_event = create_manual_shutdown_event()?;
-    // SAFETY: open server process with `SYNCHRONIZE` to detect peer death.
     #[expect(
         unsafe_code,
         reason = "open accepting peer process handle for liveness monitoring"
     )]
+    // SAFETY: open server process with `SYNCHRONIZE` to detect peer death.
     let other_process = unsafe {
         u32::try_from(accepting_pid)
             .ok()
@@ -1099,7 +1082,7 @@ pub(crate) fn attach_connection(
 }
 
 pub(crate) fn pop_non_null_string(
-    val: Option<ristretto_classloader::GcObject>,
+    val: Option<&ristretto_classloader::GcObject>,
     field: &str,
 ) -> Result<String> {
     let Some(obj) = val else {

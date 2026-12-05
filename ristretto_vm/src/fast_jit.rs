@@ -146,7 +146,7 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
     ]
 }
 
-/// Lazily populates [`FastVectorTypeIds`] from already-loaded `jdk.incubator.vector` and
+/// Lazily populates `FastVectorTypeIds` from already-loaded `jdk.incubator.vector` and
 /// `jdk.internal.vm.vector.VectorSupport` classes without triggering premature class loads.
 #[expect(
     clippy::too_many_lines,

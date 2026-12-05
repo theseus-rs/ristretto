@@ -54,7 +54,7 @@ pub async fn attach0<T: Thread + 'static>(
     let timeout = parameters.pop_long()?;
     let address_ref = parameters.pop_reference()?;
     let _ = parameters.pop_reference(); // instance receiver `this`
-    let address = pop_non_null_string(address_ref, "address")?;
+    let address = pop_non_null_string(address_ref.as_ref(), "address")?;
 
     let vm = thread.vm()?;
     let state = SharedMemoryState::for_vm(vm.as_ref())?;
@@ -222,14 +222,12 @@ mod tests {
         // Large JDWP packet (> 5000B ring buffer to exercise wrap-around & backpressure)
         let payload_len = 8192usize;
         let total = 11 + payload_len;
-        let mut pkt = vec![0u8; total];
-        pkt[0..4].copy_from_slice(&i32::try_from(total).unwrap_or(0).to_be_bytes());
-        pkt[4..8].copy_from_slice(&42i32.to_be_bytes());
-        pkt[8] = 0x80; // reply flag
-        pkt[9..11].copy_from_slice(&7u16.to_be_bytes()); // error code 7
-        for (i, slot) in pkt.iter_mut().skip(11).enumerate() {
-            *slot = u8::try_from(i & 0xFF).unwrap_or(0);
-        }
+        let mut pkt = Vec::with_capacity(total);
+        pkt.extend_from_slice(&i32::try_from(total).unwrap_or(0).to_be_bytes());
+        pkt.extend_from_slice(&42i32.to_be_bytes());
+        pkt.push(0x80); // reply flag
+        pkt.extend_from_slice(&7u16.to_be_bytes()); // error code 7
+        pkt.extend((0..payload_len).map(|i| u8::try_from(i & 0xFF).unwrap_or(0)));
         let signed: Vec<i8> = pkt.iter().map(|b| b.cast_signed()).collect();
         let pkt_val = Value::new_object(vm.garbage_collector(), Reference::from(signed));
 

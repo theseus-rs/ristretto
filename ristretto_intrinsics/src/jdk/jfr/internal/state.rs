@@ -523,6 +523,13 @@ impl Default for JfrInner {
 impl JfrInner {
     /// Returns monotonic nanosecond ticks since JFR state initialization (always `>= 1`).
     #[must_use]
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::unused_self,
+            reason = "native targets measure elapsed time from self.start_instant"
+        )
+    )]
     pub fn counter_time(&self) -> i64 {
         #[cfg(not(target_family = "wasm"))]
         {

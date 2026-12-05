@@ -44,11 +44,11 @@ pub fn enum_processes<T: Thread + 'static>(
     let mut pids = vec![0u32; cap];
     let cb = u32::try_from(cap.saturating_mul(std::mem::size_of::<u32>())).unwrap_or(u32::MAX);
     let mut bytes_returned = 0u32;
-    // SAFETY: `pids` holds `cap` writable `u32` entries (`cb` bytes).
     #[expect(
         unsafe_code,
         reason = "enumerate Windows process IDs via EnumProcesses"
     )]
+    // SAFETY: `pids` holds `cap` writable `u32` entries (`cb` bytes).
     let ok = unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &raw mut bytes_returned) };
     if ok == 0 {
         return Ok(Some(Value::Int(0)));
@@ -77,18 +77,18 @@ pub fn is_library_loaded_by_process<T: Thread + 'static>(
     }
     let lib_name = lib_obj.as_object_view()?.as_string()?;
     let pid_u32 = process_id.cast_unsigned();
-    // SAFETY: `GetCurrentProcessId` is a lock-free Win32 query.
     #[expect(
         unsafe_code,
         reason = "check current process ID for jvm.dll self-discovery"
     )]
+    // SAFETY: `GetCurrentProcessId` is a lock-free Win32 query.
     let current_pid = unsafe { GetCurrentProcessId() };
     if pid_u32 == current_pid && lib_name.eq_ignore_ascii_case("jvm.dll") {
         return Ok(Some(Value::from(true)));
     }
 
-    // SAFETY: `OpenProcess` with read/query permissions and immediate `CloseHandle`.
     #[expect(unsafe_code, reason = "inspect loaded modules of Windows process")]
+    // SAFETY: `OpenProcess` with read/query permissions and immediate `CloseHandle`.
     let found = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid_u32);
         if handle.is_null() {
@@ -141,11 +141,11 @@ pub async fn temp_path<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let mut buf = vec![0u16; 260];
-    // SAFETY: `GetTempPathW` writes at most `buf.len()` UTF-16 code units.
     #[expect(
         unsafe_code,
         reason = "query Windows temporary directory path via GetTempPathW"
     )]
+    // SAFETY: `GetTempPathW` writes at most `buf.len()` UTF-16 code units.
     let len = unsafe {
         let n = GetTempPathW(u32::try_from(buf.len()).unwrap_or(260), buf.as_mut_ptr());
         if n as usize > buf.len() {
@@ -179,11 +179,11 @@ pub fn volume_flags<T: Thread + 'static>(
     let vol = vol_obj.as_object_view()?.as_string()?;
     let wide: Vec<u16> = vol.encode_utf16().chain(std::iter::once(0)).collect();
     let mut flags = 0u32;
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `flags` is a valid out-pointer.
     #[expect(
         unsafe_code,
         reason = "query Windows volume capability flags via GetVolumeInformationW"
     )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `flags` is a valid out-pointer.
     let ok = unsafe {
         GetVolumeInformationW(
             wide.as_ptr(),
@@ -196,10 +196,10 @@ pub fn volume_flags<T: Thread + 'static>(
             0,
         )
     };
-    if ok != 0 {
-        Ok(Some(Value::Long(i64::from(flags))))
-    } else {
+    if ok == 0 {
         Ok(Some(Value::Long(0)))
+    } else {
+        Ok(Some(Value::Long(i64::from(flags))))
     }
 }
 
