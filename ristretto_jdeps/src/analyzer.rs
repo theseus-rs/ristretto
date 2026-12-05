@@ -942,7 +942,7 @@ impl Analyzer {
                 self.options.filter_packages.join(", ")
             )
         } else if let Some(regex) = &self.options.filter_regex {
-            format!("Inverse transitive dependences matching [{regex}]")
+            format!("Inverse transitive dependences matching {regex}")
         } else {
             "Inverse transitive dependences".to_string()
         };

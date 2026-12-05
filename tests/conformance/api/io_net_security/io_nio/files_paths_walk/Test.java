@@ -2,6 +2,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.*;
 import java.util.stream.Stream;
 import support.Checks;
@@ -23,6 +26,18 @@ public class Test {
             Checks.assertEquals(Files.readAllLines(f1, StandardCharsets.UTF_8).toString(), "[alpha, beta]", "readAllLines");
 
             Files.copy(f1, f2, StandardCopyOption.REPLACE_EXISTING);
+            FileTime modified = FileTime.fromMillis(1_603_000_000_000L);
+            Files.setLastModifiedTime(f1, modified);
+            Files.copy(f1, f2, StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
+            Checks.assertEquals(modified, Files.getLastModifiedTime(f2), "copy preserves timestamp");
+            Checks.assertTrue(Arrays.equals(Files.readAllBytes(f1), Files.readAllBytes(f2)), "copy preserves bytes");
+            FileStore store = Files.getFileStore(f2);
+            Checks.assertTrue(store.equals(Files.getFileStore(sub)), "file and parent share a store");
+            Checks.assertTrue(store.supportsFileAttributeView(BasicFileAttributeView.class), "basic attributes");
+            Checks.assertTrue(store.getTotalSpace() > 0 && store.getUsableSpace() > 0
+                    && store.getUnallocatedSpace() > 0, "writable store has space");
+            System.out.println("posix view " + store.supportsFileAttributeView(PosixFileAttributeView.class)
+                    + "/" + store.supportsFileAttributeView("posix"));
             BasicFileAttributes attrs = Files.readAttributes(f2, BasicFileAttributes.class);
             Checks.assertTrue(attrs.isRegularFile() && attrs.size() > 0, "BasicFileAttributes");
 

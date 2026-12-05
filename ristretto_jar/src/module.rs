@@ -302,18 +302,6 @@ impl ModuleDescription {
             let _ = writeln!(out, "provides {} with {}", prov.service, impls.join(" "));
         }
 
-        // Unqualified opens (sorted)
-        let mut unqual_opens: Vec<&str> = self
-            .opens
-            .iter()
-            .filter(|o| o.targets.is_empty())
-            .map(|o| o.package.as_str())
-            .collect();
-        unqual_opens.sort_unstable();
-        for pkg in unqual_opens {
-            let _ = writeln!(out, "opens {pkg}");
-        }
-
         // Qualified exports (sorted by package)
         let mut qual_exports: Vec<&ModuleExport> = self
             .exports
@@ -330,6 +318,18 @@ impl ModuleDescription {
                 exp.package,
                 targets.join(" ")
             );
+        }
+
+        // Unqualified opens (sorted)
+        let mut unqual_opens: Vec<&str> = self
+            .opens
+            .iter()
+            .filter(|o| o.targets.is_empty())
+            .map(|o| o.package.as_str())
+            .collect();
+        unqual_opens.sort_unstable();
+        for pkg in unqual_opens {
+            let _ = writeln!(out, "opens {pkg}");
         }
 
         // Qualified opens (sorted by package)
@@ -403,8 +403,7 @@ pub struct ModuleInfoUpdates {
 /// `module-info.class` or invalid automatic module name.
 pub fn describe_module(path: &Path, release: Option<u16>) -> Result<ModuleDescription> {
     let bytes = fs::read(path)?;
-    let abs = absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let file_url = path_to_file_url(&abs);
+    let file_url = path_to_file_url(path);
     let filename = path.file_name().and_then(|n| n.to_str());
     describe_module_bytes(&bytes, Some(&file_url), filename, release)
 }
@@ -424,52 +423,103 @@ pub fn describe_module_bytes(
     archive_filename: Option<&str>,
     release: Option<u16>,
 ) -> Result<ModuleDescription> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let manifest = read_manifest_from_archive(&mut archive)?;
-    let is_mr = manifest.as_ref().is_some_and(Manifest::is_multi_release);
+    ModuleArchive::open(bytes)?.describe(archive_file_url, archive_filename, release)
+}
 
-    // Find module-info.class (respecting --release for multi-release JARs).
-    let module_info_entry = find_module_info_entry(&archive, is_mr, release);
-    if let Some(entry_name) = module_info_entry {
-        let mut mi_bytes = Vec::new();
-        archive.by_name(&entry_name)?.read_to_end(&mut mi_bytes)?;
-        let packages = collect_archive_packages(&archive, is_mr, release);
-        let location = archive_file_url.map(|url| format!("jar:{url}!/{entry_name}"));
-        return parse_module_info_description(&mi_bytes, location, &packages);
+pub(crate) struct ModuleArchive<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    // Index by Java release. Zero identifies the root descriptor.
+    descriptors: BTreeMap<u16, usize>,
+}
+
+impl<'a> ModuleArchive<'a> {
+    pub(crate) fn open(bytes: &'a [u8]) -> Result<Self> {
+        let archive = ZipArchive::new(Cursor::new(bytes))?;
+        let mut descriptors = BTreeMap::new();
+        for index in 0..archive.len() {
+            let Some(Ok(name)) = archive.name_for_index(index) else {
+                continue;
+            };
+            if name == MODULE_INFO_ENTRY_NAME {
+                descriptors.insert(0, index);
+            } else if let Some((version, MODULE_INFO_ENTRY_NAME)) = name
+                .strip_prefix("META-INF/versions/")
+                .and_then(|path| path.split_once('/'))
+                && let Ok(release) = version.parse::<u16>()
+                && release >= JAVA_9.java()
+            {
+                descriptors.insert(release, index);
+            }
+        }
+        Ok(Self {
+            archive,
+            descriptors,
+        })
     }
 
-    // No module-info.class: derive automatic module descriptor.
-    let (name, version) = derive_automatic_module_identity(manifest.as_ref(), archive_filename)?;
-    let packages = collect_archive_packages(&archive, is_mr, release);
-    let main_class = manifest
-        .as_ref()
-        .and_then(Manifest::main_class)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    #[cfg(feature = "cli")]
+    pub(crate) fn releases(&self) -> impl Iterator<Item = u16> + '_ {
+        self.descriptors.range(1..).map(|(&release, _)| release)
+    }
 
-    Ok(ModuleDescription {
-        name,
-        version,
-        open: false,
-        automatic: true,
-        location: None,
-        requires: vec![ModuleRequire {
-            module: "java.base".to_string(),
-            version: None,
-            transitive: false,
-            is_static: false,
-            mandated: true,
-            synthetic: false,
-        }],
-        exports: Vec::new(),
-        opens: Vec::new(),
-        uses: Vec::new(),
-        provides: Vec::new(),
-        contains: packages.into_iter().collect(),
-        main_class,
-        hashes: None,
-        resolution: ModuleResolutionFlags::default(),
-    })
+    pub(crate) fn descriptor_index(&self, release: Option<u16>) -> Option<usize> {
+        self.descriptors
+            .range(..=release.unwrap_or(0))
+            .next_back()
+            .map(|(_, &index)| index)
+    }
+
+    pub(crate) fn describe(
+        &mut self,
+        archive_file_url: Option<&str>,
+        archive_filename: Option<&str>,
+        release: Option<u16>,
+    ) -> Result<ModuleDescription> {
+        let manifest = read_manifest_from_archive(&mut self.archive)?;
+        let is_mr = manifest.as_ref().is_some_and(Manifest::is_multi_release);
+        let packages = collect_archive_packages(&self.archive, is_mr, release);
+        if let Some(index) = self.descriptor_index(release) {
+            let mut entry = self.archive.by_index(index)?;
+            let name = entry.name()?;
+            let location = archive_file_url.map(|url| format!("jar:{url}!/{name}"));
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            return parse_module_info_description(&bytes, location, &packages);
+        }
+
+        // No module-info.class: derive automatic module descriptor.
+        let (name, version) =
+            derive_automatic_module_identity(manifest.as_ref(), archive_filename)?;
+        let main_class = manifest
+            .as_ref()
+            .and_then(Manifest::main_class)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Ok(ModuleDescription {
+            name,
+            version,
+            open: false,
+            automatic: true,
+            location: None,
+            requires: vec![ModuleRequire {
+                module: "java.base".to_string(),
+                version: None,
+                transitive: false,
+                is_static: false,
+                mandated: true,
+                synthetic: false,
+            }],
+            exports: Vec::new(),
+            opens: Vec::new(),
+            uses: Vec::new(),
+            provides: Vec::new(),
+            contains: packages.into_iter().collect(),
+            main_class,
+            hashes: None,
+            resolution: ModuleResolutionFlags::default(),
+        })
+    }
 }
 
 /// Parse a `module-info.class` byte slice into a [`ModuleDescription`].
@@ -1063,41 +1113,6 @@ fn read_manifest_from_archive<R: Read + std::io::Seek>(
     Ok(Some(Manifest::from_bytes(&bytes)?))
 }
 
-fn find_module_info_entry<R: Read + std::io::Seek>(
-    archive: &ZipArchive<R>,
-    is_multi_release: bool,
-    release: Option<u16>,
-) -> Option<String> {
-    if is_multi_release && let Some(target_release) = release {
-        let mut best: Option<(u16, String)> = None;
-        for idx in 0..archive.len() {
-            if let Some(Ok(name)) = archive.name_for_index(idx)
-                && let Some(rest) = name.strip_prefix("META-INF/versions/")
-                && let Some((ver_str, inner)) = rest.split_once('/')
-                && inner == MODULE_INFO_ENTRY_NAME
-                && let Ok(ver) = ver_str.parse::<u16>()
-                && ver >= JAVA_9.java()
-                && ver <= target_release
-                && best.as_ref().is_none_or(|(prev, _)| ver > *prev)
-            {
-                best = Some((ver, name.into_owned()));
-            }
-        }
-        if let Some((_, entry)) = best {
-            return Some(entry);
-        }
-    }
-
-    for idx in 0..archive.len() {
-        if let Some(Ok(name)) = archive.name_for_index(idx)
-            && name.as_ref() == MODULE_INFO_ENTRY_NAME
-        {
-            return Some(MODULE_INFO_ENTRY_NAME.to_string());
-        }
-    }
-    None
-}
-
 /// Collect all non-root package names (in dot notation) containing `.class` files in the archive.
 pub(crate) fn collect_archive_packages<R: Read + std::io::Seek>(
     archive: &ZipArchive<R>,
@@ -1336,12 +1351,22 @@ pub(crate) fn dot_to_internal(name: &str) -> String {
 }
 
 pub(crate) fn path_to_file_url(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{raw}")
+    let absolute = absolute(path).ok();
+    let path = absolute.as_deref().unwrap_or(path);
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    if let Ok(uri) = url::Url::from_file_path(path) {
+        return uri.into();
     }
+    let segments = path
+        .iter()
+        .filter(|part| *part != "/")
+        .map(|part| {
+            url::form_urlencoded::byte_serialize(part.as_encoded_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        })
+        .collect::<Vec<_>>();
+    format!("file:///{}", segments.join("/"))
 }
 
 /// Extract the `ModuleAttribute` from raw `module-info.class` bytes (for validation).

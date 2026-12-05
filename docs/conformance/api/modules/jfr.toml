@@ -5,6 +5,7 @@ id_prefix = "API.MODULES."
 inventory = true
 
 [spec]
+jfr_management = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management.jfr/jdk/management/jfr/FlightRecorderMXBean.html"
 jfr = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html"
 
 [[case]]
@@ -13,7 +14,7 @@ spec = ["jfr"]
 java = "$all"
 timeout_secs = 180
 evidence = ["Test.java#main"]
-expect = "Custom jdk.jfr.Event subclasses auto-register, serialize all primitive, string (inline, pooled, empty, null), Class, Thread, and stack trace fields into a JFR v2 chunk, and round-trip through RecordingFile.readAllEvents."
+expect = "Custom jdk.jfr.Event subclasses auto-register, serialize all primitive, string (inline, pooled, empty, null), Class, Thread, and stack trace fields into a JFR v2 chunk, and round-trip through RecordingFile.readAllEvents. Variable-size records retain their sequence, Unicode payload and trailing fields across writer buffer flushes."
 
 [[case]]
 id = "API.MODULES.JFR_MEMORY_AND_DYNAMIC_EVENTS"
@@ -21,7 +22,7 @@ spec = ["jfr"]
 java = "$all"
 timeout_secs = 180
 evidence = ["Test.java#main"]
-expect = "In-memory recordings (setToDisk(false)), FlightRecorder.takeSnapshot(), EventFactory dynamic events, and @Registered(false) classes behave consistently with OpenJDK."
+expect = "In-memory recordings (setToDisk(false)), FlightRecorder.takeSnapshot(), EventFactory dynamic events, and @Registered(false) classes behave consistently with OpenJDK. Configuration.create preserves whitespace, XML character references and CDATA in event settings."
 
 [[case]]
 id = "API.MODULES.JFR_RECORDING_STREAM"
@@ -31,3 +32,36 @@ contended = true
 timeout_secs = 180
 evidence = ["Test.java#main"]
 expect = "RecordingStream delivers live custom events via streaming chunk flushes and closes cleanly."
+
+[[case]]
+id = "API.MODULES.JFR_THREAD_METADATA"
+spec = ["jfr"]
+java = "$jdk21_plus"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "Recorded events preserve the Java IDs, names, virtual status and stack frames of platform and virtual emitters, their referenced observer thread, and the platform thread group hierarchy."
+
+[[case]]
+id = "API.MODULES.JFR_WRITER_DATA_LOSS"
+spec = ["jfr"]
+java = "$jdk17_plus"
+jvm_args = ["--add-exports=jdk.jfr/jdk.jfr.internal=ALL-UNNAMED"]
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "A Java event writer reports each lost byte count while jdk.DataLoss is enabled, with the JFR missing-value sentinel for the unknown total."
+
+[[case]]
+id = "API.MODULES.JFR_PERIODIC_HOOKS"
+spec = ["jfr"]
+java = "$all"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "A registered endChunk callback commits a readable event at the recording boundary. Removing the callback suppresses subsequent events and reports whether the callback was registered."
+
+[[case]]
+id = "API.MODULES.JFR_MANAGEMENT_STREAM"
+spec = ["jfr_management"]
+java = "$jdk11_plus"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "The Flight Recorder MXBean configures and clones a running recording, streams both recordings in bounded blocks, and preserves custom events on either side of the snapshot."

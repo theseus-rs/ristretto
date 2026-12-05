@@ -73,6 +73,77 @@ fn linked_layouts_are_shared_and_keep_ancestor_slots() -> Result<()> {
 }
 
 #[test]
+fn inherited_field_access_uses_the_declaring_slot_on_a_shadowing_instance() -> Result<()> {
+    let base = class("Base", None, "value")?;
+    let middle = class("Middle", Some(&base), "other")?;
+    middle.set_parent(Some(base.clone()))?;
+    let child = class("Child", Some(&middle), "value")?;
+    child.set_parent(Some(middle.clone()))?;
+    for class in [&base, &middle, &child] {
+        class.finalize_field_layout()?;
+    }
+    let gc = GarbageCollector::new();
+    for mut object in [
+        Object::new(child.clone())?,
+        Object::new_in(&gc, child.clone())?,
+    ] {
+        object.set_value_in_class(&middle, "value", Value::Int(17))?;
+        object.set_value("value", Value::Int(29))?;
+        assert_eq!(object.value_in_class(&base, "value")?, Value::Int(17));
+        assert_eq!(object.value_in_class(&middle, "value")?, Value::Int(17));
+        assert_eq!(object.value_in_class(&child, "value")?, Value::Int(29));
+        assert!(object.value_in_class(&base, "other").is_err());
+        assert!(
+            object
+                .set_value_in_class(&base, "other", Value::Int(9))
+                .is_err()
+        );
+        assert_eq!(object.value("other")?, Value::Int(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn atomic_field_exchanges_return_the_witness_and_preserve_neighboring_slots() -> Result<()> {
+    let gc = GarbageCollector::new();
+    let base = class("Base", None, "value")?;
+    base.finalize_field_layout()?;
+    for (kind, before, after) in [
+        ("Z", Value::Int(0), Value::Int(1)),
+        ("B", Value::Int(-128), Value::Int(127)),
+        ("C", Value::Int(0xff80), Value::Int(0xffff)),
+        ("S", Value::Int(-32768), Value::Int(32767)),
+        ("I", Value::Int(i32::MIN), Value::Int(i32::MAX)),
+        ("J", Value::Long(i64::MIN), Value::Long(i64::MAX)),
+        ("F", Value::Float(-0.125), Value::Float(0.25)),
+        ("D", Value::Double(-0.125), Value::Double(0.25)),
+    ] {
+        let child = class_with_field("Child", Some(&base), "value", kind)?;
+        child.set_parent(Some(base.clone()))?;
+        child.finalize_field_layout()?;
+        let root = Value::try_from_object(&gc, Object::new_in(&gc, child)?)?;
+        let mut object = root.as_object_mut()?;
+        object.set_value_at_slot(0, Value::Int(42))?;
+        object.set_value_at_slot(1, before.clone())?;
+        for expected in [&Value::Object(None), &after] {
+            assert_eq!(
+                object.compare_exchange_slot(1, expected, after.clone())?,
+                (before.clone(), false),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            object.compare_exchange_slot(1, &before, after.clone())?,
+            (before, true),
+            "{kind}"
+        );
+        assert_eq!(object.value("value")?, after);
+        assert_eq!(object.value_in_class(&base, "value")?, Value::Int(42));
+    }
+    Ok(())
+}
+
+#[test]
 fn conditional_tracing_and_native_access_share_the_declared_reference_slot() -> Result<()> {
     use JavaReferenceField::{Queue, Referent};
 

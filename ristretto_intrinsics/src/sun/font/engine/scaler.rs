@@ -555,3 +555,87 @@ pub(crate) fn rasterize_to_glyph_info_ptr<V: VM + ?Sized>(
         &rasterized.pixels,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{AA_ON, IDENTITY_2X2, TEST_FONT};
+    use super::*;
+
+    #[test]
+    fn rectangular_glyph_preserves_metrics_under_scaling_and_rotation() {
+        let face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face");
+        let glyph = face.map_char(u32::from('A'));
+        assert_eq!(glyph, 2);
+        let mut strike = ScalerContext {
+            face: Arc::new(face),
+            glyph_tx: [20.0, 0.0, 0.0, 20.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_ON,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        assert_eq!(strike.glyph_advance(glyph, false), (12.0, 0.0));
+        let (segments, points) = strike.glyph_outline(glyph, 3.0, 5.0);
+        assert_eq!(segments.first(), Some(&SEG_MOVETO));
+        assert_eq!(segments.last(), Some(&SEG_CLOSE));
+        let vertices = points.as_chunks::<2>().0;
+        for corner in [[4.0, 5.0], [4.0, -9.0], [14.0, -9.0], [14.0, 5.0]] {
+            assert!(vertices.contains(&corner), "{vertices:?}");
+        }
+        assert!(strike.glyph_contour_point(glyph, 0).is_some());
+        assert!(strike.glyph_contour_point(glyph, 10).is_none());
+        let width = strike.glyph_outline_bounds(glyph)[2];
+        strike.boldness = 1.8;
+        assert!(strike.glyph_outline_bounds(glyph)[2] > width);
+        strike.italic = 0.2;
+        assert!(strike.glyph_outline_bounds(glyph)[2] > width);
+        strike.glyph_tx = [0.0, 20.0, -20.0, 0.0];
+        strike.boldness = 1.0;
+        assert_eq!(strike.glyph_advance(glyph, false), (0.0, 12.0));
+        strike.inv_dev_tx = [0.0, -1.0, 1.0, 0.0];
+        assert_eq!(strike.glyph_advance(glyph, true), (12.0, 0.0));
+    }
+
+    #[test]
+    fn raster_masks_preserve_monochrome_and_subpixel_coverage() {
+        let face = FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("valid face");
+        let mut strike = ScalerContext {
+            face: Arc::new(face),
+            glyph_tx: [20.0, 0.0, 0.0, 20.0],
+            inv_dev_tx: IDENTITY_2X2,
+            aa_hint: AA_OFF,
+            fm_hint: FM_OFF,
+            boldness: 1.0,
+            italic: 0.0,
+        };
+        let empty = strike.rasterize_glyph(1, (0.0, 0.0)); // space
+        assert_eq!(empty.pixels.len(), 0);
+        let mono = strike.rasterize_glyph(2, (0.25, 0.0));
+        assert!(mono.pixels.contains(&255));
+        assert!(mono.pixels.iter().all(|p| *p == 0 || *p == 255));
+        assert_eq!(mono.row_bytes, mono.width);
+        for (rgb, bgr) in [(AA_LCD_HRGB, AA_LCD_HBGR), (AA_LCD_VRGB, AA_LCD_VBGR)] {
+            strike.aa_hint = rgb;
+            let forward = strike.rasterize_glyph(2, (0.25, 0.0));
+            strike.aa_hint = bgr;
+            let reverse = strike.rasterize_glyph(2, (0.25, 0.0));
+            assert!(forward.width > 0);
+            assert_eq!(forward.row_bytes, forward.width * 3);
+            assert_eq!(
+                forward.pixels.len(),
+                usize::from(forward.row_bytes) * usize::from(forward.height)
+            );
+            // GlyphList selects RGB or BGR at composition time and shares the strike.
+            assert_eq!(forward.pixels, reverse.pixels);
+            assert!(
+                forward
+                    .pixels
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .any(|[r, _, b]| r != b)
+            );
+        }
+    }
+}

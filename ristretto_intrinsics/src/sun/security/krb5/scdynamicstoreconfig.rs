@@ -41,9 +41,7 @@ mod macos_ffi {
     use core_foundation_sys::dictionary::{
         CFDictionaryGetCount, CFDictionaryGetKeysAndValues, CFDictionaryGetTypeID, CFDictionaryRef,
     };
-    use core_foundation_sys::number::{
-        CFNumberGetTypeID, CFNumberGetValue, kCFNumberSInt32Type, kCFNumberSInt64Type,
-    };
+    use core_foundation_sys::number::{CFNumberGetTypeID, CFNumberGetValue, kCFNumberSInt64Type};
     use core_foundation_sys::propertylist::CFPropertyListRef;
     use core_foundation_sys::string::{
         CFStringCreateWithBytes, CFStringGetBytes, CFStringGetLength, CFStringGetTypeID,
@@ -166,17 +164,14 @@ mod macos_ffi {
         }
         // SAFETY: Type ID functions are thread-safe.
         if tid == unsafe { CFNumberGetTypeID() } {
-            let mut val32: i32 = 0;
-            // SAFETY: `ptr` is a valid `CFNumberRef`.
-            if unsafe { CFNumberGetValue(ptr.cast(), kCFNumberSInt32Type, (&raw mut val32).cast()) }
+            // CoreFoundation can truncate a wide integer when asked for its 32-bit value.
+            let mut value: i64 = 0;
+            // SAFETY: the type ID identifies a CFNumber and the output holds a signed 64-bit value.
+            if unsafe { CFNumberGetValue(ptr.cast(), kCFNumberSInt64Type, (&raw mut value).cast()) }
             {
-                return Some(ConfigNode::Integer(val32));
-            }
-            let mut val64: i64 = 0;
-            // SAFETY: `ptr` is a valid `CFNumberRef`.
-            if unsafe { CFNumberGetValue(ptr.cast(), kCFNumberSInt64Type, (&raw mut val64).cast()) }
-            {
-                return Some(ConfigNode::Long(val64));
+                return Some(
+                    i32::try_from(value).map_or(ConfigNode::Long(value), ConfigNode::Integer),
+                );
             }
             return None;
         }
@@ -324,6 +319,60 @@ mod macos_ffi {
             domain_realm_mappings,
             has_mappings_key,
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use core_foundation_sys::data::CFDataCreate;
+        use core_foundation_sys::propertylist::{
+            CFPropertyListCreateWithData, kCFPropertyListImmutable,
+        };
+
+        #[test]
+        fn realm_property_list_preserves_strings_numbers_and_nested_arrays() {
+            let xml = r#"<plist version="1.0"><dict><key>kdc</key><array>
+                <string>krb.münchen.example</string><string></string>
+                <integer>88</integer><integer>2147483647</integer><integer>4294967296</integer>
+                <integer>-2147483648</integer><integer>-2147483649</integer><true/>
+                </array></dict></plist>"#
+                .as_bytes();
+            // SAFETY: the byte slice lives through the call and its length fits CFIndex.
+            let data = unsafe {
+                CFDataCreate(
+                    kCFAllocatorDefault,
+                    xml.as_ptr(),
+                    CFIndex::try_from(xml.len()).unwrap(),
+                )
+            };
+            let data = OwnedCf::new(data.cast()).expect("property list bytes");
+            // SAFETY: data owns a live CFData and the optional format and error outputs may be null.
+            let plist = unsafe {
+                CFPropertyListCreateWithData(
+                    kCFAllocatorDefault,
+                    data.as_ptr().cast(),
+                    kCFPropertyListImmutable,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            let plist = OwnedCf::new(plist).expect("parse XML property list");
+            assert_eq!(
+                cf_to_node(plist.as_ptr(), 0),
+                Some(ConfigNode::Dict(vec![(
+                    "kdc".to_string(),
+                    ConfigNode::Array(vec![
+                        ConfigNode::String("krb.münchen.example".to_string()),
+                        ConfigNode::String(String::new()),
+                        ConfigNode::Integer(88),
+                        ConfigNode::Integer(i32::MAX),
+                        ConfigNode::Long(4_294_967_296),
+                        ConfigNode::Integer(i32::MIN),
+                        ConfigNode::Long(-2_147_483_649),
+                    ])
+                )]))
+            );
+        }
     }
 }
 

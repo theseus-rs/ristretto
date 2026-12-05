@@ -3,7 +3,7 @@ use crate::sun::security::ec::common::{
     invalid_algorithm_parameter_error, read_java_bytes,
 };
 use ristretto_classfile::JAVA_11;
-use ristretto_classfile::VersionSpecification::Equal;
+use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::IllegalStateException;
@@ -11,7 +11,10 @@ use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result, VM};
 use std::sync::Arc;
 
-#[intrinsic_method("sun/security/ec/ECDHKeyAgreement.deriveKey([B[B[B)[B", Equal(JAVA_11))]
+#[intrinsic_method(
+    "sun/security/ec/ECDHKeyAgreement.deriveKey([B[B[B)[B",
+    LessThanOrEqual(JAVA_11)
+)]
 pub async fn derive_key<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

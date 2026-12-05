@@ -1,9 +1,11 @@
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import jdk.jfr.AnnotationElement;
+import jdk.jfr.Configuration;
 import jdk.jfr.Event;
 import jdk.jfr.EventFactory;
 import jdk.jfr.EventType;
@@ -28,6 +30,15 @@ public class Test {
     }
 
     public static void main(String[] args) throws Exception {
+        String xml = "<configuration version='2.0' label='Test'><event name='conformance.ManualEvent'>"
+                + "<setting name='message'>  left &amp; right &#38; &#x2603; <![CDATA[<raw>]]>  </setting>"
+                + "<setting name='blank'/></event></configuration>";
+        Configuration config = Configuration.create(new StringReader(xml));
+        if (!"  left & right & \u2603 <raw>  ".equals(config.getSettings().get("conformance.ManualEvent#message"))
+                || !"".equals(config.getSettings().get("conformance.ManualEvent#blank"))) {
+            throw new AssertionError("JFR setting character data: " + config.getSettings());
+        }
+
         // Trigger <clinit> of ManualEvent; @Registered(false) prevents auto-registration.
         ManualEvent pre = new ManualEvent();
         pre.note = "before";

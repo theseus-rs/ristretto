@@ -9,7 +9,7 @@ use ristretto_classfile::{
     FieldType, JAVA_8, JAVA_25, MethodAccessFlags,
 };
 use ristretto_classloader::{
-    ClassLoaderType, ClassPath, ClassPathEntry, DEFAULT_JAVA_VERSION, Value,
+    ClassLoaderType, ClassPath, ClassPathEntry, DEFAULT_JAVA_VERSION, Value, runtime,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,10 @@ async fn test_vm_new() -> Result<()> {
             .to_string()
             .contains("classes.jar")
     );
-    assert_eq!(DEFAULT_JAVA_VERSION, vm.java_version());
+    let (home, version, _) = runtime::version_class_loader(DEFAULT_JAVA_VERSION).await?;
+    assert_eq!(&home, vm.java_home());
+    assert_eq!(version, vm.java_version());
+    assert_eq!(25, vm.java_major_version());
     assert!(vm.main_class().is_none());
     let class_loader = vm.class_loader.read().await;
     assert_eq!("app", class_loader.name());

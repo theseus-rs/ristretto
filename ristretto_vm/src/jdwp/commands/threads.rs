@@ -146,11 +146,27 @@ pub(super) async fn handle_thread_reference(
             if ts.suspend_count() == 0 {
                 return Err(error_code::THREAD_NOT_SUSPENDED);
             }
-            let start = usize::try_from(start_frame).map_err(|_| error_code::INVALID_INDEX)?;
-            let max_frames = if length < 0 {
-                usize::MAX
+            let count = session
+                .env
+                .get_frame_count(tid)
+                .await
+                .map_err(map_jvmti_error)?;
+            let start = usize::try_from(start_frame).ok();
+            if length == 0 || (length == -1 && start == Some(count)) {
+                writer.write_i32(0);
+                return Ok(writer);
+            }
+            let start = start
+                .filter(|&i| i < count)
+                .ok_or(error_code::INVALID_INDEX)?;
+            let remaining = count - start;
+            let max_frames = if length == -1 {
+                remaining
             } else {
-                usize::try_from(length).unwrap_or(0)
+                usize::try_from(length)
+                    .ok()
+                    .filter(|&n| n <= remaining)
+                    .ok_or(error_code::INVALID_LENGTH)?
             };
             let frames = session
                 .env

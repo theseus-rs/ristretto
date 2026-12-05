@@ -337,6 +337,8 @@ impl CallIc {
     pub const NOOP_INIT: u32 = 3;
     pub const SLOW_ONLY: u32 = 4;
     pub const POPULATING: u32 = 5;
+    /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
+    pub const INLINED: u32 = 6;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const EXPECTED_TYPE_ID_OFFSET: i32 = offset_of!(Self, expected_type_id) as i32;
@@ -431,9 +433,8 @@ impl FastIcTable {
         for ic in &self.calls {
             ic.state
                 .store(CallIc::UNRESOLVED, std::sync::atomic::Ordering::Release);
-            ic.expected_type_id
-                .store(0, std::sync::atomic::Ordering::Release);
-            ic.fn_ptr.store(0, std::sync::atomic::Ordering::Release);
+            // An active caller may already have read DIRECT_FAST. Keep its target alive
+            // and callable until a resolver publishes the next target for this slot.
         }
     }
 }

@@ -153,3 +153,67 @@ fn heap_edges_do_not_turn_payload_cycles_into_reference_count_cycles() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn promoting_a_finalizable_edge_preserves_identity_and_finalizes_once() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let drops = Arc::new(AtomicUsize::new(0));
+    let finalizations = Arc::new(AtomicUsize::new(0));
+    let probe = || Probe {
+        drops: drops.clone(),
+        finalizations: finalizations.clone(),
+    };
+    let guard = Gc::with_collector_and_finalizer(&gc, probe());
+    // SAFETY: this private collector has no worker or other mutators. Promote
+    // the newly allocated object before initiating any collection.
+    #[expect(unsafe_code, reason = "exercises the unrooted construction API")]
+    let edge = unsafe { Gc::with_collector_and_finalizer_unrooted(&gc, probe()) };
+    let root = edge.try_rooted_clone()?;
+    assert_ne!(guard.identity(), root.identity());
+    assert_eq!(root.identity(), edge.identity());
+    gc.collect_full()?;
+    assert_eq!(finalizations.load(Ordering::Relaxed), 0);
+    drop(guard);
+    gc.collect_full()?;
+    assert_eq!(finalizations.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    drop(root);
+    gc.collect_full()?;
+    assert!(edge.try_rooted_clone().is_err());
+    assert_eq!(finalizations.load(Ordering::Relaxed), 2);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn a_live_raw_pointer_and_an_opaque_handle_recover_the_same_object() -> Result<()> {
+    let gc = GarbageCollector::new();
+    let original = Gc::with_collector(&gc, String::from("payload"));
+    let address = original.as_ptr_i64();
+    let handle = original.as_handle_i64();
+    // SAFETY: the original guard protects this payload throughout both reads.
+    #[expect(unsafe_code, reason = "round trip of a guarded payload pointer")]
+    let (pointer_edge, address_edge) = unsafe {
+        (
+            Gc::from_raw(original.as_ptr())?,
+            Gc::<String>::from_raw_i64(address)?,
+        )
+    };
+    for edge in [&pointer_edge, &address_edge] {
+        assert!(edge.ptr_eq(&original));
+        assert_eq!(edge.identity(), original.identity());
+        assert_eq!(edge.as_str(), "payload");
+    }
+    let recovered = Gc::<String>::from_handle_rooted(&gc, handle)?;
+    drop((pointer_edge, address_edge, original));
+    gc.collect_full()?;
+    assert_eq!(recovered.as_str(), "payload");
+    drop(recovered);
+    gc.collect_full()?;
+    assert!(Gc::<String>::from_handle_rooted(&gc, handle).is_err());
+    Ok(())
+}

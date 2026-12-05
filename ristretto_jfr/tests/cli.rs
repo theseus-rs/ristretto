@@ -3,6 +3,8 @@
 #![cfg(feature = "cli")]
 
 use ristretto_jfr::cli::{EXIT_ERROR, EXIT_SUCCESS, run};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_test_util::jdk::tool_path;
 use std::io::Cursor;
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
@@ -43,19 +45,6 @@ fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk_home() -> Option<PathBuf> {
     ristretto_test_util::jdk::find_openjdk_25_home(&["java", "jfr"], &[])
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn generate_openjdk_recording(jdk: &Path, out_file: &Path) -> bool {
-    let opt = format!(
-        "-XX:StartFlightRecording=filename={},dumponexit=true,settings=default",
-        out_file.display()
-    );
-    Command::new(ristretto_test_util::jdk::tool_path(jdk, "java"))
-        .arg(&opt)
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success() && out_file.is_file())
 }
 
 #[test]
@@ -100,6 +89,84 @@ fn test_cli_help_version_and_errors() {
 
     let (code, _, _) = run_in_process(&["print", "--xml", "--json", "a.jfr"], "");
     assert_eq!(code, EXIT_ERROR);
+}
+
+#[test]
+fn recording_commands_explain_invalid_arguments_before_opening_files() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["print", "--json", "--exact"],
+            "--exact cannot be combined",
+        ),
+        (&["print", "--json", "--xml"], "only one output format"),
+        (&["print", "--stack-depth=-1"], "invalid --stack-depth"),
+        (
+            &["print", "first.jfr", "second.jfr"],
+            "unexpected argument 'second.jfr'",
+        ),
+        (
+            &["metadata", "--categories"],
+            "missing value for option '--categories'",
+        ),
+        (
+            &["metadata", "a.jfr", "b.jfr"],
+            "unexpected argument 'b.jfr'",
+        ),
+        (
+            &["summary", "a.jfr", "b.jfr"],
+            "unexpected argument 'b.jfr'",
+        ),
+        (&["assemble", "repository"], "expected <repository> <file>"),
+        (
+            &["assemble", "repo", "a.jfr", "b.jfr"],
+            "unexpected argument 'b.jfr'",
+        ),
+        (&["disassemble", "--max-chunks=one"], "invalid --max-chunks"),
+        (
+            &["disassemble", "--output", "dir"],
+            "missing recording file",
+        ),
+        (
+            &["disassemble", "a.jfr", "b.jfr"],
+            "unexpected argument 'b.jfr'",
+        ),
+        (
+            &["scrub", "--exclude-categories=Runtime"],
+            "missing input file",
+        ),
+        (
+            &[
+                "scrub",
+                "--include-threads",
+                "worker",
+                "a.jfr",
+                "b.jfr",
+                "c.jfr",
+            ],
+            "unexpected argument 'c.jfr'",
+        ),
+        (&["view", "--width=thin"], "invalid --width"),
+        (&["view", "--cell-height=-2"], "invalid --cell-height"),
+        (
+            &["view", "--truncate=middle"],
+            "expected 'beginning' or 'end'",
+        ),
+        (
+            &["view", "--verbose", "--truncate=beginning", "types"],
+            "expected <view> <file>",
+        ),
+        (
+            &["view", "--truncate=end", "types", "a.jfr", "b.jfr"],
+            "unexpected argument 'b.jfr'",
+        ),
+        (&["configure", "nonspecific"], "expected option=value"),
+    ];
+    for &(args, diagnostic) in cases {
+        let (code, stdout, stderr) = run_in_process(args, "");
+        assert_eq!(code, EXIT_ERROR, "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
@@ -157,6 +224,63 @@ fn test_cli_configure_interactive_and_merge() {
     );
 }
 
+#[test]
+fn configure_expands_empty_controls_and_updates_bound_settings() {
+    let tmp = create_tempdir().expect("tempdir");
+    let input = tmp.path().join("controls.jfc");
+    let output = tmp.path().join("capture.jfc");
+    std::fs::write(
+        &input,
+        r#"<configuration version="2.0" label="Latency">
+        <event name="jdk.ThreadSleep">
+            <setting name="enabled" control="capture"/>
+            <setting name="threshold" control="latency"/>
+        </event>
+        <control>
+            <flag name="capture" label="Capture"/>
+            <text name="latency" label="Latency" contentType="timespan"
+                  minimum="0 s" description="Minimum length"/>
+        </control>
+    </configuration>"#,
+    )
+    .expect("write configuration");
+    let (status, _, error) = run_in_process(
+        &[
+            "configure",
+            "--input",
+            input.to_str().expect("UTF-8 path"),
+            "capture=true",
+            "latency=25ms",
+            "--output",
+            output.to_str().expect("UTF-8 path"),
+        ],
+        "",
+    );
+    assert_eq!(status, EXIT_SUCCESS, "{error}");
+    let xml = std::fs::read_to_string(output).expect("read configured file");
+    let config = ristretto_jfr::Configuration::parse_xml(&xml).expect("parse configured output");
+    let settings = &config
+        .events
+        .get("jdk.ThreadSleep")
+        .expect("sleep event")
+        .settings;
+    for (setting, control, value) in [
+        ("enabled", "capture", "true"),
+        ("threshold", "latency", "25 ms"),
+    ] {
+        let actual = settings.get(setting).expect("bound setting");
+        assert_eq!(actual.control.as_deref(), Some(control));
+        assert_eq!(actual.value, value);
+    }
+    for attribute in [
+        r#"minimum="0 s""#,
+        r#"description="Minimum length""#,
+        r#"contentType="timespan""#,
+    ] {
+        assert!(xml.contains(attribute), "{xml}");
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn test_cli_binary_subprocess_smoke() {
@@ -182,12 +306,28 @@ fn test_openjdk_differential_parity() {
     };
     let tmp = create_tempdir().expect("tempdir");
     let sample = tmp.path().join("sample.jfr");
-    if !generate_openjdk_recording(&jdk, &sample) {
-        return;
-    }
+    let opt = format!(
+        "-XX:StartFlightRecording=filename={},dumponexit=true,settings=default",
+        sample.display()
+    );
+    let output = Command::new(tool_path(&jdk, "java"))
+        .arg(&opt)
+        .arg("-version")
+        .output()
+        .expect("start OpenJDK flight recording");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        sample.is_file(),
+        "OpenJDK did not write {}",
+        sample.display()
+    );
 
     let jfr_bin = env!("CARGO_BIN_EXE_jfr");
-    let jdk_jfr = ristretto_test_util::jdk::tool_path(&jdk, "jfr");
+    let jdk_jfr = tool_path(&jdk, "jfr");
 
     // 1. Differential `summary`: event counts & byte sizes must match OpenJDK verbatim
     let our_sum = Command::new(jfr_bin)
@@ -371,6 +511,35 @@ fn test_openjdk_differential_parity() {
         .expect("assemble");
     assert!(asm_out.status.success());
 
+    for args in [
+        vec!["assemble", "dis", "reassembled.jfr"],
+        vec![
+            "disassemble",
+            "--output",
+            "dis",
+            "--max-chunks",
+            "1",
+            "two.jfr",
+        ],
+    ] {
+        let oracle = Command::new(&jdk_jfr)
+            .args(&args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("JDK collision");
+        let actual = Command::new(jfr_bin)
+            .args(&args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("Ristretto collision");
+        assert_eq!(oracle.status.code(), Some(1));
+        assert_eq!(actual.status.code(), oracle.status.code());
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stderr).trim_end(),
+            String::from_utf8_lossy(&oracle.stderr).trim_end()
+        );
+    }
+
     let jdk_verify_asm = Command::new(&jdk_jfr)
         .args(["summary", reassembled.to_str().expect("utf8")])
         .output()
@@ -407,7 +576,7 @@ fn test_openjdk_differential_parity() {
             jfc_recording.display(),
             custom_jfc.display()
         );
-        let java_out = Command::new(jdk.join("bin/java"))
+        let java_out = Command::new(tool_path(&jdk, "java"))
             .arg(&opt)
             .arg("-version")
             .output()
@@ -418,5 +587,489 @@ fn test_openjdk_differential_parity() {
             String::from_utf8_lossy(&java_out.stderr)
         );
         assert!(jfc_recording.is_file());
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_views_group_recorded_runtime_events() {
+    use ristretto_jfr::{Recording, ViewOptions, render_view};
+
+    let Some(jdk) = find_openjdk_home() else {
+        return;
+    };
+    let dir = TempDir::new().expect("temporary recording directory");
+    let source = dir.path().join("ViewEvents.java");
+    std::fs::write(&source, include_str!("fixtures/ViewEvents.java"))
+        .expect("write recording program");
+
+    let output = Command::new(tool_path(&jdk, "java"))
+        .args([
+            "-Dristretto.view.profile=fixture",
+            "-XX:-UsePerfData",
+            "-XX:+UseSerialGC",
+            "-XX:+TieredCompilation",
+            "-XX:+UseTLAB",
+            "-XX:MinTLABSize=4096",
+            "-Xms32m",
+            "-Xmx64m",
+        ])
+        .arg(&source)
+        .current_dir(dir.path())
+        .output()
+        .expect("record OpenJDK events");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    check_scrubbed_notes(&jdk, dir.path()).expect("compare scrubbed recordings");
+    let bytes = std::fs::read(dir.path().join("views.jfr")).expect("read recording");
+    let recording = Recording::from_bytes(&bytes).expect("parse recorded events");
+    let options = ViewOptions {
+        width: Some(240),
+        ..ViewOptions::default()
+    };
+    let reference = String::from_utf8(output.stdout).expect("recording program output");
+    let allocated = reference
+        .lines()
+        .find_map(|line| line.strip_prefix("allocated="))
+        .expect("allocation size measured by OpenJDK");
+    for (name, group) in [
+        ("allocation-by-class", "ViewEvents$AllocationSlot[]"),
+        ("allocation-by-site", "ViewEvents.recordAllocations()"),
+        ("allocation-by-thread", "view-allocator"),
+    ] {
+        let view = render_view(&recording, name, &options).expect("allocation view");
+        let row = view
+            .lines()
+            .find_map(|line| line.strip_prefix(group))
+            .expect(group);
+        assert!(row.trim_start().starts_with(allocated), "{name}: {row}");
+    }
+    check_recorded_vm_and_latencies(&recording, &options, &reference)
+        .expect("recorded durations and VM information");
+    check_runtime_views(&recording, &options).expect("recorded runtime views");
+    let writes = render_view(&recording, "file-writes-by-path", &options).expect("write totals");
+    let row = writes
+        .lines()
+        .find(|row| row.contains("view-payload.bin"))
+        .expect("recorded file");
+    let fields: Vec<_> = row.split_whitespace().collect();
+    assert_eq!(
+        fields.get(1..4),
+        Some(["2", "48", "bytes"].as_slice()),
+        "{row}"
+    );
+
+    let exceptions = render_view(&recording, "exception-by-message", &options).expect("exceptions");
+    let row = exceptions
+        .lines()
+        .find(|row| row.contains("view-test-message"))
+        .expect("message");
+    assert!(row.contains("java.lang.IllegalStateException"), "{row}");
+    assert_eq!(row.split_whitespace().last(), Some("3"), "{row}");
+    let sites = render_view(&recording, "exception-by-site", &options).expect("exception sites");
+    let site =
+        reference_exception_site(&jdk, &dir.path().join("views.jfr")).expect("OpenJDK top frame");
+    assert!(sites.contains(&site), "{sites}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "compares the retained events against OpenJDK"
+)]
+fn check_scrubbed_notes(jdk: &Path, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let notes = |file: &Path| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+        let recording = ristretto_jfr::Recording::open(file)?;
+        let mut sequences: Vec<i64> = recording
+            .events()?
+            .iter()
+            .filter(|event| event.type_name == "ristretto.ReportNote")
+            .map(|event| event.get_i64("sequence").ok_or("missing note sequence"))
+            .collect::<Result<_, _>>()?;
+        sequences.sort_unstable();
+        Ok(sequences)
+    };
+    let input = dir.join("views.jfr");
+    assert_eq!(notes(&input)?, [1, 2]);
+    let cases: [([&str; 4], &[i64]); 3] = [
+        (
+            [
+                "--include-categories",
+                "Fixture",
+                "--exclude-threads",
+                "main",
+            ],
+            &[2],
+        ),
+        (
+            [
+                "--exclude-categories",
+                "Fixture",
+                "--include-threads",
+                "main",
+            ],
+            &[],
+        ),
+        (
+            [
+                "--include-threads",
+                "main",
+                "--include-events",
+                "ristretto.ReportNote",
+            ],
+            &[1],
+        ),
+    ];
+    for (index, (arguments, expected)) in cases.into_iter().enumerate() {
+        for (name, tool) in [
+            ("jdk", tool_path(jdk, "jfr")),
+            ("ristretto", PathBuf::from(env!("CARGO_BIN_EXE_jfr"))),
+        ] {
+            let out = dir.join(format!("{name}-{index}.jfr"));
+            let result = Command::new(tool)
+                .arg("scrub")
+                .args(arguments)
+                .arg(&input)
+                .arg(&out)
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(notes(&out)?, expected, "{name} {arguments:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts OpenJDK recording values"
+)]
+fn check_recorded_vm_and_latencies(
+    recording: &ristretto_jfr::Recording,
+    options: &ristretto_jfr::ViewOptions,
+    reference: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = |name| {
+        reference
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .ok_or("missing reference value")
+    };
+    let vm = ristretto_jfr::render_view(recording, "jvm-information", options)?;
+    let pid = format!("PID: {}", expected("vm-pid=")?);
+    assert!(vm.lines().any(|line| line.trim() == pid), "{vm}");
+    assert!(vm.contains("-Dristretto.view.profile=fixture"), "{vm}");
+    let view = ristretto_jfr::render_view(recording, "latencies-by-type", options)?;
+    let row = view
+        .lines()
+        .find_map(|line| line.strip_prefix("Report Delay"))
+        .ok_or("missing timed custom event")?;
+    let mut durations = Vec::new();
+    for nanos in expected("delay-nanos=")?.split_whitespace() {
+        durations.push(ristretto_jfr::format::format_duration_text(
+            nanos.parse()?,
+            false,
+        ));
+    }
+    let fields = row.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(fields, format!("2 {}", durations.join(" ")));
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts the contents of the recorded views"
+)]
+fn check_runtime_views(
+    recording: &ristretto_jfr::Recording,
+    options: &ristretto_jfr::ViewOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let view = |name| ristretto_jfr::render_view(recording, name, options);
+    for (name, group) in [
+        ("contention-by-class", "ViewEvents$ContendedLock"),
+        ("contention-by-thread", "view-contender"),
+        ("contention-by-site", "ViewEvents.lambda$"),
+    ] {
+        let result = view(name)?;
+        let row = result
+            .lines()
+            .find(|line| line.contains(group))
+            .ok_or_else(|| format!("missing {group} in {name}"))?;
+        assert_eq!(row.split_whitespace().nth(1), Some("1"), "{row}");
+    }
+    assert!(view("system-properties")?.lines().any(|line| {
+        line.split_whitespace()
+            .eq(["ristretto.view.profile", "fixture"])
+    }));
+    assert!(
+        view("jvm-flags")?
+            .lines()
+            .any(|line| line.split_whitespace().take(2).eq(["UsePerfData", "false"]))
+    );
+    let gc = view("gc")?;
+    assert!(
+        gc.lines()
+            .any(|line| line.contains("SerialOld") && line.contains("System.gc()")),
+        "{gc}"
+    );
+    assert!(view("gc-configuration")?.contains("Old Garbage Collector: SerialOld"));
+    assert!(view("compiler-configuration")?.contains("Tiered Compilation: true"));
+    let tlabs = view("tlabs")?;
+    assert!(
+        tlabs.contains("TLABs Used: true") && tlabs.contains("Minimum TLAB Size: 4.0 kB"),
+        "{tlabs}"
+    );
+    assert!(view("heap-configuration")?.contains("Maximum Heap Size: 64.0 MB"));
+    let reads = view("file-reads-by-path")?;
+    assert!(
+        reads
+            .lines()
+            .any(|line| line.contains("view-payload.bin") && line.contains("48 bytes")),
+        "{reads}"
+    );
+    for (name, bytes) in [
+        ("socket-reads-by-host", "24"),
+        ("socket-writes-by-host", "36"),
+    ] {
+        let sockets = view(name)?;
+        let row = sockets
+            .lines()
+            .find(|line| line.starts_with("view-loopback"))
+            .ok_or_else(|| format!("missing loopback host in {name}"))?;
+        assert!(
+            row.split_whitespace().skip(2).take(2).eq([bytes, "bytes"]),
+            "{row}"
+        );
+    }
+    let system = view("system-information")?;
+    for label in ["OS Version", "Cores", "Hardware Threads", "Total Memory"] {
+        assert!(system.contains(label), "missing {label} in {system}");
+    }
+    let allocation = view("thread-allocation")?;
+    assert!(
+        allocation
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("main")),
+        "{allocation}"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn reference_exception_site(
+    jdk: &Path,
+    recording: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let reference = Command::new(tool_path(jdk, "jfr"))
+        .args(["print", "--json", "--events", "jdk.JavaExceptionThrow"])
+        .arg(recording)
+        .output()?;
+    if !reference.status.success() {
+        return Err(String::from_utf8_lossy(&reference.stderr)
+            .into_owned()
+            .into());
+    }
+    let json: serde_json::Value = serde_json::from_slice(&reference.stdout)?;
+    let event = json
+        .pointer("/recording/events")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing events")?
+        .iter()
+        .find(|event| {
+            event
+                .pointer("/values/message")
+                .and_then(serde_json::Value::as_str)
+                == Some("view-test-message")
+        })
+        .ok_or("missing recorded exception")?;
+    let method = event
+        .pointer("/values/stackTrace/frames/0/method")
+        .ok_or("missing top frame")?;
+    let class = method
+        .pointer("/type/name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing class name")?
+        .replace('/', ".");
+    let name = method
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing method name")?;
+    Ok(format!("{class}.{name}("))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn printed_event_units_and_encodings_match_openjdk() {
+    let Some(jdk) = find_openjdk_home() else {
+        return;
+    };
+    let dir = TempDir::new().expect("recording directory");
+    let source = dir.path().join("Units.java");
+    std::fs::write(&source, include_str!("fixtures/Units.java")).expect("write recording program");
+    let recording = dir.path().join("units.jfr");
+    let output = Command::new(tool_path(&jdk, "java"))
+        .arg(&source)
+        .arg(&recording)
+        .output()
+        .expect("record events");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for mode in [None, Some("--exact"), Some("--json"), Some("--xml")] {
+        let mut args = vec!["print"];
+        args.extend(mode);
+        args.extend([
+            "--events",
+            "test.Units",
+            recording.to_str().expect("recording path"),
+        ]);
+        let reference = Command::new(tool_path(&jdk, "jfr"))
+            .arg("-J-Dstdout.encoding=UTF-8")
+            .args(&args)
+            .output()
+            .expect("OpenJDK jfr print");
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let (code, output, err) = run_in_process(&args, "");
+        assert_eq!(code, EXIT_SUCCESS, "{err}");
+        let expected = String::from_utf8(reference.stdout).expect("OpenJDK output");
+        if mode == Some("--json") {
+            let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("valid JSON");
+            assert_eq!(parse(&output), parse(&expected));
+        } else {
+            assert_eq!(
+                output.lines().collect::<Vec<_>>(),
+                expected.lines().collect::<Vec<_>>(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    let args = [
+        "view",
+        "--width",
+        "420",
+        "test.Units",
+        recording.to_str().expect("recording path"),
+    ];
+    let reference = Command::new(tool_path(&jdk, "jfr"))
+        .arg("-J-Dstdout.encoding=UTF-8")
+        .args(args)
+        .output()
+        .expect("OpenJDK jfr view");
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let expected = String::from_utf8(reference.stdout).expect("reference table");
+    let (code, actual, errors) = run_in_process(&args, "");
+    assert_eq!(code, EXIT_SUCCESS, "{errors}");
+    let expected = event_table_cells(&expected);
+    assert_eq!(expected.len(), 7, "header and six events");
+    assert_eq!(event_table_cells(&actual), expected);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn event_table_cells(output: &str) -> Vec<Vec<&str>> {
+    output
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("Start Time"))
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('-'))
+        .map(|line| line.split_whitespace().collect())
+        .collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn configure_merges_disjoint_inputs_and_rejects_ambiguous_controls() {
+    let Some(jdk) = find_openjdk_home() else {
+        return;
+    };
+    let dir = TempDir::new().expect("temporary configuration directory");
+    let inputs = dir.path().join("controls.jfc");
+    std::fs::write(&inputs, include_str!("fixtures/Controls.jfc")).expect("control input");
+    std::fs::write(
+        dir.path().join("events.jfc"),
+        r#"<configuration version="2.0" label="Events">
+        <event name="jdk.ThreadEnd"><setting name="enabled">false</setting></event>
+        </configuration>"#,
+    )
+    .expect("second input");
+    for (args, enabled) in [
+        (["enable=true", "mode=on", "override=false"], true),
+        (["enable=true", "mode=off", "override=true"], true),
+        (["enable=false", "mode=on", "override=true"], false),
+    ] {
+        for (tool, file) in [
+            (tool_path(&jdk, "jfr"), "reference.jfc"),
+            (PathBuf::from(env!("CARGO_BIN_EXE_jfr")), "actual.jfc"),
+        ] {
+            let output = Command::new(tool)
+                .current_dir(dir.path())
+                .args(["configure", "--input", "controls.jfc,events.jfc"])
+                .args(args)
+                .args([
+                    "sampling-period=8us",
+                    "jdk.ThreadEnd#enabled=true",
+                    "--output",
+                    file,
+                ])
+                .output()
+                .expect("configure");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let config = ristretto_jfr::Configuration::from_file(dir.path().join(file))
+                .expect("configuration output");
+            let setting = |event: &str, name: &str| {
+                config
+                    .events
+                    .get(event)
+                    .and_then(|event| event.settings.get(name))
+                    .map(|value| value.value.as_str())
+            };
+            assert_eq!(
+                setting("jdk.ExecutionSample", "enabled"),
+                Some(if enabled { "true" } else { "false" })
+            );
+            assert_eq!(setting("jdk.ExecutionSample", "period"), Some("8 us"));
+            assert_eq!(setting("jdk.ThreadEnd", "enabled"), Some("true"));
+        }
+    }
+    for tool in [
+        tool_path(&jdk, "jfr"),
+        PathBuf::from(env!("CARGO_BIN_EXE_jfr")),
+    ] {
+        let output = Command::new(tool)
+            .current_dir(dir.path())
+            .args([
+                "configure",
+                "--input",
+                "controls.jfc,controls.jfc",
+                "--output",
+                "ambiguous.jfc",
+            ])
+            .output()
+            .expect("conflicting inputs");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("multiple files"));
+        assert!(!dir.path().join("ambiguous.jfc").exists());
     }
 }

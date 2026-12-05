@@ -273,25 +273,40 @@ async fn make_fc_font_object<T: Thread + 'static>(
     ))
 }
 
-#[expect(clippy::too_many_lines)]
 async fn populate_font_config<T: Thread + 'static>(
     thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let faces = &engine.os_catalog(Some(vm.java_home())).faces;
+    if faces.is_empty() {
+        // A WASI guest can supply fonts in its JDK without a native OS catalog.
+        let faces: Vec<_> = collect_font_files(vm.java_home())
+            .iter()
+            .flat_map(|path| inspect_font_file(path))
+            .collect();
+        write_font_config(thread, parameters, &faces).await
+    } else {
+        write_font_config(thread, parameters, faces).await
+    }
+}
+
+async fn write_font_config<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
+    faces: &[DiscoveredFace],
 ) -> Result<Option<Value>> {
     let include_fallbacks = parameters.pop_bool()?;
     let fc_comp_font_array = parameters.pop()?;
     let fc_info_obj = parameters.pop()?;
     let _locale_str = parameters.pop_reference()?;
-
     let vm = thread.vm()?;
-    let java_home = vm.java_home().clone();
-    let files = collect_font_files(&java_home);
-    let dirs = discover_font_dirs(&java_home);
-
     if !fc_info_obj.is_null() {
         let string_array_class = thread.class("[Ljava/lang/String;").await?;
         let mut cache_dirs = vec![Value::Object(None); FONTCONFIG_CACHE_DIR_SLOTS];
-        for (slot, dir) in cache_dirs.iter_mut().zip(dirs.iter()) {
+        let dirs: BTreeSet<_> = faces.iter().filter_map(|face| face.path.parent()).collect();
+        for (slot, dir) in cache_dirs.iter_mut().zip(dirs) {
             *slot = dir.to_string_lossy().as_ref().to_object(&thread).await?;
         }
         let cache_dirs_value = Value::new_object(
@@ -306,19 +321,7 @@ async fn populate_font_config<T: Thread + 'static>(
         fc_info.set_value("cacheDirs", cache_dirs_value)?;
     }
 
-    if fc_comp_font_array.is_null() || files.is_empty() {
-        return Ok(None);
-    }
-
-    let engine = FontEngine::for_vm(vm.as_ref())?;
-    let catalog = engine.os_catalog(Some(&java_home));
-    let mut parsed_faces: Vec<DiscoveredFace> = catalog.faces.clone();
-    if parsed_faces.is_empty() {
-        for path in &files {
-            parsed_faces.extend(inspect_font_file(path));
-        }
-    }
-    if parsed_faces.is_empty() {
+    if fc_comp_font_array.is_null() || faces.is_empty() {
         return Ok(None);
     }
 
@@ -359,7 +362,7 @@ async fn populate_font_config<T: Thread + 'static>(
         } else {
             1
         };
-        let ranked = select_ranked_fonts(&parsed_faces, kind, style, max_count);
+        let ranked = select_ranked_fonts(faces, kind, style, max_count);
         let Some(primary) = ranked.first() else {
             continue;
         };
@@ -474,6 +477,182 @@ pub fn get_font_config_version_linux_ge_v11<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_font_families_rank_matching_styles_and_keep_unique_fallback_files() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/RistrettoTestFont.ttf");
+        let face = crate::sun::font::engine::inspect_font_bytes(
+            &fixture,
+            include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf"),
+        )
+        .pop()
+        .expect("fixture face");
+        let build_face = |file: &str, family: &str, kind, bold, italic| DiscoveredFace {
+            path: PathBuf::from(file),
+            family_name: family.to_string(),
+            full_name: file.to_string(),
+            is_sans: kind == FontFamilyKind::Sans,
+            is_serif: kind == FontFamilyKind::Serif,
+            is_fixed_pitch: kind == FontFamilyKind::Monospace,
+            is_bold: bold,
+            is_italic: italic,
+            ..face.clone()
+        };
+        let faces = [
+            build_face(
+                "LiberationSans.ttf",
+                "Sans",
+                FontFamilyKind::Sans,
+                false,
+                false,
+            ),
+            build_face(
+                "DejaVuSans-Bold.ttf",
+                "Sans",
+                FontFamilyKind::Sans,
+                true,
+                false,
+            ),
+            build_face(
+                "UbuntuSerif-Italic.otf",
+                "Serif",
+                FontFamilyKind::Serif,
+                false,
+                true,
+            ),
+            build_face(
+                "FreeMono.ttf",
+                "Mono",
+                FontFamilyKind::Monospace,
+                false,
+                false,
+            ),
+            build_face(
+                "NotoSans-Symbol[wdth].ttf",
+                "Symbols",
+                FontFamilyKind::Sans,
+                false,
+                false,
+            ),
+            build_face(
+                "FreeMono.ttf",
+                "Mono duplicate",
+                FontFamilyKind::Monospace,
+                false,
+                false,
+            ),
+        ];
+        for (pattern, style, first) in [
+            ("SansSerif", 0, "LiberationSans.ttf"),
+            ("sans", 1, "DejaVuSans-Bold.ttf"),
+            ("Serif", 2, "UbuntuSerif-Italic.otf"),
+            ("Monospaced", 0, "FreeMono.ttf"),
+        ] {
+            let kind = FontFamilyKind::from_fc_family(pattern);
+            let primary = select_ranked_fonts(&faces, kind, style, 1);
+            assert_eq!(primary.len(), 1);
+            assert_eq!(primary.first().expect("primary").font_file, first);
+            let fallbacks = select_ranked_fonts(&faces, kind, style, MAX_FALLBACK_FONTS);
+            assert_eq!(fallbacks.first().expect("first fallback").font_file, first);
+            assert_eq!(fallbacks.len(), 5);
+            let paths: BTreeSet<_> = fallbacks.iter().map(|font| &font.font_file).collect();
+            assert_eq!(paths.len(), fallbacks.len());
+            assert!(
+                fallbacks
+                    .iter()
+                    .all(|font| font.family_name != "Mono duplicate")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn font_config_populates_java8_primary_and_fallback_objects() -> Result<()> {
+        use crate::sun::font::engine::inspect_font_bytes;
+        let bytes = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");
+        let faces: Vec<_> = ["fixture/primary.ttf", "fixture/fallback.ttf"]
+            .iter()
+            .flat_map(|path| inspect_font_bytes(Path::new(path), bytes))
+            .collect();
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let class = thread
+            .class("sun/font/FontConfigManager$FontConfigInfo")
+            .await?;
+        let info = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(Object::new(class)?),
+        );
+        let comp_class = thread
+            .class("sun/font/FontConfigManager$FcCompFont")
+            .await?;
+        let array_class = thread
+            .class("[Lsun/font/FontConfigManager$FcCompFont;")
+            .await?;
+        for include_fallbacks in [false, true] {
+            let mut comp = Object::new(comp_class.clone())?;
+            comp.set_value("fcFamily", "sans".to_object(&thread).await?)?;
+            comp.set_value("style", Value::Int(0))?;
+            let comp = Value::new_object(vm.garbage_collector(), Reference::Object(comp));
+            let array = Value::new_object(
+                vm.garbage_collector(),
+                Reference::Array(ristretto_classloader::ObjectArray {
+                    class: array_class.clone(),
+                    elements: vec![Value::Object(None), comp.clone()],
+                }),
+            );
+            write_font_config(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    info.clone(),
+                    array,
+                    Value::from(include_fallbacks),
+                ]),
+                &faces,
+            )
+            .await?;
+            let font = comp.as_object_ref()?.value("firstFont")?;
+            assert_eq!(
+                font.as_object_ref()?.value("fontFile")?.as_string()?,
+                "fixture/primary.ttf"
+            );
+            assert_eq!(
+                font.as_object_ref()?.value("familyName")?.as_string()?,
+                "RistrettoTestFont"
+            );
+            let all = comp.as_object_ref()?.value("allFonts")?;
+            if include_fallbacks {
+                let (_, fonts) = all.as_class_vec_ref()?;
+                assert_eq!(fonts.len(), 2);
+                assert_eq!(fonts.first(), Some(&font));
+                assert_eq!(
+                    fonts
+                        .get(1)
+                        .expect("second font")
+                        .as_object_ref()?
+                        .value("fontFile")?
+                        .as_string()?,
+                    "fixture/fallback.ttf"
+                );
+            } else {
+                assert!(all.is_null());
+            }
+        }
+        assert_eq!(
+            info.as_object_ref()?.value("fcVersion")?,
+            Value::Int(FONTCONFIG_VERSION)
+        );
+        let dirs = info.as_object_ref()?.value("cacheDirs")?;
+        let (_, dirs) = dirs.as_class_vec_ref()?;
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(
+            dirs.first().expect("first cache dir").as_string()?,
+            "fixture"
+        );
+        assert!(dirs.iter().skip(1).all(Value::is_null));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_get_font_config() -> Result<()> {

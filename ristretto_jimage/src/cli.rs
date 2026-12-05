@@ -389,7 +389,14 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, BadArgs> {
             break;
         };
         if !arg.starts_with('-') {
-            jimages.extend(rest.get(idx..).unwrap_or_default().iter().cloned());
+            // java.io.File prints image paths with the native separator, including
+            // when the caller used forward slashes on Windows.
+            jimages.extend(
+                rest.get(idx..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            );
             break;
         }
         idx += 1;

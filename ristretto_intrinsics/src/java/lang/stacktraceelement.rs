@@ -742,6 +742,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stack_frame_method_type_matches_java_before_and_after_descriptor_caching() -> Result<()>
+    {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let mut mirrors = Vec::new();
+        for name in [
+            "boolean",
+            "byte",
+            "char",
+            "short",
+            "int",
+            "long",
+            "float",
+            "double",
+            "java/lang/String",
+            "[[I",
+        ] {
+            mirrors.push(thread.class(name).await?.to_object(&thread).await?);
+        }
+        let array_class = thread.class("[Ljava/lang/Class;").await?;
+        let parameter_types = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((array_class, mirrors))?,
+        );
+        let returned = thread.class("void").await?.to_object(&thread).await?;
+        let method_type = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[returned, parameter_types],
+            )
+            .await?;
+        let expected = "(ZBCSIJFDLjava/lang/String;[[I)V";
+        assert_eq!(method_descriptor(&method_type)?.as_deref(), Some(expected));
+        let java_descriptor = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "toMethodDescriptorString()Ljava/lang/String;",
+                std::slice::from_ref(&method_type),
+            )
+            .await?;
+        assert_eq!(java_descriptor.as_string()?, expected);
+        assert_eq!(method_descriptor(&method_type)?.as_deref(), Some(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_method_descriptor_vm_object_array_representation() -> Result<()> {
         let (vm, thread) = crate::test::java11_thread().await?;
         let int_class = thread.class("int").await?;

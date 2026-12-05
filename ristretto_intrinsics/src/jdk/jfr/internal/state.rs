@@ -4,11 +4,11 @@
 //! required on `ristretto_vm::VM`.
 
 use crate::jdk::jfr::internal::metadata::MetadataSchema;
+use portable_atomic::{AtomicU64, Ordering};
 use ristretto_classloader::{Class, Value};
 use ristretto_types::Error::InternalError;
 use ristretto_types::{Result, VM};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
@@ -418,7 +418,6 @@ pub struct JfrInner {
     pub dump_path: String,
     pub cpu_period_nanos: i64,
     pub cpu_rate: f64,
-    pub cumulative_data_loss: i64,
 
     pub event_settings: HashMap<i64, EventSettings>,
     pub named_type_ids: HashMap<String, i64>,
@@ -498,7 +497,6 @@ impl Default for JfrInner {
             dump_path: ".".to_string(),
             cpu_period_nanos: 0,
             cpu_rate: 0.0,
-            cumulative_data_loss: 0,
             event_settings: HashMap::new(),
             named_type_ids,
             next_named_type_id: 330,

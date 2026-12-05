@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::expr::{BinaryOp, UnaryOp};
 use crate::protocol::{Tag, TaggedValue};
+use std::ops::{Add, Div, Mul, Rem, Sub};
 
 pub(super) fn coerce_arguments(args: &[TaggedValue], expected: &[Tag]) -> Option<Vec<TaggedValue>> {
     let mut out = Vec::with_capacity(args.len());
@@ -85,6 +86,20 @@ pub(super) enum Numeric {
 }
 
 impl Numeric {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Java conversion to float rounds to binary32"
+    )]
+    pub(super) fn as_f32(self) -> f32 {
+        match self {
+            Self::Int(v) => v as f32,
+            Self::Long(v) => v as f32,
+            Self::Float(v) => v,
+            Self::Double(v) => v as f32,
+        }
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "Java numeric promotion to double"
@@ -246,24 +261,20 @@ pub(super) fn eval_long_binary(op: BinaryOp, a: i64, b: i64) -> Result<TaggedVal
     })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::float_cmp,
-    reason = "Java IEEE 754 float/double equality and arithmetic match JLS"
-)]
-pub(super) fn eval_float_binary(
+pub(super) fn eval_float_binary<F>(
     op: BinaryOp,
-    a: f64,
-    b: f64,
-    as_float: bool,
-) -> Result<TaggedValue> {
-    let wrap = |v: f64| {
-        if as_float {
-            TaggedValue::Float(v as f32)
-        } else {
-            TaggedValue::Double(v)
-        }
-    };
+    a: F,
+    b: F,
+    wrap: impl FnOnce(F) -> TaggedValue,
+) -> Result<TaggedValue>
+where
+    F: PartialOrd
+        + Add<Output = F>
+        + Sub<Output = F>
+        + Mul<Output = F>
+        + Div<Output = F>
+        + Rem<Output = F>,
+{
     Ok(match op {
         BinaryOp::Add => wrap(a + b),
         BinaryOp::Sub => wrap(a - b),

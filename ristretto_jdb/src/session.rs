@@ -394,3 +394,75 @@ pub fn to_untagged(value: &TaggedValue) -> UntaggedValue {
 pub fn is_class_prepared(status: ClassStatus) -> bool {
     status.is_prepared()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IdSizes, InMemoryTransport};
+
+    #[test]
+    fn evaluate_java_primitive_expressions() {
+        use TaggedValue::{Boolean, Char, Double, Float, Int, Long};
+
+        let (transport, _peer) = InMemoryTransport::pair();
+        let client = JdwpClient::from_transport(Box::new(transport), IdSizes::default()).unwrap();
+        let mut session = DebugSession::new(client);
+        for (expr, expected) in [
+            ("0x7fff_ffff + 1", Int(i32::MIN)),
+            ("0xffff_ffff_ffff_ffffL + 1", Long(0)),
+            ("0x80000000 / -1", Int(i32::MIN)),
+            ("0x8000000000000000L / -1", Long(i64::MIN)),
+            ("-17 % 5", Int(-2)),
+            ("-17L % 5", Long(-2)),
+            ("1 << 32", Int(1)),
+            ("1 << 32L", Int(1)),
+            ("-2 >> 0x100000021L", Int(-1)),
+            ("-1 >>> -1L", Int(1)),
+            ("1L << 32", Long(1i64 << 32)),
+            ("1L << 63", Long(i64::MIN)),
+            ("-2 >> 33", Int(-1)),
+            ("-2L >> 65", Long(-1)),
+            ("-1 >>> 1", Int(i32::MAX)),
+            ("-1L >>> 1", Long(i64::MAX)),
+            ("~0b1100 & (3 ^ 1) | 8", Int(10)),
+            ("~0b1100L & (3L ^ 1) | 8", Long(10)),
+            ("7L * 3 - 5L", Long(16)),
+            ("3.5f * 2 - .5f", Float(6.5)),
+            ("-1.5e+1 / 2.0d + 1", Double(-6.5)),
+            ("9 % 2.5f", Float(1.5)),
+            ("1.0 / 0.0", Double(f64::INFINITY)),
+            ("'\\u00E9'", Char(0xe9)),
+            ("'\\n' + 1", Int(11)),
+            ("2 + 3 * 4 == 14 && 5L >= 2L", Boolean(true)),
+            ("1.5 < 2 && 2 <= 2.0 && 3.0f > 2L", Boolean(true)),
+            ("false && (1 / 0 == 0)", Boolean(false)),
+            ("true || (1 / 0 == 0)", Boolean(true)),
+            ("null == null && !false != false", Boolean(true)),
+        ] {
+            assert_eq!(session.eval(expr).expect(expr), expected, "{expr}");
+        }
+        for expr in [
+            "1 / 0",
+            "1L % 0",
+            "1.0 & 1",
+            "1 << 3.5",
+            "1.0 >> 3",
+            "~1f",
+            "!42",
+            "false || 7",
+            "true && null",
+            "null[0]",
+            "3[0]",
+            "0b",
+            "'\\u12'",
+            "'\\xyz'",
+            "'ab'",
+            "0x100000000",
+            "f(1,)",
+            "(1 + 2",
+            "1 2",
+        ] {
+            assert!(session.eval(expr).is_err(), "{expr}");
+        }
+    }
+}

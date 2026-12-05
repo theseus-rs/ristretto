@@ -47,6 +47,7 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/io_net_security/security_crypto.toml` ↔ `tests/conformance/api/io_net_security/security_crypto/`
 
 **Headless Standard Modules & JPMS (`api/modules/`)**
+- `docs/conformance/api/modules/compiler.toml` ↔ `tests/conformance/api/modules/compiler/`
 - `docs/conformance/api/modules/jpms.toml` ↔ `tests/conformance/api/modules/jpms/`
 - `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
 - `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`

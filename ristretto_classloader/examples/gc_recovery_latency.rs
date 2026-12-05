@@ -69,6 +69,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .incremental_step_size(64)
         .build();
     let gc = GarbageCollector::with_config(configuration.clone());
+    let initial_roots = gc.root_statistics();
+    let initial_contexts = gc.diagnostics().execution_contexts;
     let execution_context = gc
         .execution_contexts_enabled()
         .then(|| gc.register_context());
@@ -164,12 +166,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let final_roots = gc.root_statistics();
     assert_eq!(final_roots.slot_roots, 0);
     assert_eq!(final_roots.compatibility_roots, 0);
-    assert_eq!(final_roots.pages, 0);
+    assert_eq!(final_roots.pages, initial_roots.pages);
     assert_eq!(final_roots.reserved_slots, 0);
-    assert_eq!(final_roots.resident_pages, 0);
+    assert_eq!(final_roots.resident_pages, initial_roots.resident_pages);
     let final_work = gc.diagnostics();
     assert_eq!(final_work.pending_barrier_records, 0);
-    assert_eq!(final_work.execution_contexts, 0);
+    assert_eq!(final_work.execution_contexts, initial_contexts);
     let zero_timing = || serde_json::json!({"count": 0u64, "total_ns": 0u64, "max_ns": 0u64});
     let timing = |value: TimingStatistics| serde_json::json!({"count": value.count, "total_ns": value.total_ns, "max_ns": value.max_ns});
     let histogram = |value: &Histogram| {
@@ -186,13 +188,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "roots": {
                 "pages_created": roots.pages_created, "pages_released": roots.pages_released,
                 "slot_reuses": roots.slot_reuses, "page_bytes_before_shutdown": roots.page_bytes,
+                "initial_pages": initial_roots.pages,
                 "final_pages": final_roots.pages,
                 "reserved_slots_before_shutdown": roots.reserved_slots,
                 "resident_page_bytes_before_shutdown": roots.resident_page_bytes,
                 "final_reserved_slots": final_roots.reserved_slots,
+                "initial_resident_pages": initial_roots.resident_pages,
                 "final_resident_pages": final_roots.resident_pages,
                 "final_queued_mark_tasks": [0usize, 0usize],
                 "final_in_flight_work": [0usize, 0usize],
+                "initial_execution_contexts": initial_contexts,
                 "final_execution_contexts": final_work.execution_contexts,
                 "final_cached_allocation_bytes": 0usize,
                 "final_cached_allocation_credit": 0usize,

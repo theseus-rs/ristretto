@@ -30,6 +30,15 @@ fn compile_attach_fixture(java_version: &str, tag: &str) -> Result<PathBuf> {
         .arg(&source)
         .status()?;
     assert!(status.success(), "javac failed for {java_version}");
+    let mut java = common::java::command(&home, "java");
+    java.args([
+        "-Djdk.attach.allowAttachSelf=true",
+        "--add-opens=jdk.attach/sun.tools.attach=ALL-UNNAMED",
+        "-cp",
+    ])
+    .arg(&output)
+    .arg("Test");
+    common::process::run(&mut java, std::time::Duration::from_secs(60))?.require_success()?;
     Ok(output)
 }
 

@@ -90,6 +90,101 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn region_iterator_fills_disjoint_spans_inside_the_graphics_clip() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let key = vm.to_object("java.awt.headless").await?;
+        let value = vm.to_object("true").await?;
+        vm.invoke(
+            "java/lang/System",
+            "setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[key, value],
+        )
+        .await?;
+        let image_class = "java/awt/image/BufferedImage";
+        let image = vm
+            .object(image_class, "III", &[6, 4, 2].map(Value::Int))
+            .await?;
+        let graphics = vm
+            .try_invoke(
+                image_class,
+                "createGraphics()Ljava/awt/Graphics2D;",
+                std::slice::from_ref(&image),
+            )
+            .await?;
+        let color = vm.class("java/awt/Color").await?.static_value("RED")?;
+        let renderer = "sun/java2d/SunGraphics2D";
+        vm.invoke(
+            renderer,
+            "setColor(Ljava/awt/Color;)V",
+            &[graphics.clone(), color],
+        )
+        .await?;
+        vm.invoke(
+            renderer,
+            "setClip(IIII)V",
+            &[graphics.clone(), 1.into(), 0.into(), 4.into(), 3.into()],
+        )
+        .await?;
+        let surface = vm
+            .try_invoke(
+                "sun/java2d/SurfaceData",
+                "getPrimarySurfaceData(Ljava/awt/Image;)Lsun/java2d/SurfaceData;",
+                std::slice::from_ref(&image),
+            )
+            .await?;
+
+        let region_class = "sun/java2d/pipe/Region";
+        let region = "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;";
+        let left = vm
+            .try_invoke(region_class, region, &[0, 0, 2, 4].map(Value::Int))
+            .await?;
+        let right = vm
+            .try_invoke(region_class, region, &[4, 1, 2, 3].map(Value::Int))
+            .await?;
+        let union = vm
+            .try_invoke(
+                region_class,
+                "getUnion(Lsun/java2d/pipe/Region;)Lsun/java2d/pipe/Region;",
+                &[left, right],
+            )
+            .await?;
+        let iterator = vm
+            .try_invoke(
+                region_class,
+                "getSpanIterator()Lsun/java2d/pipe/SpanIterator;",
+                &[union],
+            )
+            .await?;
+        fill_spans(
+            thread,
+            Parameters::new(vec![graphics, surface, 0.into(), Value::Long(0), iterator]),
+        )
+        .await?;
+        for y in 0..4 {
+            for x in 0..6 {
+                let pixel = vm
+                    .try_invoke(
+                        image_class,
+                        "getRGB(II)I",
+                        &[image.clone(), x.into(), y.into()],
+                    )
+                    .await?;
+                let expected = if y < 3 && (x == 1 || (x == 4 && y >= 1)) {
+                    0xffff_0000
+                } else {
+                    0
+                };
+                assert_eq!(
+                    pixel.as_i32()?.cast_unsigned(),
+                    expected,
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_fill_spans_null() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = fill_spans(
