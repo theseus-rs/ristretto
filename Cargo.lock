@@ -3793,6 +3793,7 @@ dependencies = [
 name = "ristretto_javadoc"
 version = "0.35.0"
 dependencies = [
+ "ristretto_classfile",
  "ristretto_classloader",
  "ristretto_gc",
  "ristretto_vm",

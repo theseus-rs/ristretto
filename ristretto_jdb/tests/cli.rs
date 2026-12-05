@@ -39,11 +39,43 @@ const CLI_DEBUGGEE: &str = r#"public class CliApp {
 "#;
 
 fn find_jdk_bin() -> Option<(PathBuf, PathBuf)> {
-    let home = std::env::var_os("HOME")?;
-    let bin_dir = PathBuf::from(home).join(".ristretto/linux-x64/25/bin");
-    let java = bin_dir.join("java");
-    let javac = bin_dir.join("javac");
-    (java.is_file() && javac.is_file()).then_some((java, javac))
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = PathBuf::from(home).join(".ristretto");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-aarch64"),
+            ("macos", "aarch64") => Some("macos-aarch64"),
+            ("macos", "x86_64") => Some("macos-x64"),
+            ("windows", "x86_64") => Some("windows-x64"),
+            ("windows", "aarch64") => Some("windows-aarch64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let root = base.join(platform).join("25");
+            if cfg!(target_os = "macos") {
+                candidates.push(root.join("Contents/Home/bin"));
+            }
+            candidates.push(root.join("bin"));
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(java_home).join("bin"));
+    }
+
+    for bin in candidates {
+        let java = bin.join(if cfg!(windows) { "java.exe" } else { "java" });
+        let javac = bin.join(if cfg!(windows) { "javac.exe" } else { "javac" });
+        if java.is_file()
+            && javac.is_file()
+            && let Ok(out) = Command::new(&javac).arg("--version").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains(" 25.")
+        {
+            return Some((java, javac));
+        }
+    }
+    None
 }
 
 fn line_of(source: &str, marker: &str) -> Option<i32> {

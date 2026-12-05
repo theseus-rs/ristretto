@@ -1,8 +1,9 @@
+use ristretto_classfile::JAVA_8;
 use ristretto_classloader::runtime;
 use ristretto_vm::{Configuration, Error};
 use std::path::PathBuf;
 
-pub(crate) const JAVA_8_MAJOR_VERSION: u16 = 8;
+pub(crate) const JAVA_8_MAJOR_VERSION: u16 = JAVA_8.java();
 
 pub(crate) async fn java8_tools_jar(
     configuration: &Configuration,

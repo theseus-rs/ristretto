@@ -36,7 +36,8 @@ use tracing::warn;
 /// The offset to add to the major version to get the class file version.  Java 1.0 has a class
 /// file major version of 45, so the class file major version is the Java version (1) + the
 /// class file offset version (44) = the Java 1 class file version (45).
-pub(crate) const CLASS_FILE_MAJOR_VERSION_OFFSET: u16 = 44;
+pub(crate) const CLASS_FILE_MAJOR_VERSION_OFFSET: u16 =
+    ristretto_classfile::CLASS_FILE_MAJOR_VERSION_OFFSET;
 
 /// Java Virtual Machine
 #[derive(Debug)]

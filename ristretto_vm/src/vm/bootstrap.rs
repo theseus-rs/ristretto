@@ -486,6 +486,7 @@ impl VM {
         target_family = "wasm",
         expect(
             clippy::unused_async,
+            clippy::unused_async_trait_impl,
             reason = "JDWP agent startup awaits on non-wasm targets"
         )
     )]

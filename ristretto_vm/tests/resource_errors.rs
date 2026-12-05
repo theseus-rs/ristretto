@@ -11,6 +11,7 @@ mod common;
 
 use common::{java, process};
 use regex::Regex;
+use ristretto_classfile::{JAVA_8, JAVA_21, JAVA_25};
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::Result;
 use serde::Serialize;
@@ -483,7 +484,7 @@ fn run_family(
             if reason.is_none() {
                 let mut java = java::command(home, "java");
                 java.args(jvm_flags(version, family, case, mode));
-                if version >= 25 {
+                if u16::from(version) >= JAVA_25.java() {
                     java.args([
                         "--enable-native-access=ALL-UNNAMED",
                         "--sun-misc-unsafe-memory-access=allow",
@@ -526,7 +527,7 @@ fn run_family(
 }
 
 fn skip_reason(version: u8, case: &str, skip_native: bool) -> Option<&'static str> {
-    if case == "virtual-thread" && version < 21 {
+    if case == "virtual-thread" && u16::from(version) < JAVA_21.java() {
         Some("virtual threads require Java 21+")
     } else if skip_native && matches!(case, "jni" | "native-thread") {
         Some("explicit RISTRETTO_RESOURCE_SKIP_NATIVE=1")
@@ -553,7 +554,9 @@ fn jvm_flags(version: u8, family: Family, case: &str, mode: Mode) -> Vec<String>
     };
     // Use a small stack so compiled recursion overflows before the fixture's depth limit.
     // HotSpot 8 on Apple Silicon requires at least 640 KiB to start.
-    let stack = if version == 8 && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    let stack = if u16::from(version) == JAVA_8.java()
+        && cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    {
         "-Xss640k"
     } else {
         "-Xss256k"

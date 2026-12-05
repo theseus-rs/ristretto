@@ -127,8 +127,8 @@ pub use method_access_flags::MethodAccessFlags;
 pub use reference_kind::ReferenceKind;
 pub use verifiers::VerifyMode;
 pub use version::{
-    JAVA_1_0_2, JAVA_1_1, JAVA_1_2, JAVA_1_3, JAVA_1_4, JAVA_5, JAVA_6, JAVA_7, JAVA_8, JAVA_9,
-    JAVA_10, JAVA_11, JAVA_12, JAVA_13, JAVA_14, JAVA_15, JAVA_16, JAVA_17, JAVA_18, JAVA_19,
-    JAVA_20, JAVA_21, JAVA_22, JAVA_23, JAVA_24, JAVA_25, JAVA_26, JAVA_27,
-    JAVA_PREVIEW_MINOR_VERSION, Version, VersionSpecification,
+    CLASS_FILE_MAJOR_VERSION_OFFSET, JAVA_1_0_2, JAVA_1_1, JAVA_1_2, JAVA_1_3, JAVA_1_4, JAVA_5,
+    JAVA_6, JAVA_7, JAVA_8, JAVA_9, JAVA_10, JAVA_11, JAVA_12, JAVA_13, JAVA_14, JAVA_15, JAVA_16,
+    JAVA_17, JAVA_18, JAVA_19, JAVA_20, JAVA_21, JAVA_22, JAVA_23, JAVA_24, JAVA_25, JAVA_26,
+    JAVA_27, JAVA_PREVIEW_MINOR_VERSION, Version, VersionSpecification,
 };

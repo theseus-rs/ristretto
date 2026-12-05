@@ -4,9 +4,23 @@
 
 use ristretto_jfr::cli::{EXIT_ERROR, EXIT_SUCCESS, run};
 use std::io::Cursor;
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 use tempfile::TempDir;
+
+fn create_tempdir() -> std::io::Result<TempDir> {
+    #[cfg(target_family = "wasm")]
+    {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        TempDir::new_in(base)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TempDir::new()
+    }
+}
 
 fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -25,31 +39,103 @@ fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
     )
 }
 
-/// Locates an installed `OpenJDK` home containing both `bin/java` and `bin/jfr`, if present.
+#[cfg(not(target_family = "wasm"))]
+const JAVA_BIN: &str = if cfg!(windows) { "java.exe" } else { "java" };
+#[cfg(not(target_family = "wasm"))]
+const JFR_BIN: &str = if cfg!(windows) { "jfr.exe" } else { "jfr" };
+
+#[cfg(not(target_family = "wasm"))]
+fn host_os_arches() -> &'static [&'static str] {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => &["macos-aarch64"],
+        ("macos", "x86_64") => &["macos-x64"],
+        ("linux", "x86_64") => &["linux-x64", "alpine-linux-x64"],
+        ("linux", "aarch64") => &["linux-aarch64", "alpine-linux-aarch64"],
+        ("windows", "x86_64") => &["windows-x64"],
+        ("windows", "x86") => &["windows-x86"],
+        ("windows", "aarch64") => &["windows-aarch64"],
+        _ => &[],
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn push_jdk_home_candidates(candidates: &mut Vec<PathBuf>, root: &Path) {
+    if cfg!(target_os = "macos") {
+        candidates.push(root.join("Contents").join("Home"));
+    }
+    candidates.push(root.to_path_buf());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_jdk25_version(output: &str) -> bool {
+    let trimmed = output.trim();
+    trimmed == "25"
+        || trimmed.starts_with("25.")
+        || trimmed.starts_with("25-")
+        || trimmed.starts_with("25+")
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_usable_jdk25_home(cand: &Path) -> bool {
+    let java = cand.join("bin").join(JAVA_BIN);
+    let jfr = cand.join("bin").join(JFR_BIN);
+    if !java.is_file() || !jfr.is_file() {
+        return false;
+    }
+    let java_ok = Command::new(java)
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !java_ok {
+        return false;
+    }
+    Command::new(jfr)
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success() && is_jdk25_version(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Locates a runnable host `OpenJDK` 25 home containing both `bin/java` and `bin/jfr`, if present.
+#[cfg(not(target_family = "wasm"))]
 fn find_openjdk_home() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        candidates.push(PathBuf::from(java_home));
+        push_jdk_home_candidates(&mut candidates, Path::new(&java_home));
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         let base = PathBuf::from(home).join(".ristretto");
-        for os_arch in ["linux-x64", "linux-aarch64", "macos-aarch64", "macos-x64"] {
-            for ver in ["25", "21", "17"] {
-                candidates.push(base.join(os_arch).join(ver));
+        for os_arch in host_os_arches() {
+            let os_dir = base.join(os_arch);
+            push_jdk_home_candidates(&mut candidates, &os_dir.join("25"));
+            if let Ok(entries) = std::fs::read_dir(os_dir) {
+                let mut patch_dirs: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .is_some_and(|name| name.starts_with("25."))
+                    })
+                    .collect();
+                patch_dirs.sort();
+                patch_dirs.reverse();
+                for dir in patch_dirs {
+                    push_jdk_home_candidates(&mut candidates, &dir);
+                }
             }
         }
     }
     candidates
         .into_iter()
-        .find(|cand| cand.join("bin/java").is_file() && cand.join("bin/jfr").is_file())
+        .find(|cand| is_usable_jdk25_home(cand))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn generate_openjdk_recording(jdk: &Path, out_file: &Path) -> bool {
     let opt = format!(
         "-XX:StartFlightRecording=filename={},dumponexit=true,settings=default",
         out_file.display()
     );
-    Command::new(jdk.join("bin/java"))
+    Command::new(jdk.join("bin").join(JAVA_BIN))
         .arg(&opt)
         .arg("-version")
         .output()
@@ -102,7 +188,7 @@ fn test_cli_help_version_and_errors() {
 
 #[test]
 fn test_cli_configure_interactive_and_merge() {
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = create_tempdir().expect("tempdir");
 
     // 1. --input none + adding custom settings
     let minimal = tmp.path().join("minimal.jfc");
@@ -155,6 +241,7 @@ fn test_cli_configure_interactive_and_merge() {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn test_cli_binary_subprocess_smoke() {
     let bin = env!("CARGO_BIN_EXE_jfr");
@@ -167,6 +254,7 @@ fn test_cli_binary_subprocess_smoke() {
     assert!(stdout.contains("jfr (Ristretto"));
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -176,14 +264,14 @@ fn test_openjdk_differential_parity() {
     let Some(jdk) = find_openjdk_home() else {
         return;
     };
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = create_tempdir().expect("tempdir");
     let sample = tmp.path().join("sample.jfr");
     if !generate_openjdk_recording(&jdk, &sample) {
         return;
     }
 
     let jfr_bin = env!("CARGO_BIN_EXE_jfr");
-    let jdk_jfr = jdk.join("bin/jfr");
+    let jdk_jfr = jdk.join("bin").join(JFR_BIN);
 
     // 1. Differential `summary`: event counts & byte sizes must match OpenJDK verbatim
     let our_sum = Command::new(jfr_bin)
@@ -403,7 +491,7 @@ fn test_openjdk_differential_parity() {
             jfc_recording.display(),
             custom_jfc.display()
         );
-        let java_out = Command::new(jdk.join("bin/java"))
+        let java_out = Command::new(jdk.join("bin").join(JAVA_BIN))
             .arg(&opt)
             .arg("-version")
             .output()

@@ -7,6 +7,7 @@
     reason = "integration tests use assertions inside Result-returning async tests"
 )]
 
+use ristretto_classfile::JAVA_25;
 use ristretto_javadoc::{
     ConfigurationBuilder, Javadoc, JavadocError, JavadocOptions, Visibility, apply_vm_options,
     split_vm_options,
@@ -322,7 +323,7 @@ async fn test_generate_html_docs_reuse_and_openjdk_parity() -> Result<(), Box<dy
         builder = builder.interpreted(true);
     }
     let javadoc = Javadoc::new(builder.build()?).await?;
-    assert!(javadoc.java_major_version() >= 25);
+    assert!(javadoc.java_major_version() >= JAVA_25.java());
 
     let options = JavadocOptions::new()
         .output_directory(&out_dir)

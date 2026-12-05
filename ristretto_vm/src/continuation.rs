@@ -6,6 +6,7 @@ use super::{
     VM, explicit_monitors::HeldMonitor,
 };
 use ahash::AHashMap;
+use ristretto_classfile::JAVA_24;
 use ristretto_classloader::{Object, Value};
 use ristretto_types::JavaError;
 use ristretto_types::VM as _;
@@ -164,7 +165,9 @@ impl Thread {
         if self.pin_count.load(Ordering::Acquire) > 0 {
             return PINNED_CRITICAL_SECTION;
         }
-        let monitors_pin = self.vm().map_or(true, |vm| vm.java_major_version() < 24);
+        let monitors_pin = self
+            .vm()
+            .map_or(true, |vm| vm.java_major_version() < JAVA_24.java());
         let stack = self.stack.read();
         if stack.native_reentry_depth > native_reentry_depth_at_entry {
             return PINNED_NATIVE;
@@ -188,7 +191,7 @@ impl Thread {
         let Ok(vm) = self.vm() else {
             return false;
         };
-        if vm.java_major_version() < 24 {
+        if vm.java_major_version() < JAVA_24.java() {
             return false;
         }
         let boundary = {

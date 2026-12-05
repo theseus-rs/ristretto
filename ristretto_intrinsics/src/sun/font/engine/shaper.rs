@@ -1,0 +1,202 @@
+//! `OpenType` and AAT text shaping backed by `swash`.
+
+#![forbid(unsafe_code)]
+
+use super::face::FontFace;
+use swash::shape::{Direction, ShapeContext};
+use swash::text::cluster::{CharCluster, Parser, Token};
+use swash::text::{Codepoint, Script};
+
+/// Positioned glyph emitted by `shape_run`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapedGlyph {
+    pub glyph_id: u16,
+    pub cluster_utf16: usize,
+    pub x_offset: f32,
+    pub y_offset: f32,
+    pub x_advance: f32,
+    pub y_advance: f32,
+}
+
+/// Maps `sun.font.Script` integer constants to `swash::text::Script`.
+#[must_use]
+pub(crate) fn java_script_to_swash(script: i32) -> Script {
+    match script {
+        1 => Script::Inherited,
+        2 => Script::Arabic,
+        3 => Script::Armenian,
+        4 => Script::Bengali,
+        5 => Script::Bopomofo,
+        6 => Script::Cherokee,
+        7 => Script::Coptic,
+        8 => Script::Cyrillic,
+        9 => Script::Deseret,
+        10 => Script::Devanagari,
+        11 => Script::Ethiopic,
+        12 => Script::Georgian,
+        13 => Script::Gothic,
+        14 => Script::Greek,
+        15 => Script::Gujarati,
+        16 => Script::Gurmukhi,
+        17 => Script::Han,
+        18 => Script::Hangul,
+        19 => Script::Hebrew,
+        20 => Script::Hiragana,
+        21 => Script::Kannada,
+        22 => Script::Katakana,
+        23 => Script::Khmer,
+        24 => Script::Lao,
+        25 => Script::Latin,
+        26 => Script::Malayalam,
+        27 => Script::Mongolian,
+        28 => Script::Myanmar,
+        29 => Script::Ogham,
+        30 => Script::OldItalic,
+        31 => Script::Oriya,
+        32 => Script::Runic,
+        33 => Script::Sinhala,
+        34 => Script::Syriac,
+        35 => Script::Tamil,
+        36 => Script::Telugu,
+        37 => Script::Thaana,
+        38 => Script::Thai,
+        39 => Script::Tibetan,
+        40 => Script::CanadianAboriginal,
+        41 => Script::Yi,
+        42 => Script::Tagalog,
+        43 => Script::Hanunoo,
+        44 => Script::Buhid,
+        45 => Script::Tagbanwa,
+        _ => Script::Common,
+    }
+}
+
+/// Decodes a UTF-16 slice `[offset..limit]` into `(char, utf16_index, utf16_len)` tuples.
+fn decode_utf16_tokens(text: &[u16], offset: usize, limit: usize) -> Vec<Token> {
+    let end = limit.min(text.len());
+    let start = offset.min(end);
+    let mut tokens = Vec::with_capacity(end.saturating_sub(start));
+    let mut i = start;
+    while i < end {
+        let code = text.get(i).copied().unwrap_or(0);
+        let (ch, len) = if (0xD800..=0xDBFF).contains(&code)
+            && let Some(&low) = text.get(i + 1)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            let cp = 0x1_0000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+            (char::from_u32(cp).unwrap_or('\u{FFFD}'), 2u8)
+        } else {
+            (char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'), 1u8)
+        };
+        tokens.push(Token {
+            ch,
+            offset: u32::try_from(i).unwrap_or(u32::MAX),
+            len,
+            info: ch.properties().into(),
+            data: 0,
+        });
+        i += usize::from(len);
+    }
+    tokens
+}
+
+/// Shapes a UTF-16 text run with `OpenType` GSUB/GPOS and AAT `morx`/`kerx` via `swash`.
+#[must_use]
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn shape_run(
+    face: &FontFace,
+    text: &[u16],
+    offset: usize,
+    limit: usize,
+    script_id: i32,
+    pt_size: f32,
+    matrix: [f32; 4],
+    flags: i32,
+) -> Vec<ShapedGlyph> {
+    let Some(font_ref) = face.as_font_ref() else {
+        return Vec::new();
+    };
+    let tokens = decode_utf16_tokens(text, offset, limit);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let script = java_script_to_swash(script_id);
+    let direction = if flags < 0 {
+        Direction::RightToLeft
+    } else {
+        Direction::LeftToRight
+    };
+    let enable_kern = (flags & 1) != 0;
+    let enable_liga = (flags & 2) != 0;
+
+    // Matrix is [m00, m10, m01, m11] (Java2D Y-down).
+    // Shape at `size = pt_size`, then transform by normalized `matrix / pt_size`.
+    let safe_pt = if pt_size.is_finite() && pt_size > 1e-4 {
+        pt_size
+    } else {
+        matrix[2]
+            .hypot(matrix[3])
+            .max(matrix[0].hypot(matrix[1]))
+            .max(1.0)
+    };
+    let inv_pt = 1.0 / safe_pt;
+    let n00 = matrix[0] * inv_pt;
+    let n10 = matrix[1] * inv_pt;
+    let n01 = matrix[2] * inv_pt;
+    let n11 = matrix[3] * inv_pt;
+
+    let mut features = Vec::with_capacity(3);
+    features.push(("kern", u16::from(enable_kern)));
+    if !enable_liga
+        && matches!(
+            script,
+            Script::Latin | Script::Common | Script::Greek | Script::Cyrillic
+        )
+    {
+        features.push(("liga", 0u16));
+        features.push(("clig", 0u16));
+    } else if enable_liga {
+        features.push(("liga", 1u16));
+        features.push(("clig", 1u16));
+    }
+
+    let mut shape_ctx = ShapeContext::new();
+    let mut shaper = shape_ctx
+        .builder(font_ref)
+        .script(script)
+        .direction(direction)
+        .size(safe_pt)
+        .features(features)
+        .build();
+
+    let mut parser = Parser::new(script, tokens.into_iter());
+    let mut cluster = CharCluster::new();
+    while parser.next(&mut cluster) {
+        shaper.add_cluster(&cluster);
+    }
+
+    let mut out = Vec::new();
+    shaper.shape_with(|glyph_cluster| {
+        let cluster_idx = usize::try_from(glyph_cluster.source.start).unwrap_or(offset);
+        for g in glyph_cluster.glyphs {
+            // Convert swash Y-up offsets (g.x, g.y) to Java2D Y-down (g.x, -g.y) and apply
+            // normalized transform matrix.
+            let jx = g.x;
+            let jy = -g.y;
+            let x_offset = n01.mul_add(jy, n00 * jx);
+            let y_offset = n11.mul_add(jy, n10 * jx);
+            let x_advance = n00 * g.advance;
+            let y_advance = n10 * g.advance;
+            out.push(ShapedGlyph {
+                glyph_id: g.id,
+                cluster_utf16: cluster_idx,
+                x_offset,
+                y_offset,
+                x_advance,
+                y_advance,
+            });
+        }
+    });
+    out
+}

@@ -4,6 +4,7 @@ use crate::runtime::http;
 use crate::runtime::models::Release;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::{Error, Result};
+use ristretto_classfile::JAVA_21;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use ristretto_classfile::{JAVA_8, JAVA_11};
 use std::env;
@@ -14,7 +15,7 @@ use tracing::debug;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use tracing::warn;
 
-const DEFAULT_MAJOR_VERSION: u16 = 21;
+const DEFAULT_MAJOR_VERSION: u16 = JAVA_21.java();
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
