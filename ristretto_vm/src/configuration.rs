@@ -43,7 +43,10 @@ pub(crate) const JAVA_STACK_SLOT_SIZE: usize = size_of::<ristretto_classloader::
 pub(crate) const DEFAULT_MAX_JAVA_STACK_SIZE: usize = 65_536 * JAVA_STACK_SLOT_SIZE;
 
 pub use builder::ConfigurationBuilder;
-pub use configuration::{AssertionConfiguration, Configuration, JavaAgent, VerifyMode};
+pub use configuration::{
+    AssertionConfiguration, Configuration, JavaAgent, JdwpOptions, JdwpTransport, JvmtiAgentKind,
+    JvmtiAgentSpec, NativeAgent, VerifyMode,
+};
 pub use main_module::MainModule;
 pub use module_export::ModuleExport;
 pub use module_opens::ModuleOpens;

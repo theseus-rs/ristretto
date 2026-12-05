@@ -56,6 +56,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for HTML API documentation CLI and library usage.
 - **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
   for class file disassembly CLI installation and Rust library usage.
+- **Ristretto `jdb` debugger:** See [ristretto_jdb](https://theseus-rs.github.io/ristretto/ristretto_jdb/)
+  for Java compliant JDWP debugging CLI installation and Rust library usage.
 - **Ristretto `jdeps` dependency analyzer:** See [ristretto_jdeps](https://theseus-rs.github.io/ristretto/ristretto_jdeps/)
   for CLI installation and static bytecode dependency analysis APIs.
 - **Ristretto `jimage` tool:** See [ristretto_jimage](https://theseus-rs.github.io/ristretto/ristretto_jimage/)

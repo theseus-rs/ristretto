@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jdb"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jdb",
+          "binstall": "cargo binstall ristretto_jdb"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

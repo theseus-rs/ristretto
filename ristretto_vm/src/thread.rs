@@ -472,6 +472,7 @@ struct StackEntry {
     is_jit: bool,
     monitor: MonitorGuard,
     _scoped_access: Option<Arc<ScopedAccess>>,
+    pop_frame_args: Option<Vec<Value>>,
 }
 
 /// A small, bounded cache retains both identities, including synthetic methods and loaders.
@@ -523,10 +524,11 @@ impl JavaStack {
         call: &MethodCall,
         in_continuation: bool,
     ) -> bool {
-        if (!in_continuation
-            && vm
-                .compiler()
-                .is_some_and(|compiler| !compiler.is_interpreted()))
+        if vm.is_debug_active()
+            || (!in_continuation
+                && vm
+                    .compiler()
+                    .is_some_and(|compiler| !compiler.is_interpreted()))
             || call.method.is_native()
             || call.method.is_scoped_memory_access()
             || call
@@ -603,6 +605,7 @@ impl JavaStack {
             is_jit: false,
             monitor: MonitorGuard::default(),
             _scoped_access: None,
+            pop_frame_args: None,
         });
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
@@ -623,6 +626,7 @@ impl JavaStack {
         has_return_type: bool,
         monitor: MonitorGuard,
         scoped_access: Option<Arc<ScopedAccess>>,
+        pop_frame_args: Option<Vec<Value>>,
     ) -> Result<()> {
         let slots = frame.stack_slots()?;
         let used_slots = self.checked_used_slots(slots, frame.class(), frame.method())?;
@@ -635,6 +639,7 @@ impl JavaStack {
             is_jit: false,
             monitor,
             _scoped_access: scoped_access,
+            pop_frame_args,
         });
         Ok(())
     }
@@ -688,6 +693,7 @@ impl JavaStack {
             is_jit: true,
             monitor,
             _scoped_access: None,
+            pop_frame_args: None,
         });
         Ok(())
     }
@@ -714,6 +720,7 @@ impl JavaStack {
             is_jit: true,
             monitor: MonitorGuard(None),
             _scoped_access: None,
+            pop_frame_args: None,
         });
     }
 
@@ -911,6 +918,7 @@ pub struct Thread {
     verifying_classes: Mutex<HashSet<usize>>,
     park_state: ParkState,
     thread_control: ThreadControlState,
+    debug_exempt: bool,
     pub(crate) metrics: ristretto_types::ThreadMetrics,
 }
 
@@ -995,6 +1003,22 @@ impl Thread {
     /// Create a new thread.
     #[must_use]
     pub fn new(vm: &Weak<VM>, id: u64) -> Arc<Self> {
+        Self::new_inner(vm, id, false)
+    }
+
+    /// Creates an internal debugger helper thread exempt from JVMTI/JDWP events and suspension.
+    #[must_use]
+    pub(crate) fn new_debug_exempt(vm: &Weak<VM>, id: u64) -> Arc<Self> {
+        Self::new_inner(vm, id, true)
+    }
+
+    /// Returns `true` if this thread is an internal debugger helper exempt from debug hooks.
+    #[inline]
+    pub(crate) const fn is_debug_exempt(&self) -> bool {
+        self.debug_exempt
+    }
+
+    fn new_inner(vm: &Weak<VM>, id: u64, debug_exempt: bool) -> Arc<Self> {
         let vm_ref = vm.clone();
         let max_stack_size = vm.upgrade().map_or(DEFAULT_MAX_JAVA_STACK_SIZE, |vm| {
             vm.configuration().max_java_stack_size()
@@ -1027,6 +1051,7 @@ impl Thread {
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
             thread_control: ThreadControlState::default(),
+            debug_exempt,
             metrics: ristretto_types::ThreadMetrics::new(),
         });
         if let Some(context) = &thread.gc_context {
@@ -1923,6 +1948,23 @@ impl Thread {
             method_bytes,
             elapsed_ns,
         );
+        if !self.debug_exempt
+            && vm.jvmti_manager().has_class_events()
+            && !class.is_array()
+            && !class.is_primitive()
+        {
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::ClassLoad {
+                    thread_id: self.id,
+                    class: class.clone(),
+                });
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::ClassPrepare {
+                    thread_id: self.id,
+                    class: class.clone(),
+                });
+            self.service_debug_suspend_simple(&vm).await?;
+        }
         Ok(class)
     }
 
@@ -2803,7 +2845,8 @@ impl Thread {
                 target_os = "solaris"
             ))
         ))]
-        let fast_jit_method = if !self.has_mounted_continuation()
+        let fast_jit_method = if !vm.is_debug_active()
+            && !self.has_mounted_continuation()
             && rust_method.is_none()
             && self.gc_context.is_some()
         {
@@ -2906,6 +2949,15 @@ impl Thread {
             .into());
         }
 
+        let debug_active = !self.debug_exempt && vm.is_debug_active();
+        let pop_frame_args = if debug_active {
+            parameters
+                .as_values(caller.as_deref())
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        } else {
+            None
+        };
         let frame_slots = Frame::stack_slots_for(&method)?;
         let deferred = {
             let mut stack = self.stack.write();
@@ -2916,12 +2968,27 @@ impl Thread {
             }
             let deferred = parameters.initialize(&mut state, &class, &method, caller)?;
             let frame = stack.take_frame(&self.thread, &class, &method);
-            stack.push(frame, state, has_return_type, monitor_guard, scoped_access)?;
+            stack.push(
+                frame,
+                state,
+                has_return_type,
+                monitor_guard,
+                scoped_access,
+                pop_frame_args,
+            )?;
             deferred
         };
         drop(deferred);
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
+        if debug_active && vm.jvmti_manager().has_method_events() {
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::MethodEntry {
+                    thread_id: self.id,
+                    class,
+                    method,
+                });
+        }
         Ok(DispatchResult::FramePushed)
     }
 
@@ -2976,6 +3043,52 @@ impl Thread {
         Ok((has_return_type, monitor_result))
     }
 
+    fn pop_frame_releasing_monitor_debug(
+        &self,
+        vm: &VM,
+        was_popped_by_exception: bool,
+        return_value: Option<Value>,
+    ) -> Result<(bool, Result<()>)> {
+        let mut stack = self.stack.write();
+        let popped_index = stack.entries.len().saturating_sub(1);
+        let StackEntry {
+            frame,
+            state,
+            has_return_type,
+            mut monitor,
+            ..
+        } = stack
+            .pop()
+            .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+        let class = frame.class().clone();
+        let method = frame.method().clone();
+        stack.recycle(frame, state);
+        drop(stack);
+        let monitor_result = monitor.release();
+        let jvmti = vm.jvmti_manager();
+        if !self.debug_exempt && jvmti.has_method_events() {
+            jvmti.fire_event(&crate::jvmti::JvmtiEventData::MethodExit {
+                thread_id: self.id,
+                class: class.clone(),
+                method: method.clone(),
+                was_popped_by_exception,
+                return_value,
+            });
+            if jvmti
+                .try_thread_state(self.id)
+                .is_some_and(|ts| ts.take_frame_pop(popped_index))
+            {
+                jvmti.fire_event(&crate::jvmti::JvmtiEventData::FramePop {
+                    thread_id: self.id,
+                    class,
+                    method,
+                    was_popped_by_exception,
+                });
+            }
+        }
+        Ok((has_return_type, monitor_result))
+    }
+
     /// Execute ordinary calls and returns within one bounded synchronous stack borrow.
     /// No intrinsic or asynchronous handler runs under this lock. Stack walkers can observe
     /// the complete frame chain and exact bytecode PCs at every batch boundary.
@@ -2985,9 +3098,14 @@ impl Thread {
     )]
     fn run_sync_interpreter(&self, vm: &VM, base_depth: usize) -> Result<InterpreterExit> {
         let debug = event_enabled!(Level::DEBUG);
+        let debug_active = !self.debug_exempt && vm.is_debug_active();
         let in_continuation = self.has_mounted_continuation();
         let mut stack = self.stack.write();
-        let mut remaining = INSTRUCTION_BATCH_SIZE;
+        let mut remaining = if debug_active {
+            1
+        } else {
+            INSTRUCTION_BATCH_SIZE
+        };
         let mut budget = self.instruction_budget();
         while remaining != 0 {
             let entry = stack
@@ -3005,7 +3123,10 @@ impl Thread {
             )?;
             match boundary {
                 BatchExit::Complete(ExecutionResult::Call(call)) => {
-                    if debug || !stack.can_push_interpreted_in(vm, &call, in_continuation) {
+                    if debug
+                        || debug_active
+                        || !stack.can_push_interpreted_in(vm, &call, in_continuation)
+                    {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Call(call),
                         )));
@@ -3027,7 +3148,7 @@ impl Thread {
                     }
                 }
                 BatchExit::ReturnFrame(ret_val) => {
-                    if debug || entry.monitor.is_held() {
+                    if debug || debug_active || entry.monitor.is_held() {
                         let rooted = ret_val.into_value(Some(vm.garbage_collector()), None);
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(Some(rooted)),
@@ -3059,7 +3180,7 @@ impl Thread {
                 }
                 BatchExit::Complete(ExecutionResult::Return(value)) => {
                     // Release monitors and log results outside the stack lock.
-                    if debug || entry.monitor.is_held() {
+                    if debug || debug_active || entry.monitor.is_held() {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(value),
                         )));
@@ -3112,14 +3233,57 @@ impl Thread {
         Ok(false)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Interpreter loop integrates debug breakpoints, single-step, suspension, and exception propagation"
+    )]
     async fn run_interpreter(&self, base_depth: usize) -> Result<Option<Value>> {
         loop {
             if self.service_safepoints(base_depth).await? {
                 continue;
             }
-            let batch = self
-                .vm()
-                .and_then(|vm| self.run_sync_interpreter(&vm, base_depth));
+            let vm = self.vm()?;
+            let debug_active = !self.debug_exempt && vm.is_debug_active();
+            if debug_active {
+                match self.debug_before_instruction(&vm, base_depth).await? {
+                    DebugStepOutcome::Continue => {}
+                    DebugStepOutcome::ForceEarlyReturn(value) => {
+                        let (has_return_type, monitor_result) =
+                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?;
+                        if let Err(error) = monitor_result {
+                            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                            continue;
+                        }
+                        if self.stack.read().entries.len() == base_depth {
+                            return Ok(value);
+                        }
+                        let mut caller = self.active_frame()?;
+                        let result =
+                            caller
+                                .frame
+                                .complete_call(&mut caller.state, value, has_return_type);
+                        drop(caller);
+                        if let Err(error) = result {
+                            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                        }
+                        continue;
+                    }
+                    DebugStepOutcome::PopFrames(count) => {
+                        self.debug_pop_frames_for_reinvoke(base_depth, count)?;
+                        continue;
+                    }
+                    DebugStepOutcome::Throw(throwable) => {
+                        Box::pin(self.propagate_error(
+                            base_depth,
+                            crate::Error::Throwable(throwable),
+                            false,
+                        ))
+                        .await?;
+                        continue;
+                    }
+                }
+            }
+            let batch = self.run_sync_interpreter(&vm, base_depth);
             if self.service_safepoints(base_depth).await? {
                 continue;
             }
@@ -3188,7 +3352,11 @@ impl Thread {
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => {
-                    let (has_return_type, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    let (has_return_type, monitor_result) = if debug_active {
+                        self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
+                    } else {
+                        self.pop_frame_releasing_monitor()?
+                    };
                     if let Err(error) = monitor_result {
                         Box::pin(self.propagate_error(base_depth, error, false)).await?;
                         continue;
@@ -3219,8 +3387,17 @@ impl Thread {
         mut error: crate::Error,
         skip_current: bool,
     ) -> Result<()> {
+        let vm = self.vm().ok();
+        let debug_active = !self.debug_exempt && vm.as_ref().is_some_and(|v| v.is_debug_active());
+        if debug_active && let Some(vm_ref) = &vm {
+            self.service_debug_suspend_simple(vm_ref).await?;
+        }
         if skip_current {
-            let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+            let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
+                self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+            } else {
+                self.pop_frame_releasing_monitor()?
+            };
             if let Err(monitor_error) = monitor_result {
                 error = monitor_error;
             }
@@ -3236,9 +3413,18 @@ impl Thread {
             }
             drop(active);
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if debug_active && let Some(vm_ref) = &vm {
+                        self.service_debug_suspend_simple(vm_ref).await?;
+                    }
+                    return Ok(());
+                }
                 Err(next_error) => {
-                    let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
+                        self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+                    } else {
+                        self.pop_frame_releasing_monitor()?
+                    };
                     error = match monitor_result {
                         Ok(()) => next_error,
                         Err(monitor_error) => monitor_error,
@@ -3394,6 +3580,403 @@ impl Thread {
             }
         }
     }
+
+    /// Returns the number of call frames currently on this thread's stack.
+    pub(crate) fn debug_frame_count(&self) -> usize {
+        self.stack.read().entries.len()
+    }
+
+    /// Returns `(stack_depth, method_ptr, bci, line_number)` for the top frame (or zeros if empty).
+    pub(crate) fn debug_top_location(&self) -> (usize, usize, usize, usize) {
+        let stack = self.stack.read();
+        let depth = stack.entries.len();
+        let Some(top) = stack.entries.last() else {
+            return (0, 0, 0, 0);
+        };
+        let bci = top.frame.program_counter();
+        let method = top.frame.method();
+        let line = method.line_number(bci);
+        let method_ptr = Arc::as_ptr(method) as usize;
+        (depth, method_ptr, bci, line)
+    }
+
+    /// Reads local variable `slot` from frame `depth` (0 = top frame) for JVMTI/JDWP inspection.
+    pub(crate) fn debug_get_local(
+        &self,
+        depth: usize,
+        slot: usize,
+    ) -> crate::jvmti::JvmtiResult<Value> {
+        let stack = self.stack.read();
+        let total = stack.entries.len();
+        if depth >= total {
+            return Err(crate::jvmti::JvmtiError::NoMoreFrames);
+        }
+        let idx = total - 1 - depth;
+        let entry = stack
+            .entries
+            .get(idx)
+            .ok_or(crate::jvmti::JvmtiError::NoMoreFrames)?;
+        let state = entry
+            .state
+            .as_ref()
+            .ok_or(crate::jvmti::JvmtiError::OpaqueFrame)?;
+        state
+            .locals
+            .get(slot)
+            .map_err(|_| crate::jvmti::JvmtiError::InvalidSlot)
+    }
+
+    /// Writes `value` into local variable `slot` of frame `depth` (0 = top frame) for JVMTI/JDWP.
+    pub(crate) fn debug_set_local(
+        &self,
+        depth: usize,
+        slot: usize,
+        value: Value,
+    ) -> crate::jvmti::JvmtiResult<()> {
+        let mut stack = self.stack.write();
+        let total = stack.entries.len();
+        if depth >= total {
+            return Err(crate::jvmti::JvmtiError::NoMoreFrames);
+        }
+        let idx = total - 1 - depth;
+        let entry = stack
+            .entries
+            .get_mut(idx)
+            .ok_or(crate::jvmti::JvmtiError::NoMoreFrames)?;
+        let state = entry
+            .state
+            .as_mut()
+            .ok_or(crate::jvmti::JvmtiError::OpaqueFrame)?;
+        let is_wide = matches!(value, Value::Long(_) | Value::Double(_));
+        if state.locals.get(slot).is_err() {
+            return Err(crate::jvmti::JvmtiError::InvalidSlot);
+        }
+        if is_wide && state.locals.get(slot + 1).is_err() {
+            return Err(crate::jvmti::JvmtiError::InvalidSlot);
+        }
+        state
+            .locals
+            .set(slot, value)
+            .map_err(|_| crate::jvmti::JvmtiError::InvalidSlot)?;
+        if is_wide {
+            let _ = state.locals.set(slot + 1, Value::Unused);
+        }
+        Ok(())
+    }
+
+    /// Reads the `this` object (local slot 0) for non-static frame `depth` (0 = top frame).
+    pub(crate) fn debug_get_this(&self, depth: usize) -> crate::jvmti::JvmtiResult<Value> {
+        let stack = self.stack.read();
+        let total = stack.entries.len();
+        if depth >= total {
+            return Err(crate::jvmti::JvmtiError::NoMoreFrames);
+        }
+        let idx = total - 1 - depth;
+        let entry = stack
+            .entries
+            .get(idx)
+            .ok_or(crate::jvmti::JvmtiError::NoMoreFrames)?;
+        if entry.frame.method().is_static() || entry.frame.method().is_native() {
+            return Ok(Value::Object(None));
+        }
+        let state = entry
+            .state
+            .as_ref()
+            .ok_or(crate::jvmti::JvmtiError::OpaqueFrame)?;
+        state
+            .locals
+            .get(0)
+            .map_err(|_| crate::jvmti::JvmtiError::InvalidSlot)
+    }
+
+    /// Scans the active call stack to locate the first exception handler catching `throwable`,
+    /// without mutating frame state or invoking Java code.
+    pub(crate) fn find_catch_location(
+        &self,
+        _current_frame: &Frame,
+        throwable: &Value,
+    ) -> Option<crate::jvmti::JvmtiLocation> {
+        let throwable_class = throwable.as_object_ref().ok()?.class().clone();
+        let frames = self.frames().ok()?;
+        for frame in frames.iter().rev() {
+            let exception_table = frame.method().exception_table();
+            if exception_table.is_empty() {
+                continue;
+            }
+            let Ok(pc) = u16::try_from(frame.program_counter()) else {
+                continue;
+            };
+            let cp = frame.constant_pool();
+            for entry in exception_table {
+                if !entry.range_pc.contains(&pc) {
+                    continue;
+                }
+                let matches_type = if entry.catch_type == 0 {
+                    true
+                } else if let Ok(catch_name) = cp.try_get_class(entry.catch_type) {
+                    let mut cur = Some(throwable_class.clone());
+                    let mut found = false;
+                    while let Some(cls) = cur {
+                        if cls.java_name() == catch_name {
+                            found = true;
+                            break;
+                        }
+                        cur = cls.parent().ok().flatten();
+                    }
+                    found
+                } else {
+                    false
+                };
+                if matches_type {
+                    return Some(crate::jvmti::JvmtiLocation {
+                        class: frame.class().clone(),
+                        method: frame.method().clone(),
+                        bci: usize::from(entry.handler_pc),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluates suspension, breakpoints, and single-stepping before executing the next bytecode.
+    async fn debug_before_instruction(
+        &self,
+        vm: &Arc<VM>,
+        base_depth: usize,
+    ) -> Result<DebugStepOutcome> {
+        let jvmti = vm.jvmti_manager();
+        let thread_state = jvmti.thread_state(self.id);
+
+        // 1. Service any existing suspension or queued debugger action first.
+        match self.service_debug_suspend(vm, base_depth).await? {
+            DebugStepOutcome::Continue => {}
+            outcome => return Ok(outcome),
+        }
+
+        // If a watchpoint just yielded before executing the watched instruction, do not re-fire
+        // breakpoints or single-step at the same PC before letting the instruction execute.
+        if thread_state.is_skip_watch_once() {
+            return Ok(DebugStepOutcome::Continue);
+        }
+
+        let top_info = {
+            let stack = self.stack.read();
+            let depth = stack.entries.len();
+            stack.entries.last().map(|entry| {
+                let class = entry.frame.class().clone();
+                let method = entry.frame.method().clone();
+                let bci = entry.frame.program_counter();
+                (depth, class, method, bci)
+            })
+        };
+
+        let Some((stack_depth, class, method, bci)) = top_info else {
+            return Ok(DebugStepOutcome::Continue);
+        };
+
+        // 2. Check bytecode breakpoint at (class, method, bci).
+        if jvmti.has_breakpoint_at(&class, &method, bci) {
+            jvmti.fire_event(&crate::jvmti::JvmtiEventData::Breakpoint {
+                thread_id: self.id,
+                location: crate::jvmti::JvmtiLocation {
+                    class: class.clone(),
+                    method: method.clone(),
+                    bci,
+                },
+            });
+        }
+
+        // 3. Check single-stepping for this thread (unless a breakpoint already suspended it).
+        if !thread_state.should_suspend() && jvmti.has_single_step() {
+            let line = method.line_number(bci);
+            let method_ptr = Arc::as_ptr(&method) as usize;
+            if thread_state.check_step(stack_depth, method_ptr, bci, line) {
+                jvmti.fire_event(&crate::jvmti::JvmtiEventData::SingleStep {
+                    thread_id: self.id,
+                    location: crate::jvmti::JvmtiLocation { class, method, bci },
+                });
+            }
+        }
+
+        // 4. If a Breakpoint or SingleStep event suspended this thread, park BEFORE executing
+        //    the instruction at `bci`. Upon resume, return `Continue` so the instruction executes.
+        self.service_debug_suspend(vm, base_depth).await
+    }
+
+    /// Parks this thread while suspended, servicing `InvokeMethod` / `NewInstance` /
+    /// `ForceEarlyReturn` / `PopFrames` / `AsyncStop` actions cleanly.
+    async fn service_debug_suspend(
+        &self,
+        vm: &Arc<VM>,
+        _base_depth: usize,
+    ) -> Result<DebugStepOutcome> {
+        struct ParkedGuard<'a>(&'a crate::jvmti::ThreadDebugState);
+        impl Drop for ParkedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_parked(false);
+            }
+        }
+
+        struct InvokeDepthGuard<'a>(&'a crate::jvmti::ThreadDebugState);
+        impl Drop for InvokeDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.0.exit_invoke();
+            }
+        }
+
+        let jvmti = vm.jvmti_manager();
+        let state = jvmti.thread_state(self.id);
+        if !state.should_suspend() && !state.has_pending_action() {
+            return Ok(DebugStepOutcome::Continue);
+        }
+
+        let _parked_guard = ParkedGuard(&state);
+
+        loop {
+            if let Some(code) = vm.exit_code() {
+                return Err(crate::Error::Exit(code));
+            }
+            if jvmti.is_shutting_down() {
+                return Ok(DebugStepOutcome::Continue);
+            }
+
+            while let Some(action) = state.pop_action() {
+                match action {
+                    crate::jvmti::PendingThreadAction::AsyncStop(throwable) => {
+                        return Ok(DebugStepOutcome::Throw(throwable));
+                    }
+                    crate::jvmti::PendingThreadAction::ForceEarlyReturn(value) => {
+                        return Ok(DebugStepOutcome::ForceEarlyReturn(value));
+                    }
+                    crate::jvmti::PendingThreadAction::PopFrames(count) => {
+                        return Ok(DebugStepOutcome::PopFrames(count));
+                    }
+                    crate::jvmti::PendingThreadAction::Invoke(request) => {
+                        state.set_parked(false);
+                        let resumed_others = if request.single_threaded {
+                            Vec::new()
+                        } else {
+                            let all_ids: Vec<u64> =
+                                vm.thread_handles().read().await.keys().copied().collect();
+                            let mut resumed = Vec::new();
+                            for tid in all_ids {
+                                if tid != self.id
+                                    && let Some(other) = jvmti.try_thread_state(tid)
+                                    && other.decrement_suspend() > 0
+                                {
+                                    resumed.push(tid);
+                                }
+                            }
+                            resumed
+                        };
+
+                        let response = {
+                            state.enter_invoke();
+                            let _invoke_guard = InvokeDepthGuard(&state);
+                            match Box::pin(self.execute(
+                                &request.class,
+                                &request.method,
+                                &request.arguments,
+                            ))
+                            .await
+                            {
+                                Ok(val) => Ok(val),
+                                Err(crate::Error::Throwable(exc)) => {
+                                    Err(crate::jvmti::SuspendedInvokeError::Exception(exc))
+                                }
+                                Err(err) => Err(crate::jvmti::SuspendedInvokeError::Internal(
+                                    err.to_string(),
+                                )),
+                            }
+                        };
+
+                        for tid in resumed_others {
+                            jvmti.thread_state(tid).increment_suspend();
+                        }
+                        let _ = request.reply.send(response);
+                    }
+                }
+            }
+
+            if !state.should_suspend() {
+                return Ok(DebugStepOutcome::Continue);
+            }
+
+            state.set_parked(true);
+            let notified = state.wake_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !state.should_suspend()
+                || state.has_pending_action()
+                || jvmti.is_shutting_down()
+                || vm.exit_code().is_some()
+            {
+                continue;
+            }
+            notified.await;
+        }
+    }
+
+    /// Parks this thread while suspended outside the interpreter bytecode loop (e.g. at `VMStart`,
+    /// `ClassPrepare`, or `Exception` boundaries).
+    pub(crate) async fn service_debug_suspend_simple(&self, vm: &Arc<VM>) -> Result<()> {
+        if self.debug_exempt || !vm.is_debug_active() {
+            return Ok(());
+        }
+        match self.service_debug_suspend(vm, 0).await? {
+            DebugStepOutcome::Continue
+            | DebugStepOutcome::ForceEarlyReturn(_)
+            | DebugStepOutcome::PopFrames(_) => Ok(()),
+            DebugStepOutcome::Throw(throwable) => Err(crate::Error::Throwable(throwable)),
+        }
+    }
+
+    /// Pops `count` interpreted frames above `base_depth` and restores the invoking call's
+    /// arguments onto the caller's operand stack so execution re-enters the popped method.
+    fn debug_pop_frames_for_reinvoke(&self, base_depth: usize, count: usize) -> Result<()> {
+        let mut saved_args = None;
+        for _ in 0..count {
+            let mut stack = self.stack.write();
+            if stack.entries.len() <= base_depth + 1 {
+                break;
+            }
+            let Some(StackEntry {
+                frame,
+                state,
+                mut monitor,
+                pop_frame_args,
+                ..
+            }) = stack.pop()
+            else {
+                break;
+            };
+            saved_args = pop_frame_args;
+            stack.recycle(frame, state);
+            drop(stack);
+            let _ = monitor.release();
+        }
+
+        if let Some(args) = saved_args {
+            let mut stack = self.stack.write();
+            if let Some(caller) = stack.entries.last_mut()
+                && let Some(state) = caller.state.as_mut()
+            {
+                for arg in args {
+                    state.stack.push(arg)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Control-flow outcome returned by [`Thread::debug_before_instruction`].
+enum DebugStepOutcome {
+    Continue,
+    ForceEarlyReturn(Option<Value>),
+    PopFrames(usize),
+    Throw(Value),
 }
 
 impl ristretto_types::Thread for Thread {
@@ -4303,6 +4886,7 @@ mod tests {
                 FrameState::default(),
                 false,
                 MonitorGuard::held(1, monitor.clone(), thread.id(), Value::Object(None)),
+                None,
                 None,
             )?;
         }

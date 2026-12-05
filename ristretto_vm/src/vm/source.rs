@@ -31,6 +31,7 @@ impl VM {
         // Source launch composes several nested VM futures. Box once per launch
         // to keep their combined state off the caller's stack.
         Box::pin(self.local_scheduler.run(async {
+            self.wait_for_jdwp_start().await?;
             if self.java_major_version() < JAVA_11.java() {
                 return Err(Error::InternalError(format!(
                     "Source-file launch requires Java {} or later", JAVA_11.java(),
