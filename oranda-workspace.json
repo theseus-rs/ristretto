@@ -35,6 +35,10 @@
         "path": "./ristretto_jdeps"
       },
       {
+        "slug": "ristretto_jfr",
+        "path": "./ristretto_jfr"
+      },
+      {
         "slug": "ristretto_jimage",
         "path": "./ristretto_jimage"
       },
