@@ -1,0 +1,33 @@
+# Java SE 8-25 jdk.jfr (Java Flight Recorder) conformance catalog (api/modules/jfr).
+version = 2
+suite = "api/modules/jfr"
+id_prefix = "API.MODULES."
+inventory = true
+
+[spec]
+jfr = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html"
+
+[[case]]
+id = "API.MODULES.JFR_CUSTOM_EVENT_RECORDING"
+spec = ["jfr"]
+java = "$all"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "Custom jdk.jfr.Event subclasses auto-register, serialize all primitive, string (inline, pooled, empty, null), Class, Thread, and stack trace fields into a JFR v2 chunk, and round-trip through RecordingFile.readAllEvents."
+
+[[case]]
+id = "API.MODULES.JFR_MEMORY_AND_DYNAMIC_EVENTS"
+spec = ["jfr"]
+java = "$all"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "In-memory recordings (setToDisk(false)), FlightRecorder.takeSnapshot(), EventFactory dynamic events, and @Registered(false) classes behave consistently with OpenJDK."
+
+[[case]]
+id = "API.MODULES.JFR_RECORDING_STREAM"
+spec = ["jfr"]
+java = "$jdk17_plus"
+contended = true
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "RecordingStream delivers live custom events via streaming chunk flushes and closes cleanly."

@@ -253,7 +253,7 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
         bytes
     };
 
-    let class_file = match ClassFile::from_bytes(effective_bytes) {
+    let mut class_file = match ClassFile::from_bytes(effective_bytes) {
         Ok(class_file) => class_file,
         Err(error) => return Err(map_class_file_parse_error(&error)),
     };
@@ -303,14 +303,48 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     //
     // Guessing from the class name (`$$` was previously treated as a hidden-class marker) breaks ordinary generated classes: Spring CGLIB names its enhanced configuration classes `X$$SpringCGLIB$$0`, and such a class must remain findable by name via `Class.forName`.
 
+    let jfr_is_event_subclass = if class_file.super_class != 0
+        && let Ok(super_name) = class_file
+            .constant_pool
+            .try_get_class(class_file.super_class)
+    {
+        let super_str = super_name.to_str_lossy();
+        if ristretto_classloader::jfr::is_jfr_event_base(&super_str) {
+            true
+        } else if ristretto_classloader::jfr::is_definitely_not_jfr_event_superclass(&super_str) {
+            false
+        } else if let Some(loader) = &upgraded_loader {
+            loader.is_jfr_event_superclass(&super_str).await
+        } else {
+            let vm_loader = vm.class_loader().read().await.clone();
+            vm_loader.is_jfr_event_superclass(&super_str).await
+        }
+    } else {
+        false
+    };
+    let jfr_prep = if jfr_is_event_subclass
+        || ristretto_classloader::jfr::is_jfr_event_base(&actual_name_str)
+    {
+        ristretto_classloader::jfr::prepare_jfr_class_file(
+            &mut class_file,
+            vm.java_class_file_version().major(),
+            jfr_is_event_subclass,
+        )?
+    } else {
+        ristretto_classloader::jfr::JfrPreparation::default()
+    };
+
     let class = if is_hidden {
         let suffix = vm.next_hidden_class_suffix()?;
-        Class::from_hidden(defining_class_loader, class_file, suffix)?
+        let class = Class::from_hidden(defining_class_loader, class_file, suffix)?;
+        class.apply_jfr_preparation(&jfr_prep);
+        class
     } else {
         let class = Class::from(defining_class_loader, class_file)?;
         if let Some(base) = retransform_base_bytes {
             class.set_retransform_base_bytes(Some(Arc::from(base)));
         }
+        class.apply_jfr_preparation(&jfr_prep);
         class
     };
 

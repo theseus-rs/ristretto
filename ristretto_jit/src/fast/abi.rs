@@ -69,6 +69,65 @@ pub struct FlatHeapAbi {
     pub type_id_double_array: u32,
 }
 
+/// Per-VM lazily populated GC `type_id`s and field offsets for 128-bit `jdk.incubator.vector`
+/// concrete classes, shared between [`FastJitContext`] and Cranelift SIMD lowering.
+///
+/// Entries hold only `u32` type IDs and field offsets (never raw `HeapRef`s), so the table is
+/// always GC-safe. A `0` entry indicates the corresponding class is not yet linked and causes the
+/// SIMD fast path to fall back cleanly to Java bytecode.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct FastVectorTypeIds {
+    pub byte128: AtomicU32,
+    pub short128: AtomicU32,
+    pub int128: AtomicU32,
+    pub long128: AtomicU32,
+    pub float128: AtomicU32,
+    pub double128: AtomicU32,
+    pub byte128_mask: AtomicU32,
+    pub short128_mask: AtomicU32,
+    pub int128_mask: AtomicU32,
+    pub long128_mask: AtomicU32,
+    pub float128_mask: AtomicU32,
+    pub double128_mask: AtomicU32,
+    pub byte_species: AtomicU32,
+    pub short_species: AtomicU32,
+    pub int_species: AtomicU32,
+    pub long_species: AtomicU32,
+    pub float_species: AtomicU32,
+    pub double_species: AtomicU32,
+    /// Byte offset of `jdk/incubator/vector/AbstractSpecies.vectorBitSize` (`0` if unlinked).
+    pub species_bit_size_offset: AtomicU32,
+    /// Byte offset of `jdk/internal/vm/vector/VectorSupport$VectorPayload.payload` (`16` when linked).
+    pub payload_offset: AtomicU32,
+    /// `1` when `VectorSupport.$assertionsDisabled` is `true`, `0` otherwise (ensures `-ea` runs assertions).
+    pub assertions_disabled: AtomicU32,
+}
+
+impl FastVectorTypeIds {
+    pub const BYTE128_OFFSET: i32 = offset_of!(Self, byte128) as i32;
+    pub const SHORT128_OFFSET: i32 = offset_of!(Self, short128) as i32;
+    pub const INT128_OFFSET: i32 = offset_of!(Self, int128) as i32;
+    pub const LONG128_OFFSET: i32 = offset_of!(Self, long128) as i32;
+    pub const FLOAT128_OFFSET: i32 = offset_of!(Self, float128) as i32;
+    pub const DOUBLE128_OFFSET: i32 = offset_of!(Self, double128) as i32;
+    pub const BYTE128_MASK_OFFSET: i32 = offset_of!(Self, byte128_mask) as i32;
+    pub const SHORT128_MASK_OFFSET: i32 = offset_of!(Self, short128_mask) as i32;
+    pub const INT128_MASK_OFFSET: i32 = offset_of!(Self, int128_mask) as i32;
+    pub const LONG128_MASK_OFFSET: i32 = offset_of!(Self, long128_mask) as i32;
+    pub const FLOAT128_MASK_OFFSET: i32 = offset_of!(Self, float128_mask) as i32;
+    pub const DOUBLE128_MASK_OFFSET: i32 = offset_of!(Self, double128_mask) as i32;
+    pub const BYTE_SPECIES_OFFSET: i32 = offset_of!(Self, byte_species) as i32;
+    pub const SHORT_SPECIES_OFFSET: i32 = offset_of!(Self, short_species) as i32;
+    pub const INT_SPECIES_OFFSET: i32 = offset_of!(Self, int_species) as i32;
+    pub const LONG_SPECIES_OFFSET: i32 = offset_of!(Self, long_species) as i32;
+    pub const FLOAT_SPECIES_OFFSET: i32 = offset_of!(Self, float_species) as i32;
+    pub const DOUBLE_SPECIES_OFFSET: i32 = offset_of!(Self, double_species) as i32;
+    pub const SPECIES_BIT_SIZE_OFFSET: i32 = offset_of!(Self, species_bit_size_offset) as i32;
+    pub const PAYLOAD_OFFSET: i32 = offset_of!(Self, payload_offset) as i32;
+    pub const ASSERTIONS_DISABLED_OFFSET: i32 = offset_of!(Self, assertions_disabled) as i32;
+}
+
 /// Pinned thread-local execution context passed in register 0 to every fast-compiled function.
 ///
 /// While native code runs, this thread is attached (`MUTATOR_ATTACHED`) so no other thread
@@ -93,6 +152,7 @@ pub struct FastJitContext {
     pub vm_ctx: *mut u8,
     pub object_array_type_id: u32,
     pub call_depth: u32,
+    pub vector_tids: *const FastVectorTypeIds,
 }
 
 impl FastJitContext {
@@ -113,6 +173,7 @@ impl FastJitContext {
     pub const PENDING_EXCEPTION_OFFSET: i32 = offset_of!(Self, pending_exception) as i32;
     pub const OBJECT_ARRAY_TYPE_ID_OFFSET: i32 = offset_of!(Self, object_array_type_id) as i32;
     pub const CALL_DEPTH_OFFSET: i32 = offset_of!(Self, call_depth) as i32;
+    pub const VECTOR_TIDS_OFFSET: i32 = offset_of!(Self, vector_tids) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.

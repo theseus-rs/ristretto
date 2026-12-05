@@ -720,6 +720,14 @@ pub struct Class {
     /// None means the class is in the unnamed module (classpath).
     /// This is set during class loading based on the class loader and module path.
     module_name: RwLock<Option<String>>,
+    /// True if this class is `jdk/jfr/Event`, `jdk/internal/event/Event`, or any subclass thereof.
+    jfr_event_hierarchy: AtomicBool,
+    /// True if this class is a concrete (non-abstract, non-interface) JFR event subclass.
+    jfr_event_class: AtomicBool,
+    /// True if this JFR event subclass was excluded from instrumentation (e.g., overrode `commit`).
+    jfr_excluded: AtomicBool,
+    /// True once `JVM.retransformClasses` has installed JFR instrumentation bytecode.
+    jfr_instrumented: AtomicBool,
 }
 
 impl Class {
@@ -791,13 +799,16 @@ impl Class {
         // definitions that do not need any synthetic members.
         let name = JavaString::from(class_file.class_name()?);
         let name_str = name.to_str_lossy().into_owned();
-        #[expect(clippy::single_match)]
+        let jfr_base_hierarchy = crate::jfr::is_jfr_event_base(&name_str);
         match name_str.as_str() {
             "java/lang/invoke/MemberName" => {
                 Self::add_synthetic_fields(
                     Arc::make_mut(&mut class_file),
                     &[("vmindex", "Ljava/lang/Object;")],
                 )?;
+            }
+            crate::jfr::JDK_JFR_EVENT => {
+                crate::jfr::strip_event_base_final_flags(Arc::make_mut(&mut class_file));
             }
             _ => {}
         }
@@ -893,6 +904,10 @@ impl Class {
             initialized: AtomicBool::new(false),
             initialization_notify: Notify::new(),
             module_name: RwLock::new(None),
+            jfr_event_hierarchy: AtomicBool::new(jfr_base_hierarchy),
+            jfr_event_class: AtomicBool::new(false),
+            jfr_excluded: AtomicBool::new(false),
+            jfr_instrumented: AtomicBool::new(false),
         }))
     }
 
@@ -1449,6 +1464,51 @@ impl Class {
     /// Set the base class file bytes retained for `Instrumentation.retransformClasses`.
     pub fn set_retransform_base_bytes(&self, bytes: Option<Arc<[u8]>>) {
         *self.retransform_base_bytes.write() = bytes;
+    }
+
+    /// Apply load-time JFR preparation metadata to this class.
+    pub fn apply_jfr_preparation(&self, prep: &crate::jfr::JfrPreparation) {
+        if prep.is_event_hierarchy {
+            self.jfr_event_hierarchy.store(true, Ordering::Release);
+        }
+        if prep.is_event_class {
+            self.jfr_event_class.store(true, Ordering::Release);
+        }
+        if prep.is_excluded {
+            self.jfr_excluded.store(true, Ordering::Release);
+        }
+        if let Some(base_bytes) = &prep.retransform_base_bytes {
+            self.set_retransform_base_bytes(Some(Arc::clone(base_bytes)));
+        }
+    }
+
+    /// Returns `true` if this class is `jdk/jfr/Event`, `jdk/internal/event/Event`, or a subclass.
+    #[must_use]
+    pub fn is_jfr_event_hierarchy(&self) -> bool {
+        self.jfr_event_hierarchy.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this class is a concrete JFR event subclass.
+    #[must_use]
+    pub fn is_jfr_event_class(&self) -> bool {
+        self.jfr_event_class.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this JFR event subclass is excluded from instrumentation.
+    #[must_use]
+    pub fn is_jfr_excluded(&self) -> bool {
+        self.jfr_excluded.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `JVM.retransformClasses` has instrumented this class.
+    #[must_use]
+    pub fn is_jfr_instrumented(&self) -> bool {
+        self.jfr_instrumented.load(Ordering::Acquire)
+    }
+
+    /// Marks whether this class has been instrumented by JFR.
+    pub fn set_jfr_instrumented(&self, instrumented: bool) {
+        self.jfr_instrumented.store(instrumented, Ordering::Release);
     }
 
     /// Validate that `new_class_file` preserves schema compatibility with this class for

@@ -1,0 +1,35 @@
+# Java SE 17-25 jdk.incubator.vector (Vector API) conformance catalog (api/vector/vector).
+version = 2
+suite = "api/vector/vector"
+id_prefix = "API.VECTOR."
+inventory = true
+
+[spec]
+vector = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.incubator.vector/jdk/incubator/vector/package-summary.html"
+
+[[case]]
+id = "API.VECTOR.SPECIES_AND_ARITHMETIC"
+spec = ["vector"]
+java = "$jdk17_plus"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "VectorShape, VectorSpecies, and all six primitive vector types perform arithmetic, bitwise, shift, FMA, sqrt, min/max, and hot-loop load/store operations matching OpenJDK."
+
+[[case]]
+id = "API.VECTOR.REDUCE_COMPARE_MASK_SHUFFLE"
+spec = ["vector"]
+java = "$jdk17_plus"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "Vector reductions, comparisons, masks, blend, lane extract/insert, shuffles, byte-array reinterpret, and bounds checks match OpenJDK."
+
+[[case]]
+id = "API.VECTOR.JDK25_SATURATING_AND_FEATURES"
+spec = ["vector"]
+java = "$jdk25"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector", "-ea"]
+evidence = ["Test.java#main"]
+expect = "JDK 25 saturating/unsigned vector operators, transcendental math ops, and CPUFeatures under -ea match OpenJDK."

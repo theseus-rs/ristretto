@@ -59,6 +59,7 @@ mod error;
 mod field;
 #[doc(hidden)]
 pub mod gc_object;
+pub mod jfr;
 mod loading_constraints;
 mod method;
 pub mod module;

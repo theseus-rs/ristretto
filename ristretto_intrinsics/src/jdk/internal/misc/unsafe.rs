@@ -844,8 +844,36 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
     );
 
     let class_loader = host_class.class_loader()?;
+    let vm = thread.vm()?;
+    let jfr_is_event_subclass = if class_file.super_class != 0
+        && let Ok(super_name) = class_file
+            .constant_pool
+            .try_get_class(class_file.super_class)
+    {
+        let super_str = super_name.to_str_lossy();
+        if ristretto_classloader::jfr::is_jfr_event_base(&super_str) {
+            true
+        } else if ristretto_classloader::jfr::is_definitely_not_jfr_event_superclass(&super_str) {
+            false
+        } else if let Some(loader) = &class_loader {
+            loader.is_jfr_event_superclass(&super_str).await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let jfr_prep = if jfr_is_event_subclass {
+        ristretto_classloader::jfr::prepare_jfr_class_file(
+            &mut class_file,
+            vm.java_class_file_version().major(),
+            true,
+        )?
+    } else {
+        ristretto_classloader::jfr::JfrPreparation::default()
+    };
     let class_loader_weak = class_loader.clone().map(|cl| Arc::downgrade(&cl));
-    let suffix = thread.vm()?.next_hidden_class_suffix()?;
+    let suffix = vm.next_hidden_class_suffix()?;
     let class = match Class::from_anonymous(class_loader_weak, class_file, suffix) {
         Ok(class) => class,
         Err(error) => {
@@ -855,6 +883,7 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
             )));
         }
     };
+    class.apply_jfr_preparation(&jfr_prep);
     if !live_patches.is_empty() {
         class.set_constant_pool_patches(live_patches)?;
     }

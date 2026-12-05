@@ -388,6 +388,12 @@ async fn build_perf_snapshot<T: Thread + 'static>(thread: &Arc<T>) -> Result<Val
         1,
         metrics.startup_ms(),
     );
+    // Bit 0 ('1') = IS_ATTACHABLE, bit 1 ('0') = IS_KERNEL_VM (checked by MonitoredVmUtil.isAttachable).
+    push_string(
+        &mut entries,
+        "sun.rt.jvmCapabilities",
+        "1000000000000000000000000000000000000000000000000000000000000000",
+    );
 
     push_long(
         &mut entries,

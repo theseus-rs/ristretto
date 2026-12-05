@@ -6,12 +6,13 @@
 
 pub mod abi;
 mod compiler;
+mod simd;
 
 pub use abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
     FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction, FastIcTable, FastJitContext, FastShadowFrame,
-    FastValueKind, FieldIc, FlatHeapAbi, InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
-    StaticIc, TypeCheckIc, symbols,
+    FastValueKind, FastVectorTypeIds, FieldIc, FlatHeapAbi, InlineFrameEntry, MAX_FAST_CALL_DEPTH,
+    MAX_REG_ARGS, StaticIc, TypeCheckIc, symbols,
 };
 pub use compiler::{
     FastCompiler, InlineCalleeCallback, InlineProvider, ResolvedInstanceField, ResolvedStaticField,

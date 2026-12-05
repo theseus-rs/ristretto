@@ -144,7 +144,7 @@ fn kib_to_bytes(kib: u64) -> i64 {
 }
 
 #[cfg(target_os = "linux")]
-async fn is_containerized() -> bool {
+pub(crate) async fn is_containerized() -> bool {
     let Ok(cgroup_contents) = tokio::fs::read_to_string(PROC_SELF_CGROUP).await else {
         return false;
     };

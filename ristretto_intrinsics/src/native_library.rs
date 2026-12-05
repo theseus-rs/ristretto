@@ -120,6 +120,10 @@ impl NativeLibraries {
         }
 
         let kind = if intrinsic {
+            #[cfg(target_family = "unix")]
+            if library_stem(name) == "attach" {
+                crate::sun::tools::attach::listener::ensure_sigquit_handler();
+            }
             LibraryKind::Intrinsic
         } else {
             #[cfg(target_family = "wasm")]
@@ -283,18 +287,24 @@ pub const FFM_SUPPORTED: bool = cfg!(all(
     )
 ));
 
+fn library_stem(path: &str) -> &str {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let without_prefix = file_name.strip_prefix("lib").unwrap_or(file_name);
+    [".dylib", ".jnilib", ".dll", ".so", ".a"]
+        .iter()
+        .find_map(|suffix| without_prefix.strip_suffix(suffix))
+        .unwrap_or(without_prefix)
+}
+
 /// Returns true for standard-library native libraries implemented by Ristretto intrinsics.
 #[must_use]
 pub fn is_intrinsic_native_library(path: &str) -> bool {
-    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let without_prefix = file_name.strip_prefix("lib").unwrap_or(file_name);
-    let stem = [".dylib", ".jnilib", ".dll", ".so", ".a"]
-        .iter()
-        .find_map(|suffix| without_prefix.strip_suffix(suffix))
-        .unwrap_or(without_prefix);
+    let stem = library_stem(path);
     matches!(
         stem,
-        "awt"
+        "attach"
+            | "awt"
+            | "dt_shmem"
             | "extnet"
             | "fontmanager"
             | "freetype"
