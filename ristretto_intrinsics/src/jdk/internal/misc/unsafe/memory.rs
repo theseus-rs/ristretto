@@ -374,10 +374,36 @@ pub fn set_memory_0<T: Thread + 'static>(
 
 #[intrinsic_method("jdk/internal/misc/Unsafe.writeback0(J)V", GreaterThan(JAVA_11))]
 pub fn writeback_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", not(target_family = "wasm"))),
+        expect(unused_variables)
+    )]
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _address = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+
+    #[cfg(all(target_arch = "x86_64", not(target_family = "wasm")))]
+    {
+        if address > 0 {
+            let vm = thread.vm()?;
+            vm.native_memory().with_host_range(address, 1, |ptr, _| {
+                #[expect(unsafe_code)]
+                // SAFETY: `ptr` points to a valid byte inside a pinned live allocation whose read
+                // lock is held for the duration of `_mm_clflush`.
+                unsafe {
+                    std::arch::x86_64::_mm_clflush(ptr);
+                }
+            });
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(target_family = "wasm"))))]
+    {
+        let _ = address;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     Ok(None)
 }
 
@@ -386,6 +412,7 @@ pub fn writeback_post_sync_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     Ok(None)
 }
 
@@ -394,5 +421,6 @@ pub fn writeback_pre_sync_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     Ok(None)
 }

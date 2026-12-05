@@ -150,10 +150,7 @@ pub fn init_native_data<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.initNativeData()V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -396,13 +393,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_init_native_data() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_native_data(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.initNativeData()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_native_data() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_native_data(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -484,13 +479,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_init_native_data_linux_ge_v17() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_native_data_linux_ge_v17(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.initNativeData()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_native_data_linux_ge_v17() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_native_data_linux_ge_v17(thread, Parameters::default())?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

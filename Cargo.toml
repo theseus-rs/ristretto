@@ -9,7 +9,9 @@ default-members = [
     "ristretto_javac",
     "ristretto_javadoc",
     "ristretto_javap",
+    "ristretto_jdb",
     "ristretto_jdeps",
+    "ristretto_jfr",
     "ristretto_jit",
     "ristretto_jimage",
     "ristretto_jlink",
@@ -34,7 +36,9 @@ members = [
     "ristretto_javac",
     "ristretto_javadoc",
     "ristretto_javap",
+    "ristretto_jdb",
     "ristretto_jdeps",
+    "ristretto_jfr",
     "ristretto_jit",
     "ristretto_jlink",
     "ristretto_jmod",
@@ -118,6 +122,7 @@ sha2 = "0.11.3"
 smallvec = "1.16.6"
 socket2 = "0.6.5"
 stacker = "0.1.25"
+swash = "0.2.10"
 syn = "3.0.10"
 sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "network", "system"] }
 sys-locale = "0.3.2"

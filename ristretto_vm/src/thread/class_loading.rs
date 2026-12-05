@@ -336,6 +336,23 @@ impl Thread {
             method_bytes,
             elapsed_ns,
         );
+        if !self.debug_exempt
+            && vm.jvmti_manager().has_class_events()
+            && !class.is_array()
+            && !class.is_primitive()
+        {
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::ClassLoad {
+                    thread_id: self.id,
+                    class: class.clone(),
+                });
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::ClassPrepare {
+                    thread_id: self.id,
+                    class: class.clone(),
+                });
+            self.service_debug_suspend_simple(&vm).await?;
+        }
         Ok(class)
     }
 

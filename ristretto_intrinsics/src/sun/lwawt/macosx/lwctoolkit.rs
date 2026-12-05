@@ -87,15 +87,9 @@ pub fn init_appkit<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let headless = parameters.pop_bool()?;
+    let _headless = parameters.pop_bool()?;
     let _appkit_thread_group = parameters.pop_reference()?;
-    if headless {
-        return Ok(None);
-    }
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.lwawt.macosx.LWCToolkit.initAppkit(Ljava/lang/ThreadGroup;Z)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/lwawt/macosx/LWCToolkit.initIDs()V", Any)]
@@ -269,26 +263,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_appkit() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_appkit(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::from(false)]),
-        );
-        assert_eq!(
-            "sun.lwawt.macosx.LWCToolkit.initAppkit(Ljava/lang/ThreadGroup;Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_init_appkit_headless() -> Result<()> {
+    async fn test_init_appkit() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = init_appkit(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::from(false)]),
+        )?;
+        assert_eq!(result, None);
+        let headless_result = init_appkit(
             thread,
             Parameters::new(vec![Value::Object(None), Value::from(true)]),
         )?;
-        assert_eq!(result, None);
+        assert_eq!(headless_result, None);
         Ok(())
     }
 

@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jfr"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jfr",
+          "binstall": "cargo binstall ristretto_jfr"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

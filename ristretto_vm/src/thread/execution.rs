@@ -1,3 +1,4 @@
+use super::debug::DebugStepOutcome;
 use super::{
     ActiveFrame, DispatchResult, ExecutionBoundary, InterpreterExit, MonitorGuard,
     NativeReentryGuard, StackEntry, Thread,
@@ -467,7 +468,8 @@ impl Thread {
                 target_os = "solaris"
             ))
         ))]
-        let fast_jit_method = if !self.has_mounted_continuation()
+        let fast_jit_method = if !vm.is_debug_active()
+            && !self.has_mounted_continuation()
             && rust_method.is_none()
             && self.gc_context.is_some()
         {
@@ -570,6 +572,15 @@ impl Thread {
             .into());
         }
 
+        let debug_active = !self.debug_exempt && vm.is_debug_active();
+        let pop_frame_args = if debug_active {
+            parameters
+                .as_values(caller.as_deref())
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        } else {
+            None
+        };
         let frame_slots = Frame::stack_slots_for(&method)?;
         let deferred = {
             let mut stack = self.stack.write();
@@ -580,12 +591,27 @@ impl Thread {
             }
             let deferred = parameters.initialize(&mut state, &class, &method, caller)?;
             let frame = stack.take_frame(&self.thread, &class, &method);
-            stack.push(frame, state, has_return_type, monitor_guard, scoped_access)?;
+            stack.push(
+                frame,
+                state,
+                has_return_type,
+                monitor_guard,
+                scoped_access,
+                pop_frame_args,
+            )?;
             deferred
         };
         drop(deferred);
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
+        if debug_active && vm.jvmti_manager().has_method_events() {
+            vm.jvmti_manager()
+                .fire_event(&crate::jvmti::JvmtiEventData::MethodEntry {
+                    thread_id: self.id,
+                    class,
+                    method,
+                });
+        }
         Ok(DispatchResult::FramePushed)
     }
 
@@ -640,6 +666,52 @@ impl Thread {
         Ok((has_return_type, monitor_result))
     }
 
+    fn pop_frame_releasing_monitor_debug(
+        &self,
+        vm: &VM,
+        was_popped_by_exception: bool,
+        return_value: Option<Value>,
+    ) -> Result<(bool, Result<()>)> {
+        let mut stack = self.stack.write();
+        let popped_index = stack.entries.len().saturating_sub(1);
+        let StackEntry {
+            frame,
+            state,
+            has_return_type,
+            mut monitor,
+            ..
+        } = stack
+            .pop()
+            .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+        let class = frame.class().clone();
+        let method = frame.method().clone();
+        stack.recycle(frame, state);
+        drop(stack);
+        let monitor_result = monitor.release();
+        let jvmti = vm.jvmti_manager();
+        if !self.debug_exempt && jvmti.has_method_events() {
+            jvmti.fire_event(&crate::jvmti::JvmtiEventData::MethodExit {
+                thread_id: self.id,
+                class: class.clone(),
+                method: method.clone(),
+                was_popped_by_exception,
+                return_value,
+            });
+            if jvmti
+                .try_thread_state(self.id)
+                .is_some_and(|ts| ts.take_frame_pop(popped_index))
+            {
+                jvmti.fire_event(&crate::jvmti::JvmtiEventData::FramePop {
+                    thread_id: self.id,
+                    class,
+                    method,
+                    was_popped_by_exception,
+                });
+            }
+        }
+        Ok((has_return_type, monitor_result))
+    }
+
     /// Execute ordinary calls and returns within one bounded synchronous stack borrow.
     /// No intrinsic or asynchronous handler runs under this lock. Stack walkers can observe
     /// the complete frame chain and exact bytecode PCs at every batch boundary.
@@ -653,9 +725,14 @@ impl Thread {
         base_depth: usize,
     ) -> Result<InterpreterExit> {
         let debug = event_enabled!(Level::DEBUG);
+        let debug_active = !self.debug_exempt && vm.is_debug_active();
         let in_continuation = self.has_mounted_continuation();
         let mut stack = self.stack.write();
-        let mut remaining = INSTRUCTION_BATCH_SIZE;
+        let mut remaining = if debug_active {
+            1
+        } else {
+            INSTRUCTION_BATCH_SIZE
+        };
         let mut budget = self.instruction_budget();
         while remaining != 0 {
             let entry = stack
@@ -673,7 +750,10 @@ impl Thread {
             )?;
             match boundary {
                 BatchExit::Complete(ExecutionResult::Call(call)) => {
-                    if debug || !stack.can_push_interpreted_in(vm, &call, in_continuation) {
+                    if debug
+                        || debug_active
+                        || !stack.can_push_interpreted_in(vm, &call, in_continuation)
+                    {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Call(call),
                         )));
@@ -695,7 +775,7 @@ impl Thread {
                     }
                 }
                 BatchExit::ReturnFrame(ret_val) => {
-                    if debug || entry.monitor.is_held() {
+                    if debug || debug_active || entry.monitor.is_held() {
                         let rooted = ret_val.into_value(Some(vm.garbage_collector()), None);
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(Some(rooted)),
@@ -727,7 +807,7 @@ impl Thread {
                 }
                 BatchExit::Complete(ExecutionResult::Return(value)) => {
                     // Release monitors and log results outside the stack lock.
-                    if debug || entry.monitor.is_held() {
+                    if debug || debug_active || entry.monitor.is_held() {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(value),
                         )));
@@ -752,10 +832,11 @@ impl Thread {
                 }
                 boundary => return Ok(InterpreterExit::Boundary(boundary)),
             }
-            if self
-                .gc_context
-                .as_ref()
-                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
+            if self.has_thread_control_event()
+                || self
+                    .gc_context
+                    .as_ref()
+                    .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
             {
                 break;
             }
@@ -765,15 +846,73 @@ impl Thread {
         )))
     }
 
+    async fn service_safepoints(&self, base_depth: usize) -> Result<bool> {
+        // Service any pending zero-STW GC handshake immediately after releasing `self.stack`.
+        if let Some(context) = &self.gc_context {
+            context.poll_safepoint_if_needed();
+        }
+        if self.has_thread_control_event()
+            && let Err(error) = self.poll_thread_control().await
+        {
+            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Interpreter loop integrates debug breakpoints, single-step, suspension, and exception propagation"
+    )]
     pub(super) async fn run_interpreter(&self, base_depth: usize) -> Result<Option<Value>> {
         loop {
-            let batch = {
-                let vm = self.vm()?;
-                self.run_sync_interpreter(&vm, base_depth)
-            };
-            // Service any pending zero-STW GC handshake immediately after releasing `self.stack`.
-            if let Some(context) = &self.gc_context {
-                context.poll_safepoint_if_needed();
+            if self.service_safepoints(base_depth).await? {
+                continue;
+            }
+            let vm = self.vm()?;
+            let debug_active = !self.debug_exempt && vm.is_debug_active();
+            if debug_active {
+                match self.debug_before_instruction(&vm, base_depth).await? {
+                    DebugStepOutcome::Continue => {}
+                    DebugStepOutcome::ForceEarlyReturn(value) => {
+                        let (has_return_type, monitor_result) =
+                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?;
+                        if let Err(error) = monitor_result {
+                            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                            continue;
+                        }
+                        if self.stack.read().entries.len() == base_depth {
+                            return Ok(value);
+                        }
+                        let mut caller = self.active_frame()?;
+                        let result =
+                            caller
+                                .frame
+                                .complete_call(&mut caller.state, value, has_return_type);
+                        drop(caller);
+                        if let Err(error) = result {
+                            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                        }
+                        continue;
+                    }
+                    DebugStepOutcome::PopFrames(count) => {
+                        self.debug_pop_frames_for_reinvoke(base_depth, count)?;
+                        continue;
+                    }
+                    DebugStepOutcome::Throw(throwable) => {
+                        Box::pin(self.propagate_error(
+                            base_depth,
+                            crate::Error::Throwable(throwable),
+                            false,
+                        ))
+                        .await?;
+                        continue;
+                    }
+                }
+            }
+            let batch = self.run_sync_interpreter(&vm, base_depth);
+            if self.service_safepoints(base_depth).await? {
+                continue;
             }
             let boundary = match batch {
                 Ok(InterpreterExit::Completed(value)) => return Ok(value),
@@ -840,7 +979,11 @@ impl Thread {
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => {
-                    let (has_return_type, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    let (has_return_type, monitor_result) = if debug_active {
+                        self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
+                    } else {
+                        self.pop_frame_releasing_monitor()?
+                    };
                     if let Err(error) = monitor_result {
                         Box::pin(self.propagate_error(base_depth, error, false)).await?;
                         continue;
@@ -871,8 +1014,17 @@ impl Thread {
         mut error: crate::Error,
         skip_current: bool,
     ) -> Result<()> {
+        let vm = self.vm().ok();
+        let debug_active = !self.debug_exempt && vm.as_ref().is_some_and(|v| v.is_debug_active());
+        if debug_active && let Some(vm_ref) = &vm {
+            self.service_debug_suspend_simple(vm_ref).await?;
+        }
         if skip_current {
-            let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+            let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
+                self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+            } else {
+                self.pop_frame_releasing_monitor()?
+            };
             if let Err(monitor_error) = monitor_result {
                 error = monitor_error;
             }
@@ -888,9 +1040,18 @@ impl Thread {
             }
             drop(active);
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if debug_active && let Some(vm_ref) = &vm {
+                        self.service_debug_suspend_simple(vm_ref).await?;
+                    }
+                    return Ok(());
+                }
                 Err(next_error) => {
-                    let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+                    let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
+                        self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+                    } else {
+                        self.pop_frame_releasing_monitor()?
+                    };
                     error = match monitor_result {
                         Ok(()) => next_error,
                         Err(monitor_error) => monitor_error,

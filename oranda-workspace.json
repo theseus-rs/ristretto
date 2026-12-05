@@ -27,8 +27,16 @@
         "path": "./ristretto_javap"
       },
       {
+        "slug": "ristretto_jdb",
+        "path": "./ristretto_jdb"
+      },
+      {
         "slug": "ristretto_jdeps",
         "path": "./ristretto_jdeps"
+      },
+      {
+        "slug": "ristretto_jfr",
+        "path": "./ristretto_jfr"
       },
       {
         "slug": "ristretto_jimage",

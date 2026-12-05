@@ -587,6 +587,7 @@ async fn test_execution_boundary_releases_frame_monitor() -> Result<()> {
             false,
             MonitorGuard::held(1, monitor.clone(), thread.id(), Value::Object(None)),
             None,
+            None,
         )?;
     }
 

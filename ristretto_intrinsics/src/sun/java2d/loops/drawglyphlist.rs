@@ -1,10 +1,9 @@
+use crate::sun::java2d::software::{GlyphDrawMode, draw_glyph_list};
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{GreaterThan, LessThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -12,13 +11,15 @@ use std::sync::Arc;
     LessThanOrEqual(JAVA_11)
 )]
 pub fn draw_glyph_list_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _src_data = parameters.pop_reference()?;
-    let _dest = parameters.pop_reference()?;
-    let _sg2d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.DrawGlyphList.DrawGlyphList(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;Lsun/font/GlyphList;)V".to_string()).into())
+    let gl = parameters.pop()?;
+    let dest = parameters.pop()?;
+    let sg2d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+    draw_glyph_list(&thread, &sg2d, &dest, &gl, None, None, GlyphDrawMode::Mono)?;
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -26,15 +27,25 @@ pub fn draw_glyph_list_0<T: Thread + 'static>(
     GreaterThan(JAVA_11)
 )]
 pub fn draw_glyph_list_1<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _to_glyph = parameters.pop_int()?;
-    let _from_glyph = parameters.pop_int()?;
-    let _src_data = parameters.pop_reference()?;
-    let _dest = parameters.pop_reference()?;
-    let _sg2d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.DrawGlyphList.DrawGlyphList(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;Lsun/font/GlyphList;II)V".to_string()).into())
+    let to_glyph = parameters.pop_int()?;
+    let from_glyph = parameters.pop_int()?;
+    let gl = parameters.pop()?;
+    let dest = parameters.pop()?;
+    let sg2d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+    draw_glyph_list(
+        &thread,
+        &sg2d,
+        &dest,
+        &gl,
+        Some(from_glyph),
+        Some(to_glyph),
+        GlyphDrawMode::Mono,
+    )?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -42,8 +53,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_draw_glyph_list_0() {
-        let (_vm, thread) = crate::test::java11_thread().await.expect("thread");
+    async fn test_draw_glyph_list_0() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
         let result = draw_glyph_list_0(
             thread,
             Parameters::new(vec![
@@ -51,16 +62,14 @@ mod tests {
                 Value::Object(None),
                 Value::Object(None),
             ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.DrawGlyphList.DrawGlyphList(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;Lsun/font/GlyphList;)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_draw_glyph_list_1() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_draw_glyph_list_1() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = draw_glyph_list_1(
             thread,
             Parameters::new(vec![
@@ -70,10 +79,8 @@ mod tests {
                 Value::Int(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.DrawGlyphList.DrawGlyphList(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;Lsun/font/GlyphList;II)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

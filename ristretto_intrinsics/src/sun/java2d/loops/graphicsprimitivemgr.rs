@@ -1,10 +1,15 @@
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::Value;
+use ristretto_classloader::{ObjectArray, Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
+
+const PRIM_CTOR_DESC: &str =
+    "JLsun/java2d/loops/SurfaceType;Lsun/java2d/loops/CompositeType;Lsun/java2d/loops/SurfaceType;";
+
+/// Non-zero native primitive handle required by `MaskFill.canDoParallelograms()` and
+/// `DrawImage.renderImageXform()`.
+const NATIVE_PRIM_HANDLE: i64 = 1;
 
 #[intrinsic_method(
     "sun/java2d/loops/GraphicsPrimitiveMgr.initIDs(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)V",
@@ -25,18 +30,185 @@ pub fn init_ids<T: Thread + 'static>(
     let _ct = parameters.pop_reference()?;
     let _st = parameters.pop_reference()?;
     let _gp = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.GraphicsPrimitiveMgr.initIDs(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)V".to_string()).into())
+    Ok(None)
 }
 
+async fn new_prim<T: Thread + 'static>(
+    thread: &Arc<T>,
+    class_name: &str,
+    src: &Value,
+    comp: &Value,
+    dst: &Value,
+) -> Result<Value> {
+    thread
+        .object(
+            class_name,
+            PRIM_CTOR_DESC,
+            &[
+                Value::Long(NATIVE_PRIM_HANDLE),
+                src.clone(),
+                comp.clone(),
+                dst.clone(),
+            ],
+        )
+        .await
+}
+
+#[expect(clippy::too_many_lines)]
 #[intrinsic_method("sun/java2d/loops/GraphicsPrimitiveMgr.registerNativeLoops()V", Any)]
-pub fn register_native_loops<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn register_native_loops<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.loops.GraphicsPrimitiveMgr.registerNativeLoops()V".to_string(),
-    )
-    .into())
+    let st_class = thread.class("sun/java2d/loops/SurfaceType").await?;
+    let ct_class = thread.class("sun/java2d/loops/CompositeType").await?;
+
+    let st_any_color = st_class.static_value("AnyColor")?;
+    let st_int_argb = st_class.static_value("IntArgb")?;
+    let st_int_argb_pre = st_class.static_value("IntArgbPre")?;
+    let raster_branches = [
+        st_class.static_value("AnyInt")?,
+        st_class.static_value("AnyShort")?,
+        st_class.static_value("AnyByte")?,
+        st_class.static_value("AnyByteBinary")?,
+        st_class.static_value("Any3Byte")?,
+        st_class.static_value("Any4Byte")?,
+        st_class.static_value("Index12Gray")?,
+    ];
+    let dst_blit_branches = [
+        st_int_argb,
+        raster_branches[0].clone(),
+        raster_branches[1].clone(),
+        raster_branches[2].clone(),
+        raster_branches[3].clone(),
+        raster_branches[4].clone(),
+        raster_branches[5].clone(),
+        raster_branches[6].clone(),
+    ];
+
+    let ct_any_alpha = ct_class.static_value("AnyAlpha")?;
+    let ct_xor = ct_class.static_value("Xor")?;
+    let ct_src_no_ea = ct_class.static_value("SrcNoEa")?;
+    let alpha_and_xor = [ct_any_alpha.clone(), ct_xor];
+
+    let mut primitives: Vec<Value> = Vec::with_capacity(540);
+
+    // Blit: raster -> (IntArgb + raster) x (AnyAlpha, Xor).
+    // Including IntArgb in dst ensures raster->IntArgb beats CustomComponent's (Any, SrcNoEa, IntArgb).
+    for src in &raster_branches {
+        for comp in &alpha_and_xor {
+            for dst in &dst_blit_branches {
+                primitives.push(new_prim(&thread, "sun/java2d/loops/Blit", src, comp, dst).await?);
+            }
+        }
+    }
+
+    // BlitBg, MaskBlit, TransformBlit: raster -> raster x AnyAlpha.
+    for class_name in [
+        "sun/java2d/loops/BlitBg",
+        "sun/java2d/loops/MaskBlit",
+        "sun/java2d/loops/TransformBlit",
+    ] {
+        for src in &raster_branches {
+            for dst in &raster_branches {
+                primitives.push(new_prim(&thread, class_name, src, &ct_any_alpha, dst).await?);
+            }
+        }
+    }
+
+    // ScaledBlit: raster -> raster x (AnyAlpha, Xor).
+    for src in &raster_branches {
+        for comp in &alpha_and_xor {
+            for dst in &raster_branches {
+                primitives
+                    .push(new_prim(&thread, "sun/java2d/loops/ScaledBlit", src, comp, dst).await?);
+            }
+        }
+    }
+
+    // TransformHelper: raster -> (SrcNoEa, IntArgbPre).
+    for src in &raster_branches {
+        primitives.push(
+            new_prim(
+                &thread,
+                "sun/java2d/loops/TransformHelper",
+                src,
+                &ct_src_no_ea,
+                &st_int_argb_pre,
+            )
+            .await?,
+        );
+    }
+
+    // MaskFill: AnyColor x AnyAlpha -> raster (do not register Xor).
+    for dst in &raster_branches {
+        primitives.push(
+            new_prim(
+                &thread,
+                "sun/java2d/loops/MaskFill",
+                &st_any_color,
+                &ct_any_alpha,
+                dst,
+            )
+            .await?,
+        );
+    }
+
+    // Solid vector/shape/glyph loops: AnyColor x (AnyAlpha, Xor) -> raster.
+    for class_name in [
+        "sun/java2d/loops/FillRect",
+        "sun/java2d/loops/FillPath",
+        "sun/java2d/loops/FillSpans",
+        "sun/java2d/loops/FillParallelogram",
+        "sun/java2d/loops/DrawLine",
+        "sun/java2d/loops/DrawRect",
+        "sun/java2d/loops/DrawPolygons",
+        "sun/java2d/loops/DrawPath",
+        "sun/java2d/loops/DrawParallelogram",
+        "sun/java2d/loops/DrawGlyphList",
+        "sun/java2d/loops/DrawGlyphListAA",
+    ] {
+        for comp in &alpha_and_xor {
+            for dst in &raster_branches {
+                primitives.push(new_prim(&thread, class_name, &st_any_color, comp, dst).await?);
+            }
+        }
+    }
+
+    // DrawGlyphListLCD: AnyColor x SrcNoEa -> raster.
+    for dst in &raster_branches {
+        primitives.push(
+            new_prim(
+                &thread,
+                "sun/java2d/loops/DrawGlyphListLCD",
+                &st_any_color,
+                &ct_src_no_ea,
+                dst,
+            )
+            .await?,
+        );
+    }
+
+    let vm = thread.vm()?;
+    let array_class = thread
+        .class("[Lsun/java2d/loops/GraphicsPrimitive;")
+        .await?;
+    let prim_array = Value::new_object(
+        vm.garbage_collector(),
+        Reference::Array(ObjectArray {
+            class: array_class,
+            elements: primitives,
+        }),
+    );
+
+    let mgr_class = thread
+        .class("sun/java2d/loops/GraphicsPrimitiveMgr")
+        .await?;
+    let register =
+        mgr_class.try_get_method("register", "([Lsun/java2d/loops/GraphicsPrimitive;)V")?;
+    thread.execute(&mgr_class, &register, &[prim_array]).await?;
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -44,37 +216,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(
-            thread,
-            Parameters::new(vec![
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-            ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.GraphicsPrimitiveMgr.initIDs(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_init_ids() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = init_ids(thread, Parameters::new(vec![Value::Object(None); 11]))?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_register_native_loops() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = register_native_loops(thread, Parameters::default());
-        assert_eq!(
-            "sun.java2d.loops.GraphicsPrimitiveMgr.registerNativeLoops()V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_register_native_loops() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        // Trigger GraphicsPrimitiveMgr.<clinit> via GraphicsPrimitiveMgr.locate on primordial thread.
+        let st_class = vm.class("sun/java2d/loops/SurfaceType").await?;
+        let ct_class = vm.class("sun/java2d/loops/CompositeType").await?;
+        let fill_rect_class = vm.class("sun/java2d/loops/FillRect").await?;
+        let prim_id = fill_rect_class.static_value("primTypeID")?;
+        let any_color = st_class.static_value("AnyColor")?;
+        let src_over = ct_class.static_value("SrcOverNoEa")?;
+        let int_argb = st_class.static_value("IntArgb")?;
+        let prim = vm
+            .invoke(
+                "sun.java2d.loops.GraphicsPrimitiveMgr",
+                "locate(ILsun/java2d/loops/SurfaceType;Lsun/java2d/loops/CompositeType;Lsun/java2d/loops/SurfaceType;)Lsun/java2d/loops/GraphicsPrimitive;",
+                &[prim_id, any_color, src_over, int_argb],
+            )
+            .await?;
+        assert!(matches!(prim, Some(v) if !v.is_null()));
+        Ok(())
     }
 }

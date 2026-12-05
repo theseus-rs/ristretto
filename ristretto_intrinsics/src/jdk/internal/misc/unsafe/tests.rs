@@ -834,11 +834,22 @@ async fn test_unpark() -> Result<()> {
 
 #[tokio::test]
 async fn test_writeback_0() -> Result<()> {
-    let (_vm, thread) = crate::test::thread().await?;
+    let (vm, thread) = crate::test::thread().await?;
     let mut parameters = Parameters::default();
-    parameters.push_long(0); // address
-    let result = writeback_0(thread, parameters)?;
+    parameters.push_long(0); // null/unmanaged address is a safe no-op
+    let result = writeback_0(thread.clone(), parameters)?;
     assert_eq!(result, None);
+
+    let address = vm
+        .native_memory()
+        .allocate(64)
+        .expect("native memory allocation");
+    vm.native_memory().write_bytes(address, b"cacheline");
+    let mut managed_params = Parameters::default();
+    managed_params.push_long(address);
+    assert_eq!(writeback_0(thread, managed_params)?, None);
+    assert_eq!(vm.native_memory().read_bytes(address, 9), b"cacheline");
+    vm.native_memory().free(address);
     Ok(())
 }
 

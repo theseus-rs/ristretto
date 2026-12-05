@@ -1,9 +1,8 @@
+use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -11,16 +10,69 @@ use std::sync::Arc;
     Any
 )]
 pub fn draw_rect<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    let _y1 = parameters.pop_int()?;
-    let _x1 = parameters.pop_int()?;
-    let _dest = parameters.pop_reference()?;
-    let _sg2d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.java2d.loops.DrawRect.DrawRect(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;IIII)V".to_string()).into())
+    let h = parameters.pop_int()?;
+    let w = parameters.pop_int()?;
+    let y1 = parameters.pop_int()?;
+    let x1 = parameters.pop_int()?;
+    let dest = parameters.pop()?;
+    let sg2d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if w < 0 || h < 0 || sg2d.is_null() || dest.is_null() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let Some(dst_desc) = SurfaceDesc::from_surface_data(vm.as_ref(), &dest)? else {
+        return Ok(None);
+    };
+    let ctx = Sg2dDrawContext::from_sg2d(&sg2d, None)?;
+    if ctx.clip.is_empty() {
+        return Ok(None);
+    }
+
+    // Java2D drawRect(x, y, w, h) outlines [x..=x+w, y..=y+h] without double-plotting corners.
+    dst_desc.with_writer(|writer| {
+        let top_w = w.saturating_add(1);
+        writer.fill_rect_clipped(&ctx.clip, x1, y1, top_w, 1, ctx.color_argb, ctx.composite);
+        if h > 0 {
+            writer.fill_rect_clipped(
+                &ctx.clip,
+                x1,
+                y1.saturating_add(h),
+                top_w,
+                1,
+                ctx.color_argb,
+                ctx.composite,
+            );
+        }
+        if h > 1 {
+            let side_h = h - 1;
+            writer.fill_rect_clipped(
+                &ctx.clip,
+                x1,
+                y1.saturating_add(1),
+                1,
+                side_h,
+                ctx.color_argb,
+                ctx.composite,
+            );
+            if w > 0 {
+                writer.fill_rect_clipped(
+                    &ctx.clip,
+                    x1.saturating_add(w),
+                    y1.saturating_add(1),
+                    1,
+                    side_h,
+                    ctx.color_argb,
+                    ctx.composite,
+                );
+            }
+        }
+    })?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -28,8 +80,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_draw_rect() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_draw_rect_null() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = draw_rect(
             thread,
             Parameters::new(vec![
@@ -40,10 +92,8 @@ mod tests {
                 Value::Int(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.java2d.loops.DrawRect.DrawRect(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;IIII)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

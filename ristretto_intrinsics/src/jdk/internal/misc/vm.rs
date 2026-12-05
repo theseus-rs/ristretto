@@ -132,9 +132,13 @@ pub fn initialize<T: Thread + 'static>(
     Equal(JAVA_11)
 )]
 pub fn initialize_from_archive<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let class = parameters.pop_reference().ok().flatten();
+    let vm = thread.vm()?;
+    let state = crate::jdk::internal::misc::cds::CdsState::for_vm(&*vm)?;
+    state.initialize_class_from_archive(class.as_ref());
     Ok(None)
 }
 

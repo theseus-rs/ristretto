@@ -1,54 +1,23 @@
-use ahash::AHashMap;
-use parking_lot::RwLock;
-use portable_atomic::{AtomicI64, Ordering};
+use crate::sun::font::engine::FontEngine;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
-use ristretto_classloader::Value;
+use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Thread;
-use ristretto_types::VM;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::JavaObject;
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
-/// `java.awt.Font.BOLD` bit mask.
-const FONT_STYLE_BOLD: i32 = 1;
-
-/// Per-VM headless native font handle registry for `sun.font.CFont`.
-#[derive(Debug)]
-struct CFontRegistry {
-    next_id: AtomicI64,
-    styles: RwLock<AHashMap<i64, i32>>,
-}
-
-impl Default for CFontRegistry {
-    fn default() -> Self {
-        Self {
-            next_id: AtomicI64::new(1),
-            styles: RwLock::new(AHashMap::new()),
-        }
-    }
-}
-
-impl CFontRegistry {
-    fn create(&self, style: i32) -> i64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.styles.write().insert(id, style);
-        id
-    }
-
-    fn dispose(&self, handle: i64) {
-        self.styles.write().remove(&handle);
-    }
-
-    fn style(&self, handle: i64) -> Option<i32> {
-        self.styles.read().get(&handle).copied()
-    }
-}
-
-fn registry<T: Thread + 'static>(thread: &Arc<T>) -> Result<Arc<CFontRegistry>> {
-    let vm = thread.vm()?;
-    vm.resource_manager().get_or_init(CFontRegistry::default)
-}
+/// Preferred fallback font families for `CFont.getCascadeList`.
+const CASCADE_CANDIDATES: &[&str] = &[
+    "Lucida Grande",
+    "Helvetica",
+    "Arial Unicode MS",
+    "Apple Symbols",
+    "Geeza Pro",
+    "Hiragino Sans",
+    "PingFang SC",
+    "Apple Color Emoji",
+];
 
 #[intrinsic_method("sun/font/CFont.createNativeFont(Ljava/lang/String;I)J", Any)]
 pub fn create_native_font<T: Thread + 'static>(
@@ -56,8 +25,17 @@ pub fn create_native_font<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let style = parameters.pop_int()?;
-    let _native_font_name = parameters.pop_reference()?;
-    let handle = registry(&thread)?.create(style);
+    let native_font_name = parameters.pop()?;
+    if native_font_name.is_null() {
+        return Ok(Some(Value::Long(0)));
+    }
+    let name = native_font_name.as_string()?;
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let Some(face) = engine.load_named_font(&name, style, Some(vm.java_home())) else {
+        return Ok(Some(Value::Long(0)));
+    };
+    let handle = engine.insert_face(face);
     Ok(Some(Value::Long(handle)))
 }
 
@@ -67,9 +45,9 @@ pub fn dispose_native_font<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let native_font_ptr = parameters.pop_long()?;
-    if native_font_ptr != 0 {
-        registry(&thread)?.dispose(native_font_ptr);
-    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    engine.remove_face(native_font_ptr);
     Ok(None)
 }
 
@@ -84,12 +62,59 @@ pub fn get_cg_font_ptr_native<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/font/CFont.getCascadeList(JLjava/util/ArrayList;)V", Any)]
-pub fn get_cascade_list<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_cascade_list<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _list_of_string = parameters.pop_reference()?;
-    let _native_font_ptr = parameters.pop_long()?;
+    let list_of_string = parameters.pop()?;
+    let native_font_ptr = parameters.pop_long()?;
+    if list_of_string.is_null() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let self_family = engine
+        .get_face(native_font_ptr)
+        .map_or_default(|f| f.family_name.to_ascii_lowercase());
+    let catalog = engine.os_catalog(Some(vm.java_home()));
+
+    let mut fallbacks = Vec::new();
+    for &candidate in CASCADE_CANDIDATES {
+        let lower = candidate.to_ascii_lowercase();
+        if lower == self_family {
+            continue;
+        }
+        if let Some(found) = catalog.faces.iter().find(|face| {
+            face.family_name.eq_ignore_ascii_case(candidate)
+                || face.full_name.eq_ignore_ascii_case(candidate)
+        }) {
+            let name = if found.ps_name.is_empty() {
+                found.full_name.clone()
+            } else {
+                found.ps_name.clone()
+            };
+            if !fallbacks.contains(&name) {
+                fallbacks.push(name);
+            }
+        }
+    }
+
+    if fallbacks.is_empty() {
+        return Ok(None);
+    }
+
+    let array_list_class = list_of_string.as_object_ref()?.class().clone();
+    let add_method = array_list_class.try_get_method("add", "(Ljava/lang/Object;)Z")?;
+    for name in fallbacks {
+        let name_obj = name.as_str().to_object(&thread).await?;
+        thread
+            .execute(
+                &array_list_class,
+                &add_method,
+                &[list_of_string.clone(), name_obj],
+            )
+            .await?;
+    }
     Ok(None)
 }
 
@@ -101,20 +126,31 @@ pub fn get_layout_table_cache_native<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _native_font_ptr = parameters.pop_long()?;
+    let native_font_ptr = parameters.pop_long()?;
     let _this = parameters.pop().ok();
-    Ok(Some(Value::Long(0)))
+    Ok(Some(Value::Long(native_font_ptr)))
 }
 
 #[intrinsic_method("sun/font/CFont.getTableBytesNative(JI)[B", Any)]
 pub fn get_table_bytes_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _tag = parameters.pop_int()?;
-    let _native_font_ptr = parameters.pop_long()?;
+    let tag = parameters.pop_int()?;
+    let native_font_ptr = parameters.pop_long()?;
     let _this = parameters.pop().ok();
-    Ok(Some(Value::Object(None)))
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let Some(face) = engine.get_face(native_font_ptr) else {
+        return Ok(Some(Value::Object(None)));
+    };
+    let Some(bytes) = face.table_bytes(tag) else {
+        return Ok(Some(Value::Object(None)));
+    };
+    let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
+    let arr = Value::new_object(vm.garbage_collector(), Reference::from(signed));
+    Ok(Some(arr))
 }
 
 #[intrinsic_method("sun/font/CFont.getWeightNative(J)F", Any)]
@@ -124,23 +160,43 @@ pub fn get_weight_native<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let native_font_ptr = parameters.pop_long()?;
     let _this = parameters.pop().ok();
-    let is_bold = registry(&thread)?
-        .style(native_font_ptr)
-        .is_some_and(|style| (style & FONT_STYLE_BOLD) != 0);
-    // CFont.getWeight() maps 0.0f -> 400 (normal) and (w + 1.0f) * 500.0f -> 700 (bold) for 0.4f.
-    let weight = if is_bold { 0.4f32 } else { 0.0f32 };
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let weight = engine.get_face(native_font_ptr).map_or(0.0f32, |face| {
+        if face.weight_class == 400 {
+            0.0
+        } else {
+            (f32::from(face.weight_class) / 500.0) - 1.0
+        }
+    });
     Ok(Some(Value::Float(weight)))
 }
 
 #[intrinsic_method("sun/font/CFont.getWidthNative(J)F", Any)]
 pub fn get_width_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _native_font_ptr = parameters.pop_long()?;
+    let native_font_ptr = parameters.pop_long()?;
     let _this = parameters.pop().ok();
-    // CFont.getWidth() maps 0.0f to Font2D.FWIDTH_NORMAL (5).
-    Ok(Some(Value::Float(0.0)))
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let width = engine
+        .get_face(native_font_ptr)
+        .map_or(0.0f32, |face| match face.width_class {
+            1 => -0.5,
+            2 => -0.375,
+            3 => -0.25,
+            4 => -0.125,
+            6 => 0.125,
+            7 => 0.25,
+            8 => 0.5,
+            9 => 0.75,
+            _ => 0.0,
+        });
+    Ok(Some(Value::Float(width)))
 }
 
 #[cfg(test)]
@@ -150,49 +206,44 @@ mod tests {
     #[tokio::test]
     async fn test_create_and_dispose_native_font() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let created = create_native_font(
-            thread.clone(),
-            Parameters::new(vec![Value::Object(None), Value::Int(FONT_STYLE_BOLD)]),
-        )?;
-        let handle = created.expect("native font handle").as_i64()?;
-        assert!(handle > 0);
+        let name = "Helvetica".to_object(&thread).await?;
+        let result =
+            create_native_font(thread.clone(), Parameters::new(vec![name, Value::Int(0)]))?;
+        let Some(Value::Long(ptr)) = result else {
+            panic!("expected long handle");
+        };
+        assert_ne!(ptr, 0);
 
-        let weight = get_weight_native(
-            thread.clone(),
-            Parameters::new(vec![Value::Object(None), Value::Long(handle)]),
-        )?;
-        assert_eq!(weight, Some(Value::Float(0.4)));
+        let cg_ptr =
+            get_cg_font_ptr_native(thread.clone(), Parameters::new(vec![Value::Long(ptr)]))?;
+        assert_eq!(cg_ptr, Some(Value::Long(ptr)));
 
-        let disposed =
-            dispose_native_font(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        let cmap_tag = i32::from_be_bytes(*b"cmap");
+        let cmap = get_table_bytes_native(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(ptr), Value::Int(cmap_tag)]),
+        )?;
+        assert!(matches!(cmap, Some(v) if !v.is_null()));
+
+        let weight = get_weight_native(thread.clone(), Parameters::new(vec![Value::Long(ptr)]))?;
+        assert!(matches!(weight, Some(Value::Float(_))));
+
+        let width = get_width_native(thread.clone(), Parameters::new(vec![Value::Long(ptr)]))?;
+        assert!(matches!(width, Some(Value::Float(_))));
+
+        let disposed = dispose_native_font(thread, Parameters::new(vec![Value::Long(ptr)]))?;
         assert_eq!(disposed, None);
-
-        let weight_after_dispose = get_weight_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(handle)]),
-        )?;
-        assert_eq!(weight_after_dispose, Some(Value::Float(0.0)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_cg_font_ptr_native() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = get_cg_font_ptr_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(42)]),
-        )?;
-        assert_eq!(result, Some(Value::Long(42)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_cascade_list() -> Result<()> {
+    async fn test_get_cascade_list_null() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = get_cascade_list(
             thread,
-            Parameters::new(vec![Value::Long(1), Value::Object(None)]),
-        )?;
+            Parameters::new(vec![Value::Long(0), Value::Object(None)]),
+        )
+        .await?;
         assert_eq!(result, None);
         Ok(())
     }
@@ -200,129 +251,20 @@ mod tests {
     #[tokio::test]
     async fn test_get_layout_table_cache_native() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = get_layout_table_cache_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(1)]),
-        )?;
-        assert_eq!(result, Some(Value::Long(0)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_table_bytes_native() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = get_table_bytes_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(1), Value::Int(0)]),
-        )?;
-        assert_eq!(result, Some(Value::Object(None)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_weight_native() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = get_weight_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(0)]),
-        )?;
-        assert_eq!(result, Some(Value::Float(0.0)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_width_native() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = get_width_native(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(0)]),
-        )?;
-        assert_eq!(result, Some(Value::Float(0.0)));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_font_styles_and_independent_handles() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let styles = [0, FONT_STYLE_BOLD, 2, FONT_STYLE_BOLD | 2];
-        let mut handles = Vec::new();
-        for style in styles {
-            let handle = create_native_font(
-                thread.clone(),
-                Parameters::new(vec![Value::Object(None), Value::Int(style)]),
-            )?
-            .expect("native font handle")
-            .as_i64()?;
-            assert!(handle > 0);
-            handles.push(handle);
-        }
-
-        // All handles are unique
-        let mut unique = handles.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), handles.len());
-
-        // Plain and italic map to 0.0; bold and bold-italic map to 0.4
-        let expected_weights = [0.0f32, 0.4f32, 0.0f32, 0.4f32];
-        for (&handle, &expected) in handles.iter().zip(&expected_weights) {
-            let weight = get_weight_native(
-                thread.clone(),
-                Parameters::new(vec![Value::Object(None), Value::Long(handle)]),
-            )?;
-            assert_eq!(weight, Some(Value::Float(expected)));
-        }
-
-        // Disposing one handle does not affect others, and double-dispose is safe
-        let [_, bold_handle, _, bold_italic_handle] = handles.as_slice() else {
-            return Err(ristretto_types::Error::InternalError(
-                "expected 4 font handles".to_string(),
-            ));
-        };
-        let bold_handle = *bold_handle;
-        let bold_italic_handle = *bold_italic_handle;
-        assert_eq!(
-            dispose_native_font(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(bold_handle)])
-            )?,
-            None
-        );
-        assert_eq!(
-            dispose_native_font(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(bold_handle)])
-            )?,
-            None
-        );
-        assert_eq!(
-            get_weight_native(
-                thread.clone(),
-                Parameters::new(vec![Value::Object(None), Value::Long(bold_handle)]),
-            )?,
-            Some(Value::Float(0.0))
-        );
-        assert_eq!(
-            get_weight_native(
-                thread,
-                Parameters::new(vec![Value::Object(None), Value::Long(bold_italic_handle)]),
-            )?,
-            Some(Value::Float(0.4))
-        );
+        let result = get_layout_table_cache_native(thread, Parameters::new(vec![Value::Long(7)]))?;
+        assert_eq!(result, Some(Value::Long(7)));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_awt_bold_font_initialization() -> Result<()> {
-        use ristretto_types::JavaObject;
-
         let (vm, thread) = crate::test::thread().await?;
         let font_name = "SansSerif".to_object(&thread).await?;
         let font = vm
             .object(
                 "java.awt.Font",
                 "Ljava/lang/String;II",
-                &[font_name, Value::Int(FONT_STYLE_BOLD), Value::Int(18)],
+                &[font_name, Value::Int(1), Value::Int(18)],
             )
             .await?;
         let family = vm

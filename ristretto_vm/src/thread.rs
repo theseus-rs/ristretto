@@ -1,6 +1,7 @@
 mod class_loading;
 #[path = "continuation.rs"]
 mod continuation;
+mod debug;
 mod execution;
 #[path = "explicit_monitors.rs"]
 mod explicit_monitors;
@@ -135,6 +136,7 @@ struct StackEntry {
     is_jit: bool,
     monitor: MonitorGuard,
     _scoped_access: Option<Arc<ScopedAccess>>,
+    pop_frame_args: Option<Vec<Value>>,
 }
 
 /// A small, bounded cache retains both identities, including synthetic methods and loaders.
@@ -186,10 +188,11 @@ impl JavaStack {
         call: &MethodCall,
         in_continuation: bool,
     ) -> bool {
-        if (!in_continuation
-            && vm
-                .compiler()
-                .is_some_and(|compiler| !compiler.is_interpreted()))
+        if vm.is_debug_active()
+            || (!in_continuation
+                && vm
+                    .compiler()
+                    .is_some_and(|compiler| !compiler.is_interpreted()))
             || call.method.is_native()
             || call.method.is_scoped_memory_access()
             || call
@@ -266,6 +269,7 @@ impl JavaStack {
             is_jit: false,
             monitor: MonitorGuard::default(),
             _scoped_access: None,
+            pop_frame_args: None,
         });
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
@@ -286,6 +290,7 @@ impl JavaStack {
         has_return_type: bool,
         monitor: MonitorGuard,
         scoped_access: Option<Arc<ScopedAccess>>,
+        pop_frame_args: Option<Vec<Value>>,
     ) -> Result<()> {
         let slots = frame.stack_slots()?;
         let used_slots = self.checked_used_slots(slots, frame.class(), frame.method())?;
@@ -298,6 +303,7 @@ impl JavaStack {
             is_jit: false,
             monitor,
             _scoped_access: scoped_access,
+            pop_frame_args,
         });
         Ok(())
     }
@@ -351,6 +357,7 @@ impl JavaStack {
             is_jit: true,
             monitor,
             _scoped_access: None,
+            pop_frame_args: None,
         });
         Ok(())
     }
@@ -377,6 +384,7 @@ impl JavaStack {
             is_jit: true,
             monitor: MonitorGuard(None),
             _scoped_access: None,
+            pop_frame_args: None,
         });
     }
 
@@ -531,6 +539,19 @@ impl ParkState {
     }
 }
 
+/// Cooperative per-thread suspension and asynchronous stop state (`Thread.suspend0`,
+/// `Thread.resume0`, `Thread.stop0`).
+#[derive(Debug, Default)]
+struct ThreadControlState {
+    /// Fast-path indicator checked at interpreter safepoints; true whenever `suspended` or
+    /// `has_pending_stop` is set.
+    pending: AtomicBool,
+    suspended: AtomicBool,
+    has_pending_stop: AtomicBool,
+    pending_stop: Mutex<Option<Value>>,
+    notify: Notify,
+}
+
 /// A thread is a single sequential flow of control within a program. It has its own call stack
 /// and program counter.
 ///
@@ -560,6 +581,8 @@ pub struct Thread {
     transforming_classes: Mutex<HashSet<(Option<ristretto_gc::ObjectId>, String)>>,
     verifying_classes: Mutex<HashSet<usize>>,
     park_state: ParkState,
+    thread_control: ThreadControlState,
+    debug_exempt: bool,
     pub(crate) metrics: ristretto_types::ThreadMetrics,
 }
 
@@ -644,6 +667,22 @@ impl Thread {
     /// Create a new thread.
     #[must_use]
     pub fn new(vm: &Weak<VM>, id: u64) -> Arc<Self> {
+        Self::new_inner(vm, id, false)
+    }
+
+    /// Creates an internal debugger helper thread exempt from JVMTI/JDWP events and suspension.
+    #[must_use]
+    pub(crate) fn new_debug_exempt(vm: &Weak<VM>, id: u64) -> Arc<Self> {
+        Self::new_inner(vm, id, true)
+    }
+
+    /// Returns `true` if this thread is an internal debugger helper exempt from debug hooks.
+    #[inline]
+    pub(crate) const fn is_debug_exempt(&self) -> bool {
+        self.debug_exempt
+    }
+
+    fn new_inner(vm: &Weak<VM>, id: u64, debug_exempt: bool) -> Arc<Self> {
         let vm_ref = vm.clone();
         let max_stack_size = vm.upgrade().map_or(DEFAULT_MAX_JAVA_STACK_SIZE, |vm| {
             vm.configuration().max_java_stack_size()
@@ -675,6 +714,8 @@ impl Thread {
             transforming_classes: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
+            thread_control: ThreadControlState::default(),
+            debug_exempt,
             metrics: ristretto_types::ThreadMetrics::new(),
         });
         if let Some(context) = &thread.gc_context {
@@ -889,6 +930,97 @@ impl Thread {
         StackOverflowReserve { thread: self }
     }
 
+    /// Request asynchronous delivery of `throwable` on this thread (`Thread.stop0`).
+    pub fn request_stop(&self, throwable: Value) {
+        if let Ok(mut slot) = self.thread_control.pending_stop.lock() {
+            *slot = Some(throwable);
+        }
+        self.thread_control
+            .has_pending_stop
+            .store(true, Ordering::Release);
+        self.thread_control
+            .suspended
+            .store(false, Ordering::Release);
+        self.thread_control.pending.store(true, Ordering::Release);
+        self.thread_control.notify.notify_waiters();
+        self.unpark();
+    }
+
+    /// Return `true` if a stop throwable is pending delivery on this thread.
+    #[inline]
+    pub fn has_pending_stop(&self) -> bool {
+        self.thread_control.has_pending_stop.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn has_thread_control_event(&self) -> bool {
+        self.thread_control.pending.load(Ordering::Relaxed)
+    }
+
+    fn take_pending_stop(&self) -> Option<Value> {
+        if !self.has_pending_stop() {
+            return None;
+        }
+        let taken = self
+            .thread_control
+            .pending_stop
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        self.thread_control
+            .has_pending_stop
+            .store(false, Ordering::Release);
+        let still_pending = self.thread_control.suspended.load(Ordering::Acquire);
+        self.thread_control
+            .pending
+            .store(still_pending, Ordering::Release);
+        taken
+    }
+
+    /// Suspend execution of this thread until resumed (`Thread.suspend0`).
+    pub fn suspend_thread(&self) {
+        self.thread_control.suspended.store(true, Ordering::Release);
+        self.thread_control.pending.store(true, Ordering::Release);
+    }
+
+    /// Resume execution of a suspended thread (`Thread.resume0`).
+    pub fn resume_thread(&self) {
+        self.thread_control
+            .suspended
+            .store(false, Ordering::Release);
+        let still_pending = self.thread_control.has_pending_stop.load(Ordering::Acquire);
+        self.thread_control
+            .pending
+            .store(still_pending, Ordering::Release);
+        self.thread_control.notify.notify_waiters();
+    }
+
+    /// Wait while suspended and deliver any pending asynchronous stop throwable.
+    ///
+    /// # Errors
+    /// Returns `Error::Throwable` when a pending `Thread.stop0` throwable is delivered.
+    pub async fn poll_thread_control(&self) -> Result<()> {
+        loop {
+            if let Some(throwable) = self.take_pending_stop() {
+                return Err(crate::Error::Throwable(throwable));
+            }
+            if !self.thread_control.suspended.load(Ordering::Acquire) {
+                break;
+            }
+            let notified = self.thread_control.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_pending_stop() || !self.thread_control.suspended.load(Ordering::Acquire) {
+                continue;
+            }
+            notified.await;
+        }
+        if let Some(throwable) = self.take_pending_stop() {
+            return Err(crate::Error::Throwable(throwable));
+        }
+        Ok(())
+    }
+
     /// Set the thread as interrupted.
     pub fn interrupt(&self) {
         self.park_state.interrupted.store(true, Ordering::SeqCst);
@@ -920,6 +1052,9 @@ impl Thread {
         if self.is_interrupted(true) {
             return true;
         }
+        if self.has_pending_stop() {
+            return false;
+        }
 
         if duration.is_zero() {
             return false;
@@ -936,8 +1071,12 @@ impl Thread {
                 false
             }
             () = notified => {
-                // We were notified; check if it was an interrupt
-                self.is_interrupted(true)
+                // We were notified; check if it was an interrupt (not an async stop)
+                if self.has_pending_stop() {
+                    false
+                } else {
+                    self.is_interrupted(true)
+                }
             }
         }
     }
@@ -958,7 +1097,7 @@ impl Thread {
     ///
     /// If the parking operation fails, an error will be returned.
     pub async fn park(&self, is_absolute: bool, time: u64) -> Result<()> {
-        if self.is_interrupted(false) {
+        if self.is_interrupted(false) || self.has_pending_stop() {
             return Ok(());
         }
 
@@ -972,6 +1111,7 @@ impl Thread {
             // Infinite park: register before rechecking permit/interrupt to avoid lost wakeups.
             loop {
                 if self.is_interrupted(false)
+                    || self.has_pending_stop()
                     || self.park_state.permit.swap(false, Ordering::Acquire)
                 {
                     break;
@@ -980,6 +1120,7 @@ impl Thread {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if self.is_interrupted(false)
+                    || self.has_pending_stop()
                     || self.park_state.permit.swap(false, Ordering::Acquire)
                 {
                     break;
@@ -1004,7 +1145,9 @@ impl Thread {
             let notified = self.park_state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.is_interrupted(false) && !self.park_state.permit.swap(false, Ordering::Acquire)
+            if !self.is_interrupted(false)
+                && !self.has_pending_stop()
+                && !self.park_state.permit.swap(false, Ordering::Acquire)
             {
                 let _ = timeout_at(deadline, notified).await;
                 self.park_state.permit.swap(false, Ordering::Acquire);
@@ -1017,7 +1160,9 @@ impl Thread {
             let notified = self.park_state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.is_interrupted(false) && !self.park_state.permit.swap(false, Ordering::Acquire)
+            if !self.is_interrupted(false)
+                && !self.has_pending_stop()
+                && !self.park_state.permit.swap(false, Ordering::Acquire)
             {
                 let _ = timeout_at(deadline, notified).await;
                 self.park_state.permit.swap(false, Ordering::Acquire);
@@ -1195,6 +1340,26 @@ impl ristretto_types::Thread for Thread {
 
     fn unpark(&self) {
         Self::unpark(self);
+    }
+
+    fn request_stop(&self, throwable: Value) {
+        Self::request_stop(self, throwable);
+    }
+
+    fn has_pending_stop(&self) -> bool {
+        Self::has_pending_stop(self)
+    }
+
+    fn suspend_thread(&self) {
+        Self::suspend_thread(self);
+    }
+
+    fn resume_thread(&self) {
+        Self::resume_thread(self);
+    }
+
+    fn poll_thread_control(&self) -> ristretto_types::BoxFuture<'_, Result<()>> {
+        Box::pin(async move { Self::poll_thread_control(self).await })
     }
 
     fn class<'a>(

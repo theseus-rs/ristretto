@@ -236,7 +236,8 @@ pub async fn wait_0<T: Thread + 'static>(
         // On JDK 25+ (JEP 491), an unpinned virtual thread unmounts instead of pinning the carrier.
         let _ = thread.try_unmount_for_wait(monitor.clone(), millis).await?;
         let thread_clone = thread.clone();
-        let is_interrupted = move || thread_clone.is_interrupted(false);
+        let is_interrupted =
+            move || thread_clone.is_interrupted(false) || thread_clone.has_pending_stop();
 
         let logical_id = thread.logical_thread_id();
         let carrier_object = thread.carrier_object().await;
@@ -273,6 +274,8 @@ pub async fn wait_0<T: Thread + 'static>(
                 .await?
         };
         drop(wait_guard);
+
+        thread.poll_thread_control().await?;
 
         if interrupted {
             // Clear the interrupt flag (consumed by InterruptedException)

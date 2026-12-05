@@ -42,6 +42,7 @@ impl VM {
     {
         self.local_scheduler
             .run(async move {
+                self.wait_for_jdwp_start().await?;
                 let Some(main_class_name) = &self.main_class else {
                     return Err(InternalError("No main class specified".into()));
                 };
@@ -309,6 +310,12 @@ impl VM {
             }
         }
 
+        // Emit JVMTI/JDWP VM_DEATH before aborting remaining daemon threads.
+        self.jvmti.fire_vm_death_once();
+        if self.is_debug_active() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
         // Abort all remaining threads (daemon threads, or any threads left after halt)
         self.abort_remaining_threads(self.exit_code().is_none())
             .await;
@@ -372,6 +379,7 @@ impl VM {
         }
 
         // Fallback if java.lang.Shutdown was not loaded or exited without calling halt0.
+        self.jvmti.fire_vm_death_once();
         self.abort_remaining_threads(false).await;
         Err(crate::Error::Exit(status))
     }
@@ -395,6 +403,8 @@ impl VM {
                     }
                     tokio::task::yield_now().await;
                 }
+                // Emit JVMTI/JDWP VM_DEATH before aborting remaining daemon threads.
+                self.jvmti.fire_vm_death_once();
                 for handle in self.thread_handles.read().await.values() {
                     if handle.daemon {
                         handle.abort();

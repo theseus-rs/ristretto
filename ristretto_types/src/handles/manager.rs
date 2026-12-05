@@ -78,6 +78,13 @@ where
         self.handles.write().await
     }
 
+    /// Attempts to acquire a read lock synchronously (non-blocking).
+    /// Returns `None` if a write lock is currently held.
+    #[must_use]
+    pub fn try_read_sync(&self) -> Option<RwLockReadGuard<'_, AHashMap<K, V>>> {
+        self.handles.try_read().ok()
+    }
+
     /// Attempts to acquire a write lock synchronously (non-blocking).
     /// Returns `None` if the lock is currently held.
     #[must_use]

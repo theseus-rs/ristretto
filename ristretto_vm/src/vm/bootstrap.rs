@@ -143,6 +143,7 @@ impl VM {
                     ))]
                     vector_type_ids: Box::default(),
                     monitor_registry: MonitorRegistry::new(),
+                    jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     module_system,
                 });
                 startup_trace!("[vm] vm allocation");
@@ -474,6 +475,58 @@ impl VM {
         let _ = self.emergency_oom.set(emergency);
 
         self.initialize_java_agents().await?;
+        self.initialize_jvmti_and_jdwp().await?;
+
+        Ok(())
+    }
+
+    /// Initializes configured native JVMTI agents (`-agentpath`/`-agentlib`) and the in-process
+    /// JDWP debugger agent (`-agentlib:jdwp=...` / `-Xrunjdwp:...`) before user code runs.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::unused_async,
+            reason = "JDWP agent startup awaits on non-wasm targets"
+        )
+    )]
+    async fn initialize_jvmti_and_jdwp(&self) -> Result<()> {
+        let has_native = !self.configuration.native_agents().is_empty();
+        let has_jdwp = self.configuration.jdwp().is_some();
+
+        if has_native || has_jdwp {
+            let hooks = ristretto_types::JvmtiHookRegistry::for_vm(self)?;
+            self.jvmti.attach_intrinsic_hooks(&hooks);
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if has_native {
+            let Some(vm_arc) = self.vm.upgrade() else {
+                return Err(InternalError("VM reference unavailable".to_owned()));
+            };
+            self.jvmti.set_phase(crate::jvmti::JvmtiPhase::OnLoad);
+            for spec in self.configuration.native_agents() {
+                let agent =
+                    crate::jvmti::native_abi::LoadedNativeAgent::load(&vm_arc, &self.jvmti, spec)?;
+                self.jvmti.register_native_agent(agent);
+            }
+            startup_trace!("[vm] native JVMTI agents initialized");
+        }
+
+        self.jvmti.set_phase(crate::jvmti::JvmtiPhase::Start);
+        self.jvmti
+            .fire_event(&crate::jvmti::JvmtiEventData::VmStart { thread_id: 1 });
+        self.jvmti.set_phase(crate::jvmti::JvmtiPhase::Live);
+        self.jvmti
+            .fire_event(&crate::jvmti::JvmtiEventData::VmInit { thread_id: 1 });
+
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(jdwp_options) = self.configuration.jdwp() {
+            let Some(vm_arc) = self.vm.upgrade() else {
+                return Err(InternalError("VM reference unavailable".to_owned()));
+            };
+            crate::jdwp::start_agent(vm_arc, jdwp_options.clone()).await?;
+            startup_trace!("[vm] JDWP agent initialized");
+        }
 
         Ok(())
     }

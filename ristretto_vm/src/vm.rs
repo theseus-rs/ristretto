@@ -117,6 +117,8 @@ pub struct VM {
     vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
     /// The monitor registry for object monitors.
     monitor_registry: MonitorRegistry,
+    /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
+    jvmti: Arc<crate::jvmti::JvmtiManager>,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
     /// when the default drop order applies. The explicit `Drop` impl below also calls `stop()`
     /// before any fields are dropped, making this ordering defense-in-depth rather than the
@@ -126,6 +128,10 @@ pub struct VM {
 
 impl Drop for VM {
     fn drop(&mut self) {
+        self.jvmti.shutdown();
+        if let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self) {
+            hooks.set_notifier(None);
+        }
         // Wake threads parked inside synchronous Fast-JIT slow paths before aborting tasks.
         if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
             exit_state.begin_shutdown();
@@ -455,6 +461,78 @@ impl VM {
     /// Get the monitor registry.
     pub(crate) fn monitor_registry(&self) -> &MonitorRegistry {
         &self.monitor_registry
+    }
+
+    /// Fast lock-free check indicating whether any JVMTI or JDWP debugging agent is active.
+    #[inline]
+    #[must_use]
+    pub fn is_debug_active(&self) -> bool {
+        self.jvmti.is_active()
+    }
+
+    /// Fast lock-free check indicating whether any field access or modification watchpoints exist.
+    #[inline]
+    pub(crate) fn has_field_watches(&self) -> bool {
+        self.jvmti.has_field_watches()
+    }
+
+    /// Returns the VM's [`JvmtiManager`](crate::jvmti::JvmtiManager).
+    #[must_use]
+    pub fn jvmti_manager(&self) -> &Arc<crate::jvmti::JvmtiManager> {
+        &self.jvmti
+    }
+
+    /// Creates a new in-process Rust [`JvmtiEnv`](crate::jvmti::JvmtiEnv) bound to this VM.
+    #[must_use]
+    pub fn jvmti_env(&self) -> crate::jvmti::JvmtiEnv {
+        if let Ok(hooks) = ristretto_types::JvmtiHookRegistry::for_vm(self) {
+            self.jvmti.attach_intrinsic_hooks(&hooks);
+        }
+        crate::jvmti::JvmtiEnv::new(self.vm.clone(), self.jvmti.clone())
+    }
+
+    /// Returns the actual bound socket address of the JDWP listening transport, if active.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn jdwp_address(&self) -> Option<std::net::SocketAddr> {
+        self.jvmti.jdwp_address()
+    }
+
+    /// Creates an internal debug-exempt helper thread not registered in `thread_handles`.
+    pub(crate) fn new_debug_helper_thread(&self) -> Arc<Thread> {
+        Thread::new_debug_exempt(&self.vm, 0)
+    }
+
+    /// Waits for the initial JDWP connection and `suspend=y` resume before executing user code.
+    pub(crate) async fn wait_for_jdwp_start(&self) -> Result<()> {
+        if self.jvmti.jdwp_start_gate().is_armed() {
+            self.jvmti.jdwp_start_gate().wait_until_released().await;
+        }
+        if self.is_debug_active()
+            && let Some(vm_arc) = self.vm.upgrade()
+        {
+            let thread = self.primordial_thread().await?;
+            thread.service_debug_suspend_simple(&vm_arc).await?;
+        }
+        Ok(())
+    }
+
+    /// Signals an exit requested by the JDWP `VirtualMachine.Exit` command.
+    pub(crate) fn request_jdwp_exit(&self, exit_code: i32) {
+        if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
+            let _ = exit_state.record_exit(exit_code);
+        }
+        self.jvmti.fire_vm_death_once();
+        self.jvmti.jdwp_start_gate().release();
+        if let Some(handles) = self.thread_handles.try_read_sync() {
+            for (&tid, handle) in handles.iter() {
+                if let Some(state) = self.jvmti.try_thread_state(tid) {
+                    state.wake();
+                }
+                handle.thread.interrupt();
+                handle.thread.unpark();
+            }
+        }
     }
 
     /// Get the primordial thread

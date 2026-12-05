@@ -1,27 +1,71 @@
+use crate::sun::font::engine::{
+    FontEngine, FontFace, IDENTITY_2X2, INVISIBLE_GLYPH_THRESHOLD, ScalerContext,
+    StrikeMetricsData, build_general_path, build_point_2d_float, build_rect_2d_float,
+    build_strike_metrics, rasterize_to_glyph_info_ptr, read_font_bytes_from_font2d,
+};
+use crate::sun::font::strikecache;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 
+const TRUETYPE_FONT: i32 = 1;
+
 #[intrinsic_method("sun/font/FreetypeFontScaler.createScalerContextNative(J[DIIFF)J", Any)]
 pub fn create_scaler_context_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _italic = parameters.pop_float()?;
-    let _boldness = parameters.pop_float()?;
-    let _fm = parameters.pop_int()?;
-    let _aa = parameters.pop_int()?;
-    let _matrix = parameters.pop_reference()?;
-    let _p_scaler = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.createScalerContextNative(J[DIIFF)J".to_string(),
-    )
-    .into())
+    let italic = parameters.pop_float()?;
+    let boldness = parameters.pop_float()?;
+    let fm = parameters.pop_int()?;
+    let aa = parameters.pop_int()?;
+    let matrix_val = parameters.pop()?;
+    let p_scaler = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let Some(face) = engine.get_face(p_scaler) else {
+        return Ok(Some(Value::Long(0)));
+    };
+    if matrix_val.is_null() {
+        return Ok(Some(Value::Long(0)));
+    }
+    let matrix = {
+        let vec = matrix_val.as_double_vec_ref()?;
+        if vec.len() < 4 {
+            return Ok(Some(Value::Long(0)));
+        }
+        [
+            vec.first().copied().unwrap_or(0.0),
+            vec.get(1).copied().unwrap_or(0.0),
+            vec.get(2).copied().unwrap_or(0.0),
+            vec.get(3).copied().unwrap_or(0.0),
+        ]
+    };
+    if !matrix.iter().all(|v| v.is_finite()) {
+        return Ok(Some(Value::Long(0)));
+    }
+    let det = f64::mul_add(matrix[1], -matrix[2], matrix[0] * matrix[3]);
+    if det.abs() < 1e-12 {
+        return Ok(Some(Value::Long(0)));
+    }
+
+    let ctx = Arc::new(ScalerContext {
+        face,
+        glyph_tx: matrix,
+        inv_dev_tx: IDENTITY_2X2,
+        aa_hint: aa,
+        fm_hint: fm,
+        boldness,
+        italic,
+    });
+    let handle = engine.insert_context(ctx);
+    Ok(Some(Value::Long(handle)))
 }
 
 #[intrinsic_method(
@@ -29,29 +73,40 @@ pub fn create_scaler_context_native<T: Thread + 'static>(
     Any
 )]
 pub fn dispose_native_scaler<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler = parameters.pop_long()?;
-    let _font2_d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.disposeNativeScaler(Lsun/font/Font2D;J)V".to_string(),
-    )
-    .into())
+    let p_scaler = parameters.pop_long()?;
+    let _font2_d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    engine.remove_face(p_scaler);
+    Ok(None)
 }
 
 #[intrinsic_method(
     "sun/font/FreetypeFontScaler.getFontMetricsNative(Lsun/font/Font2D;JJ)Lsun/font/StrikeMetrics;",
     Any
 )]
-pub fn get_font_metrics_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_font_metrics_native<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getFontMetricsNative(Lsun/font/Font2D;JJ)Lsun/font/StrikeMetrics;".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let metrics = engine
+        .get_context(p_scaler_context)
+        .map_or_else(StrikeMetricsData::default, |ctx| {
+            ctx.compute_strike_metrics(false)
+        });
+    let obj = build_strike_metrics(&thread, &metrics).await?;
+    Ok(Some(obj))
 }
 
 #[intrinsic_method(
@@ -59,17 +114,29 @@ pub fn get_font_metrics_native<T: Thread + 'static>(
     Any
 )]
 pub fn get_glyph_advance_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getGlyphAdvanceNative(Lsun/font/Font2D;JJI)F".to_string(),
-    )
-    .into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if !(0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        return Ok(Some(Value::Float(0.0)));
+    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let adv_x = engine
+        .get_context(p_scaler_context)
+        .and_then(|ctx| {
+            u16::try_from(glyph_code)
+                .ok()
+                .map(|gid| ctx.glyph_advance(gid, false).0)
+        })
+        .unwrap_or(0.0);
+    Ok(Some(Value::Float(adv_x)))
 }
 
 #[intrinsic_method(
@@ -77,16 +144,25 @@ pub fn get_glyph_advance_native<T: Thread + 'static>(
     Any
 )]
 pub fn get_glyph_code_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _char_code = parameters.pop_int()?;
-    let _p_scaler = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getGlyphCodeNative(Lsun/font/Font2D;JC)I".to_string(),
-    )
-    .into())
+    let char_code = parameters.pop_int()?;
+    let p_scaler = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let gid = engine
+        .get_face(p_scaler)
+        .and_then(|face| {
+            u32::try_from(char_code)
+                .ok()
+                .map(|cp| i32::from(face.map_char(cp)))
+        })
+        .unwrap_or(0);
+    Ok(Some(Value::Int(gid)))
 }
 
 #[intrinsic_method(
@@ -94,17 +170,27 @@ pub fn get_glyph_code_native<T: Thread + 'static>(
     Any
 )]
 pub fn get_glyph_image_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getGlyphImageNative(Lsun/font/Font2D;JJI)J".to_string(),
-    )
-    .into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    if !(0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        return Ok(Some(Value::Long(strikecache::invisible_glyph_pointer(
+            vm.as_ref(),
+        )?)));
+    }
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let ptr = match engine.get_context(p_scaler_context) {
+        Some(ctx) => rasterize_to_glyph_info_ptr(vm.as_ref(), &ctx, glyph_code, (0.0, 0.0))?,
+        None => strikecache::invisible_glyph_pointer(vm.as_ref())?,
+    };
+    Ok(Some(Value::Long(ptr)))
 }
 
 #[intrinsic_method(
@@ -112,81 +198,182 @@ pub fn get_glyph_image_native<T: Thread + 'static>(
     Any
 )]
 pub fn get_glyph_metrics_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _metrics = parameters.pop_reference()?;
-    let _glyph_code = parameters.pop_int()?;
+    let metrics_val = parameters.pop()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font2_d = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getGlyphMetricsNative(Lsun/font/Font2D;JJILjava/awt/geom/Point2D$Float;)V".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font2_d = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if metrics_val.is_null() {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let (adv_x, adv_y) = if (0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        engine
+            .get_context(p_scaler_context)
+            .and_then(|ctx| {
+                u16::try_from(glyph_code)
+                    .ok()
+                    .map(|gid| ctx.glyph_advance(gid, false))
+            })
+            .unwrap_or((0.0, 0.0))
+    } else {
+        (0.0, 0.0)
+    };
+    let mut metrics = metrics_val.as_object_mut()?;
+    metrics.set_value("x", Value::Float(adv_x))?;
+    metrics.set_value("y", Value::Float(adv_y))?;
+    Ok(None)
 }
 
 #[intrinsic_method(
     "sun/font/FreetypeFontScaler.getGlyphOutlineBoundsNative(Lsun/font/Font2D;JJI)Ljava/awt/geom/Rectangle2D$Float;",
     Any
 )]
-pub fn get_glyph_outline_bounds_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_glyph_outline_bounds_native<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _glyph_code = parameters.pop_int()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getGlyphOutlineBoundsNative(Lsun/font/Font2D;JJI)Ljava/awt/geom/Rectangle2D$Float;".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let bounds = if (0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        engine
+            .get_context(p_scaler_context)
+            .and_then(|ctx| {
+                u16::try_from(glyph_code)
+                    .ok()
+                    .map(|gid| ctx.glyph_outline_bounds(gid))
+            })
+            .unwrap_or([0.0; 4])
+    } else {
+        [0.0; 4]
+    };
+    let rect = build_rect_2d_float(&thread, bounds).await?;
+    Ok(Some(rect))
 }
 
 #[intrinsic_method(
     "sun/font/FreetypeFontScaler.getGlyphOutlineNative(Lsun/font/Font2D;JJIFF)Ljava/awt/geom/GeneralPath;",
     Any
 )]
-pub fn get_glyph_outline_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_glyph_outline_native<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _y = parameters.pop_float()?;
-    let _x = parameters.pop_float()?;
-    let _glyph_code = parameters.pop_int()?;
+    let y = parameters.pop_float()?;
+    let x = parameters.pop_float()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getGlyphOutlineNative(Lsun/font/Font2D;JJIFF)Ljava/awt/geom/GeneralPath;".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let (types, coords) = if (0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) {
+        engine
+            .get_context(p_scaler_context)
+            .and_then(|ctx| {
+                u16::try_from(glyph_code)
+                    .ok()
+                    .map(|gid| ctx.glyph_outline(gid, x, y))
+            })
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let gp = build_general_path(&thread, types, coords).await?;
+    Ok(Some(gp))
 }
 
 #[intrinsic_method(
     "sun/font/FreetypeFontScaler.getGlyphPointNative(Lsun/font/Font2D;JJII)Ljava/awt/geom/Point2D$Float;",
     Any
 )]
-pub fn get_glyph_point_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_glyph_point_native<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _pt_number = parameters.pop_int()?;
-    let _glyph_code = parameters.pop_int()?;
+    let pt_number = parameters.pop_int()?;
+    let glyph_code = parameters.pop_int()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getGlyphPointNative(Lsun/font/Font2D;JJII)Ljava/awt/geom/Point2D$Float;".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let (px, py) = if (0..INVISIBLE_GLYPH_THRESHOLD).contains(&glyph_code) && pt_number >= 0 {
+        let pt_idx = usize::try_from(pt_number).unwrap_or(usize::MAX);
+        engine
+            .get_context(p_scaler_context)
+            .and_then(|ctx| {
+                let gid = u16::try_from(glyph_code).ok()?;
+                ctx.glyph_contour_point(gid, pt_idx)
+            })
+            .unwrap_or((0.0, 0.0))
+    } else {
+        (0.0, 0.0)
+    };
+    let pt = build_point_2d_float(&thread, px, py).await?;
+    Ok(Some(pt))
 }
 
 #[intrinsic_method(
     "sun/font/FreetypeFontScaler.getGlyphVectorOutlineNative(Lsun/font/Font2D;JJ[IIFF)Ljava/awt/geom/GeneralPath;",
     Any
 )]
-pub fn get_glyph_vector_outline_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_glyph_vector_outline_native<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _y = parameters.pop_float()?;
-    let _x = parameters.pop_float()?;
-    let _num_glyphs = parameters.pop_int()?;
-    let _glyphs = parameters.pop_reference()?;
+    let y = parameters.pop_float()?;
+    let x = parameters.pop_float()?;
+    let num_glyphs = parameters.pop_int()?;
+    let glyphs_val = parameters.pop()?;
     let _p_scaler = parameters.pop_long()?;
-    let _p_scaler_context = parameters.pop_long()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun.font.FreetypeFontScaler.getGlyphVectorOutlineNative(Lsun/font/Font2D;JJ[IIFF)Ljava/awt/geom/GeneralPath;".to_string()).into())
+    let p_scaler_context = parameters.pop_long()?;
+    let _font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let mut all_types = Vec::new();
+    let mut all_coords = Vec::new();
+    if let Some(ctx) = engine.get_context(p_scaler_context)
+        && !glyphs_val.is_null()
+        && num_glyphs > 0
+    {
+        let glyphs: Vec<i32> = glyphs_val.as_int_vec_ref()?.to_vec();
+        let count = usize::try_from(num_glyphs).unwrap_or(0).min(glyphs.len());
+        let mut cur_x = x;
+        let mut cur_y = y;
+        for &code in glyphs.iter().take(count) {
+            if (0..INVISIBLE_GLYPH_THRESHOLD).contains(&code)
+                && let Ok(gid) = u16::try_from(code)
+            {
+                let (t, c) = ctx.glyph_outline(gid, cur_x, cur_y);
+                all_types.extend_from_slice(&t);
+                all_coords.extend_from_slice(&c);
+                let (adv_x, adv_y) = ctx.glyph_advance(gid, false);
+                cur_x += adv_x;
+                cur_y += adv_y;
+            }
+        }
+    }
+    let gp = build_general_path(&thread, all_types, all_coords).await?;
+    Ok(Some(gp))
 }
 
 #[intrinsic_method(
@@ -197,11 +384,9 @@ pub fn get_layout_table_cache_native<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getLayoutTableCacheNative(J)J".to_string(),
-    )
-    .into())
+    let p_scaler = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::Long(p_scaler)))
 }
 
 #[intrinsic_method("sun/font/FreetypeFontScaler.getMissingGlyphCodeNative(J)I", Any)]
@@ -210,34 +395,39 @@ pub fn get_missing_glyph_code_native<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _p_scaler = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getMissingGlyphCodeNative(J)I".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    // In TrueType/OpenType, .notdef is always glyph index 0.
+    Ok(Some(Value::Int(0)))
 }
 
 #[intrinsic_method("sun/font/FreetypeFontScaler.getNumGlyphsNative(J)I", Any)]
 pub fn get_num_glyphs_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getNumGlyphsNative(J)I".to_string(),
-    )
-    .into())
+    let p_scaler = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let count = engine
+        .get_face(p_scaler)
+        .map_or(1, |face| i32::from(face.num_glyphs));
+    Ok(Some(Value::Int(count)))
 }
 
 #[intrinsic_method("sun/font/FreetypeFontScaler.getUnitsPerEMNative(J)J", Any)]
 pub fn get_units_per_em_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _p_scaler = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.getUnitsPerEMNative(J)J".to_string(),
-    )
-    .into())
+    let p_scaler = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let upem = engine
+        .get_face(p_scaler)
+        .map_or(2048, |face| i64::from(face.units_per_em));
+    Ok(Some(Value::Long(upem)))
 }
 
 #[intrinsic_method("sun/font/FreetypeFontScaler.initIDs(Ljava/lang/Class;)V", Any)]
@@ -252,19 +442,31 @@ pub fn init_ids<T: Thread + 'static>(
     "sun/font/FreetypeFontScaler.initNativeScaler(Lsun/font/Font2D;IIZI)J",
     Any
 )]
-pub fn init_native_scaler<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn init_native_scaler<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _filesize = parameters.pop_int()?;
+    let filesize = parameters.pop_int()?;
     let _supports_cjk = parameters.pop_bool()?;
-    let _index_in_collection = parameters.pop_int()?;
-    let _type_ = parameters.pop_int()?;
-    let _font = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.font.FreetypeFontScaler.initNativeScaler(Lsun/font/Font2D;IIZI)J".to_string(),
-    )
-    .into())
+    let index_in_collection = parameters.pop_int()?;
+    let font_type = parameters.pop_int()?;
+    let font = parameters.pop()?;
+    let _this = parameters.pop().ok();
+
+    if font_type != TRUETYPE_FONT || font.is_null() {
+        return Ok(Some(Value::Long(0)));
+    }
+    let vm = thread.vm()?;
+    let engine = FontEngine::for_vm(vm.as_ref())?;
+    let Some(bytes) = read_font_bytes_from_font2d(&thread, &engine, &font, filesize).await? else {
+        return Ok(Some(Value::Long(0)));
+    };
+    let face_index = u32::try_from(index_in_collection.max(0)).unwrap_or(0);
+    let Some(face) = FontFace::from_bytes(bytes, face_index) else {
+        return Ok(Some(Value::Long(0)));
+    };
+    let handle = engine.insert_face(Arc::new(face));
+    Ok(Some(Value::Long(handle)))
 }
 
 #[cfg(test)]
@@ -272,8 +474,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_create_scaler_context_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_create_scaler_context_native_invalid() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = create_scaler_context_native(
             thread,
             Parameters::new(vec![
@@ -284,42 +486,37 @@ mod tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.createScalerContextNative(J[DIIFF)J",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::Long(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_dispose_native_scaler() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_dispose_native_scaler() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = dispose_native_scaler(
             thread,
             Parameters::new(vec![Value::Object(None), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.disposeNativeScaler(Lsun/font/Font2D;J)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_font_metrics_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_font_metrics_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_font_metrics_native(
             thread,
             Parameters::new(vec![Value::Object(None), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getFontMetricsNative(Lsun/font/Font2D;JJ)Lsun/font/StrikeMetrics;",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_advance_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_advance_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_advance_native(
             thread,
             Parameters::new(vec![
@@ -328,29 +525,25 @@ mod tests {
                 Value::Long(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphAdvanceNative(Lsun/font/Font2D;JJI)F",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, Some(Value::Float(0.0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_code_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_code_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_code_native(
             thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphCodeNative(Lsun/font/Font2D;JC)I",
-            result.unwrap_err().to_string()
-        );
+            Parameters::new(vec![Value::Object(None), Value::Long(0), Value::Int(65)]),
+        )?;
+        assert_eq!(result, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_image_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_image_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_image_native(
             thread,
             Parameters::new(vec![
@@ -359,16 +552,14 @@ mod tests {
                 Value::Long(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphImageNative(Lsun/font/Font2D;JJI)J",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert!(matches!(result, Some(Value::Long(ptr)) if ptr != 0));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_metrics_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_metrics_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_metrics_native(
             thread,
             Parameters::new(vec![
@@ -378,16 +569,14 @@ mod tests {
                 Value::Int(0),
                 Value::Object(None),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphMetricsNative(Lsun/font/Font2D;JJILjava/awt/geom/Point2D$Float;)V",
-            result.unwrap_err().to_string()
-        );
+        )?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_outline_bounds_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_outline_bounds_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_outline_bounds_native(
             thread,
             Parameters::new(vec![
@@ -396,16 +585,15 @@ mod tests {
                 Value::Long(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphOutlineBoundsNative(Lsun/font/Font2D;JJI)Ljava/awt/geom/Rectangle2D$Float;",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_outline_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_outline_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_outline_native(
             thread,
             Parameters::new(vec![
@@ -416,16 +604,15 @@ mod tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphOutlineNative(Lsun/font/Font2D;JJIFF)Ljava/awt/geom/GeneralPath;",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_point_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_point_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_point_native(
             thread,
             Parameters::new(vec![
@@ -435,16 +622,15 @@ mod tests {
                 Value::Int(0),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphPointNative(Lsun/font/Font2D;JJII)Ljava/awt/geom/Point2D$Float;",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_glyph_vector_outline_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_get_glyph_vector_outline_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = get_glyph_vector_outline_native(
             thread,
             Parameters::new(vec![
@@ -456,51 +642,42 @@ mod tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getGlyphVectorOutlineNative(Lsun/font/Font2D;JJ[IIFF)Ljava/awt/geom/GeneralPath;",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert!(result.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_layout_table_cache_native() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_layout_table_cache_native(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getLayoutTableCacheNative(J)J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_layout_table_cache_native() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = get_layout_table_cache_native(thread, Parameters::new(vec![Value::Long(42)]))?;
+        assert_eq!(result, Some(Value::Long(42)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_missing_glyph_code_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_missing_glyph_code_native(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getMissingGlyphCodeNative(J)I",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_missing_glyph_code_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = get_missing_glyph_code_native(thread, Parameters::new(vec![Value::Long(0)]))?;
+        assert_eq!(result, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_num_glyphs_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_num_glyphs_native(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getNumGlyphsNative(J)I",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_num_glyphs_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = get_num_glyphs_native(thread, Parameters::new(vec![Value::Long(0)]))?;
+        assert_eq!(result, Some(Value::Int(1)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_units_per_em_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_units_per_em_native(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.getUnitsPerEMNative(J)J",
-            result.unwrap_err().to_string()
-        );
+    async fn test_get_units_per_em_native() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = get_units_per_em_native(thread, Parameters::new(vec![Value::Long(0)]))?;
+        assert_eq!(result, Some(Value::Long(2048)));
+        Ok(())
     }
 
     #[tokio::test]
@@ -512,21 +689,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_native_scaler() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
+    async fn test_init_native_scaler_null() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         let result = init_native_scaler(
             thread,
             Parameters::new(vec![
                 Value::Object(None),
-                Value::Int(0),
+                Value::Int(TRUETYPE_FONT),
                 Value::Int(0),
                 Value::from(false),
                 Value::Int(0),
             ]),
-        );
-        assert_eq!(
-            "sun.font.FreetypeFontScaler.initNativeScaler(Lsun/font/Font2D;IIZI)J",
-            result.unwrap_err().to_string()
-        );
+        )
+        .await?;
+        assert_eq!(result, Some(Value::Long(0)));
+        Ok(())
     }
 }

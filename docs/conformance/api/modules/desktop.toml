@@ -6,6 +6,11 @@ inventory = true
 
 [spec]
 awt = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/package-summary.html"
+java2d = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/Graphics2D.html"
+image = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/image/package-summary.html"
+imageio = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/javax/imageio/package-summary.html"
+color = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/color/package-summary.html"
+font = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/font/package-summary.html"
 
 [[case]]
 id = "API.MODULES.AWT_HEADLESS_FONTS"
@@ -23,3 +28,35 @@ os = "macos"
 oracle = "spec"
 evidence = ["Test.java#main"]
 expect = "On macOS without java.awt.headless set, Ristretto defaults to headless mode and resolves logical java.awt.Font families and styles cleanly."
+
+[[case]]
+id = "API.MODULES.JAVA2D_SOFTWARE_RENDERING"
+spec = ["java2d", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Headless Graphics2D renders shapes, paths, clips, AlphaComposite/XOR compositing, blits, scaling, transforms, and copyArea across standard BufferedImage types."
+
+[[case]]
+id = "API.MODULES.JAVA2D_IMAGING_AND_IMAGEIO"
+spec = ["image", "imageio"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "ConvolveOp, AffineTransformOp, LookupOp, and ImageIO PNG/GIF/JPEG encode/decode roundtrip accurately in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_COLOR_MANAGEMENT"
+spec = ["color", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "ICC_Profile tag inspection/editing, built-in ColorSpace conversions, and ColorConvertOp image filtering succeed accurately in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_FONTS_SHAPING_AND_TEXT"
+spec = ["font", "java2d"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "Font.createFont, FontMetrics, GlyphVector outlines/shaping, TextLayout, and Graphics2D.drawString rasterization work consistently in headless mode."
