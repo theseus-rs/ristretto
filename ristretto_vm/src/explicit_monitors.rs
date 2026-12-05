@@ -14,10 +14,12 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub(super) struct HeldMonitor {
     serial: u64,
+    monitor_id: i64,
+    frame_depth: i32,
     monitor: Option<Arc<Monitor>>,
     thread_id: u64,
     // Locks keep their objects alive even if the last Java local is dead.
-    _object: GcObject,
+    object: GcObject,
 }
 
 impl Drop for HeldMonitor {
@@ -66,6 +68,21 @@ impl ExplicitMonitors {
         held.extend(monitors);
     }
 
+    pub(super) fn snapshot_held(&self) -> Vec<(i64, Value, i32)> {
+        self.held
+            .lock()
+            .iter()
+            .filter(|entry| entry.monitor.is_some())
+            .map(|entry| {
+                (
+                    entry.monitor_id,
+                    Value::Object(Some(entry.object.rooted_clone())),
+                    entry.frame_depth,
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn cancel_since(&self, checkpoint: u64) {
         if self.checkpoint() == checkpoint {
             return;
@@ -86,18 +103,45 @@ impl ExplicitMonitors {
     }
 }
 
-struct BlockedStatus(Value);
+struct BlockedStatus<'a> {
+    object: Value,
+    metrics: &'a ristretto_types::ThreadMetrics,
+    track_time: bool,
+    started_at: Option<std::time::Instant>,
+}
 
-impl BlockedStatus {
-    fn new(object: Value) -> Self {
+impl<'a> BlockedStatus<'a> {
+    fn new(
+        object: Value,
+        metrics: &'a ristretto_types::ThreadMetrics,
+        track_time: bool,
+        monitor_id: i64,
+        lock_object: Value,
+    ) -> Self {
         let _ = set_thread_status(&object, ThreadState::BLOCKED);
-        Self(object)
+        metrics.set_waiting_monitor(monitor_id, lock_object, true);
+        let started_at = if track_time {
+            ristretto_types::metrics::monotonic_now()
+        } else {
+            None
+        };
+        Self {
+            object,
+            metrics,
+            track_time,
+            started_at,
+        }
     }
 }
 
-impl Drop for BlockedStatus {
+impl Drop for BlockedStatus<'_> {
     fn drop(&mut self) {
-        let _ = set_thread_status(&self.0, ThreadState::RUNNABLE);
+        let _ = set_thread_status(&self.object, ThreadState::RUNNABLE);
+        self.metrics.clear_waiting_monitor();
+        let elapsed_ns = self.started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        self.metrics.record_blocked(elapsed_ns, self.track_time);
     }
 }
 
@@ -118,15 +162,28 @@ impl Thread {
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
         let logical_id = self.logical_thread_id();
         if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
-            let _status = BlockedStatus::new(self.carrier_object().await);
+            let track_time = ristretto_types::VM::metrics(&*vm)
+                .thread_contention_monitoring_enabled
+                .load(Ordering::Relaxed);
+            let _status = BlockedStatus::new(
+                self.carrier_object().await,
+                &self.metrics,
+                track_time,
+                id,
+                Value::Object(Some(object.rooted_clone())),
+            );
             monitor.acquire(logical_id).await?;
         }
+        // Frame depth 0 corresponds to the current top Java frame where `monitorenter` ran.
+        let frame_depth = 0;
         // No await separates successful acquisition from the owning record.
         self.explicit_monitors.held.lock().push(HeldMonitor {
             serial,
+            monitor_id: id,
+            frame_depth,
             monitor: Some(monitor),
             thread_id: logical_id,
-            _object: object,
+            object,
         });
         Ok(())
     }

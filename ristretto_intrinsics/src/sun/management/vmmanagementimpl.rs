@@ -1,6 +1,4 @@
 //! Native methods for `sun.management.VMManagementImpl`.
-//!
-//! Counters that this VM does not track report conservative values (0 or false). Process identity, startup time and uptime come from the host; wasm uses a logical PID because it has no host process table.
 
 use ristretto_classfile::JAVA_25;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual};
@@ -10,8 +8,8 @@ use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
-use std::sync::{Arc, LazyLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Management version reported by the VM.
 ///
@@ -30,34 +28,6 @@ fn process_id() -> i32 {
 #[cfg(target_family = "wasm")]
 fn process_id() -> i32 {
     1
-}
-
-/// Captures the wall-clock start time and the monotonic start instant together.
-struct StartClock {
-    startup_millis: i64,
-    started: Instant,
-}
-
-static START_CLOCK: LazyLock<StartClock> = LazyLock::new(|| StartClock {
-    startup_millis: now_millis(),
-    started: Instant::now(),
-});
-
-/// Returns the current wall-clock time in milliseconds since the epoch.
-fn now_millis() -> i64 {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
-    let millis = elapsed.map_or(0, |duration| duration.as_millis());
-    i64::try_from(millis).unwrap_or(i64::MAX)
-}
-
-/// Returns the wall-clock start time in milliseconds since the epoch.
-fn startup_millis() -> i64 {
-    START_CLOCK.startup_millis
-}
-
-/// Returns the elapsed time since the captured start instant in milliseconds.
-fn uptime_millis() -> i64 {
-    i64::try_from(START_CLOCK.started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 #[intrinsic_method(
@@ -83,26 +53,29 @@ pub fn get_available_processors<T: Thread + 'static>(
 
 #[intrinsic_method("sun/management/VMManagementImpl.getClassInitializationTime()J", Any)]
 pub fn get_class_initialization_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().class_init_time_ms())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getClassLoadingTime()J", Any)]
 pub fn get_class_loading_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().class_load_time_ms())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getClassVerificationTime()J", Any)]
 pub fn get_class_verification_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().class_verify_time_ms())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getDaemonThreadCount()I", Any)]
@@ -119,10 +92,13 @@ pub async fn get_daemon_thread_count<T: Thread + 'static>(
 
 #[intrinsic_method("sun/management/VMManagementImpl.getInitializedClassCount()J", Any)]
 pub fn get_initialized_class_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let count =
+        i64::try_from(vm.metrics().initialized_classes.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getLiveThreadCount()I", Any)]
@@ -138,18 +114,24 @@ pub async fn get_live_thread_count<T: Thread + 'static>(
 
 #[intrinsic_method("sun/management/VMManagementImpl.getLoadedClassSize()J", Any)]
 pub fn get_loaded_class_size<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let size =
+        i64::try_from(vm.metrics().loaded_class_bytes.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(size)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getMethodDataSize()J", Any)]
 pub fn get_method_data_size<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let size =
+        i64::try_from(vm.metrics().method_data_bytes.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(size)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getPeakThreadCount()I", Any)]
@@ -158,8 +140,13 @@ pub async fn get_peak_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let count = vm.thread_handles().read().await.len().max(1);
-    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    let live = vm.thread_handles().read().await.len().max(1);
+    let peak = vm
+        .metrics()
+        .peak_thread_count
+        .load(Ordering::Relaxed)
+        .max(live);
+    let count = i32::try_from(peak).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(count)))
 }
 
@@ -174,26 +161,31 @@ pub fn get_process_id<T: Thread + 'static>(
 
 #[intrinsic_method("sun/management/VMManagementImpl.getSafepointCount()J", Any)]
 pub fn get_safepoint_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let stats = thread.vm()?.garbage_collector().statistics()?;
+    let count = i64::try_from(stats.safepoint_count).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getSafepointSyncTime()J", Any)]
 pub fn get_safepoint_sync_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let stats = thread.vm()?.garbage_collector().statistics()?;
+    let ms = i64::try_from(stats.safepoint_sync_time_ns / 1_000_000).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(ms)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getStartupTime()J", Any)]
 pub fn get_startup_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(startup_millis())))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().startup_ms())))
 }
 
 #[intrinsic_method(
@@ -201,34 +193,44 @@ pub fn get_startup_time<T: Thread + 'static>(
     Any
 )]
 pub fn get_total_application_non_stopped_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let uptime_ms = vm.metrics().uptime_ms().max(0);
+    let stats = vm.garbage_collector().statistics()?;
+    let safepoint_ms = i64::try_from(stats.total_safepoint_time_ns / 1_000_000).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(uptime_ms.saturating_sub(safepoint_ms))))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getTotalClassCount()J", Any)]
 pub fn get_total_class_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let count = i64::try_from(vm.metrics().total_loaded_classes.load(Ordering::Relaxed))
+        .unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getTotalCompileTime()J", Any)]
 pub fn get_total_compile_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().total_compile_time_ms())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getTotalSafepointTime()J", Any)]
 pub fn get_total_safepoint_time<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let stats = thread.vm()?.garbage_collector().statistics()?;
+    let ms = i64::try_from(stats.total_safepoint_time_ns / 1_000_000).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(ms)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getTotalThreadCount()J", Any)]
@@ -237,49 +239,65 @@ pub async fn get_total_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let count = vm.thread_handles().read().await.len().max(1);
-    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    let live = vm.thread_handles().read().await.len().max(1);
+    let total = vm
+        .metrics()
+        .total_started_threads
+        .load(Ordering::Relaxed)
+        .max(u64::try_from(live).unwrap_or(1));
+    let count = i64::try_from(total).unwrap_or(i64::MAX);
     Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getUnloadedClassCount()J", Any)]
 pub fn get_unloaded_class_count<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let count =
+        i64::try_from(vm.metrics().unloaded_classes.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(count)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getUnloadedClassSize()J", Any)]
 pub fn get_unloaded_class_size<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    let vm = thread.vm()?;
+    let size = i64::try_from(vm.metrics().unloaded_class_bytes.load(Ordering::Relaxed))
+        .unwrap_or(i64::MAX);
+    Ok(Some(Value::Long(size)))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getUptime0()J", Any)]
 pub fn get_uptime_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(uptime_millis())))
+    let vm = thread.vm()?;
+    Ok(Some(Value::Long(vm.metrics().uptime_ms())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getVerboseClass()Z", Any)]
 pub fn get_verbose_class<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(
+        vm.metrics().verbose_class.load(Ordering::Relaxed),
+    )))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getVerboseGC()Z", Any)]
 pub fn get_verbose_gc<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(vm.garbage_collector().verbose())))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.getVersion0()Ljava/lang/String;", Any)]
@@ -319,8 +337,21 @@ pub async fn init_optional_support_fields<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let class = thread.class("sun/management/VMManagementImpl").await?;
-    let _ = class.set_static_value("objectMonitorUsageSupport", Value::from(true));
-    let _ = class.set_static_value("synchronizerUsageSupport", Value::from(true));
+    let cpu_time_supported = !cfg!(target_family = "wasm");
+    for (field, supported) in [
+        ("compTimeMonitoringSupport", true),
+        ("threadContentionMonitoringSupport", true),
+        ("currentThreadCpuTimeSupport", cpu_time_supported),
+        ("otherThreadCpuTimeSupport", cpu_time_supported),
+        ("bootClassPathSupport", true), // JDK 8 only; silently ignored on JDK 11+
+        ("objectMonitorUsageSupport", true),
+        ("synchronizerUsageSupport", true),
+        ("threadAllocatedMemorySupport", true),
+        ("gcNotificationSupport", true),
+        ("remoteDiagnosticCommandsSupport", true),
+    ] {
+        let _ = class.set_static_value(field, Value::from(supported));
+    }
     Ok(None)
 }
 
@@ -329,10 +360,15 @@ pub async fn init_optional_support_fields<T: Thread + 'static>(
     Any
 )]
 pub fn is_thread_allocated_memory_enabled<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(
+        vm.metrics()
+            .thread_allocated_memory_enabled
+            .load(Ordering::Relaxed),
+    )))
 }
 
 #[intrinsic_method(
@@ -340,18 +376,26 @@ pub fn is_thread_allocated_memory_enabled<T: Thread + 'static>(
     Any
 )]
 pub fn is_thread_contention_monitoring_enabled<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .load(Ordering::Relaxed),
+    )))
 }
 
 #[intrinsic_method("sun/management/VMManagementImpl.isThreadCpuTimeEnabled()Z", Any)]
 pub fn is_thread_cpu_time_enabled<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(
+        vm.metrics().thread_cpu_time_enabled.load(Ordering::Relaxed),
+    )))
 }
 
 #[cfg(test)]
@@ -382,7 +426,7 @@ mod tests {
         let value = get_class_initialization_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -391,7 +435,7 @@ mod tests {
         let value = get_class_loading_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -400,7 +444,7 @@ mod tests {
         let value = get_class_verification_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -419,7 +463,7 @@ mod tests {
         let value = get_initialized_class_count(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") > 0);
     }
 
     #[tokio::test]
@@ -438,7 +482,7 @@ mod tests {
         let value = get_loaded_class_size(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") > 0);
     }
 
     #[tokio::test]
@@ -447,7 +491,7 @@ mod tests {
         let value = get_method_data_size(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") > 0);
     }
 
     #[tokio::test]
@@ -481,7 +525,7 @@ mod tests {
         let value = get_safepoint_count(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -490,7 +534,7 @@ mod tests {
         let value = get_safepoint_sync_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -508,7 +552,7 @@ mod tests {
         let value = get_total_application_non_stopped_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -517,7 +561,7 @@ mod tests {
         let value = get_total_class_count(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") > 0);
     }
 
     #[tokio::test]
@@ -526,7 +570,7 @@ mod tests {
         let value = get_total_compile_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -535,7 +579,7 @@ mod tests {
         let value = get_total_safepoint_time(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert_eq!(0, value.as_i64().expect("long"));
+        assert!(value.as_i64().expect("long") >= 0);
     }
 
     #[tokio::test]
@@ -618,10 +662,28 @@ mod tests {
     #[tokio::test]
     async fn test_init_optional_support_fields() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let value = init_optional_support_fields(thread, Parameters::default())
+        let value = init_optional_support_fields(thread.clone(), Parameters::default())
             .await
             .expect("value");
         assert!(value.is_none());
+        let class = thread
+            .class("sun/management/VMManagementImpl")
+            .await
+            .expect("class");
+        assert!(
+            class
+                .static_value("threadAllocatedMemorySupport")
+                .expect("field")
+                .as_bool()
+                .expect("bool")
+        );
+        assert!(
+            class
+                .static_value("gcNotificationSupport")
+                .expect("field")
+                .as_bool()
+                .expect("bool")
+        );
     }
 
     #[tokio::test]
@@ -630,7 +692,7 @@ mod tests {
         let value = is_thread_allocated_memory_enabled(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert!(!value.as_bool().expect("bool"));
+        assert!(value.as_bool().expect("bool"));
     }
 
     #[tokio::test]
@@ -648,6 +710,9 @@ mod tests {
         let value = is_thread_cpu_time_enabled(thread, Parameters::default())
             .expect("value")
             .expect("value");
-        assert!(!value.as_bool().expect("bool"));
+        assert_eq!(
+            !cfg!(target_family = "wasm"),
+            value.as_bool().expect("bool")
+        );
     }
 }

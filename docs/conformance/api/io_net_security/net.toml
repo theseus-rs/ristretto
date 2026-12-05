@@ -38,3 +38,10 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "Socket and ServerSocket honor SO_TIMEOUT (SocketTimeoutException), TCP_NODELAY, SO_REUSEADDR, and TCP half-close."
+
+[[case]]
+id = "API.NET.EXTENDED_SOCKET_OPTIONS_AND_PROXY"
+spec = ["net"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "ExtendedSocketOptions TCP keepalive options round-trip when supported by the OS and ProxySelector.getDefault().select() returns a valid proxy list."

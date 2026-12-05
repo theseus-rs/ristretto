@@ -278,6 +278,7 @@ pub(crate) struct MockVm {
     stderr: Arc<sync::Mutex<dyn Write + Send + Sync>>,
     native_memory: NativeMemory,
     resource_manager: ResourceManager,
+    metrics: crate::VmMetrics,
     file_handles: HandleManager<i64, FileHandle>,
     #[cfg(not(target_family = "wasm"))]
     socket_handles: HandleManager<i32, SocketHandle>,
@@ -319,6 +320,7 @@ impl MockVm {
             stderr: Arc::new(sync::Mutex::new(Cursor::new(Vec::new()))),
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
+            metrics: crate::VmMetrics::new(),
             file_handles: HandleManager::new(),
             #[cfg(not(target_family = "wasm"))]
             socket_handles: HandleManager::new(),
@@ -509,6 +511,10 @@ impl VM for MockVm {
         &self.resource_manager
     }
 
+    fn metrics(&self) -> &crate::VmMetrics {
+        &self.metrics
+    }
+
     fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
         &self.file_handles
     }
@@ -580,6 +586,7 @@ impl MockVm {
             stderr: self.stderr.clone(),
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
+            metrics: crate::VmMetrics::new(),
             file_handles: HandleManager::new(),
             #[cfg(not(target_family = "wasm"))]
             socket_handles: HandleManager::new(),
@@ -602,6 +609,7 @@ pub(crate) struct MockThread {
     frames: Mutex<Vec<Arc<MockFrame>>>,
     interrupted: AtomicBool,
     fail_next_try_invoke: AtomicBool,
+    metrics: crate::ThreadMetrics,
 }
 
 impl MockThread {
@@ -621,6 +629,7 @@ impl MockThread {
             frames: Mutex::new(Vec::new()),
             interrupted: AtomicBool::new(false),
             fail_next_try_invoke: AtomicBool::new(false),
+            metrics: crate::ThreadMetrics::new(),
         })
     }
 
@@ -674,6 +683,10 @@ impl Thread for MockThread {
 
     fn id(&self) -> u64 {
         self.id
+    }
+
+    fn metrics(&self) -> &crate::ThreadMetrics {
+        &self.metrics
     }
 
     fn logical_thread_id(&self) -> u64 {

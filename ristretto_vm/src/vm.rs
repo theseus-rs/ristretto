@@ -84,6 +84,8 @@ pub struct VM {
     native_memory: NativeMemory,
     /// Per-VM type-erased resource storage for intrinsic subsystems.
     resource_manager: ResourceManager,
+    /// Per-VM telemetry and management metrics.
+    metrics: Arc<ristretto_types::VmMetrics>,
     /// The next thread ID
     next_thread_id: AtomicU64,
     /// The next NIO file descriptor
@@ -190,7 +192,8 @@ impl VM {
                 let method_registry = MethodRegistry::new(&java_class_file_version)?;
                 startup_trace!("[vm] method registry");
 
-                let compiler = Self::create_compiler(&configuration);
+                let metrics = Arc::new(ristretto_types::VmMetrics::new());
+                let compiler = Self::create_compiler(&configuration, metrics.clone());
                 #[cfg(feature = "execution-profile")]
                 let execution_recorder = compiler.as_ref().map_or_else(
                     || Arc::new(crate::execution_profile::Recorder::default()),
@@ -237,6 +240,7 @@ impl VM {
                     next_nio_fd: AtomicI32::new(ristretto_types::FIRST_NIO_FD),
                     native_memory: NativeMemory::new(),
                     resource_manager: ResourceManager::new(),
+                    metrics,
                     thread_handles: HandleManager::new(),
                     file_handles: HandleManager::new(),
                     #[cfg(not(target_family = "wasm"))]
@@ -468,7 +472,10 @@ impl VM {
     }
 
     /// Creates the JIT compiler.
-    fn create_compiler(configuration: &Configuration) -> Option<Compiler> {
+    fn create_compiler(
+        configuration: &Configuration,
+        metrics: Arc<ristretto_types::VmMetrics>,
+    ) -> Option<Compiler> {
         // Cranelift-generated code currently corrupts JVM state on the Windows ARM64 ABI during
         // sufficiently complex workloads such as javac. Keep this target on the interpreter until
         // the JIT ABI boundary is reliable there.
@@ -477,9 +484,10 @@ impl VM {
             return None;
         }
 
-        let compiler = Compiler::new(
+        let compiler = Compiler::with_metrics(
             configuration.batch_compilation(),
             configuration.interpreted(),
+            metrics,
         );
         if compiler.is_some()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1215,6 +1223,9 @@ impl VM {
         let java_version = self.java_class_file_version();
 
         let thread_class = thread.class("java.lang.Thread").await?;
+        if java_version <= &JAVA_17 {
+            let _ = thread_class.set_static_value("threadSeqNumber", Value::Long(thread_id));
+        }
         let mut new_thread = Object::new_in_async(&self.garbage_collector, thread_class).await?;
         new_thread.set_value("eetop", Value::Long(thread_id))?;
         new_thread.set_value("tid", Value::Long(thread_id))?;
@@ -1773,6 +1784,18 @@ impl ristretto_types::VM for VM {
         self.configuration.stderr()
     }
 
+    fn is_stdin_redirected(&self) -> bool {
+        self.configuration.is_stdin_redirected()
+    }
+
+    fn is_stdout_redirected(&self) -> bool {
+        self.configuration.is_stdout_redirected()
+    }
+
+    fn is_stderr_redirected(&self) -> bool {
+        self.configuration.is_stderr_redirected()
+    }
+
     fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
         Self::file_handles(self)
     }
@@ -1791,6 +1814,16 @@ impl ristretto_types::VM for VM {
 
     fn resource_manager(&self) -> &ResourceManager {
         &self.resource_manager
+    }
+
+    fn metrics(&self) -> &ristretto_types::VmMetrics {
+        &self.metrics
+    }
+
+    fn is_jit_enabled(&self) -> bool {
+        self.compiler
+            .as_ref()
+            .is_some_and(|compiler| !compiler.is_interpreted())
     }
 
     #[cfg(not(target_family = "wasm"))]

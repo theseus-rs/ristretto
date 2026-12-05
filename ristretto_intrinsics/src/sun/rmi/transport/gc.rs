@@ -1,3 +1,4 @@
+use crate::management::gc_age;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
@@ -11,10 +12,10 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn max_object_inspection_age<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(0)))
+    gc_age::max_object_inspection_age(thread.as_ref())
 }
 
 #[cfg(test)]
@@ -24,8 +25,10 @@ mod tests {
     #[tokio::test]
     async fn test_max_object_inspection_age() -> Result<()> {
         let (_vm, thread) = crate::test::java11_thread().await?;
-        let result = max_object_inspection_age(thread, Parameters::default())?;
-        assert_eq!(result, Some(Value::Long(0)));
+        let age = max_object_inspection_age(thread, Parameters::default())?
+            .expect("long")
+            .as_i64()?;
+        assert!(age >= 0);
         Ok(())
     }
 }

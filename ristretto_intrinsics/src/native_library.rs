@@ -309,6 +309,7 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "nio"
             | "prefs"
             | "sctp"
+            | "sunec"
             | "unpack"
             | "zip"
     ) || (FFM_SUPPORTED && stem == "fallbackLinker")

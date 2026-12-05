@@ -1,23 +1,73 @@
 use crate::jdk::internal::io::jdkconsoleimpl;
 use ristretto_classfile::VersionSpecification::{GreaterThanOrEqual, LessThanOrEqual};
-use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21};
+use ristretto_classfile::{JAVA_17, JAVA_21};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaObject;
-use ristretto_types::Thread;
-use ristretto_types::VM;
-use ristretto_types::{Parameters, Result};
-#[cfg(not(target_family = "wasm"))]
-use std::io::IsTerminal;
+use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 /// Bitmask constants matching `java.io.Console.TTY_*_MASK`.
-#[cfg(not(target_family = "wasm"))]
 const TTY_STDIN_MASK: i32 = 0x0000_0001;
-#[cfg(not(target_family = "wasm"))]
 const TTY_STDOUT_MASK: i32 = 0x0000_0002;
 #[cfg(not(target_family = "wasm"))]
 const TTY_STDERR_MASK: i32 = 0x0000_0004;
+
+fn host_tty_status<V: VM + ?Sized>(vm: &V) -> i32 {
+    #[cfg(all(target_family = "unix", not(target_family = "wasm")))]
+    {
+        use std::io::IsTerminal;
+        let mut bits = 0i32;
+        if !vm.is_stdin_redirected() && std::io::stdin().is_terminal() {
+            bits |= TTY_STDIN_MASK;
+        }
+        if !vm.is_stdout_redirected() && std::io::stdout().is_terminal() {
+            bits |= TTY_STDOUT_MASK;
+        }
+        if !vm.is_stderr_redirected() && std::io::stderr().is_terminal() {
+            bits |= TTY_STDERR_MASK;
+        }
+        bits
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[expect(unsafe_code, reason = "Win32 console standard-handle TTY check")]
+        fn is_win_console_handle(std_handle: u32) -> bool {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+            use windows_sys::Win32::System::Console::GetStdHandle;
+
+            // SAFETY: `GetStdHandle` and `GetFileType` are safe to query on standard handle IDs.
+            unsafe {
+                let handle = GetStdHandle(std_handle);
+                !handle.is_null()
+                    && handle != INVALID_HANDLE_VALUE
+                    && GetFileType(handle) == FILE_TYPE_CHAR
+            }
+        }
+        use windows_sys::Win32::System::Console::{
+            STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut bits = 0i32;
+        if !vm.is_stdin_redirected() && is_win_console_handle(STD_INPUT_HANDLE) {
+            bits |= TTY_STDIN_MASK;
+        }
+        if !vm.is_stdout_redirected() && is_win_console_handle(STD_OUTPUT_HANDLE) {
+            bits |= TTY_STDOUT_MASK;
+        }
+        if !vm.is_stderr_redirected() && is_win_console_handle(STD_ERROR_HANDLE) {
+            bits |= TTY_STDERR_MASK;
+        }
+        bits
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = vm;
+        0
+    }
+}
 
 /// Toggles terminal echo on standard input and returns the previous echo state.
 #[intrinsic_method("java/io/Console.echo(Z)Z", LessThanOrEqual(JAVA_17))]
@@ -25,7 +75,7 @@ pub fn echo<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let on: bool = parameters.pop_bool()?;
+    let on = parameters.pop_bool()?;
     let previous = jdkconsoleimpl::set_echo(on)?;
     Ok(Some(Value::from(previous)))
 }
@@ -84,20 +134,15 @@ fn property_console_encoding<T: Thread + 'static>(thread: &Arc<T>) -> Result<Str
 }
 
 /// Returns `true` when both standard input and standard output are attached to a terminal.
-#[intrinsic_method("java/io/Console.istty()Z", LessThanOrEqual(JAVA_11))]
+#[intrinsic_method("java/io/Console.istty()Z", LessThanOrEqual(JAVA_21))]
 pub fn istty<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        Ok(Some(Value::from(is_terminal)))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        Ok(Some(Value::from(false)))
-    }
+    let vm = thread.vm()?;
+    let bits = host_tty_status(vm.as_ref());
+    let both = (bits & (TTY_STDIN_MASK | TTY_STDOUT_MASK)) == (TTY_STDIN_MASK | TTY_STDOUT_MASK);
+    Ok(Some(Value::from(both)))
 }
 
 /// Returns a bitmask describing which standard streams are attached to a terminal.
@@ -107,27 +152,11 @@ pub fn istty<T: Thread + 'static>(
 /// - Bit 2 (`0x4`): standard error
 #[intrinsic_method("java/io/Console.ttyStatus()I", GreaterThanOrEqual(JAVA_17))]
 pub fn tty_status<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let mut status = 0i32;
-        if std::io::stdin().is_terminal() {
-            status |= TTY_STDIN_MASK;
-        }
-        if std::io::stdout().is_terminal() {
-            status |= TTY_STDOUT_MASK;
-        }
-        if std::io::stderr().is_terminal() {
-            status |= TTY_STDERR_MASK;
-        }
-        Ok(Some(Value::from(status)))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        Ok(Some(Value::from(0i32)))
-    }
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(host_tty_status(vm.as_ref()))))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -136,7 +165,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_echo() -> Result<()> {
-        let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
+        let (_vm, thread) = crate::test::java17_thread().await?;
         let mut parameters = Parameters::default();
         parameters.push_bool(true);
         // When stdin is not attached to a TTY (e.g., CI), the underlying syscall returns an
@@ -160,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_encoding() -> Result<()> {
-        let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
+        let (_vm, thread) = crate::test::java21_thread().await?;
         let value = encoding(thread, Parameters::default())
             .await?
             .expect("encoding");
@@ -170,36 +199,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tty_status() -> Result<()> {
-        let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
-        let value = tty_status(thread, Parameters::default())?.expect("tty_status");
-        let status = value.as_i32()?;
-        let mut expected = 0i32;
-        if std::io::stdin().is_terminal() {
-            expected |= TTY_STDIN_MASK;
-        }
-        if std::io::stdout().is_terminal() {
-            expected |= TTY_STDOUT_MASK;
-        }
-        if std::io::stderr().is_terminal() {
-            expected |= TTY_STDERR_MASK;
-        }
-        assert_eq!(expected, status);
+    async fn test_tty_status_and_istty_consistency() -> Result<()> {
+        let (_vm, thread) = crate::test::java21_thread().await?;
+        let status = tty_status(Arc::clone(&thread), Parameters::default())?
+            .expect("tty_status")
+            .as_i32()?;
         assert_eq!(
             0,
             status & !(TTY_STDIN_MASK | TTY_STDOUT_MASK | TTY_STDERR_MASK)
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_istty() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = istty(thread, Parameters::default())?.expect("istty");
-        let is_tty = result.as_bool()?;
-        let expected_is_terminal =
-            std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        assert_eq!(expected_is_terminal, is_tty);
+        let is_tty = istty(thread, Parameters::default())?
+            .expect("istty")
+            .as_bool()?;
+        assert_eq!(
+            is_tty,
+            (status & (TTY_STDIN_MASK | TTY_STDOUT_MASK)) == (TTY_STDIN_MASK | TTY_STDOUT_MASK)
+        );
         Ok(())
     }
 }

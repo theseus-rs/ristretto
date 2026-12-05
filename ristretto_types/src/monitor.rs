@@ -218,6 +218,12 @@ impl Monitor {
         Ok(saved_count)
     }
 
+    /// Returns the logical thread ID currently owning this monitor, if any.
+    #[must_use]
+    pub fn owner_thread_id(&self) -> Option<u64> {
+        *self.owner.lock()
+    }
+
     /// Clear any retained virtual thread references during VM shutdown.
     pub fn clear(&self) {
         self.vt_entry_waiters.lock().clear();

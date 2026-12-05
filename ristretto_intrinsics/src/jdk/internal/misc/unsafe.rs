@@ -1713,6 +1713,23 @@ pub fn page_size<T: Thread + 'static>(
     Ok(Some(Value::Int(page_size)))
 }
 
+struct ParkGuard<'a> {
+    carrier: Value,
+    metrics: &'a ristretto_types::ThreadMetrics,
+    track_time: bool,
+    started_at: Option<std::time::Instant>,
+}
+
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        let _ = set_thread_status(&self.carrier, ThreadState::RUNNABLE);
+        let elapsed_ns = self.started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        self.metrics.record_waited(elapsed_ns, self.track_time);
+    }
+}
+
 #[intrinsic_method("jdk/internal/misc/Unsafe.park(ZJ)V", GreaterThanOrEqual(JAVA_11))]
 pub async fn park<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1725,14 +1742,28 @@ pub async fn park<T: Thread + 'static>(
     }
     let time = u64::try_from(raw_time)?;
     let carrier_object = thread.carrier_object().await;
+    let track_time = thread.vm().is_ok_and(|vm| {
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
     let state = if time == 0 {
         ThreadState::WAITING
     } else {
         ThreadState::TIMED_WAITING
     };
     let _ = set_thread_status(&carrier_object, state);
+    let _guard = ParkGuard {
+        carrier: carrier_object,
+        metrics: thread.metrics(),
+        track_time,
+        started_at: if track_time {
+            ristretto_types::metrics::monotonic_now()
+        } else {
+            None
+        },
+    };
     thread.park(is_absolute, time).await?;
-    let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
     Ok(None)
 }
 

@@ -259,6 +259,8 @@ impl Tlab {
                 (*header).init(mark_word, type_id, aux);
             }
             collector.record_object_allocated(1);
+            slot.total_allocated_bytes
+                .fetch_add(aligned as u64, Ordering::Relaxed);
             return Ok(HeapRef(header));
         }
 
@@ -296,6 +298,8 @@ impl Tlab {
                 }
             }
             collector.record_tlab_managed_bytes(bytes);
+            slot.total_allocated_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
         }
         if objs != 0 {
             self.local_alloc_objects = 0;
@@ -684,6 +688,25 @@ impl ExecutionContext {
         &self.inner.slot
     }
 
+    /// Returns the cumulative number of bytes allocated by this execution context.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        let flushed = self
+            .inner
+            .slot
+            .total_allocated_bytes
+            .load(Ordering::Relaxed);
+        let pending = self
+            .inner
+            .slot
+            .tlab
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|t| t.local_alloc_bytes as u64))
+            .unwrap_or(0);
+        flushed.saturating_add(pending)
+    }
+
     /// Temporarily detaches this thread's active scope across `operation` (such as a nested
     /// `block_in_place` waiting on `Thread.sleep` or class loading) so parked threads never
     /// delay zero-STW GC handshakes.
@@ -956,6 +979,10 @@ impl ExecutionContext {
             (*header).init(mark_word, type_id, aux);
         }
         collector.record_object_allocated(1);
+        self.inner
+            .slot
+            .total_allocated_bytes
+            .fetch_add(aligned as u64, Ordering::Relaxed);
         let href = HeapRef(header);
         if (extra_flags & crate::header::IS_REFERENCE_BIT) != 0 {
             collector.register_flat_reference(href.0);

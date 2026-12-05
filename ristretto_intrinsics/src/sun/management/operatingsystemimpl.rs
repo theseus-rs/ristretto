@@ -1,10 +1,10 @@
+use crate::management::os;
 use ristretto_classfile::JAVA_8;
 #[cfg(target_family = "unix")]
 use ristretto_classfile::VersionSpecification::Equal;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -17,10 +17,7 @@ pub fn get_committed_virtual_memory_size_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getCommittedVirtualMemorySize0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::committed_virtual_memory_size())))
 }
 
 #[intrinsic_method(
@@ -31,10 +28,7 @@ pub fn get_free_physical_memory_size_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getFreePhysicalMemorySize0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::free_physical_memory_size())))
 }
 
 #[intrinsic_method(
@@ -45,10 +39,7 @@ pub fn get_free_swap_space_size_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getFreeSwapSpaceSize0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::free_swap_space_size())))
 }
 
 #[cfg(target_family = "unix")]
@@ -60,10 +51,7 @@ pub fn get_host_configured_cpu_count_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getHostConfiguredCpuCount0()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(os::host_configured_cpu_count())))
 }
 
 #[cfg(target_family = "unix")]
@@ -75,10 +63,7 @@ pub fn get_host_online_cpu_count_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getHostOnlineCpuCount0()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(os::host_online_cpu_count())))
 }
 
 #[cfg(target_family = "unix")]
@@ -90,10 +75,7 @@ pub fn get_host_total_cpu_ticks_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getHostTotalCpuTicks0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::host_total_cpu_ticks())))
 }
 
 #[cfg(target_family = "unix")]
@@ -105,10 +87,7 @@ pub fn get_max_file_descriptor_count_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getMaxFileDescriptorCount0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::max_file_descriptor_count())))
 }
 
 #[cfg(target_family = "unix")]
@@ -120,10 +99,7 @@ pub fn get_open_file_descriptor_count_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getOpenFileDescriptorCount0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::open_file_descriptor_count())))
 }
 
 #[intrinsic_method(
@@ -131,13 +107,11 @@ pub fn get_open_file_descriptor_count_0<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn get_process_cpu_load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getProcessCpuLoad0()D".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    Ok(Some(Value::Double(os::process_cpu_load(vm.as_ref()))))
 }
 
 #[intrinsic_method(
@@ -148,10 +122,7 @@ pub fn get_process_cpu_time_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getProcessCpuTime0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::process_cpu_time_ns())))
 }
 
 #[cfg(target_family = "unix")]
@@ -160,14 +131,15 @@ pub fn get_process_cpu_time_0<T: Thread + 'static>(
     Equal(JAVA_8)
 )]
 pub fn get_single_cpu_load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _cpu_num = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getSingleCpuLoad0(I)D".to_string(),
-    )
-    .into())
+    let cpu_num = parameters.pop_int()?;
+    let vm = thread.vm()?;
+    Ok(Some(Value::Double(os::single_cpu_load(
+        vm.as_ref(),
+        cpu_num,
+    ))))
 }
 
 #[intrinsic_method(
@@ -175,13 +147,11 @@ pub fn get_single_cpu_load_0<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn get_system_cpu_load_0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getSystemCpuLoad0()D".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    Ok(Some(Value::Double(os::system_cpu_load(vm.as_ref()))))
 }
 
 #[intrinsic_method(
@@ -192,10 +162,7 @@ pub fn get_total_physical_memory_size_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getTotalPhysicalMemorySize0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::total_physical_memory_size())))
 }
 
 #[intrinsic_method(
@@ -206,10 +173,7 @@ pub fn get_total_swap_space_size_0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.management.OperatingSystemImpl.getTotalSwapSpaceSize0()J".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Long(os::total_swap_space_size())))
 }
 
 #[intrinsic_method(
@@ -228,150 +192,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_get_committed_virtual_memory_size_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_committed_virtual_memory_size_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getCommittedVirtualMemorySize0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_free_physical_memory_size_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_free_physical_memory_size_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getFreePhysicalMemorySize0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_free_swap_space_size_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_free_swap_space_size_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getFreeSwapSpaceSize0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_host_configured_cpu_count_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_host_configured_cpu_count_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getHostConfiguredCpuCount0()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_host_online_cpu_count_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_host_online_cpu_count_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getHostOnlineCpuCount0()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_host_total_cpu_ticks_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_host_total_cpu_ticks_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getHostTotalCpuTicks0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_max_file_descriptor_count_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_max_file_descriptor_count_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getMaxFileDescriptorCount0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_open_file_descriptor_count_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_open_file_descriptor_count_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getOpenFileDescriptorCount0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_process_cpu_load_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_process_cpu_load_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getProcessCpuLoad0()D",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_process_cpu_time_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_process_cpu_time_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getProcessCpuTime0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_single_cpu_load_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_single_cpu_load_0(thread, Parameters::new(vec![Value::Int(0)]));
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getSingleCpuLoad0(I)D",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_system_cpu_load_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_system_cpu_load_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getSystemCpuLoad0()D",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_total_physical_memory_size_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_total_physical_memory_size_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getTotalPhysicalMemorySize0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_total_swap_space_size_0() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_total_swap_space_size_0(thread, Parameters::default());
-        assert_eq!(
-            "sun.management.OperatingSystemImpl.getTotalSwapSpaceSize0()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_initialize_0() -> Result<()> {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = initialize_0(thread, Parameters::default())?;
-        assert_eq!(result, None);
+    async fn test_java8_operating_system_queries() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        assert!(initialize_0(thread.clone(), Parameters::default())?.is_none());
+        let total = get_total_physical_memory_size_0(thread.clone(), Parameters::default())?
+            .expect("long")
+            .as_i64()?;
+        assert!(total > 0);
+        let free = get_free_physical_memory_size_0(thread.clone(), Parameters::default())?
+            .expect("long")
+            .as_i64()?;
+        assert!(free >= 0 && free <= total);
+        let _ = get_committed_virtual_memory_size_0(thread.clone(), Parameters::default())?;
+        let _ = get_total_swap_space_size_0(thread.clone(), Parameters::default())?;
+        let _ = get_free_swap_space_size_0(thread.clone(), Parameters::default())?;
+        let _ = get_process_cpu_time_0(thread.clone(), Parameters::default())?;
+        let _ = get_process_cpu_load_0(thread.clone(), Parameters::default())?;
+        let _ = get_system_cpu_load_0(thread.clone(), Parameters::default())?;
+        let _ = get_host_configured_cpu_count_0(thread.clone(), Parameters::default())?;
+        let _ = get_host_online_cpu_count_0(thread.clone(), Parameters::default())?;
+        let _ = get_host_total_cpu_ticks_0(thread.clone(), Parameters::default())?;
+        let _ = get_max_file_descriptor_count_0(thread.clone(), Parameters::default())?;
+        let _ = get_open_file_descriptor_count_0(thread.clone(), Parameters::default())?;
+        let _ = get_single_cpu_load_0(thread, Parameters::new(vec![Value::Int(0)]))?;
         Ok(())
     }
 }

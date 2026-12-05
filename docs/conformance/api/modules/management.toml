@@ -35,3 +35,26 @@ java = "$all"
 jvm_args = ["-ea", "-Dconformance.runtime.arg=verified"]
 evidence = ["Test.java#main"]
 expect = "RuntimeMXBean.getInputArguments() reports JVM runtime arguments passed on startup."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_MXBEANS_EXTENDED"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MemoryPoolMXBeans, com.sun.management GarbageCollectorMXBean/GcInfo, OperatingSystemMXBean, ThreadMXBean allocated/CPU metrics, and HotSpotDiagnosticMXBean VM options obey spec."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_DIAGNOSTIC_COMMANDS"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Platform DiagnosticCommand MBean exposes command metadata and executes help, vmVersion, vmUptime, vmFlags, and threadPrint."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_THREAD_DEADLOCK_AND_MONITORS"
+spec = ["mgmt"]
+java = "$all"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "ThreadMXBean.dumpAllThreads reports held object monitors and contention counts accurately across threads."

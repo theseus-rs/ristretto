@@ -380,24 +380,34 @@ pub(crate) struct MonitorGuard(Option<Box<MethodMonitor>>);
 
 #[derive(Debug)]
 struct MethodMonitor {
+    monitor_id: i64,
     monitor: Arc<ristretto_types::monitor::Monitor>,
     thread_id: u64,
     released: bool,
-    _object: Value,
+    object: Value,
 }
 
 impl MonitorGuard {
     pub(crate) fn held(
+        monitor_id: i64,
         monitor: Arc<ristretto_types::monitor::Monitor>,
         thread_id: u64,
         object: Value,
     ) -> Self {
         Self(Some(Box::new(MethodMonitor {
+            monitor_id,
             monitor,
             thread_id,
             released: false,
-            _object: object,
+            object,
         })))
+    }
+
+    fn monitor_info(&self) -> Option<(i64, Value)> {
+        self.0
+            .as_ref()
+            .filter(|m| !m.released)
+            .map(|m| (m.monitor_id, m.object.clone()))
     }
 
     fn is_held(&self) -> bool {
@@ -887,6 +897,7 @@ pub struct Thread {
     transforming_classes: Mutex<HashSet<(Option<ristretto_gc::ObjectId>, String)>>,
     verifying_classes: Mutex<HashSet<usize>>,
     park_state: ParkState,
+    pub(crate) metrics: ristretto_types::ThreadMetrics,
 }
 
 impl Thread {
@@ -1001,6 +1012,7 @@ impl Thread {
             transforming_classes: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
+            metrics: ristretto_types::ThreadMetrics::new(),
         });
         if let Some(context) = &thread.gc_context {
             let weak_thread = Arc::downgrade(&thread);
@@ -1657,7 +1669,12 @@ impl Thread {
             verifying: &self.verifying_classes,
             class_ptr: Some(class_ptr),
         };
+        let verify_start = ristretto_types::metrics::monotonic_now();
         let verification_result = self.verify_class_with_demand_loading(class).await;
+        if let Some(start) = verify_start {
+            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            ristretto_types::VM::metrics(&**vm).record_class_verified(elapsed_ns);
+        }
         if let Err(error) = class.verify_cached_with(|| verification_result) {
             let class_name = class.name();
             return Err(VerifyError(format!(
@@ -1668,6 +1685,7 @@ impl Thread {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines)]
     #[async_method]
     async fn link_class(&self, class: Arc<Class>) -> Result<Arc<Class>> {
         let vm = self.vm()?;
@@ -1692,6 +1710,7 @@ impl Thread {
             self.verify_class_if_needed(&vm, &class).await?;
             return Ok(class);
         }
+        let link_start = ristretto_types::metrics::monotonic_now();
 
         let derivation_guard = if class.is_array() || class.is_primitive() {
             None
@@ -1768,6 +1787,23 @@ impl Thread {
         drop(derivation_guard);
         self.verify_class_if_needed(&vm, &class).await?;
         class.finalize_field_layout()?;
+        let method_bytes: u64 = class
+            .methods()
+            .iter()
+            .map(|m| m.code().len() as u64 + 64)
+            .sum();
+        let total_bytes = 256u64
+            .saturating_add((class.class_file().constant_pool.len() as u64).saturating_mul(24))
+            .saturating_add((class.class_file().fields.len() as u64).saturating_mul(48))
+            .saturating_add(method_bytes);
+        let elapsed_ns = link_start.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        ristretto_types::VM::metrics(&*vm).record_class_loaded(
+            total_bytes,
+            method_bytes,
+            elapsed_ns,
+        );
         Ok(class)
     }
 
@@ -1958,6 +1994,7 @@ impl Thread {
             class,
             thread_id: self.logical_thread_id(),
         };
+        let init_start = ristretto_types::metrics::monotonic_now();
         let result = self.initialize_class_contents(class).await;
         if let Err(error) = &result
             && matches!(
@@ -1966,6 +2003,13 @@ impl Thread {
             )
         {
             class.fail_initialization(error.to_string())?;
+        } else if result.is_ok()
+            && let Ok(vm) = self.vm()
+        {
+            let elapsed_ns = init_start.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
+            ristretto_types::VM::metrics(&*vm).record_class_initialized(elapsed_ns);
         }
         result
     }
@@ -2288,12 +2332,53 @@ impl Thread {
         let Some(id) = get_monitor_id(&owner) else {
             return Ok(MonitorGuard::default());
         };
-        let monitor = self.vm()?.monitor_registry().monitor(id);
+        let vm = self.vm()?;
+        let monitor = vm.monitor_registry().monitor(id);
         let logical_id = self.logical_thread_id();
         if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
+            struct SyncBlockedGuard<'a> {
+                carrier: Value,
+                metrics: &'a ristretto_types::ThreadMetrics,
+                track_time: bool,
+                started_at: Option<std::time::Instant>,
+            }
+            impl Drop for SyncBlockedGuard<'_> {
+                fn drop(&mut self) {
+                    let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+                        &self.carrier,
+                        ristretto_intrinsics::java::lang::thread::ThreadState::RUNNABLE,
+                    );
+                    self.metrics.clear_waiting_monitor();
+                    let elapsed_ns = self.started_at.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                    });
+                    self.metrics.record_blocked(elapsed_ns, self.track_time);
+                }
+            }
+            let carrier = self.carrier_object().await;
+            let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+                &carrier,
+                ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
+            );
+            let track_time = ristretto_types::VM::metrics(&*vm)
+                .thread_contention_monitoring_enabled
+                .load(Ordering::Relaxed);
+            self.metrics
+                .set_waiting_monitor(id, Value::Object(Some(owner.rooted_clone())), true);
+            let _guard = SyncBlockedGuard {
+                carrier,
+                metrics: &self.metrics,
+                track_time,
+                started_at: if track_time {
+                    ristretto_types::metrics::monotonic_now()
+                } else {
+                    None
+                },
+            };
             monitor.acquire(logical_id).await?;
         }
         Ok(MonitorGuard::held(
+            id,
             monitor,
             logical_id,
             Value::Object(Some(owner)),
@@ -3434,6 +3519,33 @@ impl ristretto_types::Thread for Thread {
             f();
         }
     }
+
+    fn metrics(&self) -> &ristretto_types::ThreadMetrics {
+        &self.metrics
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.gc_context
+            .as_ref()
+            .map_or(0, ristretto_gc::ExecutionContext::allocated_bytes)
+    }
+
+    fn held_monitors(&self) -> Vec<(i64, Value, i32)> {
+        let mut result = Vec::new();
+        {
+            let stack = self.stack.read();
+            let total = stack.entries.len();
+            for (idx, entry) in stack.entries.iter().enumerate() {
+                if let Some((monitor_id, obj)) = entry.monitor.monitor_info() {
+                    let depth =
+                        i32::try_from(total.saturating_sub(1).saturating_sub(idx)).unwrap_or(-1);
+                    result.push((monitor_id, obj, depth));
+                }
+            }
+        }
+        result.extend(self.explicit_monitors.snapshot_held());
+        result
+    }
 }
 
 #[cfg(all(test, any(not(target_family = "wasm"), target_os = "wasi")))]
@@ -4016,7 +4128,7 @@ mod tests {
                 frame,
                 FrameState::default(),
                 false,
-                MonitorGuard::held(monitor.clone(), thread.id(), Value::Object(None)),
+                MonitorGuard::held(1, monitor.clone(), thread.id(), Value::Object(None)),
                 None,
             )?;
         }
