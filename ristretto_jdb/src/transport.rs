@@ -68,7 +68,7 @@ impl<R: Read + Send> StreamTransportReader<R> {
 impl<R: Read + Send> TransportReader for StreamTransportReader<R> {
     fn read_packet(&mut self) -> Result<Packet> {
         let mut header = [0u8; HEADER_LEN];
-        read_exact_or_disconnect(&mut self.reader, &mut header)?;
+        read_exact_or_disconnect(&mut self.reader, &mut header, false)?;
         let declared_len = usize::try_from(u32::from_be_bytes([
             header[0], header[1], header[2], header[3],
         ]))
@@ -85,18 +85,21 @@ impl<R: Read + Send> TransportReader for StreamTransportReader<R> {
         if declared_len > HEADER_LEN
             && let Some(payload) = raw.get_mut(HEADER_LEN..)
         {
-            read_exact_or_disconnect(&mut self.reader, payload)?;
+            read_exact_or_disconnect(&mut self.reader, payload, true)?;
         }
         Packet::decode(&raw)
     }
 }
 
-fn read_exact_or_disconnect<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<()> {
-    let mut read_any = false;
+fn read_exact_or_disconnect<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    mut packet_started: bool,
+) -> Result<()> {
     while !buf.is_empty() {
         match reader.read(buf) {
             Ok(0) => {
-                return if read_any {
+                return if packet_started {
                     Err(Error::Protocol(
                         "unexpected EOF mid-JDWP packet".to_string(),
                     ))
@@ -105,7 +108,7 @@ fn read_exact_or_disconnect<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Resu
                 };
             }
             Ok(n) => {
-                read_any = true;
+                packet_started = true;
                 buf = buf
                     .get_mut(n..)
                     .ok_or_else(|| Error::Protocol("read slice out of bounds".to_string()))?;
@@ -799,6 +802,63 @@ mod tests {
         let mut reader = StreamTransportReader::new(Cursor::new(buf));
         assert_eq!(reader.read_packet().expect("read"), pkt);
         assert!(matches!(reader.read_packet(), Err(Error::Disconnected)));
+    }
+
+    #[test]
+    fn stream_distinguishes_a_clean_close_from_a_truncated_reply() {
+        let reply = Packet::Reply(ReplyPacket::ok(8, vec![1, 2, 3]));
+        let encoded = reply.encode().expect("encoded reply");
+        for length in [1, HEADER_LEN - 1, HEADER_LEN, HEADER_LEN + 1] {
+            let mut reader = StreamTransportReader::new(Cursor::new(
+                encoded.get(..length).expect("partial reply"),
+            ));
+            assert!(
+                matches!(reader.read_packet(), Err(Error::Protocol(message)) if message.contains("EOF"))
+            );
+        }
+        let mut reader = StreamTransportReader::new(Cursor::new(encoded));
+        assert_eq!(reader.read_packet().expect("complete reply"), reply);
+        assert!(matches!(reader.read_packet(), Err(Error::Disconnected)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn listening_connector_handshakes_then_reads_a_reply() {
+        let listener = SocketTransport::listen("0").expect("loopback listener");
+        let address = listener.local_addr().expect("bound address");
+        let reply = Packet::Reply(ReplyPacket::ok(42, vec![8]));
+        let expected = reply.clone();
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut socket = TcpStream::connect(address)?;
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            server_handshake(&mut socket)?;
+            StreamTransportWriter::new(socket).write_packet(&reply)
+        });
+        let transport = listener
+            .accept_with_timeout(Some(Duration::from_secs(10)))
+            .expect("debuggee connection");
+        assert!(
+            transport
+                .peer_addr()
+                .expect("connected peer")
+                .ip()
+                .is_loopback()
+        );
+        let (mut reader, _writer) = Box::new(transport).split().expect("split socket");
+        assert_eq!(reader.read_packet().expect("complete reply"), expected);
+        peer.join()
+            .expect("debuggee thread")
+            .expect("debuggee reply");
+        assert!(matches!(reader.read_packet(), Err(Error::Disconnected)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn listening_connector_times_out_without_a_debuggee() {
+        let listener = SocketTransport::listen("0").expect("loopback listener");
+        assert!(
+            matches!(listener.accept_with_timeout(Some(Duration::ZERO)), Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
+        );
     }
 
     #[test]

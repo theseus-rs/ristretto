@@ -21,7 +21,7 @@ spec = ["inst"]
 java = "$all"
 jvm_args = ["-javaagent:{class_dir}/agent.jar"]
 evidence = ["Test.java#main"]
-expect = "Instrumentation.redefineClasses and retransformClasses update hot JIT/inlined callees, preserve EMCP semantics for active frames, restore base bytes on retransform removal, and reject invalid or unmodifiable redefinitions."
+expect = "Instrumentation.redefineClasses and retransformClasses update hot JIT/inlined callees, preserve active frames, restore base bytes on retransform removal, and install Java code for a native declaration. A rejected change to a superclass, interface, field, or method preserves existing instances and every other class in the batch."
 
 [[case]]
 id = "API.MODULES.INSTRUMENT_SEARCH_AND_NATIVE_PREFIX"
@@ -37,4 +37,4 @@ spec = ["inst"]
 java = "$jdk11_plus"
 jvm_args = ["--add-exports=java.instrument/sun.instrument=ALL-UNNAMED", "--add-opens=java.instrument/sun.instrument=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
-expect = "InstrumentationImpl.loadAgent dynamically loads an agent JAR and invokes its agentmain entry point."
+expect = "InstrumentationImpl.loadAgent invokes agentmain with the manifest capabilities and resolves a relative Boot-Class-Path companion through the bootstrap loader."

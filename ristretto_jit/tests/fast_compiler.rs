@@ -316,6 +316,50 @@ fn large_shadow_frame_probestack_executes_safely() -> Result<()> {
 }
 
 #[test]
+fn jit_eligibility_distinguishes_declarations_from_bytecode_methods() -> Result<()> {
+    let mut cf = build_static_class("()V", &[Instruction::Return], None)?;
+    let mut declaration = cf.methods[0].clone();
+    declaration.attributes.clear();
+    for (flags, reason) in [
+        (MethodAccessFlags::NATIVE, "native_method"),
+        (MethodAccessFlags::ABSTRACT, "abstract_method"),
+        (MethodAccessFlags::empty(), "missing_code"),
+    ] {
+        declaration.access_flags = flags | MethodAccessFlags::PUBLIC;
+        assert_eq!(
+            FastCompiler::rejection_in(&cf, &declaration),
+            Some(CompilationRejection {
+                reason,
+                bytecode: None
+            })
+        );
+    }
+    let mut bytecode_method = cf.methods[0].clone();
+    bytecode_method.descriptor_index = cf.constant_pool.add_utf8("I")?;
+    assert_eq!(
+        FastCompiler::rejection_in(&cf, &bytecode_method),
+        Some(CompilationRejection {
+            reason: "invalid_descriptor",
+            bytecode: None
+        })
+    );
+    let signature = format!("({})V", "I".repeat(ristretto_jit::CALL_ARGUMENT_CAPACITY));
+    bytecode_method.descriptor_index = cf.constant_pool.add_utf8(&signature)?;
+    assert!(FastCompiler::can_compile(&cf, &bytecode_method));
+    bytecode_method
+        .access_flags
+        .remove(MethodAccessFlags::STATIC);
+    assert_eq!(
+        FastCompiler::rejection_in(&cf, &bytecode_method),
+        Some(CompilationRejection {
+            reason: "too_many_arguments",
+            bytecode: None
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn rejection_in_reports_exclusions() -> Result<()> {
     let sync_cf = build_static_class(
         "()V",

@@ -37,6 +37,26 @@ public class Test {
             int res = (Integer) m.invoke(null, i);
             Checks.assertEquals(res, i + 10, "nested jsr/ret result at " + i);
         }
+        for (String catchType : new String[] {"java/lang/ArithmeticException", null}) {
+            checkHandlerInSubroutine(catchType);
+        }
         System.out.println("JVMS.4.10.2.SUBROUTINE_DEEP passed");
+    }
+
+    private static void checkHandlerInSubroutine(String catchType) throws Exception {
+        ClassBuilder cb = ClassBuilder.of("SubroutineWithHandler").majorVersion(49);
+        cb.withMethod(ClassBuilder.ACC_PUBLIC | ClassBuilder.ACC_STATIC, "compute", "(I)I", 2, 3, c -> {
+            CodeBuilder.Label sub = c.newLabel(), start = c.newLabel(), end = c.newLabel(), handler = c.newLabel();
+            CodeBuilder.Label done = c.newLabel();
+            c.iconst(0).istore(1).jsrW(sub).jsr(sub).iload(1).ireturn();
+            c.label(sub).astore(2);
+            c.label(start).bipush(12).iload(0).idiv().label(end).iload(1).iadd().istore(1).gotoLabel(done);
+            c.label(handler).pop().iinc(1, 3).label(done).ret(2);
+            c.tryCatch(start, end, handler, catchType);
+        });
+        Class<?> cls = new MemoryLoader().define("SubroutineWithHandler", cb.build());
+        java.lang.reflect.Method compute = cls.getMethod("compute", int.class);
+        Checks.assertEquals(((Integer) compute.invoke(null, 3)).intValue(), 8, "normal return from both call sites");
+        Checks.assertEquals(((Integer) compute.invoke(null, 0)).intValue(), 6, "handler returns to both call sites");
     }
 }

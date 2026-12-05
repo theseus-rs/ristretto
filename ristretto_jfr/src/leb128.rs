@@ -519,6 +519,71 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "asserts decoded record fields")]
+    fn record_fields_can_be_reread_from_their_saved_offsets() -> Result<()> {
+        // A fixed-width record with a two-byte field followed by a four-byte field.
+        let data = [0x00, 0xf1, 0x23, 0x00, 0x00, 0x04, 0x56];
+        let mut reader = BinaryReader::at(&data, 1)?;
+        assert_eq!(reader.as_slice(), data);
+        assert_eq!(reader.read_u16(false)?, 0xf123);
+        let offset = reader.position();
+        assert_eq!(reader.read_u32(false)?, 0x456);
+        assert_eq!(reader.remaining(), 0);
+        assert!(matches!(reader.read_u8(), Err(Error::UnexpectedEof(_))));
+        assert!(matches!(
+            reader.set_position(data.len() + 1),
+            Err(Error::UnexpectedEof(_))
+        ));
+        assert_eq!(reader.position(), data.len());
+        reader.set_position(offset)?;
+        assert!(matches!(reader.read_bytes(5), Err(Error::UnexpectedEof(_))));
+        assert_eq!(reader.position(), offset);
+        assert_eq!(reader.read_bytes(4)?, &[0, 0, 4, 0x56]);
+        assert!(BinaryReader::at(&data, data.len()).is_ok());
+        assert!(matches!(
+            BinaryReader::at(&data, data.len() + 1),
+            Err(Error::UnexpectedEof(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, reason = "asserts decoded wire values")]
+    fn uncompressed_strings_distinguish_pool_references_and_supplementary_text() -> Result<()> {
+        // A char-array string containing one surrogate pair, a Latin-1 string, and a
+        // pool reference whose identifier exceeds the range of a signed Java long.
+        let bytes = [
+            4, 0, 0, 0, 2, 0xd8, 0x3c, 0xdf, 0x0d, 5, 0, 0, 0, 2, 0xe9, 0xff, 2, 0xfe, 0, 0, 0, 0,
+            0, 0, 1, 0, 1,
+        ];
+        let mut reader = BinaryReader::new(&bytes);
+        assert_eq!(
+            reader.read_string(false)?.into_inline().as_deref(),
+            Some("🌍")
+        );
+        assert_eq!(
+            reader.read_string(false)?.into_inline().as_deref(),
+            Some("éÿ")
+        );
+        let reference = reader.read_string(false)?;
+        assert_eq!(reference, RawString::ConstantPoolRef(0xfe00_0000_0000_0001));
+        assert_eq!(reference.into_inline(), None);
+        assert_eq!(reader.read_string(false)?.into_inline(), None);
+        assert_eq!(
+            reader.read_string(false)?.into_inline().as_deref(),
+            Some("")
+        );
+        assert_eq!(reader.remaining(), 0);
+        for incomplete in [&[3, 3, b'a'][..], &[4, 2, 65], &[5, 3, 0xff], &[2, 0x80]] {
+            assert!(matches!(
+                BinaryReader::new(incomplete).read_string(true),
+                Err(Error::UnexpectedEof(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_sized_record_boundaries() {
         for len in [0usize, 1, 125, 126, 127, 128, 16_380, 16_384] {
             let body = vec![0x5Au8; len];

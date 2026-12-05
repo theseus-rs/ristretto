@@ -178,3 +178,61 @@ pub(super) fn parse_watch_args(rest: &str) -> Result<(WatchKind, String, String)
     }
     Ok((kind, class_name.to_string(), field_name.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_specs_keep_thread_filters_separate_from_overload_selection() {
+        for (input, target, policy, thread) in [
+            (
+                "go 0X2A at example.Main: 17",
+                "example.Main:17",
+                SuspendPolicy::None,
+                Some(42),
+            ),
+            (
+                "thread 42 in example.Main.f(int[], java.lang.String...)",
+                "example.Main.f(int[],java.lang.String...)",
+                SuspendPolicy::EventThread,
+                Some(42),
+            ),
+            (
+                "in example.Main.f()",
+                "example.Main.f()",
+                SuspendPolicy::All,
+                None,
+            ),
+            (
+                "in example.Main.f",
+                "example.Main.f",
+                SuspendPolicy::All,
+                None,
+            ),
+        ] {
+            let (location, opts) = parse_stop_spec(input).expect(input);
+            assert_eq!(location.to_string(), target);
+            assert_eq!(opts.suspend_policy, policy);
+            assert_eq!(opts.thread_id, thread);
+        }
+    }
+
+    #[test]
+    fn incomplete_stop_commands_return_location_specific_diagnostics() {
+        for (command, diagnostic) in [
+            ("thread", "Usage: stop"),
+            ("0xZZ at Main:1", "Usage: stop"),
+            ("at", "missing breakpoint location"),
+            ("at Main:twelve", "invalid line number"),
+            ("at :12", "missing class name"),
+            ("in Main.run(int", "missing ')'"),
+            ("in Main", "invalid breakpoint location"),
+            ("in .run", "invalid method breakpoint"),
+            ("in Main.", "invalid method breakpoint"),
+        ] {
+            let error = parse_stop_spec(command).expect_err(command);
+            assert!(error.to_string().contains(diagnostic), "{command}: {error}");
+        }
+    }
+}

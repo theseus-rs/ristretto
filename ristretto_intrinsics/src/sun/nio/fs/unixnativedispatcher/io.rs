@@ -475,30 +475,38 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_family = "unix")]
-    async fn test_fopen_fclose_success() -> Result<()> {
-        let (vm, thread) = crate::test::java11_thread().await.expect("thread");
-        let temp_file = std::env::current_dir()
-            .unwrap()
-            .join("_test_fopen_fclose.tmp");
-        std::fs::write(&temp_file, b"fopen test").unwrap();
-        let path_addr = write_cstring_to_native(&*vm, temp_file.to_str().unwrap());
-        let mode_addr = write_cstring_to_native(&*vm, "r");
-        let mut params = Parameters::new(vec![]);
-        params.push_long(path_addr);
-        params.push_long(mode_addr);
-        let result = fopen_0(thread.clone(), params).await?;
-        let Some(Value::Long(fp)) = result else {
-            panic!("expected Long from fopen_0")
-        };
-        assert_ne!(fp, 0);
-
-        // Close via fclose_1 which now properly calls libc::fclose
-        let mut params = Parameters::new(vec![]);
-        params.push_long(fp);
-        let result = fclose_1(thread, params).await?;
-        assert_eq!(result, None);
-
-        let _ = std::fs::remove_file(&temp_file);
+    async fn file_line_lengths_track_stream_position_and_rewind_after_eof() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("lines");
+        std::fs::write(&path, b"first\n\nlast")?;
+        let path_address = write_cstring_to_native(&*vm, &path.to_string_lossy());
+        let mode_address = write_cstring_to_native(&*vm, "r");
+        let handle = fopen_0(
+            thread.clone(),
+            Parameters::new(vec![path_address.into(), mode_address.into()]),
+        )
+        .await?
+        .expect("open stream");
+        for expected in [6, 1, 4, -1, -1] {
+            assert_eq!(
+                getlinelen(thread.clone(), Parameters::new(vec![handle.clone()])).await?,
+                Some(Value::Int(expected))
+            );
+        }
+        rewind(thread.clone(), Parameters::new(vec![handle.clone()])).await?;
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![handle.clone()])).await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            fclose_1(thread.clone(), Parameters::new(vec![handle.clone()])).await?,
+            None
+        );
+        let error = getlinelen(thread, Parameters::new(vec![handle]))
+            .await
+            .expect_err("closed stream");
+        assert!(error.to_string().contains("UnixException"), "{error}");
         Ok(())
     }
 

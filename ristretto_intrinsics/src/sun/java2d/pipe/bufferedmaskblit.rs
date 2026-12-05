@@ -87,6 +87,89 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn mask_tile_encodes_cropped_premultiplied_pixels_and_strided_alpha() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let image = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[3.into(), 2.into(), 2.into()],
+            )
+            .await?; // TYPE_INT_ARGB
+        for (x, y, color) in [
+            (1, 0, 0xffff_0000u32),
+            (2, 0, 0xff00_ff00),
+            (1, 1, 0x8000_00ff),
+            (2, 1, 0xffff_ffff),
+        ] {
+            vm.invoke(
+                "java/awt/image/BufferedImage",
+                "setRGB(III)V",
+                &[
+                    image.clone(),
+                    x.into(),
+                    y.into(),
+                    color.cast_signed().into(),
+                ],
+            )
+            .await?;
+        }
+        let surface = vm
+            .try_invoke(
+                "sun/java2d/SurfaceData",
+                "getPrimarySurfaceData(Ljava/awt/Image;)Lsun/java2d/SurfaceData;",
+                &[image],
+            )
+            .await?;
+        let mask = Value::try_new_object_async(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::from(vec![9i8, -1, -128, 42, 0, -1]),
+        )
+        .await?;
+        let memory = vm.native_memory();
+        let buffer = memory.allocate(44).expect("render buffer");
+        memory.write_bytes(buffer, &[0x55; 44]);
+        let end = enqueue_tile(
+            thread,
+            Parameters::new(vec![
+                buffer.into(),
+                4.into(),
+                surface,
+                0i64.into(),
+                0.into(),
+                mask,
+                6.into(),
+                1.into(),
+                3.into(),
+                1.into(),
+                0.into(),
+                7.into(),
+                9.into(),
+                2.into(),
+                2.into(),
+            ]),
+        )?;
+        assert_eq!(end, Some(Value::Int(40)));
+        let words = [
+            0x5555_5555u32,
+            33,
+            7,
+            9,
+            2,
+            2,
+            0xffff_0000,
+            0x8000_8000,
+            0,
+            0xffff_ffff,
+            0x5555_5555,
+        ];
+        let expected: Vec<_> = words.into_iter().flat_map(u32::to_ne_bytes).collect();
+        assert_eq!(memory.read_bytes(buffer, 44), expected);
+        memory.free(buffer);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_enqueue_tile() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = enqueue_tile(

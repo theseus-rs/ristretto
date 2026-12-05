@@ -176,6 +176,15 @@ pub(crate) async fn check_connect<V: VM>(vm: &V, fd: i32, block: bool) -> Result
     }
 }
 
+fn accept_socket(socket: &Socket) -> std::io::Result<(Socket, SockAddr)> {
+    loop {
+        match socket.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+            result => return result,
+        }
+    }
+}
+
 fn accept_status(error: &std::io::Error) -> Result<i32> {
     match error.kind() {
         std::io::ErrorKind::WouldBlock => Ok(IOS_UNAVAILABLE),
@@ -281,7 +290,6 @@ async fn inet_address_value<T: Thread + 'static>(
     "sun/nio/ch/Net.accept(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I",
     GreaterThanOrEqual(JAVA_17)
 )]
-#[expect(clippy::too_many_lines)]
 pub async fn accept<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -292,134 +300,71 @@ pub async fn accept<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
 
-    // Check what type of socket this is and its non-blocking mode, then release the lock
-    let (is_tcp_listener, is_nonblocking, is_ipv6) = {
-        let guard = vm
-            .socket_handles()
-            .get(&fd)
-            .await
-            .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
-        (
-            guard.socket_type.as_tcp_listener().is_some(),
-            guard.non_blocking,
-            guard.is_ipv6,
-        )
-    };
+    let guard = vm
+        .socket_handles()
+        .get(&fd)
+        .await
+        .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
+    let is_ipv6 = guard.is_ipv6;
 
-    let (tokio_stream, addr) = if is_tcp_listener {
-        if is_nonblocking {
-            // Non-blocking: use raw fd to do immediate accept without tokio
-            let guard = vm
-                .socket_handles()
-                .get(&fd)
-                .await
-                .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
-            let sock = socket_from_type(&guard.socket_type);
-            drop(guard);
-
-            let accepted = loop {
-                match sock.accept() {
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
-                    result => break result,
-                }
-            };
-            match accepted {
-                Ok((new_socket, addr)) => {
-                    new_socket
-                        .set_nonblocking(true)
-                        .map_err(|e| InternalError(format!("accept: set_nonblocking: {e}")))?;
-                    let std_stream: std::net::TcpStream = new_socket.into();
-                    let stream = tokio::net::TcpStream::from_std(std_stream)
-                        .map_err(|e| InternalError(format!("accept: from_std: {e}")))?;
-                    (Some(stream), addr)
-                }
-                Err(error) => return Ok(Some(Value::Int(accept_status(&error)?))),
-            }
-        } else {
-            // Blocking: clone the Arc and accept without removing from the map
-            let listener = {
-                let guard = vm
-                    .socket_handles()
-                    .get(&fd)
-                    .await
-                    .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
-                guard
-                    .socket_type
-                    .as_tcp_listener()
-                    .ok_or_else(|| InternalError("expected TcpListener".to_string()))?
-                    .clone()
-            };
-
-            let result = loop {
-                match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
-                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
-                    Ok(result) => break result,
-                    Err(_) => {
-                        if socket_wait_interrupted(&thread, fd).await? {
-                            return Ok(Some(Value::Int(IOS_INTERRUPTED)));
-                        }
+    let (stream, addr) = if let Some(listener) = guard.socket_type.as_tcp_listener()
+        && !guard.non_blocking
+    {
+        let listener = listener.clone();
+        drop(guard);
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
+                Ok(Ok((stream, peer))) => break (stream, SockAddr::from(peer)),
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+                Ok(Err(error)) => return Ok(Some(Value::Int(accept_status(&error)?))),
+                Err(_) => {
+                    if socket_wait_interrupted(&thread, fd).await? {
+                        return Ok(Some(Value::Int(IOS_INTERRUPTED)));
                     }
                 }
-            };
-
-            match result {
-                Ok((stream, peer_addr)) => {
-                    let addr = SockAddr::from(peer_addr);
-                    (Some(stream), addr)
-                }
-                Err(error) => return Ok(Some(Value::Int(accept_status(&error)?))),
             }
         }
     } else {
-        // Raw socket fallback
-        let guard = vm
-            .socket_handles()
-            .get(&fd)
-            .await
-            .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
-        let Some(socket) = guard.socket_type.as_raw() else {
-            return Err(InternalError(
-                "expected TcpListener or Raw socket for accept".to_string(),
-            ));
+        let accepted = if guard.non_blocking
+            && matches!(
+                &guard.socket_type,
+                SocketType::TcpListener(_) | SocketType::Raw(_)
+            ) {
+            // Accept on the original nonblocking descriptor while the table keeps it alive.
+            // A duplicated Winsock listener can block waiting for its first connection.
+            let socket = socket_from_type(&guard.socket_type);
+            let result = accept_socket(&socket);
+            drop(guard);
+            result
+        } else {
+            let socket = guard.socket_type.as_raw().ok_or_else(|| {
+                InternalError("expected TcpListener or Raw socket for accept".to_string())
+            })?;
+            let cloned = socket
+                .try_clone()
+                .map_err(|e| InternalError(format!("accept: clone: {e}")))?;
+            drop(guard);
+            tokio::task::spawn_blocking(move || accept_socket(&cloned))
+                .await
+                .map_err(|e| InternalError(format!("accept: spawn: {e}")))?
         };
-        let cloned = socket
-            .try_clone()
-            .map_err(|e| InternalError(format!("accept: clone: {e}")))?;
-        drop(guard);
-
-        let accept_result = tokio::task::spawn_blocking(move || {
-            loop {
-                match cloned.accept() {
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
-                    result => break result,
-                }
-            }
-        })
-        .await
-        .map_err(|e| InternalError(format!("accept: spawn: {e}")))?;
-
-        match accept_result {
-            Ok((new_socket, addr)) => {
-                new_socket
-                    .set_nonblocking(true)
-                    .map_err(|e| InternalError(format!("accept: set_nonblocking: {e}")))?;
-                let std_stream: std::net::TcpStream = new_socket.into();
-                let stream = tokio::net::TcpStream::from_std(std_stream)
-                    .map_err(|e| InternalError(format!("accept: from_std: {e}")))?;
-                (Some(stream), addr)
-            }
+        let (socket, addr) = match accepted {
+            Ok(accepted) => accepted,
             Err(error) => return Ok(Some(Value::Int(accept_status(&error)?))),
-        }
+        };
+        socket
+            .set_nonblocking(true)
+            .map_err(|e| InternalError(format!("accept: set_nonblocking: {e}")))?;
+        let stream = tokio::net::TcpStream::from_std(socket.into())
+            .map_err(|e| InternalError(format!("accept: from_std: {e}")))?;
+        (stream, addr)
     };
 
     let new_fd = vm.next_nio_fd();
     set_fd(&new_fd_value, new_fd)?;
-
-    if let Some(stream) = tokio_stream {
-        let mut handle = SocketHandle::new(SocketType::TcpStream(Arc::new(stream)));
-        handle.is_ipv6 = is_ipv6;
-        vm.socket_handles().insert(new_fd, handle).await?;
-    }
+    let mut handle = SocketHandle::new(SocketType::TcpStream(Arc::new(stream)));
+    handle.is_ipv6 = is_ipv6;
+    vm.socket_handles().insert(new_fd, handle).await?;
 
     // Fill in isas[0] with the remote address as InetSocketAddress
     let port = addr.as_socket().map_or(0, |address| address.port());
@@ -876,7 +821,7 @@ pub async fn send_oob<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let byte = parameters.pop_int()?.to_ne_bytes()[0];
+    let byte = parameters.pop_int()?.to_le_bytes()[0];
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
@@ -1012,6 +957,124 @@ pub async fn socket_0<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn raw_listener_returns_the_accepted_peer_address_and_port() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let listener_fd = vm.next_nio_fd();
+        let mut handle = SocketHandle::new(SocketType::Raw(listener.into()));
+        handle.non_blocking = true;
+        vm.socket_handles().insert(listener_fd, handle).await?;
+        let server = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&server, listener_fd)?;
+        let accepted = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        let addresses = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((
+                thread.class("[Ljava/net/InetSocketAddress;").await?,
+                vec![Value::Object(None)],
+            ))?,
+        );
+        let arguments =
+            || Parameters::new(vec![server.clone(), accepted.clone(), addresses.clone()]);
+        // A blocking accept must fail the assertion without leaving the suite stuck.
+        let (start_peer, wait_for_accept) = std::sync::mpsc::channel::<()>();
+        let peer = tokio::task::spawn_blocking(move || {
+            let deadline = Duration::from_secs(10);
+            let _ = wait_for_accept.recv_timeout(deadline);
+            std::net::TcpStream::connect_timeout(&address, deadline)
+        });
+        let empty = accept(thread.clone(), arguments()).await?;
+        let _ = start_peer.send(());
+        let peer = peer.await.expect("peer task completed")?;
+        assert_eq!(empty, Some(Value::Int(IOS_UNAVAILABLE)));
+        assert_eq!(
+            accept(thread.clone(), arguments()).await?,
+            Some(Value::Int(1))
+        );
+        let remote = peer.local_addr()?;
+        let peer_port = Value::Int(i32::from(remote.port()));
+        let args = || Parameters::new(vec![accepted.clone()]);
+        assert_eq!(
+            local_port(thread.clone(), args()).await?,
+            Some(Value::Int(i32::from(address.port())))
+        );
+        assert_eq!(
+            remote_port(thread.clone(), args()).await?,
+            Some(peer_port.clone())
+        );
+        let inet = remote_inet_address(thread.clone(), args())
+            .await?
+            .expect("peer address");
+        let endpoint = addresses
+            .as_class_vec_ref()?
+            .1
+            .first()
+            .expect("accepted address")
+            .clone();
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/InetSocketAddress",
+                    "getPort()I",
+                    std::slice::from_ref(&endpoint)
+                )
+                .await?,
+            peer_port
+        );
+        let address_from_accept = thread
+            .try_invoke(
+                "java/net/InetSocketAddress",
+                "getAddress()Ljava/net/InetAddress;",
+                &[endpoint],
+            )
+            .await?;
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/InetAddress",
+                    "equals(Ljava/lang/Object;)Z",
+                    &[inet, address_from_accept]
+                )
+                .await?,
+            Value::from(true)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_ipv6_address_retains_the_interface_index() -> Result<()> {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let scoped = SockAddr::from(SocketAddrV6::new(address, 0, 0, 7));
+        let inet = inet_address_value(&thread, &scoped).await?;
+        assert_eq!(
+            thread
+                .try_invoke(
+                    "java/net/Inet6Address",
+                    "getScopeId()I",
+                    std::slice::from_ref(&inet)
+                )
+                .await?,
+            Value::Int(7)
+        );
+        let bytes = thread
+            .try_invoke("java/net/Inet6Address", "getAddress()[B", &[inet])
+            .await?;
+        assert_eq!(
+            &*bytes.as_byte_vec_ref()?,
+            &address.octets().map(u8::cast_signed)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_accept() {

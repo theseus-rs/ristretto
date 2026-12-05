@@ -366,21 +366,84 @@ pub fn get_still_active<T: Thread + 'static>(
     )))
 }
 
+/// Select a child's standard stream and retain the parent endpoint when the JDK requested a pipe.
+#[cfg(target_os = "windows")]
+fn child_standard_stream(
+    handle: i64,
+    input: bool,
+) -> std::io::Result<(std::fs::File, Option<std::fs::File>)> {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{AsHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if handle == -1 {
+        let (read, write) = io::pipe()?;
+        let read = File::from(OwnedHandle::from(read));
+        let write = File::from(OwnedHandle::from(write));
+        return Ok(if input {
+            (read, Some(write))
+        } else {
+            (write, Some(read))
+        });
+    }
+    let owned = match handle {
+        0 => io::stdin().as_handle().try_clone_to_owned()?,
+        1 => io::stdout().as_handle().try_clone_to_owned()?,
+        2 => io::stderr().as_handle().try_clone_to_owned()?,
+        _ => {
+            let mut duplicate = std::ptr::null_mut();
+            #[expect(unsafe_code)]
+            // SAFETY: DuplicateHandle validates the source handle and writes a new owned handle.
+            let result = unsafe {
+                let process = GetCurrentProcess();
+                DuplicateHandle(
+                    process,
+                    handle as HANDLE,
+                    process,
+                    &raw mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if result == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[expect(unsafe_code)]
+            // SAFETY: the successful duplication transferred ownership of this handle to the caller.
+            unsafe {
+                OwnedHandle::from_raw_handle(duplicate)
+            }
+        }
+    };
+    Ok((File::from(owned), None))
+}
+
 /// Creates a new process on Windows and returns its handle.
 #[cfg(target_os = "windows")]
 #[intrinsic_method(
     "java/lang/ProcessImpl.create(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[JZ)J",
     Any
 )]
-pub fn create<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn create<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    use ristretto_types::VM;
+    use ristretto_types::handles::{FileHandle, FileModeFlags};
     use std::os::windows::io::IntoRawHandle;
     use std::os::windows::process::CommandExt;
 
-    let _redirect_error_stream = parameters.pop_bool()?;
-    let std_handles_ref = parameters.pop_reference()?;
+    let redirect_error_stream = parameters.pop_bool()?;
+    let handles_array = parameters.pop()?;
+    let [stdin, stdout, stderr] = <[i64; 3]>::try_from(handles_array.as_long_vec_ref()?.as_ref())
+        .map_err(|_| {
+        ristretto_types::Error::InternalError(
+            "ProcessImpl requires three standard handles".to_string(),
+        )
+    })?;
     let dir_value = parameters.pop()?;
     let envblock_value = parameters.pop()?;
     let cmdstr = parameters.pop()?.as_string()?;
@@ -415,31 +478,39 @@ pub fn create<T: Thread + 'static>(
         command.current_dir(&dir);
     }
 
-    // Use null stdio - pipe handles are set to -1 in stdHandles
-    command.stdin(std::process::Stdio::null());
-    command.stdout(std::process::Stdio::null());
-    command.stderr(std::process::Stdio::null());
-
+    let vm = thread.vm()?;
+    let io_error =
+        |error: std::io::Error| ristretto_types::JavaError::IoException(error.to_string());
+    let (child_in, parent_in) = child_standard_stream(stdin, true).map_err(io_error)?;
+    let (child_out, parent_out) = child_standard_stream(stdout, false).map_err(io_error)?;
+    let (child_err, parent_err) = if redirect_error_stream {
+        (child_out.try_clone().map_err(io_error)?, None)
+    } else {
+        child_standard_stream(stderr, false).map_err(io_error)?
+    };
     let child = command
+        .stdin(child_in)
+        .stdout(child_out)
+        .stderr(child_err)
         .spawn()
-        .map_err(|e| ristretto_types::JavaError::IoException(e.to_string()))?;
-
-    // Extract the raw handle, transferring ownership away from Child.
-    // The handle must be closed later via closeHandle.
-    let raw_handle = child.into_raw_handle();
-    let handle = raw_handle as i64;
-
-    // Set stdHandles to -1 (null streams)
-    if let Some(handles_gc) = &std_handles_ref {
-        let mut guard = handles_gc.as_reference_mut()?;
-        if let FlatReferenceMut::LongArray(handles) = &mut guard {
-            for slot in handles.iter_mut().take(3) {
-                *slot = -1;
-            }
+        .map_err(io_error)?;
+    let mut result = [-1; 3];
+    for (slot, (endpoint, mode)) in result.iter_mut().zip([
+        (parent_in, FileModeFlags::empty()),
+        (parent_out, FileModeFlags::READ_ONLY),
+        (parent_err, FileModeFlags::READ_ONLY),
+    ]) {
+        if let Some(endpoint) = endpoint {
+            let file = tokio::fs::File::from_std(endpoint);
+            let fd = crate::java::io::filedescriptor::raw_file_descriptor(&file)?;
+            vm.file_handles()
+                .insert(fd, FileHandle::from((file, mode)))
+                .await?;
+            *slot = fd;
         }
     }
-
-    Ok(Some(Value::Long(handle)))
+    handles_array.as_long_vec_mut()?.copy_from_slice(&result);
+    Ok(Some(Value::Long(child.into_raw_handle() as i64)))
 }
 
 /// Gets the process ID from a Windows process handle.
@@ -957,15 +1028,72 @@ mod tests {
         let cmd = make_string(thread, "cmd.exe /C exit 0").await?;
         let env = Value::Object(None);
         let dir = Value::Object(None);
-        let std_handles = Value::new_object(gc, Reference::from(vec![0i64; 3]));
+        let std_handles = Value::new_object(gc, Reference::from(vec![0i64, 1, 2]));
         let mut params = Parameters::default();
         params.push(cmd);
         params.push(env);
         params.push(dir);
         params.push(std_handles);
         params.push_bool(false);
-        let result = create(thread.clone(), params)?.expect("handle");
+        let result = create(thread.clone(), params).await?.expect("handle");
         Ok(result.as_i64()?)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn child_process_writes_separate_and_merged_output_pipes() -> Result<()> {
+        use ristretto_types::VM;
+        use tokio::io::AsyncReadExt;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        for merge in [false, true] {
+            let handles = Value::new_object(gc, Reference::from(vec![-1i64; 3]));
+            let command =
+                make_string(&thread, r#"cmd.exe /d /c "echo first& echo second 1>&2""#).await?;
+            let process = create(
+                thread.clone(),
+                Parameters::new(vec![
+                    command,
+                    Value::Object(None),
+                    Value::Object(None),
+                    handles.clone(),
+                    Value::from(merge),
+                ]),
+            )
+            .await?
+            .expect("process handle");
+            wait_for_interruptibly(thread.clone(), Parameters::new(vec![process.clone()])).await?;
+            let [stdin, stdout, stderr] = <[i64; 3]>::try_from(handles.as_long_vec_ref()?.as_ref())
+                .expect("three descriptors");
+            vm.file_handles()
+                .remove(&stdin)
+                .await
+                .expect("standard input");
+            let read = async |fd| -> Result<String> {
+                let mut file = vm.file_handles().remove(&fd).await.expect("stream").file;
+                let mut data = String::new();
+                file.read_to_string(&mut data).await?;
+                Ok(data)
+            };
+            let output = read(stdout).await?;
+            if merge {
+                assert_eq!(stderr, -1);
+                assert_eq!(
+                    output.lines().map(str::trim).collect::<Vec<_>>(),
+                    ["first", "second"]
+                );
+            } else {
+                assert_eq!(output.trim(), "first");
+                assert_eq!(read(stderr).await?.trim(), "second");
+            }
+            assert!(
+                close_handle(thread.clone(), Parameters::new(vec![process]))?
+                    .expect("closed process")
+                    .as_bool()?
+            );
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -1146,14 +1274,15 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await?;
         let gc = GarbageCollector::new();
         let cmd = make_string(&thread, "cmd.exe /C exit 0").await?;
-        let std_handles = Value::new_object(&gc, Reference::from(vec![0i64; 3]));
+        let std_handles = Value::new_object(&gc, Reference::from(vec![0i64, 1, 2]));
         let mut params = Parameters::default();
         params.push(cmd);
         params.push(Value::Object(None));
         params.push(Value::Object(None));
         params.push(std_handles);
         params.push_bool(false);
-        let handle = create_windows_v8(thread.clone(), params)?
+        let handle = create_windows_v8(thread.clone(), params)
+            .await?
             .expect("handle")
             .as_i64()?;
         assert_ne!(handle, 0);

@@ -41,7 +41,7 @@ id = "API.REFLECT.ARRAY_API"
 spec = ["reflect"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "java.lang.reflect.Array creates 1D/multi-D arrays, performs typed get/set, and checks bounds."
+expect = "java.lang.reflect.Array creates 1D/multi-D arrays, applies widening conversions for typed and boxed access across all primitive types, and checks bounds."
 
 [[case]]
 id = "API.REFLECT.DYNAMIC_PROXY"

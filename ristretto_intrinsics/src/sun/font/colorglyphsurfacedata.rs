@@ -54,6 +54,32 @@ pub fn set_current_glyph<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sun::font::strikecache::write_glyph_info;
+    use crate::sun::java2d::software::SurfaceDesc;
+    use ristretto_types::VM;
+
+    #[tokio::test]
+    async fn color_glyph_surface_exposes_premultiplied_pixels_with_padded_rows() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let surface = thread
+            .object("sun/font/ColorGlyphSurfaceData", "", &[])
+            .await?;
+        let raw: [u32; 4] = [0x8080_0000, 0xffab_cdef, 0xff00_ff00, 0xffab_cdef];
+        let bytes: Vec<_> = raw.into_iter().flat_map(u32::to_ne_bytes).collect();
+        let glyph = write_glyph_info(vm.as_ref(), 1.0, 0.0, 1, 2, 8, 0.0, 0.0, &bytes)?;
+        let set_glyph = |address| Parameters::new(vec![surface.clone(), Value::Long(address)]);
+        set_current_glyph(thread.clone(), set_glyph(glyph))?;
+        let desc = SurfaceDesc::from_surface_data(vm.as_ref(), &surface)?.expect("color glyph");
+        let image = desc.snapshot_argb()?;
+        assert_eq!((image.width, image.height), (1, 2));
+        assert_eq!(image.pixels, [0x80ff_0000, 0xff00_ff00]);
+        assert_eq!(desc.read_pixel_raw(0, 0)?.cast_unsigned(), raw[0]);
+        assert_eq!(desc.read_pixel_raw(0, 1)?.cast_unsigned(), raw[2]);
+        set_current_glyph(thread, set_glyph(0))?;
+        assert!(SurfaceDesc::from_surface_data(vm.as_ref(), &surface)?.is_none());
+        vm.native_memory().free(glyph);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_init_ops() -> Result<()> {

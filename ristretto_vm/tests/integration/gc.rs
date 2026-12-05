@@ -87,6 +87,8 @@ async fn shutdown_releases_daemons_and_preserves_escaped_values() -> Result<()> 
     let weak_vm = std::sync::Arc::downgrade(&vm);
     let weak_gc = std::sync::Arc::downgrade(vm.garbage_collector());
     let escaped = Value::try_new_object(vm.garbage_collector(), Reference::IntArray(vec![42]))?;
+    // Give bootstrap daemons an opportunity to enter their blocking intrinsics.
+    tokio::task::yield_now().await;
     drop(vm);
     assert!(weak_vm.upgrade().is_none());
     assert_eq!(escaped.as_reference()?.as_int_vec_ref()?, &[42]);

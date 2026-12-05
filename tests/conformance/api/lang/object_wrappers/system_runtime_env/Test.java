@@ -21,6 +21,7 @@ public class Test {
 
         Checks.assertTrue(System.getenv() != null, "getenv map non-null");
         Checks.assertTrue(System.lineSeparator().equals("\n") || System.lineSeparator().equals("\r\n"), "lineSeparator");
+        System.out.println("os.arch=" + System.getProperty("os.arch"));
 
         Runtime rt = Runtime.getRuntime();
         Checks.assertTrue(rt.availableProcessors() >= 1, "availableProcessors >= 1");

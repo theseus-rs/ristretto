@@ -348,6 +348,65 @@ fn test_shared_definitions_keep_runtime_state_and_mutation_isolated() -> Result<
 }
 
 #[tokio::test]
+async fn redefinition_keeps_old_method_metadata_and_the_retransformation_base() -> Result<()> {
+    let mut original = object_class().await?.class_file().clone();
+    original.code_source_url = Some("file:/fixture/".into());
+    let class = Class::from(None, original)?;
+    let old_method = class.try_get_method("toString", "()Ljava/lang/String;")?;
+    let first_file = class.current_class_file();
+    assert_eq!(class.current_source_file().as_deref(), Some("Object.java"));
+
+    let mut replacement = first_file.as_ref().clone();
+    replacement.code_source_url = None;
+    let new_source = replacement.constant_pool.add_utf8("Replacement.java")?;
+    for attribute in &mut replacement.attributes {
+        if let Attribute::SourceFile {
+            source_file_index, ..
+        } = attribute
+        {
+            *source_file_index = new_source;
+        }
+    }
+    let mut bytes = Vec::new();
+    replacement.to_bytes(&mut bytes)?;
+    let base: Arc<[u8]> = bytes.into();
+    assert_eq!(class.validate_redefinition(&replacement), Ok(()));
+    assert_eq!(
+        class.apply_redefinition(replacement, Some(base.clone()))?,
+        1
+    );
+    let new_method = class.try_get_method("toString", "()Ljava/lang/String;")?;
+    assert!(!Arc::ptr_eq(&old_method, &new_method));
+    assert!(Arc::ptr_eq(
+        old_method.class_file().expect("old method owner"),
+        &first_file
+    ));
+    assert!(Arc::ptr_eq(
+        new_method.class_file().expect("new method owner"),
+        &class.current_class_file()
+    ));
+    assert_eq!(
+        class.current_source_file().as_deref(),
+        Some("Replacement.java")
+    );
+    assert_eq!(
+        class.current_class_file().code_source_url.as_deref(),
+        Some("file:/fixture/")
+    );
+
+    assert_eq!(
+        class.apply_redefinition(first_file.as_ref().clone(), None)?,
+        2
+    );
+    assert_eq!(class.current_source_file().as_deref(), Some("Object.java"));
+    assert!(Arc::ptr_eq(
+        &class.retransform_base_bytes().expect("base bytes retained"),
+        &base
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_class_file() -> Result<()> {
     let class = string_class().await?;
     let class_file = class.class_file();

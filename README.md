@@ -11,9 +11,10 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
-with `java` runtime, `javac` compiler, and `javap` disassembler written in Rust**—supporting **Java
-8, 11, 17, 21, and 25**, a **zero-STW generational Immix garbage collector**, a **Cranelift
-fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
+and JDK toolchain (`java`, `javac`, `javadoc`, `javap`, `jar`, `jdb`, `jdeps`, `jfr`, `jimage`,
+`jlink`, `jmod`, `jshell`) written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, a **zero-STW generational Immix
+garbage collector**, a **Cranelift fast-path JIT**, and **client-side
+WebAssembly (`wasm32-wasip3`)** execution.
 
 > **Try it in your browser (zero server, 100% client-side WebAssembly):**
 > [JVM Playground](https://theseus-rs.github.io/ristretto/playground/) (Java 8–25, Kotlin, Groovy,
@@ -40,7 +41,7 @@ fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,300+ conformance tests)         | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,400 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -84,13 +85,13 @@ Ristretto is verified against an executable, specification-anchored differential
 comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases (**Java 8, 11, 17, 21, and
 25**):
 
-| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                      |
-|--------------------------------------|-------:|----------:|--------------------------------------------------------------------------------------------------------------------------------------------|
-| **JVMS (Chapters 1–7)**              |      7 | **1,004** | Class file parsing & verification, linking, loading, all opcodes & instructions                                                            |
-| **JLS**                              |      7 |   **106** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching |
-| **Core SE APIs**                     |     18 |   **175** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), I/O, NIO, Net, Security/Crypto, Intrinsics |
-| **Headless Standard Modules & JPMS** |      6 |    **17** | JPMS, `java.management`, `java.logging`, `java.xml`, `java.sql`, `java.net.http`                                                           |
-| **Total**                            | **38** | **1,302** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                                                              |
+| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                                                                |
+|--------------------------------------|-------:|----------:|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **JVMS (Chapters 1–7)**              |      7 | **1,004** | Class file parsing & verification, linking, loading, all opcodes & instructions                                                                                                      |
+| **JLS**                              |      7 |   **106** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                         |
+| **Core SE APIs**                     |     19 |   **240** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, Security/Crypto, Intrinsics |
+| **Headless Standard Modules & JPMS** |     10 |    **50** | JPMS, `java.compiler`, `java.desktop` (headless), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.xml`, `java.sql`, `java.net.http`                           |
+| **Total**                            | **43** | **1,400** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                                                                                                        |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -191,9 +192,9 @@ Rust applications can also disassemble `.class` bytes directly:
 ```rust
 use ristretto_javap::{Options, Visibility, format_bytes};
 
-let bytes = std::fs::read("HelloWorld.class")?;
+let bytes = std::fs::read("HelloWorld.class") ?;
 let options = Options::verbose().with_visibility(Visibility::Private);
-let disassembly = format_bytes(&bytes, &options)?;
+let disassembly = format_bytes( & bytes, & options) ?;
 println!("{disassembly}");
 ```
 
@@ -210,8 +211,14 @@ playback.
   (Java 8, 11, 17, 21, and 25).
 - Flexible class loading from directories, JARs, JMODs, JImage files, in-memory buffers, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode (`ristretto_classfile`).
-- A `javac`-compatible CLI (`ristretto_javac`) and reusable file or in-memory Rust compiler API.
-- A `javap`-compatible Java 25 class file disassembler CLI and reusable Rust library (`ristretto_javap`).
+- JDK-compatible CLIs and reusable Rust libraries:
+    - `java` runtime (`ristretto_java`), `javac` compiler (`ristretto_javac`, file or in-memory),
+      `javadoc` API docs (`ristretto_javadoc`), `javap` disassembler (`ristretto_javap`), and
+      `jshell` REPL (`ristretto_jshell`).
+    - `jdb` debugger (`ristretto_jdb`) with JDWP/JVMTI support, `jfr` Flight Recorder CLI (`ristretto_jfr`), and `jdeps`
+      bytecode dependency analyzer (`ristretto_jdeps`).
+    - `jar` (`ristretto_jar`), `jmod` (`ristretto_jmod`), `jimage` (`ristretto_jimage`), and
+      `jlink` custom runtime image linker (`ristretto_jlink`).
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
 - Fully asynchronous, non-blocking execution using Rust async/await for:
@@ -231,18 +238,36 @@ playback.
 
 ### Runtime Native Methods
 
-The Java runtime requires hundreds of native methods. This project aims to provide Rust equivalents
-for these methods. If a native method is called that is not implemented, the program throws a
-`java.lang.UnsatisfiedLinkError`. Please submit a pull request, or open an issue if you need a
-specific native method implemented.
+Ristretto provides Rust implementations for all core and headless JDK native subsystems across
+Java 8–25 (including `java.base`, I/O, NIO, networking, FFM, JMX, JFR, instrumentation, Attach/JDI,
+OS security providers, `javax.sound`, and headless Java2D/fonts/ImageIO/LCMS). Calling an
+unsupported native method throws `java.lang.UnsatisfiedLinkError`. The unsupported subsystems are:
+
+- **Headed desktop & GUI (`java.desktop`):** Native AWT/Swing windowing peers (X11, Win32, macOS
+  Cocoa), hardware-accelerated and window-system Java2D pipelines (OpenGL, Metal, Direct3D, GDI,
+  X11, XRender, Quartz), native Swing Look & Feels (GTK, Aqua) and Windows Accessibility, macOS
+  desktop integration (`com.apple.eawt` / `com.apple.eio`), and native Win32/Cocoa printing and
+  print dialogs. *(Headless Java2D software rendering, font shaping/rasterization, ICC color
+  management, ImageIO, `javax.sound`, and Unix/macOS CUPS printing are supported.)*
+- **JVMCI / HotSpot compiler internals:** `jdk.vm.ci.runtime.JVMCI` (Ristretto uses Cranelift
+  rather than HotSpot/Graal JVMCI).
+- **Third-party JNI native libraries:** Arbitrary C-ABI JNI `native` methods are not supported (use Java's Foreign
+  Function & Memory API for native interop; native JVMTI agents are supported).
+- **WebAssembly (`wasm32-wasip3`) targets:** Host-only capabilities such as dynamic native
+  libraries/FFM, child processes, and OS-native security/printing backends are unavailable under
+  WASI.
 
 ### Security Manager
 
-Support for the Security Manager is not implemented and there are no plans to implement it. The
-security manager has been deprecated; see: [JEP 411](https://openjdk.org/jeps/411).
+Security Manager policy enforcement is permanently disabled across all supported Java versions (8–25) with no plans to
+implement it, matching OpenJDK's deprecation ([JEP 411](https://openjdk.org/jeps/411)) and permanent disablement
+([JEP 486](https://openjdk.org/jeps/486)).
 
-`System.getSecurityManager()` will always return `null`, and `System.setSecurityManager()` will
-throw an exception.
+`System.getSecurityManager()` always returns `null`, `System.setSecurityManager()` always throws
+`UnsupportedOperationException`, and `AccessController` does not enforce permission checks.
+Compatibility helpers—such as `SecurityManager.getClassContext()` (Java 8–21),
+`AccessController.doPrivileged()`, and `Class.getProtectionDomain()`—remain supported for libraries
+that use them without installing a security policy.
 
 ## License
 
