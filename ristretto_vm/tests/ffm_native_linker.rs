@@ -31,7 +31,7 @@ impl SharedBuffer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
     }
 }
 
