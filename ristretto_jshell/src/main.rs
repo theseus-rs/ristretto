@@ -11,6 +11,23 @@ use ristretto_jshell::{
 use std::env;
 use std::process::ExitCode;
 
+fn main() -> ExitCode {
+    let runtime = match build_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Failed to initialize runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let exit_code = runtime.block_on(common_main());
+    // JShell's daemon input reader (`StopDetectingInputStream`) can remain blocked inside a
+    // `spawn_blocking` stdin `read(0)` after `/exit` completes. Dropping a Tokio runtime waits
+    // indefinitely for blocking pool threads; shut down in the background after `jshell.shutdown()`
+    // has already waited for non-daemon Java threads and shutdown hooks.
+    runtime.shutdown_background();
+    exit_code
+}
+
 #[cfg(any(
     target_family = "wasm",
     target_endian = "big",
@@ -18,9 +35,10 @@ use std::process::ExitCode;
     target_arch = "mips",
     target_arch = "mips64"
 ))]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    common_main().await
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 #[cfg(all(
@@ -29,9 +47,10 @@ async fn main() -> ExitCode {
     not(target_os = "dragonfly"),
     not(any(target_arch = "mips", target_arch = "mips64"))
 ))]
-#[tokio::main]
-async fn main() -> ExitCode {
-    common_main().await
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
 }
 
 async fn common_main() -> ExitCode {
