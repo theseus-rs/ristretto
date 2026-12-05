@@ -244,6 +244,29 @@ fn write_usize_to_mem(native_mem: &NativeMemory, addr: i64, value: usize) {
     }
 }
 
+fn decode_static_ffi_type(type_ptr: i64) -> Option<FfiTypeDesc> {
+    let entries: [(&'static RawFfiType, FfiTypeDesc); 12] = [
+        (&FFI_TYPE_VOID_DESC, FfiTypeDesc::Void),
+        (&FFI_TYPE_UINT8_DESC, FfiTypeDesc::U8),
+        (&FFI_TYPE_SINT8_DESC, FfiTypeDesc::S8),
+        (&FFI_TYPE_UINT16_DESC, FfiTypeDesc::U16),
+        (&FFI_TYPE_SINT16_DESC, FfiTypeDesc::S16),
+        (&FFI_TYPE_UINT32_DESC, FfiTypeDesc::U32),
+        (&FFI_TYPE_SINT32_DESC, FfiTypeDesc::S32),
+        (&FFI_TYPE_UINT64_DESC, FfiTypeDesc::U64),
+        (&FFI_TYPE_SINT64_DESC, FfiTypeDesc::S64),
+        (&FFI_TYPE_FLOAT_DESC, FfiTypeDesc::F32),
+        (&FFI_TYPE_DOUBLE_DESC, FfiTypeDesc::F64),
+        (&FFI_TYPE_POINTER_DESC, FfiTypeDesc::Pointer),
+    ];
+    for (desc, kind) in entries {
+        if type_ptr == static_ffi_type_addr(desc) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 fn compute_and_decode_ffi_type(
     native_mem: &NativeMemory,
     type_ptr: i64,
@@ -251,6 +274,9 @@ fn compute_and_decode_ffi_type(
 ) -> Option<FfiTypeDesc> {
     if type_ptr == 0 {
         return None;
+    }
+    if let Some(primitive) = decode_static_ffi_type(type_ptr) {
+        return Some(primitive);
     }
     let size_off = 0i64;
     let align_off = i64::try_from(size_of::<usize>()).ok()?;
@@ -272,7 +298,8 @@ fn compute_and_decode_ffi_type(
         FFI_TYPE_DOUBLE_TAG => Some(FfiTypeDesc::F64),
         FFI_TYPE_POINTER_TAG => Some(FfiTypeDesc::Pointer),
         FFI_TYPE_STRUCT_TAG => {
-            let elements_ptr = foreign_memory::read_i64(native_mem, type_ptr + elems_off)?;
+            let elements_ptr =
+                i64::try_from(read_usize_from_mem(native_mem, type_ptr + elems_off)?).ok()?;
             if elements_ptr == 0 {
                 return None;
             }
@@ -282,7 +309,11 @@ fn compute_and_decode_ffi_type(
             let mut max_align = 1usize;
             let mut idx = 0i64;
             loop {
-                let elem_ptr = foreign_memory::read_i64(native_mem, elements_ptr + idx * ptr_size)?;
+                let elem_ptr = i64::try_from(read_usize_from_mem(
+                    native_mem,
+                    elements_ptr + idx * ptr_size,
+                )?)
+                .ok()?;
                 if elem_ptr == 0 {
                     break;
                 }
@@ -2189,14 +2220,34 @@ mod tests {
     async fn test_struct_offsets_and_prep_cif() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
         let mem = vm.native_memory();
+        let ptr_size = i64::try_from(size_of::<usize>())?;
+        let align_off = ptr_size;
+        let tag_off = align_off + 2;
+        let elems_off = i64::try_from(std::mem::offset_of!(RawFfiType, elements))?;
+
         let elems_addr = mem.allocate(32).expect("elements");
-        mem.write_i64(elems_addr, static_ffi_type_addr(&FFI_TYPE_SINT8_DESC));
-        mem.write_i64(elems_addr + 8, static_ffi_type_addr(&FFI_TYPE_SINT64_DESC));
-        mem.write_i64(elems_addr + 16, 0);
+        write_usize_to_mem(
+            mem,
+            elems_addr,
+            usize::try_from(static_ffi_type_addr(&FFI_TYPE_SINT8_DESC))?,
+        );
+        write_usize_to_mem(
+            mem,
+            elems_addr + ptr_size,
+            usize::try_from(static_ffi_type_addr(&FFI_TYPE_SINT64_DESC))?,
+        );
+        write_usize_to_mem(mem, elems_addr + 2 * ptr_size, 0);
 
         let struct_type_addr = mem.allocate(32).expect("struct type");
-        mem.write_i16(struct_type_addr + 10, FFI_TYPE_STRUCT_TAG.cast_signed());
-        mem.write_i64(struct_type_addr + 16, elems_addr);
+        mem.write_i16(
+            struct_type_addr + tag_off,
+            FFI_TYPE_STRUCT_TAG.cast_signed(),
+        );
+        write_usize_to_mem(
+            mem,
+            struct_type_addr + elems_off,
+            usize::try_from(elems_addr)?,
+        );
 
         let offsets_addr = mem.allocate(16).expect("offsets");
         let status = ffi_get_struct_offsets(
@@ -2208,10 +2259,10 @@ mod tests {
             ]),
         )?;
         assert_eq!(status, Some(Value::Int(FFI_OK)));
-        assert_eq!(mem.read_i64(offsets_addr), Some(0));
-        assert_eq!(mem.read_i64(offsets_addr + 8), Some(8));
-        assert_eq!(mem.read_i64(struct_type_addr), Some(16));
-        assert_eq!(mem.read_i16(struct_type_addr + 8), Some(8));
+        assert_eq!(read_usize_from_mem(mem, offsets_addr), Some(0));
+        assert_eq!(read_usize_from_mem(mem, offsets_addr + ptr_size), Some(8));
+        assert_eq!(read_usize_from_mem(mem, struct_type_addr), Some(16));
+        assert_eq!(mem.read_i16(struct_type_addr + align_off), Some(8));
 
         let cif_addr = mem.allocate(64).expect("cif");
         let status = ffi_prep_cif(

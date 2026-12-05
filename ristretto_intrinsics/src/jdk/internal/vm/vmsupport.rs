@@ -13,6 +13,9 @@ pub(crate) fn vm_temporary_directory<V: VM>(vm: &V) -> String {
     {
         return dir.clone();
     }
+    #[cfg(target_family = "wasm")]
+    let dir = std::env::var("TMPDIR").unwrap_or_default();
+    #[cfg(not(target_family = "wasm"))]
     let dir = std::env::temp_dir().to_string_lossy().into_owned();
     if dir.is_empty() {
         "/tmp".to_string()
