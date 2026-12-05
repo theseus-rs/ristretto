@@ -22,7 +22,6 @@ pub struct PoolKey {
 /// Unresolved constant-pool value stored prior to cross-pool reference resolution.
 #[derive(Clone, Debug)]
 enum RawPoolValue {
-    Null,
     Boolean(bool),
     Byte(i8),
     Char(u16),
@@ -115,13 +114,11 @@ impl ConstantPools {
 
     /// Resolves a constant-pool reference `(type_id, id)` into a fully-expanded [`Value`].
     ///
-    /// Reference ID `0` always resolves to [`Value::Null`]. Single-field `simpleType` structs
+    /// A missing entry resolves to [`Value::Null`]. A recorded pool can contain key zero,
+    /// for example the `System.gc()` collection cause. Single-field `simpleType` structs
     /// (such as `jdk.types.Symbol` and `jdk.types.FrameType`) are unwrapped to their scalar value.
     #[must_use]
     pub fn resolve(&self, type_id: i64, id: u64, metadata: &Metadata) -> Value {
-        if id == 0 {
-            return Value::Null;
-        }
         self.resolve_depth(type_id, id, metadata, 0)
     }
 
@@ -166,7 +163,7 @@ impl ConstantPools {
     }
 
     fn resolve_depth(&self, type_id: i64, id: u64, metadata: &Metadata, depth: usize) -> Value {
-        if id == 0 || depth >= MAX_RESOLVE_DEPTH {
+        if depth >= MAX_RESOLVE_DEPTH {
             return Value::Null;
         }
         let Some(raw) = self.entries.get(&PoolKey { type_id, id }) else {
@@ -180,7 +177,6 @@ impl ConstantPools {
             return Value::Null;
         }
         match raw {
-            RawPoolValue::Null => Value::Null,
             RawPoolValue::Boolean(b) => Value::Boolean(*b),
             RawPoolValue::Byte(v) => Value::Byte(*v),
             RawPoolValue::Char(v) => Value::Char(*v),
@@ -276,13 +272,9 @@ fn read_raw_type_value(
 
     if is_constant_pool {
         let id = reader.read_u64(compressed)?;
-        return Ok(if id == 0 {
-            RawPoolValue::Null
-        } else {
-            RawPoolValue::ConstantPoolRef {
-                type_id: type_desc.id,
-                id,
-            }
+        return Ok(RawPoolValue::ConstantPoolRef {
+            type_id: type_desc.id,
+            id,
         });
     }
 

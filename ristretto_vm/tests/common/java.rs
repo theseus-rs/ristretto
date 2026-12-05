@@ -97,7 +97,7 @@ pub fn compile_sources_with_args(
 ) -> Result<Output> {
     std::fs::create_dir_all(class_dir)?;
     let mut javac = command(home, "javac");
-    javac.arg("-parameters");
+    javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {
         if release == "8" && is_jdk8_home(home) {
             // JDK 8 javac does not recognize `--release`.
@@ -142,7 +142,7 @@ pub fn compile_modules(
 ) -> Result<Output> {
     std::fs::create_dir_all(module_out_dir)?;
     let mut javac = command(home, "javac");
-    javac.arg("-parameters");
+    javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {
         javac.args(["--release", release]);
     }

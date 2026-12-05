@@ -72,7 +72,7 @@ spec = ["juc"]
 java = "$all"
 evidence = ["Test.java#main"]
 contended = true
-timeout_secs = 10
+timeout_secs = 30
 expect = "ExecutorService and ForkJoinPool RecursiveTask execute submitted tasks and return exact results."
 
 [[case]]

@@ -11,7 +11,7 @@ pub(crate) enum PixelFormat {
     IntArgbPre,
     IntRgb,
     IntBgr,
-    DirectInt {
+    Direct {
         r_mask: u32,
         g_mask: u32,
         b_mask: u32,
@@ -20,6 +20,7 @@ pub(crate) enum PixelFormat {
         g_shift: u32,
         b_shift: u32,
         a_shift: u32,
+        premultiplied: bool,
     },
     Ushort565Rgb,
     Ushort555Rgb,
@@ -51,6 +52,25 @@ pub(crate) enum PixelFormat {
     },
 }
 
+impl PixelFormat {
+    pub(super) fn direct(
+        (r_mask, g_mask, b_mask, a_mask): (u32, u32, u32, u32),
+        premultiplied: bool,
+    ) -> Self {
+        Self::Direct {
+            r_mask,
+            g_mask,
+            b_mask,
+            a_mask,
+            r_shift: r_mask.trailing_zeros(),
+            g_shift: g_mask.trailing_zeros(),
+            b_shift: b_mask.trailing_zeros(),
+            a_shift: a_mask.trailing_zeros(),
+            premultiplied,
+        }
+    }
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn premultiply_argb(argb: u32) -> u32 {
@@ -80,6 +100,13 @@ pub(crate) fn unpremultiply_argb(pre: u32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
+// Round once when converting between a packed component and its ARGB representation.
+// Non-overlapping masks bound the product of the color and alpha channel maxima.
+fn scale_component(value: u32, numerator: u64, denominator: u64) -> u32 {
+    let rounded = u64::from(value) * numerator + denominator / 2;
+    u32::try_from(rounded.checked_div(denominator).unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
 #[inline]
 pub(super) fn decode_int_pixel(fmt: &PixelFormat, raw: u32) -> u32 {
     match *fmt {
@@ -91,7 +118,7 @@ pub(super) fn decode_int_pixel(fmt: &PixelFormat, raw: u32) -> u32 {
             let r = raw & 0xFF;
             0xFF00_0000 | (r << 16) | (g << 8) | b
         }
-        PixelFormat::DirectInt {
+        PixelFormat::Direct {
             r_mask,
             g_mask,
             b_mask,
@@ -100,23 +127,29 @@ pub(super) fn decode_int_pixel(fmt: &PixelFormat, raw: u32) -> u32 {
             g_shift,
             b_shift,
             a_shift,
+            premultiplied,
         } => {
+            let (alpha, alpha_max) = if a_mask == 0 {
+                (1, 1)
+            } else {
+                ((raw & a_mask) >> a_shift, a_mask >> a_shift)
+            };
+            let a = scale_component(alpha, 255, u64::from(alpha_max));
+            let (numerator, denominator) = if premultiplied {
+                (255 * u64::from(alpha_max), u64::from(alpha))
+            } else {
+                (255, 1)
+            };
             let extract = |mask: u32, shift: u32| -> u32 {
                 if mask == 0 {
                     return 0;
                 }
-                let max_val = mask >> shift;
-                let v = (raw & mask) >> shift;
-                if max_val == 255 || max_val == 0 {
-                    v
-                } else {
-                    (v * 255 + max_val / 2) / max_val
-                }
-            };
-            let a = if a_mask == 0 {
-                255
-            } else {
-                extract(a_mask, a_shift)
+                scale_component(
+                    (raw & mask) >> shift,
+                    numerator,
+                    u64::from(mask >> shift) * denominator,
+                )
+                .min(255)
             };
             let r = extract(r_mask, r_shift);
             let g = extract(g_mask, g_shift);
@@ -138,7 +171,7 @@ pub(super) fn encode_int_pixel(fmt: &PixelFormat, argb: u32) -> u32 {
             let b = argb & 0xFF;
             (b << 16) | (g << 8) | r
         }
-        PixelFormat::DirectInt {
+        PixelFormat::Direct {
             r_mask,
             g_mask,
             b_mask,
@@ -147,23 +180,25 @@ pub(super) fn encode_int_pixel(fmt: &PixelFormat, argb: u32) -> u32 {
             g_shift,
             b_shift,
             a_shift,
+            premultiplied,
         } => {
-            let pack = |val: u32, mask: u32, shift: u32| -> u32 {
+            let alpha = argb >> 24;
+            let color_alpha = if premultiplied { alpha } else { 255 };
+            let pack = |value: u32, mask: u32, shift: u32, multiplier: u32| -> u32 {
                 if mask == 0 {
                     return 0;
                 }
-                let max_val = mask >> shift;
-                let scaled = if max_val == 255 {
-                    val
-                } else {
-                    (val * max_val + 127) / 255
-                };
+                let scaled = scale_component(
+                    value,
+                    u64::from(multiplier) * u64::from(mask >> shift),
+                    255 * 255,
+                );
                 (scaled << shift) & mask
             };
-            pack((argb >> 24) & 0xFF, a_mask, a_shift)
-                | pack((argb >> 16) & 0xFF, r_mask, r_shift)
-                | pack((argb >> 8) & 0xFF, g_mask, g_shift)
-                | pack(argb & 0xFF, b_mask, b_shift)
+            pack(alpha, a_mask, a_shift, 255)
+                | pack((argb >> 16) & 0xFF, r_mask, r_shift, color_alpha)
+                | pack((argb >> 8) & 0xFF, g_mask, g_shift, color_alpha)
+                | pack(argb & 0xFF, b_mask, b_shift, color_alpha)
         }
         _ => argb,
     }
@@ -173,6 +208,7 @@ pub(super) fn encode_int_pixel(fmt: &PixelFormat, argb: u32) -> u32 {
 pub(super) fn decode_short_pixel(fmt: &PixelFormat, raw: u16) -> u32 {
     let pixel = u32::from(raw);
     match fmt {
+        PixelFormat::Direct { .. } => decode_int_pixel(fmt, pixel),
         PixelFormat::Ushort565Rgb => {
             let red = (pixel >> 11) & 31;
             let green = (pixel >> 5) & 63;
@@ -214,6 +250,7 @@ pub(super) fn encode_short_pixel(fmt: &PixelFormat, argb: u32) -> u16 {
     let g = (argb >> 8) & 0xFF;
     let b = argb & 0xFF;
     match fmt {
+        PixelFormat::Direct { .. } => u16::try_from(encode_int_pixel(fmt, argb)).unwrap_or(0),
         PixelFormat::Ushort565Rgb => {
             u16::try_from(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)).unwrap_or(0)
         }

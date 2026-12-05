@@ -11,6 +11,8 @@ mod shaper;
 
 #[cfg(target_family = "unix")]
 pub(crate) use catalog::detect_fontconfig_aa_hint;
+#[cfg(all(test, target_family = "unix"))]
+pub(crate) use catalog::inspect_font_bytes;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use catalog::inspect_font_file;
 pub(crate) use catalog::{DiscoveredFace, OsFontCatalog, parse_xlfd};
@@ -279,3 +281,6 @@ impl FontEngine {
         })
     }
 }
+
+#[cfg(test)]
+pub(super) const TEST_FONT: &[u8] = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");

@@ -4,7 +4,7 @@ use crate::sun::security::ec::common::{
     verify_signed_digest as ec_verify_signed_digest,
 };
 use ristretto_classfile::JAVA_11;
-use ristretto_classfile::VersionSpecification::Equal;
+use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 #[intrinsic_method(
     "sun/security/ec/ECDSASignature.signDigest([B[B[B[BI)[B",
-    Equal(JAVA_11)
+    LessThanOrEqual(JAVA_11)
 )]
 pub async fn sign_digest<T: Thread + 'static>(
     thread: Arc<T>,
@@ -58,7 +58,7 @@ pub async fn sign_digest<T: Thread + 'static>(
 
 #[intrinsic_method(
     "sun/security/ec/ECDSASignature.verifySignedDigest([B[B[B[B)Z",
-    Equal(JAVA_11)
+    LessThanOrEqual(JAVA_11)
 )]
 pub async fn verify_signed_digest<T: Thread + 'static>(
     thread: Arc<T>,

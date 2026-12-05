@@ -74,7 +74,7 @@ mod platform {
     use core_foundation_sys::number::{CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type};
     use core_foundation_sys::runloop::{
         CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource, CFRunLoopRunInMode,
-        CFRunLoopSourceRef, CFRunLoopStop,
+        CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopStop,
     };
     use core_foundation_sys::string::{
         CFStringCreateWithCString, CFStringGetBytes, CFStringGetLength, CFStringRef,
@@ -235,6 +235,7 @@ mod platform {
             CFRunLoopAddSource(rl, source, mode);
             CFRunLoopRunInMode(mode, 5.0, 0);
             CFRunLoopRemoveSource(rl, source, mode);
+            CFRunLoopSourceInvalidate(source);
         }
         if out_list.is_null() {
             None
@@ -369,6 +370,96 @@ mod platform {
         .await
         .ok()
         .flatten()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[expect(
+            unsafe_code,
+            reason = "constructs owned CoreFoundation URLs for CFNetwork"
+        )]
+        async fn local_pac_preserves_proxy_types_ports_and_fallback_order() {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let pac = format!("http://{}/proxy.pac", listener.local_addr().unwrap());
+            // Exercise CFNetwork's HTTP PAC loader using a loopback server.
+            let server = tokio::spawn(async move {
+                let script = r#"function FindProxyForURL(url, host) {
+                    if (host === "destination.example") {
+                        return "PROXY web.example:3128; SOCKS relay.example:1085; DIRECT";
+                    }
+                    return "DIRECT";
+                }"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{script}",
+                    script.len()
+                );
+                loop {
+                    let (mut stream, _) = listener.accept().await?;
+                    let mut reader = BufReader::new(&mut stream);
+                    // CFNetwork may try HTTPS before fetching the configured HTTP URL.
+                    if !reader.fill_buf().await?.starts_with(b"G") {
+                        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                        continue;
+                    }
+                    let mut lines = reader.lines();
+                    assert_eq!(
+                        lines.next_line().await?.as_deref(),
+                        Some("GET /proxy.pac HTTP/1.1")
+                    );
+                    while let Some(line) = lines.next_line().await? {
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    return stream.write_all(response.as_bytes()).await;
+                }
+            });
+            let url = |text: &str| {
+                // SAFETY: CoreFoundation copies the URL bytes before this call returns.
+                let cf_url = unsafe {
+                    CFURLCreateWithBytes(
+                        std::ptr::null(),
+                        text.as_ptr(),
+                        CFIndex::try_from(text.len()).unwrap(),
+                        kCFStringEncodingUTF8,
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!cf_url.is_null());
+                CfGuard(cf_url.cast())
+            };
+            let pac_url = url(&pac);
+            let target_url = url("https://destination.example/resource");
+            let list = expand_pac_url(pac_url.0.cast(), target_url.0.cast())
+                .expect("evaluate loopback PAC URL");
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .expect("PAC request timed out")
+                .expect("server task")
+                .expect("serve PAC response");
+            let mut proxies = Vec::new();
+            extract_proxies_from_array(
+                list.0.cast(),
+                target_url.0.cast(),
+                "https",
+                false,
+                &mut proxies,
+            );
+            assert_eq!(
+                proxies,
+                [
+                    ResolvedProxy::Http("web.example".into(), 3128),
+                    ResolvedProxy::Socks("relay.example".into(), 1085),
+                    ResolvedProxy::Direct,
+                ]
+            );
+        }
     }
 }
 
@@ -985,6 +1076,69 @@ pub fn init<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn system_proxy_conversion_preserves_type_and_unresolved_endpoint() -> Result<()> {
+        let (vm, _) = crate::test::thread().await?;
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("main thread")
+            .thread
+            .clone();
+        let class = thread.class("java/net/Proxy").await?;
+        let direct = resolved_proxy_to_java(&thread, &ResolvedProxy::Direct).await?;
+        assert_eq!(direct, class.static_value("NO_PROXY")?);
+        let kind = thread.class("java/net/Proxy$Type").await?;
+        for (resolved, name, port) in [
+            (
+                ResolvedProxy::Http("proxy.example".into(), 8080),
+                "HTTP",
+                8080,
+            ),
+            (
+                ResolvedProxy::Socks("proxy.example".into(), 1080),
+                "SOCKS",
+                1080,
+            ),
+        ] {
+            let proxy = resolved_proxy_to_java(&thread, &resolved).await?;
+            let actual = vm
+                .try_invoke(
+                    "java/net/Proxy",
+                    "type()Ljava/net/Proxy$Type;",
+                    std::slice::from_ref(&proxy),
+                )
+                .await?;
+            assert_eq!(actual, kind.static_value(name)?);
+            let addr = vm
+                .try_invoke(
+                    "java/net/Proxy",
+                    "address()Ljava/net/SocketAddress;",
+                    &[proxy],
+                )
+                .await?;
+            let class = "java/net/InetSocketAddress";
+            let receiver = std::slice::from_ref(&addr);
+            assert!(
+                vm.try_invoke(class, "isUnresolved()Z", receiver)
+                    .await?
+                    .as_bool()?
+            );
+            assert_eq!(
+                vm.try_invoke(class, "getHostString()Ljava/lang/String;", receiver)
+                    .await?
+                    .as_string()?,
+                "proxy.example"
+            );
+            assert_eq!(
+                vm.try_invoke(class, "getPort()I", receiver).await?,
+                Value::Int(port)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_init_and_null_lookups() -> Result<()> {

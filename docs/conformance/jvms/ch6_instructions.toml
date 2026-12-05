@@ -2768,7 +2768,7 @@ id = "JVMS.6.WIDE"
 spec = ["s6_5_wide"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Use an unsigned 16-bit local index for the modified instruction. For iinc also use a signed 16-bit increment."
+expect = "Use an unsigned 16-bit local index for reference, float, double, long, and integer values without aliasing lower slots. For iinc also use a signed 16-bit increment."
 
 [[case]]
 id = "JVMS.6.5.WIDE.IINC"

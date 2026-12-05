@@ -179,7 +179,7 @@ pub async fn socket_get_option<T: Thread + 'static>(
         return Ok(Some(Value::Int(0)));
     }
     Ok(Some(Value::Int(
-        socket_ops::get_int_option(vm.as_ref(), fd, option).await?,
+        socket_ops::get_plain_socket_option(vm.as_ref(), fd, option).await?,
     )))
 }
 

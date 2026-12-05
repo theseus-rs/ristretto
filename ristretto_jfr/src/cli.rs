@@ -4,7 +4,9 @@ use crate::chunk::Recording;
 use crate::error::{Error, Result};
 use crate::filter::{EventFilter, FilterAction, FilterTarget, ScrubFilter, parse_filter_list};
 use crate::format::{OutputFormat, PrintOptions, format_events, format_summary};
-use crate::jfc::{Configuration, ControlElement, built_in_default_jfc, built_in_profile_jfc};
+use crate::jfc::{
+    Configuration, ControlElement, built_in_default_jfc, built_in_profile_jfc, control_name,
+};
 use crate::metadata::{Metadata, format_metadata};
 use crate::operations::{
     DisassembleOptions, assemble, default_scrub_output_path, disassemble, parse_byte_size, scrub,
@@ -220,7 +222,8 @@ fn cmd_assemble<W: Write>(args: &[String], stdout: &mut W) -> Result<()> {
     }
     let repo = Path::new(repo_arg);
     let output = Path::new(out_arg);
-    let result = assemble(repo, output)?;
+    let result = assemble(repo, output)
+        .map_err(|error| Error::InvalidArgument(format!("jfr assemble: {error}")))?;
     writeln!(stdout)?;
     writeln!(stdout, "Assembling files...")?;
     writeln!(stdout)?;
@@ -530,7 +533,21 @@ fn load_input_configurations(inputs: &[String]) -> Result<Configuration> {
             }
         };
         match &mut combined {
-            Some(base) => base.merge(cfg),
+            Some(base) => {
+                let existing: std::collections::HashSet<_> =
+                    base.controls.iter().map(control_name).collect();
+                if let Some(name) = cfg
+                    .controls
+                    .iter()
+                    .map(control_name)
+                    .find(|name| existing.contains(name))
+                {
+                    return Err(Error::InvalidJfc(format!(
+                        "control '{name}' is declared in multiple files"
+                    )));
+                }
+                base.merge(cfg);
+            }
             None => combined = Some(cfg),
         }
     }

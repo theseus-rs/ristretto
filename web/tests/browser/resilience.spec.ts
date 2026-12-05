@@ -12,6 +12,30 @@ async function run(page: Page, body: string) {
   });
 }
 
+test('closed file writes are immediately visible to Java IO and NIO', async ({ page }) => {
+  await page.goto('./');
+  await run(
+    page,
+    `
+    byte[] content = new byte[8193];
+    java.util.Arrays.fill(content, (byte) 37);
+    for (int i = 0; i < 4; i++) {
+      java.nio.file.Path file = java.nio.file.Path.of("roundtrip-" + i);
+      try (java.io.OutputStream out = new java.io.BufferedOutputStream(i % 2 == 0
+          ? new java.io.FileOutputStream(file.toFile()) : java.nio.file.Files.newOutputStream(file))) {
+        out.write(content);
+      }
+      if (file.toFile().length() != content.length
+          || !java.util.Arrays.equals(content, java.nio.file.Files.readAllBytes(file))) {
+        throw new AssertionError("Closed file did not contain the bytes written: " + file);
+      }
+    }
+    System.out.print("file writes verified");
+  `,
+  );
+  await expect(page.getByLabel('Console output')).toHaveText('file writes verified');
+});
+
 test('preserves byte-wise UTF-8, stderr, EOF, empty output, and process exit', async ({ page }) => {
   await page.goto('./');
   await run(

@@ -8,6 +8,7 @@
 )]
 
 use ristretto_classfile::JAVA_25;
+use ristretto_classloader::{JAVA_8_VERSION, runtime};
 use ristretto_javadoc::{
     ConfigurationBuilder, Javadoc, JavadocError, JavadocOptions, Visibility, apply_vm_options,
     split_vm_options,
@@ -51,6 +52,45 @@ impl Write for SharedBuffer {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn legacy_doclet_generates_the_same_class_page_as_jdk8() -> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_8_VERSION).await?;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("Legacy.java");
+    fs::write(
+        &source,
+        "/** A legacy class. */ public class Legacy { /** @return the answer */ public int answer() { return 42; } }",
+    )?;
+    let reference = dir.path().join("reference");
+    let actual = dir.path().join("actual");
+    let options = ["-quiet", "-notimestamp", "-d"];
+    let output = Command::new(jdk.join("bin/javadoc"))
+        .args(options)
+        .arg(&reference)
+        .arg(&source)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = ConfigurationBuilder::new()
+        .java_version(JAVA_8_VERSION)
+        .interpreted(true)
+        .build()?;
+    let tool = Javadoc::new(config).await?;
+    assert_eq!(tool.java_major_version(), 8);
+    let mut args: Vec<_> = options.iter().map(std::ffi::OsStr::new).collect();
+    args.extend([actual.as_os_str(), source.as_os_str()]);
+    tool.generate(&args).await?;
+    tool.shutdown().await?;
+    let expected = fs::read_to_string(reference.join("Legacy.html"))?;
+    assert!(expected.contains("A legacy class."));
+    assert!(expected.contains("answer"));
+    assert_eq!(fs::read_to_string(actual.join("Legacy.html"))?, expected);
+    Ok(())
 }
 
 fn write_sample_project(source_root: &Path) -> Result<PathBuf, Box<dyn Error>> {

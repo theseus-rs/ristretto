@@ -319,6 +319,53 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn eval_file_url_decodes_path_and_reports_script_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test script-π.applescript");
+        let url = format!(
+            "file://localhost{}/test%20script-%cf%80.applescript",
+            dir.path().display()
+        )
+        .to_object(&thread)
+        .await?;
+        let arguments = || Parameters::new(vec![url.clone(), Value::Long(0)]);
+        std::fs::write(&path, r#"return "from file""#)?;
+        let handle = eval_script_from_url(thread.clone(), arguments())
+            .await?
+            .expect("file result")
+            .as_i64()?;
+        let result =
+            create_object_from(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?
+                .expect("result object");
+        assert_eq!(result.as_string()?, "from file");
+        dispose_context(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+
+        std::fs::write(&path, r#"return """#)?;
+        assert_eq!(
+            eval_script_from_url(thread.clone(), arguments()).await?,
+            Some(Value::Long(0))
+        );
+        std::fs::write(&path, r#"error "fixture failure""#)?;
+        let failure = eval_script_from_url(thread, arguments())
+            .await
+            .expect_err("script failure");
+        let Error::Throwable(exception) = failure else {
+            return Err(failure);
+        };
+        let exception = exception.as_object_ref()?;
+        assert_eq!(exception.class().name(), "javax/script/ScriptException");
+        assert!(
+            exception
+                .value("detailMessage")?
+                .as_string()?
+                .contains("fixture failure")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_init_native() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;

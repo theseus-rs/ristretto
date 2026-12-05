@@ -1233,8 +1233,9 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
     }
 
     // Navigate through the MethodHandle chain to find the ultimate target and collect bound arguments
+    let handle_class = thread.class("java/lang/invoke/MethodHandle").await?;
     let (target_member, mut bound_args) =
-        extract_target_and_bound_args(&method_handle, depth, MAX_DEPTH)?;
+        extract_target_and_bound_args(&method_handle, &handle_class, depth, MAX_DEPTH)?;
 
     // For NewInvokeSpecial, the bound args from the MH chain are internal state (carriers,
     // constant values), NOT constructor arguments. The original `arguments` already contain
@@ -1273,6 +1274,7 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
 /// at the bottom and collect all bound arguments along the way.
 fn extract_target_and_bound_args(
     method_handle: &Value,
+    handle_class: &Class,
     depth: usize,
     max_depth: usize,
 ) -> Result<(Value, Vec<Value>)> {
@@ -1291,105 +1293,47 @@ fn extract_target_and_bound_args(
         return Ok((member, Vec::new()));
     }
 
-    // Check if this is a BoundMethodHandle
-    let mh_class_name = mh_ref.class().name().to_string();
+    let mh_class_name = mh_ref.class().name();
+    let mut bound_args = Vec::new();
     if mh_class_name.starts_with("java/lang/invoke/BoundMethodHandle") {
-        // Collect bound arguments from this level
-        let mut bound_args = Vec::new();
-
-        // Try to get argL0; this is often the inner MethodHandle
-        if let Ok(arg_l0) = mh_ref.value("argL0")
-            && !arg_l0.is_null()
-        {
-            // Check if argL0 is a MethodHandle (inner target) or a regular bound argument
-            let arg_l0_class = arg_l0.as_object_ref()?.class().name().to_string();
-
-            if arg_l0_class.contains("MethodHandle") {
-                // argL0 is the inner MethodHandle; recurse into it
-                let (inner_target, mut inner_bound) =
-                    extract_target_and_bound_args(&arg_l0, depth + 1, max_depth)?;
-
-                // Collect any additional bound arguments from this level (argL1, argL2, etc.)
-                for i in 1..10 {
-                    let field_name = format!("argL{i}");
-                    if let Ok(arg) = mh_ref.value(&field_name) {
-                        if !arg.is_null() {
-                            bound_args.push(arg);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-
-                // Collect primitive bound arguments (argI0, argJ0, etc.)
-                for i in 0..10 {
-                    let field_name = format!("argI{i}");
-                    if let Ok(arg) = mh_ref.value(&field_name) {
-                        bound_args.push(arg);
-                    } else {
-                        break;
-                    }
-                }
-
-                // The bound args from this level come after inner bound args
-                inner_bound.extend(bound_args);
-                return Ok((inner_target, inner_bound));
+        let mut target = None;
+        // Species fields are declared in capture order. Their numeric suffix spans all
+        // types, so a long following two references is argJ2.
+        for field in mh_ref.class().object_fields() {
+            let name = field.name();
+            if !name.starts_with("arg") {
+                continue;
             }
-
-            // argL0 is a regular bound argument (e.g., receiver object)
-            bound_args.push(arg_l0);
-        }
-
-        // Collect additional bound arguments
-        for i in 1..10 {
-            let field_name = format!("argL{i}");
-            if let Ok(arg) = mh_ref.value(&field_name) {
-                if !arg.is_null() {
-                    bound_args.push(arg);
-                }
-            } else {
-                break;
-            }
-        }
-
-        for i in 0..10 {
-            let field_name = format!("argI{i}");
-            if let Ok(arg) = mh_ref.value(&field_name) {
-                bound_args.push(arg);
-            } else {
-                break;
-            }
-        }
-
-        // Try to find the target through form.vmentry
-        if let Ok(form) = mh_ref.value("form")
-            && !form.is_null()
-        {
-            let form_ref = form.as_object_ref()?;
-            if let Ok(vmentry) = form_ref.value("vmentry")
-                && !vmentry.is_null()
+            let argument = mh_ref.value(name)?;
+            if name == "argL0"
+                && let Ok(inner) = argument.as_object_ref()
+                && inner.class().is_subclass_of(handle_class)?
             {
-                return Ok((vmentry, bound_args));
+                let (inner_target, captures) =
+                    extract_target_and_bound_args(&argument, handle_class, depth + 1, max_depth)?;
+                target = Some(inner_target);
+                bound_args = captures;
+            } else {
+                bound_args.push(argument);
             }
+        }
+        if let Some(target) = target {
+            return Ok((target, bound_args));
         }
     }
 
-    // Fallback: try form.vmentry
     if let Ok(form) = mh_ref.value("form")
         && !form.is_null()
+        && let Ok(vmentry) = form.as_object_ref()?.value("vmentry")
+        && !vmentry.is_null()
     {
-        let form_ref = form.as_object_ref()?;
-        if let Ok(vmentry) = form_ref.value("vmentry")
-            && !vmentry.is_null()
-        {
-            return Ok((vmentry, Vec::new()));
-        }
+        return Ok((vmentry, bound_args));
     }
 
     Err(InternalError(
         [
             "Could not find target in MethodHandle of class ",
-            &mh_class_name,
+            mh_class_name,
         ]
         .concat(),
     ))
@@ -1830,6 +1774,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_lambda_targets_resolve_through_a_captured_interface() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let predicate_class = thread.class("java/util/function/Predicate").await?;
+        let signature = "(Ljava/lang/Object;Ljava/lang/Object;)Z";
+        let implementation = predicate_class
+            .methods()
+            .into_iter()
+            .find(|method| {
+                method.is_static()
+                    && method.name().starts_with("lambda$isEqual")
+                    && method.descriptor() == signature
+            })
+            .expect("Predicate.isEqual lambda implementation");
+        let value = "sample".to_object(&thread).await?;
+        let predicate = thread
+            .try_invoke(
+                "java/util/function/Predicate",
+                "isEqual(Ljava/lang/Object;)Ljava/util/function/Predicate;",
+                std::slice::from_ref(&value),
+            )
+            .await?;
+        let member = create_test_member_name(
+            &thread,
+            "java/lang/Object",
+            implementation.name(),
+            signature,
+            ReferenceKind::InvokeStatic,
+        )
+        .await?;
+        for (arguments, expected) in [
+            (vec![predicate.clone(), predicate.clone()], true),
+            (vec![value.clone(), predicate], false),
+        ] {
+            assert_eq!(
+                call_method_handle_target(thread.clone(), &member, arguments).await?,
+                Value::from(expected)
+            );
+        }
+        let missing = call_method_handle_target(thread, &member, vec![value.clone(), value]).await;
+        assert!(
+            matches!(missing, Err(InternalError(message)) if message.contains("Static lambda method not found"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lambda_form_zeros_match_their_basic_types() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let class = thread
+            .class("java/lang/invoke/LambdaForm$BasicType")
+            .await?;
+        for (name, ordinal, zero) in [
+            ("L_TYPE", 0, Value::Object(None)),
+            ("I_TYPE", 1, Value::Int(0)),
+            ("J_TYPE", 2, Value::Long(0)),
+            ("F_TYPE", 3, Value::Float(0.0)),
+            ("D_TYPE", 4, Value::Double(0.0)),
+            ("V_TYPE", 5, Value::Object(None)),
+        ] {
+            for basic_type in [Value::Int(ordinal), class.static_value(name)?] {
+                assert_eq!(get_zero_value(&basic_type), zero, "{name}");
+                assert_eq!(is_object_type(&basic_type), name == "L_TYPE", "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lambda_form_constant_arguments_retain_their_primitive_values() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        for (value, wrapper) in [
+            (Value::Int(-120), "java/lang/Integer"),
+            (Value::Long(i64::MAX - 1), "java/lang/Long"),
+            (Value::Float(-1.5), "java/lang/Float"),
+            (Value::Double(1.0 / 16.0), "java/lang/Double"),
+        ] {
+            let boxed = box_primitive(&thread, value.clone()).await?;
+            assert_eq!(get_object_class_name(&boxed).as_deref(), Some(wrapper));
+            assert_eq!(resolve_lambda_form_argument(&boxed, &[])?, value);
+        }
+        for value in [Value::Object(None), "reference".to_object(&thread).await?] {
+            assert_eq!(box_primitive(&thread, value.clone()).await?, value);
+            assert_eq!(resolve_lambda_form_argument(&value, &[])?, value);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolved_field_handles_read_and_write_the_declaring_storage() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let lookup = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?
+            .static_value("IMPL_LOOKUP")?;
+        let simple = thread.class("Simple").await?.to_object(&thread).await?;
+        let int_type = thread
+            .class("java/lang/Integer")
+            .await?
+            .static_value("TYPE")?;
+        let receiver = thread.object("Simple", "", &[] as &[Value]).await?;
+        for (field, getter, setter, args) in [
+            (
+                "publicValue",
+                "findGetter",
+                "findSetter",
+                vec![receiver.clone()],
+            ),
+            ("ANSWER", "findStaticGetter", "findStaticSetter", Vec::new()),
+        ] {
+            let lookup_args = [
+                lookup.clone(),
+                simple.clone(),
+                field.to_object(&thread).await?,
+                int_type.clone(),
+            ];
+            let signature = "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;";
+            let read = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodHandles$Lookup",
+                    &format!("{getter}{signature}"),
+                    &lookup_args,
+                )
+                .await?;
+            let write = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodHandles$Lookup",
+                    &format!("{setter}{signature}"),
+                    &lookup_args,
+                )
+                .await?;
+            let read = read.as_object_ref()?.value("member")?;
+            let write = write.as_object_ref()?.value("member")?;
+            let mut assignment = args.clone();
+            assignment.push(Value::Int(73));
+            assert!(
+                call_method_handle_target(thread.clone(), &write, assignment)
+                    .await?
+                    .is_null()
+            );
+            assert_eq!(
+                call_method_handle_target(thread.clone(), &read, args).await?,
+                Value::Int(73)
+            );
+        }
+        assert_eq!(
+            thread
+                .try_invoke("Simple", "getPublicValue()I", &[receiver])
+                .await?,
+            Value::Int(73)
+        );
+        assert_eq!(
+            thread
+                .try_invoke("Simple", "getAnswer()I", &[] as &[Value])
+                .await?,
+            Value::Int(73)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn constructor_members_initialize_the_requested_instance() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let name = "java/lang/Exception";
+        let message = "from constructor".to_object(&thread).await?;
+        // A serialization constructor can allocate a subclass and run only its parent's initializer.
+        for (descriptor, expected) in [
+            ("(Ljava/lang/String;)V", name),
+            (
+                "(Ljava/lang/String;)Ljava/lang/RuntimeException;",
+                "java/lang/RuntimeException",
+            ),
+        ] {
+            let member = create_test_member_name(
+                &thread,
+                name,
+                "<init>",
+                descriptor,
+                ReferenceKind::NewInvokeSpecial,
+            )
+            .await?;
+            let object =
+                call_method_handle_target(thread.clone(), &member, vec![message.clone()]).await?;
+            assert_eq!(object.as_object_ref()?.class().name(), expected);
+            assert_eq!(
+                thread
+                    .try_invoke(
+                        "java/lang/Throwable",
+                        "getMessage()Ljava/lang/String;",
+                        &[object]
+                    )
+                    .await?
+                    .as_string()?,
+                "from constructor"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_constructor_class_helpers() -> Result<()> {
         assert_eq!(
             Some("java/lang/String".to_string()),
@@ -1866,6 +2009,66 @@ mod tests {
             Reference::Object(Object::new(method_handle_class)?),
         );
         assert_eq!(None, method_handle_return_class(&method_handle)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bound_array_fill_preserves_null_and_mixed_primitive_arguments() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let lookup = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "publicLookup()Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[] as &[Value],
+            )
+            .await?;
+        let fill_type = thread.try_invoke(
+            "java/lang/invoke/MethodType",
+            "fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+            &["([JIIJ)V".to_object(&thread).await?, Value::Object(None)],
+        ).await?;
+        let fill = thread.try_invoke(
+            "java/lang/invoke/MethodHandles$Lookup",
+            "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[lookup, thread.class("java/util/Arrays").await?.to_object(&thread).await?,
+                "fill".to_object(&thread).await?, fill_type],
+        ).await?;
+        let values = vec![
+            Value::Object(None),
+            thread
+                .object("java/lang/Integer", "I", &[Value::Int(1)])
+                .await?,
+            thread
+                .object("java/lang/Integer", "I", &[Value::Int(3)])
+                .await?,
+            thread
+                .object("java/lang/Long", "J", &[Value::Long(141)])
+                .await?,
+        ];
+        let arguments = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::try_from((thread.class("[Ljava/lang/Object;").await?, values))?,
+        );
+        let bound = thread.try_invoke(
+            "java/lang/invoke/MethodHandles",
+            "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+            &[fill.clone(), Value::Int(0), arguments],
+        ).await?;
+        let handle_class = thread.class("java/lang/invoke/MethodHandle").await?;
+        let (target, captured) = extract_target_and_bound_args(&bound, &handle_class, 0, 10)?;
+        assert_eq!(target, fill.as_object_ref()?.value("member")?);
+        assert_eq!(
+            captured,
+            [
+                Value::Object(None),
+                Value::Int(1),
+                Value::Int(3),
+                Value::Long(141)
+            ]
+        );
+        assert!(
+            matches!(extract_target_and_bound_args(&bound, &handle_class, 0, 0), Err(InternalError(message)) if message.contains("Maximum depth"))
+        );
         Ok(())
     }
 

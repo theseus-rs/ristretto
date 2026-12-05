@@ -30,7 +30,7 @@ public class Test {
         }
         System.out.println("unknown.rejected=" + unknownRejected);
 
-        // VM-reserved signal SEGV cannot be handled by Java code.
+        // HotSpot reserves SEGV on POSIX and permits a Java handler on Windows.
         Object sigSegv = signalCtor.newInstance("SEGV");
         Object noopHandler = Proxy.newProxyInstance(
             Test.class.getClassLoader(),
@@ -44,7 +44,8 @@ public class Test {
         );
         boolean segvRejected = false;
         try {
-            handleMethod.invoke(null, sigSegv, noopHandler);
+            Object previous = handleMethod.invoke(null, sigSegv, noopHandler);
+            handleMethod.invoke(null, sigSegv, previous);
         } catch (InvocationTargetException e) {
             segvRejected = e.getCause() instanceof IllegalArgumentException;
         }

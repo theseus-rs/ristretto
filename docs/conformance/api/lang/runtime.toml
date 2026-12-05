@@ -20,7 +20,7 @@ id = "API.LANG.CLASSLOADER_PROTECTION_DOMAIN"
 spec = ["lang"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "ClassLoader.defineClass preserves the supplied ProtectionDomain and CodeSource URL on the defined Class."
+expect = "Java 8 legacy definitions preserve byte slices and optional names. ClassLoader.defineClass preserves the defining loader, ProtectionDomain and CodeSource for class bytes supplied as an array or a direct ByteBuffer slice."
 
 [[case]]
 id = "API.LANG.THREADS_LIFECYCLE"
@@ -289,3 +289,19 @@ javac_args = ["--add-modules=jdk.internal.vm.ci", "--add-exports=jdk.internal.vm
 jvm_args = ["--add-modules=jdk.internal.vm.ci", "--add-exports=jdk.internal.vm.ci/jdk.vm.ci.services=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "JDK 25 jdk.vm.ci.services.Services.getSavedProperties() exposes VM system properties and System.setSecurityManager() throws UnsupportedOperationException."
+
+[[case]]
+id = "API.LANG.PROCESS_EXIT_STATUS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Concurrent short-lived children preserve distinct exit codes when waited on in reverse order, and repeated waitFor and exitValue calls agree."
+
+[[case]]
+id = "API.LANG.UNSAFE_FIELD_AND_ARRAY_ACCESS"
+spec = ["lang"]
+java = ["8"]
+evidence = ["Test.java#main"]
+expect = "Plain and volatile Unsafe reads and writes agree with reflection for all primitive and reference types in fields and at nonzero array indices."

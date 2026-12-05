@@ -4,7 +4,7 @@ use clap::{ArgAction, ArgGroup, CommandFactory, Parser, ValueEnum};
 use ristretto_vm::{AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 const CYAN: Style = AnsiColor::Cyan.on_default();
@@ -53,6 +53,12 @@ pub enum FinalizationMode {
 pub struct XOptions {
     #[arg(short = 'X', help = "print help on extra options to the error stream")]
     pub x_help: bool,
+
+    #[arg(
+        long = "help-extra",
+        help = "print help on extra options to the output stream"
+    )]
+    pub help_extra: bool,
 
     #[arg(long = "Xbatch", hide = true, action = ArgAction::SetFalse)]
     pub batch_compilation: bool,
@@ -498,41 +504,44 @@ impl Arguments {
 }
 
 /// Prints help for the X options.
-pub fn print_x_help() {
-    let literal_style = STYLES.get_literal();
-    let mut stderr = io::stderr();
+pub fn print_x_help(mut output: impl Write + IsTerminal) -> io::Result<()> {
+    let literal_style = if output.is_terminal() {
+        *STYLES.get_literal()
+    } else {
+        Style::new()
+    };
 
     // Use literal style for option names to match clap's styling
-    let _ = writeln!(
-        stderr,
+    writeln!(
+        output,
         "    {}-Xbatch{}           disable background compilation",
         literal_style.render(),
         literal_style.render_reset()
-    );
-    let _ = writeln!(
-        stderr,
+    )?;
+    writeln!(
+        output,
         "    {}-Xcomp{}            forces compilation of methods on first invocation",
         literal_style.render(),
         literal_style.render_reset()
-    );
-    let _ = writeln!(
-        stderr,
+    )?;
+    writeln!(
+        output,
         "    {}-Xdebug{}           does nothing. provided for backward compatibility.",
         literal_style.render(),
         literal_style.render_reset()
-    );
-    let _ = writeln!(
-        stderr,
+    )?;
+    writeln!(
+        output,
         "    {}-Xint{}             interpreted mode execution only",
         literal_style.render(),
         literal_style.render_reset()
-    );
-    let _ = writeln!(
-        stderr,
+    )?;
+    writeln!(
+        output,
         "    {}-Xverify{}          sets the mode of the bytecode verifier",
         literal_style.render(),
         literal_style.render_reset()
-    );
+    )
 }
 
 #[cfg(test)]

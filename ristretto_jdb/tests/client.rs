@@ -15,10 +15,30 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
-const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
+const DEBUGGEE_SOURCE: &str = r#"interface DebugOps {
+    static int plusThree(int x) { return x + 3; }
+    static int call(int x) {
+        return plusThree(x); // INTERFACE_BREAKPOINT
+    }
+}
+public class Debuggee {
     public static int staticCounter = 10;
     public int counter = 1;
     public String label = "initial";
+    public byte small;
+    public static long total;
+    public short shortValue = -300;
+    public short shortSink;
+    public char charValue = 60000;
+    public int intValue;
+    public long longValue;
+    public float floatValue;
+    public double doubleValue;
+    public Object missing;
+    public Debuggee() {}
+    public Debuggee(boolean fail) { if (fail) throw new IllegalStateException("broken constructor"); }
+    public int failCall() { throw new IllegalArgumentException("broken method"); }
+    public static int failStatic() { throw new ArithmeticException("broken static method"); }
     public int[] scores = new int[] { 10, 20, 30 };
     private final Object lockObj = new Object();
 
@@ -32,6 +52,8 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
         return doubled + 5;
     }
 
+    static class Later { static void called() {} }
+
     public void runWork() {
         int a = 6;
         int b = 7;
@@ -41,6 +63,7 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
         synchronized (lockObj) {
             staticCounter += this.counter;
         }
+        Later.called();
         try {
             throw new IllegalArgumentException("expected-test-exc");
         } catch (IllegalArgumentException ignored) {
@@ -50,6 +73,8 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
     }
 
     public static void main(String[] args) throws Exception {
+        if (DebugOps.call(2) != 5) throw new AssertionError();
+        if (args.length != 0) System.err.println(args[0]);
         Thread worker = new Thread(() -> {
             try {
                 Thread.sleep(50);
@@ -61,8 +86,23 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
         app.runWork();
         worker.join();
     }
+    // NUMERIC_ORACLES
 }
 "#;
+
+// Compile each expression into the debuggee so HotSpot supplies its value and JDWP type.
+const NUMERIC_EXPRESSIONS: &[(&str, &str)] = &[
+    ("float", "16777217 + 1.0f"),
+    ("float", "1.0f - 16777217L"),
+    ("boolean", "16777217L == 16777216.0f"),
+    ("boolean", "16777216.0f < 16777217"),
+    ("boolean", "16777217L > 16777216.0d"),
+    ("float", "1.0f / -0.0f"),
+    ("boolean", "(0.0f / 0.0f) != 0.0f"),
+    ("double", "5.25d % 2.0f"),
+    ("int", "-1 >>> 33L"),
+    ("long", "-1L >>> 33"),
+];
 
 fn find_jdk_bin() -> Option<(PathBuf, PathBuf)> {
     let bin_dir = ristretto_test_util::jdk::find_openjdk_25_bin(&["java", "javac"])?;
@@ -83,7 +123,19 @@ fn line_number_of(source: &str, marker: &str) -> Option<i32> {
 fn compile_debuggee(javac: &Path) -> std::io::Result<TempDir> {
     let dir = TempDir::new()?;
     let src_path = dir.path().join("Debuggee.java");
-    std::fs::write(&src_path, DEBUGGEE_SOURCE)?;
+    let mut oracles = String::new();
+    for (i, (ty, expression)) in NUMERIC_EXPRESSIONS.iter().enumerate() {
+        use std::fmt::Write as _;
+        writeln!(
+            oracles,
+            "static {ty} numeric{i}() {{ return {expression}; }}"
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    std::fs::write(
+        &src_path,
+        DEBUGGEE_SOURCE.replace("// NUMERIC_ORACLES", &oracles),
+    )?;
     let output = Command::new(javac).arg("-g").arg(&src_path).output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
@@ -96,9 +148,21 @@ fn compile_debuggee(javac: &Path) -> std::io::Result<TempDir> {
 
 #[expect(
     clippy::panic_in_result_fn,
+    reason = "compares the debugger event queue while notifications are held"
+)]
+fn resume_with_held_events(session: &DebugSession) -> ristretto_jdb::Result<()> {
+    session.client().vm_hold_events()?;
+    session.cont()?;
+    assert!(session.client().try_recv_event()?.is_none());
+    session.client().vm_release_events()
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
     reason = "Integration test assertion helper"
 )]
 fn assert_vm_queries(client: &JdwpClient) -> ristretto_jdb::Result<()> {
+    assert_eq!(client.vm_id_sizes()?, client.id_sizes());
     let version = client.vm_version()?;
     assert_ne!(version.vm_name, "");
     assert!(version.jdwp_major >= 1);
@@ -110,6 +174,13 @@ fn assert_vm_queries(client: &JdwpClient) -> ristretto_jdb::Result<()> {
 
     let all_classes = client.vm_all_classes_with_generic()?;
     assert_ne!(all_classes.len(), 0);
+    let first = client.vm_create_string("debugger first")?;
+    let second = client.vm_create_string("debugger second")?;
+    assert_eq!(client.string_value(first)?, "debugger first");
+    client.vm_dispose_objects(&[(first, 1)])?;
+    assert_eq!(client.string_value(second)?, "debugger second");
+    client.vm_dispose_objects(&[(second, 1)])?;
+    client.vm_set_default_stratum("Java")?;
 
     let threads = client.vm_all_threads()?;
     assert_ne!(threads.len(), 0);
@@ -149,6 +220,10 @@ fn verify_eval_and_mutation(session: &mut DebugSession) -> ristretto_jdb::Result
     assert!(listing.contains("LINE_BREAKPOINT"));
 
     assert_eq!(session.eval("a + b")?, TaggedValue::Int(13));
+    for (i, (_, expression)) in NUMERIC_EXPRESSIONS.iter().enumerate() {
+        let expected = session.eval(&format!("Debuggee.numeric{i}()"))?;
+        assert_eq!(session.eval(expression)?, expected, "{expression}");
+    }
     assert_eq!(session.eval("this.scores.length")?, TaggedValue::Int(3));
     assert_eq!(session.eval("this.scores[1]")?, TaggedValue::Int(20));
     assert_eq!(
@@ -166,10 +241,86 @@ fn verify_eval_and_mutation(session: &mut DebugSession) -> ristretto_jdb::Result
     let scores_val = session.eval("this.scores")?;
     assert_eq!(session.dump_value(&scores_val)?, "{ 10, 20, 30 }");
 
+    session.set_expression("this.small = -7")?;
+    session.set_expression("Debuggee.total = this.small")?;
+    assert_eq!(session.eval("this.small")?, TaggedValue::Byte(-7));
+    assert_eq!(session.eval("Debuggee.total")?, TaggedValue::Long(-7));
+    session.set_expression("counter = 7")?;
+    assert_eq!(session.eval("this.counter")?, TaggedValue::Int(7));
+    assert_eq!(session.eval("compute(2, 3)")?, TaggedValue::Int(7));
+    assert!(session.set_expression("this.small = true").is_err());
+    assert!(session.set_expression("this.missing = 1").is_err());
+    assert_eq!(session.eval("this.small")?, TaggedValue::Byte(-7));
+
     session.set_expression("sum = 50")?;
     assert_eq!(session.eval("sum")?, TaggedValue::Int(50));
     session.set_expression("this.scores[0] = 555")?;
     assert_eq!(session.eval("this.scores[0]")?, TaggedValue::Int(555));
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts debugger values against HotSpot"
+)]
+fn verify_field_conversions_and_failed_calls(
+    session: &mut DebugSession,
+) -> ristretto_jdb::Result<()> {
+    for (source, value, destinations) in [
+        (
+            "small",
+            -7,
+            &[
+                "shortSink",
+                "intValue",
+                "longValue",
+                "floatValue",
+                "doubleValue",
+            ][..],
+        ),
+        (
+            "shortValue",
+            -300,
+            &["intValue", "longValue", "floatValue", "doubleValue"][..],
+        ),
+        (
+            "charValue",
+            60000,
+            &["intValue", "longValue", "floatValue", "doubleValue"][..],
+        ),
+        (
+            "intValue",
+            60000,
+            &["longValue", "floatValue", "doubleValue"][..],
+        ),
+        ("longValue", 60000, &["floatValue", "doubleValue"][..]),
+        ("floatValue", 60000, &["doubleValue"][..]),
+    ] {
+        for dest in destinations {
+            session.set_expression(&format!("this.{dest} = this.{source}"))?;
+            let expression = format!("this.{dest} == {value}");
+            assert_eq!(
+                session.eval(&expression)?,
+                TaggedValue::Boolean(true),
+                "{expression}"
+            );
+        }
+    }
+    for (expr, expected) in [
+        ("this.failCall()", "IllegalArgumentException"),
+        ("Debuggee.failStatic()", "ArithmeticException"),
+        ("new Debuggee(true)", "IllegalStateException"),
+        ("this.missing.toString()", "NullPointerException"),
+        ("this.noSuchMethod()", "noSuchMethod"),
+        ("Debuggee.noSuchMethod()", "noSuchMethod"),
+    ] {
+        let result = session.eval(expr);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains(expected)),
+            "{expr}: {result:?}"
+        );
+    }
+    assert_eq!(session.eval("a + b")?, TaggedValue::Int(13));
     Ok(())
 }
 
@@ -304,7 +455,7 @@ fn test_hotspot_client_and_session_full_lifecycle() {
         RequestStatus::Deferred
     );
 
-    session.cont().expect("cont");
+    resume_with_held_events(&session).expect("release breakpoint notifications");
     let hit = session
         .wait_for_stop(Some(Duration::from_secs(10)))
         .expect("wait bp");
@@ -326,6 +477,8 @@ fn test_hotspot_client_and_session_full_lifecycle() {
         .expect("clear method bp");
 
     verify_eval_and_mutation(&mut session).expect("eval and mutation");
+    verify_field_conversions_and_failed_calls(&mut session)
+        .expect("field conversions and exceptions");
     verify_step_watch_and_exception(&mut session).expect("step watch and exception");
 
     let mut rest = String::new();
@@ -367,12 +520,70 @@ fn test_hotspot_launching_connector() {
             .expect("deferred bp"),
         RequestStatus::Deferred
     );
+    let interface_line = line_number_of(DEBUGGEE_SOURCE, "INTERFACE_BREAKPOINT").expect("line");
+    session
+        .set_breakpoint_at_line("DebugOps", interface_line)
+        .expect("defer interface breakpoint");
+    session.cont().expect("resume to interface method");
+    let timeout = Some(Duration::from_secs(10));
+    session
+        .wait_for_stop(timeout)
+        .expect("interface breakpoint");
+    for expression in ["DebugOps.plusThree(x)", "plusThree(x)"] {
+        assert_eq!(
+            session
+                .eval(expression)
+                .expect("invoke static interface method"),
+            TaggedValue::Int(5),
+            "{expression}"
+        );
+    }
     session.cont().expect("cont");
     let hit = session
         .wait_for_stop(Some(Duration::from_secs(10)))
         .expect("bp hit");
     assert!(hit.stopped);
     assert_eq!(session.eval("sum").expect("sum"), TaggedValue::Int(13));
+    assert_eq!(
+        session
+            .set_breakpoint_in_method("Debuggee", "helper", None)
+            .expect("active breakpoint"),
+        RequestStatus::Active
+    );
+    assert_eq!(
+        session
+            .set_breakpoint_in_method("Debuggee$Later", "called", None)
+            .expect("deferred breakpoint"),
+        RequestStatus::Deferred
+    );
+    assert_eq!(
+        session
+            .catch_exception("*", true, false)
+            .expect("catch thrown exceptions"),
+        RequestStatus::Active
+    );
+    session
+        .clear_all_breakpoints()
+        .expect("clear active and deferred breakpoints");
+    assert!(session.breakpoints().is_empty());
+    assert_eq!(session.exception_catches().len(), 1);
+    session
+        .cont()
+        .expect("resume past both cleared breakpoints");
+    let exception = session
+        .wait_for_stop(timeout)
+        .expect("wait for caught exception");
+    assert!(
+        exception
+            .messages
+            .iter()
+            .any(|message| message.contains("IllegalArgumentException")),
+        "{:?}",
+        exception.messages
+    );
+    session
+        .ignore_exception("*")
+        .expect("remove exception request");
     session.cont().expect("cont exit");
     let end = session
         .wait_for_stop(Some(Duration::from_secs(10)))
@@ -389,6 +600,68 @@ fn test_hotspot_launching_connector() {
     assert!(
         out_str.contains("RESULT sum=13 counter=31 score0=10"),
         "unexpected launched stdout: {out_str:?}"
+    );
+}
+
+#[test]
+fn launching_connector_forwards_process_output_to_independent_writers() {
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let dir = compile_debuggee(&javac).expect("compile Debuggee");
+    let mut config = LaunchConfig::new("Debuggee");
+    config.java_bin = Some(java);
+    config.vm_options = vec!["-cp".into(), dir.path().display().to_string()];
+    config.args = vec!["debuggee diagnostic".into()];
+    let stdout = dir.path().join("stdout");
+    let stderr = dir.path().join("stderr");
+    let (transport, process) = LaunchingConnector::launch_with_io(
+        &config,
+        Some(Box::new(
+            std::fs::File::create(&stdout).expect("stdout sink"),
+        )),
+        Some(Box::new(
+            std::fs::File::create(&stderr).expect("stderr sink"),
+        )),
+    )
+    .expect("launch with output streams");
+    let mut session = DebugSession::new(JdwpClient::connect(Box::new(transport)).expect("connect"));
+    session
+        .wait_for_stop(Some(Duration::from_secs(10)))
+        .expect("VM start");
+    session.cont().expect("resume debuggee");
+    let end = session
+        .wait_for_stop(Some(Duration::from_secs(10)))
+        .expect("VM death");
+    assert!(end.vm_exited);
+    let (status, captured_out, captured_err) = process.wait_with_output().expect("wait for pipes");
+    assert!(status.success());
+    assert!(captured_out.is_empty() && captured_err.is_empty());
+    let output = std::fs::read_to_string(stdout).expect("debuggee stdout");
+    assert!(output.contains("RESULT sum=13 counter=31 score0=10"));
+    assert!(!output.contains("debuggee diagnostic"));
+    let diagnostic = std::fs::read_to_string(stderr).expect("debuggee stderr");
+    assert!(diagnostic.lines().any(|line| line == "debuggee diagnostic"));
+    assert!(!diagnostic.contains("RESULT sum="));
+}
+
+#[test]
+fn launching_connector_reports_spawn_and_vm_startup_failures() {
+    let dir = TempDir::new().expect("temporary launcher directory");
+    let mut config = LaunchConfig::new("Debuggee");
+    config.java_bin = Some(dir.path().join("missing-launcher"));
+    assert!(
+        matches!(LaunchingConnector::launch(&config), Err(ristretto_jdb::Error::Io(err))
+        if err.kind() == std::io::ErrorKind::NotFound && err.to_string().contains("missing-launcher"))
+    );
+    let Some((java, _)) = find_jdk_bin() else {
+        return;
+    };
+    config.java_bin = Some(java);
+    config.vm_options = vec!["-XX:UnknownRistrettoDebuggerOption".into()];
+    assert!(
+        matches!(LaunchingConnector::launch(&config), Err(ristretto_jdb::Error::Handshake(message))
+        if message.contains("UnknownRistrettoDebuggerOption"))
     );
 }
 
