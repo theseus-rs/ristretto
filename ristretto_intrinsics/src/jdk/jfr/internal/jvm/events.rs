@@ -1,5 +1,5 @@
 use super::{jfr_state, read_byte_array};
-use crate::java::lang::class::get_class_no_init;
+use crate::java::lang::class::{get_class, get_class_no_init};
 use crate::jdk::jfr::internal::state::JfrState;
 use ristretto_classfile::VersionSpecification::{
     Any, Equal, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
@@ -196,7 +196,7 @@ pub async fn get_configuration<T: Thread + 'static>(
     let Some(clazz_ref) = parameters.pop_reference()? else {
         return Ok(Some(Value::Object(None)));
     };
-    let class = get_class_no_init(&*thread, &Value::Object(Some(clazz_ref))).await?;
+    let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
         .static_value("eventConfiguration")
         .unwrap_or(Value::Object(None));
@@ -214,7 +214,7 @@ pub async fn get_handler<T: Thread + 'static>(
     let Some(clazz_ref) = parameters.pop_reference()? else {
         return Ok(Some(Value::Object(None)));
     };
-    let class = get_class_no_init(&*thread, &Value::Object(Some(clazz_ref))).await?;
+    let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
         .static_value("eventHandler")
         .unwrap_or(Value::Object(None));

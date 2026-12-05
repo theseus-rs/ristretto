@@ -10,7 +10,6 @@
 use std::error::Error;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 fn jshell_bin() -> &'static str {
@@ -18,8 +17,14 @@ fn jshell_bin() -> &'static str {
 }
 
 fn run_cli(args: &[&str], stdin_data: &str) -> Result<Output, Box<dyn Error>> {
+    // Each CLI saves its replay history at shutdown. Concurrent sessions need independent stores.
+    let prefs = tempfile::tempdir()?;
     let mut child = Command::new(jshell_bin())
         .arg("-J-Xint")
+        .arg(format!(
+            "-J-Djava.util.prefs.userRoot={}",
+            prefs.path().display()
+        ))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -29,10 +34,6 @@ fn run_cli(args: &[&str], stdin_data: &str) -> Result<Output, Box<dyn Error>> {
         stdin.write_all(stdin_data.as_bytes())?;
     }
     Ok(child.wait_with_output()?)
-}
-
-fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_tool("jshell")
 }
 
 fn normalize_output(text: &str) -> String {
@@ -222,7 +223,7 @@ async fn cli_class_path_loads_compiled_class() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn cli_differential_parity_with_openjdk_25() -> Result<(), Box<dyn Error>> {
-    let Some(openjdk_jshell) = openjdk_25_jshell_path() else {
+    let Some(openjdk_jshell) = ristretto_test_util::jdk::find_openjdk_25_tool("jshell") else {
         return Ok(());
     };
 
@@ -240,7 +241,12 @@ fn cli_differential_parity_with_openjdk_25() -> Result<(), Box<dyn Error>> {
     );
 
     let ristretto = run_cli(&["-q", "--no-startup", "-"], script)?;
+    let prefs = tempfile::tempdir()?;
     let mut jdk_child = Command::new(&openjdk_jshell)
+        .arg(format!(
+            "-J-Djava.util.prefs.userRoot={}",
+            prefs.path().display()
+        ))
         .args(["--execution", "local", "-q", "--no-startup", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -277,7 +283,7 @@ fn open_unix_pty() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     // SAFETY: Standard POSIX PTY allocation sequence (`posix_openpt` / `grantpt` /
     // `unlockpt` / `ptsname` / `open` / `ioctl(TIOCSWINSZ)`).
     unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         if master < 0 {
             return None;
         }
@@ -289,7 +295,7 @@ fn open_unix_pty() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
         if name.is_null() {
             return None;
         }
-        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         if slave < 0 {
             return None;
         }
@@ -355,7 +361,12 @@ fn cli_interactive_unix_pty_session() -> Result<(), Box<dyn Error>> {
 
     let stdin_fd = slave_fd.try_clone()?;
     let stdout_fd = slave_fd.try_clone()?;
+    let prefs = tempfile::tempdir()?;
     let mut child = Command::new(jshell_bin())
+        .arg(format!(
+            "-J-Djava.util.prefs.userRoot={}",
+            prefs.path().display()
+        ))
         .args(["-J-Xint", "--no-startup"])
         .env("TERM", "xterm-256color")
         .stdin(Stdio::from(stdin_fd))

@@ -190,6 +190,10 @@ pub async fn prepend_bootstrap_class_path(
 /// An error will be returned if the class loader cannot be created.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub async fn version_class_loader(version: &str) -> Result<(PathBuf, String, Arc<ClassLoader>)> {
+    if let Some(result) = try_env_class_loader(version).await? {
+        return Ok(result);
+    }
+
     let (os, arch) = util::host_os_arch();
     version_class_loader_for_os(version, os, arch).await
 }
@@ -215,7 +219,8 @@ fn cache_home_dir() -> PathBuf {
 ///
 /// The archive is downloaded (if not already cached) and extracted under
 /// `~/.ristretto/<os>-<arch>/<version>` so distributions for different platforms do not collide
-/// with each other or with the host install.
+/// with each other or with the host install. Host JDK overrides apply to
+/// [`version_class_loader`] when selecting a runtime for local execution.
 ///
 /// `os` accepts `"macos"`, `"linux"`, `"alpine-linux"`, or `"windows"`. `arch` accepts `"x64"`,
 /// `"x86"`, or `"aarch64"`. This is intended for tests / tooling that need to inspect the JDK
@@ -231,10 +236,6 @@ pub async fn version_class_loader_for_os(
     os: &str,
     arch: &str,
 ) -> Result<(PathBuf, String, Arc<ClassLoader>)> {
-    if let Some(result) = try_env_class_loader(version).await? {
-        return Ok(result);
-    }
-
     let mut version = version.to_string();
     let home_dir = cache_home_dir();
 

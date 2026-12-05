@@ -126,6 +126,21 @@ public class Test {
             wrongName = true;
         }
         System.out.println("wrongName=" + wrongName);
+
+        // A later rejected definition must also preserve the warmed-up first class.
+        byte[] guarded = PatchUtil.replaceAscii(loadClassBytes(GuardTarget.class), "GuardTarget", "PlainTarget");
+        try {
+            inst.redefineClasses(new ClassDefinition(HotCallee.class, origCallee),
+                new ClassDefinition(PlainTarget.class, guarded));
+            throw new AssertionError("synchronized modifier accepted");
+        } catch (UnsupportedOperationException expected) {
+            System.out.println("unchangedAfterBatch=" + callHotLoop(500) + "/" + PlainTarget.value());
+        }
+        // Replacing a native declaration with Java bytecode is permitted.
+        byte[] implemented = PatchUtil.replaceAscii(loadClassBytes(PlainTarget.class), "PlainTarget", "AgentTarget");
+        inst.redefineClasses(new ClassDefinition(HotCallee.class, origCallee),
+            new ClassDefinition(AgentTarget.class, implemented));
+        System.out.println("successfulBatch=" + callHotLoop(500) + "/" + AgentTarget.value());
     }
 }
 
@@ -157,6 +172,18 @@ class ActiveTarget {
         String freshCallAfter = secondPart();
         return first + "|" + sameFrameAfter + "|" + freshCallAfter;
     }
+}
+
+class PlainTarget {
+    static int value() { return 42; }
+}
+
+class GuardTarget {
+    static synchronized int value() { return 17; }
+}
+
+class AgentTarget {
+    static native int value();
 }
 
 class PatchUtil {

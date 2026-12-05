@@ -60,7 +60,7 @@ id = "API.IONIO.ZIP_JAR_GZIP"
 spec = ["zip"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "GZIP, raw Deflater/Inflater, JarOutputStream/JarInputStream with Manifest, Adler32, and CRC32 round-trip losslessly."
+expect = "GZIP, raw Deflater/Inflater, JarOutputStream/JarInputStream with Manifest, Adler32, and CRC32 round-trip losslessly. ZipFile distinguishes UTF-8 and legacy-encoded entry names, decodes comments in the requested charset, and reads stored and deflated data in slices."
 
 [[case]]
 id = "API.IONIO.CHECKSUM_DIRECT_BUFFERS"
@@ -81,7 +81,7 @@ id = "API.IONIO.INFLATER_ADLER_AND_DICTIONARY"
 spec = ["zip"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Inflater.getAdler() tracks Adler-32 checksums across standard zlib streams, preset dictionaries, wrong-dictionary rejection, and reset(), and ZipFile reads entries accurately."
+expect = "Deflater and Inflater report Adler-32 for zlib dictionaries, stream headers, incremental input and reset. Raw deflate preserves its initial checksum. Inflater rejects incorrect dictionaries, and ZipFile reads entries accurately."
 
 [[case]]
 id = "API.IONIO.CONSOLE_REDIRECTED"
@@ -96,3 +96,52 @@ spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "MappedByteBuffer.load() and force() preserve mapped buffer contents and flush modifications back to the backing file."
+
+[[case]]
+id = "API.IONIO.SELECTOR_INTEREST_CHANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A selector observes pending pipe data when read interest is enabled, and removes a cancelled registration before the channel is registered again."
+
+[[case]]
+id = "API.IONIO.PACK200_ARCHIVE_ENTRIES"
+spec = ["zip"]
+java = ["8", "11"]
+evidence = ["Test.java#main"]
+expect = "Pack200 restores entries across segments, preserves empty entries and binary payloads, and honors the requested compression method."
+
+[[case]]
+id = "API.IONIO.SOCKET_CHANNEL_VECTOR_RANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Socket channels gather and scatter selected heap and direct buffer ranges, preserve untouched bytes and positions, and report peer EOF after a partial read."
+
+[[case]]
+id = "API.IONIO.SOCKET_CHANNEL_CONNECT"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A nonblocking SocketChannel completes or reports refusal through connect readiness. Connected peers report reciprocal addresses, deliver queued data before half-close EOF, and failed connections close the channel."
+
+[[case]]
+id = "API.IONIO.SOCKET_CHANNEL_INTERRUPT"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Interrupting a scalar or scattering SocketChannel read raises ClosedByInterruptException, closes the channel, preserves interrupt status and leaves both buffers untouched."
+
+[[case]]
+id = "API.IONIO.FILE_LOCK_INTEROP"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileChannel locks exclude overlapping asynchronous locks in another JVM. Disjoint locks succeed, and a pending lock completes when the owner exits."
+
+[[case]]
+id = "API.IONIO.UNIX_SOCKET_ADDRESSES"
+spec = ["nio"]
+java = ["17", "21", "25"]
+evidence = ["Test.java#main"]
+expect = "Unix-domain channels report the server pathname and unnamed peer, deliver data before half-close EOF, and close the client channel when a connection to an absent socket fails."

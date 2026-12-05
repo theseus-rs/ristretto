@@ -252,6 +252,12 @@ mod tests {
         ];
 
         if version_major >= JAVA_11.java() {
+            // This Java fallback needs the primitive zero value supplied by the compiled
+            // try-finally adapter when a target throws.
+            required_methods.push(
+                "java/lang/invoke/MethodHandleImpl.tryFinally(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;"
+                    .to_string(),
+            );
             // Unsafe's Java implementations round field offsets to machine words. Ristretto
             // resolves these two exchanges against the addressed storage slot instead.
             required_methods.extend([
@@ -307,6 +313,11 @@ mod tests {
         if version_major == JAVA_17.java() {
             required_methods
                 .push("jdk/jfr/internal/JVM.setMethodSamplingInterval(JJ)V".to_string());
+            // The registry inventory groups architectures by OS. Windows ARM supplies a
+            // Java-level initializer for the JDK 17 system symbol lookup.
+            if os == "windows" {
+                required_methods.push("jdk/internal/foreign/SystemLookup.<clinit>()V".to_string());
+            }
             if os == "macos" {
                 required_methods
                     .push("jdk/net/MacOSXSocketOptions.getTcpkeepAliveProbes0(I)I".to_string());

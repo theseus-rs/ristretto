@@ -18,6 +18,19 @@ public class Test {
         if ((int) fRet.invokeExact(10, 4) != 7) throw new AssertionError("filterRet");
         MethodHandle folded = MethodHandles.foldArguments(sub, inc); // sub(inc(x), x) = 1
         if ((int) folded.invokeExact(5) != 1) throw new AssertionError("fold");
+        MethodHandle fill = l.findStatic(java.util.Arrays.class, "fill",
+                MethodType.methodType(void.class, long[].class, int.class, int.class, long.class));
+        MethodHandle range = MethodHandles.insertArguments(fill, 1, 1, 3, 141L);
+        long[] data = {9, 9, 9, 9};
+        range.invokeExact(data);
+        if (!java.util.Arrays.equals(data, new long[] {9, 141, 141, 9})) throw new AssertionError("bound range");
+        MethodHandle nullArray = MethodHandles.insertArguments(range, 0, (Object) null);
+        try {
+            nullArray.invokeExact();
+            throw new AssertionError("expected null array");
+        } catch (NullPointerException expected) {
+            // The null capture reaches the target unchanged.
+        }
         System.out.println("API.INVOKE.COMBINATORS_ADAPT passed");
     }
 }

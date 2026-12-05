@@ -1,3 +1,4 @@
+import java.io.DataInputStream;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -8,12 +9,13 @@ import java.nio.file.StandardOpenOption;
 public class Test {
     public static void main(String[] args) throws Exception {
         Path temp = Files.createTempFile("ristretto-mmap-load", ".bin");
-        try {
-            byte[] initial = "0123456789abcdef".getBytes(StandardCharsets.UTF_8);
-            Files.write(temp, initial);
-
+        byte[] initial = "0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+        Files.write(temp, initial);
+        // Keep an independent reader open. A mapping can outlive its channel on Windows,
+        // so let the OS remove the file when the last handle or mapping is released.
+        try (DataInputStream reader = new DataInputStream(Files.newInputStream(temp))) {
             try (FileChannel channel = FileChannel.open(
-                    temp, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                    temp, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE)) {
                 MappedByteBuffer buf = channel.map(FileChannel.MapMode.READ_WRITE, 0, initial.length);
                 boolean loadSame = (buf.load() == buf);
                 System.out.println("load.same=" + loadSame);
@@ -35,10 +37,10 @@ public class Test {
                 System.out.println("afterLoad=" + new String(afterLoad, StandardCharsets.UTF_8));
             }
 
-            byte[] disk = Files.readAllBytes(temp);
+            byte[] disk = new byte[initial.length];
+            reader.readFully(disk);
+            if (reader.read() != -1) throw new AssertionError("unexpected trailing bytes");
             System.out.println("disk=" + new String(disk, StandardCharsets.UTF_8));
-        } finally {
-            Files.deleteIfExists(temp);
         }
     }
 }

@@ -395,21 +395,21 @@ pub(crate) async fn execute_command_string<T: Thread + 'static>(
             out
         }
         "VM.system_properties" => {
-            let mut props: Vec<(&String, &String)> = vm.system_properties().iter().collect();
-            props.sort_by(|a, b| a.0.cmp(b.0));
-            let mut out = String::new();
-            for (k, v) in props {
-                let _ = writeln!(out, "{k}={v}");
-            }
-            out
+            let serialized = crate::properties::serialized(thread, false).await?;
+            serialized
+                .as_bytes()?
+                .iter()
+                .copied()
+                .map(char::from)
+                .collect()
         }
         "VM.command_line" => {
             let args = vm.runtime_arguments().join(" ");
             format!("VM Arguments:\njvm_args: {args}\n")
         }
         "GC.run" => {
-            let _ = vm.garbage_collector().collect_full();
-            "Command executed successfully\n".to_string()
+            vm.garbage_collector().collect_full()?;
+            String::new()
         }
         "GC.heap_info" => {
             let stats = vm.garbage_collector().statistics()?;

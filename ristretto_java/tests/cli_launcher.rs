@@ -33,6 +33,134 @@ fn command(executable: &Path, directory: &Path, version: &str) -> Command {
 }
 
 #[tokio::test]
+async fn extra_help_uses_the_requested_stream_when_redirected() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    for executable in [jdk.join("bin/java"), env!("CARGO_BIN_EXE_java").into()] {
+        let mut rendered = Vec::new();
+        for flag in ["-X", "--help-extra"] {
+            let result = command(&executable, directory.path(), JAVA_25_VERSION)
+                .env("RISTRETTO_LOG", "warn")
+                .arg(flag)
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let (help, unused) = if flag == "-X" {
+                (result.stderr, result.stdout)
+            } else {
+                (result.stdout, result.stderr)
+            };
+            assert!(unused.is_empty(), "{flag} wrote to both streams");
+            let help = String::from_utf8(help)?;
+            for option in ["-Xbatch", "-Xint", "-Xcomp"] {
+                assert!(
+                    help.lines()
+                        .any(|line| line.split_whitespace().next() == Some(option)),
+                    "missing {option} in {help}"
+                );
+            }
+            rendered.push(help);
+        }
+        assert_eq!(rendered.first(), rendered.last());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn module_path_roots_match_the_jdk_launcher() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::create_dir_all(path.join("src/example.library/api"))?;
+    fs::write(
+        path.join("src/example.library/module-info.java"),
+        "module example.library { exports api; }",
+    )?;
+    fs::write(
+        path.join("src/example.library/api/Sample.java"),
+        "package api; public class Sample {}",
+    )?;
+    fs::write(
+        path.join("Probe.java"),
+        "
+public class Probe {
+    public static void main(String[] args) {
+        for (String name : args)
+            System.out.println(ModuleLayer.boot().findModule(name).isPresent());
+    }
+}
+",
+    )?;
+    for args in [
+        &[
+            "--module-source-path",
+            "src",
+            "-d",
+            "modules",
+            "-m",
+            "example.library",
+        ][..],
+        &["Probe.java"],
+    ] {
+        let result = Command::new(jdk.join("bin/javac"))
+            .current_dir(path)
+            .args(args)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "javac: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    for executable in [jdk.join("bin/java"), env!("CARGO_BIN_EXE_java").into()] {
+        for (path_option, modules, expected) in [
+            ("--module-path", None, [false, true, false]),
+            ("--module-path", Some("ALL-DEFAULT"), [false, true, false]),
+            (
+                "--module-path",
+                Some("ALL-MODULE-PATH"),
+                [true, true, false],
+            ),
+            ("--module-path", Some("ALL-SYSTEM"), [false, true, true]),
+            ("--upgrade-module-path", None, [true, true, false]),
+        ] {
+            let mut launcher = command(&executable, path, JAVA_25_VERSION);
+            launcher.args([path_option, "modules"]);
+            if let Some(modules) = modules {
+                launcher.args(["--add-modules", modules]);
+            }
+            let result = launcher
+                .args([
+                    "-cp",
+                    ".",
+                    "Probe",
+                    "example.library",
+                    "java.logging",
+                    "jdk.incubator.vector",
+                ])
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}: {}",
+                executable.display(),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let stdout = String::from_utf8(result.stdout)?;
+            assert_eq!(
+                stdout.lines().collect::<Vec<_>>(),
+                expected.map(|present| present.to_string()),
+                "{} {path_option} {modules:?}",
+                executable.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn jar_option_forwards_dashed_arguments_and_bare_system_properties() -> TestResult {
     let directory = tempfile::tempdir()?;
     let source = r#"
@@ -237,6 +365,78 @@ public class ManifestOpensApp {
         );
         let actual = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert_eq!(actual, expected, "{}", executable.display());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_channel_reflects_the_socket_on_standard_input() -> TestResult {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let directory = tempfile::tempdir()?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/InheritedSocket.java");
+    let (java_home, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let javac = Command::new(java_home.join("bin/javac"))
+        .arg("-d")
+        .arg(directory.path())
+        .arg(source)
+        .output()?;
+    assert!(
+        javac.status.success(),
+        "{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let stream = TcpStream::connect(address)?;
+    let datagram = UdpSocket::bind(("127.0.0.1", 0))?;
+    let datagram_address = datagram.local_addr()?;
+    let socket_path = directory.path().join("socket");
+    let unix_listener = UnixListener::bind(&socket_path)?;
+    let unix_stream = UnixStream::connect(&socket_path)?;
+    let cases: [(OwnedFd, String); 6] = [
+        (tempfile::tempfile()?.into(), "none".to_string()),
+        (listener.into(), format!("listening {address}")),
+        (stream.into(), format!("connected {address}")),
+        (datagram.into(), format!("datagram {datagram_address}")),
+        (
+            unix_listener.into(),
+            format!("listening {}", socket_path.display()),
+        ),
+        (
+            unix_stream.into(),
+            format!("connected {}", socket_path.display()),
+        ),
+    ];
+
+    for executable in [
+        java_home.join("bin/java"),
+        env!("CARGO_BIN_EXE_java").into(),
+    ] {
+        for (fd, expected) in &cases {
+            let report = tempfile::NamedTempFile::new_in(directory.path())?;
+            let output = command(&executable, directory.path(), JAVA_25_VERSION)
+                .args(["-cp", ".", "InheritedSocket"])
+                .arg(report.path())
+                .stdin(Stdio::from(fd.try_clone()?))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{} ({expected}): {}",
+                executable.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                expected,
+                &fs::read_to_string(report.path())?,
+                "{}",
+                executable.display()
+            );
+        }
     }
     Ok(())
 }

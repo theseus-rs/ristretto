@@ -11,6 +11,7 @@ use std::{io::Read, process::Command};
 #[cfg(not(target_family = "wasm"))]
 use zip::ZipArchive;
 
+const DEFLATE_HINT: &str = "unpack.deflate.hint";
 const MAX_PACKED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -339,7 +340,15 @@ pub async fn get_next_file<T: Thread + 'static>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_mut(&receiver_key(&receiver))
-        .and_then(|context| context.entries.pop_front());
+        .and_then(|context| {
+            let mut entry = context.entries.pop_front()?;
+            match context.options.get(DEFLATE_HINT).map(String::as_str) {
+                Some("true") => entry.deflated = true,
+                Some("false") => entry.deflated = false,
+                _ => {}
+            }
+            Some(entry)
+        });
     let Some(entry) = entry else {
         return Ok(Some(Value::from(false)));
     };
@@ -454,7 +463,12 @@ pub fn set_option<T: Thread + 'static>(
     }
     let property = property.as_string()?;
     let value = value.as_string()?;
-    if !property.starts_with("com.sun.java.util.jar.pack.") {
+    let supported = if property == DEFLATE_HINT {
+        matches!(value.as_str(), "true" | "false" | "keep")
+    } else {
+        property.starts_with("com.sun.java.util.jar.pack.")
+    };
+    if !supported {
         return Ok(Some(Value::from(false)));
     }
     state(thread.as_ref())?
@@ -562,15 +576,60 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn preset_input_reads_only_the_remaining_slice() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        for allocator in ["allocate", "allocateDirect"] {
+            let buffer = thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    &format!("{allocator}(I)Ljava/nio/ByteBuffer;"),
+                    &[Value::Int(5)],
+                )
+                .await?;
+            let bytes = Value::try_new_object_async(
+                vm.garbage_collector(),
+                Reference::from(vec![12i8, -54, -2, -48, 13]),
+            )
+            .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "put([B)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), bytes],
+                )
+                .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "limit(I)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), Value::Int(4)],
+                )
+                .await?;
+            thread
+                .try_invoke(
+                    "java/nio/ByteBuffer",
+                    "position(I)Ljava/nio/ByteBuffer;",
+                    &[buffer.clone(), Value::Int(1)],
+                )
+                .await?;
+            assert_eq!(
+                byte_buffer_bytes(&thread, &buffer).await?,
+                [0xca, 0xfe, 0xd0]
+            );
+            assert_eq!(byte_buffer_bytes(&thread, &buffer).await?, Vec::<u8>::new());
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn runtime_unpack200_decodes_archive() -> Result<()> {
         use std::io::Write;
         let (vm, _thread) = crate::test::java11_thread().await?;
         let java_home = vm.java_home();
-        if !unpack200_executable(java_home).is_file()
-            || !java_home.join("bin").join("pack200").is_file()
-        {
+        let packer_executable = ristretto_test_util::jdk::tool_path(java_home, "pack200");
+        if !unpack200_executable(java_home).is_file() || !packer_executable.is_file() {
             return Ok(());
         }
         let directory = tempfile::tempdir()?;
@@ -587,7 +646,6 @@ mod tests {
                 .finish()
                 .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
         }
-        let packer_executable = java_home.join("bin").join("pack200");
         let output = Command::new(packer_executable)
             .arg("--no-gzip")
             .arg(&pack_path)

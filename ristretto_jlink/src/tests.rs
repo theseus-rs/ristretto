@@ -515,6 +515,182 @@ fn test_patch_version_props_and_verify() -> Result<()> {
 }
 
 #[test]
+fn vendor_version_widening_preserves_the_other_property_and_source_lines() -> Result<()> {
+    let bytes = build_synthetic_version_props()?;
+    let mut template = ClassFile::from_slice(&bytes)?.into_owned();
+    for index in 0..256 {
+        template.constant_pool.add_utf8(format!("unused-{index}"))?;
+    }
+    let mut original = Vec::new();
+    template.to_bytes(&mut original)?;
+    let (patched, changed) =
+        patch_version_props(&original, Some("Release A"), None, Some("VM issue tracker"))?;
+    assert!(changed);
+    let class = ClassFile::from_slice(&patched)?;
+    class.verify()?;
+    let [method] = class.methods.as_slice() else {
+        panic!("expected only the class initializer");
+    };
+    let [
+        Attribute::Code {
+            code, attributes, ..
+        },
+    ] = method.attributes.as_slice()
+    else {
+        panic!("missing initializer code");
+    };
+    let [
+        Instruction::Ldc_w(version),
+        Instruction::Putstatic(_),
+        Instruction::Ldc(bug),
+        Instruction::Putstatic(_),
+        Instruction::Ldc_w(vm_bug),
+        Instruction::Putstatic(_),
+        Instruction::Return,
+    ] = code.as_slice()
+    else {
+        panic!("unexpected initializer instructions: {code:?}");
+    };
+    for (index, expected) in [
+        (*version, "Release A"),
+        (u16::from(*bug), "https://orig.example/bug"),
+        (*vm_bug, "VM issue tracker"),
+    ] {
+        assert_eq!(
+            class.constant_pool.try_get_string(index)?.to_str_lossy(),
+            expected
+        );
+    }
+    let [Attribute::LineNumberTable { line_numbers, .. }] = attributes.as_slice() else {
+        panic!("missing source lines");
+    };
+    assert_eq!(
+        line_numbers
+            .iter()
+            .map(|line| (line.start_pc, line.line_number))
+            .collect::<Vec<_>>(),
+        [(0, 10), (6, 11), (11, 12)]
+    );
+    Ok(())
+}
+
+#[test]
+fn pool_edits_are_scoped_to_the_resource_kind_and_module() {
+    let mut pool = ResourcePool::new(vec!["java.base".into(), "demo".into()]);
+    assert!(pool.is_empty());
+    assert_eq!(pool.resolved_modules(), &["java.base", "demo"]);
+    assert!(pool.has_module("demo"));
+    assert!(!pool.has_module("missing"));
+
+    let notice = ResourcePoolEntry::new("demo", "LICENSE", ResourceKind::LegalNotice, vec![1]);
+    let base = ResourcePoolEntry::new("java.base", "LICENSE", ResourceKind::LegalNotice, vec![2]);
+    let config = ResourcePoolEntry::new("demo", "LICENSE", ResourceKind::Config, vec![3]);
+    let class = ResourcePoolEntry::new(
+        "demo",
+        "/demo/LICENSE",
+        ResourceKind::ClassOrResource,
+        vec![4],
+    );
+    let top = ResourcePoolEntry::new("", "release", ResourceKind::Top, vec![5]);
+    for (entry, pool_path, image_path) in [
+        (&notice, "/demo/legal/LICENSE", "legal/demo/LICENSE"),
+        (&base, "/java.base/legal/LICENSE", "legal/java.base/LICENSE"),
+        (&config, "/demo/conf/LICENSE", "conf/LICENSE"),
+        (&class, "/demo/LICENSE", "/demo/LICENSE"),
+        (&top, "/release", "release"),
+    ] {
+        assert_eq!(entry.pool_path(), pool_path);
+        assert_eq!(entry.image_relative_path(), image_path);
+        assert!(pool.insert(entry.clone()).is_none());
+    }
+    let mut replacement = notice.clone();
+    replacement.data = vec![6];
+    assert_eq!(pool.insert(replacement.clone()), Some(notice.clone()));
+    pool.get_mut(&config.key()).expect("config").data.push(7);
+    pool.get_class_or_resource_mut("demo", "/demo/LICENSE")
+        .expect("class resource")
+        .data
+        .push(8);
+    assert!(
+        pool.get_class_or_resource("java.base", "/demo/LICENSE")
+            .is_none()
+    );
+    assert_eq!(
+        pool.get_class_or_resource("demo", "/demo/LICENSE")
+            .expect("class resource")
+            .data,
+        [4, 8]
+    );
+    assert_eq!(pool.get(&base.key()), Some(&base));
+    assert_eq!(
+        pool.get(&config.key()).expect("updated config").data,
+        [3, 7]
+    );
+    assert_eq!(pool.remove(&notice.key()), Some(replacement));
+    pool.retain(|entry| entry.module == "demo");
+    assert_eq!(
+        pool.entries()
+            .map(ResourcePoolEntry::key)
+            .collect::<Vec<_>>(),
+        [config.key(), class.key()]
+    );
+}
+
+#[test]
+fn module_source_reports_the_same_descriptor_in_each_container() -> Result<()> {
+    let tmp = create_tempdir()?;
+    let root = tmp.path().join("space #1");
+    fs::create_dir_all(&root)?;
+    let spec = ModuleSpec {
+        name: "demo",
+        version: Some("2.1"),
+        requires: &[],
+        uses: &[],
+        provides: &[],
+        packages: &["demo.api"],
+        main_class: None,
+        target_platform: None,
+        resolution: None,
+    };
+    let dir = root.join("exploded");
+    let jar = root.join("demo.jar");
+    let jmod = root.join("demo.jmod");
+    write_exploded_module(&dir, &spec, &[])?;
+    write_modular_jar(&jar, &spec, &[])?;
+    write_jmod_module(&jmod, &spec, &tmp.path().join("stage"), false)?;
+    for (path, kind, suffix) in [
+        (&dir, ModuleSourceKind::Exploded, "/space%20%231/exploded/"),
+        (&jar, ModuleSourceKind::ModularJar, "/space%20%231/demo.jar"),
+        (&jmod, ModuleSourceKind::Jmod, "/space%20%231/demo.jmod"),
+    ] {
+        let source = ModuleSource::from_path(path)?;
+        assert_eq!(source.name, spec.name);
+        assert_eq!(source.description.version.as_deref(), spec.version);
+        assert!(source.packages.contains("demo.api"));
+        assert_eq!(source.kind, kind);
+        assert!(!source.is_signed);
+        let uri = source.location_uri();
+        assert!(
+            uri.starts_with("file:///") && uri.ends_with(suffix),
+            "{uri}"
+        );
+    }
+    let automatic = root.join("auto-lib-1.0.jar");
+    ZipWriter::new(File::create(&automatic)?).finish()?;
+    assert!(matches!(ModuleSource::from_path(&automatic),
+        Err(Error::AutomaticModule { module, path }) if module == "auto.lib" && path == automatic));
+    assert!(matches!(
+        ModuleSource::from_path(tmp.path()),
+        Err(Error::InvalidModule(_))
+    ));
+    assert!(matches!(
+        ModuleSource::from_path(root.join("demo.zip")),
+        Err(Error::InvalidModule(_))
+    ));
+    Ok(())
+}
+
+#[test]
 #[expect(clippy::too_many_lines)]
 fn test_jpms_resolution_transitive_services_limit_and_all_module_path() -> Result<()> {
     let tmp = create_tempdir()?;

@@ -1,4 +1,6 @@
-use crate::sun::java2d::software::rasterizer::{parallelogram_aa_coverage, parallelogram_bounds};
+use crate::sun::java2d::software::rasterizer::{
+    offset_parallelogram, parallelogram_aa_coverage, parallelogram_bounds,
+};
 use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
@@ -39,15 +41,33 @@ pub fn draw_aa_pgram<T: Thread + 'static>(
         return Ok(None);
     }
 
+    let shape = [x, y, dx1, dy1, dx2, dy2];
+    let [
+        outer_x,
+        outer_y,
+        outer_first_x,
+        outer_first_y,
+        outer_second_x,
+        outer_second_y,
+    ] = offset_parallelogram(shape, lw1, lw2);
+    let [
+        inner_x,
+        inner_y,
+        inner_first_x,
+        inner_first_y,
+        inner_second_x,
+        inner_second_y,
+    ] = offset_parallelogram(shape, -lw1, -lw2);
     let solid_fill = lw1 >= 1.0 || lw2 >= 1.0;
-    let inner_x = f64::mul_add(lw2, dx2, f64::mul_add(lw1, dx1, x));
-    let inner_y = f64::mul_add(lw2, dy2, f64::mul_add(lw1, dy1, y));
-    let inner_first_x = dx1 * 2.0f64.mul_add(-lw1, 1.0);
-    let inner_first_y = dy1 * 2.0f64.mul_add(-lw1, 1.0);
-    let inner_second_x = dx2 * 2.0f64.mul_add(-lw2, 1.0);
-    let inner_second_y = dy2 * 2.0f64.mul_add(-lw2, 1.0);
 
-    let [bx0, by0, bx1, by1] = parallelogram_bounds(x, y, dx1, dy1, dx2, dy2);
+    let [bx0, by0, bx1, by1] = parallelogram_bounds(
+        outer_x,
+        outer_y,
+        outer_first_x,
+        outer_first_y,
+        outer_second_x,
+        outer_second_y,
+    );
     dst_desc.with_writer(|writer| {
         let rx0 = bx0.max(0);
         let ry0 = by0.max(0);
@@ -57,7 +77,16 @@ pub fn draw_aa_pgram<T: Thread + 'static>(
             .for_each_clipped_rect(rx0, ry0, rx1, ry1, |cx0, cy0, cx1, cy1| {
                 for py in cy0..cy1 {
                     for px in cx0..cx1 {
-                        let outer = parallelogram_aa_coverage(px, py, x, y, dx1, dy1, dx2, dy2);
+                        let outer = parallelogram_aa_coverage(
+                            px,
+                            py,
+                            outer_x,
+                            outer_y,
+                            outer_first_x,
+                            outer_first_y,
+                            outer_second_x,
+                            outer_second_y,
+                        );
                         if outer == 0 {
                             continue;
                         }

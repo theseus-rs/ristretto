@@ -16,7 +16,7 @@ pub enum ResourceKind {
     ClassOrResource,
     /// Executable command copied into `$OUTPUT/bin/`.
     NativeCommand,
-    /// Native library or runtime support file copied into `$OUTPUT/lib/`.
+    /// Native library or runtime support file. Windows DLLs and their debug files go under `bin/`.
     NativeLibrary,
     /// Editable configuration file copied into `$OUTPUT/conf/`.
     Config,

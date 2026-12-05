@@ -138,7 +138,12 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
     }
 
     if cli.x_options.x_help {
-        argument::print_x_help();
+        argument::print_x_help(std::io::stderr().lock())?;
+        return Ok(());
+    }
+
+    if cli.x_options.help_extra {
+        argument::print_x_help(std::io::stdout().lock())?;
         return Ok(());
     }
 

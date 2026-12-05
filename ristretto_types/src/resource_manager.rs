@@ -83,7 +83,7 @@ impl fmt::Debug for ResourceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use portable_atomic::{AtomicI64, Ordering};
 
     struct TestResource {
         counter: AtomicI64,

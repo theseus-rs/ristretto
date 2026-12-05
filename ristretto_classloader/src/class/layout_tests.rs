@@ -73,6 +73,37 @@ fn linked_layouts_are_shared_and_keep_ancestor_slots() -> Result<()> {
 }
 
 #[test]
+fn inherited_field_access_uses_the_declaring_slot_on_a_shadowing_instance() -> Result<()> {
+    let base = class("Base", None, "value")?;
+    let middle = class("Middle", Some(&base), "other")?;
+    middle.set_parent(Some(base.clone()))?;
+    let child = class("Child", Some(&middle), "value")?;
+    child.set_parent(Some(middle.clone()))?;
+    for class in [&base, &middle, &child] {
+        class.finalize_field_layout()?;
+    }
+    let gc = GarbageCollector::new();
+    for mut object in [
+        Object::new(child.clone())?,
+        Object::new_in(&gc, child.clone())?,
+    ] {
+        object.set_value_in_class(&middle, "value", Value::Int(17))?;
+        object.set_value("value", Value::Int(29))?;
+        assert_eq!(object.value_in_class(&base, "value")?, Value::Int(17));
+        assert_eq!(object.value_in_class(&middle, "value")?, Value::Int(17));
+        assert_eq!(object.value_in_class(&child, "value")?, Value::Int(29));
+        assert!(object.value_in_class(&base, "other").is_err());
+        assert!(
+            object
+                .set_value_in_class(&base, "other", Value::Int(9))
+                .is_err()
+        );
+        assert_eq!(object.value("other")?, Value::Int(0));
+    }
+    Ok(())
+}
+
+#[test]
 fn conditional_tracing_and_native_access_share_the_declared_reference_slot() -> Result<()> {
     use JavaReferenceField::{Queue, Referent};
 

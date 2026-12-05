@@ -1011,6 +1011,59 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn appended_class_path_entries_preserve_resource_and_class_search_order() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let bytes = include_bytes!("../../classes/HelloWorld.class");
+        std::fs::write(base.path().join("common.txt"), b"base")?;
+        std::fs::write(first.path().join("common.txt"), b"first")?;
+        std::fs::write(first.path().join("appended.txt"), b"first")?;
+        std::fs::write(second.path().join("appended.txt"), b"second")?;
+        std::fs::write(second.path().join("HelloWorld.class"), bytes)?;
+
+        let loader = ClassLoader::new("system", ClassPath::from(&[base.path()]));
+        assert_eq!(
+            loader.read_resource_bytes(None, "appended.txt").await?,
+            None
+        );
+        let snapshot = loader.as_ref().clone();
+        loader.append_class_path_entry(ClassPathEntry::new(first.path()));
+        let second_entry = ClassPathEntry::new(second.path());
+        let code_source = ClassPath::code_source_url_for_entry(&second_entry);
+        snapshot.append_class_path_entry(second_entry);
+
+        assert_eq!(
+            snapshot
+                .read_resource_bytes(None, "common.txt")
+                .await?
+                .as_deref(),
+            Some(b"base".as_slice())
+        );
+        assert_eq!(
+            loader
+                .read_resource_bytes(None, "appended.txt")
+                .await?
+                .as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(loader.read_resource_bytes(None, "absent.txt").await?, None);
+        assert_eq!(
+            snapshot.read_class_bytes("HelloWorld").await?,
+            (bytes.to_vec(), None)
+        );
+        let bootstrap =
+            ClassLoader::new_builtin(ClassLoaderType::Bootstrap, ClassPath::new(Vec::new()));
+        loader.set_parent(Some(bootstrap)).await;
+        assert_eq!(
+            snapshot.read_class_bytes("HelloWorld").await?,
+            (bytes.to_vec(), code_source)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_load_order() -> Result<()> {
         let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
