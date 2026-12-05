@@ -60,6 +60,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for CLI installation and static bytecode dependency analysis APIs.
 - **Ristretto `jimage` tool:** See [ristretto_jimage](https://theseus-rs.github.io/ristretto/ristretto_jimage/)
   for inspecting, listing, extracting, verifying, and creating JDK `lib/modules` JImage files.
+- **Ristretto `jlink` tool:** See [ristretto_jlink](https://theseus-rs.github.io/ristretto/ristretto_jlink/)
+  for assembling custom Java runtime images as a CLI or pure-Rust library.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)
   for CLI installation and Rust library usage.
 - **Ristretto `jshell` REPL:** See [ristretto_jshell](https://theseus-rs.github.io/ristretto/ristretto_jshell/)

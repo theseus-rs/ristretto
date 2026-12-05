@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jlink"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jlink",
+          "binstall": "cargo binstall ristretto_jlink"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}
