@@ -112,7 +112,9 @@ pub use intrinsic_methods::{
     AsyncIntrinsicMethod, IntrinsicMethod, MethodRegistry, SyncIntrinsicMethod,
 };
 mod java_object;
+pub mod jdwp;
 mod jit;
+pub mod jvmti;
 mod local_scheduler;
 mod local_variables;
 mod method_ref_cache;
@@ -130,8 +132,9 @@ mod thread;
 mod vm;
 
 pub use configuration::{
-    AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, MainModule,
-    ModuleExport, ModuleOpens, ModulePatch, ModuleRead, VerifyMode,
+    AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, JdwpOptions,
+    JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens,
+    ModulePatch, ModuleRead, NativeAgent, VerifyMode,
 };
 pub(crate) use frame::Frame;
 pub use java_object::JavaObject;

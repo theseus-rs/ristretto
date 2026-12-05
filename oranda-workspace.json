@@ -27,6 +27,10 @@
         "path": "./ristretto_javap"
       },
       {
+        "slug": "ristretto_jdb",
+        "path": "./ristretto_jdb"
+      },
+      {
         "slug": "ristretto_jdeps",
         "path": "./ristretto_jdeps"
       },

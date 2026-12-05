@@ -2,7 +2,7 @@ use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanO
 use ristretto_classfile::{JAVA_17, JAVA_21, JAVA_25};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Parameters, Result, Thread, VM};
+use ristretto_types::{JvmtiHookRegistry, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -10,49 +10,93 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_25)
 )]
 pub fn notify_jvmti_disable_suspend<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let enter = parameters.pop_bool().unwrap_or(false);
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_disable_suspend(thread.id(), enter);
+    }
     Ok(None)
 }
 
 #[intrinsic_method("java/lang/VirtualThread.notifyJvmtiEnd()V", GreaterThan(JAVA_17))]
 pub fn notify_jvmti_end<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_end(thread.id(), vthread);
+    }
     Ok(None)
 }
 
 #[intrinsic_method("java/lang/VirtualThread.notifyJvmtiHideFrames(Z)V", Equal(JAVA_21))]
 pub fn notify_jvmti_hide_frames<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let hide = parameters.pop_bool().unwrap_or(false);
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_hide_frames(thread.id(), hide);
+    }
     Ok(None)
 }
 
 #[intrinsic_method("java/lang/VirtualThread.notifyJvmtiMount(Z)V", GreaterThan(JAVA_17))]
 pub fn notify_jvmti_mount<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let hide = parameters.pop_bool().unwrap_or(false);
+    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_mount(thread.id(), vthread, hide);
+    }
     Ok(None)
 }
 
 #[intrinsic_method("java/lang/VirtualThread.notifyJvmtiStart()V", GreaterThan(JAVA_17))]
 pub fn notify_jvmti_start<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_start(thread.id(), vthread);
+    }
     Ok(None)
 }
 
 #[intrinsic_method("java/lang/VirtualThread.notifyJvmtiUnmount(Z)V", GreaterThan(JAVA_17))]
 pub fn notify_jvmti_unmount<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let hide = parameters.pop_bool().unwrap_or(false);
+    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    if let Ok(vm) = thread.vm()
+        && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
+        && hooks.is_active()
+    {
+        hooks.notify_virtual_thread_unmount(thread.id(), vthread, hide);
+    }
     Ok(None)
 }
 

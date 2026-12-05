@@ -202,9 +202,14 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
     configuration_builder = configuration_builder
         .finalization_enabled(cli.finalization == argument::FinalizationMode::Enabled);
 
+    if let Some(jdwp) = cli.jdwp.clone() {
+        configuration_builder = configuration_builder.jdwp(jdwp);
+    }
+
     configuration_builder = configuration_builder
         .assertion_configuration(cli.assertions.clone())
         .java_agents(cli.java_agents.clone())
+        .native_agents(cli.native_agents.clone())
         .runtime_arguments(cli.vm_args.clone());
 
     configuration_builder = module::apply_module_configuration(&mut cli, configuration_builder);

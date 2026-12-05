@@ -5,7 +5,8 @@
 
 use super::{
     AssertionConfiguration, Configuration, DEFAULT_MAX_JAVA_STACK_SIZE, JAVA_STACK_SLOT_SIZE,
-    JavaAgent, MainModule, ModuleExport, ModuleOpens, ModulePatch, ModuleRead, VerifyMode,
+    JavaAgent, JdwpOptions, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens, ModulePatch,
+    ModuleRead, VerifyMode,
 };
 use crate::Error::InternalError;
 use crate::Result;
@@ -48,6 +49,8 @@ pub struct ConfigurationBuilder {
     runtime_arguments: Vec<String>,
     assertion_configuration: AssertionConfiguration,
     java_agents: Vec<JavaAgent>,
+    jdwp: Option<JdwpOptions>,
+    native_agents: Vec<JvmtiAgentSpec>,
     interpreted: bool,
     batch_compilation: bool,
     preview_features: bool,
@@ -104,6 +107,8 @@ impl ConfigurationBuilder {
             runtime_arguments: Vec::new(),
             assertion_configuration: AssertionConfiguration::new(),
             java_agents: Vec::new(),
+            jdwp: None,
+            native_agents: Vec::new(),
             interpreted: false,
             batch_compilation: true,
             preview_features: false,
@@ -226,6 +231,27 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn add_java_agent(mut self, agent: JavaAgent) -> Self {
         self.java_agents.push(agent);
+        self
+    }
+
+    /// Configure the in-process JDWP debugging agent (`-agentlib:jdwp=<opts>` or `-Xrunjdwp:<opts>`).
+    #[must_use]
+    pub fn jdwp(mut self, jdwp: JdwpOptions) -> Self {
+        self.jdwp = Some(jdwp);
+        self
+    }
+
+    /// Set the list of native JVMTI agents (`-agentlib` / `-agentpath`).
+    #[must_use]
+    pub fn native_agents(mut self, native_agents: Vec<JvmtiAgentSpec>) -> Self {
+        self.native_agents = native_agents;
+        self
+    }
+
+    /// Add a native JVMTI agent (`-agentlib:<name>[=<opts>]` or `-agentpath:<path>[=<opts>]`).
+    #[must_use]
+    pub fn add_native_agent(mut self, agent: JvmtiAgentSpec) -> Self {
+        self.native_agents.push(agent);
         self
     }
 
@@ -484,6 +510,8 @@ impl ConfigurationBuilder {
             runtime_arguments: self.runtime_arguments,
             assertions: self.assertion_configuration,
             java_agents: self.java_agents,
+            jdwp: self.jdwp,
+            native_agents: self.native_agents,
             interpreted: self.interpreted,
             batch_compilation: self.batch_compilation,
             preview_features: self.preview_features,
@@ -524,6 +552,8 @@ impl Debug for ConfigurationBuilder {
             .field("runtime_arguments", &self.runtime_arguments)
             .field("assertion_configuration", &self.assertion_configuration)
             .field("java_agents", &self.java_agents)
+            .field("jdwp", &self.jdwp)
+            .field("native_agents", &self.native_agents)
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)

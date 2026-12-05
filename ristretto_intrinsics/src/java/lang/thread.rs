@@ -846,6 +846,12 @@ pub async fn start_0<T: Thread + 'static>(
         let join_handle = tokio::spawn(async move {
             let _completion_guard = CompletionGuard(done_tx);
             let _keep_vm = keep_vm;
+            if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                && let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                && hooks.is_active()
+            {
+                hooks.notify_thread_start(internal_thread_id, thread_object.clone());
+            }
             let result = spawn_thread
                 .execute(&run.declaring_class, &run.method, &[thread_value])
                 .await;
@@ -876,6 +882,14 @@ pub async fn start_0<T: Thread + 'static>(
                         spawn_thread.id()
                     );
                 }
+            }
+
+            // Notify JVMTI listeners of thread termination before marking the thread dead.
+            if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                && let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                && hooks.is_active()
+            {
+                hooks.notify_thread_end(internal_thread_id, thread_object.clone());
             }
 
             // Cancelled tasks skip these Java heap updates; normal completion marks the
@@ -942,9 +956,23 @@ pub async fn start_0<T: Thread + 'static>(
         let task = Abortable::new(
             async move {
                 let _keep_vm = keep_vm;
+                if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                    && let Some(hooks) =
+                        ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                    && hooks.is_active()
+                {
+                    hooks.notify_thread_start(internal_thread_id, thread_object.clone());
+                }
                 let _ = spawn_thread
                     .execute(&run.declaring_class, &run.method, &[thread_value])
                     .await;
+                if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                    && let Some(hooks) =
+                        ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)
+                    && hooks.is_active()
+                {
+                    hooks.notify_thread_end(internal_thread_id, thread_object.clone());
+                }
                 if let Err(error) = set_thread_status(&thread_object, ThreadState::TERMINATED) {
                     error!("Failed to set thread status to TERMINATED: {error}");
                 }
