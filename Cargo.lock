@@ -3871,6 +3871,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_jdb"
+version = "0.35.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ristretto_jdeps"
 version = "0.35.0"
 dependencies = [
@@ -4052,9 +4060,12 @@ version = "0.35.0"
 dependencies = [
  "ahash",
  "async-recursion",
+ "bitflags 2.13.2",
  "criterion",
  "dashmap",
  "indexmap",
+ "libc",
+ "libloading 0.9.1",
  "parking_lot 0.13.0",
  "portable-atomic",
  "rayon",
@@ -4063,6 +4074,7 @@ dependencies = [
  "ristretto_classloader",
  "ristretto_gc",
  "ristretto_intrinsics",
+ "ristretto_jdb",
  "ristretto_jit",
  "ristretto_macros",
  "ristretto_resolver",

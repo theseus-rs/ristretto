@@ -14,6 +14,7 @@
     )
 )]
 
+mod agent;
 pub mod array;
 mod assertions;
 mod assignable;
@@ -39,6 +40,10 @@ mod test_utils;
 mod thread;
 mod vm;
 
+pub use agent::{
+    JdwpOptions, JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, JvmtiHookRegistry, JvmtiNotifier,
+    NativeAgent,
+};
 pub use assertions::AssertionConfiguration;
 pub use assignable::Assignable;
 pub use class_registry::{ClassRegistry, VmExitState};

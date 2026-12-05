@@ -806,6 +806,13 @@ impl ModuleSystem {
         modules.get(name).cloned()
     }
 
+    /// Returns snapshots of all dynamically defined modules.
+    #[must_use]
+    pub fn all_modules(&self) -> Vec<DefinedModule> {
+        let modules = self.modules.read();
+        modules.values().cloned().collect()
+    }
+
     /// Checks if a module is defined and is open.
     #[must_use]
     pub fn is_module_open(&self, name: &str) -> bool {

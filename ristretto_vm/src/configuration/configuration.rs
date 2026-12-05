@@ -8,7 +8,10 @@ use ahash::{AHashMap, AHashSet};
 pub use ristretto_classfile::VerifyMode;
 use ristretto_classloader::{ClassPath, ClassPathEntry};
 use ristretto_gc::GarbageCollector;
-pub use ristretto_types::{AssertionConfiguration, JavaAgent};
+pub use ristretto_types::{
+    AssertionConfiguration, JavaAgent, JdwpOptions, JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec,
+    NativeAgent,
+};
 use std::fmt::Debug;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -34,6 +37,8 @@ pub struct Configuration {
     pub(super) runtime_arguments: Vec<String>,
     pub(super) assertions: AssertionConfiguration,
     pub(super) java_agents: Vec<JavaAgent>,
+    pub(super) jdwp: Option<JdwpOptions>,
+    pub(super) native_agents: Vec<JvmtiAgentSpec>,
     pub(super) interpreted: bool,
     pub(super) batch_compilation: bool,
     pub(super) preview_features: bool,
@@ -153,6 +158,19 @@ impl Configuration {
     #[must_use]
     pub fn java_agents(&self) -> &[JavaAgent] {
         &self.java_agents
+    }
+
+    /// Returns the configured JDWP debugger agent options (`-agentlib:jdwp=...` / `-Xrunjdwp:...`),
+    /// if any.
+    #[must_use]
+    pub fn jdwp(&self) -> Option<&JdwpOptions> {
+        self.jdwp.as_ref()
+    }
+
+    /// Returns the configured native JVMTI agents (`-agentlib` / `-agentpath`).
+    #[must_use]
+    pub fn native_agents(&self) -> &[JvmtiAgentSpec] {
+        &self.native_agents
     }
 
     /// Returns whether the VM should run in interpreted mode.
@@ -356,6 +374,8 @@ impl Debug for Configuration {
             .field("runtime_arguments", &self.runtime_arguments)
             .field("assertions", &self.assertions)
             .field("java_agents", &self.java_agents)
+            .field("jdwp", &self.jdwp)
+            .field("native_agents", &self.native_agents)
             .field("interpreted", &self.interpreted)
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)
