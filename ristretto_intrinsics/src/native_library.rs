@@ -309,6 +309,12 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "fontmanager"
             | "freetype"
             | "instrument"
+            | "j2gss"
+            | "j2pcsc"
+            | "j2pkcs11"
+            | "jaas"
+            | "jaas_nt"
+            | "jaas_unix"
             | "javajpeg"
             | "jpeg"
             | "jimage"
@@ -317,10 +323,15 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "management_ext"
             | "net"
             | "nio"
+            | "osx"
+            | "osxkrb5"
+            | "osxsecurity"
             | "prefs"
             | "sctp"
             | "sunec"
+            | "sunmscapi"
             | "unpack"
+            | "w2k_lsa_auth"
             | "zip"
     ) || (FFM_SUPPORTED && stem == "fallbackLinker")
 }
@@ -488,6 +499,16 @@ mod tests {
             "fontmanager.dll",
             "freetype",
             "freetype.dll",
+            "j2gss",
+            "libj2gss.dylib",
+            "j2pcsc",
+            "libj2pcsc.so",
+            "j2pkcs11",
+            "j2pkcs11.dll",
+            "jaas",
+            "libjaas.dylib",
+            "jaas_nt",
+            "jaas_unix",
             "javajpeg",
             "jpeg",
             "libjavajpeg.so",
@@ -503,9 +524,19 @@ mod tests {
             "management_ext.dll",
             "net",
             "nio.dll",
+            "osx",
+            "libosx.dylib",
+            "osxkrb5",
+            "libosxkrb5.dylib",
+            "osxsecurity",
+            "libosxsecurity.dylib",
             "libprefs.so",
             "libsctp.so",
+            "sunmscapi",
+            "sunmscapi.dll",
             "unpack",
+            "w2k_lsa_auth",
+            "w2k_lsa_auth.dll",
             "/usr/lib/libzip.dylib",
             r"C:\Java\bin\net.dll",
             "libnio.jnilib",
