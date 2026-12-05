@@ -3,8 +3,6 @@ use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
 use crate::java::io::{filedescriptor, randomaccessfile};
-#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
-use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17, JAVA_25};
 use ristretto_classloader::{Reference, Value};
@@ -287,10 +285,7 @@ pub async fn open_0<T: Thread + 'static>(
                 file_handles.insert(fd, file_handle).await?;
 
                 let mut file_descriptor = file_descriptor.as_object_mut()?;
-                file_descriptor.set_value("fd", Value::Int(i32::try_from(fd)?))?;
-                if vm.java_class_file_version() >= &JAVA_11 {
-                    file_descriptor.set_value("handle", Value::Long(fd))?;
-                }
+                filedescriptor::set_file_descriptor(vm.as_ref(), &mut file_descriptor, fd)?;
                 Ok(None)
             }
             Err(error) => {

@@ -1009,6 +1009,110 @@ mod security_ffi {
         // SAFETY: `item` is a valid retained `SecKeychainItemRef`.
         unsafe { SecKeychainItemDelete(item.as_ptr().cast_mut()) }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn setting(key: &str, value: &RetainedCf) -> RetainedCf {
+            let key = create_cf_string_from_utf16(&key.encode_utf16().collect::<Vec<_>>())
+                .expect("setting key");
+            let keys = [key.as_ptr()];
+            let values = [value.as_ptr()];
+            // SAFETY: both pointers supply one live CF object, retained by the callbacks.
+            let dict = unsafe {
+                CFDictionaryCreate(
+                    kCFAllocatorDefault,
+                    keys.as_ptr().cast_mut(),
+                    values.as_ptr().cast_mut(),
+                    1,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                )
+            };
+            RetainedCf::from_owned(dict.cast()).expect("trust setting")
+        }
+
+        #[test]
+        fn trust_settings_preserve_policy_numbers_strings_and_entry_boundaries() {
+            use core_foundation_sys::number::CFNumberCreate;
+
+            // SAFETY: this creates an owned policy without accessing a keychain.
+            let policy = RetainedCf::from_owned(unsafe { SecPolicyCreateBasicX509() }.cast())
+                .expect("X.509 policy");
+            let number = |value: i64| {
+                // SAFETY: value is a live signed 64-bit integer of the declared CF number type.
+                RetainedCf::from_owned(
+                    unsafe {
+                        CFNumberCreate(
+                            kCFAllocatorDefault,
+                            kCFNumberSInt64Type,
+                            (&raw const value).cast(),
+                        )
+                    }
+                    .cast(),
+                )
+                .expect("number")
+            };
+            let host =
+                create_cf_string_from_utf16(&"münchen.example".encode_utf16().collect::<Vec<_>>())
+                    .expect("policy string");
+            let settings = [
+                setting("kSecTrustSettingsPolicy", &policy),
+                setting("kSecTrustSettingsResult", &number(2)),
+                setting("kSecTrustSettingsKeyUsage", &number(4_294_967_295)),
+                setting("kSecTrustSettingsPolicyString", &host),
+            ];
+            let values = settings.each_ref().map(RetainedCf::as_ptr);
+            // SAFETY: all four dictionaries live through the call and the array retains them.
+            let array = unsafe {
+                CFArrayCreate(
+                    kCFAllocatorDefault,
+                    values.as_ptr().cast_mut(),
+                    CFIndex::try_from(values.len()).expect("array length"),
+                    &raw const kCFTypeArrayCallBacks,
+                )
+            };
+            let array = RetainedCf::from_owned(array.cast()).expect("trust settings array");
+            let tokens = flatten_trust_settings(array.as_ptr().cast());
+            let tokens: Vec<_> = tokens.iter().map(Option::as_deref).collect();
+            assert_eq!(
+                tokens,
+                [
+                    Some("SecPolicyOid"),
+                    Some("1.2.840.113635.100.1.2"),
+                    None,
+                    Some("kSecTrustSettingsResult"),
+                    Some("2"),
+                    None,
+                    Some("kSecTrustSettingsKeyUsage"),
+                    Some("4294967295"),
+                    None,
+                    Some("kSecTrustSettingsPolicyString"),
+                    Some("münchen.example"),
+                    None,
+                ]
+            );
+        }
+
+        #[test]
+        fn keychain_creation_date_uses_utc_milliseconds() {
+            assert_eq!(
+                parse_keychain_creation_date(b"20000229123456Z\0unused"),
+                951_827_696_000
+            );
+            assert_eq!(parse_keychain_creation_date(b"19691231235959Z"), -1000);
+            for invalid in [
+                b"".as_slice(),
+                b"bad-date-value",
+                b"20241301120000",
+                b"20240101246000",
+                &[0xff; 14],
+            ] {
+                assert_eq!(parse_keychain_creation_date(invalid), 0);
+            }
+        }
+    }
 }
 
 struct KeychainState {

@@ -32,6 +32,15 @@ export function optimizeRunner(files) {
   if (!raw) throw new Error('optimizeRunner: missing runner.js');
   let js = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
 
+  // jco already wakes these waiters when stream data arrives. Deferring that notification
+  // to a timer lets Java close and reopen a file before its accepted bytes reach the host.
+  js = replaceOnce(
+    js,
+    `do {\n\t\t\t\tthis.hasPendingEvent() || await new Promise((resolve) => this.#pendingEventWaiters.push(resolve));\n\t\t\t\tawait new Promise((resolve) => setTimeout(resolve));\n\t\t\t} while (!this.hasPendingEvent());`,
+    `while (!this.hasPendingEvent()) await new Promise((resolve) => this.#pendingEventWaiters.push(resolve));`,
+    'stream event notification',
+  );
+
   js = replaceOnce(
     js,
     `function __jcoEmbeddedRuntime$initializeAsyncThreadClass(context) {\n\tlet { lookup: _lookup, registers: _registers } = context;`,

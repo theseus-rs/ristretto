@@ -18,11 +18,6 @@ pub struct SecmodModule {
     pub is_fips: c_int,
     pub dll_name: *const c_char,
     pub common_name: *const c_char,
-    pub library_params: *const c_char,
-    pub module_db_func: *mut c_void,
-    pub parent: *mut SecmodModule,
-    pub is_thread_safe: c_int,
-    pub ssl: [c_ulong; 2],
     pub library: *mut c_void,
     pub function_list: *mut c_void,
     pub ref_lock: *mut c_void,
@@ -31,58 +26,24 @@ pub struct SecmodModule {
     pub slot_count: c_int,
 }
 
-#[repr(C)]
-pub struct Pk11SlotInfo {
-    pub function_list: *mut c_void,
-    pub module: *mut SecmodModule,
-    pub need_test: c_int,
-    pub is_present: c_int,
-    pub is_disabled: c_int,
-    pub reason: c_int,
-    pub read_only: c_int,
-    pub need_login: c_int,
-    pub has_random: c_int,
-    pub def_rwsess: c_int,
-    pub is_thread_safe: c_int,
-    pub flags: c_ulong,
-    pub session_lock: *mut c_void,
-    pub session: c_ulong,
-    pub slot_lock: *mut c_void,
-    pub slot_id: c_ulong,
-}
+#[repr(transparent)]
+pub struct Pk11SlotInfo(c_ulong);
 
 unsafe impl Sync for SecmodModuleList {}
 unsafe impl Sync for SecmodModule {}
-unsafe impl Sync for Pk11SlotInfo {}
 
 static LAST_INIT_FLAGS: AtomicU32 = AtomicU32::new(0);
 
-const fn make_slot(slot_id: c_ulong) -> Pk11SlotInfo {
-    Pk11SlotInfo {
-        function_list: ptr::null_mut(),
-        module: ptr::null_mut(),
-        need_test: 0,
-        is_present: 1,
-        is_disabled: 0,
-        reason: 0,
-        read_only: 0,
-        need_login: 0,
-        has_random: 1,
-        def_rwsess: 1,
-        is_thread_safe: 1,
-        flags: 0,
-        session_lock: ptr::null_mut(),
-        session: 0,
-        slot_lock: ptr::null_mut(),
-        slot_id,
-    }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PK11_GetSlotID(slot: *const Pk11SlotInfo) -> c_ulong {
+    unsafe { (*slot).0 }
 }
 
-static INTERNAL_SLOT_1: Pk11SlotInfo = make_slot(1);
-static INTERNAL_SLOT_2: Pk11SlotInfo = make_slot(2);
+static INTERNAL_SLOT_1: Pk11SlotInfo = Pk11SlotInfo(1);
+static INTERNAL_SLOT_2: Pk11SlotInfo = Pk11SlotInfo(2);
 // Slot 4 must be filtered out by JDK-8265462 for internal (dll_name == NULL) modules.
-static INTERNAL_SLOT_4: Pk11SlotInfo = make_slot(4);
-static EXTERNAL_SLOT_0: Pk11SlotInfo = make_slot(0);
+static INTERNAL_SLOT_4: Pk11SlotInfo = Pk11SlotInfo(4);
+static EXTERNAL_SLOT_0: Pk11SlotInfo = Pk11SlotInfo(0);
 
 #[repr(transparent)]
 struct SyncSlotPtr(*const Pk11SlotInfo);
@@ -106,11 +67,6 @@ static INTERNAL_MODULE: SecmodModule = SecmodModule {
     is_fips: 0,
     dll_name: ptr::null(),
     common_name: INTERNAL_COMMON_NAME.as_ptr().cast(),
-    library_params: ptr::null(),
-    module_db_func: ptr::null_mut(),
-    parent: ptr::null_mut(),
-    is_thread_safe: 1,
-    ssl: [0, 0],
     library: ptr::null_mut(),
     function_list: ptr::null_mut(),
     ref_lock: ptr::null_mut(),
@@ -126,11 +82,6 @@ static EXTERNAL_MODULE: SecmodModule = SecmodModule {
     is_fips: 0,
     dll_name: EXTERNAL_DLL_NAME.as_ptr().cast(),
     common_name: EXTERNAL_COMMON_NAME.as_ptr().cast(),
-    library_params: ptr::null(),
-    module_db_func: ptr::null_mut(),
-    parent: ptr::null_mut(),
-    is_thread_safe: 1,
-    ssl: [0, 0],
     library: ptr::null_mut(),
     function_list: ptr::null_mut(),
     ref_lock: ptr::null_mut(),

@@ -825,37 +825,12 @@ pub(crate) struct SecmodModule {
     pub(crate) is_fips: c_int,
     pub(crate) dll_name: *const c_char,
     pub(crate) common_name: *const c_char,
-    pub(crate) library_params: *const c_char,
-    pub(crate) module_db_func: *mut c_void,
-    pub(crate) parent: *mut Self,
-    pub(crate) is_thread_safe: c_int,
-    pub(crate) ssl: [c_ulong; 2],
     pub(crate) library: *mut c_void,
     pub(crate) function_list: *mut c_void,
     pub(crate) ref_lock: *mut c_void,
     pub(crate) ref_count: c_int,
-    pub(crate) slots: *const *const Pk11SlotInfo,
+    pub(crate) slots: *const *const c_void,
     pub(crate) slot_count: c_int,
-}
-
-#[repr(C)]
-pub(crate) struct Pk11SlotInfo {
-    pub(crate) function_list: *mut c_void,
-    pub(crate) module: *mut SecmodModule,
-    pub(crate) need_test: c_int,
-    pub(crate) is_present: c_int,
-    pub(crate) is_disabled: c_int,
-    pub(crate) reason: c_int,
-    pub(crate) read_only: c_int,
-    pub(crate) need_login: c_int,
-    pub(crate) has_random: c_int,
-    pub(crate) def_rwsess: c_int,
-    pub(crate) is_thread_safe: c_int,
-    pub(crate) flags: c_ulong,
-    pub(crate) session_lock: *mut c_void,
-    pub(crate) session: c_ulong,
-    pub(crate) slot_lock: *mut c_void,
-    pub(crate) slot_id: c_ulong,
 }
 
 // Per-VM PKCS#11 module handle table
@@ -887,12 +862,27 @@ impl fmt::Debug for Pkcs11Module {
 
 #[cfg(not(target_family = "wasm"))]
 impl Pkcs11Module {
+    fn open_library(path: &str) -> std::result::Result<Library, libloading::Error> {
+        // A macOS provider can register pthread destructors that run after the VM drops its
+        // module handle. Keep the image mapped so those native callbacks remain callable.
+        #[cfg(target_os = "macos")]
+        {
+            let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+            // SAFETY: Loads the configured Cryptoki provider and retains its executable image.
+            unsafe { libloading::os::unix::Library::open(Some(path), flags) }.map(Library::from)
+        }
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: Loads the requested PKCS#11 Cryptoki shared library.
+        unsafe {
+            Library::new(path)
+        }
+    }
+
     pub(crate) fn load(
         path: &str,
         custom_fn_list: Option<&str>,
     ) -> std::result::Result<Self, String> {
-        // SAFETY: Loads the requested PKCS#11 Cryptoki shared library.
-        let library = unsafe { Library::new(path) }.map_err(|e| format!("{e}{path}"))?;
+        let library = Self::open_library(path).map_err(|e| format!("{e}{path}"))?;
 
         if let Some(sym_name) = custom_fn_list {
             let mut sym_bytes = sym_name.as_bytes().to_vec();

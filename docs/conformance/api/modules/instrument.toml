@@ -21,7 +21,7 @@ spec = ["inst"]
 java = "$all"
 jvm_args = ["-javaagent:{class_dir}/agent.jar"]
 evidence = ["Test.java#main"]
-expect = "Instrumentation.redefineClasses and retransformClasses update hot JIT/inlined callees, preserve EMCP semantics for active frames, restore base bytes on retransform removal, and reject invalid or unmodifiable redefinitions."
+expect = "Instrumentation.redefineClasses and retransformClasses update hot JIT/inlined callees, preserve EMCP semantics for active frames, restore base bytes on retransform removal, reject invalid or unmodifiable redefinitions atomically across multiple classes, and install Java code for a native declaration."
 
 [[case]]
 id = "API.MODULES.INSTRUMENT_SEARCH_AND_NATIVE_PREFIX"

@@ -237,3 +237,37 @@ fn rooted_array_foreign_fields_keep_source_heap_protection() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn transferring_a_raw_frame_root_keeps_its_object_live_until_release() -> Result<()> {
+    let gc = GarbageCollector::new();
+    let Value::Object(Some(handle)) =
+        Value::try_new_object(&gc, Reference::IntArray(vec![17, 42]))?
+    else {
+        panic!("allocated array must have an object handle");
+    };
+    let witness = handle.downgrade();
+    let alias = witness.clone();
+    assert!(witness.refers_to(&handle));
+    let (header, slot) = handle.into_raw_root();
+    gc.collect_full()?;
+    let recovered = GcObject::from_owned_root(&gc, header, slot);
+    let upgraded = witness
+        .upgrade()
+        .expect("raw frame root kept the array alive");
+    assert!(recovered.ptr_eq(&upgraded));
+    assert_eq!(recovered.as_reference()?.as_int_vec_ref()?, &[17, 42]);
+    alias.clear();
+    assert!(witness.is_cleared());
+    assert!(!witness.refers_to(&recovered));
+    assert!(witness.upgrade().is_none());
+    let last = recovered.downgrade();
+    drop((recovered, upgraded));
+    gc.collect_full()?;
+    assert!(last.is_cleared());
+    assert!(last.upgrade().is_none());
+    drop(gc);
+    last.clear();
+    assert!(last.is_cleared());
+    Ok(())
+}

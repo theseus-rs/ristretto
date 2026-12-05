@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock::{
-    FD_SET, FIONREAD, SO_ACCEPTCONN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL, WSAGetLastError,
-    getsockopt, ioctlsocket, select,
+    FD_SET, FIONREAD, SO_ACCEPTCONN, SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
+    WSAGetLastError, getpeername, getsockopt, ioctlsocket, select,
 };
 
 const EVENT_SIZE: i32 = 16;
@@ -23,6 +23,7 @@ const CTL_DEL: i32 = 3;
 const EPOLL_IN: i32 = 1;
 const EPOLL_PRI: i32 = 2;
 const EPOLL_OUT: i32 = 4;
+const EPOLL_ERR: i32 = 8;
 const EPOLL_ONESHOT: i32 = i32::MIN;
 const POLL_RETRY_DELAY: Duration = Duration::from_millis(1);
 
@@ -111,6 +112,27 @@ fn socket_is_listener(socket: SOCKET) -> std::io::Result<bool> {
     Ok(value != 0)
 }
 
+/// Winsock signals a refused nonblocking connect and incoming out-of-band data in the same set.
+/// Inspect the peer without consuming `SO_ERROR`, which `finishConnect` needs to report the failure.
+#[expect(unsafe_code)]
+fn exceptional_events(socket: &PollSocket) -> i32 {
+    let mut peer = SOCKADDR_STORAGE::default();
+    let mut length = i32::try_from(size_of::<SOCKADDR_STORAGE>()).unwrap_or(i32::MAX);
+    // SAFETY: the socket is passed to Winsock with a writable, correctly sized address buffer.
+    let result = unsafe {
+        getpeername(
+            socket.raw_socket,
+            std::ptr::from_mut(&mut peer).cast(),
+            &raw mut length,
+        )
+    };
+    if result == SOCKET_ERROR {
+        EPOLL_ERR
+    } else {
+        socket.events & EPOLL_PRI
+    }
+}
+
 #[expect(unsafe_code)]
 #[expect(clippy::too_many_lines)]
 fn poll_sockets(
@@ -186,7 +208,7 @@ fn poll_sockets(
             // The Microsoft AF_UNIX provider does not support exceptional
             // conditions. Passing only supported descriptor sets also keeps
             // each select call within a single service provider.
-            let except_ptr = if !socket.is_unix && socket.events & EPOLL_PRI != 0 {
+            let except_ptr = if !socket.is_unix && socket.events & (EPOLL_PRI | EPOLL_OUT) != 0 {
                 std::ptr::from_mut(&mut except_set)
             } else {
                 std::ptr::null_mut()
@@ -220,7 +242,7 @@ fn poll_sockets(
                 returned |= EPOLL_OUT;
             }
             if !except_ptr.is_null() && except_set.fd_count != 0 {
-                returned |= EPOLL_PRI;
+                returned |= exceptional_events(socket);
             }
             if returned != 0 {
                 ready.push((socket.descriptor, returned));

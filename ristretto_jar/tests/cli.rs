@@ -662,15 +662,30 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
     // Build dependent module com.beta using OpenJDK javac & OpenJDK jar
     let beta_src = root.join("beta_src/com/beta");
     let beta_cls = root.join("beta_cls");
-    fs::create_dir_all(&beta_src)?;
+    fs::create_dir_all(beta_src.join("detail"))?;
     fs::create_dir_all(&beta_cls)?;
     fs::write(
         root.join("beta_src/module-info.java"),
-        "module com.beta {\n    requires com.alpha;\n    exports com.beta to com.alpha;\n}\n",
+        "module com.beta {
+            requires transitive com.alpha;
+            requires static java.logging;
+            exports com.beta to com.alpha;
+            opens com.beta to java.logging, com.alpha;
+            opens com.beta.detail;
+            uses java.lang.Runnable;
+            provides java.lang.Runnable with com.beta.Beta.Second, com.beta.Beta.First;
+        }",
     )?;
     fs::write(
         beta_src.join("Beta.java"),
-        "package com.beta;\npublic class Beta {}\n",
+        "package com.beta; public class Beta {
+            public static class First implements Runnable { public void run() {} }
+            public static class Second implements Runnable { public void run() {} }
+        }",
+    )?;
+    fs::write(
+        beta_src.join("detail/Marker.java"),
+        "package com.beta.detail; public class Marker {}",
     )?;
     assert!(
         run_tool(
@@ -685,6 +700,10 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
                     .to_str()
                     .ok_or("non-utf8")?,
                 beta_src.join("Beta.java").to_str().ok_or("non-utf8")?,
+                beta_src
+                    .join("detail/Marker.java")
+                    .to_str()
+                    .ok_or("non-utf8")?,
             ],
         )?
         .status
@@ -935,5 +954,177 @@ fn openjdk25_differential_and_cross_tool_parity() -> TestResult {
         r_auto_desc
     );
 
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn multi_release_module_dependencies_match_openjdk_validation() -> TestResult {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let source = work.path().join("module-info.java");
+    let classes = work.path().join("classes");
+    let dependency = work.path().join("dependency");
+    let compile = |body: &str, dest: &Path| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fs::write(&source, body)?;
+        fs::create_dir_all(dest)?;
+        let output = run_tool(
+            &bin,
+            "javac",
+            &[
+                "--release",
+                "11",
+                "--module-path",
+                dependency.to_str().ok_or("module path")?,
+                "-d",
+                dest.to_str().ok_or("classes path")?,
+                source.to_str().ok_or("source path")?,
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(fs::read(dest.join("module-info.class"))?)
+    };
+    compile("module demo.dep {}", &dependency)?;
+    let plain = compile("module demo {}", &classes)?;
+    let open = compile("open module demo {}", &classes)?;
+    let uses = compile("module demo { uses java.lang.Runnable; }", &classes)?;
+    let platform = compile("module demo { requires java.sql; }", &classes)?;
+    let transitive = compile("module demo { requires transitive java.sql; }", &classes)?;
+    let other = compile("module demo { requires demo.dep; }", &classes)?;
+
+    for (base, overlay, valid) in [
+        (&plain, &open, true),
+        (&plain, &uses, true),
+        (&uses, &plain, true),
+        (&plain, &platform, true),
+        (&platform, &plain, true),
+        (&plain, &transitive, false),
+        (&plain, &other, false),
+        (&other, &plain, false),
+    ] {
+        // A modular multi-release JAR may place its first descriptor under META-INF/versions.
+        for first in [
+            "module-info.class",
+            "META-INF/versions/11/module-info.class",
+        ] {
+            let archive = work.path().join("demo.jar");
+            let mut zip = ZipWriter::new(fs::File::create(&archive)?);
+            let options = SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", options)?;
+            zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+            zip.start_file(first, options)?;
+            zip.write_all(base)?;
+            zip.start_file("META-INF/versions/21/module-info.class", options)?;
+            zip.write_all(overlay)?;
+            zip.finish()?;
+            let args = [
+                "--validate",
+                "--file",
+                archive.to_str().ok_or("archive path")?,
+            ];
+            let reference = run_tool(&bin, "jar", &args)?;
+            assert_eq!(
+                reference.status.success(),
+                valid,
+                "{}",
+                String::from_utf8_lossy(&reference.stderr)
+            );
+            let (code, _, err) = run_cli(&args);
+            assert_eq!(code == EXIT_OK, valid, "{first}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn versioned_class_member_modifiers_and_exceptions_match_openjdk() -> TestResult {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let dir = create_tempdir()?;
+    let source = dir.path().join("Api.java");
+    let compile = |field: &str,
+                   method: &str,
+                   exceptions: &str,
+                   body: &str|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fs::write(
+            &source,
+            format!(
+                "public class Api {{ public {field} int count; public {method} int value() throws {exceptions} {{ {body} }} }}"
+            ),
+        )?;
+        let result = run_tool(
+            &bin,
+            "javac",
+            &["--release", "11", source.to_str().ok_or("source path")?],
+        )?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(fs::read(dir.path().join("Api.class"))?)
+    };
+    let exceptions = "java.io.IOException, java.sql.SQLException";
+    let base = compile("volatile", "synchronized", exceptions, "return 1;")?;
+    for (field, method, thrown, valid) in [
+        (
+            "volatile",
+            "synchronized",
+            "java.sql.SQLException, java.io.IOException",
+            true,
+        ),
+        ("volatile", "synchronized", "java.io.IOException", false),
+        ("volatile", "", exceptions, false),
+        ("", "synchronized", exceptions, false),
+    ] {
+        let versioned = compile(field, method, thrown, "return 2;")?;
+        let archive = dir.path().join("release.jar");
+        let mut writer = ZipWriter::new(fs::File::create(&archive)?);
+        let options = SimpleFileOptions::default();
+        writer.start_file("META-INF/MANIFEST.MF", options)?;
+        writer.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+        writer.start_file("Api.class", options)?;
+        writer.write_all(&base)?;
+        writer.start_file("META-INF/versions/11/Api.class", options)?;
+        writer.write_all(&versioned)?;
+        drop(writer.finish()?);
+        let reference = run_tool(
+            &bin,
+            "jar",
+            &[
+                "--validate",
+                "--file",
+                archive.to_str().ok_or("archive path")?,
+            ],
+        )?;
+        assert_eq!(
+            reference.status.success(),
+            valid,
+            "{field} {method} throws {thrown}: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let report = validate_jar(&archive)?;
+        assert_eq!(
+            report.is_valid(),
+            valid,
+            "{field} {method} throws {thrown}: {report:?}"
+        );
+    }
     Ok(())
 }

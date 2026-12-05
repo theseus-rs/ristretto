@@ -293,23 +293,22 @@ pub fn encode_checkpoint_event(
     record
 }
 
-/// Encodes a `jdk.DataLoss` event record if `jdk.DataLoss` is present in `schema`.
+/// Encodes a `jdk.DataLoss` event for bytes discarded by a Java event writer.
 #[must_use]
 pub fn encode_data_loss_event(
-    schema: &MetadataSchema,
+    schema: &TypeSchema,
     timestamp_ticks: i64,
     amount: i64,
-    total: i64,
     compressed: bool,
-) -> Option<Vec<u8>> {
-    let ts = schema.get("jdk.DataLoss")?;
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(32);
-    write_compressed_i64(&mut body, ts.id, compressed);
-    for field in &ts.fields {
+    write_compressed_i64(&mut body, schema.id, compressed);
+    for field in &schema.fields {
         match field.name.as_str() {
             "startTime" => write_compressed_i64(&mut body, timestamp_ticks, compressed),
             "amount" => write_compressed_i64(&mut body, amount, compressed),
-            "total" => write_compressed_i64(&mut body, total, compressed),
+            // The Java writer reports an individual loss and has no global total.
+            "total" => write_compressed_i64(&mut body, i64::MIN, compressed),
             _ => write_default_field(&mut body, field, compressed),
         }
     }
@@ -321,7 +320,7 @@ pub fn encode_data_loss_event(
         record.extend_from_slice(&sz.to_be_bytes());
         record.extend_from_slice(&body);
     }
-    Some(record)
+    record
 }
 
 fn encode_symbol_fields(out: &mut Vec<u8>, ts: &TypeSchema, sym: &str) {

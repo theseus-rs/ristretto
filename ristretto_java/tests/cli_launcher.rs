@@ -240,3 +240,75 @@ public class ManifestOpensApp {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_channel_reflects_the_socket_on_standard_input() -> TestResult {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let directory = tempfile::tempdir()?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/InheritedSocket.java");
+    let (java_home, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let javac = Command::new(java_home.join("bin/javac"))
+        .arg("-d")
+        .arg(directory.path())
+        .arg(source)
+        .output()?;
+    assert!(
+        javac.status.success(),
+        "{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let stream = TcpStream::connect(address)?;
+    let datagram = UdpSocket::bind(("127.0.0.1", 0))?;
+    let datagram_address = datagram.local_addr()?;
+    let socket_path = directory.path().join("socket");
+    let unix_listener = UnixListener::bind(&socket_path)?;
+    let unix_stream = UnixStream::connect(&socket_path)?;
+    let cases: [(OwnedFd, String); 6] = [
+        (tempfile::tempfile()?.into(), "none".to_string()),
+        (listener.into(), format!("listening {address}")),
+        (stream.into(), format!("connected {address}")),
+        (datagram.into(), format!("datagram {datagram_address}")),
+        (
+            unix_listener.into(),
+            format!("listening {}", socket_path.display()),
+        ),
+        (
+            unix_stream.into(),
+            format!("connected {}", socket_path.display()),
+        ),
+    ];
+
+    for executable in [
+        java_home.join("bin/java"),
+        env!("CARGO_BIN_EXE_java").into(),
+    ] {
+        for (fd, expected) in &cases {
+            let report = tempfile::NamedTempFile::new_in(directory.path())?;
+            let output = command(&executable, directory.path(), JAVA_25_VERSION)
+                .args(["-cp", ".", "InheritedSocket"])
+                .arg(report.path())
+                .stdin(Stdio::from(fd.try_clone()?))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{} ({expected}): {}",
+                executable.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                expected,
+                &fs::read_to_string(report.path())?,
+                "{}",
+                executable.display()
+            );
+        }
+    }
+    Ok(())
+}

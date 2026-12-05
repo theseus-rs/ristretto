@@ -5,6 +5,7 @@ use crate::module_access::{AccessCheckResult, DefinedModule, ModuleAccess};
 use crate::monitor::MonitorRegistry;
 use crate::{Frame, NativeMemory, ResourceManager, Result, StringFactory, Thread, VM};
 use ahash::{AHashMap, AHashSet};
+use portable_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, ConstantPool, FieldAccessFlags, FieldType, JAVA_17, JavaStr,
     VerifyMode, Version,
@@ -16,7 +17,6 @@ use ristretto_classloader::{
 use ristretto_gc::GarbageCollector;
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{self, RwLock};

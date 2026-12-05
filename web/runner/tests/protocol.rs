@@ -248,6 +248,10 @@ fn run_interactive(
         .arg("--interactive")
         .env("RISTRETTO_PLAYGROUND_JAVA_HOME", java_home)
         .env("RISTRETTO_PLAYGROUND_WORKSPACE", workspace)
+        .env(
+            "RISTRETTO_PLAYGROUND_LANGUAGES",
+            workspace.join("languages"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -271,6 +275,100 @@ fn run_interactive(
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<Vec<Value>, _>>()?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn script_protocol_dispatches_check_and_run_to_the_selected_bridge()
+-> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path();
+    fs::create_dir_all(workspace.join("languages"))?;
+    let request = |id, action, version, scala| {
+        json!({
+            "id": id, "action": action, "javaVersion": version, "className": "Main",
+            "language": "scala", "scalaVersion": scala, "source": "source from editor"
+        })
+    };
+    let invalid = [
+        (
+            request(1, "run", 21, "3"),
+            "Scripts require the bundled Java 25 runtime",
+        ),
+        (
+            request(2, "compile", 25, "3"),
+            "Scripts support Check and Run",
+        ),
+        (request(3, "run", 25, "2.12"), "Unsupported Scala version"),
+        (request(4, "run", 25, "3"), "Missing script runtime assets"),
+    ];
+    let requests = invalid
+        .iter()
+        .map(|(req, _)| req.clone())
+        .collect::<Vec<_>>();
+    let events = run_interactive(workspace, &jdk, &requests)?;
+    assert_eq!(events.len(), invalid.len());
+    for (event, (req, message)) in events.iter().zip(invalid) {
+        assert_eq!(event.get("id"), req.get("id"));
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["message"], message);
+    }
+
+    // The bridge records the method, source, and Scala version chosen by the runner.
+    fs::write(
+        workspace.join("ScalaScript.java"),
+        r#"
+        public class ScalaScript {
+            public static void check(String source) { System.out.print("check:" + source); }
+            public static void run(String source) {
+                System.out.print(System.getProperty("ristretto.scala.version") + ":" + source);
+            }
+        }
+    "#,
+    )?;
+    for (tool, args) in [
+        ("javac", &["ScalaScript.java"][..]),
+        (
+            "jar",
+            &["cf", "languages/bridge.jar", "ScalaScript.class"][..],
+        ),
+    ] {
+        let output = Command::new(ristretto_test_util::jdk::tool_path(&jdk, tool))
+            .current_dir(workspace)
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let events = run_interactive(
+        workspace,
+        &jdk,
+        &[request(5, "check", 25, "3"), request(6, "run", 25, "2.13")],
+    )?;
+    for (id, phase, stdout, checked) in [
+        (5, "checking", "check:source from editor", true),
+        (6, "running", "2.13:source from editor", false),
+    ] {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|event| event["id"] == id)
+            .cloned()
+            .collect();
+        let first = matching.first().ok_or("missing phase")?;
+        assert_eq!(first["type"], "phase");
+        assert_eq!(first["phase"], phase);
+        assert_eq!(output(&matching, "stdout")?, stdout);
+        assert_eq!(
+            matching.iter().any(|event| event["type"] == "checked"),
+            checked
+        );
+        assert_eq!(matching.last().ok_or("missing completion")?["type"], "done");
+    }
+    assert!(workspace.join("classes").is_dir());
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -542,5 +640,103 @@ async fn compile_with_include_dependencies_emits_jdeps_event() -> Result<(), Box
         without_deps.last().ok_or("missing terminal event")?["type"]
     );
     assert!(!without_deps.iter().any(|e| e["type"] == "dependencies"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn jshell_reload_preserves_live_snippets_and_drops() -> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path();
+    fs::create_dir_all(workspace.join("classes"))?;
+    fs::write(
+        workspace.join("BrowserJShell.java"),
+        include_bytes!("../java/BrowserJShell.java"),
+    )?;
+    // Package the real browser bridge against its Java 11 API and run it in a linked JShell image.
+    for (tool, args) in [
+        (
+            "javac",
+            &["--release", "11", "-d", "classes", "BrowserJShell.java"][..],
+        ),
+        (
+            "jlink",
+            &[
+                "--add-modules",
+                "jdk.jshell,jdk.zipfs",
+                "--output",
+                "runtime",
+            ],
+        ),
+        (
+            "jar",
+            &[
+                "--create",
+                "--file",
+                "runtime/browser-jshell.jar",
+                "-C",
+                "classes",
+                ".",
+            ],
+        ),
+    ] {
+        let build = Command::new(ristretto_test_util::jdk::tool_path(&jdk, tool))
+            .current_dir(workspace)
+            .args(args)
+            .output()?;
+        assert!(
+            build.status.success(),
+            "{tool} failed: {}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+
+    let operations = [
+        ("input", "int answer = 21;"),
+        ("input", "int removed = 1;"),
+        ("input", "/drop removed"),
+        ("input", "if (true) {"),
+        ("cancel", ""),
+        ("complete", "/relo"),
+        ("input", "/reload"),
+        ("input", "answer * 2"),
+        ("input", "/vars"),
+        ("input", "/exit"),
+    ];
+    let requests: Vec<_> = operations
+        .iter()
+        .enumerate()
+        .map(|(id, (op, source))| {
+            json!({"id": id, "action": "jshell", "javaVersion": 25, "className": "Main",
+               "source": source, "operation": op, "cursor": source.len()})
+        })
+        .collect();
+    let events = run_interactive(workspace, &workspace.join("runtime"), &requests)?;
+    let for_id = |id: usize| {
+        events
+            .iter()
+            .filter(|event| event["id"] == id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for (id, (op, _)) in operations.iter().enumerate() {
+        let responses = for_id(id);
+        assert_eq!(output(&responses, "stderr")?, "");
+        let last = responses.last().ok_or("missing shell response")?;
+        if *op == "complete" {
+            assert_eq!(last["type"], "completions");
+            assert_eq!(last["anchor"], 0);
+            assert_eq!(last["suggestions"], json!(["/reload"]));
+        } else {
+            assert_eq!(last["type"], "ready", "{last}");
+            assert_eq!(last["continuation"], id == 3);
+            assert_eq!(last["closed"], id == 9);
+        }
+    }
+    assert!(output(&for_id(7), "stdout")?.contains("==> 42"));
+    let variables = output(&for_id(8), "stdout")?;
+    assert!(variables.contains("int answer = 21"));
+    assert!(!variables.contains("removed"));
     Ok(())
 }

@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       browser_matrix: ${{ steps.scope.outputs.browser_matrix }}
+      languages: ${{ steps.scope.outputs.languages }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,7 +37,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Determine browser test scope
+      - name: Determine runtime and browser test scope
         id: scope
         shell: bash
         env:
@@ -45,6 +46,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          echo "languages=$(jq -c 'keys' web/languages.json)" >> "$GITHUB_OUTPUT"
           core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
           kgc_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin|Groovy|Clojure'"
           scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
@@ -154,10 +156,21 @@ jobs:
           retention-days: 1
 
   smoke:
-    name: Smoke runtimes (JShell and languages)
+    name: Smoke runtimes (${{ matrix.suite }})
     needs: web
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJson(needs.web.outputs.languages) }}
+        include:
+          - suite: JShell 11 and 17
+            script: test:shell
+            args: '11 17'
+          - suite: JShell 21 and 25
+            script: test:shell
+            args: '21 25'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -179,15 +192,15 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: Check JShell runtimes
+      - name: Check ${{ matrix.suite }}
         working-directory: web
         timeout-minutes: 15
-        run: npm run test:shell
-
-      - name: Check script runtimes
-        working-directory: web
-        timeout-minutes: 15
-        run: npm run test:languages
+        env:
+          SMOKE_SCRIPT: ${{ matrix.script || 'test:languages' }}
+          SMOKE_ARGS: ${{ matrix.args || matrix.suite }}
+        run: |
+          read -ra args <<< "$SMOKE_ARGS"
+          npm run "$SMOKE_SCRIPT" -- "${args[@]}"
 
   browsers:
     name: Browser (${{ matrix.browser }} ${{ matrix.bucket }})

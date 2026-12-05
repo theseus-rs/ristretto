@@ -207,38 +207,25 @@ fn parse_ppd_default(ppd: &str, option: &str) -> Option<String> {
 /// Parses a `*PaperDimension` entry (`width height` in PostScript points) for the given page
 /// size key.
 fn parse_paper_dimension(ppd: &str, key: &str) -> Option<(f32, f32)> {
-    parse_ppd_pair(ppd, "PaperDimension", key)
+    ppd_dimensions::<2>(ppd, "PaperDimension", key).map(Into::into)
 }
 
 /// Parses an `*ImageableArea` entry (`llx lly urx ury` in PostScript points) for the given page
 /// size key.
 fn parse_imageable_area(ppd: &str, key: &str) -> Option<(f32, f32, f32, f32)> {
-    let prefix = ["*ImageableArea ", key, ":"].concat();
-    for line in ppd.lines() {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let values = extract_quoted_values(rest);
-            if let [llx, lly, urx, ury] = values.as_slice() {
-                return Some((*llx, *lly, *urx, *ury));
-            }
-        }
-    }
-    None
+    ppd_dimensions::<4>(ppd, "ImageableArea", key).map(Into::into)
 }
 
-/// Helper for two-number PPD entries such as `*PaperDimension`.
-fn parse_ppd_pair(ppd: &str, option: &str, key: &str) -> Option<(f32, f32)> {
-    let prefix = ["*", option, " ", key, ":"].concat();
-    for line in ppd.lines() {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let values = extract_quoted_values(rest);
-            if let [width, height] = values.as_slice() {
-                return Some((*width, *height));
-            }
+fn ppd_dimensions<const N: usize>(ppd: &str, option: &str, key: &str) -> Option<[f32; N]> {
+    let prefix = format!("*{option} ");
+    ppd.lines().find_map(|line| {
+        let (choice, value) = line.trim_start().strip_prefix(&prefix)?.split_once(':')?;
+        let name = choice.split('/').next()?;
+        if name.trim() != key {
+            return None;
         }
-    }
-    None
+        extract_quoted_values(value).try_into().ok()
+    })
 }
 
 /// Extracts whitespace-separated `f32` numbers from a PPD value, stripping surrounding double
@@ -260,11 +247,25 @@ fn parse_resolution(key: &str) -> Option<(i32, i32)> {
     if let Some((x, y)) = stripped.split_once('x') {
         let x = x.parse::<i32>().ok()?;
         let y = y.parse::<i32>().ok()?;
-        Some((x, y))
+        (x > 0 && y > 0).then_some((x, y))
     } else {
         let dpi = stripped.parse::<i32>().ok()?;
-        Some((dpi, dpi))
+        (dpi > 0).then_some((dpi, dpi))
     }
+}
+
+fn printer_resolutions(ppd: &str) -> Vec<(i32, i32)> {
+    let default = parse_ppd_default(ppd, "Resolution").and_then(|key| parse_resolution(&key));
+    let choices = parse_ppd_option_choices(ppd, "Resolution");
+    default
+        .into_iter()
+        .chain(
+            choices
+                .into_iter()
+                .filter_map(|(key, _)| parse_resolution(&key))
+                .filter(|&pair| Some(pair) != default),
+        )
+        .collect()
 }
 
 /// Attempts to resolve `host:port` and open a TCP connection within `CONNECT_TIMEOUT`.  Returns
@@ -434,6 +435,33 @@ pub async fn get_output_bins<T: Thread + 'static>(
     ))
 }
 
+/// Six values per page followed by the default page index, as consumed by `CUPSPrinter`.
+fn page_sizes(ppd: &str) -> Option<Vec<f32>> {
+    let choices = parse_ppd_option_choices(ppd, "PageSize");
+    if choices.is_empty() {
+        return None;
+    }
+    let default = parse_ppd_default(ppd, "PageSize");
+    let mut default_index = 0.0;
+    let mut sizes = Vec::with_capacity(choices.len() * 6 + 1);
+    for (index, (key, _)) in choices.iter().enumerate() {
+        if default.as_ref() == Some(key) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "the Java array encodes the index as a float"
+            )]
+            {
+                default_index = index as f32;
+            }
+        }
+        let (width, height) = parse_paper_dimension(ppd, key).unwrap_or_default();
+        let (left, bottom, right, top) = parse_imageable_area(ppd, key).unwrap_or_default();
+        sizes.extend_from_slice(&[width, height, left, top - bottom, right - left, bottom]);
+    }
+    sizes.push(default_index);
+    Some(sizes)
+}
+
 #[intrinsic_method("sun/print/CUPSPrinter.getPageSizes(Ljava/lang/String;)[F", Any)]
 pub async fn get_page_sizes<T: Thread + 'static>(
     thread: Arc<T>,
@@ -444,29 +472,9 @@ pub async fn get_page_sizes<T: Thread + 'static>(
     let Some(ppd) = read_ppd(&printer) else {
         return Ok(Some(Value::Object(None)));
     };
-    let choices = parse_ppd_option_choices(&ppd, "PageSize");
-    if choices.is_empty() {
+    let Some(floats) = page_sizes(&ppd) else {
         return Ok(Some(Value::Object(None)));
-    }
-    // OpenJDK's CUPSPrinter.getPageSizes lays each page size out as six floats:
-    //   [width, height, imageable_x, imageable_y, imageable_width, imageable_height]
-    // followed by two trailing floats for the default size's width and height.
-    let mut floats: Vec<f32> = Vec::with_capacity(choices.len() * 6 + 2);
-    for (key, _) in &choices {
-        let (width, height) = parse_paper_dimension(&ppd, key).unwrap_or((0.0, 0.0));
-        let (llx, lly, urx, ury) = parse_imageable_area(&ppd, key).unwrap_or((0.0, 0.0, 0.0, 0.0));
-        let imageable_width = (urx - llx).max(0.0);
-        let imageable_height = (ury - lly).max(0.0);
-        floats.extend_from_slice(&[width, height, llx, lly, imageable_width, imageable_height]);
-    }
-    let default_key =
-        parse_ppd_default(&ppd, "PageSize").or_else(|| choices.first().map(|c| c.0.clone()));
-    let (default_width, default_height) = match default_key.as_deref() {
-        Some(key) => parse_paper_dimension(&ppd, key).unwrap_or((0.0, 0.0)),
-        None => (0.0, 0.0),
     };
-    floats.push(default_width);
-    floats.push(default_height);
     let vm = thread.vm()?;
     Ok(Some(
         Value::try_new_object_async(vm.garbage_collector(), Reference::from(floats)).await?,
@@ -487,39 +495,23 @@ pub async fn get_resolutions<T: Thread + 'static>(
     let Some(ppd) = read_ppd(&printer) else {
         return Ok(None);
     };
-    let choices = parse_ppd_option_choices(&ppd, "Resolution");
-    for (key, _) in choices {
-        let Some((x_dpi, y_dpi)) = parse_resolution(&key) else {
-            continue;
-        };
-        let x_value = thread
-            .try_invoke(
-                "java.lang.Integer",
-                "valueOf(I)Ljava/lang/Integer;",
-                &[Value::Int(x_dpi)],
-            )
-            .await?;
-        thread
-            .invoke(
-                "java.util.ArrayList",
-                "add(Ljava/lang/Object;)Z",
-                &[array_list.clone(), x_value],
-            )
-            .await?;
-        let y_value = thread
-            .try_invoke(
-                "java.lang.Integer",
-                "valueOf(I)Ljava/lang/Integer;",
-                &[Value::Int(y_dpi)],
-            )
-            .await?;
-        thread
-            .invoke(
-                "java.util.ArrayList",
-                "add(Ljava/lang/Object;)Z",
-                &[array_list.clone(), y_value],
-            )
-            .await?;
+    for pair in printer_resolutions(&ppd) {
+        for dpi in <[i32; 2]>::from(pair) {
+            let value = thread
+                .try_invoke(
+                    "java.lang.Integer",
+                    "valueOf(I)Ljava/lang/Integer;",
+                    &[Value::Int(dpi)],
+                )
+                .await?;
+            thread
+                .invoke(
+                    "java.util.ArrayList",
+                    "add(Ljava/lang/Object;)Z",
+                    &[array_list.clone(), value],
+                )
+                .await?;
+        }
     }
     Ok(None)
 }
@@ -603,6 +595,28 @@ mod tests {
             Some((10.0, 10.0, 585.0, 832.0))
         );
         assert_eq!(parse_paper_dimension(SAMPLE_PPD, "Missing"), None);
+    }
+
+    #[test]
+    fn page_geometry_and_default_index_match_the_java_layout() {
+        let ppd = SAMPLE_PPD.replace("*DefaultPageSize: Letter", "*DefaultPageSize: A4");
+        assert_eq!(
+            page_sizes(&ppd).unwrap(),
+            [
+                612.0, 792.0, 12.0, 768.0, 588.0, 12.0, 595.0, 842.0, 10.0, 822.0, 575.0, 10.0, 1.0
+            ]
+        );
+        assert_eq!(page_sizes("*DefaultPageSize: Letter"), None);
+    }
+
+    #[test]
+    fn resolutions_put_the_default_first_and_skip_invalid_choices() {
+        let ppd = format!("{SAMPLE_PPD}*Resolution 0dpi: \"\"\n*Resolution 300x0dpi: \"\"\n");
+        assert_eq!(
+            printer_resolutions(&ppd),
+            [(600, 600), (300, 300), (600, 1200)]
+        );
+        assert_eq!(printer_resolutions(""), Vec::<(i32, i32)>::new());
     }
 
     #[test]

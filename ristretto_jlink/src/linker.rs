@@ -135,10 +135,10 @@ impl ImageLinker {
         fs::create_dir_all(output_dir)?;
 
         let (jimage_resources, jimage_size) = write_jimage(output_dir, &pool, self.options.endian)?;
-        let image_files = write_section_files(output_dir, &pool)?;
+        let windows_target = is_windows_target(&graph);
+        let image_files = write_section_files(output_dir, &pool, windows_target)?;
 
         // 8. Generate launcher scripts under `$OUTPUT/bin/` (after strip-native-commands).
-        let windows_target = is_windows_target(&graph);
         let mut launchers_created = Vec::with_capacity(resolved_launchers.len());
         for launcher in &resolved_launchers {
             let path =
@@ -309,7 +309,11 @@ fn write_jimage(
     Ok((count, size))
 }
 
-fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> {
+fn write_section_files(
+    output_dir: &Path,
+    pool: &ResourcePool,
+    windows_target: bool,
+) -> Result<usize> {
     let mut written = 0usize;
 
     for entry in pool.entries() {
@@ -318,7 +322,7 @@ fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> 
         }
         validate_safe_relative_path(&entry.path)?;
 
-        let target = resolve_output_path(output_dir, entry)?;
+        let target = resolve_output_path(output_dir, entry, windows_target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -330,13 +334,25 @@ fn write_section_files(output_dir: &Path, pool: &ResourcePool) -> Result<usize> 
     Ok(written)
 }
 
-fn resolve_output_path(output_dir: &Path, entry: &ResourcePoolEntry) -> Result<PathBuf> {
+fn resolve_output_path(
+    output_dir: &Path,
+    entry: &ResourcePoolEntry,
+    windows_target: bool,
+) -> Result<PathBuf> {
     let mut target = output_dir.to_path_buf();
     match entry.kind {
         ResourceKind::LegalNotice => {
             target.push("legal");
             validate_safe_relative_path(&entry.module)?;
             target.push(&entry.module);
+        }
+        ResourceKind::NativeLibrary
+            if windows_target
+                && [".dll", ".diz", ".pdb", ".map"]
+                    .iter()
+                    .any(|suffix| entry.path.ends_with(suffix)) =>
+        {
+            target.push("bin");
         }
         ResourceKind::Top => {}
         other => {
@@ -500,4 +516,35 @@ fn quote_argfile_token(token: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_libraries_follow_the_target_image_layout() -> Result<()> {
+        let image = Path::new("image");
+        for (file, directory) in [
+            ("jli.dll", "bin"),
+            ("server/jvm.dll", "bin"),
+            ("server/jvm.diz", "bin"),
+            ("server/jvm.pdb", "bin"),
+            ("server/jvm.map", "bin"),
+            ("jvm.cfg", "lib"),
+            ("server/classes.jsa", "lib"),
+        ] {
+            let entry =
+                ResourcePoolEntry::new("java.base", file, ResourceKind::NativeLibrary, vec![]);
+            assert_eq!(
+                resolve_output_path(image, &entry, true)?,
+                image.join(directory).join(file)
+            );
+            assert_eq!(
+                resolve_output_path(image, &entry, false)?,
+                image.join("lib").join(file)
+            );
+        }
+        Ok(())
+    }
 }

@@ -800,6 +800,65 @@ mod tests {
     }
 
     #[test]
+    fn layer_lookups_follow_parent_order_and_prefer_local_packages() {
+        use crate::module::ModuleLayer;
+        use std::sync::Arc;
+
+        let layer_config = |name: &str, package: &str| {
+            let mut finder = create_finder_with_base();
+            let mut descriptor = create_test_descriptor(name);
+            descriptor.packages.insert(package.to_string());
+            finder.add(ModuleReference::system(descriptor));
+            Resolver::new()
+                .resolve(&[name.to_string()], &finder)
+                .expect("resolved layer")
+        };
+        let first = Arc::new(ModuleLayer::boot(layer_config("first", "shared/pkg")));
+        let second = Arc::new(ModuleLayer::boot(layer_config("second", "shared/pkg")));
+        let child = ModuleLayer::new(
+            "plugins".into(),
+            layer_config("local", "local/pkg"),
+            vec![first.clone(), second],
+        );
+
+        assert!(
+            child
+                .parents()
+                .first()
+                .is_some_and(|parent| Arc::ptr_eq(parent, &first))
+        );
+        assert!(child.configuration().get("first").is_none());
+        for name in ["local", "first", "second"] {
+            assert_eq!(
+                child.find_module(name).map(ResolvedModule::name),
+                Some(name)
+            );
+        }
+        for (package, owner) in [
+            ("shared/pkg", Some("first")),
+            ("second/internal", Some("second")),
+            ("local/pkg", Some("local")),
+            ("missing/package", None),
+        ] {
+            assert_eq!(child.find_module_for_package(package), owner);
+        }
+        assert!(child.find_module("unknown").is_none());
+        let overlay = ModuleLayer::new(
+            "overlay".into(),
+            layer_config("override", "shared/pkg"),
+            vec![Arc::new(child)],
+        );
+        assert_eq!(
+            overlay.find_module_for_package("shared/pkg"),
+            Some("override")
+        );
+        assert_eq!(
+            overlay.find_module_for_package("second/internal"),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn test_resolve_implicit_java_base_read() {
         let mut finder = create_finder_with_base();
 
@@ -1360,6 +1419,18 @@ mod tests {
             app.reads_module("java.logging"),
             "my.app should transitively read java.logging via java.sql"
         );
+        let graph = crate::module::ModuleGraph::from_configuration(&config);
+        assert_eq!(graph.len(), config.len());
+        assert_eq!(graph.reads_of("my.app"), Some(app.reads()));
+        assert!(
+            graph
+                .readers_of("java.logging")
+                .expect("readers")
+                .contains("my.app")
+        );
+        assert!(graph.transitive_reads("my.app").contains("java.base"));
+        assert!(!graph.reads("java.logging", "my.app"));
+        assert_eq!(graph.transitive_reads("missing"), BTreeSet::new());
     }
 
     #[test]

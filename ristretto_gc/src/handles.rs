@@ -530,3 +530,73 @@ impl GlobalRoots {
         stats
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> ObjectHeader {
+        ObjectHeader {
+            mark_word: AtomicU64::new(0),
+            type_id: 1,
+            aux: 0,
+        }
+    }
+
+    #[test]
+    fn local_scopes_visit_only_active_non_null_handles_across_chunks() {
+        let mut first = header();
+        let mut second = header();
+        let outer = HeapRef::from_header(&raw mut first);
+        let inner = HeapRef::from_header(&raw mut second);
+        let storage = HandleStorage::default();
+        let mut scope = HandleScope::enter(&storage);
+        assert_eq!(scope.root(outer).as_ref(), outer);
+        {
+            let mut nested = HandleScope::enter(&storage);
+            for _ in 1..HANDLE_CHUNK_SLOTS {
+                nested.root(HeapRef::NULL);
+            }
+            nested.root(inner);
+            assert_eq!(storage.get(0), outer);
+            assert_eq!(storage.get(HANDLE_CHUNK_SLOTS), inner);
+            assert!(storage.get(usize::MAX).is_null());
+            let mut visited = Vec::new();
+            storage.visit_roots(|ptr| visited.push(HeapRef::from_header(ptr)));
+            assert_eq!(visited, [outer, inner]);
+        }
+        assert_eq!(storage.mark(), 1);
+        let mut visited = Vec::new();
+        storage.visit_roots(|ptr| visited.push(HeapRef::from_header(ptr)));
+        assert_eq!(visited, [outer]);
+        drop(scope);
+        assert_eq!(storage.mark(), 0);
+    }
+
+    #[test]
+    fn duplicate_global_roots_release_independently_and_reuse_the_slot() {
+        let table = GlobalRoots::default();
+        let mut first = header();
+        let mut second = header();
+        let first = &raw mut first;
+        let second = &raw mut second;
+        table.insert(first);
+        let duplicate = table.insert(first);
+        assert!(table.remove_by_header(first));
+        assert_eq!(table.active_count(), 1);
+        let reused = table.insert(second);
+        assert_eq!(table.statistics().slot_reuses, 1);
+        assert_eq!(table.total_registrations(), 3);
+        assert_eq!(
+            table.remove(GlobalRootSlot::from_usize(duplicate.as_usize())),
+            Some(first)
+        );
+        assert!(!table.remove_by_header(first));
+        let mut visited = Vec::new();
+        table.visit_all(|ptr| visited.push(ptr));
+        assert_eq!(visited, [second]);
+        assert_eq!(table.remove(reused), Some(second));
+        assert_eq!(table.remove(reused), None);
+        assert_eq!(table.active_count(), 0);
+    }
+}

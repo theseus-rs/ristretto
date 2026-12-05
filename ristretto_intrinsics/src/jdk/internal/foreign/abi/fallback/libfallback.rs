@@ -232,7 +232,7 @@ fn prep_cif_common<V: VM + ?Sized>(
     vm: &V,
     cif_addr: i64,
     abi: i32,
-    nfixedargs: i32,
+    nfixedargs: Option<i32>,
     ntotalargs: i32,
     rtype_ptr: i64,
     atypes_ptr: i64,
@@ -240,7 +240,8 @@ fn prep_cif_common<V: VM + ?Sized>(
     if abi != FFI_DEFAULT_ABI {
         return Ok(FFI_BAD_ABI);
     }
-    if cif_addr == 0 || nfixedargs < 0 || ntotalargs < nfixedargs {
+    if cif_addr == 0 || ntotalargs < 0 || nfixedargs.is_some_and(|n| !(0..=ntotalargs).contains(&n))
+    {
         return Ok(FFI_BAD_TYPEDEF);
     }
     let native_mem = vm.native_memory();
@@ -248,7 +249,7 @@ fn prep_cif_common<V: VM + ?Sized>(
         return Ok(FFI_BAD_TYPEDEF);
     };
     let ntotal = usize::try_from(ntotalargs)?;
-    let nfixed = usize::try_from(nfixedargs)?;
+    let nfixed = nfixedargs.map(usize::try_from).transpose()?;
     let ptr_size = i64::try_from(size_of::<usize>())?;
     let mut arg_types = Vec::with_capacity(ntotal);
     for idx in 0..ntotal {
@@ -289,7 +290,7 @@ pub fn ffi_prep_cif<T: Thread + 'static>(
     let abi = parameters.pop_int()?;
     let cif = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let status = prep_cif_common(vm.as_ref(), cif, abi, nargs, nargs, rtype, atypes)?;
+    let status = prep_cif_common(vm.as_ref(), cif, abi, None, nargs, rtype, atypes)?;
     Ok(Some(Value::Int(status)))
 }
 
@@ -308,7 +309,15 @@ pub fn ffi_prep_cif_var<T: Thread + 'static>(
     let abi = parameters.pop_int()?;
     let cif = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let status = prep_cif_common(vm.as_ref(), cif, abi, nfixedargs, ntotalargs, rtype, atypes)?;
+    let status = prep_cif_common(
+        vm.as_ref(),
+        cif,
+        abi,
+        Some(nfixedargs),
+        ntotalargs,
+        rtype,
+        atypes,
+    )?;
     Ok(Some(Value::Int(status)))
 }
 

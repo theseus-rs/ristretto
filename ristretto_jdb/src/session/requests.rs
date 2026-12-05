@@ -270,19 +270,19 @@ impl DebugSession {
             field_id: field.field_id,
         }];
         let mut ids = Vec::new();
-        if matches!(kind, WatchKind::Access | WatchKind::All) {
-            let id =
-                self.client
-                    .event_request_set(EventKind::FieldAccess, SuspendPolicy::All, &mods)?;
-            ids.push((EventKind::FieldAccess, id));
-        }
-        if matches!(kind, WatchKind::Modification | WatchKind::All) {
-            let id = self.client.event_request_set(
-                EventKind::FieldModification,
-                SuspendPolicy::All,
-                &mods,
-            )?;
-            ids.push((EventKind::FieldModification, id));
+        for &(_, event) in kind.requests() {
+            match self
+                .client
+                .event_request_set(event, SuspendPolicy::All, &mods)
+            {
+                Ok(id) => ids.push((event, id)),
+                Err(error) => {
+                    for (installed, id) in ids {
+                        let _ = self.client.event_request_clear(installed, id);
+                    }
+                    return Err(error);
+                }
+            }
         }
         Ok(ids)
     }
@@ -297,26 +297,43 @@ impl DebugSession {
         field_name: &str,
         kind: WatchKind,
     ) -> Result<()> {
-        let idx = self
-            .watchpoints
-            .iter()
-            .position(|w| {
-                w.class_name == class_name
-                    && w.field_name == field_name
-                    && (kind == WatchKind::All || w.kind == kind)
-            })
-            .ok_or_else(|| {
-                Error::NotFound(format!("watchpoint {class_name}.{field_name} not set"))
-            })?;
-        let entry = self.watchpoints.remove(idx);
-        for (ev_kind, req_id) in entry.request_ids {
-            let _ = self.client.event_request_clear(ev_kind, req_id);
+        let mut found = false;
+        for &(mode, event) in kind.requests() {
+            let Some((index, entry)) =
+                self.watchpoints.iter_mut().enumerate().find(|(_, entry)| {
+                    entry.class_name == class_name
+                        && entry.field_name == field_name
+                        && entry.kind.without(mode) != Some(entry.kind)
+                })
+            else {
+                continue;
+            };
+            let remaining = entry.kind.without(mode);
+            if let Some((request, &(_, id))) = entry
+                .request_ids
+                .iter()
+                .enumerate()
+                .find(|(_, (kind, _))| *kind == event)
+            {
+                self.client.event_request_clear(event, id)?;
+                entry.request_ids.remove(request);
+            }
+            if let Some(remaining) = remaining {
+                entry.kind = remaining;
+            } else {
+                if let Some(id) = entry.class_prepare_request_id {
+                    self.client
+                        .event_request_clear(EventKind::ClassPrepare, id)?;
+                    self.deferred_prepare_requests.remove(&id);
+                }
+                self.watchpoints.remove(index);
+            }
+            found = true;
         }
-        if let Some(prep_id) = entry.class_prepare_request_id {
-            self.deferred_prepare_requests.remove(&prep_id);
-            let _ = self
-                .client
-                .event_request_clear(EventKind::ClassPrepare, prep_id);
+        if !found {
+            return Err(Error::NotFound(format!(
+                "watchpoint {class_name}.{field_name} not set"
+            )));
         }
         Ok(())
     }

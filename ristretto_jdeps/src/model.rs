@@ -476,11 +476,19 @@ impl ModuleInfoSuggestion {
             if impls.is_empty() {
                 continue;
             }
+            let service = service.replace('$', ".");
             let _ = writeln!(out, "    provides {service} with");
             for (idx, implementation) in impls.iter().enumerate() {
                 let suffix = if idx + 1 == impls.len() { ";" } else { "," };
+                let implementation = implementation.replace('$', ".");
                 let _ = writeln!(out, "        {implementation}{suffix}");
             }
+        }
+        if self
+            .provides
+            .iter()
+            .any(|(_, providers)| !providers.is_empty())
+        {
             out.push('\n');
         }
 

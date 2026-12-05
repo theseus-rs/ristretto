@@ -19,6 +19,20 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
     public static int staticCounter = 10;
     public int counter = 1;
     public String label = "initial";
+    public byte small;
+    public static long total;
+    public short shortValue = -300;
+    public short shortSink;
+    public char charValue = 60000;
+    public int intValue;
+    public long longValue;
+    public float floatValue;
+    public double doubleValue;
+    public Object missing;
+    public Debuggee() {}
+    public Debuggee(boolean fail) { if (fail) throw new IllegalStateException("broken constructor"); }
+    public int failCall() { throw new IllegalArgumentException("broken method"); }
+    public static int failStatic() { throw new ArithmeticException("broken static method"); }
     public int[] scores = new int[] { 10, 20, 30 };
     private final Object lockObj = new Object();
 
@@ -61,8 +75,23 @@ const DEBUGGEE_SOURCE: &str = r#"public class Debuggee {
         app.runWork();
         worker.join();
     }
+    // NUMERIC_ORACLES
 }
 "#;
+
+// Compile each expression into the debuggee so HotSpot supplies its value and JDWP type.
+const NUMERIC_EXPRESSIONS: &[(&str, &str)] = &[
+    ("float", "16777217 + 1.0f"),
+    ("float", "1.0f - 16777217L"),
+    ("boolean", "16777217L == 16777216.0f"),
+    ("boolean", "16777216.0f < 16777217"),
+    ("boolean", "16777217L > 16777216.0d"),
+    ("float", "1.0f / -0.0f"),
+    ("boolean", "(0.0f / 0.0f) != 0.0f"),
+    ("double", "5.25d % 2.0f"),
+    ("int", "-1 >>> 33L"),
+    ("long", "-1L >>> 33"),
+];
 
 fn find_jdk_bin() -> Option<(PathBuf, PathBuf)> {
     let bin_dir = ristretto_test_util::jdk::find_openjdk_25_bin(&["java", "javac"])?;
@@ -83,7 +112,19 @@ fn line_number_of(source: &str, marker: &str) -> Option<i32> {
 fn compile_debuggee(javac: &Path) -> std::io::Result<TempDir> {
     let dir = TempDir::new()?;
     let src_path = dir.path().join("Debuggee.java");
-    std::fs::write(&src_path, DEBUGGEE_SOURCE)?;
+    let mut oracles = String::new();
+    for (i, (ty, expression)) in NUMERIC_EXPRESSIONS.iter().enumerate() {
+        use std::fmt::Write as _;
+        writeln!(
+            oracles,
+            "static {ty} numeric{i}() {{ return {expression}; }}"
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    std::fs::write(
+        &src_path,
+        DEBUGGEE_SOURCE.replace("// NUMERIC_ORACLES", &oracles),
+    )?;
     let output = Command::new(javac).arg("-g").arg(&src_path).output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
@@ -149,6 +190,10 @@ fn verify_eval_and_mutation(session: &mut DebugSession) -> ristretto_jdb::Result
     assert!(listing.contains("LINE_BREAKPOINT"));
 
     assert_eq!(session.eval("a + b")?, TaggedValue::Int(13));
+    for (i, (_, expression)) in NUMERIC_EXPRESSIONS.iter().enumerate() {
+        let expected = session.eval(&format!("Debuggee.numeric{i}()"))?;
+        assert_eq!(session.eval(expression)?, expected, "{expression}");
+    }
     assert_eq!(session.eval("this.scores.length")?, TaggedValue::Int(3));
     assert_eq!(session.eval("this.scores[1]")?, TaggedValue::Int(20));
     assert_eq!(
@@ -166,10 +211,86 @@ fn verify_eval_and_mutation(session: &mut DebugSession) -> ristretto_jdb::Result
     let scores_val = session.eval("this.scores")?;
     assert_eq!(session.dump_value(&scores_val)?, "{ 10, 20, 30 }");
 
+    session.set_expression("this.small = -7")?;
+    session.set_expression("Debuggee.total = this.small")?;
+    assert_eq!(session.eval("this.small")?, TaggedValue::Byte(-7));
+    assert_eq!(session.eval("Debuggee.total")?, TaggedValue::Long(-7));
+    session.set_expression("counter = 7")?;
+    assert_eq!(session.eval("this.counter")?, TaggedValue::Int(7));
+    assert_eq!(session.eval("compute(2, 3)")?, TaggedValue::Int(7));
+    assert!(session.set_expression("this.small = true").is_err());
+    assert!(session.set_expression("this.missing = 1").is_err());
+    assert_eq!(session.eval("this.small")?, TaggedValue::Byte(-7));
+
     session.set_expression("sum = 50")?;
     assert_eq!(session.eval("sum")?, TaggedValue::Int(50));
     session.set_expression("this.scores[0] = 555")?;
     assert_eq!(session.eval("this.scores[0]")?, TaggedValue::Int(555));
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts debugger values against HotSpot"
+)]
+fn verify_field_conversions_and_failed_calls(
+    session: &mut DebugSession,
+) -> ristretto_jdb::Result<()> {
+    for (source, value, destinations) in [
+        (
+            "small",
+            -7,
+            &[
+                "shortSink",
+                "intValue",
+                "longValue",
+                "floatValue",
+                "doubleValue",
+            ][..],
+        ),
+        (
+            "shortValue",
+            -300,
+            &["intValue", "longValue", "floatValue", "doubleValue"][..],
+        ),
+        (
+            "charValue",
+            60000,
+            &["intValue", "longValue", "floatValue", "doubleValue"][..],
+        ),
+        (
+            "intValue",
+            60000,
+            &["longValue", "floatValue", "doubleValue"][..],
+        ),
+        ("longValue", 60000, &["floatValue", "doubleValue"][..]),
+        ("floatValue", 60000, &["doubleValue"][..]),
+    ] {
+        for dest in destinations {
+            session.set_expression(&format!("this.{dest} = this.{source}"))?;
+            let expression = format!("this.{dest} == {value}");
+            assert_eq!(
+                session.eval(&expression)?,
+                TaggedValue::Boolean(true),
+                "{expression}"
+            );
+        }
+    }
+    for (expr, expected) in [
+        ("this.failCall()", "IllegalArgumentException"),
+        ("Debuggee.failStatic()", "ArithmeticException"),
+        ("new Debuggee(true)", "IllegalStateException"),
+        ("this.missing.toString()", "NullPointerException"),
+        ("this.noSuchMethod()", "noSuchMethod"),
+        ("Debuggee.noSuchMethod()", "noSuchMethod"),
+    ] {
+        let result = session.eval(expr);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains(expected)),
+            "{expr}: {result:?}"
+        );
+    }
+    assert_eq!(session.eval("a + b")?, TaggedValue::Int(13));
     Ok(())
 }
 
@@ -326,6 +447,8 @@ fn test_hotspot_client_and_session_full_lifecycle() {
         .expect("clear method bp");
 
     verify_eval_and_mutation(&mut session).expect("eval and mutation");
+    verify_field_conversions_and_failed_calls(&mut session)
+        .expect("field conversions and exceptions");
     verify_step_watch_and_exception(&mut session).expect("step watch and exception");
 
     let mut rest = String::new();

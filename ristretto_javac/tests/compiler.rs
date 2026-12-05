@@ -187,6 +187,44 @@ async fn test_one_shot_compile_source() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn one_shot_options_control_all_generated_class_versions() -> TestResult {
+    let sources = [
+        JavaSource::new(
+            "app.Message",
+            "package app; public interface Message { String text(); }",
+        ),
+        JavaSource::new(
+            "app.Greeting",
+            "package app; public class Greeting implements Message { public String text() { return \"hello\"; } }",
+        ),
+    ];
+    let classes = ristretto_javac::compile_sources(&sources, &["--release", "11"]).await?;
+    assert_eq!(classes.len(), 2);
+    for name in ["app.Message", "app.Greeting"] {
+        let bytes = classes.get(name).ok_or("missing generated class")?;
+        assert_eq!(
+            ristretto_classfile::ClassFile::from_bytes(bytes)?.version,
+            JAVA_11
+        );
+    }
+
+    // Records were added after Java 11. The one-shot API must preserve javac's
+    // failure across shutdown, then accept the same source at a supported release.
+    let source = "public record Point(int x) {}";
+    let error =
+        ristretto_javac::compile_source_with_options("Point", source, &["--release", "11"]).await;
+    assert!(matches!(error, Err(Error::CompilationFailed)));
+    let result =
+        ristretto_javac::compile_source_with_options("Point", source, &["--release", "17"]).await?;
+    let bytes = result.get("Point").ok_or("missing record class")?;
+    assert_eq!(
+        ristretto_classfile::ClassFile::from_bytes(bytes)?.version,
+        JAVA_17
+    );
+    Ok(())
+}
+
 fn assert_valid_classes(classes: &CompiledClasses) -> TestResult {
     for (name, bytecode) in classes {
         let class_file = ristretto_classfile::ClassFile::from_bytes(bytecode)?;
