@@ -302,6 +302,7 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "javajpeg"
             | "jpeg"
             | "jimage"
+            | "le"
             | "management"
             | "management_ext"
             | "net"
@@ -481,6 +482,9 @@ mod tests {
             "libjavajpeg.so",
             "javajpeg.dll",
             "jimage",
+            "le",
+            "lible.so",
+            "le.dll",
             "management",
             "libmanagement.so",
             "management_ext",

@@ -1,0 +1,59 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jshell REPL library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jshell/"
+edition.workspace = true
+keywords = ["java", "jshell", "repl", "cli"]
+license.workspace = true
+name = "ristretto_jshell"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "78862B04-2E51-46D6-A897-669CAAF4E760"
+path-guid = "DE0424B4-098F-4FF3-BE8C-B615F96535A2"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jshell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jshell"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_vm = { path = "../ristretto_vm", version = "0.35.0", default-features = false }
+thiserror = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+
+[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "big", target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+ristretto_javac = { path = "../ristretto_javac", version = "0.35.0", default-features = false }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+[features]
+default = ["cli", "tls-rustls-ring"]
+cli = ["dep:tracing-subscriber"]
+tls-native-tls = ["ristretto_vm/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["ristretto_vm/tls-rustls-ring"]
+url = ["ristretto_vm/url"]

@@ -27,7 +27,7 @@ pub fn echo<T: Thread + 'static>(
 /// Unix implementation of `set_echo`.
 #[cfg(all(target_family = "unix", not(target_family = "wasm")))]
 #[expect(unsafe_code)]
-fn set_echo(on: bool) -> Result<bool> {
+pub(crate) fn set_echo(on: bool) -> Result<bool> {
     use std::io::Error;
     use std::mem::MaybeUninit;
 
@@ -59,7 +59,7 @@ fn set_echo(on: bool) -> Result<bool> {
 /// Windows implementation of `set_echo`.
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code)]
-fn set_echo(on: bool) -> Result<bool> {
+pub(crate) fn set_echo(on: bool) -> Result<bool> {
     use std::io::Error;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
@@ -106,7 +106,7 @@ fn set_echo(on: bool) -> Result<bool> {
 /// previous state (effectively a no-op).
 #[cfg(target_family = "wasm")]
 #[expect(clippy::unnecessary_wraps)]
-fn set_echo(on: bool) -> Result<bool> {
+pub(crate) fn set_echo(on: bool) -> Result<bool> {
     Ok(on)
 }
 

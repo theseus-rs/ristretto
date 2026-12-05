@@ -56,6 +56,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for inspecting, listing, extracting, verifying, and creating JDK `lib/modules` JImage files.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)
   for CLI installation and Rust library usage.
+- **Ristretto `jshell` REPL:** See [ristretto_jshell](https://theseus-rs.github.io/ristretto/ristretto_jshell/)
+  for CLI installation and Rust embedding instructions.
 - **Source & Rust crates:** Browse the repository on
   [GitHub](https://github.com/theseus-rs/ristretto) or embed
   [`ristretto_vm`](https://crates.io/crates/ristretto_vm) directly in Cargo projects.

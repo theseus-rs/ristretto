@@ -262,6 +262,9 @@ pub async fn write_bytes<T: Thread + 'static>(
             stdout
                 .write_all(&data)
                 .map_err(|error| IoException(error.to_string()))?;
+            stdout
+                .flush()
+                .map_err(|error| IoException(error.to_string()))?;
         }
         2 => {
             let stderr_lock = vm.stderr();
@@ -269,6 +272,9 @@ pub async fn write_bytes<T: Thread + 'static>(
             let mut stderr = stderr_lock.lock().await;
             stderr
                 .write_all(&data)
+                .map_err(|error| IoException(error.to_string()))?;
+            stderr
+                .flush()
                 .map_err(|error| IoException(error.to_string()))?;
         }
         _ => {
