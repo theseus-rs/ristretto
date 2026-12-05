@@ -78,7 +78,7 @@ pub async fn resolve_method_ref(
     resolve_method_ref_for_class_file(
         &thread,
         frame.class(),
-        frame.method().class_file(),
+        frame.method_class_file(),
         method_index,
         invoke_kind,
     )

@@ -732,11 +732,7 @@ async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
 async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<Value> {
     let thread = frame.thread()?;
     let current_class = frame.class();
-    let class_file = frame
-        .method()
-        .class_file()
-        .cloned()
-        .unwrap_or_else(|| current_class.current_class_file());
+    let class_file = frame.class_file_arc();
     let constant_pool = &class_file.constant_pool;
 
     // Get the bootstrap method attribute name and type

@@ -458,14 +458,31 @@ impl Frame {
         &self.class
     }
 
+    /// Get the method-pinned `ClassFile` when this frame has not been mutated via `class_mut`.
+    #[inline]
+    pub(crate) fn method_class_file(
+        &self,
+    ) -> Option<&Arc<ristretto_classfile::ClassFile<'static>>> {
+        if self.class_file_ptr == 0 {
+            None
+        } else {
+            self.method.class_file()
+        }
+    }
+
+    /// Get the `Arc<ClassFile>` owning this frame's method (EMCP-safe across class redefinition
+    /// and consistent with test mutations via `class_mut`).
+    #[inline]
+    pub(crate) fn class_file_arc(&self) -> Arc<ristretto_classfile::ClassFile<'static>> {
+        self.method_class_file()
+            .cloned()
+            .unwrap_or_else(|| self.class.current_class_file())
+    }
+
     /// Get the exact class file owning this frame's method (EMCP-safe across class redefinition).
     #[inline]
     pub fn class_file(&self) -> &ristretto_classfile::ClassFile<'static> {
-        if self.class_file_ptr == 0 {
-            return self.class.class_file();
-        }
-        self.method
-            .class_file()
+        self.method_class_file()
             .map_or_else(|| self.class.class_file(), Arc::as_ref)
     }
 
@@ -499,7 +516,7 @@ impl Frame {
             .thread()?
             .vm()?
             .method_ref_cache()
-            .for_class_file(&self.class, self.method.class_file());
+            .for_class_file(&self.class, self.method_class_file());
         Ok(self.method_refs.get_or_init(|| entries))
     }
 
@@ -517,7 +534,7 @@ impl Frame {
             .thread()?
             .vm()?
             .field_ref_cache()
-            .for_class_file(&self.class, self.method.class_file());
+            .for_class_file(&self.class, self.method_class_file());
         Ok(self.field_refs.get_or_init(|| entries))
     }
 
@@ -535,7 +552,7 @@ impl Frame {
             .thread()?
             .vm()?
             .alloc_ref_cache()
-            .for_class_file(&self.class, self.method.class_file());
+            .for_class_file(&self.class, self.method_class_file());
         Ok(self.alloc_refs.get_or_init(|| entries))
     }
 

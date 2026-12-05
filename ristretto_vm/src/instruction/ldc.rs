@@ -85,11 +85,7 @@ pub(crate) async fn load_constant_async(
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<ExecutionResult> {
-    let class_file = frame
-        .method()
-        .class_file()
-        .cloned()
-        .unwrap_or_else(|| frame.class().current_class_file());
+    let class_file = frame.class_file_arc();
     let value = resolve_reference_constant_in_class_file(
         &frame.thread()?,
         frame.class(),
