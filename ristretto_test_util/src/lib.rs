@@ -4,6 +4,9 @@
 //! `dev-dependency` only. Helpers are organized into focused submodules and
 //! re-exported from the crate root for ergonomic use at the call site.
 
+#[cfg(not(target_family = "wasm"))]
+pub mod jdk;
+
 pub mod tempdir;
 
 #[cfg(not(target_family = "wasm"))]

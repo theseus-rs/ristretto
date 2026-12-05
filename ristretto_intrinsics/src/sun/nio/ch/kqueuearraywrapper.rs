@@ -66,17 +66,26 @@ pub async fn register_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let flags = parameters.pop_int()?;
-    let filter = parameters.pop_int()?;
+    let write = parameters.pop_int()?;
+    let read = parameters.pop_int()?;
     let fd = parameters.pop_int()?;
     let kqfd = parameters.pop_int()?;
     let vm = thread.vm()?;
-    let errno = super::kqueue::change(&*vm, kqfd, fd, filter, flags).await?;
-    if errno != 0 {
-        return Err(super::posix::io_exception(
-            "kevent",
-            &std::io::Error::from_raw_os_error(errno),
-        ));
+    for (filter, interest) in [(libc::EVFILT_READ, read), (libc::EVFILT_WRITE, write)] {
+        let flags = if interest == 0 {
+            libc::EV_DELETE
+        } else {
+            libc::EV_ADD
+        };
+        let errno =
+            super::kqueue::change(&*vm, kqfd, fd, i32::from(filter), i32::from(flags)).await?;
+        // Removing an interest that was never installed is a normal update.
+        if errno != 0 && !(interest == 0 && errno == libc::ENOENT) {
+            return Err(super::posix::io_exception(
+                "kevent",
+                &std::io::Error::from_raw_os_error(errno),
+            ));
+        }
     }
     Ok(None)
 }
@@ -187,8 +196,8 @@ mod tests {
             Parameters::new(vec![
                 Value::Int(kqfd),
                 Value::Int(reader),
-                Value::Int(i32::from(libc::EVFILT_READ)),
-                Value::Int(i32::from(libc::EV_ADD)),
+                Value::Int(i32::from(libc::POLLIN)),
+                Value::Int(0),
             ]),
         )
         .await?;

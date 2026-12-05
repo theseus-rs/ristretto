@@ -169,6 +169,7 @@ async function run() {
   const {instance} = await WebAssembly.instantiateStreaming(fetch("/workload.wasm"), {});
   const wasm = instance.exports;
   checked(wasm.gc_browser_init({baseline: 0, candidate: 1, control: 2}[options.policy], options.heap_mib));
+  const initial_root_pages = counters(wasm).root_pages;
   const initial_memory_bytes = wasm.memory.buffer.byteLength;
   const initialization_ms = performance.now() - initializationStart;
   const clock = clockResolution();
@@ -190,7 +191,7 @@ async function run() {
   }
   return {schema: 1, options, user_agent: navigator.userAgent,
     cross_origin_isolated: crossOriginIsolated, long_task_observer: observer !== null,
-    initialization_ms, clock, initial_memory_bytes, final_memory_bytes: wasm.memory.buffer.byteLength,
+    initialization_ms, clock, initial_root_pages, initial_memory_bytes, final_memory_bytes: wasm.memory.buffer.byteLength,
     warmup, measurement, before_teardown, after_teardown: counters(wasm),
     teardown_ms: performance.now() - teardownStart, teardown_polls,
     teardown_poll: teardownPoll.json(), qualification: false};

@@ -766,13 +766,14 @@ fn precount_method(
 
                     if let Some(child_shadow) = inlined_shadow {
                         max_child_shadow = max_child_shadow.max(child_shadow);
-                    } else {
-                        state.call_count += 1;
-                        let (ps, _) = call_signature(constant_pool, target)?;
-                        let nargs = ps.len() + usize::from(has_recv);
-                        self_max_call_args = self_max_call_args.max(nargs);
-                        state.max_call_args = state.max_call_args.max(nargs);
                     }
+                    // Retired compiled frames can still reach an inline site after class
+                    // redefinition. Reserve the same slow-call arguments and IC as a regular call.
+                    state.call_count += 1;
+                    let (ps, _) = call_signature(constant_pool, target)?;
+                    let nargs = ps.len() + usize::from(has_recv);
+                    self_max_call_args = self_max_call_args.max(nargs);
+                    state.max_call_args = state.max_call_args.max(nargs);
                 }
             }
         }
@@ -881,12 +882,18 @@ impl EmitCtx<'_> {
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
     }
 
-    fn next_call_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
+    fn next_call_ic(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        initial_state: u32,
+    ) -> Result<Value> {
         let ptr = self
             .ic_table
             .calls
             .get(self.cursors.call)
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
+        ptr.state
+            .store(initial_state, std::sync::atomic::Ordering::Relaxed);
         self.cursors.call += 1;
         Ok(builder
             .ins()
@@ -4049,6 +4056,49 @@ fn emit_ldc(
     }
 }
 
+fn emit_slow_invoke(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    bci: usize,
+    target: CallTarget,
+    ic_ptr: Value,
+    raw_args: &[Value],
+) -> Value {
+    let (cp_idx, _, kind_code) = call_target_info(target);
+    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+    let args_ptr = if let Some(slot) = emit.call_args_slot {
+        for (i, &arg) in raw_args.iter().enumerate() {
+            builder
+                .ins()
+                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+        }
+        builder.ins().stack_addr(ptr_type, slot, 0)
+    } else {
+        builder.ins().iconst(ptr_type, 0)
+    };
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let nargs_v = builder.ins().iconst(types::I32, raw_args.len() as i64);
+    let call = builder.ins().call(
+        emit.helpers.invoke_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            kind_v,
+            cp_v,
+            ic_ptr,
+            emit.ic_table_ptr,
+            args_ptr,
+            nargs_v,
+        ],
+    );
+    let slow_ret = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    slow_ret
+}
+
 fn emit_invoke(
     emit: &mut EmitCtx<'_>,
     builder: &mut FunctionBuilder<'_>,
@@ -4158,6 +4208,43 @@ fn emit_invoke(
 
         let inline_done_block = builder.create_block();
         builder.append_block_param(inline_done_block, types::I64);
+
+        let ic = emit.next_call_ic(builder, CallIc::INLINED)?;
+        let state = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), ic);
+        let valid = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::INLINED));
+        let inline_body = builder.create_block();
+        let invalidated = builder.create_block();
+        builder.set_cold_block(invalidated);
+        builder
+            .ins()
+            .brif(valid, inline_body, &[], invalidated, &[]);
+
+        // An active caller keeps its own bytecode and constant pool. A new invocation from
+        // that frame must resolve the current callee, even if it was inlined before redefinition.
+        builder.switch_to_block(invalidated);
+        let kinds = has_recv
+            .then_some(FastValueKind::Object)
+            .into_iter()
+            .chain(param_types.iter().map(field_type_to_value_kind));
+        let mut raw_args = Vec::with_capacity(typed_args.len());
+        let mut ref_args = Vec::new();
+        for ((_, value), kind) in typed_args.iter().zip(kinds) {
+            raw_args.push(encode_stack_value_to_u64(builder, kind, *value));
+            if kind == FastValueKind::Object {
+                ref_args.push(*value);
+            }
+        }
+        emit.shadow
+            .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
+        let result = emit_slow_invoke(emit, builder, bci, target, ic, &raw_args);
+        builder
+            .ins()
+            .jump(inline_done_block, &[BlockArg::Value(result)]);
+        builder.switch_to_block(inline_body);
 
         let mut local_lazy_dispatch: Option<Block> = None;
         let caller_has_handler = matches!(emit.throw_policy, ThrowPolicy::Local) && {
@@ -4284,7 +4371,7 @@ fn emit_invoke(
     };
 
     let refs = stack_live_refs(stack);
-    let ic_ptr = emit.next_call_ic(builder)?;
+    let ic_ptr = emit.next_call_ic(builder, CallIc::UNRESOLVED)?;
 
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I64);
@@ -4413,37 +4500,7 @@ fn emit_invoke(
     builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
 
     builder.switch_to_block(slow_block);
-    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
-    let args_ptr = if let Some(slot) = emit.call_args_slot {
-        for (i, &arg) in raw_args.iter().enumerate() {
-            builder
-                .ins()
-                .stack_store(types::I64, arg, slot, (i * 8) as i32);
-        }
-        builder.ins().stack_addr(ptr_type, slot, 0)
-    } else {
-        builder.ins().iconst(ptr_type, 0)
-    };
-    let bci_v = builder.ins().iconst(types::I32, bci as i64);
-    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
-    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
-    let nargs_v = builder.ins().iconst(types::I32, total_args as i64);
-    let call = builder.ins().call(
-        emit.helpers.invoke_slow,
-        &[
-            emit.ctx_ptr,
-            bci_v,
-            emit.class_ptr,
-            kind_v,
-            cp_v,
-            ic_ptr,
-            emit.ic_table_ptr,
-            args_ptr,
-            nargs_v,
-        ],
-    );
-    let slow_ret = builder.inst_results(call)[0];
-    emit.emit_pending_exception_check(builder, bci);
+    let slow_ret = emit_slow_invoke(emit, builder, bci, target, ic_ptr, &raw_args);
     builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
 
     builder.switch_to_block(done_block);

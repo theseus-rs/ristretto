@@ -1351,3 +1351,124 @@ impl ColorTransform {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_near(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn parametric_curves_decode_the_piecewise_icc_equations() {
+        // All coefficients below are exact signed 15.16 fixed-point numbers. Each pair of
+        // expected outputs samples opposite sides of the breakpoint, at x = 1/4 and 3/4.
+        const ONE: i32 = 1 << 16;
+        let cases: &[(u16, &[i32], [f64; 2])] = &[
+            (0, &[2 * ONE], [0.0625, 0.5625]),
+            (1, &[ONE, ONE, -ONE / 2], [0.0, 0.25]),
+            (2, &[ONE, ONE, -ONE / 2, ONE / 8], [0.125, 0.375]),
+            (3, &[2 * ONE, ONE, 0, ONE / 2, ONE / 2], [0.125, 0.5625]),
+            (
+                4,
+                &[2 * ONE, ONE, 0, ONE / 2, ONE / 2, ONE / 8, ONE / 8],
+                [0.25, 0.6875],
+            ),
+        ];
+        for &(kind, coefficients, expected) in cases {
+            let mut tag = b"para\0\0\0\0".to_vec();
+            tag.extend_from_slice(&kind.to_be_bytes());
+            tag.extend_from_slice(&[0, 0]);
+            for coefficient in coefficients {
+                tag.extend_from_slice(&coefficient.to_be_bytes());
+            }
+            let (curve, size) = ToneCurve::parse_with_length(&tag).expect("parametric curve");
+            assert_eq!(size, tag.len());
+            assert_near(curve.eval(0.25), expected[0], 1e-12);
+            assert_near(curve.eval(0.75), expected[1], 1e-12);
+            assert_near(curve.invert().eval(expected[1]), 0.75, 0.001);
+            tag.pop();
+            assert!(ToneCurve::parse(&tag).is_none());
+        }
+    }
+
+    #[test]
+    fn sampled_curves_interpolate_and_invert_in_both_directions() {
+        for samples in [[0u16, 16384, 65535], [65535, 16384, 0]] {
+            let mut tag = b"curv\0\0\0\0\0\0\0\x03".to_vec();
+            for sample in samples {
+                tag.extend_from_slice(&sample.to_be_bytes());
+            }
+            let (curve, size) = ToneCurve::parse_with_length(&tag).expect("sampled curve");
+            assert_eq!(size, 20); // The 18-byte tag is padded inside a curve list.
+            let inverse = curve.invert();
+            for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert_near(inverse.eval(curve.eval(x)), x, 0.001);
+            }
+            assert_near(
+                curve.eval(0.25),
+                f64::from(samples[0]) / 131070.0 + 8192.0 / 65535.0,
+                1e-12,
+            );
+        }
+    }
+
+    #[test]
+    fn color_lookup_tables_interpolate_each_axis_and_output_channel() {
+        // A linear ramp has the same interpolated value in a 3-D RGB cube and the
+        // corresponding slice of a 4-D CMYK cube. The second output is its complement.
+        for dimensions in [3, 4] {
+            let mut data = Vec::new();
+            let weights = [0.5, 0.25, 0.125, 0.0625];
+            for corner in 0..(1usize << dimensions) {
+                let value: f64 = weights[..dimensions]
+                    .iter()
+                    .enumerate()
+                    .filter(|(axis, _)| corner & (1 << (dimensions - 1 - axis)) != 0)
+                    .map(|(_, weight)| weight)
+                    .sum();
+                data.extend([value, 1.0 - value]);
+            }
+            let clut = Clut::new(dimensions, 2, vec![2; dimensions], data).expect("ramp CLUT");
+            let mut out = [0.0; MAX_CHANNELS];
+            clut.eval(&[0.25, 0.5, 0.75, 0.5], &mut out);
+            let expected = if dimensions == 3 { 0.34375 } else { 0.375 };
+            assert_near(out[0], expected, 1e-12);
+            assert_near(out[1], 1.0 - expected, 1e-12);
+        }
+        assert!(Clut::new(3, 1, vec![2, 1, 2], vec![0.0; 4]).is_none());
+        assert!(Clut::new(3, 1, vec![2; 3], vec![0.0; 7]).is_none());
+    }
+
+    #[test]
+    fn lab_encodings_preserve_the_d50_black_and_white_points() {
+        for (encode, decode, white_code) in [
+            (
+                Stage::PhysToNormV2Lab,
+                Stage::NormV2ToPhysLab,
+                65280.0 / 65535.0,
+            ),
+            (Stage::PhysToNormV4Lab, Stage::NormV4ToPhysLab, 1.0),
+        ] {
+            for (xyz, lightness) in [([0.0; 3], 0.0), (D50, 100.0)] {
+                let mut value = [0.0; MAX_CHANNELS];
+                let lab = xyz_to_lab(xyz);
+                assert_near(lab[0], lightness, 1e-9);
+                assert_near(lab[1], 0.0, 1e-9);
+                assert_near(lab[2], 0.0, 1e-9);
+                value[..3].copy_from_slice(&lab);
+                encode.apply(&mut value);
+                assert_near(value[0], white_code * lightness / 100.0, 1e-9);
+                decode.apply(&mut value);
+                let decoded = lab_to_xyz([value[0], value[1], value[2]]);
+                for (actual, expected) in decoded.into_iter().zip(xyz) {
+                    assert_near(actual, expected, 1e-9);
+                }
+            }
+        }
+    }
+}

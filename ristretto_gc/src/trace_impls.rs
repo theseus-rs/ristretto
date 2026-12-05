@@ -496,3 +496,92 @@ where
         self.lock().external_size()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Gc;
+
+    #[test]
+    fn nested_collections_keep_children_alive_until_the_parent_is_dropped() -> crate::Result<()> {
+        let gc = GarbageCollector::new();
+        let mut map = HashMap::new();
+        map.insert(String::from("leaf"), Gc::new(&gc, 23u32).into_rooted());
+        let mut set = HashSet::new();
+        set.insert(String::from("key"));
+        let parent = Gc::new(
+            &gc,
+            (
+                Some(map),
+                (set, Gc::new(&gc, 17u32).into_rooted()),
+                String::from("parent"),
+            ),
+        );
+        gc.collect_full()?;
+        let map = parent.0.as_ref().expect("populated map");
+        assert_eq!(**map.get("leaf").expect("traced child"), 23);
+        let (set, child) = &parent.1;
+        assert!(set.contains("key"));
+        assert_eq!(**child, 17);
+        drop(parent);
+        gc.collect_full()?;
+        assert_eq!(gc.managed_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_tracing_retries_contended_locks_and_resumes_at_the_saved_offset() {
+        let gc = GarbageCollector::new();
+        let children = vec![Gc::new(&gc, 1u8), Gc::new(&gc, 2u8)];
+        let mutex = Mutex::new(children.clone());
+        let rwlock = RwLock::new(children.clone());
+        let parking = crate::sync::Mutex::new(children);
+        {
+            let _mutex = mutex.lock().expect("unpoisoned mutex");
+            let _write = rwlock.write().expect("unpoisoned rwlock");
+            let _parking = parking.lock();
+            assert_eq!(mutex.trace_step(&gc, 0, 1), TraceProgress::Busy);
+            assert_eq!(rwlock.trace_step(&gc, 0, 1), TraceProgress::Busy);
+            assert_eq!(parking.trace_step(&gc, 0, 1), TraceProgress::Busy);
+        }
+        for (offset, expected) in [
+            (0, TraceProgress::Continue(1)),
+            (1, TraceProgress::Complete),
+        ] {
+            assert_eq!(mutex.trace_step(&gc, offset, 1), expected);
+            assert_eq!(rwlock.trace_step(&gc, offset, 1), expected);
+            assert_eq!(parking.trace_step(&gc, offset, 1), expected);
+        }
+        let no_edges = RwLock::new(17u32);
+        let _guard = no_edges.write().expect("unpoisoned rwlock");
+        assert_eq!(no_edges.trace_step(&gc, 0, 1), TraceProgress::Complete);
+    }
+
+    #[test]
+    fn cleanup_of_optional_vectors_obeys_the_element_budget() {
+        let mut values = Some(vec![
+            String::from("a"),
+            String::from("b"),
+            String::from("c"),
+        ]);
+        let bytes = values.external_size();
+        let mut protected = Mutex::new(values.take());
+        assert_eq!(protected.external_size(), bytes);
+        assert_eq!(protected.clear_step(0, 1), TraceProgress::Continue(0));
+        assert_eq!(
+            protected
+                .get_mut()
+                .expect("unpoisoned mutex")
+                .as_deref()
+                .map(<[_]>::len),
+            Some(2)
+        );
+        assert_eq!(protected.clear_step(0, 2), TraceProgress::Complete);
+        assert_eq!(
+            protected.into_inner().expect("unpoisoned mutex"),
+            Some(Vec::new())
+        );
+        assert_eq!(values.clear_step(0, 1), TraceProgress::Complete);
+        assert_eq!(values.external_size(), 0);
+    }
+}

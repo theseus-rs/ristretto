@@ -51,3 +51,11 @@ java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
 expect = "Font.createFont, FontMetrics, GlyphVector outlines/shaping, TextLayout, and Graphics2D.drawString rasterization work consistently in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_ICC_RASTER_CHAIN"
+spec = ["color", "image"]
+java = "$all"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "A ColorConvertOp profile chain converts unsigned-short gray samples to sRGB. Conversion preserves endpoints and the neutral axis across different raster precisions."

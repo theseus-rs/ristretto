@@ -19,7 +19,7 @@ use ristretto_jlink::cli::{EXIT_CMDERR, EXIT_ERROR, EXIT_OK, run};
 use ristretto_jmod::{CreateOptions, create_jmod};
 use std::fs;
 #[cfg(not(target_family = "wasm"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
@@ -314,28 +314,6 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-        if candidate.join("jmods/java.base.jmod").is_file() && candidate.join("bin/java").is_file()
-        {
-            return Some(candidate);
-        }
-    }
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home);
-        if candidate.join("jmods/java.base.jmod").is_file()
-            && candidate.join("bin/java").is_file()
-            && let Ok(rel) = fs::read_to_string(candidate.join("release"))
-            && rel.contains("JAVA_VERSION=\"25.")
-        {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn jlink_bin() -> &'static str {
     env!("CARGO_BIN_EXE_jlink")
 }
@@ -359,7 +337,9 @@ fn cli_binary_help_and_version() -> std::io::Result<()> {
 #[expect(clippy::too_many_lines)]
 async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(jdk25) = find_local_jdk25() else {
+    let Some(jdk25) = ristretto_test_util::jdk::jdk25_home()
+        .filter(|home| home.join("jmods/java.base.jmod").is_file())
+    else {
         return Ok(());
     };
     let tmp = create_tempdir()?;
@@ -523,7 +503,12 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
     assert!(mods_stdout.contains("demo.hello"));
 
     // 5. Execute custom launcher `<tmp>/bin/hello` directly on OpenJDK 25 HotSpot!
-    let launcher_out = Command::new(custom_img.join("bin/hello")).output()?;
+    let launcher_out = Command::new(custom_img.join(if cfg!(windows) {
+        "bin/hello.bat"
+    } else {
+        "bin/hello"
+    }))
+    .output()?;
     assert!(
         launcher_out.status.success(),
         "custom launcher failed: stdout={}, stderr={}",

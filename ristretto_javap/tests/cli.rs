@@ -8,8 +8,6 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
-#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -989,19 +987,9 @@ fn cli_binary_executes_successfully() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    if candidate.join("bin/javap").is_file() && candidate.join("lib/modules").is_file() {
-        return Some(candidate);
-    }
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[test]
 fn differential_parity_with_openjdk_25_javap() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::jdk25_home() else {
         // OpenJDK 25 is not pre-installed in every CI container; skip gracefully.
         return;
     };

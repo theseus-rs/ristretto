@@ -254,14 +254,6 @@ fn cli_reports_syserr_on_stdout_write_failure() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_openjdk25_bin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let bin = PathBuf::from(home).join(".ristretto/linux-x64/25/bin");
-    (bin.join("jdeps").is_file() && bin.join("javac").is_file() && bin.join("jar").is_file())
-        .then_some(bin)
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::expect_used,
     reason = "integration test helper fails immediately if a subprocess binary cannot spawn"
@@ -285,7 +277,7 @@ fn run_bin(binary: &Path, args: &[&str]) -> (i32, String, String) {
     reason = "builds Java 25 test fixtures and verifies full differential parity across 29 modes"
 )]
 fn differential_parity_against_openjdk25_jdeps() {
-    let Some(jdk_bin) = find_openjdk25_bin() else {
+    let Some(jdk_bin) = ristretto_test_util::jdk::jdk25_home().map(|home| home.join("bin")) else {
         return;
     };
     let jdk_jdeps = jdk_bin.join("jdeps");

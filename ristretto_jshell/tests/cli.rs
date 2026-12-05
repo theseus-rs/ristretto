@@ -10,7 +10,6 @@
 use std::error::Error;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 fn jshell_bin() -> &'static str {
@@ -29,12 +28,6 @@ fn run_cli(args: &[&str], stdin_data: &str) -> Result<Output, Box<dyn Error>> {
         stdin.write_all(stdin_data.as_bytes())?;
     }
     Ok(child.wait_with_output()?)
-}
-
-fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25/bin/jshell");
-    candidate.is_file().then_some(candidate)
 }
 
 fn normalize_output(text: &str) -> String {
@@ -224,7 +217,7 @@ async fn cli_class_path_loads_compiled_class() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn cli_differential_parity_with_openjdk_25() -> Result<(), Box<dyn Error>> {
-    let Some(openjdk_jshell) = openjdk_25_jshell_path() else {
+    let Some(openjdk_jshell) = ristretto_test_util::jdk::jdk25_tool("jshell") else {
         return Ok(());
     };
 

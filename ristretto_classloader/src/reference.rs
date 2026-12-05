@@ -1,6 +1,6 @@
 use crate::Error::InvalidValueType;
 use crate::gc_object::GcObject;
-use crate::{Class, Object, Result, Value};
+use crate::{Class, FlatReference, Object, Result, Value};
 use ristretto_gc::{
     GarbageCollector, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY,
     TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY,
@@ -313,22 +313,16 @@ impl Hash for Reference {
                     r.hash(state);
                 }
             }
-            Self::BooleanArray(a) | Self::ByteArray(a) => a.hash(state),
-            Self::CharArray(a) => a.hash(state),
-            Self::ShortArray(a) => a.hash(state),
-            Self::IntArray(a) => a.hash(state),
-            Self::LongArray(a) => a.hash(state),
-            Self::FloatArray(a) => {
-                for v in a {
-                    v.to_bits().hash(state);
-                }
-            }
-            Self::DoubleArray(a) => {
-                for v in a {
-                    v.to_bits().hash(state);
-                }
-            }
+            Self::BooleanArray(a) => FlatReference::BooleanArray(a).hash(state),
+            Self::ByteArray(a) => FlatReference::ByteArray(a).hash(state),
+            Self::CharArray(a) => FlatReference::CharArray(a).hash(state),
+            Self::ShortArray(a) => FlatReference::ShortArray(a).hash(state),
+            Self::IntArray(a) => FlatReference::IntArray(a).hash(state),
+            Self::LongArray(a) => FlatReference::LongArray(a).hash(state),
+            Self::FloatArray(a) => FlatReference::FloatArray(a).hash(state),
+            Self::DoubleArray(a) => FlatReference::DoubleArray(a).hash(state),
             Self::Array(arr) => {
+                8u8.hash(state);
                 arr.class.name().hash(state);
                 arr.elements.hash(state);
             }
@@ -342,25 +336,25 @@ fn flat_eq_staged(flat: &GcObject, staged: &Reference) -> bool {
         return false;
     };
     match (view, staged) {
-        (crate::FlatReference::BooleanArray(a), Reference::BooleanArray(b))
-        | (crate::FlatReference::ByteArray(a), Reference::ByteArray(b)) => a == b.as_slice(),
-        (crate::FlatReference::CharArray(a), Reference::CharArray(b)) => a == b.as_slice(),
-        (crate::FlatReference::ShortArray(a), Reference::ShortArray(b)) => a == b.as_slice(),
-        (crate::FlatReference::IntArray(a), Reference::IntArray(b)) => a == b.as_slice(),
-        (crate::FlatReference::LongArray(a), Reference::LongArray(b)) => a == b.as_slice(),
-        (crate::FlatReference::FloatArray(a), Reference::FloatArray(b)) => {
+        (FlatReference::BooleanArray(a), Reference::BooleanArray(b))
+        | (FlatReference::ByteArray(a), Reference::ByteArray(b)) => a == b.as_slice(),
+        (FlatReference::CharArray(a), Reference::CharArray(b)) => a == b.as_slice(),
+        (FlatReference::ShortArray(a), Reference::ShortArray(b)) => a == b.as_slice(),
+        (FlatReference::IntArray(a), Reference::IntArray(b)) => a == b.as_slice(),
+        (FlatReference::LongArray(a), Reference::LongArray(b)) => a == b.as_slice(),
+        (FlatReference::FloatArray(a), Reference::FloatArray(b)) => {
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
                     .all(|(&x, &y)| x.to_bits() == y.to_bits())
         }
-        (crate::FlatReference::DoubleArray(a), Reference::DoubleArray(b)) => {
+        (FlatReference::DoubleArray(a), Reference::DoubleArray(b)) => {
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
                     .all(|(&x, &y)| x.to_bits() == y.to_bits())
         }
-        (crate::FlatReference::Array(a), Reference::Array(b)) => {
+        (FlatReference::Array(a), Reference::Array(b)) => {
             a.class.name() == b.class.name() && a.to_vec() == b.elements
         }
         _ => false,
@@ -515,5 +509,93 @@ impl TryFrom<(Arc<Class>, Vec<Value>)> for Reference {
 impl From<Object> for Reference {
     fn from(value: Object) -> Self {
         Self::Object(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::DefaultHasher;
+
+    fn hash(value: &Reference) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[tokio::test]
+    async fn publishing_primitive_arrays_preserves_type_contents_and_hash() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let cases = [
+            (Reference::from(vec![true, false]), "[Z", "boolean[1, 0]"),
+            (Reference::from(vec![255u8]), "[B", "byte[-1]"),
+            (Reference::from(vec!['é']), "[C", "char[233]"),
+            (Reference::from(vec![65535u16]), "[S", "short[-1]"),
+            (Reference::from(vec![u32::MAX]), "[I", "int[-1]"),
+            (Reference::from(vec![u64::MAX]), "[J", "long[-1]"),
+            (
+                Reference::from(vec![-0.0f32, f32::NAN]),
+                "[F",
+                "float[-0.0, NaN]",
+            ),
+            (
+                Reference::from(vec![f64::NAN, 0.0]),
+                "[D",
+                "double[NaN, 0.0]",
+            ),
+        ];
+        for (input, descriptor, formatted) in cases {
+            let staged = input.clone();
+            let sync = Reference::from(input.clone().into_flat(&gc)?);
+            let asynchronous = Reference::from(input.into_flat_async(&gc).await?);
+            for value in [&staged, &sync, &asynchronous] {
+                assert_eq!(value.class_name()?, descriptor);
+                assert_eq!(value.to_string(), formatted);
+                assert_eq!(value, &staged);
+                assert_eq!(&staged, value);
+                assert_eq!(hash(value), hash(&staged));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn primitive_array_accessors_check_java_component_types() -> Result<()> {
+        let values = [
+            Reference::from(vec![true]),
+            Reference::from(vec![-1i8]),
+            Reference::from(vec!['x']),
+            Reference::from(vec![-2i16]),
+            Reference::from(vec![3i32]),
+            Reference::from(vec![-4i64]),
+            Reference::from(vec![5.0f32]),
+            Reference::from(vec![6.0f64]),
+        ];
+        for (i, value) in values.iter().enumerate() {
+            let matches = [
+                value.as_bool_vec_ref().is_ok(),
+                value.as_byte_vec_ref().is_ok(),
+                value.as_char_vec_ref().is_ok(),
+                value.as_short_vec_ref().is_ok(),
+                value.as_int_vec_ref().is_ok(),
+                value.as_long_vec_ref().is_ok(),
+                value.as_float_vec_ref().is_ok(),
+                value.as_double_vec_ref().is_ok(),
+            ];
+            for (j, matched) in matches.into_iter().enumerate() {
+                assert_eq!(matched, i == j);
+            }
+            assert!(value.as_class_vec_ref().is_err());
+            assert!(value.as_object_ref().is_err());
+        }
+        assert_eq!(values[0].as_bool_vec_ref()?, &[1]);
+        assert_eq!(values[1].as_byte_vec_ref()?, &[-1]);
+        assert_eq!(values[2].as_char_vec_ref()?, &[120]);
+        assert_eq!(values[3].as_short_vec_ref()?, &[-2]);
+        assert_eq!(values[4].as_int_vec_ref()?, &[3]);
+        assert_eq!(values[5].as_long_vec_ref()?, &[-4]);
+        assert_eq!(values[6].as_float_vec_ref()?, &[5.0]);
+        assert_eq!(values[7].as_double_vec_ref()?, &[6.0]);
+        Ok(())
     }
 }

@@ -47,24 +47,14 @@ pub fn init<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/UNIXProcess.waitForProcessExit(I)I", Equal(JAVA_8))]
-pub fn wait_for_process_exit<T: Thread + 'static>(
+pub async fn wait_for_process_exit<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let pid = parameters.pop_int()?;
-    let pid = usize::try_from(pid)?;
-    let pid = Pid::from(pid);
-    let mut system = System::new_all()
-        .map_err(|error| ristretto_types::Error::InternalError(error.to_string()))?;
-    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-
-    let Some(process) = system.process(pid) else {
-        return Ok(Some(Value::Int(-1)));
-    };
-
-    process.wait();
-
-    Ok(Some(Value::Int(0)))
+    let code = super::processhandleimpl::wait_for_child(i64::from(pid), true).await?;
+    // UNIXProcess uses -1 for a missing child. ProcessHandleImpl distinguishes ECHILD.
+    Ok(Some(Value::Int(if code == -2 { -1 } else { code })))
 }
 
 #[cfg(test)]
@@ -159,7 +149,7 @@ mod tests {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
         let mut parameters = Parameters::default();
         parameters.push_int(999_999);
-        let result = wait_for_process_exit(thread, parameters)?;
+        let result = wait_for_process_exit(thread, parameters).await?;
         assert_eq!(result, Some(Value::Int(-1)));
         Ok(())
     }
@@ -168,27 +158,15 @@ mod tests {
     async fn test_wait_for_process_exit_completed_process() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
 
-        let noop_command = if cfg!(target_os = "windows") {
-            "cmd.exe"
-        } else {
-            "/usr/bin/true"
-        };
-
-        let child = tokio::process::Command::new(noop_command)
-            .args(if cfg!(target_os = "windows") {
-                vec!["/C", "exit", "0"]
-            } else {
-                vec![]
-            })
-            .spawn()
-            .expect("failed to spawn noop command");
-        let child_pid = child.id().expect("expected child pid");
-        let child_pid = i32::try_from(child_pid)?;
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 23"])
+            .spawn()?;
+        let child_pid = i32::try_from(child.id())?;
 
         let mut parameters = Parameters::default();
         parameters.push_int(child_pid);
-        let result = wait_for_process_exit(thread, parameters)?;
-        assert!(result == Some(Value::Int(0)) || result == Some(Value::Int(-1)));
+        let result = wait_for_process_exit(thread, parameters).await?;
+        assert_eq!(result, Some(Value::Int(23)));
         Ok(())
     }
 }

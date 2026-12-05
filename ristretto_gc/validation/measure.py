@@ -43,9 +43,15 @@ def validate(data, workload, array_write="generic"):
         raise ValueError("no completed work")
     if data["final_live_objects"] != 0 or data["final_occupied_bytes"] != 0:
         raise ValueError("heap teardown leak")
-    for key, value in data["roots"].items():
-        if key.startswith("final_") and (any(value) if isinstance(value, list) else value != 0):
-            raise ValueError(f"unfinished teardown: {key}")
+    roots = data["roots"]
+    # Empty collectors retain the global root shards and a fallback mutator.
+    baselines = {f"final_{key}": roots.get(f"initial_{key}", 0)
+                 for key in ("pages", "resident_pages", "execution_contexts")}
+    for key, value in roots.items():
+        if key.startswith("final_"):
+            retained = any(value) if isinstance(value, list) else value
+            if retained != baselines.get(key, 0):
+                raise ValueError(f"unfinished teardown: {key}")
     if workload == "endurance":
         # Earlier drivers always used unrestricted mutable access.
         if data.get("array_write", "generic") != array_write:

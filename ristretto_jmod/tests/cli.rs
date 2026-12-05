@@ -440,13 +440,6 @@ fn jmod_bin() -> PathBuf {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn local_jdk25_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    (root.join("bin/jmod").is_file() && root.join("jmods").is_dir()).then_some(root)
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn run_binary(bin: &Path, args: &[&str]) -> std::io::Result<(i32, String, String)> {
     let output = Command::new(bin).args(args).output()?;
     Ok((
@@ -475,7 +468,9 @@ fn binary_executable_smoke_test() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn openjdk25_parity_list_describe_and_recorded_hashes() {
-    let Some(jdk) = local_jdk25_root() else {
+    let Some(jdk) = ristretto_test_util::jdk::jdk25_home()
+        .filter(|home| home.join("jmods/java.base.jmod").is_file())
+    else {
         return;
     };
     let jdk_jmod = jdk.join("bin/jmod");
@@ -547,7 +542,9 @@ fn openjdk25_parity_list_describe_and_recorded_hashes() {
     reason = "end-to-end cross-tool parity test verifying create, list, describe, extract, and hash against OpenJDK 25"
 )]
 fn openjdk25_cross_tool_create_extract_and_hash_parity() {
-    let Some(jdk) = local_jdk25_root() else {
+    let Some(jdk) = ristretto_test_util::jdk::jdk25_home()
+        .filter(|home| home.join("jmods/java.base.jmod").is_file())
+    else {
         return;
     };
     let jdk_jmod = jdk.join("bin/jmod");

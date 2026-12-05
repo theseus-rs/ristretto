@@ -11,8 +11,6 @@ use ristretto_jimage::{
 use std::fs;
 use std::io::Write;
 #[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
-#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
 fn run_cli(args: &[&str]) -> (u8, String, String) {
@@ -412,19 +410,9 @@ fn cli_binary_executes_successfully() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    if candidate.join("bin/jimage").is_file() && candidate.join("lib/modules").is_file() {
-        return Some(candidate);
-    }
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
 #[test]
 fn differential_parity_with_openjdk_25_jimage() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::jdk25_home() else {
         // OpenJDK 25 is not pre-installed in every CI container; skip gracefully.
         return;
     };
@@ -583,7 +571,7 @@ fn differential_parity_with_openjdk_25_jimage() {
     reason = "verifies uncompressed, zip-6, jlink zip-6, and HotSpot JVM boot parity against OpenJDK 25"
 )]
 fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
-    let Some(jdk25) = find_local_jdk25_home() else {
+    let Some(jdk25) = ristretto_test_util::jdk::jdk25_home() else {
         return;
     };
     let jdk_jimage = jdk25.join("bin/jimage");
@@ -767,7 +755,7 @@ fn round_trip_writer_and_zip_compression_parity_with_openjdk_25() {
         drop(compressed_img);
         rebuilt.write_to_file(&compressed_modules).unwrap();
 
-        let boot_java = linked_dir.join("bin/java");
+        let boot_java = linked_dir.join(format!("bin/java{}", std::env::consts::EXE_SUFFIX));
         let version_out = Command::new(&boot_java).arg("-version").output().unwrap();
         assert!(
             version_out.status.success(),

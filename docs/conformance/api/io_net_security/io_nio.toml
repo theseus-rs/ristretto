@@ -89,3 +89,10 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "System.console() returns null when standard input/output streams are redirected away from a terminal."
+
+[[case]]
+id = "API.IONIO.SELECTOR_INTEREST_CHANGES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A selector observes pending pipe data when read interest is enabled, and removes a cancelled registration before the channel is registered again."
