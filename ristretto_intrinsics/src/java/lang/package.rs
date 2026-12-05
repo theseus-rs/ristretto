@@ -27,18 +27,18 @@ pub async fn get_system_package_0<T: Thread + 'static>(
     }
     let boot_class_loader = current;
 
-    // The package name is in internal format (e.g. "java/lang")
-    let package_path = &package_name;
+    // Java 8's Package.getSystemPackage passes a trailing '/' (e.g. "java/lang/").
+    let package_path = package_name.trim_end_matches('/');
 
     for class_path_entry in boot_class_loader.class_path().iter() {
         let class_names = class_path_entry.class_names().await?;
         for class_name in class_names {
-            if !class_name.starts_with(package_path.as_str()) && class_name.contains('/') {
+            if !class_name.starts_with(package_path) && class_name.contains('/') {
                 continue;
             }
 
             let class_package = class_name.rsplit_once('/').map_or("", |x| x.0);
-            if class_package != package_path.as_str() {
+            if class_package != package_path {
                 continue;
             }
 
@@ -106,16 +106,18 @@ mod tests {
     #[tokio::test]
     async fn test_get_system_package_0() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
-        let package_name = "java/lang".to_object(&thread).await?;
-        let parameters = Parameters::new(vec![package_name]);
-        let result = get_system_package_0(thread, parameters).await?;
-        let location = result.expect("location").as_string()?;
-        assert!(
-            Path::new(&location)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-                || location.ends_with("rt.jar")
-        );
+        for name in ["java/lang", "java/lang/"] {
+            let package_name = name.to_object(&thread).await?;
+            let parameters = Parameters::new(vec![package_name]);
+            let result = get_system_package_0(thread.clone(), parameters).await?;
+            let location = result.expect("location").as_string()?;
+            assert!(
+                Path::new(&location)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                    || location.ends_with("rt.jar")
+            );
+        }
         Ok(())
     }
 

@@ -19,6 +19,10 @@
         "path": "./ristretto_javac"
       },
       {
+        "slug": "ristretto_javadoc",
+        "path": "./ristretto_javadoc"
+      },
+      {
         "slug": "ristretto_javap",
         "path": "./ristretto_javap"
       },

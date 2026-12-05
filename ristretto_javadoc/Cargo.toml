@@ -1,0 +1,59 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant javadoc API documentation generator library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_javadoc/"
+edition.workspace = true
+keywords = ["java", "javadoc", "documentation", "cli"]
+license.workspace = true
+name = "ristretto_javadoc"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "26D18C18-98AD-4A7B-8AB4-9E1ED6C86D33"
+path-guid = "F1C9F1ED-0C1F-4A94-AA67-834C4A7101CF"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_javadoc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "javadoc"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_classloader = { path = "../ristretto_classloader", version = "0.35.0", default-features = false }
+ristretto_gc = { path = "../ristretto_gc", version = "0.35.0" }
+ristretto_vm = { path = "../ristretto_vm", version = "0.35.0", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+
+[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "big", target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+walkdir = { workspace = true }
+
+[features]
+default = ["cli", "tls-rustls-ring"]
+cli = ["dep:tracing-subscriber"]
+tls-native-tls = ["ristretto_vm/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["ristretto_vm/tls-rustls-ring"]
+url = ["ristretto_vm/url"]

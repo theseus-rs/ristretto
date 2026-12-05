@@ -1417,6 +1417,23 @@ impl VM {
             .await
     }
 
+    /// Convert a slice of OS strings into a Java `String[]` (`[Ljava/lang/String;`) value.
+    ///
+    /// # Errors
+    ///
+    /// if the primordial thread cannot be found or the Java string array cannot be allocated
+    pub async fn to_string_array<S>(&self, values: &[S]) -> Result<Value>
+    where
+        S: AsRef<OsStr> + Debug,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                ristretto_types::JavaObject::to_object(values, &*thread).await
+            })
+            .await
+    }
+
     /// Create a new VM Object by invoking the constructor of the specified class.
     ///
     /// # Errors

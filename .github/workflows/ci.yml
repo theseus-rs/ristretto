@@ -518,6 +518,7 @@ jobs:
             --exclude ristretto_interpreter_bench \
             --exclude ristretto_java \
             --exclude ristretto_javac \
+            --exclude ristretto_javadoc \
             --exclude ristretto_javap \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \
@@ -542,6 +543,7 @@ jobs:
             --exclude ristretto_interpreter_bench \
             --exclude ristretto_java \
             --exclude ristretto_javac \
+            --exclude ristretto_javadoc \
             --exclude ristretto_javap \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \

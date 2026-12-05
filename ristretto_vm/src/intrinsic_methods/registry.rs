@@ -261,6 +261,10 @@ mod tests {
                     .to_string(),
             ]);
             required_methods.push(
+                "jdk/internal/loader/BootLoader.findResource(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"
+                    .to_string(),
+            );
+            required_methods.push(
                 "jdk/internal/loader/BootLoader.findResourceAsStream(Ljava/lang/String;Ljava/lang/String;)Ljava/io/InputStream;"
                     .to_string(),
             );

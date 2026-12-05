@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto javadoc"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_javadoc",
+          "binstall": "cargo binstall ristretto_javadoc"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}
