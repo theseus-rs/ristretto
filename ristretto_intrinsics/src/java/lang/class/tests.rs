@@ -1,0 +1,1359 @@
+use super::loading::{BUILTIN_CLASSLOADER_NAMES, is_builtin_class_loader};
+use super::*;
+use ristretto_classfile::attributes::{Attribute, Instruction};
+use ristretto_classfile::{
+    CONSTRUCTOR_NAME, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_8, JAVA_17,
+    Method, MethodAccessFlags, Version,
+};
+use ristretto_classloader::{Class, Reference, Value};
+use ristretto_types::Error::JavaError;
+use ristretto_types::JavaError::{ClassNotFoundException, NullPointerException};
+use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
+use std::sync::Arc;
+
+#[test]
+fn test_internal_name_from_mirror() {
+    for (mirror, internal) in [
+        ("ordinary.0x000000000000002a", "ordinary/0x000000000000002a"),
+        ("ordinary/0x000000000000002a", "ordinary+0x000000000000002a"),
+        ("Generated+0xbar", "Generated+0xbar"),
+        (
+            "[Lordinary.0x000000000000002a;",
+            "[Lordinary/0x000000000000002a;",
+        ),
+        (
+            "[Lordinary/0x000000000000002a;",
+            "[Lordinary+0x000000000000002a;",
+        ),
+        (
+            "[[Lpkg.Generated/0x000000000000002a;",
+            "[[Lpkg/Generated+0x000000000000002a;",
+        ),
+        ("[[I", "[[I"),
+        (
+            "pkg.😀.Generated/0x000000000000002a",
+            "pkg/😀/Generated+0x000000000000002a",
+        ),
+    ] {
+        assert_eq!(internal_name_from_mirror(mirror.to_string()), internal);
+    }
+}
+
+#[tokio::test]
+async fn test_desired_assertion_status_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let result = desired_assertion_status_0(thread, Parameters::new(vec![class_object])).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "java.lang.String".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_npe() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = Value::Object(None);
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await;
+    assert!(matches!(
+        result,
+        Err(JavaError(NullPointerException(Some(_))))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_class_not_found() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await;
+    assert!(matches!(result, Err(JavaError(ClassNotFoundException(_)))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_primitive_class_not_found() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "int".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await;
+    assert!(matches!(result, Err(JavaError(ClassNotFoundException(_)))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_java9_app() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread
+        .class("jdk.internal.loader.ClassLoaders$AppClassLoader")
+        .await?;
+    assert!(is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_java9_platform() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread
+        .class("jdk.internal.loader.ClassLoaders$PlatformClassLoader")
+        .await?;
+    assert!(is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_java9_builtin_base() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread
+        .class("jdk.internal.loader.BuiltinClassLoader")
+        .await?;
+    assert!(is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_java8_app() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let class = thread.class("sun.misc.Launcher$AppClassLoader").await?;
+    assert!(is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_java8_ext() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let class = thread.class("sun.misc.Launcher$ExtClassLoader").await?;
+    assert!(is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_custom_returns_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    // URLClassLoader is not a built-in classloader
+    let class = thread.class("java.net.URLClassLoader").await?;
+    assert!(!is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_builtin_class_loader_base_classloader_returns_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    // java.lang.ClassLoader itself is not a built-in classloader
+    let class = thread.class("java.lang.ClassLoader").await?;
+    assert!(!is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[test]
+fn test_builtin_classloader_names_constant() {
+    // Verify the constant contains expected entries for both Java 8 and 9+
+    assert!(BUILTIN_CLASSLOADER_NAMES.contains(&"jdk/internal/loader/BuiltinClassLoader"));
+    assert!(BUILTIN_CLASSLOADER_NAMES.contains(&"jdk/internal/loader/ClassLoaders$AppClassLoader"));
+    assert!(
+        BUILTIN_CLASSLOADER_NAMES.contains(&"jdk/internal/loader/ClassLoaders$PlatformClassLoader")
+    );
+    assert!(BUILTIN_CLASSLOADER_NAMES.contains(&"sun/misc/Launcher$AppClassLoader"));
+    assert!(BUILTIN_CLASSLOADER_NAMES.contains(&"sun/misc/Launcher$ExtClassLoader"));
+    // Bootstrap classloader is null per JVMS §5.3.1, so should NOT be listed
+    assert!(
+        !BUILTIN_CLASSLOADER_NAMES
+            .iter()
+            .any(|n| n.contains("BootClassLoader"))
+    );
+}
+
+async fn test_for_name_0_with_version(
+    version_thread: impl Future<Output = Result<(Arc<ristretto_vm::VM>, Arc<ristretto_vm::Thread>)>>,
+) -> Result<()> {
+    let (_vm, thread) = version_thread.await?;
+    let object = "java.lang.String".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_java8() -> Result<()> {
+    Box::pin(test_for_name_0_with_version(crate::test::java8_thread())).await
+}
+
+#[tokio::test]
+async fn test_for_name_0_java11() -> Result<()> {
+    Box::pin(test_for_name_0_with_version(crate::test::java11_thread())).await
+}
+
+#[tokio::test]
+async fn test_for_name_0_java17() -> Result<()> {
+    Box::pin(test_for_name_0_with_version(crate::test::java17_thread())).await
+}
+
+#[tokio::test]
+async fn test_for_name_0_java21() -> Result<()> {
+    Box::pin(test_for_name_0_with_version(crate::test::java21_thread())).await
+}
+
+#[tokio::test]
+async fn test_for_name_0_java25() -> Result<()> {
+    Box::pin(test_for_name_0_with_version(crate::test::java25_thread())).await
+}
+
+async fn test_for_name_0_no_init_with_version(
+    version_thread: impl Future<Output = Result<(Arc<ristretto_vm::VM>, Arc<ristretto_vm::Thread>)>>,
+) -> Result<()> {
+    let (_vm, thread) = version_thread.await?;
+    let object = "java.lang.StringBuilder".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(false),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "java.lang.StringBuilder");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_no_init_java8() -> Result<()> {
+    Box::pin(test_for_name_0_no_init_with_version(
+        crate::test::java8_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_no_init_java11() -> Result<()> {
+    Box::pin(test_for_name_0_no_init_with_version(
+        crate::test::java11_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_no_init_java17() -> Result<()> {
+    Box::pin(test_for_name_0_no_init_with_version(
+        crate::test::java17_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_no_init_java21() -> Result<()> {
+    Box::pin(test_for_name_0_no_init_with_version(
+        crate::test::java21_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_no_init_java25() -> Result<()> {
+    Box::pin(test_for_name_0_no_init_with_version(
+        crate::test::java25_thread(),
+    ))
+    .await
+}
+
+async fn test_for_name_0_array_with_version(
+    version_thread: impl Future<Output = Result<(Arc<ristretto_vm::VM>, Arc<ristretto_vm::Thread>)>>,
+) -> Result<()> {
+    let (_vm, thread) = version_thread.await?;
+    let object = "[Ljava.lang.String;".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![
+        object,
+        Value::from(true),
+        Value::Object(None),
+        Value::Object(None),
+    ]);
+    let result = for_name_0(thread, parameters).await?;
+    assert!(result.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_for_name_0_array_java8() -> Result<()> {
+    Box::pin(test_for_name_0_array_with_version(
+        crate::test::java8_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_array_java11() -> Result<()> {
+    Box::pin(test_for_name_0_array_with_version(
+        crate::test::java11_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_array_java17() -> Result<()> {
+    Box::pin(test_for_name_0_array_with_version(
+        crate::test::java17_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_array_java21() -> Result<()> {
+    Box::pin(test_for_name_0_array_with_version(
+        crate::test::java21_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_for_name_0_array_java25() -> Result<()> {
+    Box::pin(test_for_name_0_array_with_version(
+        crate::test::java25_thread(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn test_get_class_access_flags_raw_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_class_access_flags_raw_0(thread, parameters).await?;
+    let access_flags = result.expect("access_flags").as_i32()?;
+    assert_eq!(access_flags, 49);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_class_file_version_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Object").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_class_file_version_0(thread, parameters).await?;
+    let version = result.expect("version").as_i32()?;
+    assert_eq!(version, i32::from(Version::Java25 { minor: 0 }.major()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_component_type() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let class = thread.class("[I").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_component_type(thread.clone(), parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "int");
+    drop(class_object);
+
+    let class = thread
+        .class("[Ljava/util/concurrent/ConcurrentHashMap$Segment;")
+        .await?;
+    let class_object = class.to_object(&thread).await?;
+    let result = get_component_type(thread, Parameters::new(vec![class_object])).await?;
+    let component = result.expect("component class");
+    let component = component.as_object_ref()?;
+    assert_eq!(
+        component.value("name")?.as_string()?,
+        "java.util.concurrent.ConcurrentHashMap$Segment"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_component_type_null() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_component_type(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_constant_pool_0() -> Result<()> {
+    let (vm, thread) = crate::test::java8_thread().await?;
+    // This test only applies to Java 8 where sun.reflect.ConstantPool exists
+    if vm.java_major_version() > JAVA_8.java() {
+        // sun.reflect.ConstantPool doesn't exist in Java 9+
+        return Ok(());
+    }
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let constant_pool = get_constant_pool_0(thread, parameters)
+        .await?
+        .expect("constant pool");
+    let constant_pool = constant_pool.as_object_ref()?;
+    let class_object = constant_pool.value("constantPoolOop")?;
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name, "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_constant_pool_1() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let constant_pool = get_constant_pool_1(thread, parameters)
+        .await?
+        .expect("constant pool");
+    let constant_pool = constant_pool.as_object_ref()?;
+    let class_object = constant_pool.value("constantPoolOop")?;
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name, "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declared_classes_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let value = get_declared_classes_0(thread, parameters)
+        .await?
+        .expect("interfaces");
+    let (class, values) = value.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/Class;");
+    let mut class_names = Vec::new();
+    for value in &values {
+        let object = value.as_object_ref()?;
+        let class_name = object.value("name")?;
+        let class_name = class_name.as_string()?;
+        class_names.push(class_name);
+    }
+    assert_eq!(
+        class_names,
+        vec!["java.lang.String$CaseInsensitiveComparator",]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declared_constructors_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object, Value::from(false)]);
+    let value = get_declared_constructors_0(thread, parameters)
+        .await?
+        .expect("constructors");
+    let (class, values) = value.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/reflect/Constructor;");
+    assert_eq!(2, values.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declared_fields_0() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object, Value::from(false)]);
+    let value = get_declared_fields_0(thread, parameters)
+        .await?
+        .expect("fields");
+    let (class, values) = value.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/reflect/Field;");
+    let mut signatures = Vec::new();
+    for value in values {
+        let result = vm
+            .invoke(
+                "java.lang.reflect.Field",
+                "toString()Ljava/lang/String;",
+                &[value],
+            )
+            .await?;
+        let signature = result.expect("string").as_string()?;
+        signatures.push(signature);
+    }
+    signatures.sort();
+    assert_eq!(
+        signatures,
+        vec![
+            "private final int java.lang.Integer.value",
+            "private static final long java.lang.Integer.serialVersionUID",
+            "public static final int java.lang.Integer.BYTES",
+            "public static final int java.lang.Integer.MAX_VALUE",
+            "public static final int java.lang.Integer.MIN_VALUE",
+            "public static final int java.lang.Integer.SIZE",
+            "public static final java.lang.Class java.lang.Integer.TYPE",
+            "static final byte[] java.lang.Integer.digits",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declared_methods_0() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Boolean").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object, Value::from(false)]);
+    let value = get_declared_methods_0(thread, parameters)
+        .await?
+        .expect("methods");
+    let (class, values) = value.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/reflect/Method;");
+    let mut method_names = Vec::new();
+    for value in values {
+        let result = vm
+            .invoke(
+                "java.lang.reflect.Method",
+                "getName()Ljava/lang/String;",
+                &[value],
+            )
+            .await?;
+        let method_name = result.expect("string").as_string()?;
+        method_names.push(method_name);
+    }
+    method_names.sort();
+    assert_eq!(
+        method_names,
+        vec![
+            "booleanValue",
+            "compare",
+            "compareTo",
+            "compareTo",
+            "describeConstable",
+            "equals",
+            "getBoolean",
+            "hashCode",
+            "hashCode",
+            "logicalAnd",
+            "logicalOr",
+            "logicalXor",
+            "parseBoolean",
+            "toString",
+            "toString",
+            "valueOf",
+            "valueOf",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declaring_class_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object(
+            "java.util.HashMap$Node",
+            "ILjava/lang/Object;Ljava/lang/Object;Ljava/util/HashMap$Node;",
+            &[
+                Value::Int(0),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+            ],
+        )
+        .await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_declaring_class_0(thread, parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "java.util.HashMap");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declaring_class_0_primitive() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("int").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_declaring_class_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_declaring_class_0_non_inner() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_declaring_class_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_generic_signature_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    // java.util.ArrayList has a generic signature
+    let class = thread.class("java.util.ArrayList").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_generic_signature_0(thread, parameters).await?;
+    let signature = result.expect("signature");
+    let signature = signature.as_string()?;
+    // ArrayList<E> implements List<E>, etc.
+    assert!(signature.contains("<E:Ljava/lang/Object;>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_generic_signature_0_no_signature() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    // java.lang.Object has no generic signature
+    let class = thread.class("java.lang.Object").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_generic_signature_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_interfaces_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let value = get_interfaces_0(thread, parameters)
+        .await?
+        .expect("interfaces");
+    let (class, values) = value.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/Class;");
+    let mut class_names = Vec::new();
+    for value in &values {
+        let object = value.as_object_ref()?;
+        let class_name = object.value("name")?;
+        let class_name = class_name.as_string()?;
+        class_names.push(class_name);
+    }
+    assert_eq!(
+        class_names,
+        vec![
+            "java.io.Serializable",
+            "java.lang.Comparable",
+            "java.lang.CharSequence",
+            "java.lang.constant.Constable",
+            "java.lang.constant.ConstantDesc"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_modifiers() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_modifiers(thread, parameters).await?;
+    let modifiers = result.expect("modifiers").as_i32()?;
+    assert_eq!(modifiers, 17);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_name_0() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_name_0(thread, parameters).await?;
+    let class_name = result.expect("object").as_string()?;
+    assert_eq!(class_name.as_str(), "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_nest_host_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object.clone()]);
+    let result = get_nest_host_0(thread, parameters).await?;
+    let host_class = result.expect("class");
+    let host_class = host_class.as_object_ref()?;
+    let class_name = host_class.value("name")?.as_string()?;
+    // java.lang.String is its own nest host
+    assert_eq!(class_name.as_str(), "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_nest_members_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_nest_members_0(thread, parameters).await?;
+    let members = result.expect("members");
+    let (class, values) = members.as_class_vec_ref()?;
+    assert_eq!(class.name(), "[Ljava/lang/Class;");
+    // At least the class itself should be in the nest members
+    assert_ne!(values, [] as [Value; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_permitted_subclasses_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_permitted_subclasses_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_primitive_class() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "int".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_primitive_class(thread, parameters).await?;
+    let class_object = result.expect("class");
+    let class_object = class_object.as_object_ref()?;
+    let class_name = class_object.value("name")?.as_string()?;
+    assert_eq!(class_name.as_str(), "int");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_protection_domain_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_protection_domain_0(thread, parameters).await?;
+    // Classes loaded by the bootstrap loader return null
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_protection_domain_0_with_code_source() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let vm = thread.vm()?;
+    let class_loader_lock = vm.class_loader();
+    let class_loader = class_loader_lock.read().await;
+
+    let mut class_file = create_mock_record_class_file()?;
+    class_file.code_source_url = Some("file:/test/classes/".to_string());
+    let class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
+    class_loader.register(class.clone()).await?;
+
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_protection_domain_0(thread, parameters).await?;
+    let protection_domain = result.expect("protection domain");
+    assert!(!protection_domain.is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_raw_annotations() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let value = get_raw_annotations(thread, parameters)
+        .await?
+        .expect("bytes");
+    let bytes = value.as_byte_vec_ref()?;
+    assert_eq!(*bytes, [0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_raw_type_annotations() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await.expect("thread");
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let value = get_raw_type_annotations(thread, parameters)
+        .await?
+        .expect("bytes");
+    let bytes = value.as_byte_vec_ref()?;
+    assert_eq!(*bytes, [0, 0]);
+    Ok(())
+}
+
+fn create_record_component_class_file() -> Result<ClassFile<'static>> {
+    let mut cp = ConstantPool::new();
+    let class_name_idx = cp.add_class("java/lang/reflect/RecordComponent")?;
+    let super_class_idx = cp.add_class("java/lang/Object")?;
+
+    let class_desc_str = "Ljava/lang/Class;";
+    let string_desc_str = "Ljava/lang/String;";
+    let method_desc_str = "Ljava/lang/reflect/Method;";
+    let byte_array_desc_str = "[B";
+
+    let class_desc_utf8 = cp.add_utf8(class_desc_str)?;
+    let string_desc_utf8 = cp.add_utf8(string_desc_str)?;
+    let method_desc_utf8 = cp.add_utf8(method_desc_str)?;
+    let byte_array_desc_utf8 = cp.add_utf8(byte_array_desc_str)?;
+
+    // Field: clazz (Class)
+    let clazz_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("clazz")?,
+        descriptor_index: class_desc_utf8,
+        field_type: FieldType::parse(class_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: name (String)
+    let name_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("name")?,
+        descriptor_index: string_desc_utf8,
+        field_type: FieldType::parse(string_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: type (Class)
+    let type_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("type")?,
+        descriptor_index: class_desc_utf8,
+        field_type: FieldType::parse(class_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: accessor (Method)
+    let accessor_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("accessor")?,
+        descriptor_index: method_desc_utf8,
+        field_type: FieldType::parse(method_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: signature (String)
+    let signature_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("signature")?,
+        descriptor_index: string_desc_utf8,
+        field_type: FieldType::parse(string_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: annotations (byte[])
+    let annotations_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("annotations")?,
+        descriptor_index: byte_array_desc_utf8,
+        field_type: FieldType::parse(byte_array_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Field: typeAnnotations (byte[])
+    let type_annotations_field = Field {
+        access_flags: FieldAccessFlags::PRIVATE,
+        name_index: cp.add_utf8("typeAnnotations")?,
+        descriptor_index: byte_array_desc_utf8,
+        field_type: FieldType::parse(byte_array_desc_str)?,
+        attributes: vec![],
+    };
+
+    // Simple no-arg constructor (just return)
+    let code = vec![Instruction::Return];
+    let code_attr = Attribute::Code {
+        name_index: cp.add_utf8("Code")?,
+        max_stack: 1,
+        max_locals: 1,
+        code,
+        exception_table: vec![],
+        attributes: vec![],
+    };
+
+    let init_method = Method {
+        access_flags: MethodAccessFlags::PRIVATE,
+        name_index: cp.add_utf8(CONSTRUCTOR_NAME)?,
+        descriptor_index: cp.add_utf8("()V")?,
+        attributes: vec![code_attr],
+    };
+
+    Ok(ClassFile {
+        version: JAVA_17,
+        constant_pool: cp,
+        this_class: class_name_idx,
+        super_class: super_class_idx,
+        fields: vec![
+            clazz_field,
+            name_field,
+            type_field,
+            accessor_field,
+            signature_field,
+            annotations_field,
+            type_annotations_field,
+        ],
+        methods: vec![init_method],
+        ..Default::default()
+    })
+}
+
+fn create_mock_record_class_file() -> Result<ClassFile<'static>> {
+    let class_name = "MockRecord";
+    let mut constant_pool = ConstantPool::new();
+    let this_class_idx = constant_pool.add_class(class_name)?;
+    let super_class_idx = constant_pool.add_class("java/lang/Record")?;
+
+    let name_idx = constant_pool.add_utf8("id")?;
+    let descriptor_idx = constant_pool.add_utf8("I")?;
+    let name_second_idx = constant_pool.add_utf8("name")?;
+    let descriptor_second_idx = constant_pool.add_utf8("Ljava/lang/String;")?;
+
+    let record_attr = Attribute::Record {
+        name_index: constant_pool.add_utf8("Record")?,
+        records: vec![
+            ristretto_classfile::attributes::Record {
+                name_index: name_idx,
+                descriptor_index: descriptor_idx,
+                attributes: vec![],
+            },
+            ristretto_classfile::attributes::Record {
+                name_index: name_second_idx,
+                descriptor_index: descriptor_second_idx,
+                attributes: vec![],
+            },
+        ],
+    };
+
+    Ok(ClassFile {
+        version: JAVA_17,
+        constant_pool,
+        this_class: this_class_idx,
+        super_class: super_class_idx,
+        attributes: vec![record_attr],
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn test_get_record_components_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let vm = thread.vm()?;
+    let class_loader_lock = vm.class_loader();
+    let class_loader = class_loader_lock.read().await;
+
+    // 1. Define java.lang.reflect.RecordComponent class
+    let class_file = create_record_component_class_file()?;
+    let rc_class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
+    class_loader.register(rc_class.clone()).await?;
+
+    // 2. Construct MockRecord class
+    let class_file = create_mock_record_class_file()?;
+    let class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
+    class_loader.register(class.clone()).await?;
+
+    // Test getRecordComponents
+    let class_object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![class_object]);
+    let result = get_record_components_0(thread.clone(), parameters).await?;
+
+    let components = result.expect("components");
+    let (_class, values) = components.as_class_vec_ref()?;
+
+    assert_eq!(values.len(), 2);
+    let [first_component, second_component] = &*values else {
+        panic!("expected exactly two record components");
+    };
+
+    // Verify first component (id)
+    let comp1 = first_component.as_object_ref()?;
+    let name_val = comp1.value("name")?;
+    assert_eq!(name_val.as_string()?, "id");
+    let type_val = comp1.value("type")?;
+    let type_object = type_val.as_object_ref()?;
+    let type_name = type_object.value("name")?.as_string()?;
+    assert_eq!(type_name, "int");
+
+    // Verify second component (name)
+    let comp2 = second_component.as_object_ref()?;
+    assert_eq!(comp2.value("name")?.as_string()?, "name");
+    let type_val2 = comp2.value("type")?;
+    let type_obj2 = type_val2.as_object_ref()?;
+    let type_name2 = type_obj2.value("name")?.as_string()?;
+    assert_eq!(type_name2, "java.lang.String");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_signers() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let class_object = class.to_object(&thread).await?;
+    let result = get_signers(thread, Parameters::new(vec![class_object])).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_simple_binary_name_0() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object(
+            "java.util.HashMap$Node",
+            "ILjava/lang/Object;Ljava/lang/Object;Ljava/util/HashMap$Node;",
+            &[
+                Value::Int(0),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+            ],
+        )
+        .await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_simple_binary_name_0(thread, parameters).await?;
+    let result_object = result.expect("string").as_string()?;
+    assert_eq!(result_object.as_str(), "Node");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_simple_binary_name_0_non_inner_class_returns_none() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_simple_binary_name_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_superclass() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_superclass(thread, parameters).await?.expect("result");
+    let result_object = result.as_object_ref()?;
+    let class_name = result_object.value("name")?.as_string()?;
+    assert_eq!(class_name, "java.lang.Object");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_superclass_primitive() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("int").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_superclass(thread, parameters).await?;
+    assert_eq!(Some(Value::Object(None)), result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_superclass_void() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("void").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_superclass(thread, parameters).await?;
+    assert_eq!(Some(Value::Object(None)), result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_get_superclass_interface() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.io.Serializable").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = get_superclass(thread, parameters).await?;
+    assert_eq!(Some(Value::Object(None)), result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_init_class_name() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = init_class_name(thread, parameters).await?.expect("result");
+    let result_object = result.as_string()?;
+    assert_eq!(result_object, "java.lang.String");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_array() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("[I").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_array(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_array_false() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("int").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_array(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_assignable_from() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object("java.lang.Object", "", &[] as &[Value])
+        .await?;
+    let string_object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object, string_object]);
+    let result = is_assignable_from(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_assignable_from_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object("java.lang.Object", "", &[] as &[Value])
+        .await?;
+    let string_object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![string_object, object]);
+    let result = is_assignable_from(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_assignable_from_npe() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object("java.lang.Object", "", &[] as &[Value])
+        .await?;
+    let null_object = Value::Object(None);
+    let parameters = Parameters::new(vec![object, null_object]);
+    let result = is_assignable_from(thread, parameters).await;
+    assert!(matches!(
+        result,
+        Err(JavaError(NullPointerException(Some(_))))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_hidden() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Object").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_hidden(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_instance() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object("java.lang.Object", "", &[] as &[Value])
+        .await?;
+    let string_object = "foo".to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object, string_object]);
+    let result = is_instance(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_instance_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let object = thread
+        .object("java.lang.Object", "", &[] as &[Value])
+        .await?;
+    let null_object = Value::Object(None);
+    let parameters = Parameters::new(vec![object, null_object]);
+    let result = is_instance(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_interface() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("java.lang.Cloneable").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_interface(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_interface_false() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_interface(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_primitive() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("int").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_primitive(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_primitive_false() -> Result<()> {
+    let (_vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_primitive(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_record_0_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_record_0(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_hidden_false() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let class = thread.class("java.lang.String").await?;
+    let object = class.to_object(&thread).await?;
+    let parameters = Parameters::new(vec![object]);
+    let result = is_hidden(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_hidden_true() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+
+    // Load a class file and create a hidden class from it (ArrayList has no sealed supertypes)
+    let class = thread.class("java.util.ArrayList").await?;
+    let class_file = class.class_file().clone();
+
+    // Create a hidden class
+    let vm = thread.vm()?;
+    let suffix = vm.next_hidden_class_suffix()?;
+    let hidden_class = Class::from_hidden(None, class_file, suffix)?;
+
+    // Register the hidden class so it can be found
+    thread.register_class(hidden_class.clone()).await?;
+
+    // Get the class object for the hidden class
+    let object = hidden_class.to_object(&thread).await?;
+
+    let parameters = Parameters::new(vec![object]);
+    let result = is_hidden(thread, parameters).await?;
+    assert_eq!(result, Some(Value::from(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_register_natives() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let result = register_natives(thread, Parameters::default())?;
+    assert_eq!(result, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_set_signers() -> Result<()> {
+    let (vm, thread) = crate::test::java21_thread().await?;
+    let class = thread.class("java.lang.Integer").await?;
+    let class_object = class.to_object(&thread).await?;
+    let object_array_class = thread.class("[Ljava/lang/Object;").await?;
+    let signer = "test-signer".to_object(&thread).await?;
+    let signers = Value::new_object(
+        vm.garbage_collector(),
+        Reference::try_from((object_array_class, vec![signer]))?,
+    );
+    let result = set_signers(
+        thread.clone(),
+        Parameters::new(vec![class_object.clone(), signers.clone()]),
+    )
+    .await?;
+    assert_eq!(result, None);
+
+    let retrieved = get_signers(thread.clone(), Parameters::new(vec![class_object.clone()]))
+        .await?
+        .expect("signers");
+    assert_eq!(retrieved, signers);
+
+    // Clearing signers with null resets getSigners to null.
+    set_signers(
+        thread.clone(),
+        Parameters::new(vec![class_object.clone(), Value::Object(None)]),
+    )
+    .await?;
+    let cleared = get_signers(thread, Parameters::new(vec![class_object])).await?;
+    assert_eq!(cleared, Some(Value::Object(None)));
+    Ok(())
+}

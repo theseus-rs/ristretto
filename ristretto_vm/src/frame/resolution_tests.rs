@@ -14,7 +14,7 @@ use crate::JavaError::{
 use crate::instruction::resolve_method_ref;
 use crate::method_ref_cache::InvokeKind;
 use ristretto_classfile::{
-    ClassAccessFlags, ClassFile, ConstantPool, FieldAccessFlags, MethodAccessFlags,
+    BaseType, ClassAccessFlags, ClassFile, ConstantPool, FieldAccessFlags, MethodAccessFlags,
 };
 use ristretto_classloader::Object;
 
