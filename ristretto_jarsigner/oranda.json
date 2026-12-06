@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jarsigner"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jarsigner",
+          "binstall": "cargo binstall ristretto_jarsigner"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

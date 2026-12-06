@@ -11,6 +11,10 @@
         "path": "./ristretto_jar"
       },
       {
+        "slug": "ristretto_jarsigner",
+        "path": "./ristretto_jarsigner"
+      },
+      {
         "slug": "ristretto_java",
         "path": "./ristretto_java"
       },

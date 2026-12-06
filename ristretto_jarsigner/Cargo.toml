@@ -1,0 +1,61 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jarsigner JAR signing and verification library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jarsigner/"
+edition.workspace = true
+keywords = ["java", "jarsigner", "jar", "security", "cli"]
+license.workspace = true
+name = "ristretto_jarsigner"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "807B9250-2103-49CD-A7F2-80B197959344"
+path-guid = "C5AEE445-1C93-4BAA-9AD0-95E07BACABA8"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jarsigner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jarsigner"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_classloader = { path = "../ristretto_classloader", version = "0.36.0", default-features = false }
+ristretto_gc = { path = "../ristretto_gc", version = "0.36.0" }
+ristretto_vm = { path = "../ristretto_vm", version = "0.36.0", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+
+[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "big", target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+ristretto_jar = { path = "../ristretto_jar", default-features = false }
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli", "tls-rustls-ring"]
+cli = ["dep:tracing-subscriber"]
+tls-native-tls = ["ristretto_vm/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["ristretto_vm/tls-rustls-ring"]
+url = ["ristretto_vm/url"]
