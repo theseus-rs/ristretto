@@ -104,6 +104,7 @@ jiff = "1.1.0"
 libc = "0.2.191"
 libjpeg-turbo-rs = "0.10.1"
 libloading = "0.9.1"
+loom = "0.7.3"
 memchr = "2.8.4"
 memmap2 = "0.9.12"
 md-5 = "0.11.0"
@@ -166,7 +167,7 @@ rust_2018_idioms = { level = "deny", priority = -1 }
 unused = { level = "deny", priority = -1 }
 warnings = { level = "deny", priority = -1 }
 missing_debug_implementations = "deny"
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(coverage)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(coverage)", "cfg(loom)"] }
 unsafe_code = "deny"
 unused_qualifications = "deny"
 dead_code = "allow" # Platform- and feature-gated helpers and JVM constants may be unused in some builds

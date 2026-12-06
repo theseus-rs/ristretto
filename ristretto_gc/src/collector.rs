@@ -1077,9 +1077,14 @@ impl GarbageCollector {
         lock(&self.mark_queue).clear();
         self.allocation_debt.store(0, Ordering::Relaxed);
 
-        // Drain recyclable pool before snapshotting sweepable blocks so no TLAB can claim
-        // a recyclable block concurrently with this cycle's sweep!
-        self.arena.clear_recyclable_pool();
+        // Drain recyclable pools participating in this cycle before snapshotting sweepable
+        // blocks so no TLAB can claim a block concurrently with its sweep! Pure `GEN_OLD`
+        // recyclable blocks are untouched by Young GC and stay available across minor cycles.
+        if kind == CollectionKind::Full {
+            self.arena.clear_all_recyclable_pools();
+        } else {
+            self.arena.clear_recyclable_pool();
+        }
 
         // Prepare per-block mark bitmaps BEFORE activating SATB (`satb_active = 1`) so ZERO
         // mutator or marker can observe stale bits or race with `clear_mark_bitmap()`.
@@ -1090,17 +1095,25 @@ impl GarbageCollector {
         for blk in blocks {
             // SAFETY: `blk` is a live block in the arena.
             let hdr = unsafe { &*blk };
+            // Load `has_young_allocs` BEFORE `state`: `pop_recyclable_matching` writes
+            // `state = BLOCK_STATE_ALLOCATING` before `has_young_allocs = true`, so observing
+            // `has_young == true` guarantees observing `BLOCK_STATE_ALLOCATING` unless the
+            // mutator has already retired the block to `BLOCK_STATE_FULL`.
+            let has_young = hdr.has_young_allocs.load(Ordering::Acquire);
             if hdr.state.load(Ordering::Acquire) == BLOCK_STATE_ALLOCATING {
                 hdr.clear_mark_bitmap();
                 hdr.sweep_cycle_id.store(0, Ordering::Release);
                 allocating.push(blk);
                 continue;
             }
-            if kind == CollectionKind::Full || hdr.generation.load(Ordering::Acquire) == GEN_YOUNG {
+            if kind == CollectionKind::Full
+                || hdr.generation.load(Ordering::Acquire) == GEN_YOUNG
+                || has_young
+            {
                 hdr.prepare_for_cycle(cycle.cycle_id);
                 sweepable.push(blk);
             } else {
-                // GEN_OLD blocks are never marked during Young GC; skip 64-word bitmap clear!
+                // Pure GEN_OLD blocks are never marked during Young GC; skip 64-word bitmap clear!
                 hdr.sweep_cycle_id.store(0, Ordering::Release);
             }
         }

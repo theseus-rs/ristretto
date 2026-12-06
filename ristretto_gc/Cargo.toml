@@ -42,6 +42,9 @@ libc = { workspace = true }
 [dev-dependencies]
 test-log = { workspace = true, features = ["trace"] }
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
 [[example]]
 name = "wasm_smoke"
 crate-type = ["cdylib"]

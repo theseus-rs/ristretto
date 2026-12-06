@@ -114,6 +114,11 @@ impl GarbageCollector {
                     BlockHeader::visit_objects_in_card(blk, card_idx, |obj_hdr| {
                         // SAFETY: `obj_hdr` came from `obj_start_bitmap` inside live OLD `blk`.
                         let obj = &*obj_hdr;
+                        // Skip young objects allocated into recycled holes of a `GEN_OLD` block:
+                        // remembered-set scanning only traces old-to-young edges from old objects.
+                        if !obj.is_old() {
+                            return;
+                        }
                         if obj.is_rust_gc() {
                             if rust_type_descriptor(obj.type_id)
                                 .is_some_and(|desc| desc.may_contain_refs)

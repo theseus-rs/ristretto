@@ -472,7 +472,7 @@ impl GarbageCollector {
 
         // Prepare recyclable pool rebuild if Full sweep.
         if kind == CollectionKind::Full {
-            self.arena.clear_recyclable_pool();
+            self.arena.clear_all_recyclable_pools();
         }
 
         let mut cycle = lock(&self.cycle);
