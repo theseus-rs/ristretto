@@ -3966,6 +3966,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_keytool"
+version = "0.36.0"
+dependencies = [
+ "ristretto_classfile",
+ "ristretto_classloader",
+ "ristretto_gc",
+ "ristretto_test_util",
+ "ristretto_vm",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ristretto_macros"
 version = "0.36.0"
 dependencies = [

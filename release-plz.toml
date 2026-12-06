@@ -28,6 +28,7 @@ changelog_include = [
     "ristretto_jmod",
     "ristretto_jnativescan",
     "ristretto_jshell",
+    "ristretto_keytool",
     "ristretto_macros",
     "ristretto_pom",
     "ristretto_resolver",

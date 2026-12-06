@@ -74,6 +74,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for detecting `native` method declarations and restricted JDK method calls from the CLI or Rust.
 - **Ristretto `jshell` REPL:** See [ristretto_jshell](https://theseus-rs.github.io/ristretto/ristretto_jshell/)
   for CLI installation and Rust embedding instructions.
+- **Ristretto `keytool` utility:** See [ristretto_keytool](https://theseus-rs.github.io/ristretto/ristretto_keytool/)
+  for key and certificate management CLI installation and Rust library usage.
 - **Ristretto `serialver` tool:** See [ristretto_serialver](https://theseus-rs.github.io/ristretto/ristretto_serialver/)
   for `serialVersionUID` inspection CLI installation and Rust library usage.
 - **Source & Rust crates:** Browse the repository on

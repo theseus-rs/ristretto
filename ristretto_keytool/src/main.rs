@@ -1,0 +1,123 @@
+//! Ristretto `keytool` CLI entry point.
+
+#![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stderr,
+    reason = "CLI prints launcher and VM errors to stderr"
+)]
+
+mod logging;
+
+use ristretto_keytool::{
+    ConfigurationBuilder, KeyTool, KeyToolError, apply_vm_options, split_vm_options,
+};
+use ristretto_vm::ClassPath;
+use std::env;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[cfg(any(
+    target_family = "wasm",
+    target_endian = "big",
+    target_os = "dragonfly",
+    target_arch = "mips",
+    target_arch = "mips64"
+))]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    common_main().await
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    not(target_os = "dragonfly"),
+    not(any(target_arch = "mips", target_arch = "mips64"))
+))]
+#[tokio::main]
+async fn main() -> ExitCode {
+    common_main().await
+}
+
+async fn common_main() -> ExitCode {
+    if let Err(error) = logging::initialize() {
+        eprintln!("{error}");
+        return ExitCode::from(1);
+    }
+
+    let raw_arguments = env::args_os().skip(1).collect::<Vec<_>>();
+    let parsed = match split_vm_options(&raw_arguments) {
+        Ok(parsed) => parsed,
+        Err(error) => return keytool_error_exit_code(&error),
+    };
+
+    let mut configuration = ConfigurationBuilder::new();
+    // Complex JDK tool paths can expose JIT state issues on Windows; keep the CLI on the
+    // interpreter there until the Cranelift ABI boundary is reliable.
+    if cfg!(target_os = "windows") {
+        configuration = configuration.interpreted(true);
+    }
+    if let Ok(java_version) = env::var("JAVA_VERSION") {
+        configuration = configuration.java_version(java_version);
+    }
+    if let Some(class_path) = env::var_os("CLASSPATH") {
+        configuration = configuration
+            .class_path(launcher_class_path(&class_path))
+            .add_system_property("env.class.path", class_path.to_string_lossy());
+    }
+    configuration = match apply_vm_options(configuration, &parsed.vm_options) {
+        Ok(configuration) => configuration,
+        Err(error) => return keytool_error_exit_code(&error),
+    };
+
+    let configuration = match configuration.build() {
+        Ok(configuration) => configuration,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let keytool = match KeyTool::new(configuration).await {
+        Ok(keytool) => keytool,
+        Err(error) => return keytool_error_exit_code(&error),
+    };
+
+    let result = keytool.execute(&parsed.tool_arguments).await;
+    if let Err(shutdown_error) = keytool.shutdown().await
+        && result.is_ok()
+    {
+        return keytool_error_exit_code(&shutdown_error);
+    }
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => keytool_error_exit_code(&error),
+    }
+}
+
+fn launcher_class_path(value: &OsStr) -> ClassPath {
+    #[cfg(target_os = "wasi")]
+    let entries: Vec<PathBuf> = value
+        .to_string_lossy()
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    #[cfg(not(target_os = "wasi"))]
+    let entries: Vec<PathBuf> = env::split_paths(value)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    ClassPath::from(&entries)
+}
+
+fn keytool_error_exit_code(error: &KeyToolError) -> ExitCode {
+    if matches!(
+        error,
+        KeyToolError::InvalidVmOption(_) | KeyToolError::Vm(_) | KeyToolError::UnknownExitCode(_)
+    ) {
+        eprintln!("{error}");
+    }
+    u8::try_from(error.exit_code()).map_or_else(|_| ExitCode::from(1), ExitCode::from)
+}
