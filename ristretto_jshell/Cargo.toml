@@ -30,7 +30,7 @@ required-features = ["cli"]
 workspace = true
 
 [dependencies]
-ristretto_vm = { path = "../ristretto_vm", version = "0.35.0", default-features = false }
+ristretto_vm = { path = "../ristretto_vm", version = "0.36.0", default-features = false }
 thiserror = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
 
@@ -44,7 +44,7 @@ tokio = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-ristretto_javac = { path = "../ristretto_javac", version = "0.35.0", default-features = false }
+ristretto_javac = { path = "../ristretto_javac", version = "0.36.0", default-features = false }
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 

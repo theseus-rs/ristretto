@@ -7,6 +7,190 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `ristretto_java` - [0.36.0](https://github.com/theseus-rs/ristretto/compare/v0.35.0...v0.36.0) - 2026-12-06
+
+### Added
+- *(vm,jdb)* add JVMTI/JDWP agent support and ristretto_jdb library and CLI
+- *(intrinsics,vm,cli)* implement all Tier 1 intrinsics (Core java.base, Loom, Instrumentation, FFM)
+- *(conformance,vm)* add JLS 12.6 finalization suite, JEP 421 --finalization flag, and JPMS harness support
+- *(vm,classloader)* flat packed JVM object/array layout and zero-refcount interpreter (PR 2/4)
+- *(gc)* unified zero-STW Generational Immix GC core and workspace integration (PR 1/4)
+- *(wasm)* migrate project and playground from wasm32-wasip2 to wasm32-wasip3
+- *(intrinsics,vm,jit)* implement Java Flight Recorder, Attach API, JDI shared memory, and Vector API SIMD
+- *(jimage)* add jimage writer, library API, and CLI
+- *(examples,vm,intrinsics)* add Spring Boot + PostgreSQL 19.0.0 showcase and fix uncovered VM/NIO/GC gaps
+- *(jit,vm)* production flat-heap Cranelift fast-path JIT with inline TLAB, barriers, and bytecode inlining (PR 3/4)
+- *(intrinsics,vm)* implement JMX management, networking extensions, console/JLine, and Java 11 SunEC
+- suspend primitive array operations into host requests
+- register certified GC payloads behind typed canonical roots
+- *(intrinsics,vm,types)* implement jpackage, CDS/JVMCI, cooperative thread control, and legacy platform intrinsics
+- *(intrinsics)* implement headless Java2D rendering, font rasterization/shaping, and LCMS color management
+- *(intrinsics)* implement JAAS OS auth, Kerberos/GSS-API, OS keystores, PKCS#11, and SmartCardIO
+- *(javadoc)* add javadoc library and CLI
+- *(jshell,intrinsics)* add jshell library, CLI, and terminal intrinsics
+- *(conformance,vm,intrinsics)* add headless module & JPMS suites, fix JPMS/management/StackWalker bugs, scale CI shards
+- *(conformance,intrinsics,jimage)* add java.base core API suites and fix 7 VM/jimage bugs
+- *(conformance,intrinsics)* deepen JVMS Ch 4-6 tests and fix Class.getNestHost validation
+- *(conformance)* implement all 491 remaining JVMS Ch 1-7 cases (Phase 2)
+- add multi-JDK conformance harness, v2 catalogs, and migrate VarHandle and JVMS suites
+- *(jar,playground)* add jar library, CLI, and playground integration
+- *(javac,vm)* [**breaking**] move Compiler into ristretto_javac library
+- *(javap,playground)* add Java 25 compliant javap formatter library, CLI, and playground integration
+- *(jdeps,playground)* add jdeps library, CLI, and playground integration
+- *(jfr)* add ristretto_jfr library and jfr CLI
+- suspend static field access for native class initialization
+- suspend checked casts through the owning runtime
+- suspend reference array allocation and access requests
+- admit numeric ldc constants in request-only methods
+- suspend object allocation and instance field requests
+- suspend native callers for typed invocation requests
+- publish live roots for resumable reference frames
+- add opt-in resumable scalar activations
+- *(jlink)* add jlink library and CLI
+- *(jmod)* add jmod library and CLI
+- drive native class initialization on shared canonical heaps
+- execute native checked casts with owning reference results
+- execute native reference-array requests with owning handoff
+- execute native primitive-array requests with typed roots
+- run the graph oracle through the native compiled tier
+- execute canonical object and field requests in native frames
+- drive canonical native calls with bounded activation frames
+- publish managed roots when native activations suspend
+- retain independently owned roots in bounded frame tables
+- validate and execute checked casts on graph references
+- own reference array pages and checked element edges
+- calculate bounded reference-array page layouts
+- execute primitive arrays and conversions on the managed heap
+- implement bounded primitive array storage
+- initialize canonical classes with heap-scoped owner handoff
+- retain canonical static fields on their Java heap
+- reuse canonical heaps across independent Java entries
+- run the Java object-cycle oracle with bounded calls
+- retain independent roots for Java instance edges
+- construct and access Java instances on the incremental heap
+- admit bounded integer instance layouts
+- execute typed primitive conversions and wide locals
+- run bounded integer loops in restricted scalar entries
+- verify closed classes before restricted scalar execution
+
+### Fixed
+- restore cross-platform CI and conformance checks
+- *(cli,jpms)* fix java CLI parsing, ALL-UNNAMED module reads, and spring_boot --local-m2
+- *(cli,vm,intrinsics)* fix Java SE runtime, launcher, and conformance gaps
+- restore 32-bit and Solaris builds and stabilize JVM conformance
+- implement JVMS chapter 5 linking conformance tests and VM fixes
+- *(verifier,classloader)* fix classfile format/verify split, preview/version, sealed classes, and bytecode verifier (Fix PR 1)
+- require explicit member access verification
+- restrict type-checking fallback to class file version 50
+- preserve Java type identity during bytecode verification
+- correct VarHandle access and JVM linkage and add a JVMS conformance matrix
+- preserve live heap usage across garbage collections
+- *(vm,intrinsics)* fix MethodHandle exit propagation, VarHandle byte-array views, VM Arc lifetimes, and JIT EMCP inlining
+- *(intrinsics)* suppress clippy::unused_self on wasm32 in FontEngine::load_named_font
+- *(security)* remove redundant std::result::Result qualification in mscapi native modules
+- *(security)* fix Windows clippy warnings in krb5, mscapi, and smartcardio
+- *(security)* fix Windows builds and update macOS KeychainStore compatibility test
+- *(ci)* resolve Linux, wasm32, Windows, and macOS clippy and test issues in security providers
+- *(intrinsics)* fix Windows compile and clippy errors in JDI shared memory and Attach API
+- *(jfr)* use SystemTime::now() on WASI targets in epoch_nanos_now
+- *(ci)* resolve wasm32, Windows, macOS, and rustdoc lints in JFR/Attach/JDI/Vector
+- *(intrinsics)* fix Windows compile and clippy errors in management, socket options, proxy, and NTLM
+- *(intrinsics,types,vm)* fix Linux, Windows, and wasm32 compile and clippy errors
+- *(intrinsics)* support 32-bit wasm32 pointers in libfallback and TMPDIR fallback in vmsupport
+- *(intrinsics)* expect clippy::too_many_lines on marshal_downcall_win64
+- *(intrinsics)* fix wasm32/x86_64 clippy errors and broken intra-doc links
+- *(intrinsics,conformance)* clamp IOUtil.fdLimit to FIRST_NIO_FD and make asymmetric_signatures RNG deterministic
+- *(tests)* gate wasm32 finalization test and allowlist Java 11 cgroupv1 Metrics intrinsic
+- enforce VM runtime instruction, linking, monitor, and resource conformance
+- unwrap LazyInitializingVarHandle for static field access
+- provide GC collection counters for GarbageCollectorMXBean
+- provide conservative memory usage for MemoryMXBean
+- *(tooling)* align JFR print ordering and cross-platform OpenJDK 25 parity tests
+- *(javac,examples)* update WiX description and gate spring_boot ristretto_vm import for wasm
+- *(javap)* polish javap output formatting, CLI flags, and error handling
+- exercise JIT stack limits on Windows and under emulation
+- preserve Java reference categories through control flow
+- discover reachable blocks with a worklist
+- check backend frame size before native entry
+- keep distinct SSA locals for reused Java slots
+- validate arguments before entering generated code
+- *(jit)* narrow integer returns by method descriptor
+- *(jit)* saturate Java floating-point integer conversions
+- *(jmod)* avoid std::process::id() panic on wasm32 targets
+- *(jshell)* shut down Tokio runtime in background on CLI exit
+- *(vm)* normalize CRLF line endings in ffm_native_linker stdout assertions
+- *(vm)* respect Frame::class_mut in method_class_file and init MonitorStatus threadStatus to RUNNABLE
+- *(vm)* avoid assigning custom-loader dynamic modules to classpath classes
+- reject native initialization before its driver is connected
+- preserve Java initialization failures from array and cast faults
+- bound recursive Java calls without growing the executor stack
+- reject scalar-only instructions at owning call boundaries
+- use a supported Java 8 stack size on Apple Silicon
+
+### Other
+- update root, example, and crate READMEs for 0.36.0
+- *(release)* fix release blockers, packaging metadata, and CI workflow
+- Allow needless_pass_by_ref_mut on non-Unix ShutdownSignal::recv
+- Satisfy Rust 1.100.1 strict workspace clippy lints
+- Fix FileInputStream.available0 pipe FIONREAD and Windows test imports
+- update to Rust 1.100.1 and deny all lint categories by default
+- upgrade to Rust 1.100.0
+- split all Rust source files over 2,000 lines into functional submodules
+- *(version)* replace Java major version magic numbers with ristretto_classfile constants
+- *(gc)* remove dead pre-Immix APIs, expand type tables, and graduate features
+- Fix stdlib, MethodHandle, StackWalker, and Java 8 intrinsics
+- *(gc,jit)* parallel Immix mark/sweep, G1-TAMS, selective LOS re-zeroing & Fast JIT constant folding (PR 4/4)
+- expose the incremental canonical graph runtime and cycle reclamation
+- acquire independently rooted canonical children
+- replace canonical graph edges with coupled barriers
+- construct bounded canonical source-edge inventories incrementally
+- name JIT and GC constants and separate function definitions
+- incrementally reclaim unrooted canonical leaves
+- connect bounded edge requests and stable source reads
+- charge bounded edge creation ownership and inventory
+- traverse complete source ranges before ticket acknowledgement
+- preserve exact-generation strong edge transactions
+- couple paired target and edge effects before certification
+- add exact edge inventory backing and fixed source geometry
+- expose bounded root maintenance requests
+- dispatch guarded phase commands through bounded participants
+- preserve root barriers and bounded scan custody
+- couple guarded tracing work and phase transitions
+- retain the rooted allocation transaction in one participant
+- bound root token admission and participant custody
+- couple root visibility to object publication (C08 prerequisite)
+- reserve unique canonical root backing (C08 prerequisite)
+- keep object request custody through cancellation (C07b)
+- finish selected object publication through helpers (C07a)
+- retain immutable catalog publication proposals (C07 prerequisite)
+- retain resumable private record creation (C07 prerequisite)
+- bound canonical participants and reserve backing budgets (C06)
+- require an opt-in typed certificate for canonical payloads
+- reserve typed canonical catalog backing (C06 prerequisite)
+- add retained catalog links and expiring vacancy hints (C06 prerequisite)
+- own private payload storage through publication or cancellation
+- add checked catalog phase and trace values (C06 prerequisite)
+- conditionally replace retained pool links (C05)
+- reserve managed payload credit before allocation
+- add generation-checked canonical slot pool (C04)
+- Fix use-after-free of Win32 GetTokenInformation SID pointers in NTSystem
+- *(jit)* remove legacy cooperative JIT and harden FastCompiler
+- Keep ProcessImpl.forkAndExec child pipes blocking
+- resolve pedantic clippy lints in VM, intrinsics, and conformance harness
+- reduce MethodHandle and VarHandle dispatch overhead
+- match helper probe bytecode-offset arguments
+- Fix Windows packed-field borrow in mock_pkcs11, avoid macOS KeychainStore-ROOT coverage timeout, and log Java throwable details
+- *(tests)* remove 242 duplicate compatibility tests covered by conformance
+- reduce PR workflow wall time while preserving test and coverage parity
+- sample bounded native and WASI heaps alongside G1 and ZGC
+- replay typed initializer failures through native contexts
+- verify compiled scalar conversion and narrow return boundaries
+- retain array types through persistent static references
+- prelink immutable Java allocation, field and call targets
+- retain a Java reference returned after unlinking its edge
+- capture paired finite G1 and ZGC ring samples
+- add a reproducible Java object-cycle oracle
+
 ## `ristretto_javac` - [0.35.0](https://github.com/theseus-rs/ristretto/compare/ristretto_javac-v0.34.0...ristretto_javac-v0.35.0) - 2026-11-05
 
 ### Other
