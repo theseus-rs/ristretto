@@ -6,6 +6,7 @@ import { delimiter, join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import languages from '../languages.json' with { type: 'json' };
 
+const ARCHIVE_MTIME = new Date('2026-01-01T00:00:00Z');
 const RETRYABLE_STATUSES = new Set([408, 429]);
 
 function defaultSleep(ms) {
@@ -72,12 +73,36 @@ export async function fetchArtifactBytes(
   throw new Error(`Could not download ${entry.file}: exhausted retries`);
 }
 
+/** Build a regular JAR containing every class file from the linked JDK's modules. */
+export function buildJdkApiJar(jdkImage, jdkModules) {
+  const release = readFileSync(join(jdkImage, 'release'), 'utf8');
+  const modules = release
+    .match(/^MODULES="([^"]+)"/m)?.[1]
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!modules?.length) throw new Error('Linked JDK module list is missing');
+  const api = {};
+  for (const module of modules) {
+    const bytes = readFileSync(join(jdkModules, `${module}.jmod`));
+    for (const [name, data] of Object.entries(unzipSync(bytes.subarray(4)))) {
+      if (
+        name.startsWith('classes/') &&
+        name.endsWith('.class') &&
+        name !== 'classes/module-info.class'
+      )
+        api[name.slice('classes/'.length)] = [data, { mtime: ARCHIVE_MTIME }];
+    }
+  }
+  return zipSync(api);
+}
+
 /** Build from a fully resolved lock; browsers never resolve Maven dependencies. */
 export async function buildLanguages(root, javaHome, asset, jdkImage, jdkModules) {
   const cache = process.env.PLAYGROUND_LANGUAGE_CACHE ?? join(homedir(), '.ristretto', 'languages');
   mkdirSync(cache, { recursive: true });
   const manifest = {};
   const notices = [];
+  const jdkApiArchives = new Map();
   for (const [target, definition] of Object.entries(languages)) {
     const directory = join(root, 'target', `playground-language-${target}`);
     rmSync(directory, { recursive: true, force: true });
@@ -96,39 +121,32 @@ export async function buildLanguages(root, javaHome, asset, jdkImage, jdkModules
       const path = join(directory, entry.file);
       writeFileSync(path, bytes);
       jars.push(path);
-      files[entry.file] = [new Uint8Array(bytes), { mtime: new Date('2026-01-01T00:00:00Z') }];
+      files[entry.file] = [new Uint8Array(bytes), { mtime: ARCHIVE_MTIME }];
       notices.push(`\n=== ${entry.file} ===\nSource: ${entry.url}`);
       for (const [name, data] of Object.entries(unzipSync(bytes))) {
         if (/(^|\/)(license|notice|copying|epl)([._-]|$)/i.test(name) && data.length)
           notices.push(`--- ${name} ---\n${Buffer.from(data).toString('utf8')}`);
       }
     }
+    let jdkApiArchive;
     if (target === 'kotlin') {
       // Give the embedded compiler a regular classpath view of the exact linked JDK.
-      // The compiler can index ordinary JAR entries in the browser's virtual filesystem.
-      const release = readFileSync(join(jdkImage, 'release'), 'utf8');
-      const modules = release.match(/^MODULES="([^"]+)"/m)?.[1].split(' ');
-      if (!modules) throw new Error('Linked JDK module list is missing');
-      const api = {};
-      for (const module of modules) {
-        const bytes = readFileSync(join(jdkModules, `${module}.jmod`));
-        for (const [name, data] of Object.entries(unzipSync(bytes.subarray(4)))) {
-          if (
-            name.startsWith('classes/') &&
-            name.endsWith('.class') &&
-            name !== 'classes/module-info.class'
-          )
-            api[name.slice('classes/'.length)] = [
-              data,
-              { mtime: new Date('2026-01-01T00:00:00Z') },
-            ];
-        }
+      // Package jdk-api.jar separately so every archive stays well under GitHub Pages'
+      // 100 MiB file cap and caches independently across Kotlin upgrades.
+      let cachedApi = jdkApiArchives.get(definition.javaVersion);
+      if (!cachedApi) {
+        const jarBytes = buildJdkApiJar(jdkImage, jdkModules);
+        const archive = asset(
+          `jdk-${definition.javaVersion}-api.zip`,
+          zipSync({ 'jdk-api.jar': [jarBytes, { mtime: ARCHIVE_MTIME }] }, { level: 6 }),
+        );
+        cachedApi = { jarBytes, archive };
+        jdkApiArchives.set(definition.javaVersion, cachedApi);
       }
-      const bytes = zipSync(api);
       const path = join(directory, 'jdk-api.jar');
-      writeFileSync(path, bytes);
+      writeFileSync(path, cachedApi.jarBytes);
       jars.push(path);
-      files['jdk-api.jar'] = [bytes, { mtime: new Date('2026-01-01T00:00:00Z') }];
+      jdkApiArchive = cachedApi.archive;
     }
     const classes = join(directory, 'bridge');
     mkdirSync(classes);
@@ -175,20 +193,19 @@ export async function buildLanguages(root, javaHome, asset, jdkImage, jdkModules
         else
           bridgeFiles[name] = [
             new Uint8Array(readFileSync(join(path, entry.name))),
-            { mtime: new Date('2026-01-01T00:00:00Z') },
+            { mtime: ARCHIVE_MTIME },
           ];
       }
     }
     collect(classes);
-    files['browser-script.jar'] = [
-      zipSync(bridgeFiles),
-      { mtime: new Date('2026-01-01T00:00:00Z') },
-    ];
+    files['browser-script.jar'] = [zipSync(bridgeFiles), { mtime: ARCHIVE_MTIME }];
     writeFileSync(join(directory, 'browser-script.jar'), files['browser-script.jar'][0]);
+    const archives = [asset(`${target}.zip`, zipSync(files, { level: 6 }))];
+    if (jdkApiArchive) archives.push(jdkApiArchive);
     manifest[target] = {
       version: definition.version,
       javaVersion: definition.javaVersion,
-      ...asset(`${target}.zip`, zipSync(files, { level: 6 })),
+      archives,
     };
   }
   return { manifest, notices };

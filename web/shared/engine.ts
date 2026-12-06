@@ -6,8 +6,8 @@ import {
   filesystem as preview3Filesystem,
   random as preview3Random,
 } from '@bytecodealliance/preview3-shim';
-import { unzipSync } from 'fflate';
 import { instantiate, type ImportObject } from '../generated/runner.js';
+import { extractLanguageTree, mergeArchives, type Tree } from './archive';
 import { EventDecoder, OUTPUT_LIMIT, type Event, type Request } from './protocol';
 
 const encoder = new TextEncoder();
@@ -165,24 +165,12 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   };
   const decoder = new EventDecoder(send);
   const files = new Map(assets);
-  type Tree = { dir?: Record<string, Tree>; source?: Uint8Array };
-  function archive(bytes: Uint8Array): Tree {
-    const tree: Tree = { dir: Object.create(null) };
-    for (const [path, source] of Object.entries(unzipSync(bytes))) {
-      const names = path.split('/').filter(Boolean);
-      if (names.some((name) => name === '..' || name === '__proto__'))
-        throw new Error('Invalid runtime archive path');
-      let directory = tree;
-      for (const name of names.slice(0, -1))
-        directory = directory.dir![name] ??= { dir: Object.create(null) };
-      if (!path.endsWith('/')) directory.dir![names.at(-1)!] = { source };
-    }
-    return tree;
-  }
+  const jdk = files.get('jdk.zip');
+  if (!jdk) throw new Error('Missing runtime archive: jdk.zip');
   const root: Tree = {
     dir: {
-      jdk: archive(files.get('jdk.zip')!),
-      languages: files.has('language.zip') ? archive(files.get('language.zip')!) : { dir: {} },
+      jdk: mergeArchives([jdk]),
+      languages: extractLanguageTree(assets),
       workspace: { dir: {} },
       tmp: { dir: {} },
     },
