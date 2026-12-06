@@ -8,6 +8,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published stable release to archive and deploy (optional)
+        required: false
+        default: ''
+        type: string
+      release_sha:
+        description: Exact source commit used by the release (optional; defaults to tag commit)
+        required: false
+        default: ''
+        type: string
   workflow_call:
     inputs:
       release_tag:
@@ -20,7 +31,7 @@ on:
         type: string
 
 concurrency:
-  group: web-${{ github.ref }}
+  group: web-${{ inputs.release_tag || github.ref }}
   cancel-in-progress: ${{ inputs.release_tag == '' }}
 
 jobs:
@@ -33,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha || github.sha }}
+          ref: ${{ inputs.release_sha || inputs.release_tag || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -87,7 +98,12 @@ jobs:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
           git check-ref-format "refs/tags/${RELEASE_TAG}"
-          test "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" = "$RELEASE_SHA"
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ -n "$RELEASE_SHA" ]]; then
+            test "$tag_commit" = "$RELEASE_SHA"
+          else
+            RELEASE_SHA="$tag_commit"
+          fi
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           gh release view --repo "$GITHUB_REPOSITORY" \
             --json isDraft,isPrerelease -- "$RELEASE_TAG" \
@@ -130,6 +146,8 @@ jobs:
           npm run build
 
       - name: Build documentation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/download/v0.6.1/oranda-installer.sh | sh
           oranda build
@@ -174,7 +192,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha || github.sha }}
+          ref: ${{ inputs.release_sha || inputs.release_tag || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v6
@@ -214,7 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha || github.sha }}
+          ref: ${{ inputs.release_sha || inputs.release_tag || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v6
