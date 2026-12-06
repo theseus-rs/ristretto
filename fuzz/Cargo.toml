@@ -13,6 +13,28 @@ libfuzzer-sys = "0.4"
 [dependencies.ristretto_classfile]
 path = "../ristretto_classfile"
 
+[dependencies.ristretto_jar]
+default-features = false
+path = "../ristretto_jar"
+
+[dependencies.ristretto_jdb]
+default-features = false
+path = "../ristretto_jdb"
+
+[dependencies.ristretto_jfr]
+default-features = false
+path = "../ristretto_jfr"
+
+[dependencies.ristretto_jimage]
+path = "../ristretto_jimage"
+
+[dependencies.ristretto_jmod]
+default-features = false
+path = "../ristretto_jmod"
+
+[dependencies.ristretto_pom]
+path = "../ristretto_pom"
+
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
@@ -29,6 +51,10 @@ path = "fuzz_targets/classfile/class_access_flags_from_bytes.rs"
 [[bin]]
 name = "class_file_from_bytes"
 path = "fuzz_targets/classfile/class_file_from_bytes.rs"
+
+[[bin]]
+name = "class_file_verify"
+path = "fuzz_targets/classfile/class_file_verify.rs"
 
 [[bin]]
 name = "constant_from_bytes"
@@ -190,3 +216,57 @@ path = "fuzz_targets/classfile/attributes/type_annotation_from_bytes.rs"
 [[bin]]
 name = "verification_type_from_bytes"
 path = "fuzz_targets/classfile/attributes/verification_type_from_bytes.rs"
+
+# jar fuzz targets
+[[bin]]
+name = "jar_archive_from_bytes"
+path = "fuzz_targets/jar/jar_archive_from_bytes.rs"
+
+[[bin]]
+name = "jar_manifest_from_bytes"
+path = "fuzz_targets/jar/jar_manifest_from_bytes.rs"
+
+[[bin]]
+name = "jar_module_info_from_bytes"
+path = "fuzz_targets/jar/jar_module_info_from_bytes.rs"
+
+# jdb fuzz targets
+[[bin]]
+name = "jdb_expr_parse"
+path = "fuzz_targets/jdb/jdb_expr_parse.rs"
+
+[[bin]]
+name = "jdb_jdwp_packet_from_bytes"
+path = "fuzz_targets/jdb/jdb_jdwp_packet_from_bytes.rs"
+
+# jfr fuzz targets
+[[bin]]
+name = "jfr_jfc_from_str"
+path = "fuzz_targets/jfr/jfr_jfc_from_str.rs"
+
+[[bin]]
+name = "jfr_recording_from_bytes"
+path = "fuzz_targets/jfr/jfr_recording_from_bytes.rs"
+
+# jimage fuzz targets
+[[bin]]
+name = "jimage_from_bytes"
+path = "fuzz_targets/jimage/jimage_from_bytes.rs"
+
+[[bin]]
+name = "jimage_writer_round_trip"
+path = "fuzz_targets/jimage/jimage_writer_round_trip.rs"
+
+# jmod fuzz targets
+[[bin]]
+name = "jmod_from_bytes"
+path = "fuzz_targets/jmod/jmod_from_bytes.rs"
+
+[[bin]]
+name = "jmod_module_info_from_bytes"
+path = "fuzz_targets/jmod/jmod_module_info_from_bytes.rs"
+
+# pom fuzz targets
+[[bin]]
+name = "pom_from_str"
+path = "fuzz_targets/pom/pom_from_str.rs"

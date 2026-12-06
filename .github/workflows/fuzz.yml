@@ -25,6 +25,7 @@ jobs:
           - base_type_parse
           - class_access_flags_from_bytes
           - class_file_from_bytes
+          - class_file_verify
           - constant_from_bytes
           - constant_pool_from_bytes
           - field_access_flags_from_bytes
@@ -66,6 +67,24 @@ jobs:
           - target_type_from_bytes
           - type_annotation_from_bytes
           - verification_type_from_bytes
+          # jar fuzzing
+          - jar_archive_from_bytes
+          - jar_manifest_from_bytes
+          - jar_module_info_from_bytes
+          # jdb fuzzing
+          - jdb_expr_parse
+          - jdb_jdwp_packet_from_bytes
+          # jfr fuzzing
+          - jfr_jfc_from_str
+          - jfr_recording_from_bytes
+          # jimage fuzzing
+          - jimage_from_bytes
+          - jimage_writer_round_trip
+          # jmod fuzzing
+          - jmod_from_bytes
+          - jmod_module_info_from_bytes
+          # pom fuzzing
+          - pom_from_str
         include:
           - target: base_type_parse
             option: -max_len=1

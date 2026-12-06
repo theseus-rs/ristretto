@@ -10,6 +10,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+/// Maximum nesting depth allowed for `<condition>` boolean expressions (`<and>`, `<or>`, `<not>`).
+const MAX_CONDITION_DEPTH: usize = 64;
+
 /// A single `<setting name="..." control="...">value</setting>` entry inside an `<event>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingValue {
@@ -875,7 +878,7 @@ fn parse_condition_block(
         .ok_or_else(|| Error::InvalidJfc("<condition> missing name".to_string()))?;
     let true_value = get_attr(start, "true");
     let false_value = get_attr(start, "false");
-    let children = parse_expr_children(reader, "condition")?;
+    let children = parse_expr_children(reader, "condition", 0)?;
     let expr = match children.len() {
         0 => None,
         1 => children.into_iter().next(),
@@ -889,7 +892,16 @@ fn parse_condition_block(
     })
 }
 
-fn parse_expr_children(reader: &mut Reader<&[u8]>, end_tag: &str) -> Result<Vec<ConditionExpr>> {
+fn parse_expr_children(
+    reader: &mut Reader<&[u8]>,
+    end_tag: &str,
+    depth: usize,
+) -> Result<Vec<ConditionExpr>> {
+    if depth >= MAX_CONDITION_DEPTH {
+        return Err(Error::InvalidJfc(
+            "condition expression nesting exceeds limit".to_string(),
+        ));
+    }
     let mut items = Vec::new();
     let mut buf = Vec::new();
     loop {
@@ -911,10 +923,18 @@ fn parse_expr_children(reader: &mut Reader<&[u8]>, end_tag: &str) -> Result<Vec<
                     let _ = read_simple_text(reader, "test")?;
                     items.push(expr);
                 }
-                "and" => items.push(ConditionExpr::And(parse_expr_children(reader, "and")?)),
-                "or" => items.push(ConditionExpr::Or(parse_expr_children(reader, "or")?)),
+                "and" => items.push(ConditionExpr::And(parse_expr_children(
+                    reader,
+                    "and",
+                    depth + 1,
+                )?)),
+                "or" => items.push(ConditionExpr::Or(parse_expr_children(
+                    reader,
+                    "or",
+                    depth + 1,
+                )?)),
                 "not" => {
-                    let sub = parse_expr_children(reader, "not")?;
+                    let sub = parse_expr_children(reader, "not", depth + 1)?;
                     if let Some(first) = sub.into_iter().next() {
                         items.push(ConditionExpr::Not(Box::new(first)));
                     }
@@ -1508,5 +1528,24 @@ mod tests {
                 .map(|s| s.value.as_str()),
             Some("5 ms")
         );
+    }
+
+    #[test]
+    fn test_deeply_nested_condition_is_rejected() {
+        let mut xml = String::from(
+            "<configuration version=\"2.0\" label=\"Deep\"><control><condition name=\"c\" true=\"1\">",
+        );
+        for _ in 0..128 {
+            xml.push_str("<not>");
+        }
+        xml.push_str("<test name=\"x\" operator=\"equal\" value=\"y\"/>");
+        for _ in 0..128 {
+            xml.push_str("</not>");
+        }
+        xml.push_str("</condition></control></configuration>");
+        assert!(matches!(
+            Configuration::parse_xml(&xml),
+            Err(Error::InvalidJfc(_))
+        ));
     }
 }

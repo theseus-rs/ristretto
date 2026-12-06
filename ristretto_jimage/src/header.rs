@@ -116,7 +116,21 @@ impl Header {
             locations_size,
             strings_size,
         };
+        if header.checked_data_offset().is_none() {
+            return Err(Error::InvalidIndex(0));
+        }
         Ok(header)
+    }
+
+    /// Computes the total index byte length (`data_offset`) using checked arithmetic, returning
+    /// `None` if any section size or offset overflows `usize`.
+    pub(crate) fn checked_data_offset(&self) -> Option<usize> {
+        let redirect_size = self.table_length.checked_mul(KEY_SIZE)?;
+        let attribute_offsets = HEADER_SIZE.checked_add(redirect_size)?;
+        let attribute_offsets_size = self.table_length.checked_mul(KEY_SIZE)?;
+        let attribute_data_offset = attribute_offsets.checked_add(attribute_offsets_size)?;
+        let strings_offset = attribute_data_offset.checked_add(self.locations_size)?;
+        strings_offset.checked_add(self.strings_size)
     }
 
     /// Returns the major version of the Image file.

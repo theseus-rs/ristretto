@@ -710,4 +710,24 @@ mod tests {
         bad_len[3] = 20; // mismatch
         assert!(Packet::decode(&bad_len).is_err());
     }
+
+    #[test]
+    fn test_packet_reader_rejects_oversized_counts_and_void_arrays() {
+        let sizes = IdSizes::default();
+
+        // Array region with Void element tag and huge count must fail cleanly (no infinite loop/OOM).
+        let void_arr = [Tag::Void.as_u8(), 0x7F, 0xFF, 0xFF, 0xFF];
+        let mut r = PacketReader::new(&void_arr, sizes);
+        assert!(r.read_array_region().is_err());
+
+        // Array region with huge count in truncated payload must return EOF without OOM.
+        let huge_arr = [Tag::Byte.as_u8(), 0x7F, 0xFF, 0xFF, 0xFF];
+        let mut r = PacketReader::new(&huge_arr, sizes);
+        assert!(r.read_array_region().is_err());
+
+        // Composite event with huge count in truncated payload must return EOF without OOM.
+        let huge_ev = [SuspendPolicy::All.as_u8(), 0x7F, 0xFF, 0xFF, 0xFF];
+        let mut r = PacketReader::new(&huge_ev, sizes);
+        assert!(r.read_composite_event().is_err());
+    }
 }

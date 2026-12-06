@@ -10,6 +10,9 @@ use std::collections::HashMap;
 /// Maximum constant-pool indirection depth when resolving nested struct references.
 const MAX_RESOLVE_DEPTH: usize = 16;
 
+/// Maximum nesting depth when decoding recursive struct fields or multi-dimensional arrays.
+const MAX_DECODE_DEPTH: usize = 64;
+
 /// Composite key identifying a constant-pool entry by `(type_id, entry_id)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PoolKey {
@@ -86,7 +89,7 @@ impl ConstantPools {
             for _ in 0..entry_count {
                 let key_id = reader.read_u64(compressed)?;
                 let raw_val =
-                    read_raw_type_value(reader, type_desc, metadata, compressed, false, 0)?;
+                    read_raw_type_value(reader, type_desc, metadata, compressed, false, 0, 0)?;
                 self.entries.insert(
                     PoolKey {
                         type_id: pool_type_id,
@@ -158,6 +161,7 @@ impl ConstantPools {
             compressed,
             field.is_constant_pool,
             field.dimension,
+            0,
         )?;
         Ok(self.materialize(&raw, metadata, 0))
     }
@@ -242,7 +246,13 @@ fn read_raw_type_value(
     compressed: bool,
     is_constant_pool: bool,
     dimension: u32,
+    depth: usize,
 ) -> Result<RawPoolValue> {
+    if depth >= MAX_DECODE_DEPTH {
+        return Err(Error::InvalidFormat(
+            "JFR value nesting exceeds maximum depth".to_string(),
+        ));
+    }
     if dimension > 0 {
         let len = usize::try_from(reader.read_u32(compressed)?)
             .map_err(|_| Error::InvalidFormat("JFR array length exceeds usize".to_string()))?;
@@ -261,6 +271,7 @@ fn read_raw_type_value(
                 compressed,
                 is_constant_pool,
                 dimension - 1,
+                depth + 1,
             )?);
         }
         return Ok(RawPoolValue::Array(items));
@@ -303,6 +314,7 @@ fn read_raw_type_value(
                     compressed,
                     field.is_constant_pool,
                     field.dimension,
+                    depth + 1,
                 )?;
                 fields.push((field.name.clone(), val));
             }
@@ -311,5 +323,44 @@ fn read_raw_type_value(
                 fields,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_struct_type_returns_error_instead_of_stack_overflow() {
+        let mut metadata = Metadata::default();
+        metadata.insert_type(TypeDescriptor {
+            id: 100,
+            name: "example.Cycle".to_string(),
+            super_type: None,
+            simple_type: false,
+            fields: vec![FieldDescriptor {
+                name: "self_ref".to_string(),
+                type_id: 100,
+                is_constant_pool: false,
+                dimension: 0,
+                annotations: Vec::new(),
+            }],
+            settings: Vec::new(),
+            annotations: Vec::new(),
+        });
+
+        let pools = ConstantPools::default();
+        let field = FieldDescriptor {
+            name: "cycle".to_string(),
+            type_id: 100,
+            is_constant_pool: false,
+            dimension: 0,
+            annotations: Vec::new(),
+        };
+        let mut reader = BinaryReader::new(&[]);
+        assert!(matches!(
+            pools.decode_field(&mut reader, &field, &metadata, true),
+            Err(Error::InvalidFormat(_))
+        ));
     }
 }

@@ -113,10 +113,19 @@ impl Index {
     /// Returns an error if the index is out of bounds.
     fn get_redirect_offset<T: ByteOrder>(image: &Image, index: usize) -> Result<i32> {
         let header = image.header();
+        if index >= header.table_length() {
+            return Err(InvalidIndex(index));
+        }
         let redirect_offset = header.redirect_offset();
-        let offset_index = redirect_offset + (index * KEY_SIZE);
+        let byte_offset = index.checked_mul(KEY_SIZE).ok_or(InvalidIndex(index))?;
+        let offset_index = redirect_offset
+            .checked_add(byte_offset)
+            .ok_or(InvalidIndex(index))?;
+        let end = offset_index
+            .checked_add(KEY_SIZE)
+            .ok_or(InvalidIndex(offset_index))?;
         let byte_source = image.byte_source();
-        let offset_bytes = byte_source.get_bytes(offset_index..(offset_index + KEY_SIZE))?;
+        let offset_bytes = byte_source.get_bytes(offset_index..end)?;
         Ok(T::read_i32(&offset_bytes))
     }
 
@@ -174,11 +183,19 @@ impl Index {
     /// Returns an error if the redirect index is out of bounds.
     pub(crate) fn get_attribute_offset<T: ByteOrder>(image: &Image, index: usize) -> Result<usize> {
         let header = image.header();
+        if index >= header.table_length() {
+            return Err(InvalidIndex(index));
+        }
         let attribute_offset = header.attribute_offsets();
-        let attribute_offset_index = attribute_offset + (index * KEY_SIZE);
+        let byte_offset = index.checked_mul(KEY_SIZE).ok_or(InvalidIndex(index))?;
+        let attribute_offset_index = attribute_offset
+            .checked_add(byte_offset)
+            .ok_or(InvalidIndex(index))?;
+        let end = attribute_offset_index
+            .checked_add(KEY_SIZE)
+            .ok_or(InvalidIndex(attribute_offset_index))?;
         let byte_source = image.byte_source();
-        let attribute_offset_bytes =
-            byte_source.get_bytes(attribute_offset_index..(attribute_offset_index + KEY_SIZE))?;
+        let attribute_offset_bytes = byte_source.get_bytes(attribute_offset_index..end)?;
         let attribute_index = usize::try_from(T::read_u32(&attribute_offset_bytes))?;
         Ok(attribute_index)
     }

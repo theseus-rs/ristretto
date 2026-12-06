@@ -13,6 +13,9 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
+/// Upper bound on upfront buffer pre-allocation when reading ZIP entries from a `JMOD` archive.
+const MAX_INITIAL_ENTRY_CAPACITY: usize = 64 * 1024;
+
 /// Reader wrapper that shifts seek offsets by a fixed prefix (`JMOD_HEADER_LEN = 4`) so that
 /// [`ZipArchive`] reads the embedded 0-based `ZIP` stream directly without copying the file.
 pub(crate) struct OffsetReader<R> {
@@ -276,7 +279,9 @@ impl<R: Read + Seek> JmodArchive<R> {
     /// [`Error::Io`] on read failure.
     pub fn read_entry(&mut self, full_name: &str) -> Result<Vec<u8>> {
         let mut file = self.zip.by_name(full_name)?;
-        let cap = usize::try_from(file.size()).unwrap_or(0);
+        let cap = usize::try_from(file.size())
+            .unwrap_or(0)
+            .min(MAX_INITIAL_ENTRY_CAPACITY);
         let mut bytes = Vec::with_capacity(cap);
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -303,7 +308,9 @@ impl<R: Read + Seek> JmodArchive<R> {
     pub fn module_info_bytes(&mut self) -> Result<Vec<u8>> {
         match self.zip.by_name("classes/module-info.class") {
             Ok(mut file) => {
-                let cap = usize::try_from(file.size()).unwrap_or(0);
+                let cap = usize::try_from(file.size())
+                    .unwrap_or(0)
+                    .min(MAX_INITIAL_ENTRY_CAPACITY);
                 let mut bytes = Vec::with_capacity(cap);
                 file.read_to_end(&mut bytes)?;
                 Ok(bytes)

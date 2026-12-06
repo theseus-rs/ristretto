@@ -982,3 +982,39 @@ fn hash_modules_diamond_graph_with_jmods_and_modular_jar() {
         .unwrap();
     assert_eq!(desc_created.hashes.as_ref(), Some(dry_a));
 }
+
+#[test]
+fn forged_uncompressed_size_in_jmod_does_not_oom() {
+    let module_info = build_module_info(&ModuleSpec {
+        name: "test.forged",
+        requires: vec![("java.base", RequiresFlags::MANDATED)],
+        ..ModuleSpec::default()
+    })
+    .unwrap();
+    let mut builder = JmodBuilder::new();
+    builder.set_module_info(module_info);
+    let mut bytes = builder.build_bytes().unwrap();
+
+    // Locate the Local File Header (PK\x03\x04) and Central Directory Header (PK\x01\x02)
+    // and overwrite their 32-bit uncompressed size fields with u32::MAX.
+    for pos in 4..bytes.len().saturating_sub(30) {
+        if bytes.get(pos..pos + 4) == Some(b"PK\x03\x04") {
+            if let Some(slot) = bytes.get_mut(pos + 22..pos + 26) {
+                slot.copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+        } else if bytes.get(pos..pos + 4) == Some(b"PK\x01\x02")
+            && let Some(slot) = bytes.get_mut(pos + 24..pos + 28)
+        {
+            slot.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+    }
+
+    let mut archive = JmodArchive::from_bytes(bytes).unwrap();
+    let entries = archive.entries().unwrap();
+    assert_eq!(
+        entries.first().map(ristretto_jmod::JmodEntry::size),
+        Some(u64::from(u32::MAX))
+    );
+    let _ = archive.read_entry("classes/module-info.class");
+    let _ = archive.module_info_bytes();
+}

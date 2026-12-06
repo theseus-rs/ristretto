@@ -454,8 +454,10 @@ fn count_central_directory_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
     let cd_end = cd_offset.saturating_add(cd_size).min(bytes.len());
 
     let mut offset = cd_offset;
-    while offset + 46 <= cd_end {
-        let Some(hdr) = bytes.get(offset..offset + 46) else {
+    while let Some(header_end) = offset.checked_add(46)
+        && header_end <= cd_end
+    {
+        let Some(hdr) = bytes.get(offset..header_end) else {
             break;
         };
         if hdr.get(0..4) != Some(CD_SIG.as_slice()) {
@@ -473,14 +475,23 @@ fn count_central_directory_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
             hdr.get(32).copied().unwrap_or(0),
             hdr.get(33).copied().unwrap_or(0),
         ]));
-        let name_start = offset + 46;
-        let Some(name_bytes) = bytes.get(name_start..name_start + name_len) else {
+        let name_start = header_end;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        let Some(name_bytes) = bytes.get(name_start..name_end) else {
             break;
         };
         if let Ok(name) = std::str::from_utf8(name_bytes) {
             *counts.entry(name.to_string()).or_insert(0) += 1;
         }
-        offset = name_start + name_len + extra_len + comment_len;
+        let Some(next_offset) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        offset = next_offset;
     }
 
     counts
@@ -493,7 +504,9 @@ fn count_local_file_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     let mut offset = 0usize;
 
-    while let Some(header) = bytes.get(offset..offset + 30) {
+    while let Some(header_end) = offset.checked_add(30)
+        && let Some(header) = bytes.get(offset..header_end)
+    {
         if header.get(0..4) != Some(LFH_SIG.as_slice()) {
             break;
         }
@@ -516,15 +529,20 @@ fn count_local_file_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
             header.get(29).copied().unwrap_or(0),
         ]));
 
-        let name_start = offset + 30;
-        let Some(name_bytes) = bytes.get(name_start..name_start + name_len) else {
+        let name_start = header_end;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        let Some(name_bytes) = bytes.get(name_start..name_end) else {
             break;
         };
         if let Ok(name) = std::str::from_utf8(name_bytes) {
             *counts.entry(name.to_string()).or_insert(0) += 1;
         }
 
-        let data_start = name_start + name_len + extra_len;
+        let Some(data_start) = name_end.checked_add(extra_len) else {
+            break;
+        };
         if (flags & 0x0008) != 0 {
             // Data descriptor present: scan forward for next ZIP header signature.
             let Some(next) = find_next_zip_signature(bytes, data_start) else {
@@ -532,7 +550,10 @@ fn count_local_file_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
             };
             offset = next;
         } else {
-            offset = data_start.saturating_add(compressed_size);
+            let Some(next) = data_start.checked_add(compressed_size) else {
+                break;
+            };
+            offset = next;
         }
     }
 
@@ -541,7 +562,9 @@ fn count_local_file_headers(bytes: &[u8]) -> BTreeMap<String, usize> {
 
 fn find_next_zip_signature(bytes: &[u8], start: usize) -> Option<usize> {
     let mut pos = start;
-    while let Some(window) = bytes.get(pos..pos + 4) {
+    while let Some(end) = pos.checked_add(4)
+        && let Some(window) = bytes.get(pos..end)
+    {
         if window == [0x50, 0x4B, 0x03, 0x04] || window == [0x50, 0x4B, 0x01, 0x02] {
             return Some(pos);
         }
@@ -1008,5 +1031,28 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn zip_header_scanners_handle_max_offsets_without_overflow() {
+        // Local file header claiming compressed_size = u32::MAX must not overflow on 32-bit targets.
+        let mut lfh = Vec::with_capacity(32);
+        lfh.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        lfh.extend_from_slice(&[0u8; 14]);
+        lfh.extend_from_slice(&u32::MAX.to_le_bytes()); // compressed_size
+        lfh.extend_from_slice(&[0u8; 4]);
+        lfh.extend_from_slice(&1u16.to_le_bytes()); // name_len
+        lfh.extend_from_slice(&[0u8; 2]); // extra_len
+        lfh.push(b'a');
+        assert_eq!(count_local_file_headers(&lfh).get("a"), Some(&1));
+
+        // EOCD claiming cd_offset = u32::MAX and cd_size = u32::MAX must not overflow.
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        eocd.extend_from_slice(&[0u8; 8]);
+        eocd.extend_from_slice(&u32::MAX.to_le_bytes()); // cd_size
+        eocd.extend_from_slice(&u32::MAX.to_le_bytes()); // cd_offset
+        eocd.extend_from_slice(&[0u8; 2]);
+        assert_eq!(count_central_directory_headers(&eocd), BTreeMap::new());
     }
 }
