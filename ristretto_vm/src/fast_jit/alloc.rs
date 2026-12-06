@@ -8,6 +8,7 @@ use ristretto_classloader::Value;
 use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
 use ristretto_gc::{HeapRef, IS_REFERENCE_BIT};
 use ristretto_jit::fast::{AllocIc, FastIcTable, FastJitContext};
+use ristretto_types::array::validate_multianewarray_dimensions;
 use std::sync::atomic::Ordering;
 
 #[expect(
@@ -372,13 +373,7 @@ pub(super) extern "C" fn jit_fast_multianewarray_slow(
                 let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
                 let array_class =
                     resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                let mut sizes = Vec::with_capacity(dims.len());
-                for d in dims {
-                    if d < 0 {
-                        return Err(NegativeArraySizeException(d.to_string()).into());
-                    }
-                    sizes.push(d as usize);
-                }
+                let sizes = validate_multianewarray_dimensions(&dims)?;
                 create_multidimensional_array(&thread, array_class, &sizes, 0).await
             });
             match res {

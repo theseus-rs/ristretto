@@ -22,12 +22,13 @@ mod wrappers;
 pub use object_view::FlatObjectView;
 pub(crate) use object_view::resolve_instance_field_slot;
 pub use raw_ops::{
-    FastArrayAccess, FastRefStore, RawFieldValue, flat_array_alloc_size, flat_array_length_raw,
-    flat_header_class, flat_header_class_ref, flat_heap_ref_class_name, flat_read_byte_elem_raw,
-    flat_read_field_ordered, flat_read_field_raw, flat_read_prim_elem_raw, flat_read_ref_elem,
-    flat_read_ref_elem_checked, flat_try_write_ref_elem_fast, flat_write_byte_elem_raw,
-    flat_write_field_ordered, flat_write_field_raw, flat_write_prim_elem_raw, flat_write_ref_elem,
-    primitive_array_class_name, primitive_array_element_size, primitive_array_type_info,
+    FastArrayAccess, FastRefStore, MAX_ARRAY_LENGTH, RawFieldValue, flat_array_alloc_size,
+    flat_array_length_raw, flat_header_class, flat_header_class_ref, flat_heap_ref_class_name,
+    flat_read_byte_elem_raw, flat_read_field_ordered, flat_read_field_raw, flat_read_prim_elem_raw,
+    flat_read_ref_elem, flat_read_ref_elem_checked, flat_try_write_ref_elem_fast,
+    flat_write_byte_elem_raw, flat_write_field_ordered, flat_write_field_raw,
+    flat_write_prim_elem_raw, flat_write_ref_elem, primitive_array_class_name,
+    primitive_array_element_size, primitive_array_type_info,
 };
 pub(crate) use reference_view::values_equal_with_visited;
 pub use reference_view::{FlatReference, FlatReferenceMut};

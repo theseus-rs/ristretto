@@ -110,17 +110,29 @@ pub(crate) async fn convert_error_to_throwable(thread: &Thread, error: Error) ->
         Throwable(throwable) => return Ok(throwable),
         error => error,
     };
-    if matches!(error, JavaError(crate::JavaError::OutOfMemoryError(_)))
-        && let Some(emergency) = thread.vm()?.out_of_memory_error()
+    let is_oom = matches!(error, JavaError(crate::JavaError::OutOfMemoryError(_)));
+    if matches!(
+        &error,
+        JavaError(crate::JavaError::OutOfMemoryError(message)) if message == "Java heap space"
+    ) && let Some(emergency) = thread.vm()?.out_of_memory_error()
     {
         return Ok(emergency);
     }
     // Keep the cold construction state off every interpreter/dispatch future's
     // inline storage. Existing throwables and emergency OOM avoid this allocation.
-    crate::native_stack::with_exception_stack(Box::pin(convert_new_error_to_throwable(
+    match crate::native_stack::with_exception_stack(Box::pin(convert_new_error_to_throwable(
         thread, error,
     )))
     .await
+    {
+        Ok(throwable) => Ok(throwable),
+        Err(err) => {
+            if is_oom && let Some(emergency) = thread.vm()?.out_of_memory_error() {
+                return Ok(emergency);
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn convert_new_error_to_throwable(thread: &Thread, error: Error) -> Result<Value> {
@@ -232,6 +244,37 @@ mod test {
         assert_eq!(
             error.as_object_ref()?.class().name(),
             "java/lang/NoClassDefFoundError"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn convert_error_preserves_non_heap_oom_message() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let vm_limit = convert_error_to_throwable(
+            &thread,
+            JavaError(crate::JavaError::OutOfMemoryError(
+                "Requested array size exceeds VM limit".to_string(),
+            )),
+        )
+        .await?;
+        assert_eq!(
+            vm_limit
+                .as_object_ref()?
+                .value("detailMessage")?
+                .as_string()?,
+            "Requested array size exceeds VM limit"
+        );
+        let heap = convert_error_to_throwable(
+            &thread,
+            JavaError(crate::JavaError::OutOfMemoryError(
+                "Java heap space".to_string(),
+            )),
+        )
+        .await?;
+        assert_eq!(
+            heap.as_object_ref()?.value("detailMessage")?.as_string()?,
+            "Java heap space"
         );
         Ok(())
     }

@@ -22,6 +22,9 @@ pub enum Error {
     /// An error occurred while processing a runtime archive
     #[error("Archive error: {0}")]
     ArchiveError(String),
+    /// Requested array length exceeds the VM limit (`Integer.MAX_VALUE - 2`)
+    #[error("Requested array size exceeds VM limit")]
+    ArrayLengthExceedsVmLimit,
     /// An error occurred while loading a class
     #[error(transparent)]
     ClassFileError(#[from] ristretto_classfile::Error),
