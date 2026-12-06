@@ -225,7 +225,6 @@ mod tests {
 
     #[tokio::test]
     async fn registered_mac_font_maps_utf16_and_rasterizes_a_scaled_strike() -> Result<()> {
-        use crate::sun::font::{cchartoglyphmapper, cfont};
         use ristretto_classloader::Reference;
         use ristretto_types::JavaObject;
 
@@ -260,44 +259,57 @@ mod tests {
             registered.as_object_ref()?.value("fullName")?.as_string()?,
             "RistrettoTestFont"
         );
-        let font =
-            cfont::create_native_font(thread.clone(), Parameters::new(vec![name, 0.into()]))?
-                .expect("font handle");
+        let font = vm
+            .try_invoke(
+                "sun/font/CFont",
+                "createNativeFont(Ljava/lang/String;I)J",
+                &[name, 0.into()],
+            )
+            .await?;
         let gc = vm.garbage_collector();
         let chars = Value::new_object(
             gc,
             Reference::CharArray("A \u{10fffd}".encode_utf16().collect()),
         );
         let glyphs = Value::new_object(gc, Reference::from(vec![-1i32; 5]));
-        cchartoglyphmapper::native_chars_to_glyphs(
-            thread.clone(),
-            Parameters::new(vec![font.clone(), 4.into(), chars, glyphs.clone()]),
-        )?;
+        vm.invoke(
+            "sun/font/CCharToGlyphMapper",
+            "nativeCharsToGlyphs(JI[C[I)V",
+            &[font.clone(), 4.into(), chars, glyphs.clone()],
+        )
+        .await?;
         assert_eq!(glyphs.as_int_vec_ref()?.to_vec(), [2, 1, 0, 0xffff, -1]);
 
         let matrix = Value::new_object(gc, Reference::from(vec![20.0, 0.0, 0.0, 20.0]));
-        let strike = create_native_strike_ptr(
-            thread.clone(),
-            Parameters::new(vec![
-                font.clone(),
-                matrix,
-                Value::Object(None),
-                2.into(),
-                2.into(),
-            ]),
-        )?
-        .expect("strike handle");
+        let strike = vm
+            .try_invoke(
+                "sun/font/CStrike",
+                "createNativeStrikePtr(J[D[DII)J",
+                &[
+                    font.clone(),
+                    matrix,
+                    Value::Object(None),
+                    2.into(),
+                    2.into(),
+                ],
+            )
+            .await?;
         let a = Value::Int(2);
-        let advance = get_native_glyph_advance(
-            thread.clone(),
-            Parameters::new(vec![strike.clone(), a.clone()]),
-        )?;
-        assert_eq!(advance, Some(Value::Float(12.0)));
+        let advance = vm
+            .try_invoke(
+                "sun/font/CStrike",
+                "getNativeGlyphAdvance(JI)F",
+                &[strike.clone(), a.clone()],
+            )
+            .await?;
+        assert_eq!(advance, Value::Float(12.0));
         let pointers = Value::new_object(gc, Reference::from(vec![-1i64; 3]));
-        get_glyph_image_ptrs_native(
-            thread.clone(),
-            Parameters::new(vec![strike.clone(), pointers.clone(), glyphs, 2.into()]),
-        )?;
+        vm.invoke(
+            "sun/font/CStrike",
+            "getGlyphImagePtrsNative(J[J[II)V",
+            &[strike.clone(), pointers.clone(), glyphs, 2.into()],
+        )
+        .await?;
         let pointers = pointers.as_long_vec_ref()?.to_vec();
         let [a_ptr, space_ptr, sentinel]: [i64; 3] =
             pointers.try_into().expect("three image slots");
@@ -309,16 +321,18 @@ mod tests {
         let rect = vm
             .object("java/awt/geom/Rectangle2D$Float", "", &[] as &[Value])
             .await?;
-        get_native_glyph_image_bounds(
-            thread.clone(),
-            Parameters::new(vec![
+        vm.invoke(
+            "sun/font/CStrike",
+            "getNativeGlyphImageBounds(JILjava/awt/geom/Rectangle2D$Float;DD)V",
+            &[
                 strike.clone(),
                 a,
                 rect.clone(),
                 Value::Double(0.0),
                 Value::Double(0.0),
-            ]),
-        )?;
+            ],
+        )
+        .await?;
         for (field, expected) in [
             ("x", bitmap.top_left_x),
             ("y", bitmap.top_left_y),
@@ -332,13 +346,17 @@ mod tests {
             );
         }
         for ptr in [a_ptr, space_ptr] {
-            strikecache::free_long_pointer(
-                thread.clone(),
-                Parameters::new(vec![Value::Long(ptr)]),
-            )?;
+            vm.invoke(
+                "sun/font/StrikeCache",
+                "freeLongPointer(J)V",
+                &[Value::Long(ptr)],
+            )
+            .await?;
         }
-        dispose_native_strike_ptr(thread.clone(), Parameters::new(vec![strike]))?;
-        cfont::dispose_native_font(thread, Parameters::new(vec![font]))?;
+        vm.invoke("sun/font/CStrike", "disposeNativeStrikePtr(J)V", &[strike])
+            .await?;
+        vm.invoke("sun/font/CFont", "disposeNativeFont(J)V", &[font])
+            .await?;
         Ok(())
     }
 
