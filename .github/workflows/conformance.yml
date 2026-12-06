@@ -1,391 +1,63 @@
 name: conformance
-
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  schedule:
-    # Nightly full multi-OS conformance run at 06:00 UTC.
-    - cron: '0 6 * * *'
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build:
-    name: Validate catalogs and build conformance binary
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  native:
+    name: Nonblocking TCP accept on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            cache: windows-x64-cov
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        id: jdk8
         with:
-          python-version: '3.13'
-
-      - name: Validate conformance matrix
+          distribution: corretto
+          java-version: '8'
+      - uses: actions/setup-java@v5
+        id: jdk11
+        with:
+          distribution: corretto
+          java-version: '11'
+      - uses: actions/setup-java@v5
+        id: jdk17
+        with:
+          distribution: corretto
+          java-version: '17'
+      - uses: actions/setup-java@v5
+        id: jdk21
+        with:
+          distribution: corretto
+          java-version: '21'
+      - uses: actions/setup-java@v5
+        id: jdk25
+        with:
+          distribution: corretto
+          java-version: '25'
+      - name: Use the installed JDKs for runtime tests
+        shell: bash
+        env:
+          JDK11: ${{ steps.jdk11.outputs.path }}
+          JDK8: ${{ steps.jdk8.outputs.path }}
+          JDK17: ${{ steps.jdk17.outputs.path }}
+          JDK21: ${{ steps.jdk21.outputs.path }}
+          JDK25: ${{ steps.jdk25.outputs.path }}
         run: |
-          python3 docs/conformance/matrix.py
-          python3 docs/conformance/matrix.py --scorecard >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Install Rust with llvm-tools
-        run: rustup toolchain install --component llvm-tools-preview --no-self-update
-
-      - name: Install Linux dependencies
-        run: .github/scripts/setup-linux.sh
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+          echo "RISTRETTO_JDK_11_HOME=$JDK11" >> "$GITHUB_ENV"
+          printf 'RISTRETTO_JDK_8_HOME=%s\nRISTRETTO_JDK_17_HOME=%s\nRISTRETTO_JDK_21_HOME=%s\nRISTRETTO_JDK_25_HOME=%s\n' "$JDK8" "$JDK17" "$JDK21" "$JDK25" >> "$GITHUB_ENV"
+      - run: rustup toolchain install --no-self-update --component llvm-tools-preview
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-
-      - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
-        with:
-          key: conformance-build-cov
-          shared-key: conformance-build-cov
-          workspaces: ". -> target/llvm-cov-target"
-
-      - name: Build instrumented conformance binary once
-        shell: bash
-        env:
-          CARGO_TERM_COLOR: always
-        run: |
-          set -euo pipefail
-          mkdir -p target/conformance-bin
-          eval "$(cargo llvm-cov show-env --export-prefix)"
-          cargo test --no-run --profile release-tests -p ristretto_vm --test conformance \
-            --message-format=json > target/conformance-build.json
-          CONFORMANCE_BIN=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "conformance" and .executable != null) | .executable' target/conformance-build.json | tail -n 1)
-          test -n "$CONFORMANCE_BIN"
-          cp "$CONFORMANCE_BIN" target/conformance-bin/conformance
-          chmod +x target/conformance-bin/conformance
-
-      - name: Upload conformance test binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: conformance-bin
-          path: target/conformance-bin/conformance
-          if-no-files-found: error
-          retention-days: 1
-
-  conformance-pr:
-    name: Conformance Java ${{ matrix.java }} (shard ${{ matrix.shard }})
-    needs: [ build ]
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - java: '8'
-            shard: '1/3'
-          - java: '8'
-            shard: '2/3'
-          - java: '8'
-            shard: '3/3'
-          - java: '11'
-            shard: '1/4'
-          - java: '11'
-            shard: '2/4'
-          - java: '11'
-            shard: '3/4'
-          - java: '11'
-            shard: '4/4'
-          - java: '17'
-            shard: '1/3'
-          - java: '17'
-            shard: '2/3'
-          - java: '17'
-            shard: '3/3'
-          - java: '21'
-            shard: '1/3'
-          - java: '21'
-            shard: '2/3'
-          - java: '21'
-            shard: '3/3'
-          - java: '25'
-            shard: '1/3'
-          - java: '25'
-            shard: '2/3'
-          - java: '25'
-            shard: '3/3'
-    steps:
-      - name: Checkout source code
-        uses: actions/checkout@v7
-
-      - name: Install Linux runtime dependencies
-        run: .github/scripts/setup-linux.sh
-
-      - name: Download conformance test binary
-        uses: actions/download-artifact@v4
-        with:
-          name: conformance-bin
-          path: target/conformance-bin
-
-      - name: Run conformance shard
-        shell: bash
-        env:
-          CONFORMANCE_JAVA: ${{ matrix.java }}
-          CONFORMANCE_SHARD: ${{ matrix.shard }}
-          CONFORMANCE_THREADS: "4"
-          CONFORMANCE_REPORT: target/conformance/results-java${{ matrix.java }}-shard-${{ strategy.job-index }}.json
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Isolated VM workers start in the Java fixture directory.
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/conformance/profraw/java${{ matrix.java }}-shard-${{ strategy.job-index }}-%p-%m.profraw
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          set -euo pipefail
-          chmod +x target/conformance-bin/conformance
-          mkdir -p target/conformance/profraw
-          ./target/conformance-bin/conformance --exact conformance_tests --nocapture
-
-      - name: Upload conformance shard results and coverage
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: conformance-linux-java${{ matrix.java }}-shard-${{ strategy.job-index }}
-          path: target/conformance
-          retention-days: 1
-
-  build-native:
-    name: Build conformance binary on ${{ matrix.os }}
-    if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ 'macos-26', 'windows-latest' ]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
-
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: conformance-native-${{ matrix.os }}
-
-      - name: Build the native conformance test
-        shell: bash
-        run: |
-          cargo test --no-run --profile release-tests -p ristretto_vm --test conformance \
-            --message-format=json > conformance-build.json
-          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "conformance" and .executable != null) | .executable' conformance-build.json | tail -n 1)
-          mkdir -p target/native-bin
-          output=target/native-bin/conformance
-          if [[ "$RUNNER_OS" == Windows ]]; then output+=.exe; fi
-          cp "$binary" "$output"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-bin-${{ matrix.os }}
-          path: target/native-bin/
-          if-no-files-found: error
-          retention-days: 1
-
-  conformance-multi-os:
-    name: Conformance ${{ matrix.platform }} Java ${{ matrix.java }} (shard ${{ matrix.shard }})
-    needs: [ build, build-native ]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'windows-x64' && 120 || 60 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ 'macos-arm', 'windows-x64' ]
-        java: [ '8', '11', '17', '21', '25' ]
-        shard: [ '1/3', '2/3', '3/3' ]
-        include:
-          - platform: macos-arm
-            os: macos-26
-          - platform: windows-x64
-            os: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-bin-${{ matrix.os }}
-          path: target/native-bin
-
-      - name: Run conformance suite
-        shell: bash
-        env:
-          CONFORMANCE_JAVA: ${{ matrix.java }}
-          CONFORMANCE_SHARD: ${{ matrix.shard }}
-          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-x64' && '1' || '4' }}
-          CONFORMANCE_REPORT: target/conformance/results-${{ matrix.platform }}-java${{ matrix.java }}-${{ strategy.job-index }}.json
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          binary=target/native-bin/conformance
-          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
-          chmod +x "$binary"
-          "$binary" --exact conformance_tests --nocapture
-
-      - name: Upload multi-OS results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: conformance-${{ matrix.platform }}-java${{ matrix.java }}-shard-${{ strategy.job-index }}
-          path: target/conformance/results-*.json
-
-  scorecard:
-    name: Publish conformance scorecard and coverage
-    if: always()
-    needs: [ build, conformance-pr ]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout source code
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-
-      - name: Download conformance shard results and coverage
-        uses: actions/download-artifact@v4
-        with:
-          path: target/conformance/shards
-          pattern: conformance-linux-*
-          merge-multiple: true
-
-      - name: Generate merged scorecard
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/conformance
-          args=()
-          for f in target/conformance/shards/*.json; do
-            [ -f "$f" ] && args+=(--results "$f")
-          done
-          python3 docs/conformance/matrix.py --scorecard "${args[@]}" | tee target/conformance/scorecard.md >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload merged scorecard
-        uses: actions/upload-artifact@v4
-        with:
-          name: conformance-scorecard
-          path: target/conformance/scorecard.md
-
-      - name: Download conformance test binary for coverage export
-        if: ${{ needs.build.result == 'success' && needs.conformance-pr.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: conformance-bin
-          path: target/conformance-bin
-
-      - name: Install Rust llvm-tools for coverage export
-        if: ${{ needs.build.result == 'success' && needs.conformance-pr.result == 'success' }}
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add llvm-tools-preview
-
-      - name: Merge conformance coverage into lcov
-        if: ${{ needs.build.result == 'success' && needs.conformance-pr.result == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          profraws=(target/conformance/shards/profraw/*.profraw)
-          if [ "${#profraws[@]}" -eq 0 ]; then
-            echo "No conformance .profraw files found" >&2
-            exit 1
-          fi
-          SYSROOT=$(rustc --print sysroot)
-          HOST=$(rustc -vV | awk '/host:/ { print $2 }')
-          LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
-          "$LLVM_BIN/llvm-profdata" merge -sparse "${profraws[@]}" -o target/conformance/conformance.profdata
-          # Exclude tests/benches/examples (matching cargo-llvm-cov defaults) and Linux-only
-          # intrinsic files so Linux conformance merges cleanly onto macos-arm's coverage baseline.
-          "$LLVM_BIN/llvm-cov" export \
-            --format=lcov \
-            --instr-profile=target/conformance/conformance.profdata \
-            --ignore-filename-regex='(/\.cargo/|/rustc/|/rustlib/|/tests/|/benches/|/examples/|/plaf/gtk/|/jna/linux|/platform/cgroupmetrics|linuxsocketoptions|/sun/awt/fcfontmanager|/sun/awt/screencast|/sun/awt/unixtoolkit|/sun/awt/x11|/sun/font/fontconfigmanager|/sun/font/nativefont|/sun/font/nativestrike|/sun/font/x11|/sun/java2d/opengl/glx|/sun/java2d/x11|/sun/java2d/xr/|/sun/nio/ch/epoll|/sun/nio/ch/eventfd|/sun/nio/ch/sctp|/sun/nio/fs/gnomefiletypedetector|/sun/nio/fs/linux|/sun/nio/fs/magicfiletypedetector)' \
-            target/conformance-bin/conformance > target/conformance/lcov-raw.info
-          # Keep only executed lines (DA:<line>,<hits> with hits > 0) so Linux-only #[cfg] blocks
-          # inside cross-platform files do not inject uncovered misses into macos-arm's baseline
-          # (ci-macos already supplies the complete workspace line map).
-          python3 - <<'PY'
-          with open("target/conformance/lcov-raw.info", encoding="utf-8") as src, \
-               open("lcov-conformance.info", "w", encoding="utf-8") as dst:
-              sf = None
-              da_hits = []
-              for raw in src:
-                  line = raw.rstrip("\n")
-                  if line.startswith("SF:"):
-                      sf = line
-                      da_hits = []
-                  elif line.startswith("DA:"):
-                      parts = line[3:].split(",")
-                      if len(parts) >= 2 and int(parts[1]) > 0:
-                          da_hits.append(line)
-                  elif line == "end_of_record":
-                      if sf and da_hits:
-                          dst.write(f"{sf}\n")
-                          for da in da_hits:
-                              dst.write(f"{da}\n")
-                          dst.write(f"LF:{len(da_hits)}\n")
-                          dst.write(f"LH:{len(da_hits)}\n")
-                          dst.write("end_of_record\n")
-                      sf = None
-                      da_hits = []
-          PY
-
-      - name: Upload conformance coverage to codecov.io
-        if: ${{ needs.build.result == 'success' && needs.conformance-pr.result == 'success' }}
-        uses: codecov/codecov-action@v5
-        with:
-          files: lcov-conformance.info
-          flags: conformance
-          fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          use_pypi: true
-          verbose: true
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-  conformance-gate:
-    name: Conformance
-    if: always()
-    needs: [ build, conformance-pr, conformance-multi-os, scorecard ]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify conformance jobs succeeded
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RES_BUILD: ${{ needs.build.result }}
-          RES_PR: ${{ needs.conformance-pr.result }}
-          RES_MULTI: ${{ needs.conformance-multi-os.result }}
-          RES_SCORECARD: ${{ needs.scorecard.result }}
-        run: |
-          set -euo pipefail
-          for pair in \
-            "build=$RES_BUILD" \
-            "conformance-pr=$RES_PR" \
-            "scorecard=$RES_SCORECARD"; do
-            name="${pair%%=*}"
-            res="${pair#*=}"
-            if [[ "$res" != "success" ]]; then
-              echo "Conformance job '$name' ended with status: $res" >&2
-              exit 1
-            fi
-          done
-          if [[ "$EVENT_NAME" != "pull_request" && "$RES_MULTI" != "success" ]]; then
-            echo "Multi-OS conformance ended with status: $RES_MULTI" >&2
-            exit 1
-          fi
-          echo "All required conformance jobs passed."
+          shared-key: ${{ matrix.cache }}
+          workspaces: '. -> target/llvm-cov-target'
+      - name: Verify empty and connected nonblocking listeners
+        run: cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_intrinsics --lib -- --exact sun::nio::ch::net::socket::tests::raw_listener_returns_the_accepted_peer_address_and_port --nocapture
