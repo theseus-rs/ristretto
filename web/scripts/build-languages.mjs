@@ -6,6 +6,72 @@ import { delimiter, join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import languages from '../languages.json' with { type: 'json' };
 
+const RETRYABLE_STATUSES = new Set([408, 429]);
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Parse an HTTP `Retry-After` header (delta-seconds or HTTP-date) into milliseconds. */
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return Math.max(0, parsed - nowMs);
+  return undefined;
+}
+
+function isRetryableStatus(status) {
+  return RETRYABLE_STATUSES.has(status) || (status >= 500 && status < 600);
+}
+
+/** Download a pinned Maven artifact with exponential backoff and `Retry-After` handling. */
+export async function fetchArtifactBytes(
+  entry,
+  {
+    maxAttempts = 6,
+    baseDelayMs = 1000,
+    maxDelayMs = 60_000,
+    fetchImpl = fetch,
+    sleep = defaultSleep,
+    random = Math.random,
+    now = Date.now,
+  } = {},
+) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const computeBackoff = (retryAfterHeader) => {
+      const retryAfterMs = parseRetryAfterMs(retryAfterHeader, now());
+      if (retryAfterMs !== undefined) return Math.min(maxDelayMs, retryAfterMs);
+      const exponential = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(random() * Math.min(500, baseDelayMs));
+      return Math.min(maxDelayMs, exponential + jitter);
+    };
+
+    try {
+      const response = await fetchImpl(entry.url);
+      if (response.ok) {
+        return Buffer.from(await response.arrayBuffer());
+      }
+      const status = response.status;
+      const retryAfter = response.headers?.get?.('retry-after') ?? null;
+      await response.body?.cancel?.().catch(() => {});
+      if (!isRetryableStatus(status) || attempt === maxAttempts) {
+        throw new Error(`Could not download ${entry.file}: ${status}`);
+      }
+      await sleep(computeBackoff(retryAfter));
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith(`Could not download ${entry.file}:`)) {
+        throw error;
+      }
+      if (attempt === maxAttempts) throw error;
+      await sleep(computeBackoff(null));
+    }
+  }
+  throw new Error(`Could not download ${entry.file}: exhausted retries`);
+}
+
 /** Build from a fully resolved lock; browsers never resolve Maven dependencies. */
 export async function buildLanguages(root, javaHome, asset, jdkImage, jdkModules) {
   const cache = process.env.PLAYGROUND_LANGUAGE_CACHE ?? join(homedir(), '.ristretto', 'languages');
@@ -23,9 +89,7 @@ export async function buildLanguages(root, javaHome, asset, jdkImage, jdkModules
       let bytes = existsSync(cached) ? readFileSync(cached) : undefined;
       const hash = (data) => createHash('sha256').update(data).digest('hex');
       if (!bytes || hash(bytes) !== entry.sha256) {
-        const response = await fetch(entry.url);
-        if (!response.ok) throw new Error(`Could not download ${entry.file}: ${response.status}`);
-        bytes = Buffer.from(await response.arrayBuffer());
+        bytes = await fetchArtifactBytes(entry);
         if (hash(bytes) !== entry.sha256) throw new Error(`Checksum mismatch: ${entry.file}`);
         writeFileSync(cached, bytes);
       }
