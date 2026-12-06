@@ -897,6 +897,64 @@ mod tests {
     }
 
     #[test]
+    fn selecting_an_override_honors_loader_boundaries_and_widened_access()
+    -> Result<(), MethodResolutionError> {
+        let first = ClassLoader::new("first", ClassPath::new(Vec::new()));
+        let second = ClassLoader::new("second", ClassPath::new(Vec::new()));
+        let base = class(
+            "p/Base",
+            None,
+            Some(&first),
+            &[
+                ("run", MethodAccessFlags::empty()),
+                ("hidden", MethodAccessFlags::PRIVATE),
+                ("utility", MethodAccessFlags::STATIC),
+            ],
+        )?;
+        let resolved = base.resolve_method("run", "()V")?;
+        let foreign = class(
+            "p/Foreign",
+            Some(&base),
+            Some(&second),
+            &[("run", MethodAccessFlags::PUBLIC)],
+        )?;
+        assert!(Arc::ptr_eq(
+            &base,
+            &foreign.select_method(&resolved)?.declaring_class
+        ));
+        let bridge = class(
+            "p/Bridge",
+            Some(&foreign),
+            Some(&first),
+            &[("run", MethodAccessFlags::PROTECTED)],
+        )?;
+        let leaf = class(
+            "q/Leaf",
+            Some(&bridge),
+            Some(&second),
+            &[
+                ("run", MethodAccessFlags::PUBLIC),
+                ("hidden", MethodAccessFlags::PUBLIC),
+            ],
+        )?;
+        assert!(Arc::ptr_eq(
+            &leaf,
+            &leaf.select_method(&resolved)?.declaring_class
+        ));
+        let hidden = base.resolve_method("hidden", "()V")?;
+        assert!(Arc::ptr_eq(
+            &base,
+            &leaf.select_method(&hidden)?.declaring_class
+        ));
+        let utility = base.resolve_method("utility", "()V")?;
+        assert!(matches!(
+            leaf.select_method(&utility),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn selection_can_defer_abstract_target_rejection() -> Result<(), MethodResolutionError> {
         let base = class("Base", None, None, &[("run", MethodAccessFlags::PUBLIC)])?;
         let receiver = class(
@@ -1057,6 +1115,62 @@ mod tests {
             abstract_interface.select_special_method(&caller, &resolved),
             Err(MethodResolutionError::AbstractMethod(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_hierarchies_compare_permitted_names_modules_and_defining_loaders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ristretto_classfile::attributes::Attribute;
+
+        let loader = ClassLoader::new("first", ClassPath::new(Vec::new()));
+        let other = ClassLoader::new("second", ClassPath::new(Vec::new()));
+        for is_interface in [false, true] {
+            let mut file = class("pkg/Base", None, Some(&loader), &[])?
+                .class_file()
+                .clone()
+                .into_owned();
+            if is_interface {
+                file.access_flags |= ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT;
+            }
+            file.attributes.push(Attribute::PermittedSubclasses {
+                name_index: file.constant_pool.add_utf8("PermittedSubclasses")?,
+                class_indexes: vec![
+                    file.constant_pool.add_class("pkg/Allowed")?,
+                    file.constant_pool.add_class("other/Allowed")?,
+                ],
+            });
+            let base = Class::from(Some(Arc::downgrade(&loader)), file)?;
+            for (name, defining_loader, module, base_module, allowed) in [
+                ("pkg/Allowed", &loader, None, None, true),
+                ("pkg/Allowed", &other, None, None, false),
+                ("other/Allowed", &loader, None, None, false),
+                ("pkg/Other", &loader, None, None, false),
+                ("other/Allowed", &loader, Some("demo"), Some("demo"), true),
+                ("other/Allowed", &loader, Some("other"), Some("demo"), false),
+            ] {
+                let child = class(name, None, Some(defining_loader), &[])?;
+                if is_interface {
+                    child.set_interfaces(vec![base.clone()])?;
+                } else {
+                    child.set_parent(Some(base.clone()))?;
+                }
+                child.set_module_name(module.map(str::to_string))?;
+                base.set_module_name(base_module.map(str::to_string))?;
+                let result = child.validate_hierarchy();
+                if allowed {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(MethodResolutionError::IncompatibleClassChange(_))
+                        ),
+                        "{name}: {result:?}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

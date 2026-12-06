@@ -171,6 +171,54 @@ async fn test_get_members() -> Result<()> {
 }
 
 #[tokio::test]
+async fn legacy_member_factory_returns_all_declared_string_members() -> Result<()> {
+    use ristretto_classloader::{JAVA_8_VERSION, JAVA_11_VERSION, JAVA_17_VERSION};
+
+    const FACTORY: &str = "java/lang/invoke/MemberName$Factory";
+    for version in [JAVA_8_VERSION, JAVA_11_VERSION, JAVA_17_VERSION] {
+        let (vm, thread) = crate::test::version_thread(version).await?;
+        let factory = vm.class(FACTORY).await?.static_value("INSTANCE")?;
+        let string = vm
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        for (kind, reflection_type) in [
+            ("Methods", "Method"),
+            ("Fields", "Field"),
+            ("Constructors", "Constructor"),
+        ] {
+            let mut arguments = vec![factory.clone(), string.clone()];
+            let options = if kind == "Constructors" {
+                ""
+            } else {
+                arguments.push(Value::from(false));
+                "Z"
+            };
+            arguments.push(string.clone());
+            let query =
+                format!("get{kind}(Ljava/lang/Class;{options}Ljava/lang/Class;)Ljava/util/List;");
+            let members = vm.try_invoke(FACTORY, query, &arguments).await?;
+            let size = vm
+                .try_invoke("java/util/ArrayList", "size()I", &[members])
+                .await?
+                .as_i32()?;
+            let reflection = format!("getDeclared{kind}()[Ljava/lang/reflect/{reflection_type};");
+            let declared: Vec<Value> = vm
+                .try_invoke("java/lang/Class", reflection, std::slice::from_ref(&string))
+                .await?
+                .try_into()?;
+            assert_eq!(
+                declared.len(),
+                usize::try_from(size)?,
+                "Java {version} {kind}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_get_named_con() -> Result<()> {
     let (_vm, thread) = crate::test::thread().await.expect("thread");
     let mut parameters = Parameters::default();

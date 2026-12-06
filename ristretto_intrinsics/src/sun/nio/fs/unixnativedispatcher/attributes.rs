@@ -1177,6 +1177,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chmod_relative_to_a_renamed_directory_reports_the_os_result() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let (vm, thread) = crate::test::thread().await?;
+        let root = tempfile::tempdir()?;
+        let old = root.path().join("original");
+        let current = root.path().join("current");
+        std::fs::create_dir_all(&old)?;
+        std::fs::write(old.join("notes"), b"text")?;
+        let directory = std::fs::File::open(&old)?;
+        std::fs::rename(old, &current)?;
+        let arguments = |filename| {
+            Parameters::new(vec![
+                Value::Int(directory.as_raw_fd()),
+                Value::Long(write_cstring_to_native(&*vm, filename)),
+                Value::Int(0o640),
+                Value::Int(0),
+            ])
+        };
+        assert_eq!(fchmodat_0(thread.clone(), arguments("notes")).await?, None);
+        assert_eq!(
+            std::fs::metadata(current.join("notes"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        let error = fchmodat_0(thread, arguments("missing"))
+            .await
+            .expect_err("missing file");
+        let ristretto_types::Error::Throwable(exception) = error else {
+            panic!("expected UnixException, got {error}");
+        };
+        let exception = exception.as_object_ref()?;
+        assert_eq!(exception.class().name(), "sun/nio/fs/UnixException");
+        assert_eq!(exception.value("errno")?.as_i32()?, libc::ENOENT);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_fchmodat_no_follow_supported_0() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = fchmodat_no_follow_supported_0(thread, Parameters::default())?;

@@ -48,6 +48,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 const TEST_CLASS_NAME: &str = "Test";
 const TEST_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 const ISOLATED_ENV_KEY: &str = "RISTRETTO_CONFORMANCE_ISOLATED_REQUEST";
+const ISOLATED_STDOUT_KEY: &str = "RISTRETTO_CONFORMANCE_ISOLATED_STDOUT";
 
 #[cfg(not(target_family = "wasm"))]
 const BUILTIN_SETS: &[(&str, &[&str])] = &[
@@ -544,11 +545,14 @@ fn conformance_isolated_worker() {
         let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
         let gc = GarbageCollector::with_config(gc_config);
         let user_dir = strip_verbatim(&request.source_dir);
+        let stdout_path = std::env::var_os(ISOLATED_STDOUT_KEY).expect("isolated Java stdout path");
+        let stdout = fs::File::create(stdout_path).expect("open isolated Java stdout");
         let mut builder = ConfigurationBuilder::new()
             .class_path(class_path)
             .java_version(&request.java_version)
             .garbage_collector(gc)
             .add_system_property("user.dir", user_dir)
+            .stdout(Arc::new(sync::Mutex::new(stdout)))
             .interpreted(request.interpreted);
         if let Some(module_path) = &request.module_path {
             builder = builder.add_module_path(module_path);
@@ -1608,60 +1612,94 @@ fn run_isolated(
             interpreted: engine.is_interpreted(),
             worker_threads,
         };
-        let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--exact",
-            "conformance_isolated_worker",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(ISOLATED_ENV_KEY, payload)
-        .current_dir(&case.source_dir);
-        let output = process::run(&mut cmd, case.timeout).map_err(|e| format!("{e:?}"))?;
-        if output.timed_out {
-            return Err(format!(
-                "isolated test timed out after {}s\nstdout: {}\nstderr: {}",
-                case.timeout.as_secs(),
-                output.stdout,
-                output.stderr
-            ));
-        }
-        runs.push(ReferenceRun {
-            exit_code: output.exit_code,
-            stdout: strip_cargo_test_wrapper(&output.stdout),
-            stderr: output.stderr,
-        });
+        runs.push(run_isolated_request(&exe, &req, case.timeout)?);
     }
     Ok(runs)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn strip_cargo_test_wrapper(raw: &str) -> String {
-    // Strip the libtest harness header/footer around `--nocapture` output.
-    // Keep the program's line endings intact, including CRLF on Windows.
-    let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
-    if let Some(pos) = lines.iter().position(|l| l.starts_with("running 1 test")) {
-        lines.drain(..=pos);
+fn run_isolated_request(
+    exe: &Path,
+    request: &IsolatedRequest,
+    timeout: Duration,
+) -> std::result::Result<ReferenceRun, String> {
+    // libtest writes progress notices to its stdout. Give Java its own stream before
+    // starting the VM so it also captures shutdown hooks and nonzero process exits.
+    let stdout_file = tempfile::NamedTempFile::new()
+        .map_err(|error| error.to_string())?
+        .into_temp_path();
+    let payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "conformance_isolated_worker",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env(ISOLATED_ENV_KEY, payload)
+    .env(
+        ISOLATED_STDOUT_KEY,
+        stdout_file
+            .canonicalize()
+            .map_err(|error| error.to_string())?,
+    )
+    .current_dir(&request.source_dir);
+    let output = process::run(&mut cmd, timeout).map_err(|e| format!("{e:?}"))?;
+    let bytes = fs::read(&stdout_file).map_err(|error| error.to_string())?;
+    let stdout = String::from_utf8_lossy(&bytes).into_owned();
+    if output.timed_out {
+        return Err(format!(
+            "isolated test timed out after {}s\nstdout: {}\nstderr: {}",
+            timeout.as_secs(),
+            stdout,
+            output.stderr
+        ));
     }
-    if let Some(pos) = lines
-        .iter()
-        .rposition(|l| l.starts_with("test conformance_isolated_worker ..."))
-    {
-        lines.truncate(pos);
-    }
-    lines.concat()
+    Ok(ReferenceRun {
+        exit_code: output.exit_code,
+        stdout,
+        stderr: output.stderr,
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn isolated_output_preserves_program_line_endings() {
-    for output in ["passed\n", "passed\r\n", "first\r\n\r\nlast\n", ""] {
-        let wrapped = format!(
-            "\nrunning 1 test\n{output}test conformance_isolated_worker ... ok\n\ntest result: ok\n"
-        );
-        assert_eq!(strip_cargo_test_wrapper(&wrapped), output);
-    }
+fn isolated_java_output_survives_nonzero_exit_and_libtest_progress() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("Test.java");
+    fs::write(
+        &source,
+        r#"public class Test {
+        public static void main(String[] args) {
+            System.out.print(args[0]);
+            System.err.print("diagnostic");
+            System.exit(7);
+        }
+    }"#,
+    )?;
+    let version = "25";
+    let jdk = java::home(version)?;
+    let timeout = Duration::from_secs(60);
+    java::compile(&jdk, dir.path(), dir.path(), None, false, timeout)?;
+    let message = "test conformance_isolated_worker has been running for over 60 seconds\r\n\r\ntest conformance_isolated_worker ... ok\nno trailing newline";
+    let request = IsolatedRequest {
+        class_paths: vec![dir.path().to_path_buf()],
+        module_path: None,
+        main_module: None,
+        source_dir: dir.path().to_path_buf(),
+        java_version: version.into(),
+        jvm_args: vec![],
+        system_properties: vec![],
+        arguments: vec![message.into()],
+        interpreted: true,
+        worker_threads: 1,
+    };
+    let output = run_isolated_request(&std::env::current_exe()?, &request, timeout)
+        .map_err(InternalError)?;
+    assert_eq!(output.exit_code, Some(7));
+    assert_eq!(output.stdout, message);
+    assert!(output.stderr.contains("diagnostic"), "{}", output.stderr);
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -122,6 +122,51 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn buffered_region_spans_preserve_queue_position_and_translation() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let region = thread
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYXY(IIII)Lsun/java2d/pipe/Region;",
+                &[1.into(), 2.into(), 5.into(), 7.into()],
+            )
+            .await?;
+        let iter = thread
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getSpanIterator()Lsun/java2d/pipe/SpanIterator;",
+                &[region],
+            )
+            .await?;
+        let memory = vm.native_memory();
+        let address = memory.allocate(32).expect("render buffer");
+        memory.write_bytes(address, &[0x55; 32]);
+        for expected_end in [28, 4] {
+            let position = fill_spans(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    address.into(),
+                    4.into(),
+                    32.into(),
+                    iter.clone(),
+                    0i64.into(),
+                    (-3).into(),
+                    9.into(),
+                ]),
+            )
+            .await?;
+            assert_eq!(position, Some(Value::Int(expected_end)));
+        }
+        // A second call sees the exhausted iterator. Both guard words stay intact.
+        let words = [0x5555_5555, OP_FILL_SPANS, 1, -2, 11, 2, 16, 0x5555_5555];
+        let expected: Vec<_> = words.into_iter().flat_map(i32::to_ne_bytes).collect();
+        assert_eq!(memory.read_bytes(address, 32), expected);
+        memory.free(address);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_fill_spans() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = fill_spans(

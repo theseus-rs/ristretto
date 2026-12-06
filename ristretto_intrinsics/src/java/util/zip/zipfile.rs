@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 /// Pre-parsed information about a single ZIP entry.
 pub(crate) struct ZipEntryInfo {
-    /// Entry name as raw bytes (UTF-8)
+    /// Entry name bytes in the encoding used by the central directory
     pub(crate) name_bytes: Vec<u8>,
     /// Extra field bytes (may be empty)
     pub(crate) extra_bytes: Vec<u8>,
@@ -204,7 +204,6 @@ pub fn get_entry<T: Thread + 'static>(
             })
             .collect()
     };
-    let name = String::from_utf8_lossy(&name_bytes);
 
     let state = get_zip_file_state(&thread)?;
     let zip_guard = state.zip_handles.read();
@@ -215,26 +214,14 @@ pub fn get_entry<T: Thread + 'static>(
         .into());
     };
 
-    // Search for the entry by name
-    let mut found_index = None;
-    for (i, entry) in context.entries.iter().enumerate() {
-        let entry_name = String::from_utf8_lossy(&entry.name_bytes);
-        if entry_name == name {
-            found_index = Some(i);
-            break;
-        }
-    }
-
-    // If not found and add_slash is true, try appending '/'
-    if found_index.is_none() && add_slash {
-        let name_with_slash = [&name, "/"].concat();
-        for (i, entry) in context.entries.iter().enumerate() {
-            let entry_name = String::from_utf8_lossy(&entry.name_bytes);
-            if entry_name == name_with_slash {
-                found_index = Some(i);
-                break;
-            }
-        }
+    let entries = &context.entries;
+    let mut found_index = entries
+        .iter()
+        .position(|entry| entry.name_bytes == name_bytes);
+    if add_slash && found_index.is_none() {
+        found_index = entries
+            .iter()
+            .position(|entry| entry.name_bytes.strip_suffix(b"/") == Some(name_bytes.as_slice()));
     }
 
     let Some(index) = found_index else {
@@ -709,7 +696,7 @@ pub fn open<T: Thread + 'static>(
 
         let name_bytes = file.name_raw().to_vec();
         let extra_bytes = file.extra_data().unwrap_or_default();
-        let comment_bytes = file.comment().as_bytes().to_vec();
+        let comment_bytes = file.comment_raw().to_vec();
         let compressed_size = file.compressed_size();
         let uncompressed_size = file.size();
         let crc32 = file.crc32();
@@ -717,13 +704,7 @@ pub fn open<T: Thread + 'static>(
             zip::CompressionMethod::Deflated => 8,
             _ => 0,
         };
-        // Check for UTF-8 name flag (bit 11 of the general purpose bit flag).
-        // The zip crate doesn't expose the raw flag, so we check if name_raw is valid UTF-8.
-        let flag: u16 = if std::str::from_utf8(file.name_raw()).is_ok() {
-            1 << 11
-        } else {
-            0
-        };
+        let flag = file.flags().as_u16();
         let last_modified_time = file.last_modified().map_or(0, dos_datetime_to_long);
 
         // Read the raw entry payload (compressed bytes for DEFLATED, stored bytes for STORED)
@@ -1573,6 +1554,36 @@ mod tests {
         parameters.push_long(entry_handle);
         let result = free_entry(thread.clone(), parameters)?;
         assert!(result.is_none());
+
+        for metadata in [
+            get_entry_c_size,
+            get_entry_crc,
+            get_entry_flag,
+            get_entry_method,
+            get_entry_size,
+            get_entry_time,
+        ] {
+            let args = Parameters::new(vec![Value::Long(entry_handle)]);
+            assert!(matches!(
+                metadata(thread.clone(), args),
+                Err(ristretto_types::Error::JavaError(ristretto_types::JavaError::RuntimeException(message)))
+                    if message == "Invalid entry handle"
+            ));
+        }
+        let args = Parameters::new(vec![Value::Long(entry_handle), Value::Int(0)]);
+        assert_eq!(
+            get_entry_bytes(thread.clone(), args).await?,
+            Some(Value::Object(None))
+        );
+        assert!(
+            get_next_entry(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(handle), Value::Int(0)])
+            )?
+            .expect("another lookup on the open archive")
+            .as_i64()?
+                > entry_handle
+        );
 
         // Cleanup
         let mut parameters = Parameters::default();

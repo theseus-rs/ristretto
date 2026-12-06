@@ -158,6 +158,11 @@ pub async fn transfer_to_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let src_fd = file_descriptor_from_java_object(&vm, &src_fd_value)?;
     let dst_fd = file_descriptor_from_java_object(&vm, &dst_fd_value)?;
+    if vm.file_handles().get(&dst_fd).await.is_none() {
+        // Selectable channels use a separate handle table. IOStatus.UNSUPPORTED_CASE
+        // asks FileChannelImpl to write to the target through its Java channel API.
+        return Ok(Some(Value::Long(-6)));
+    }
     let count_usize = usize::try_from(count)?;
     let position_u64 = u64::try_from(position)?;
     let mut buf = vec![0u8; count_usize];

@@ -22,6 +22,10 @@ public class Test {
     }
 
     public static class AnonTemplate {
+        public static Object[] operandValues() {
+            return new Object[] { 123456, 4.75f, 5000000000L, 19.125d, CharSequence.class };
+        }
+
         public static Object loadPatched() {
             return "CP_PATCH_PLACEHOLDER";
         }
@@ -57,7 +61,7 @@ public class Test {
         }
     }
 
-    private static int findStringConstantIndex(byte[] classBytes, String target) throws IOException {
+    private static Object[] constantPoolPatches(byte[] classBytes, Object token) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(classBytes));
         in.readInt(); // magic
         in.readUnsignedShort(); // minor
@@ -65,14 +69,21 @@ public class Test {
         int cpCount = in.readUnsignedShort();
         String[] utf8 = new String[cpCount];
         int[] stringUtf8 = new int[cpCount];
+        int[] classUtf8 = new int[cpCount];
+        Object[] patches = new Object[cpCount];
         for (int i = 1; i < cpCount; i++) {
             int tag = in.readUnsignedByte();
             switch (tag) {
                 case 1:
                     utf8[i] = in.readUTF();
+                    if ("operandValues".equals(utf8[i])) patches[i] = "patchedValues";
                     break;
                 case 3:
+                    if (in.readInt() == 123456) patches[i] = Integer.valueOf(-765432);
+                    break;
                 case 4:
+                    if (in.readFloat() == 4.75f) patches[i] = Float.valueOf(-0.5f);
+                    break;
                 case 9:
                 case 10:
                 case 11:
@@ -81,11 +92,16 @@ public class Test {
                     in.skipBytes(4);
                     break;
                 case 5:
+                    if (in.readLong() == 5000000000L) patches[i] = Long.valueOf(-6000000000L);
+                    i++;
+                    break;
                 case 6:
-                    in.skipBytes(8);
+                    if (in.readDouble() == 19.125d) patches[i] = Double.valueOf(-0.125d);
                     i++;
                     break;
                 case 7:
+                    classUtf8[i] = in.readUnsignedShort();
+                    break;
                 case 16:
                     in.skipBytes(2);
                     break;
@@ -100,11 +116,10 @@ public class Test {
             }
         }
         for (int i = 1; i < cpCount; i++) {
-            if (stringUtf8[i] != 0 && target.equals(utf8[stringUtf8[i]])) {
-                return i;
-            }
+            if ("CP_PATCH_PLACEHOLDER".equals(utf8[stringUtf8[i]])) patches[i] = token;
+            if ("java/lang/CharSequence".equals(utf8[classUtf8[i]])) patches[i] = StringBuilder.class;
         }
-        throw new IllegalStateException("placeholder not found in constant pool");
+        return patches;
     }
 
     public static void main(String[] args) throws Exception {
@@ -147,16 +162,15 @@ public class Test {
 
         // 2. Unsafe.defineAnonymousClass applies live-object cpPatches and allows duplicate bytes.
         byte[] anonBytes = readClassBytes(AnonTemplate.class);
-        int cpIndex = findStringConstantIndex(anonBytes, "CP_PATCH_PLACEHOLDER");
         LiveToken tokenA = new LiveToken("alpha");
         LiveToken tokenB = new LiveToken("beta");
-        Object[] patchesA = new Object[cpIndex + 1];
-        patchesA[cpIndex] = tokenA;
-        Object[] patchesB = new Object[cpIndex + 1];
-        patchesB[cpIndex] = tokenB;
+        Object[] patchesA = constantPoolPatches(anonBytes, tokenA);
+        Object[] patchesB = constantPoolPatches(anonBytes, tokenB);
 
         Class<?> anonA = (Class<?>) defineAnonymousClass.invoke(unsafe, Test.class, anonBytes, patchesA);
         Class<?> anonB = (Class<?>) defineAnonymousClass.invoke(unsafe, Test.class, anonBytes, patchesB);
+        Object[] values = (Object[]) anonA.getMethod("patchedValues").invoke(null);
+        System.out.println("anon.operands=" + java.util.Arrays.toString(values));
         System.out.println("anon.distinct=" + (anonA != anonB));
         System.out.println("anon.pd=" + (anonA.getProtectionDomain() == Test.class.getProtectionDomain()));
         System.out.println("anon.patchA=" + (anonA.getMethod("loadPatched").invoke(null) == tokenA));

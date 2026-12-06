@@ -159,6 +159,72 @@ async fn missing_descriptor_and_invalid_indices_fail_resolution() -> Result<()> 
 }
 
 #[tokio::test]
+async fn redefinition_keeps_field_references_with_their_constant_pool() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let flags = FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC;
+    let target = Class::from(
+        None,
+        definition(
+            "Target",
+            &[("first", "I", flags), ("second", "I", flags)],
+            None,
+        )?,
+    )?;
+    thread.register_class(target.clone()).await?;
+    target.set_static_value("first", Value::Int(17))?;
+    target.set_static_value("second", Value::Int(29))?;
+    let (original_frame, index) = reference(
+        &thread,
+        definition("Caller", &[], None)?,
+        "Target",
+        "first",
+        "I",
+    )
+    .await?;
+    let caller = original_frame.class();
+    let cache = vm.field_ref_cache();
+    let original = cache.for_class(caller);
+    let field = resolve_field_reference(
+        &thread,
+        caller,
+        original.get(index).expect("field index"),
+        index,
+    )
+    .await?;
+    assert_eq!(field.get_static()?, Value::Int(17));
+
+    let mut replacement = definition("Caller", &[], None)?;
+    let owner = replacement.constant_pool.add_class("Target")?;
+    assert_eq!(
+        replacement
+            .constant_pool
+            .add_field_ref(owner, "second", "I")?,
+        index
+    );
+    caller.apply_redefinition(replacement, None)?;
+    let current = cache.for_class(caller);
+    assert!(!Arc::ptr_eq(&original, &current));
+    let new_field = resolve_field_reference(
+        &thread,
+        caller,
+        current.get(index).expect("field index"),
+        index,
+    )
+    .await?;
+    assert_eq!(new_field.get_static()?, Value::Int(29));
+    assert!(Arc::ptr_eq(
+        &field,
+        &resolve_field_ref(&original_frame, index).await?
+    ));
+    let new_frame = frame(&thread, caller, "test")?;
+    assert!(Arc::ptr_eq(
+        &new_field,
+        &resolve_field_ref(&new_frame, index).await?
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn inherited_static_initializes_only_declaring_class() -> Result<()> {
     let (_vm, thread) = crate::test::thread().await?;
     let flags = FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC;

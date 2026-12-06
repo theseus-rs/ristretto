@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<configuration version="2.0" label="Control test" description="Configuration controls" provider="Ristretto">
+  <event name="jdk.ExecutionSample">
+    <setting name="enabled" control="active">false</setting>
+    <setting name="period" control="sampling-period">20 ms</setting>
+  </event>
+  <control>
+    <flag name="enable" label="Enable sampling">false</flag>
+    <flag name="override" label="Override mode">false</flag>
+    <selection name="mode" label="Sampling mode" default="off">
+      <option name="off" label="Off">disabled</option>
+      <option name="on" label="On">enabled</option>
+    </selection>
+    <text name="sampling-period" label="Sampling period" contentType="timespan">20 ms</text>
+    <condition name="active" true="true" false="false">
+      <and>
+        <test name="enable" operator="equal" value="true"/>
+        <or>
+          <not><test name="mode" operator="equal" value="disabled"/></not>
+          <test name="override" operator="equal" value="true"/>
+        </or>
+      </and>
+    </condition>
+  </control>
+</configuration>

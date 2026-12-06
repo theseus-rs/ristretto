@@ -243,6 +243,7 @@ impl Workload {
         };
         assert_eq!(stats.live_objects, 0);
         assert_eq!(stats.bytes_managed, 0);
+        assert_eq!(self.gc.root_statistics().slot_roots, 0);
         assert_eq!(
             self.finalized.load(Ordering::Relaxed),
             usize::from(!self.control)

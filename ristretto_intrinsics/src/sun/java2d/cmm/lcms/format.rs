@@ -338,3 +338,83 @@ impl PixelFormat {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_pixel_orders_preserve_color_and_alpha() {
+        const RGBA: u32 = (4 << 16) | (1 << 7) | (3 << 3) | 1;
+        for (flags, pixel) in [
+            (0, [10, 20, 30, 128]),
+            (1 << 14, [128, 10, 20, 30]),
+            (LCMS_DOSWAP_BIT, [128, 30, 20, 10]),
+            (LCMS_DOSWAP_BIT | (1 << 14), [30, 20, 10, 128]),
+        ] {
+            let fmt = PixelFormat::from_raw(RGBA | flags);
+            let mut color = [0.0; MAX_CHANNELS];
+            let mut alpha = [0.0; 8];
+            fmt.unpack_pixel(&pixel, 0, 1, &mut color, &mut alpha);
+            for (actual, sample) in color.iter().zip([10, 20, 30]) {
+                assert!((actual * 255.0 - f64::from(sample)).abs() < 1e-10);
+            }
+            assert!(alpha[0].mul_add(255.0, -128.0).abs() < 1e-10);
+            let mut row = [255; 8];
+            fmt.pack_pixel(&color, &alpha, 1, &mut row, 1, 2);
+            assert_eq!(&row[..4], &[255; 4]);
+            assert_eq!(&row[4..], &pixel);
+        }
+    }
+
+    #[test]
+    fn planar_premultiplied_pixels_handle_zero_and_partial_alpha() {
+        const PLANAR_PREMUL_RGBA: u32 = (1 << 23) | (1 << 12) | (1 << 7) | (3 << 3) | 1;
+        let format = PixelFormat::from_raw(PLANAR_PREMUL_RGBA);
+        let row = [0, 128, 0, 64, 0, 32, 0, 128];
+        let mut roundtrip = [255; 8];
+        for (pixel, expected) in [[0.0; 3], [1.0, 0.5, 0.25]].into_iter().enumerate() {
+            let mut color = [0.0; MAX_CHANNELS];
+            let mut alpha = [0.0; 8];
+            format.unpack_pixel(&row, pixel, 2, &mut color, &mut alpha);
+            for (actual, sample) in color.iter().zip(expected) {
+                assert!((actual - sample).abs() < 1e-10);
+            }
+            format.pack_pixel(&color, &alpha, 1, &mut roundtrip, pixel, 2);
+        }
+        assert_eq!(row, roundtrip);
+    }
+
+    #[test]
+    fn grayscale_sample_encodings_use_the_declared_width_and_endianness() {
+        const GRAY: u32 = (3 << 16) | (1 << 3);
+        const FLOAT: u32 = 1 << 22;
+        let cases: &[(u32, &[u8], f64)] = &[
+            (2, &0x4000u16.to_ne_bytes(), 16384.0 / 65535.0),
+            (
+                2 | (1 << 11),
+                &0x4000u16.swap_bytes().to_ne_bytes(),
+                16384.0 / 65535.0,
+            ),
+            (
+                4,
+                &0x8000_0000u32.to_ne_bytes(),
+                2_147_483_648.0 / 4_294_967_295.0,
+            ),
+            (FLOAT | 4, &0.25f32.to_ne_bytes(), 0.25),
+            (FLOAT, &0.125f64.to_ne_bytes(), 0.125),
+            (1 | (1 << 13), &[255], 0.0),
+        ];
+        for &(flags, bytes, expected) in cases {
+            let format = PixelFormat::from_raw(GRAY | flags);
+            let mut colors = [0.0; MAX_CHANNELS];
+            let mut extras = [0.0; 8];
+            assert_eq!(format.bytes_per_pixel(), bytes.len());
+            format.unpack_pixel(bytes, 0, 1, &mut colors, &mut extras);
+            assert!((colors[0] - expected).abs() < 1e-12);
+            let mut output = vec![0; bytes.len()];
+            format.pack_pixel(&colors, &extras, 0, &mut output, 0, 1);
+            assert_eq!(output, bytes);
+        }
+    }
+}

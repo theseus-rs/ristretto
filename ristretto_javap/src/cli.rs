@@ -3,6 +3,7 @@
 mod argfile;
 mod resolver;
 
+use crate::writer::LINE_SEPARATOR;
 use crate::{Disassembler, Error, Options, Visibility};
 use resolver::{ClassResolver, MultiRelease, ResolverConfig};
 use ristretto_classfile::JAVA_9;
@@ -81,6 +82,12 @@ struct ParsedArgs {
     warn_l_without_c: bool,
 }
 
+fn write_text(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let text = text.replace('\n', LINE_SEPARATOR);
+    out.write_all(text.as_bytes())
+}
+
 /// Run the `OpenJDK`-compatible `javap` CLI with explicit arguments and output streams.
 ///
 /// Returns an `OpenJDK` `javap` process exit code (`0` = OK, `1` = error, `2` = CLI error, `3` =
@@ -91,14 +98,14 @@ pub fn run<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> u8 {
     if raw_args.is_empty() {
-        let _ = stdout.write_all(HELP_TEXT.as_bytes());
+        let _ = write_text(stdout, HELP_TEXT);
         return EXIT_CMDERR;
     }
 
     let expanded = match argfile::expand_args(raw_args) {
         Ok(args) => args,
         Err(error) => {
-            let _ = writeln!(stderr, "Error: {error}");
+            let _ = write!(stderr, "Error: {error}{LINE_SEPARATOR}");
             return EXIT_CMDERR;
         }
     };
@@ -106,48 +113,48 @@ pub fn run<WOut: Write, WErr: Write>(
     let parsed = match parse_args(&expanded) {
         Ok(parsed) => parsed,
         Err(ParseFailure::WithUsage(message)) => {
-            let _ = writeln!(stderr, "Error: {message}");
-            let _ = stdout.write_all(SHORT_USAGE.as_bytes());
+            let _ = write!(stderr, "Error: {message}{LINE_SEPARATOR}");
+            let _ = write_text(stdout, SHORT_USAGE);
             return EXIT_CMDERR;
         }
         Err(ParseFailure::Plain(message)) => {
-            let _ = writeln!(stderr, "Error: {message}");
+            let _ = write!(stderr, "Error: {message}{LINE_SEPARATOR}");
             return EXIT_CMDERR;
         }
     };
 
     match parsed.mode {
         ActionMode::Help => {
-            let _ = stdout.write_all(HELP_TEXT.as_bytes());
+            let _ = write_text(stdout, HELP_TEXT);
             return EXIT_OK;
         }
         ActionMode::Version => {
-            let _ = writeln!(stdout, "{JAVA_SPEC_VERSION}");
+            let _ = write!(stdout, "{JAVA_SPEC_VERSION}{LINE_SEPARATOR}");
             return EXIT_OK;
         }
         ActionMode::FullVersion => {
-            let _ = writeln!(stdout, "{FULL_VERSION}");
+            let _ = write!(stdout, "{FULL_VERSION}{LINE_SEPARATOR}");
             return EXIT_OK;
         }
         ActionMode::Disassemble => {}
     }
 
     if parsed.classes.is_empty() {
-        let _ = writeln!(stderr, "Error: no classes specified");
+        let _ = write!(stderr, "Error: no classes specified{LINE_SEPARATOR}");
         return EXIT_CMDERR;
     }
 
     if parsed.warn_l_without_c {
-        let _ = writeln!(
+        let _ = write!(
             stderr,
-            "Warning: bad combination of options: -l without -c, line number and local variable tables will not be printed"
+            "Warning: bad combination of options: -l without -c, line number and local variable tables will not be printed{LINE_SEPARATOR}"
         );
     }
 
     let locator = match ClassResolver::new(parsed.resolver) {
         Ok(locator) => locator,
         Err(error) => {
-            let _ = writeln!(stderr, "Error: {error}");
+            let _ = write!(stderr, "Error: {error}{LINE_SEPARATOR}");
             return EXIT_CMDERR;
         }
     };
@@ -159,7 +166,7 @@ pub fn run<WOut: Write, WErr: Write>(
         let loaded = match locator.resolve(target) {
             Ok(loaded) => loaded,
             Err(error) => {
-                let _ = writeln!(stderr, "Error: {error}");
+                let _ = write!(stderr, "Error: {error}{LINE_SEPARATOR}");
                 exit_code = EXIT_ERROR;
                 continue;
             }
@@ -168,24 +175,24 @@ pub fn run<WOut: Write, WErr: Write>(
         let mut buffer = String::new();
         match disassembler.write_bytes(&mut buffer, &loaded.bytes, Some(&loaded.metadata)) {
             Ok(()) => {
-                if let Err(io_err) = stdout.write_all(buffer.as_bytes()) {
-                    let _ = writeln!(stderr, "Error: {io_err}");
+                if let Err(io_err) = write_text(stdout, &buffer) {
+                    let _ = write!(stderr, "Error: {io_err}{LINE_SEPARATOR}");
                     return EXIT_SYSERR;
                 }
             }
             Err(Error::Verification(_)) => {
-                if let Err(io_err) = stdout.write_all(buffer.as_bytes()) {
-                    let _ = writeln!(stderr, "Error: {io_err}");
+                if let Err(io_err) = write_text(stdout, &buffer) {
+                    let _ = write!(stderr, "Error: {io_err}{LINE_SEPARATOR}");
                     return EXIT_SYSERR;
                 }
                 exit_code = EXIT_ERROR;
             }
             Err(Error::ClassFile(cf_err)) => {
-                let _ = writeln!(stderr, "Error: Fatal error: {cf_err}");
+                let _ = write!(stderr, "Error: Fatal error: {cf_err}{LINE_SEPARATOR}");
                 exit_code = EXIT_ERROR;
             }
             Err(error) => {
-                let _ = writeln!(stderr, "Error: {error}");
+                let _ = write!(stderr, "Error: {error}{LINE_SEPARATOR}");
                 exit_code = EXIT_ERROR;
             }
         }

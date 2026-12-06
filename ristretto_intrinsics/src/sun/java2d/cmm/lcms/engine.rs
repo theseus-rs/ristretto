@@ -1351,3 +1351,319 @@ impl ColorTransform {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_near(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn parametric_curves_decode_the_piecewise_icc_equations() {
+        // All coefficients below are exact signed 15.16 fixed-point numbers. Each pair of
+        // expected outputs samples opposite sides of the breakpoint, at x = 1/4 and 3/4.
+        const ONE: i32 = 1 << 16;
+        let cases: &[(u16, &[i32], [f64; 2])] = &[
+            (0, &[2 * ONE], [0.0625, 0.5625]),
+            (1, &[ONE, ONE, -ONE / 2], [0.0, 0.25]),
+            (2, &[ONE, ONE, -ONE / 2, ONE / 8], [0.125, 0.375]),
+            (3, &[2 * ONE, ONE, 0, ONE / 2, ONE / 2], [0.125, 0.5625]),
+            (
+                4,
+                &[2 * ONE, ONE, 0, ONE / 2, ONE / 2, ONE / 8, ONE / 8],
+                [0.25, 0.6875],
+            ),
+        ];
+        for &(kind, coefficients, expected) in cases {
+            let mut tag = b"para\0\0\0\0".to_vec();
+            tag.extend_from_slice(&kind.to_be_bytes());
+            tag.extend_from_slice(&[0, 0]);
+            for coefficient in coefficients {
+                tag.extend_from_slice(&coefficient.to_be_bytes());
+            }
+            let (curve, size) = ToneCurve::parse_with_length(&tag).expect("parametric curve");
+            assert_eq!(size, tag.len());
+            assert_near(curve.eval(0.25), expected[0], 1e-12);
+            assert_near(curve.eval(0.75), expected[1], 1e-12);
+            assert_near(curve.invert().eval(expected[1]), 0.75, 0.001);
+            tag.pop();
+            assert!(ToneCurve::parse(&tag).is_none());
+        }
+    }
+
+    #[test]
+    fn sampled_curves_interpolate_and_invert_in_both_directions() {
+        for samples in [[0u16, 16384, 65535], [65535, 16384, 0]] {
+            let mut tag = b"curv\0\0\0\0\0\0\0\x03".to_vec();
+            for sample in samples {
+                tag.extend_from_slice(&sample.to_be_bytes());
+            }
+            let (curve, size) = ToneCurve::parse_with_length(&tag).expect("sampled curve");
+            assert_eq!(size, 20); // The 18-byte tag is padded inside a curve list.
+            let inverse = curve.invert();
+            for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert_near(inverse.eval(curve.eval(x)), x, 0.001);
+            }
+            assert_near(
+                curve.eval(0.25),
+                f64::from(samples[0]) / 131_070.0 + 8192.0 / 65535.0,
+                1e-12,
+            );
+        }
+    }
+
+    #[test]
+    fn color_lookup_tables_interpolate_each_axis_and_output_channel() {
+        // A linear ramp has the same interpolated value in a 3-D RGB cube and the
+        // corresponding slice of a 4-D CMYK cube. The second output is its complement.
+        for dimensions in [3, 4] {
+            let mut data = Vec::new();
+            let weights = [0.5, 0.25, 0.125, 0.0625];
+            for corner in 0..(1usize << dimensions) {
+                let value: f64 = weights
+                    .iter()
+                    .take(dimensions)
+                    .enumerate()
+                    .filter(|(axis, _)| corner & (1 << (dimensions - 1 - axis)) != 0)
+                    .map(|(_, weight)| weight)
+                    .sum();
+                data.extend([value, 1.0 - value]);
+            }
+            let clut = Clut::new(dimensions, 2, vec![2; dimensions], data).expect("ramp CLUT");
+            let mut out = [0.0; MAX_CHANNELS];
+            clut.eval(&[0.25, 0.5, 0.75, 0.5], &mut out);
+            let expected = if dimensions == 3 { 0.34375 } else { 0.375 };
+            assert_near(out[0], expected, 1e-12);
+            assert_near(out[1], 1.0 - expected, 1e-12);
+        }
+        assert!(Clut::new(3, 1, vec![2, 1, 2], vec![0.0; 4]).is_none());
+        assert!(Clut::new(3, 1, vec![2; 3], vec![0.0; 7]).is_none());
+    }
+
+    fn gray_lut(signature: u32, endpoints: [u8; 2]) -> Vec<u8> {
+        let mut tag = Vec::from(signature.to_be_bytes());
+        tag.extend([0, 0, 0, 0, 1, 1, 2, 0]); // one input, one output, two grid points
+        tag.extend([0; 36]); // the matrix only applies to XYZ inputs
+        if signature == TYPE_MFT1 {
+            tag.extend(0..=u8::MAX);
+            tag.extend(endpoints);
+            tag.extend(0..=u8::MAX);
+        } else {
+            tag.extend([0, 2, 0, 2]); // two entries per input/output curve
+            let [a, b] = endpoints.map(|point| u16::from(point) * 257);
+            for sample in [0u16, u16::MAX, a, b, 0, u16::MAX] {
+                tag.extend(sample.to_be_bytes());
+            }
+        }
+        tag
+    }
+
+    fn profile(class: u32, space: u32, pcs: u32, tags: Vec<(u32, Vec<u8>)>) -> IccProfile {
+        let mut header = [0; 128];
+        header[8] = 4;
+        header[12..16].copy_from_slice(&class.to_be_bytes());
+        header[16..20].copy_from_slice(&space.to_be_bytes());
+        header[20..24].copy_from_slice(&pcs.to_be_bytes());
+        header[36..40].copy_from_slice(b"acsp");
+        let data = IccProfile { header, tags }.to_bytes();
+        IccProfile::from_bytes(&data).expect("valid serialized profile")
+    }
+
+    #[test]
+    fn device_links_select_intent_and_preserve_alpha_through_the_chain() {
+        let link = profile(
+            CLASS_LINK,
+            CS_GRAY,
+            CS_GRAY,
+            vec![
+                (TAG_A2B0, gray_lut(TYPE_MFT1, [255, 0])),
+                (TAG_A2B1, gray_lut(TYPE_MFT2, [0, 255])),
+            ],
+        );
+        let format = PixelFormat::from_raw((3 << 16) | (1 << 7) | (1 << 3) | 1);
+        let input = [0, 15, 42, 75, 255, 128];
+        let inverse = [255, 15, 213, 75, 0, 128];
+        for (intent, count, expected) in [
+            (-1, 1, inverse),
+            (0, 2, input),
+            (2, 3, inverse),
+            (1, 1, input),
+            (3, 3, input),
+        ] {
+            let profiles = vec![link.clone(); count];
+            let transform = ColorTransform::compile(&profiles, intent, format, format).unwrap();
+            let mut result = [0; 6];
+            transform.transform_row(&input, &mut result, 3);
+            assert_eq!(result, expected, "intent {intent}, {count} links");
+        }
+    }
+
+    #[test]
+    fn absolute_colorimetric_scales_xyz_by_media_white_points() {
+        use super::super::icc::CLASS_COLORSPACE;
+
+        let white = |xyz: [i32; 3]| {
+            let mut tag = b"XYZ \0\0\0\0".to_vec();
+            for fixed in xyz {
+                tag.extend(fixed.to_be_bytes());
+            }
+            (TAG_WTPT, tag)
+        };
+        let src = profile(
+            CLASS_COLORSPACE,
+            CS_XYZ,
+            CS_XYZ,
+            vec![white([32768, 65536, 98304])],
+        );
+        let dst = profile(CLASS_COLORSPACE, CS_XYZ, CS_XYZ, vec![white([65536; 3])]);
+        let format = PixelFormat::from_raw((9 << 16) | (3 << 3) | 1);
+        let input = [80, 40, 60];
+        for (intent, expected) in [(1, input), (3, [40, 40, 90])] {
+            let transform =
+                ColorTransform::compile(&[src.clone(), dst.clone()], intent, format, format)
+                    .unwrap();
+            let mut result = [0; 3];
+            transform.transform_row(&input, &mut result, 1);
+            assert_eq!(result, expected);
+        }
+
+        let lab = profile(CLASS_ABSTRACT, CS_LAB, CS_LAB, Vec::new());
+        let with_abstract = ColorTransform::compile(&[src, lab, dst], 1, format, format).unwrap();
+        let mut result = [0; 3];
+        with_abstract.transform_row(&input, &mut result, 1);
+        assert_eq!(
+            result, input,
+            "the connection through Lab must preserve XYZ"
+        );
+    }
+
+    #[test]
+    fn lab_and_xyz_profiles_convert_neutral_patches_in_both_directions() {
+        use super::super::icc::CLASS_COLORSPACE;
+
+        let lab = profile(CLASS_ABSTRACT, CS_LAB, CS_LAB, Vec::new());
+        let xyz = profile(CLASS_COLORSPACE, CS_XYZ, CS_XYZ, Vec::new());
+        let lab8 = PixelFormat::from_raw((10 << 16) | (3 << 3) | 1);
+        let xyz16 = PixelFormat::from_raw((9 << 16) | (3 << 3) | 2);
+        let patches = [0, 128, 128, 128, 128, 128, 255, 128, 128];
+        let forward = ColorTransform::compile(&[lab.clone(), xyz.clone()], 1, lab8, xyz16).unwrap();
+        let mut encoded = [0; 18];
+        forward.transform_row(&patches, &mut encoded, 3);
+        let samples: Vec<_> = encoded
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+            .collect();
+        // Neutral Lab maps to the D50 white point scaled by relative luminance.
+        let expected = [0, 0, 0, 5871, 6089, 5023, 31595, 32768, 27031];
+        for (sample, reference) in samples.iter().zip(expected) {
+            assert!(sample.abs_diff(reference) <= 1, "{samples:?}");
+        }
+        let inverse = ColorTransform::compile(&[xyz, lab], 1, xyz16, lab8).unwrap();
+        let mut restored = [0; 9];
+        inverse.transform_row(&encoded, &mut restored, 3);
+        assert_eq!(restored, patches);
+    }
+
+    #[test]
+    fn legacy_icc_lut_tags_interpolate_between_inverted_endpoints() {
+        for signature in [TYPE_MFT1, TYPE_MFT2] {
+            let mut tag = gray_lut(signature, [255, 0]);
+            let mut stages = Vec::new();
+            assert!(parse_mft1_or_mft2(&tag, false, &mut stages).is_some());
+            for input in [0.0, 0.25, 0.5, 1.0] {
+                let mut color = [0.0; MAX_CHANNELS];
+                color[0] = input;
+                for stage in &stages {
+                    stage.apply(&mut color);
+                }
+                assert_near(color[0], 1.0 - input, 1e-12);
+            }
+            tag.pop();
+            assert!(parse_mft1_or_mft2(&tag, false, &mut Vec::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn icc_v4_luts_apply_matrix_and_color_table_in_tag_order() {
+        let identity = b"curv\0\0\0\0\0\0\0\0".repeat(3);
+        for precision in [1u8, 2] {
+            for signature in [TYPE_MAB, TYPE_MBA] {
+                let mut tag = Vec::from(signature.to_be_bytes());
+                tag.extend([0, 0, 0, 0, 3, 3, 0, 0]);
+                // B curves, matrix, M curves, CLUT, and A curves follow the header.
+                let a_offset = 152 + 20 + 24 * u32::from(precision);
+                for offset in [32u32, 68, 116, 152, a_offset] {
+                    tag.extend(offset.to_be_bytes());
+                }
+                tag.extend(&identity);
+                for fixed in [0x8000i32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0] {
+                    tag.extend(fixed.to_be_bytes());
+                }
+                tag.extend(&identity);
+                tag.extend([2, 2, 2]); // 2x2x2 grid
+                tag.extend([0; 13]);
+                tag.extend([precision, 0, 0, 0]);
+                for corner in 0..8 {
+                    for axis in [4, 2, 1] {
+                        let byte = if corner & axis == 0 { 255 } else { 0 };
+                        tag.push(byte);
+                        if precision == 2 {
+                            tag.push(byte);
+                        }
+                    }
+                }
+                tag.extend(&identity);
+                let mut stages = Vec::new();
+                assert!(parse_mab_or_mba(&tag, &mut stages).is_some());
+                let mut color = [0.0; MAX_CHANNELS];
+                color[..3].copy_from_slice(&[0.25, 0.5, 0.75]);
+                for stage in stages {
+                    stage.apply(&mut color);
+                }
+                // mAB halves red after inversion, mBA halves red before inversion.
+                let red = if signature == TYPE_MAB { 0.375 } else { 0.875 };
+                assert_near(color[0], red, 1e-12);
+                assert_near(color[1], 0.5, 1e-12);
+                assert_near(color[2], 0.25, 1e-12);
+                tag.truncate(152 + 20);
+                assert!(parse_mab_or_mba(&tag, &mut Vec::new()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn lab_encodings_preserve_the_d50_black_and_white_points() {
+        for (encode, decode, white_code) in [
+            (
+                Stage::PhysToNormV2Lab,
+                Stage::NormV2ToPhysLab,
+                65280.0 / 65535.0,
+            ),
+            (Stage::PhysToNormV4Lab, Stage::NormV4ToPhysLab, 1.0),
+        ] {
+            for (xyz, lightness) in [([0.0; 3], 0.0), (D50, 100.0)] {
+                let mut value = [0.0; MAX_CHANNELS];
+                let lab = xyz_to_lab(xyz);
+                assert_near(lab[0], lightness, 1e-9);
+                assert_near(lab[1], 0.0, 1e-9);
+                assert_near(lab[2], 0.0, 1e-9);
+                value[..3].copy_from_slice(&lab);
+                encode.apply(&mut value);
+                assert_near(value[0], white_code * lightness / 100.0, 1e-9);
+                decode.apply(&mut value);
+                let decoded = lab_to_xyz([value[0], value[1], value[2]]);
+                for (actual, expected) in decoded.into_iter().zip(xyz) {
+                    assert_near(actual, expected, 1e-9);
+                }
+            }
+        }
+    }
+}

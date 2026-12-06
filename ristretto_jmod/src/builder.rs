@@ -409,6 +409,7 @@ impl JmodBuilder {
     ) -> Result<&mut Self> {
         let rel = relative_path.into();
         validate_relative_path(&rel, false)?;
+        check_named_package(section, &rel)?;
         if section == JmodSection::Classes && rel == "module-info.class" {
             self.module_info = Some(bytes);
             return Ok(self);
@@ -769,6 +770,8 @@ fn add_directory_section(
         }
 
         if excludes.iter().any(|pat| pat.matches(&rel_str)) {
+            // The JDK discovers packages from every class-path entry before filtering resources.
+            check_named_package(section, &rel_str)?;
             continue;
         }
 
@@ -862,6 +865,25 @@ fn read_unix_mode(path: &Path) -> Option<u32> {
 #[cfg(not(unix))]
 fn read_unix_mode(_path: &Path) -> Option<u32> {
     None
+}
+
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "OpenJDK treats only the lowercase .class suffix as bytecode"
+)]
+fn check_named_package(section: JmodSection, path: &str) -> Result<()> {
+    if section == JmodSection::Classes
+        && path.ends_with(".class")
+        && !path.contains('/')
+        && path != "module-info.class"
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{path} in the unnamed package"),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Extract a dotted Java package name from a relative `classes/` entry path if it resides in a

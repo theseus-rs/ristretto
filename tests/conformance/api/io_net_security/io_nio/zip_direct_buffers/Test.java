@@ -80,7 +80,60 @@ public class Test {
         }
     }
 
+    private static void directDictionary() throws Exception {
+        byte[] phrase = "preset dictionary for compressed payload".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer dictionary = ByteBuffer.allocateDirect(phrase.length + 7);
+        dictionary.position(3);
+        dictionary.put(phrase);
+        dictionary.flip();
+        dictionary.position(3);
+        ByteBuffer slice = dictionary.asReadOnlyBuffer();
+        Deflater encoder = new Deflater();
+        Inflater decoder = new Inflater();
+        try {
+            java.util.zip.Adler32 checksum = new java.util.zip.Adler32();
+            checksum.update(slice.duplicate());
+            encoder.setDictionary(slice);
+            if (Integer.toUnsignedLong(encoder.getAdler()) != checksum.getValue())
+                throw new AssertionError("direct dictionary checksum");
+            if (slice.hasRemaining()) throw new AssertionError("encoder dictionary position");
+            encoder.setInput(phrase);
+            encoder.finish();
+            ByteBuffer compressed = ByteBuffer.allocateDirect(256);
+            encoder.deflate(compressed);
+            if (!encoder.finished()) throw new AssertionError("encoder did not finish");
+            compressed.flip();
+
+            decoder.setInput(compressed);
+            ByteBuffer output = ByteBuffer.allocateDirect(phrase.length + 5);
+            output.position(5);
+            if (decoder.inflate(output) != 0 || !decoder.needsDictionary()) {
+                throw new AssertionError("missing dictionary request");
+            }
+            try {
+                decoder.setDictionary(ByteBuffer.allocateDirect(4));
+                throw new AssertionError("accepted wrong dictionary");
+            } catch (IllegalArgumentException expected) {
+                if (!decoder.needsDictionary()) throw new AssertionError("lost dictionary request");
+            }
+            decoder.setDictionary(dictionary);
+            if (dictionary.hasRemaining()) throw new AssertionError("decoder dictionary position");
+            if (decoder.inflate(output) != phrase.length || !decoder.finished()) {
+                throw new AssertionError("incomplete decoded stream");
+            }
+            output.flip();
+            output.position(5);
+            byte[] decoded = new byte[phrase.length];
+            output.get(decoded);
+            if (!Arrays.equals(phrase, decoded)) throw new AssertionError("dictionary result");
+        } finally {
+            decoder.end();
+            encoder.end();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        directDictionary();
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 64; i++) {
             sb.append("Direct ByteBuffer compression payload line ").append(i).append('\n');

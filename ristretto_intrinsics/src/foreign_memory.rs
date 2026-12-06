@@ -373,7 +373,7 @@ pub(crate) fn compare_exchange<const N: usize>(
     if let Ok(addr) = usize::try_from(address)
         && addr >= MIN_FOREIGN_HOST_ADDRESS
     {
-        use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+        use portable_atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
         match N {
             1 => {
@@ -475,6 +475,42 @@ pub(crate) fn compare_exchange<const N: usize>(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_exchange_preserves_adjacent_bytes_and_returns_the_witness() {
+        #[repr(align(8))]
+        struct AlignedBytes([u8; 32]);
+
+        fn check<const N: usize>(memory: &NativeMemory, address: i64) {
+            let first: [u8; N] = std::array::from_fn(|i| u8::try_from(i + 1).expect("byte index"));
+            let next = first.map(|b| b + 0x40);
+            set_bytes(memory, address - 1, N + 2, 0xAB);
+            write_bytes(memory, address, &first);
+            assert_eq!(compare_exchange(memory, address, next, first), Some(first));
+            assert_eq!(compare_exchange(memory, address, first, next), Some(first));
+            assert_eq!(read_bytes(memory, address, N), next);
+            assert_eq!(read_bytes(memory, address - 1, 1), [0xAB]);
+            assert_eq!(
+                read_bytes(memory, address + i64::try_from(N).expect("width"), 1),
+                [0xAB]
+            );
+        }
+
+        let memory = NativeMemory::new();
+        let mut foreign = AlignedBytes([0; 32]);
+        let foreign_base =
+            i64::try_from(foreign.0.as_mut_ptr().expose_provenance()).expect("host address");
+        let managed_base = memory.allocate(32).expect("managed allocation");
+        for base in [foreign_base, managed_base] {
+            for offset in [8, 9] {
+                let address = base + offset;
+                check::<1>(&memory, address);
+                check::<2>(&memory, address);
+                check::<4>(&memory, address);
+                check::<8>(&memory, address);
+            }
+        }
+    }
 
     #[test]
     fn test_foreign_host_read_write_and_cas() {

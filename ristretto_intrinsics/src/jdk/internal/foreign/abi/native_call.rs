@@ -868,7 +868,8 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
     let mut return_buffer_addr: i64 = 0;
     let mut captured_state_addr: i64 = 0;
     let mut stack_writes: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut max_stack_end = usize::try_from(stub.abi.shadow_space.max(0)).unwrap_or(0);
+    let shadow_space = usize::try_from(stub.abi.shadow_space)?;
+    let mut max_stack_end = shadow_space;
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     let mut explicit_rax_set = false;
     #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
@@ -976,6 +977,8 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
                     storage.index_or_offset
                 ))
             })?;
+            // VMStorage offsets start at the first stack argument, after the ABI home area.
+            let offset = shadow_space + offset;
             let slot_size = if storage.segment_mask_or_size > 0 {
                 usize::try_from(storage.segment_mask_or_size).unwrap_or(8)
             } else {
@@ -1703,6 +1706,7 @@ pub(crate) struct UpcallStubSpec {
     pub(crate) target_type: MethodTypeDescriptor,
     pub(crate) arg_regs: Vec<VMStorageDescriptor>,
     pub(crate) ret_regs: Vec<VMStorageDescriptor>,
+    pub(crate) shadow_space: usize,
     pub(crate) needs_return_buffer: bool,
     pub(crate) return_buffer_size: usize,
 }
@@ -1805,6 +1809,7 @@ pub(crate) fn create_upcall_linker_stub<T: Thread + 'static>(
             target_type,
             arg_regs,
             ret_regs,
+            shadow_space,
             needs_return_buffer,
             return_buffer_size,
         } = spec;
@@ -1861,7 +1866,8 @@ pub(crate) fn create_upcall_linker_stub<T: Thread + 'static>(
                         )
                 } else if storage.storage_type == stack_type {
                     let offset = usize::try_from(storage.index_or_offset).unwrap_or(0);
-                    let word = read_upcall_stack_word(frame.caller_sp, offset, param_type);
+                    let word =
+                        read_upcall_stack_word(frame.caller_sp, shadow_space + offset, param_type);
                     decode_value_from_u64(word, param_type)
                 } else {
                     Ok(Some(Value::Long(0)))

@@ -2,6 +2,8 @@
 
 use std::fmt::{self, Write};
 
+pub(crate) const LINE_SEPARATOR: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 const INDENT_WIDTH: usize = 2;
 const TAB_COLUMN: usize = 40;
 

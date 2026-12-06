@@ -109,6 +109,30 @@ pub enum WatchKind {
     All,
 }
 
+impl WatchKind {
+    pub(crate) fn requests(self) -> &'static [(Self, EventKind)] {
+        match self {
+            Self::Access => &[(Self::Access, EventKind::FieldAccess)],
+            Self::Modification => &[(Self::Modification, EventKind::FieldModification)],
+            Self::All => &[
+                (Self::Access, EventKind::FieldAccess),
+                (Self::Modification, EventKind::FieldModification),
+            ],
+        }
+    }
+
+    pub(crate) fn without(self, removed: Self) -> Option<Self> {
+        match (self, removed) {
+            (_, Self::All)
+            | (Self::Access, Self::Access)
+            | (Self::Modification, Self::Modification) => None,
+            (Self::All, Self::Access) => Some(Self::Modification),
+            (Self::All, Self::Modification) => Some(Self::Access),
+            _ => Some(self),
+        }
+    }
+}
+
 /// Tracked field watchpoint record.
 #[derive(Debug, Clone)]
 pub struct WatchpointEntry {

@@ -1,9 +1,9 @@
 use crate::{Result, VM};
+use portable_atomic::{AtomicBool, AtomicI64, Ordering};
 use ristretto_classloader::Value;
 use ristretto_gc::sync::RwLock;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// A `-javaagent:<jarpath>[=<options>]` specification configured on the VM.
 #[derive(Clone, Debug, Eq, PartialEq)]

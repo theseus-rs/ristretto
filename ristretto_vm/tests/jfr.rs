@@ -120,6 +120,21 @@ fn jfr_chunk_readable_by_openjdk_jfr_tool_across_jdks() -> Result<()> {
                 "missing stack frame in jfr print for {ver}:\n{stdout}"
             );
 
+            let reader = Command::new(
+                jdk25_home
+                    .join("bin")
+                    .join(format!("java{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .arg("-cp")
+            .arg(&dir)
+            .arg("Test")
+            .arg(&out_file)
+            .output()?;
+            assert!(
+                reader.status.success(),
+                "OpenJDK RecordingFile failed for {ver}: {}",
+                String::from_utf8_lossy(&reader.stderr)
+            );
             let _ = std::fs::remove_file(&out_file);
         }
         Ok(())

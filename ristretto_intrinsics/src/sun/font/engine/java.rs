@@ -309,3 +309,56 @@ pub(crate) async fn build_point_2d_float<T: Thread + 'static>(
         Reference::Object(object),
     ))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ristretto_types::JavaObject;
+
+    #[tokio::test]
+    async fn file_font_reads_from_its_open_channel_after_unlink() -> Result<()> {
+        let (vm, _) = crate::test::java17_thread().await?;
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("main Java thread")
+            .thread
+            .clone();
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("open.ttf");
+        let mut data = super::super::TEST_FONT.to_vec();
+        // Trailing padding makes the fallback read two blocks. Keep the final bytes distinct.
+        data.resize(70_000, 0);
+        data.extend_from_slice(b"font trailer");
+        std::fs::write(&path, &data)?;
+        let font = thread
+            .object(
+                "sun/font/TrueTypeFont",
+                "Ljava/lang/String;Ljava/lang/Object;IZ",
+                &[
+                    path.to_string_lossy().as_ref().to_object(&thread).await?,
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                ],
+            )
+            .await?;
+        thread
+            .invoke(
+                "sun/font/TrueTypeFont",
+                "readBlock(II)Ljava/nio/ByteBuffer;",
+                &[font.clone(), Value::Int(0), Value::Int(4)],
+            )
+            .await?;
+        std::fs::remove_file(path)?;
+        let engine = FontEngine::default();
+        let recovered = read_font_bytes_from_font2d(&thread, &engine, &font, 0).await?;
+        assert_eq!(recovered.as_deref(), Some(data.as_slice()));
+        let face = resolve_font_face(&thread, &engine, &font, 0)
+            .await?
+            .expect("open font face");
+        assert_ne!(face.map_char(u32::from('A')), 0);
+        Ok(())
+    }
+}

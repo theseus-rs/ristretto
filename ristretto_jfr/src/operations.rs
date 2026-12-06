@@ -86,7 +86,7 @@ pub struct AssembleResult {
 ///
 /// # Errors
 /// Returns an error if `repository` does not exist, contains no `.jfr` files, contains invalid
-/// chunks, or if writing `output` fails.
+/// chunks, or if `output` already exists or cannot be written.
 pub fn assemble(repository: &Path, output: &Path) -> Result<AssembleResult> {
     if !repository.exists() {
         return Err(Error::InvalidArgument(format!(
@@ -133,7 +133,13 @@ pub fn assemble(repository: &Path, output: &Path) -> Result<AssembleResult> {
     {
         fs::create_dir_all(parent)?;
     }
-    let mut out_file = File::create(output)?;
+    let mut out_file = File::create_new(output).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::InvalidArgument(format!("file '{}' already exists", output.display()))
+        } else {
+            Error::Io(error)
+        }
+    })?;
     let mut total_bytes = 0u64;
     let mut source_files = Vec::with_capacity(keyed.len());
     for (_, path, bytes) in keyed {
@@ -202,7 +208,7 @@ pub struct DisassembleResult {
 ///
 /// # Errors
 /// Returns an error if the recording cannot be parsed, if the split parameters would not split
-/// the recording into more than one file, or if writing output files fails.
+/// the recording into more than one file, or if any output file already exists or cannot be written.
 pub fn disassemble(input: &Path, options: &DisassembleOptions) -> Result<DisassembleResult> {
     let recording = Recording::open(input)?;
     let chunks = recording.chunks();
@@ -268,11 +274,25 @@ pub fn disassemble(input: &Path, options: &DisassembleOptions) -> Result<Disasse
         .unwrap_or("recording");
     let digits = (groups.len().saturating_sub(1)).to_string().len();
 
+    let paths: Vec<_> = (0..groups.len())
+        .map(|idx| {
+            options
+                .output_dir
+                .join(format!("{stem}_{idx:0digits$}.jfr"))
+        })
+        .collect();
+    for path in &paths {
+        if path.try_exists()? {
+            return Err(Error::InvalidArgument(format!(
+                "can't create disassembled file {}, a file with that name already exist",
+                std::path::absolute(path)?.display()
+            )));
+        }
+    }
+
     let mut written = Vec::with_capacity(groups.len());
-    for (idx, group) in groups.iter().enumerate() {
-        let filename = format!("{stem}_{idx:0digits$}.jfr");
-        let path = options.output_dir.join(filename);
-        let mut out_file = File::create(&path)?;
+    for (group, path) in groups.iter().zip(paths) {
+        let mut out_file = File::create_new(&path)?;
         let mut bytes_written = 0u64;
         for chunk in group {
             out_file.write_all(chunk.raw_bytes())?;

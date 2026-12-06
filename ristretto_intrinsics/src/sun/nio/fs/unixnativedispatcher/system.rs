@@ -11,7 +11,7 @@ use ristretto_classfile::VersionSpecification::Any;
 #[cfg(target_family = "unix")]
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 #[cfg(target_family = "unix")]
-use ristretto_classfile::{JAVA_11, JAVA_25};
+use ristretto_classfile::{JAVA_11, JAVA_24};
 use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
@@ -354,8 +354,8 @@ pub async fn getpwuid<T: Thread + 'static>(
 #[intrinsic_method("sun/nio/fs/UnixNativeDispatcher.init()I", Any)]
 pub fn init<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    if vm.java_class_file_version() >= &JAVA_25 {
-        // JDK 25 removed the futimes/futimens/lutimes capability bits and reassigned
+    if vm.java_class_file_version() >= &JAVA_24 {
+        // JDK 24 removed the futimes/futimens/lutimes capability bits and reassigned
         // bit 3 to extended attributes.
         let capabilities = SupportsFlags::OPENAT.bits() | (1 << 3);
         #[cfg(target_os = "linux")]
@@ -369,17 +369,11 @@ pub fn init<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Res
         return Ok(Some(Value::Int(capabilities)));
     }
 
-    #[cfg_attr(
-        not(any(target_family = "unix", target_os = "macos", target_os = "linux")),
-        expect(unused_mut)
-    )]
-    let mut capabilities = SupportsFlags::empty();
-
-    #[cfg(target_family = "unix")]
+    let mut capabilities = SupportsFlags::FUTIMENS | SupportsFlags::XATTR;
+    // Before JDK 24 the openat probe also required futimesat, which macOS lacks.
+    #[cfg(not(target_os = "macos"))]
     {
         capabilities |= SupportsFlags::OPENAT;
-        capabilities |= SupportsFlags::FUTIMENS;
-        capabilities |= SupportsFlags::XATTR;
     }
 
     #[cfg(target_os = "macos")]
@@ -613,19 +607,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_init() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init(thread, Parameters::default())?;
-        let value = result.expect("init result");
-        if let Value::Int(bits) = value {
-            #[cfg(target_family = "unix")]
-            {
-                let flags = SupportsFlags::from_bits_truncate(bits);
-                assert!(flags.contains(SupportsFlags::OPENAT));
-                assert!(flags.contains(SupportsFlags::FUTIMENS));
-            }
-            #[cfg(not(target_family = "unix"))]
-            assert_eq!(bits, 0);
-        }
+        let (_vm, thread) = crate::test::java25_thread().await?;
+        let bits = init(thread, Parameters::default())?
+            .expect("capabilities")
+            .as_i32()?;
+        let flags = SupportsFlags::from_bits_truncate(bits);
+        assert!(flags.contains(SupportsFlags::OPENAT));
+        assert_ne!(bits & (1 << 3), 0, "extended attributes on JDK 25");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn java11_directory_stream_capabilities() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        let bits = init(thread, Parameters::default())?
+            .expect("capabilities")
+            .as_i32()?;
+        let flags = SupportsFlags::from_bits_truncate(bits);
+        assert_eq!(
+            flags.contains(SupportsFlags::OPENAT),
+            !cfg!(target_os = "macos")
+        );
+        assert!(flags.contains(SupportsFlags::FUTIMENS));
         Ok(())
     }
 

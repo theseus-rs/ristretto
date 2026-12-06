@@ -93,6 +93,7 @@ impl ResolvedFieldRef {
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -109,6 +110,7 @@ impl ResolvedFieldRef {
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -123,6 +125,7 @@ impl ResolvedFieldRef {
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",
@@ -145,6 +148,7 @@ impl ResolvedFieldRef {
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
+        target_pointer_width = "64",
         not(any(
             target_arch = "mips",
             target_arch = "mips64",

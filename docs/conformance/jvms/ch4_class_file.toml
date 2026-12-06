@@ -961,7 +961,7 @@ id = "JVMS.4.7.30.NESTED_ATTRIBUTES"
 spec = ["s4_7_30"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
-expect = "Each record component has its own name, field descriptor and attributes, including its generic signature if present."
+expect = "Record components retain their declarations, generic signatures and annotated type arguments. Their reflective accessors preserve method annotations and return the stored value."
 
 [[case]]
 id = "JVMS.4.7.31"
@@ -2697,4 +2697,4 @@ id = "JVMS.4.10.2.SUBROUTINE_DEEP"
 spec = ["s4_10_2"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Legacy v49 nested jsr/ret subroutines execute identically across interpreter and JIT."
+expect = "Legacy v49 nested jsr/ret subroutines preserve return addresses. Typed and catch-all handlers inside a shared subroutine return to the correct jsr_w or jsr caller."

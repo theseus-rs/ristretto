@@ -94,8 +94,8 @@ pub fn tesselate_fill_native<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let clip_height = parameters.pop_int()?;
-    let clip_width = parameters.pop_int()?;
+    let clip_high_y = parameters.pop_int()?;
+    let clip_high_x = parameters.pop_int()?;
     let clip_low_y = parameters.pop_int()?;
     let clip_low_x = parameters.pop_int()?;
     let winding_rule = parameters.pop_int()?;
@@ -120,14 +120,7 @@ pub fn tesselate_fill_native<T: Thread + 'static>(
     } else {
         WIND_NON_ZERO
     };
-    if clip_width > 0 && clip_height > 0 {
-        iter.set_clip_box(
-            clip_low_x,
-            clip_low_y,
-            clip_low_x.saturating_add(clip_width),
-            clip_low_y.saturating_add(clip_height),
-        );
-    }
+    iter.set_clip_box(clip_low_x, clip_low_y, clip_high_x, clip_high_y);
     let count = usize::try_from(op_cnt).unwrap_or(0);
     feed_jules_ops(&mut iter, &points, &ops, count);
 
@@ -144,8 +137,8 @@ pub fn tesselate_stroke_native<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let clip_height = parameters.pop_int()?;
-    let clip_width = parameters.pop_int()?;
+    let clip_high_y = parameters.pop_int()?;
+    let clip_high_x = parameters.pop_int()?;
     let clip_low_y = parameters.pop_int()?;
     let clip_low_x = parameters.pop_int()?;
     let _m12 = parameters.pop_double()?;
@@ -182,14 +175,7 @@ pub fn tesselate_stroke_native<T: Thread + 'static>(
     // Expand each stroked segment into a quad outline and tessellate with NON_ZERO winding.
     let mut iter = ShapeSpanIteratorState::default();
     iter.rule = WIND_NON_ZERO;
-    if clip_width > 0 && clip_height > 0 {
-        iter.set_clip_box(
-            clip_low_x,
-            clip_low_y,
-            clip_low_x.saturating_add(clip_width),
-            clip_low_y.saturating_add(clip_height),
-        );
-    }
+    iter.set_clip_box(clip_low_x, clip_low_y, clip_high_x, clip_high_y);
 
     let mut path_iter = ShapeSpanIteratorState::default();
     feed_jules_ops(
@@ -223,6 +209,75 @@ pub fn tesselate_stroke_native<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fill_respects_exclusive_clip_coordinates() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        // The first side is a straight cubic. JulesPathBuf encodes its input in 24.8.
+        let points = [0, 0, 2, 0, 6, 0, 8, 0, 8, 8, 0, 8].map(|p| 256 * p);
+        let path = Value::new_object(vm.garbage_collector(), Reference::from(points.to_vec()));
+        let ops = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0i8, 2, 1, 1, 3]),
+        );
+        for (clip, expected) in [
+            ([2, 3, 5, 7], vec![1, 2, 3, 5, 7]),
+            ([3, 1, 3, 6], vec![0; 5]),
+            ([-3, -2, 0, 0], vec![0; 5]),
+        ] {
+            let mut args = vec![
+                path.clone(),
+                ops.clone(),
+                Value::Int(12),
+                Value::Int(5),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(1),
+            ];
+            args.extend(clip.map(Value::Int));
+            let value = tesselate_fill_native(thread.clone(), Parameters::new(args))?.unwrap();
+            let traps = value.as_int_vec_ref()?;
+            assert_eq!(traps.get(..5), Some(expected.as_slice()));
+            if expected.first() == Some(&1) {
+                let fixed = [3, 7, 2, 3, 2, 7, 5, 3, 5, 7].map(|n| n * 65_536);
+                assert_eq!(traps.get(5..), Some(fixed.as_slice()));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stroke_clips_both_edges_of_a_vertical_line() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let path = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from([5, 1, 5, 8].map(|n| 256 * n).to_vec()),
+        );
+        let ops = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8, 1]));
+        let mut args = vec![
+            path,
+            ops,
+            Value::Int(4),
+            Value::Int(2),
+            Value::Object(None),
+            Value::Int(0),
+            Value::Double(4.0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(10.0),
+            Value::Object(None),
+            Value::Int(0),
+        ];
+        // Dash offset and the six components of the identity transform.
+        args.extend([0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(Value::Double));
+        args.extend([4, 3, 6, 6].map(Value::Int));
+        let value = tesselate_stroke_native(thread, Parameters::new(args))?.unwrap();
+        assert_eq!(
+            value.as_int_vec_ref()?.get(..5),
+            Some([1, 4, 3, 6, 6].as_slice())
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_tesselate_fill_native() -> Result<()> {
