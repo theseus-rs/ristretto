@@ -1,0 +1,72 @@
+version = 2
+suite = "tools/jar"
+id_prefix = "TOOL.JAR."
+
+[spec]
+jar = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jar.html"
+
+[[case]]
+id = "TOOL.JAR.CREATE_CLASSIC"
+spec = ["jar"]
+java = "$all"
+tool = "jar"
+oracle = "exit_code"
+tool_args = ["cf", "{work_dir}/app.jar", "-C", "{class_dir}", "Sample.class"]
+expect_files = ["app.jar"]
+expect = "Creates a valid JAR archive using classic short options containing the compiled class file."
+
+[[case]]
+id = "TOOL.JAR.LIST_TABLE"
+spec = ["jar"]
+java = "$all"
+tool = "jar"
+oracle = "differential"
+tool_args = ["tf", "{class_dir}/agent.jar"]
+expect = "Lists archive entries in the same order and format as the reference jar tool."
+
+[[case]]
+id = "TOOL.JAR.CREATE_LONG_OPTIONS_MAIN"
+spec = ["jar"]
+java = "$jdk11_plus"
+tool = "jar"
+oracle = "exit_code"
+tool_args = [
+  "--create",
+  "--file",
+  "{work_dir}/entry.jar",
+  "--main-class",
+  "Entry",
+  "-C",
+  "{class_dir}",
+  "Entry.class",
+]
+expect_files = ["entry.jar"]
+expect = "Creates an executable JAR archive using GNU-style long options and --main-class."
+
+[[case]]
+id = "TOOL.JAR.CREATE_MODULAR_ARCHIVE"
+spec = ["jar"]
+java = "$jdk11_plus"
+tool = "jar"
+oracle = "exit_code"
+tool_args = [
+  "--create",
+  "--file",
+  "{work_dir}/mod.jar",
+  "--module-version",
+  "1.2.3",
+  "-C",
+  "{class_dir}/modules/com.example.jarmod",
+  ".",
+]
+expect_files = ["mod.jar"]
+expect = "Creates a modular JAR archive with --module-version from compiled module classes."
+
+[[case]]
+id = "TOOL.JAR.INVALID_OPTION_ERROR"
+spec = ["jar"]
+java = "$all"
+tool = "jar"
+oracle = "exit_code"
+tool_args = ["--no-such-jar-option"]
+expect = "Exits with a non-zero status matching the reference tool when passed an unknown option."

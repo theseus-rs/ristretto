@@ -38,3 +38,35 @@ java = "$jdk11_plus"
 jvm_args = ["--add-exports=java.instrument/sun.instrument=ALL-UNNAMED", "--add-opens=java.instrument/sun.instrument=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "InstrumentationImpl.loadAgent invokes agentmain with the manifest capabilities and resolves a relative Boot-Class-Path companion through the bootstrap loader."
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_IS_MODIFIABLE_AND_COUNT"
+spec = ["inst"]
+java = "$all"
+jvm_args = ["-javaagent:{class_dir}/agent.jar"]
+evidence = ["Test.java#main"]
+expect = "Instrumentation.isModifiableClass returns false for primitives and arrays, and addTransformer/removeTransformer controls exact retransformation delivery."
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_FORBIDDEN_REDEFINE_ATTRS"
+spec = ["inst"]
+java = "$jdk17_plus"
+jvm_args = ["-javaagent:{class_dir}/agent.jar"]
+evidence = ["Test.java#main"]
+expect = "Instrumentation.redefineClasses rejects prohibited NestMembers and PermittedSubclasses attribute changes with UnsupportedOperationException."
+[[case.xfail]]
+java = "$jdk17_plus"
+engine = ["all"]
+reason = "Instrumentation.redefineClasses accepts prohibited NestMembers and PermittedSubclasses attribute changes instead of throwing UnsupportedOperationException"
+
+[[case]]
+id = "API.MODULES.INSTRUMENT_REDEFINE_PARAM_ANNOTATIONS"
+spec = ["inst"]
+java = "$all"
+jvm_args = ["-javaagent:{class_dir}/agent.jar"]
+evidence = ["Test.java#main"]
+expect = "Instrumentation.redefineClasses updates RuntimeVisibleParameterAnnotations so Method.getParameterAnnotations() returns the redefined annotation values."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Instrumentation.redefineClasses does not refresh RuntimeVisibleParameterAnnotations metadata on redefined methods"

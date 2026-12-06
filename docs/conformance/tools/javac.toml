@@ -1,0 +1,41 @@
+version = 2
+suite = "tools/javac"
+id_prefix = "TOOL.JAVAC."
+
+[spec]
+javac = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html"
+
+[[case]]
+id = "TOOL.JAVAC.COMPILE_BASIC_CLASS"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Hello.java"]
+expect_files = ["Hello.class"]
+expect = "Compiles a valid Java source file to a .class file in the -d output directory with exit code 0."
+
+[[case]]
+id = "TOOL.JAVAC.COMPILE_SYNTAX_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Broken.java"]
+expect = "Rejects a syntactically invalid Java source file with a non-zero exit code matching reference javac."
+
+[[case]]
+id = "TOOL.JAVAC.RELEASE_AND_LINT"
+spec = ["javac"]
+java = "$jdk11_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["--release", "11", "-Xlint:unchecked", "-d", "{work_dir}", "{source_dir}/ReleaseTarget.java"]
+expect_files = ["ReleaseTarget.class"]
+expect = "Compiles cleanly with --release 11 and -Xlint flags enabled."

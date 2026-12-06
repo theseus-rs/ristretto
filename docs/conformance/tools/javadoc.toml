@@ -1,0 +1,29 @@
+version = 2
+suite = "tools/javadoc"
+id_prefix = "TOOL.JAVADOC."
+
+[spec]
+javadoc = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/javadoc.html"
+
+[[case]]
+id = "TOOL.JAVADOC.GENERATE_PACKAGE_HTML"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}/doc", "{source_dir}/demo/Greeter.java"]
+expect_files = ["doc/index.html", "doc/demo/Greeter.html"]
+expect = "Generates standard HTML API documentation files for a documented public class."
+
+[[case]]
+id = "TOOL.JAVADOC.INVALID_SOURCE_ERROR"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}/doc", "{source_dir}/MissingFile.java"]
+expect = "Exits with a non-zero status matching reference javadoc when given a nonexistent source file."

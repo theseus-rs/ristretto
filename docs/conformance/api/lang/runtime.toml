@@ -305,3 +305,98 @@ spec = ["lang"]
 java = ["8"]
 evidence = ["Test.java#main"]
 expect = "Plain and volatile Unsafe reads and writes agree with reflection for all primitive and reference types in fields and at nonzero array indices."
+
+[[case]]
+id = "API.LANG.CLASS_SIMPLE_AND_ENCLOSING_NAME"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.getSimpleName, getCanonicalName, getEnclosingClass, getEnclosingMethod, isMemberClass, isLocalClass, and isAnonymousClass match spec across nested, local, anonymous, array, and primitive types."
+
+[[case]]
+id = "API.LANG.PACKAGE_METADATA_AND_ANNOTATIONS"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ClassLoader.definePackage and getPackages expose non-null Package objects with accurate specification metadata and isCompatibleWith semantic version comparison."
+
+[[case]]
+id = "API.LANG.SYSTEM_LOGGER_FINDER"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "System.LoggerFinder.getLoggerFinder() and System.getLogger resolve default and resource-bundle loggers without initialization errors."
+
+[[case]]
+id = "API.LANG.STACK_WALKER_CALLER_AND_HIDDEN"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "StackWalker.getCallerClass identifies the direct caller across direct and reflective calls, and SHOW_HIDDEN_FRAMES exposes synthetic lambda frames."
+
+[[case]]
+id = "API.LANG.STACK_WALKER_HIDES_LAMBDA_FRAMES"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Default StackWalker omits hidden synthetic lambda frames when SHOW_HIDDEN_FRAMES is not enabled."
+[[case.xfail]]
+java = "$jdk11_plus"
+engine = ["all"]
+reason = "Default StackWalker leaks synthetic $$Lambda frames instead of hiding them when Option.SHOW_HIDDEN_FRAMES is unset"
+
+[[case]]
+id = "API.LANG.STACK_TRACE_ELEMENT_MODULE_INFO"
+spec = ["lang"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "StackTraceElement preserves module name, module version, and class loader name across formatting, serialization, and live JDK stack frames."
+
+[[case]]
+id = "API.LANG.PROCESS_BUILDER_AND_HANDLE"
+spec = ["lang"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "ProcessHandle.current(), of(pid), and info() report live process metadata alongside ProcessBuilder environment and error-stream configuration."
+
+[[case]]
+id = "API.LANG.CONSTANT_DESCRIPTORS"
+spec = ["lang"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "java.lang.constant ClassDesc, MethodTypeDesc, DirectMethodHandleDesc, and DynamicConstantDesc parse descriptors and resolve against MethodHandles.Lookup."
+
+[[case]]
+id = "API.LANG.UNICODE_CASING_AND_SURROGATES"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Character and String special casing (sharp-s, Turkish dotted/dotless I, Greek final sigma, title case) and supplementary surrogate code points obey Unicode semantics."
+
+[[case]]
+id = "API.LANG.THREAD_BUILDER_AND_DURATION"
+spec = ["lang"]
+java = "$jdk21_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Thread.ofPlatform(), Thread.ofVirtual(), named builders, Thread.join(Duration), and Thread.sleep(Duration) execute cleanly."
+
+[[case]]
+id = "API.LANG.SCOPED_VALUES_NESTING"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "ScopedValue.where bindings nest, restore on scope exit, and do not leak to unrelated spawned platform threads."
+
+[[case]]
+id = "API.LANG.CLASSLOADER_GET_PACKAGES_NON_NULL"
+spec = ["lang"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Package.getPackages() and ClassLoader.getPackages() return arrays containing no null entries and include java.lang."
+[[case.xfail]]
+java = ["8"]
+engine = ["all"]
+reason = "Package.getPackages() on Java 8 omits bootstrap package java.lang"

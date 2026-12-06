@@ -1,0 +1,22 @@
+# Java SE 8-25 java.rmi conformance catalog (api/modules/rmi).
+version = 2
+suite = "api/modules/rmi"
+id_prefix = "API.RMI."
+inventory = true
+
+[spec]
+rmi = "https://docs.oracle.com/en/java/javase/25/docs/api/java.rmi/java/rmi/package-summary.html"
+
+[[case]]
+id = "API.RMI.REGISTRY_AND_LOOPBACK_CALL"
+spec = ["rmi"]
+java = "$all"
+isolated = true
+contended = true
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "LocateRegistry and UnicastRemoteObject export, bind, look up, invoke remote methods, and propagate runtime exceptions over loopback."
+[[case.xfail]]
+java = "$jdk11_plus"
+engine = ["all"]
+reason = "sun.rmi.transport.GC fails to load native library 'rmi' with UnsatisfiedLinkError and leaves RMI transport threads open"

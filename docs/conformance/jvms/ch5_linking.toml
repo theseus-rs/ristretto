@@ -548,3 +548,97 @@ spec = ["s5_5"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Reading compile-time constant fields does not initialize declaring classes or interfaces, whereas non-constant static fields do."
+
+[[case]]
+id = "JVMS.5.3.FORNAME_SLASH_NAME"
+spec = ["s5_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.forName rejects internal slash-separated binary names and slash-separated array descriptors with ClassNotFoundException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Class.forName accepts slash-separated internal class names instead of throwing ClassNotFoundException"
+
+[[case]]
+id = "JVMS.5.3.FORNAME_NON_LINKING"
+spec = ["s5_3", "s5_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.forName with initialize=false loads a class with an unresolvable method parameter type without error, deferring NoClassDefFoundError until reflective method inspection."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Class.getDeclaredMethods leaks raw ClassNotFoundException instead of wrapping missing parameter types in NoClassDefFoundError"
+
+[[case]]
+id = "JVMS.5.3.3.ARRAY_MODIFIERS"
+spec = ["s5_3_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Array class modifiers match the accessibility of their component type combined with abstract and final, while primitive arrays are public abstract final."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Array classes always report public abstract final modifiers instead of inheriting component type accessibility"
+
+[[case]]
+id = "JVMS.5.3.2.LOADER_NULL_AND_EXCEPTION"
+spec = ["s5_3_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "When a custom ClassLoader returns null or throws from loadClass during symbolic resolution, the VM propagates the failure cleanly rather than raising InternalError."
+
+[[case]]
+id = "JVMS.5.5.REFLECT_CLINIT_ERROR"
+spec = ["s5_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reflective Method.invoke, Field.getInt, and Constructor.newInstance propagate ExceptionInInitializerError on first failed <clinit> and NoClassDefFoundError thereafter."
+
+[[case]]
+id = "JVMS.5.7.EXIT_FROM_WORKER_THREAD"
+spec = ["s5_7"]
+java = "$all"
+isolated = true
+oracle = "exit_code"
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "Invoking System.exit from a worker thread terminates the VM with the requested exit code without allowing a main thread blocked in join() to resume."
+[[case.xfail]]
+java = "$all"
+engine = ["int"]
+reason = "In interpreted mode System.exit from a worker thread allows main blocked in join() to resume before VM termination"
+
+[[case]]
+id = "JVMS.5.3.2.SYMBOLIC_RESOLUTION_BROKEN_LOADER"
+spec = ["s5_3_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Bytecode symbolic resolution handles a user-defined ClassLoader returning null or throwing an exception by raising LinkageError/ClassNotFoundException or the loader exception rather than InternalError."
+
+[[case]]
+id = "JVMS.5.3.2.PARALLEL_CAPABLE_DELEGATION"
+spec = ["s5_3_2"]
+java = "$all"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Two ClassLoader.registerAsParallelCapable() class loaders cross-delegating concurrently from separate threads resolve classes cleanly without deadlocking."
+
+[[case]]
+id = "JVMS.5.4.3.6.INDY_BOOTSTRAP_ONCE"
+spec = ["s5_4_3_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "An invokedynamic instruction invokes its bootstrap method once and reuses the linked CallSite on subsequent invocations."
+
+[[case]]
+id = "JVMS.5.3.4.LOADER_CONSTRAINT_LINKAGE"
+spec = ["s5_3_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Overriding a method whose return type resolves to two distinct classes with the same name across parent and child loaders triggers LinkageError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "VM does not enforce JVMS 5.3.4 class-loader constraints on overridden method return types across distinct class loaders"

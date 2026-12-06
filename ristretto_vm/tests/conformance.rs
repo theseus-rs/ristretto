@@ -11,6 +11,15 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod common;
+#[cfg(not(target_family = "wasm"))]
+#[path = "conformance_support/display.rs"]
+mod display;
+#[cfg(not(target_family = "wasm"))]
+#[path = "conformance_support/native.rs"]
+mod native;
+#[cfg(not(target_family = "wasm"))]
+#[path = "conformance_support/tools.rs"]
+mod tools;
 
 #[cfg(not(target_family = "wasm"))]
 use common::{java, process, toml};
@@ -74,6 +83,7 @@ enum OracleMode {
 enum Engine {
     Int,
     Jit,
+    Cli,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -82,6 +92,7 @@ impl Engine {
         match self {
             Self::Int => "int",
             Self::Jit => "jit",
+            Self::Cli => "cli",
         }
     }
 
@@ -100,6 +111,10 @@ struct XfailRule {
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "catalog case flags mirror independent boolean TOML options"
+)]
 struct ConformanceCase {
     id: String,
     suite: String,
@@ -119,6 +134,17 @@ struct ConformanceCase {
     oracle: OracleMode,
     isolated: bool,
     contended: bool,
+    headful: bool,
+    skip_compile: bool,
+    native_libs: Vec<String>,
+    tool: Option<String>,
+    tool_args: Vec<String>,
+    tool_stdin: Option<String>,
+    expect_exit_code: Option<i32>,
+    stdout_contains: Vec<String>,
+    stderr_contains: Vec<String>,
+    stdout_excludes: Vec<String>,
+    expect_files: Vec<String>,
     timeout: Duration,
     xfails: Vec<XfailRule>,
 }
@@ -372,10 +398,11 @@ impl HarnessConfig {
         {
             "int" => vec![Engine::Int],
             "jit" => vec![Engine::Jit],
-            "all" | "" => vec![Engine::Int, Engine::Jit],
+            "cli" => vec![Engine::Cli],
+            "all" | "" => vec![Engine::Int, Engine::Jit, Engine::Cli],
             other => {
                 return Err(InternalError(format!(
-                    "invalid CONFORMANCE_ENGINE '{other}', expected int, jit, or all"
+                    "invalid CONFORMANCE_ENGINE '{other}', expected int, jit, cli, or all"
                 )));
             }
         };
@@ -463,6 +490,7 @@ fn conformance_tests() -> Result<()> {
 
     let passed = AtomicUsize::new(0);
     let xfailed = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
     let records: Arc<Mutex<Vec<ResultRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let failures: Arc<Mutex<Vec<ResultRecord>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -478,10 +506,12 @@ fn conformance_tests() -> Result<()> {
     pool.install(|| {
         all_cases.par_iter().for_each(|case| {
             run_conformance_case(
+                workspace_dir,
                 case,
                 &config.engines,
                 &passed,
                 &xfailed,
+                &skipped,
                 &records,
                 &failures,
             );
@@ -499,10 +529,11 @@ fn conformance_tests() -> Result<()> {
     let failed_records = std::mem::take(&mut *failures.lock().expect("failures lock"));
     let passed_count = passed.load(Ordering::Relaxed);
     let xfail_count = xfailed.load(Ordering::Relaxed);
+    let skip_count = skipped.load(Ordering::Relaxed);
     let fail_count = failed_records.len();
 
     info!(
-        "Conformance summary: {passed_count} passed, {xfail_count} xfailed, {fail_count} failed/xpassed"
+        "Conformance summary: {passed_count} passed, {xfail_count} xfailed, {skip_count} skipped, {fail_count} failed/xpassed"
     );
     if fail_count > 0 {
         error!("=== Conformance failures / unexpected passes ===");
@@ -745,6 +776,10 @@ fn argument_sets(specification: &str) -> Vec<Vec<String>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "catalog case flags mirror independent boolean TOML options"
+)]
 struct RawCaseSpec {
     id: String,
     suite: String,
@@ -760,6 +795,17 @@ struct RawCaseSpec {
     oracle: OracleMode,
     isolated: bool,
     contended: bool,
+    headful: bool,
+    skip_compile: bool,
+    native_libs: Vec<String>,
+    tool: Option<String>,
+    tool_args: Vec<String>,
+    tool_stdin: Option<String>,
+    expect_exit_code: Option<i32>,
+    stdout_contains: Vec<String>,
+    stderr_contains: Vec<String>,
+    stdout_excludes: Vec<String>,
+    expect_files: Vec<String>,
     timeout: Duration,
     xfails: Vec<XfailRule>,
     has_suite_support: bool,
@@ -925,13 +971,48 @@ fn parse_single_case(
         .get("contended")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
+    let headful = case
+        .get("headful")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let skip_compile = case
+        .get("skip_compile")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let string_array = |key: &str| -> Vec<String> {
+        case.get(key)
+            .and_then(toml::Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+    };
+    let native_libs = string_array("native_libs");
+    let tool = case
+        .get("tool")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
+    let tool_args = string_array("tool_args");
+    let tool_stdin = case
+        .get("tool_stdin")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
+    let expect_exit_code = case
+        .get("expect_exit_code")
+        .and_then(toml::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+    let stdout_contains = string_array("stdout_contains");
+    let stderr_contains = string_array("stderr_contains");
+    let stdout_excludes = string_array("stdout_excludes");
+    let expect_files = string_array("expect_files");
     let timeout = Duration::from_secs(
         case.get("timeout_secs")
             .and_then(toml::Value::as_i64)
             .and_then(|v| u64::try_from(v).ok())
             .unwrap_or(120),
     );
-    let xfails = parse_xfails(case, sets, &id)?;
+    let xfails = parse_xfails(case, sets, &id, tool.is_some())?;
 
     for java_version in versions {
         if let Some(filter_set) = &config.java_filter
@@ -961,6 +1042,17 @@ fn parse_single_case(
             oracle,
             isolated,
             contended,
+            headful,
+            skip_compile,
+            native_libs: native_libs.clone(),
+            tool: tool.clone(),
+            tool_args: tool_args.clone(),
+            tool_stdin: tool_stdin.clone(),
+            expect_exit_code,
+            stdout_contains: stdout_contains.clone(),
+            stderr_contains: stderr_contains.clone(),
+            stdout_excludes: stdout_excludes.clone(),
+            expect_files: expect_files.clone(),
             timeout,
             xfails: xfails.clone(),
             has_suite_support,
@@ -1037,6 +1129,17 @@ fn load_conformance_cases(
             oracle: item.oracle,
             isolated: item.isolated,
             contended: item.contended,
+            headful: item.headful,
+            skip_compile: item.skip_compile,
+            native_libs: item.native_libs,
+            tool: item.tool,
+            tool_args: item.tool_args,
+            tool_stdin: item.tool_stdin,
+            expect_exit_code: item.expect_exit_code,
+            stdout_contains: item.stdout_contains,
+            stderr_contains: item.stderr_contains,
+            stdout_excludes: item.stdout_excludes,
+            expect_files: item.expect_files,
             timeout: item.timeout,
             xfails: item.xfails,
         });
@@ -1050,6 +1153,7 @@ fn parse_xfails(
     case: &toml::Value,
     sets: &BTreeMap<String, Vec<String>>,
     id: &str,
+    is_tool: bool,
 ) -> Result<Vec<XfailRule>> {
     let Some(arr) = case.get("xfail").and_then(toml::Value::as_array) else {
         return Ok(Vec::new());
@@ -1073,9 +1177,16 @@ fn parse_xfails(
                 "jit" => {
                     engines.insert(Engine::Jit);
                 }
+                "cli" => {
+                    engines.insert(Engine::Cli);
+                }
                 "all" => {
-                    engines.insert(Engine::Int);
-                    engines.insert(Engine::Jit);
+                    if is_tool {
+                        engines.insert(Engine::Cli);
+                    } else {
+                        engines.insert(Engine::Int);
+                        engines.insert(Engine::Jit);
+                    }
                 }
                 other => {
                     return Err(InternalError(format!(
@@ -1107,7 +1218,7 @@ fn latest_java_mtime(dir: &Path) -> Result<Option<SystemTime>> {
             && entry
                 .path()
                 .extension()
-                .is_some_and(|ext| ext == "java" || ext == "mf")
+                .is_some_and(|ext| matches!(ext.to_str(), Some("java" | "mf" | "c" | "h")))
         {
             let mtime = entry
                 .metadata()
@@ -1290,35 +1401,53 @@ fn compile_support_and_cases(
             extra_cp.push(suite_cp.clone());
         }
         let java8_bytecode = case.java_release.is_none() && case.java_version == "8";
-        let output = if case.main_module.is_some() {
-            let module_src_dir = case.source_dir.join("modules");
+        let module_src_dir = case.source_dir.join("modules");
+        if case.skip_compile {
+            fs::create_dir_all(&case.class_dir)?;
+        } else if case.main_module.is_some() || (case.tool.is_some() && module_src_dir.is_dir()) {
             let module_out_dir = case.class_dir.join("modules");
             let sources = collect_java_sources(&module_src_dir)?;
-            java::compile_modules(
-                &case.java_home,
-                &case.source_dir,
-                &module_src_dir,
-                &module_out_dir,
-                &sources,
-                &case.javac_args,
-                case.java_release.as_deref(),
-                Duration::from_secs(120),
-            )?
+            if !sources.is_empty() {
+                let output = java::compile_modules(
+                    &case.java_home,
+                    &case.source_dir,
+                    &module_src_dir,
+                    &module_out_dir,
+                    &sources,
+                    &case.javac_args,
+                    case.java_release.as_deref(),
+                    Duration::from_secs(120),
+                )?;
+                trace!("Compiled {}: {}", case.display_name(), output.stdout);
+            }
         } else {
             let sources = collect_java_sources(&case.source_dir)?;
-            java::compile_sources_with_args(
+            if sources.is_empty() {
+                fs::create_dir_all(&case.class_dir)?;
+            } else {
+                let output = java::compile_sources_with_args(
+                    &case.java_home,
+                    &case.source_dir,
+                    &case.class_dir,
+                    &sources,
+                    &extra_cp,
+                    &case.javac_args,
+                    case.java_release.as_deref(),
+                    java8_bytecode,
+                    Duration::from_secs(120),
+                )?;
+                trace!("Compiled {}: {}", case.display_name(), output.stdout);
+            }
+        }
+        for native_src in &case.native_libs {
+            let src_path = case.source_dir.join(native_src);
+            native::compile_native_lib(
                 &case.java_home,
-                &case.source_dir,
+                &src_path,
                 &case.class_dir,
-                &sources,
-                &extra_cp,
-                &case.javac_args,
-                case.java_release.as_deref(),
-                java8_bytecode,
                 Duration::from_secs(120),
-            )?
-        };
-        trace!("Compiled {}: {}", case.display_name(), output.stdout);
+            )?;
+        }
         let agent_manifest = case.source_dir.join("agent_manifest.mf");
         if agent_manifest.is_file() {
             let tmp_jar = case.class_dir.with_extension("agent.tmp.jar");
@@ -1343,16 +1472,95 @@ fn compile_support_and_cases(
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single conformance dispatch handling tool, headful skip, and VM engines"
+)]
 fn run_conformance_case(
+    workspace_dir: &Path,
     case: &ConformanceCase,
     engines: &[Engine],
     passed: &AtomicUsize,
     xfailed: &AtomicUsize,
+    skipped: &AtomicUsize,
     records: &Mutex<Vec<ResultRecord>>,
     failures: &Mutex<Vec<ResultRecord>>,
 ) {
     let name = case.display_name();
     trace!("Running conformance {name}");
+
+    if let Some(tool) = &case.tool {
+        if !engines.contains(&Engine::Cli) {
+            return;
+        }
+        let start = Instant::now();
+        let oracle_str = match case.oracle {
+            OracleMode::Differential => "differential",
+            OracleMode::Spec => "spec",
+            OracleMode::ExitCode => "exit_code",
+        };
+        let run_result = tools::execute_tool_case(&tools::ToolExecution {
+            workspace_dir,
+            tool,
+            java_home: &case.java_home,
+            java_version: &case.java_version,
+            source_dir: &case.source_dir,
+            class_dir: &case.class_dir,
+            tool_args: &case.tool_args,
+            tool_stdin: case.tool_stdin.as_deref(),
+            oracle: oracle_str,
+            expect_exit_code: case.expect_exit_code,
+            stdout_contains: &case.stdout_contains,
+            stderr_contains: &case.stderr_contains,
+            stdout_excludes: &case.stdout_excludes,
+            expect_files: &case.expect_files,
+            timeout: case.timeout,
+        });
+        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        record_outcome(
+            case,
+            Engine::Cli,
+            run_result,
+            duration_ms,
+            passed,
+            xfailed,
+            records,
+            failures,
+        );
+        return;
+    }
+
+    let vm_engines: Vec<Engine> = engines
+        .iter()
+        .copied()
+        .filter(|e| !matches!(e, Engine::Cli))
+        .collect();
+    if vm_engines.is_empty() {
+        return;
+    }
+
+    if case.headful && !display::has_graphical_display(&case.java_home) {
+        let mut rec_guard = records.lock().expect("records lock");
+        for &engine in &vm_engines {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                "SKIP ({}) {name}: no graphical display available",
+                engine.as_str()
+            );
+            rec_guard.push(ResultRecord {
+                id: case.id.clone(),
+                suite: case.suite.clone(),
+                fixture: case.fixture_rel.clone(),
+                java: case.java_version.clone(),
+                engine: engine.as_str().to_string(),
+                outcome: Outcome::Skip,
+                duration_ms: 0,
+                diagnostic: Some("no graphical display available".to_string()),
+            });
+        }
+        return;
+    }
 
     let reference = if case.oracle == OracleMode::Spec {
         Ok(None)
@@ -1367,7 +1575,7 @@ fn run_conformance_case(
             error!("{name}: {msg}");
             let mut rec_guard = records.lock().expect("records lock");
             let mut fail_guard = failures.lock().expect("failures lock");
-            for &engine in engines {
+            for &engine in &vm_engines {
                 let rec = ResultRecord {
                     id: case.id.clone(),
                     suite: case.suite.clone(),
@@ -1385,49 +1593,76 @@ fn run_conformance_case(
         }
     };
 
-    for &engine in engines {
+    for &engine in &vm_engines {
         let start = Instant::now();
         let run_result = execute_ristretto(case, engine, reference.as_ref());
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        let xfail_reason = case.xfail_reason(engine);
-        let (outcome, diagnostic) = match (run_result, xfail_reason) {
-            (Ok(()), None) => {
-                passed.fetch_add(1, Ordering::Relaxed);
-                info!("Passed ({}) {name} in {duration_ms}ms", engine.as_str());
-                (Outcome::Pass, None)
-            }
-            (Ok(()), Some(reason)) => {
-                let msg =
-                    format!("Unexpected pass (XPASS) — remove stale xfail (reason was: {reason})");
-                error!("XPASS ({}) {name}: {msg}", engine.as_str());
-                (Outcome::Xpass, Some(msg))
-            }
-            (Err(err), Some(reason)) => {
-                xfailed.fetch_add(1, Ordering::Relaxed);
-                warn!("XFAIL ({}) {name} ({reason}): {err}", engine.as_str());
-                (Outcome::Xfail, Some(format!("xfail ({reason}): {err}")))
-            }
-            (Err(err), None) => {
-                error!("Failed ({}) {name}: {err}", engine.as_str());
-                (Outcome::Fail, Some(err))
-            }
-        };
-
-        let record = ResultRecord {
-            id: case.id.clone(),
-            suite: case.suite.clone(),
-            fixture: case.fixture_rel.clone(),
-            java: case.java_version.clone(),
-            engine: engine.as_str().to_string(),
-            outcome,
+        record_outcome(
+            case,
+            engine,
+            run_result,
             duration_ms,
-            diagnostic,
-        };
-        records.lock().expect("records lock").push(record.clone());
-        if matches!(outcome, Outcome::Fail | Outcome::Xpass) {
-            failures.lock().expect("failures lock").push(record);
+            passed,
+            xfailed,
+            records,
+            failures,
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outcome recording counters and shared result lists"
+)]
+fn record_outcome(
+    case: &ConformanceCase,
+    engine: Engine,
+    run_result: std::result::Result<(), String>,
+    duration_ms: u64,
+    passed: &AtomicUsize,
+    xfailed: &AtomicUsize,
+    records: &Mutex<Vec<ResultRecord>>,
+    failures: &Mutex<Vec<ResultRecord>>,
+) {
+    let name = case.display_name();
+    let xfail_reason = case.xfail_reason(engine);
+    let (outcome, diagnostic) = match (run_result, xfail_reason) {
+        (Ok(()), None) => {
+            passed.fetch_add(1, Ordering::Relaxed);
+            info!("Passed ({}) {name} in {duration_ms}ms", engine.as_str());
+            (Outcome::Pass, None)
         }
+        (Ok(()), Some(reason)) => {
+            let msg =
+                format!("Unexpected pass (XPASS) — remove stale xfail (reason was: {reason})");
+            error!("XPASS ({}) {name}: {msg}", engine.as_str());
+            (Outcome::Xpass, Some(msg))
+        }
+        (Err(err), Some(reason)) => {
+            xfailed.fetch_add(1, Ordering::Relaxed);
+            warn!("XFAIL ({}) {name} ({reason}): {err}", engine.as_str());
+            (Outcome::Xfail, Some(format!("xfail ({reason}): {err}")))
+        }
+        (Err(err), None) => {
+            error!("Failed ({}) {name}: {err}", engine.as_str());
+            (Outcome::Fail, Some(err))
+        }
+    };
+
+    let record = ResultRecord {
+        id: case.id.clone(),
+        suite: case.suite.clone(),
+        fixture: case.fixture_rel.clone(),
+        java: case.java_version.clone(),
+        engine: engine.as_str().to_string(),
+        outcome,
+        duration_ms,
+        diagnostic,
+    };
+    records.lock().expect("records lock").push(record.clone());
+    if matches!(outcome, Outcome::Fail | Outcome::Xpass) {
+        failures.lock().expect("failures lock").push(record);
     }
 }
 
@@ -1459,6 +1694,24 @@ fn expand_case_jvm_args(case: &ConformanceCase) -> Vec<String> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "conformance TOML template placeholder token substituted before JVM invocation"
+)]
+fn expand_case_system_properties(case: &ConformanceCase) -> Vec<(String, String)> {
+    let class_dir = case.class_dir.to_string_lossy();
+    let mut props: Vec<(String, String)> = case
+        .system_properties
+        .iter()
+        .map(|(k, v)| (k.clone(), v.replace("{class_dir}", &class_dir)))
+        .collect();
+    if !case.native_libs.is_empty() && !props.iter().any(|(k, _)| k == "java.library.path") {
+        props.push(("java.library.path".to_string(), class_dir.into_owned()));
+    }
+    props
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
     let start = Instant::now();
     let cps = case_classpaths(case);
@@ -1469,8 +1722,8 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
     ];
     base_args.extend(expand_case_jvm_args(case));
     base_args.extend(
-        case.system_properties
-            .iter()
+        expand_case_system_properties(case)
+            .into_iter()
             .map(|(k, v)| format!("-D{k}={v}")),
     );
     if let Some(main_module) = &case.main_module {
@@ -1607,7 +1860,7 @@ fn run_isolated(
             source_dir: case.source_dir.clone(),
             java_version: case.java_version.clone(),
             jvm_args: expand_case_jvm_args(case),
-            system_properties: case.system_properties.clone(),
+            system_properties: expand_case_system_properties(case),
             arguments: args.clone(),
             interpreted: engine.is_interpreted(),
             worker_threads,
@@ -1788,11 +2041,12 @@ async fn run_vm_invocation(
         builder = builder.main_class(TEST_CLASS_NAME);
     }
     let expanded_jvm_args = expand_case_jvm_args(case);
-    builder = apply_jvm_args(builder, &expanded_jvm_args, &case.system_properties);
+    let expanded_props = expand_case_system_properties(case);
+    builder = apply_jvm_args(builder, &expanded_jvm_args, &expanded_props);
     if !interpreted {
         builder = builder.batch_compilation(false);
     }
-    for (k, v) in &case.system_properties {
+    for (k, v) in &expanded_props {
         builder = builder.add_system_property(k, v);
     }
     let configuration = builder.build().map_err(|e| format!("{e:?}"))?;

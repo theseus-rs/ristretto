@@ -1,0 +1,52 @@
+# Java SE 8-25 JIT compilation and runtime optimization semantics catalog (jvms/jit_runtime).
+version = 2
+suite = "jvms/jit_runtime"
+id_prefix = "JVMS.JIT."
+inventory = true
+
+[spec]
+jvms2 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html"
+jvms6 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html"
+jls15 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html"
+
+[[case]]
+id = "JVMS.JIT.LOOP_OPTIMIZATIONS_AND_BOUNDS"
+spec = ["jvms6", "jls15"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot counted loops with integer wrap-around, range-check boundaries, and hoisted expressions produce identical results to interpreted execution."
+
+[[case]]
+id = "JVMS.JIT.ARITHMETIC_AND_FLOATING_POINT"
+spec = ["jvms6", "jls15"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot JIT execution of MIN_VALUE/-1 division/remainder, divide-by-zero, masked bit shifts, and IEEE 754 NaN/signed-zero/subnormal arithmetic matches JVMS."
+
+[[case]]
+id = "JVMS.JIT.POLYMORPHIC_AND_INLINED_DISPATCH"
+spec = ["jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Monomorphic, bimorphic, and megamorphic virtual and interface dispatch transitions preserve exact target resolution across warm-up and class additions."
+
+[[case]]
+id = "JVMS.JIT.ESCAPE_AND_OBJECT_IDENTITY"
+spec = ["jvms2", "jls15"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Short-lived allocations in hot loops preserve reference inequality, identityHashCode consistency, synchronization semantics, and conditional escape visibility."
+
+[[case]]
+id = "JVMS.JIT.EXCEPTION_UNWIND_AND_OSR"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot exception unwinding releases held monitors reliably and preserves local variables across try/catch/finally and long-running OSR loops."
+
+[[case]]
+id = "JVMS.JIT.INTRINSIC_EDGE_CASES"
+spec = ["jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot calls to System.arraycopy overlapping shifts and ArrayStoreException, Arrays, String, and Integer/Long bit intrinsics match reference semantics."

@@ -1,0 +1,37 @@
+# Java SE 8-25 Object Serialization conformance catalog (api/io_net_security/serialization).
+version = 2
+suite = "api/io_net_security/serialization"
+id_prefix = "API.SER."
+inventory = true
+
+[spec]
+ser = "https://docs.oracle.com/en/java/javase/25/docs/specs/serialization/index.html"
+io = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/ObjectInputStream.html"
+
+[[case]]
+id = "API.SER.OBJECT_GRAPH_AND_CYCLES"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ObjectOutputStream and ObjectInputStream preserve cyclic object graphs, shared reference identity, transient zeroing, and Enum singleton identity."
+
+[[case]]
+id = "API.SER.CUSTOM_HOOKS_AND_EXTERNALIZABLE"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Serialization invokes non-serializable superclass constructors, custom writeObject/readObject, writeReplace/readResolve, and Externalizable hooks per spec."
+
+[[case]]
+id = "API.SER.OBJECT_INPUT_FILTER"
+spec = ["ser", "io"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "ObjectInputFilter allows permitted classes and rejects disallowed classes and oversized arrays with InvalidClassException."
+
+[[case]]
+id = "API.SER.PROXY_AND_RECORD_SERIALIZATION"
+spec = ["ser", "io"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Dynamic Proxies and Records round-trip through ObjectInputStream, and Record deserialization enforces canonical constructor validation with InvalidObjectException."

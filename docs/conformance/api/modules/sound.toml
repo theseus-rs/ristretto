@@ -1,0 +1,23 @@
+# Java SE 8-25 javax.sound conformance catalog (api/modules/sound).
+version = 2
+suite = "api/modules/sound"
+id_prefix = "API.SOUND."
+inventory = true
+
+[spec]
+sampled = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/javax/sound/sampled/package-summary.html"
+midi = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/javax/sound/midi/package-summary.html"
+
+[[case]]
+id = "API.SOUND.SAMPLED_WAV_AU_ROUNDTRIP"
+spec = ["sampled"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "AudioSystem encodes, detects, and decodes PCM audio streams losslessly through WAVE and AU container formats."
+
+[[case]]
+id = "API.SOUND.MIDI_SEQUENCE_SMF_ROUNDTRIP"
+spec = ["midi"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MidiSystem writes and parses Standard MIDI File type 1 sequences preserving resolution, track count, tick length, and MIDI events."

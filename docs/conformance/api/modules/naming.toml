@@ -1,0 +1,15 @@
+# Java SE 8-25 javax.naming (JNDI) conformance catalog (api/modules/naming).
+version = 2
+suite = "api/modules/naming"
+id_prefix = "API.NAMING."
+inventory = true
+
+[spec]
+naming = "https://docs.oracle.com/en/java/javase/25/docs/api/java.naming/javax/naming/package-summary.html"
+
+[[case]]
+id = "API.NAMING.LDAP_AND_COMPOSITE_NAMES"
+spec = ["naming"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CompositeName, CompoundName, LdapName/Rdn escaping, BasicAttributes, and custom InitialContextFactory SPI operate per JNDI spec."

@@ -1,0 +1,46 @@
+version = 2
+suite = "tools/jfr"
+id_prefix = "TOOL.JFR."
+
+[spec]
+jfr = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html"
+
+[[case]]
+id = "TOOL.JFR.HELP_COMMANDS"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "spec"
+tool_args = ["help"]
+stdout_contains = [
+  "print",
+  "summary",
+  "metadata",
+]
+expect = "Displays standard jfr subcommands in help output."
+
+[[case]]
+id = "TOOL.JFR.CONFIGURE_PROFILE"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "exit_code"
+tool_args = [
+  "configure",
+  "--input",
+  "default",
+  "--output",
+  "{work_dir}/custom.jfc",
+  "gc=high",
+]
+expect_files = ["custom.jfc"]
+expect = "Generates a customized .jfc configuration file from the default profile."
+
+[[case]]
+id = "TOOL.JFR.INVALID_FILE_ERROR"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "exit_code"
+tool_args = ["summary", "{work_dir}/missing.jfr"]
+expect = "Exits with a non-zero status matching reference jfr when the recording file does not exist."

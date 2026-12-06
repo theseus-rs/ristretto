@@ -1,0 +1,45 @@
+# Java SE 8-25 java.util.zip and java.util.jar conformance catalog (api/util/zip_jar).
+version = 2
+suite = "api/util/zip_jar"
+id_prefix = "API.UTIL.ZIP."
+inventory = true
+
+[spec]
+zip = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/zip/package-summary.html"
+jar = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/jar/package-summary.html"
+zipfs = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.zipfs/module-summary.html"
+
+[[case]]
+id = "API.UTIL.ZIP.DEFLATER_INFLATER_GZIP"
+spec = ["zip"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Deflater/Inflater (zlib, raw nowrap, preset dictionary), GZIP streams, CRC32, and Adler32 round-trip and checksum accurately."
+
+[[case]]
+id = "API.UTIL.ZIP.ZIP_FILE_AND_STREAM"
+spec = ["zip"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ZipOutputStream, ZipFile, and ZipInputStream preserve DEFLATED/STORED entries, UTF-8 names, and comments, and reject corrupted CRC entries with ZipException."
+
+[[case]]
+id = "API.UTIL.ZIP.JAR_MANIFEST_AND_STREAMS"
+spec = ["jar"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "JarOutputStream and JarInputStream preserve Manifest main/entry attributes, >72-byte line wrapping, and case-insensitive attribute lookups."
+
+[[case]]
+id = "API.UTIL.ZIP.MULTI_RELEASE_JAR"
+spec = ["jar"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Multi-Release JarFile resolves base entries for baseVersion() and META-INF/versions/<N> overrides for target Runtime.Version."
+
+[[case]]
+id = "API.UTIL.ZIP.ZIP_FILESYSTEM"
+spec = ["zipfs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "NIO ZipFileSystem creates, reads, updates, and deletes archive entries cleanly via Path and Files."

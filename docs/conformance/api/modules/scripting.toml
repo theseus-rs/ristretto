@@ -1,0 +1,26 @@
+# Java SE 8-25 javax.script conformance catalog (api/modules/scripting).
+version = 2
+suite = "api/modules/scripting"
+id_prefix = "API.SCRIPT."
+inventory = true
+
+[spec]
+script = "https://docs.oracle.com/en/java/javase/25/docs/api/java.scripting/javax/script/package-summary.html"
+
+[[case]]
+id = "API.SCRIPT.ENGINE_MANAGER_AND_BINDINGS"
+spec = ["script"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ScriptEngineManager resolves custom registered ScriptEngineFactory implementations with ENGINE_SCOPE and GLOBAL_SCOPE Bindings."
+
+[[case]]
+id = "API.SCRIPT.NASHORN_JAVASCRIPT_EVAL"
+spec = ["script"]
+java = ["8", "11"]
+evidence = ["Test.java#main"]
+expect = "Nashorn JavaScript engine evaluates scripts, accesses bindings, and invokes JS functions through Invocable on Java 8 and 11."
+[[case.xfail]]
+java = ["11"]
+engine = ["all"]
+reason = "Dynamic Nashorn script module fails with IllegalAccessError accessing jdk.nashorn.internal.runtime.linker.Bootstrap on Java 11"

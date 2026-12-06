@@ -20,3 +20,17 @@ spec = ["log"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "LogManager.getLogManager(), readConfiguration(InputStream), getProperty(), and getLoggerNames() obey spec."
+
+[[case]]
+id = "API.MODULES.LOGGING_CALLER_INFERENCE_LAMBDA"
+spec = ["log"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Logger caller inference records the enclosing source class for both direct calls and lambda invocations without leaking synthetic lambda class names."
+
+[[case]]
+id = "API.MODULES.LOGGING_UPDATE_CONFIGURATION"
+spec = ["log"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "LogManager.updateConfiguration merges remapped logger properties while preserving unchanged logger levels."

@@ -1,7 +1,7 @@
 //! Bounded subprocess execution with output capture that cannot block on full pipes.
 
 use serde::Serialize;
-use std::io::{Result, Seek, SeekFrom};
+use std::io::{Result, Seek, SeekFrom, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,19 @@ impl Drop for ReapOnDrop {
 /// # Errors
 /// Returns errors opening capture files, spawning, polling, killing or reading output.
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
+    run_with_stdin(command, None, timeout)
+}
+
+/// Run a child with optional file-backed stdin, a deadline, file-backed output capture, and
+/// unconditional reaping.
+///
+/// # Errors
+/// Returns errors opening capture files, writing stdin, spawning, polling, killing or reading output.
+pub fn run_with_stdin(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output> {
     let arguments = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -60,8 +73,15 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
     // do not spawn descendants; kill + wait contains every timed-out invocation.
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = tempfile::tempfile()?;
+        stdin.write_all(bytes)?;
+        stdin.seek(SeekFrom::Start(0))?;
+        command.stdin(Stdio::from(stdin));
+    } else {
+        command.stdin(Stdio::null());
+    }
     command
-        .stdin(Stdio::null())
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?));
     let start = Instant::now();

@@ -56,3 +56,10 @@ spec = ["finder"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "Automatic modules use main manifest attributes and the first matching module path entry. Duplicate names within a single directory fail discovery."
+
+[[case]]
+id = "API.MODULES.JPMS_DESCRIPTOR_AND_RESOLUTION_ERRORS"
+spec = ["finder", "jpms"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "ModuleDescriptor equality/hashCode match built metadata, and Configuration.resolve rejects cyclic requires and split packages with ResolutionException."

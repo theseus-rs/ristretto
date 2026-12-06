@@ -1,0 +1,66 @@
+version = 2
+suite = "tools/javap"
+id_prefix = "TOOL.JAVAP."
+
+[spec]
+javap = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/javap.html"
+
+[[case]]
+id = "TOOL.JAVAP.PUBLIC_API_SUMMARY"
+spec = ["javap"]
+java = "$all"
+tool = "javap"
+oracle = "differential"
+tool_args = ["{class_dir}/Sample.class"]
+expect = "Prints class declaration, constructors, fields, and public method signatures matching reference javap."
+
+[[case]]
+id = "TOOL.JAVAP.VERBOSE_DISASSEMBLY"
+spec = ["javap"]
+java = "$all"
+tool = "javap"
+oracle = "spec"
+tool_args = ["-c", "-p", "-v", "{class_dir}/DisasmTarget.class"]
+stdout_contains = [
+  "class DisasmTarget",
+  "Constant pool:",
+  "Code:",
+  "private int secret",
+  "ireturn",
+]
+expect = "Disassembles bytecode instructions, constant pool, and private members with -c -p -v."
+
+[[case]]
+id = "TOOL.JAVAP.SIGNATURES_AND_GENERICS"
+spec = ["javap"]
+java = "$all"
+tool = "javap"
+oracle = "spec"
+tool_args = ["-s", "-p", "{class_dir}/GenericBox.class"]
+stdout_contains = [
+  "descriptor:",
+  "Ljava/util/List;",
+]
+expect = "Displays internal JVM field and method descriptors alongside generic declarations with -s -p."
+
+[[case]]
+id = "TOOL.JAVAP.RECORD_AND_SEALED"
+spec = ["javap"]
+java = "$jdk17_plus"
+tool = "javap"
+oracle = "spec"
+tool_args = ["-v", "{class_dir}/Shape.class", "{class_dir}/Circle.class"]
+stdout_contains = [
+  "PermittedSubclasses:",
+  "Record:",
+]
+expect = "Decodes PermittedSubclasses and Record class file attributes in verbose output."
+
+[[case]]
+id = "TOOL.JAVAP.MISSING_CLASS_ERROR"
+spec = ["javap"]
+java = "$all"
+tool = "javap"
+oracle = "exit_code"
+tool_args = ["-cp", "{class_dir}", "DoesNotExist"]
+expect = "Exits with a non-zero status matching reference javap when the target class cannot be found."

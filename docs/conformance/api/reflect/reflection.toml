@@ -105,3 +105,71 @@ spec = ["cls"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ServiceLoader discovers and instantiates service providers from META-INF/services resources via a custom ClassLoader."
+
+[[case]]
+id = "API.REFLECT.ARRAY_NEW_INSTANCE_BOUNDS"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Array.newInstance rejects negative sizes, void.class, >255 dimensions, and null component types with standard IllegalArgumentException, NegativeArraySizeException, or NullPointerException."
+
+[[case]]
+id = "API.REFLECT.ARRAY_NEW_INSTANCE_EMPTY_DIMS"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Array.newInstance(Class, new int[0]) rejects an empty dimensions array with IllegalArgumentException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Array.newInstance(Class, new int[0]) throws InternalError instead of IllegalArgumentException"
+
+[[case]]
+id = "API.REFLECT.ACCESS_FLAGS_ARRAYS"
+spec = ["cls", "reflect"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Class.accessFlags() on primitive and reference array types reflects component accessibility plus ABSTRACT and FINAL."
+[[case.xfail]]
+java = ["21"]
+engine = ["all"]
+reason = "Class.accessFlags() on array types reports PUBLIC instead of inheriting component visibility modifiers"
+[[case.xfail]]
+java = ["25"]
+engine = ["all"]
+reason = "Class.accessFlags() on array types throws IllegalArgumentException for unmatched bit position 0x411 under class file format RELEASE_0"
+
+[[case]]
+id = "API.REFLECT.ANNOTATED_TYPES_AND_OWNER"
+spec = ["reflect"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "AnnotatedParameterizedType, AnnotatedWildcardType, AnnotatedArrayType, and getAnnotatedOwnerType preserve TYPE_USE annotations across nested generic declarations."
+
+[[case]]
+id = "API.REFLECT.MISSING_ANNOTATION_TYPE"
+spec = ["cls", "reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Reflective getAnnotations() and getDeclaredMethods() tolerate an unresolvable RuntimeVisibleAnnotations type without throwing ClassNotFoundException."
+
+[[case]]
+id = "API.REFLECT.HIDDEN_CLASS_ACCESSIBLE_OBJECT"
+spec = ["cls", "reflect"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Reflective setAccessible(true) and invocation succeed on private members of a nestmate hidden class defined via Lookup.defineHiddenClass."
+
+[[case]]
+id = "API.REFLECT.FIELD_SET_ACCESSIBLE_BOOT_AND_USER"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Field.setAccessible(true) succeeds on private user-defined fields and public JDK fields without throwing InternalError."
+
+[[case]]
+id = "API.REFLECT.PARAMETER_ANNOTATIONS_INNER_AND_ENUM"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Constructor.getParameterAnnotations() preserves runtime parameter annotations on non-static inner class and enum constructors."

@@ -1,0 +1,36 @@
+version = 2
+suite = "tools/jlink"
+id_prefix = "TOOL.JLINK."
+
+[spec]
+jlink = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jlink.html"
+
+[[case]]
+id = "TOOL.JLINK.CREATE_MINIMAL_IMAGE"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "exit_code"
+tool_args = [
+  "--module-path",
+  "{java_home}/jmods",
+  "--add-modules",
+  "java.base",
+  "--output",
+  "{work_dir}/img",
+]
+expect_files = ["img/release", "img/lib/modules"]
+expect = "Assembles a custom minimal runtime image containing java.base."
+
+[[case]]
+id = "TOOL.JLINK.LIST_PLUGINS"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "spec"
+tool_args = ["--list-plugins"]
+stdout_contains = [
+  "strip-debug",
+  "compress",
+]
+expect = "Lists standard built-in jlink transformation plugins."

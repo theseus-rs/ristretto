@@ -59,3 +59,50 @@ contended = true
 timeout_secs = 60
 evidence = ["Test.java#main"]
 expect = "ThreadMXBean.dumpAllThreads reports held object monitors and contention counts accurately across threads. The management bean identifies both participants and their owners during an interruptible synchronizer deadlock."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_MBEAN_SERVER_AND_OPEN_TYPES"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Platform MBeanServer registers/invokes custom StandardMBeans with notifications and constructs Open MBean CompositeData values."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_COMPILATION_MXBEAN_PRESENT"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ManagementFactory.getCompilationMXBean() exposes a registered CompilationMXBean with ObjectName java.lang:type=Compilation."
+[[case.xfail]]
+java = "$all"
+engine = ["int"]
+reason = "Interpreter mode reports null for ManagementFactory.getCompilationMXBean(), differing from default JIT-enabled reference OpenJDK"
+[[case.xfail]]
+java = "$jdk17_plus"
+engine = ["jit"]
+reason = "ManagementFactory.getCompilationMXBean() returns null in JIT mode on Java 17 through 25 instead of exposing java.lang:type=Compilation"
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_CLASSLOADING_AND_THREADINFO"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ClassLoadingMXBean reports positive loaded class counts (>= 50) consistent with total loaded classes."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_THREADINFO_COMPOSITE_DATA"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ThreadInfo.from(CompositeData) round-trips live ThreadMXBean composite data returned via PlatformMBeanServer."
+[[case.xfail]]
+java = ["8", "11"]
+engine = ["all"]
+reason = "ThreadInfo.from(CompositeData) throws ExceptionInInitializerError during ThreadInfoCompositeData initialization on Java 8 and 11"
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_COMPILATION_AND_MEMORY_POOLS"
+spec = ["mgmt"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CompilationMXBean exposes a non-null ObjectName when present and MemoryPoolMXBeans report valid heap and non-heap MemoryUsage."

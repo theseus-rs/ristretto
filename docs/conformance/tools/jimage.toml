@@ -1,0 +1,52 @@
+version = 2
+suite = "tools/jimage"
+id_prefix = "TOOL.JIMAGE."
+
+[spec]
+jimage = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jimage.html"
+
+[[case]]
+id = "TOOL.JIMAGE.INFO_MODULES"
+spec = ["jimage"]
+java = "$jdk11_plus"
+tool = "jimage"
+oracle = "differential"
+tool_args = ["info", "{java_home}/lib/modules"]
+stdout_contains = [
+  "Major Version:",
+  "Minor Version:",
+  "Resource Count:",
+]
+expect = "Prints JIMAGE header metadata for the JDK lib/modules image matching reference jimage info."
+
+[[case]]
+id = "TOOL.JIMAGE.LIST_FILTERED"
+spec = ["jimage"]
+java = "$jdk11_plus"
+tool = "jimage"
+oracle = "spec"
+tool_args = [
+  "list",
+  "--include",
+  "regex:.*/java/lang/Object\\.class",
+  "{java_home}/lib/modules",
+]
+stdout_contains = ["java/lang/Object.class"]
+expect = "Filters and lists matching module resource entries using --include regex."
+
+[[case]]
+id = "TOOL.JIMAGE.EXTRACT_RESOURCE"
+spec = ["jimage"]
+java = "$jdk11_plus"
+tool = "jimage"
+oracle = "exit_code"
+tool_args = [
+  "extract",
+  "--dir",
+  "{work_dir}/out",
+  "--include",
+  "regex:.*/java/lang/Object\\.class",
+  "{java_home}/lib/modules",
+]
+expect_files = ["out/java.base/java/lang/Object.class"]
+expect = "Extracts filtered class resources from lib/modules into the target directory."
