@@ -20,6 +20,7 @@ changelog_include = [
     "ristretto_javadoc",
     "ristretto_javap",
     "ristretto_jdb",
+    "ristretto_jdeprscan",
     "ristretto_jdeps",
     "ristretto_jfr",
     "ristretto_jit",

@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jdeprscan"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jdeprscan",
+          "binstall": "cargo binstall ristretto_jdeprscan"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

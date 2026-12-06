@@ -1,0 +1,46 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jdeprscan static deprecation scanner library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jdeprscan/"
+edition.workspace = true
+keywords = ["java", "jdeprscan", "deprecated", "bytecode", "cli"]
+license.workspace = true
+name = "ristretto_jdeprscan"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "F47C8604-6611-4F26-9152-5FC06E03EE71"
+path-guid = "A54ECF81-D666-409E-B38E-75D90ED1B88C"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jdeprscan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jdeprscan"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_jar = { path = "../ristretto_jar", version = "0.36.0", default-features = false, optional = true }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0", optional = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[features]
+default = ["cli"]
+cli = ["dep:ristretto_jar", "dep:ristretto_jimage", "dep:zip"]

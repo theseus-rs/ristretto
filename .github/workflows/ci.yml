@@ -599,6 +599,7 @@ jobs:
             --exclude ristretto_javadoc \
             --exclude ristretto_javap \
             --exclude ristretto_jdb \
+            --exclude ristretto_jdeprscan \
             --exclude ristretto_jfr \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \
@@ -626,6 +627,7 @@ jobs:
             --exclude ristretto_javadoc \
             --exclude ristretto_javap \
             --exclude ristretto_jdb \
+            --exclude ristretto_jdeprscan \
             --exclude ristretto_jfr \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \

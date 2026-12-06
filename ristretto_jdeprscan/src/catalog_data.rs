@@ -1,0 +1,991 @@
+//! Authoritative Java SE deprecated API catalog across releases 8 through 25.
+//!
+//! Encodes every deprecated Java SE class, interface, enum, annotation, field, constructor, and
+//! method across JDK releases 8..=25, including `since` metadata and `forRemoval` release
+//! transitions, extracted from `OpenJDK` 25 release metadata.
+
+/// Compact line-delimited catalog of all Java SE deprecated APIs across releases 8..=25.
+///
+/// Each line is pipe-delimited (`|`) in one of three layouts:
+/// - Types (`C` class, `I` interface, `E` enum, `A` `@interface`): `KIND|OWNER|SPANS`
+/// - Constructors (`K`): `K|OWNER|DESCRIPTOR|SPANS`
+/// - Fields (`F`) and methods (`M`): `KIND|OWNER|NAME|DESCRIPTOR|SPANS`
+///
+/// `SPANS` is a comma-separated list of `START-END:SINCE:FOR_REMOVAL` records where
+/// `FOR_REMOVAL` is `1` for `forRemoval = true` and `0` otherwise.
+pub(crate) const CATALOG_DATA: &str = "\
+C|java/applet/Applet|9-16:9:0,17-25:9:1\n\
+I|java/applet/AppletContext|9-16:9:0,17-25:9:1\n\
+I|java/applet/AppletStub|9-16:9:0,17-25:9:1\n\
+I|java/applet/AudioClip|9-16:9:0,17-25:9:1\n\
+K|java/awt/AWTEvent|(Ljava/awt/Event;)V|9-25:9:0\n\
+M|java/awt/AWTKeyStroke|registerSubclass|(Ljava/lang/Class;)V|9-25::0\n\
+C|java/awt/AWTPermission|24-25:24:1\n\
+M|java/awt/BorderLayout|addLayoutComponent|(Ljava/lang/String;Ljava/awt/Component;)V|8-25::0\n\
+M|java/awt/CardLayout|addLayoutComponent|(Ljava/lang/String;Ljava/awt/Component;)V|8-25::0\n\
+M|java/awt/CheckboxGroup|getCurrent|()Ljava/awt/Checkbox;|8-25::0\n\
+M|java/awt/CheckboxGroup|setCurrent|(Ljava/awt/Checkbox;)V|8-25::0\n\
+M|java/awt/Choice|countItems|()I|8-25::0\n\
+M|java/awt/Component|action|(Ljava/awt/Event;Ljava/lang/Object;)Z|8-25::0\n\
+M|java/awt/Component|bounds|()Ljava/awt/Rectangle;|8-25::0\n\
+M|java/awt/Component|deliverEvent|(Ljava/awt/Event;)V|8-25::0\n\
+M|java/awt/Component|disable|()V|8-25::0\n\
+M|java/awt/Component|enable|()V|8-25::0\n\
+M|java/awt/Component|enable|(Z)V|8-25::0\n\
+M|java/awt/Component|getPeer|()Ljava/awt/peer/ComponentPeer;|8-8::0\n\
+M|java/awt/Component|gotFocus|(Ljava/awt/Event;Ljava/lang/Object;)Z|8-25::0\n\
+M|java/awt/Component|handleEvent|(Ljava/awt/Event;)Z|8-25::0\n\
+M|java/awt/Component|hide|()V|8-25::0\n\
+M|java/awt/Component|inside|(II)Z|8-25::0\n\
+M|java/awt/Component|isFocusTraversable|()Z|8-25::0\n\
+M|java/awt/Component|keyDown|(Ljava/awt/Event;I)Z|8-25::0\n\
+M|java/awt/Component|keyUp|(Ljava/awt/Event;I)Z|8-25::0\n\
+M|java/awt/Component|layout|()V|8-25::0\n\
+M|java/awt/Component|locate|(II)Ljava/awt/Component;|8-25::0\n\
+M|java/awt/Component|location|()Ljava/awt/Point;|8-25::0\n\
+M|java/awt/Component|lostFocus|(Ljava/awt/Event;Ljava/lang/Object;)Z|8-25::0\n\
+M|java/awt/Component|minimumSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/Component|mouseDown|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|mouseDrag|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|mouseEnter|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|mouseExit|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|mouseMove|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|mouseUp|(Ljava/awt/Event;II)Z|8-25::0\n\
+M|java/awt/Component|move|(II)V|8-25::0\n\
+M|java/awt/Component|nextFocus|()V|8-25::0\n\
+M|java/awt/Component|postEvent|(Ljava/awt/Event;)Z|8-25::0\n\
+M|java/awt/Component|preferredSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/Component|reshape|(IIII)V|8-25::0\n\
+M|java/awt/Component|resize|(II)V|8-25::0\n\
+M|java/awt/Component|resize|(Ljava/awt/Dimension;)V|8-25::0\n\
+M|java/awt/Component|show|()V|8-25::0\n\
+M|java/awt/Component|show|(Z)V|8-25::0\n\
+M|java/awt/Component|size|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/ComponentOrientation|getOrientation|(Ljava/util/ResourceBundle;)Ljava/awt/ComponentOrientation;|8-25::0\n\
+M|java/awt/Container|countComponents|()I|8-25::0\n\
+M|java/awt/Container|deliverEvent|(Ljava/awt/Event;)V|8-25::0\n\
+M|java/awt/Container|insets|()Ljava/awt/Insets;|8-25::0\n\
+M|java/awt/Container|layout|()V|8-25::0\n\
+M|java/awt/Container|locate|(II)Ljava/awt/Component;|8-25::0\n\
+M|java/awt/Container|minimumSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/Container|preferredSize|()Ljava/awt/Dimension;|8-25::0\n\
+F|java/awt/Cursor|predefined|[Ljava/awt/Cursor;|8-25::0\n\
+M|java/awt/Dialog|hide|()V|8-25::0\n\
+M|java/awt/Dialog|show|()V|8-25::0\n\
+C|java/awt/Event|9-25:9:0\n\
+M|java/awt/Font|getPeer|()Ljava/awt/peer/FontPeer;|8-8::0\n\
+M|java/awt/FontMetrics|getMaxDecent|()I|8-25::0\n\
+F|java/awt/Frame|CROSSHAIR_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|DEFAULT_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|E_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|HAND_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|MOVE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|NE_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|NW_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|N_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|SE_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|SW_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|S_RESIZE_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|TEXT_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|WAIT_CURSOR|I|8-25::0\n\
+F|java/awt/Frame|W_RESIZE_CURSOR|I|8-25::0\n\
+M|java/awt/Frame|getCursorType|()I|8-25::0\n\
+M|java/awt/Frame|setCursor|(I)V|8-25::0\n\
+M|java/awt/Graphics|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|java/awt/Graphics|getClipRect|()Ljava/awt/Rectangle;|8-25::0\n\
+M|java/awt/List|addItem|(Ljava/lang/String;)V|8-25::0\n\
+M|java/awt/List|addItem|(Ljava/lang/String;I)V|8-25::0\n\
+M|java/awt/List|allowsMultipleSelections|()Z|8-25::0\n\
+M|java/awt/List|clear|()V|8-25::0\n\
+M|java/awt/List|countItems|()I|8-25::0\n\
+M|java/awt/List|delItem|(I)V|8-25::0\n\
+M|java/awt/List|delItems|(II)V|8-25::0\n\
+M|java/awt/List|isSelected|(I)Z|8-25::0\n\
+M|java/awt/List|minimumSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/List|minimumSize|(I)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/List|preferredSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/List|preferredSize|(I)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/List|setMultipleSelections|(Z)V|8-25::0\n\
+M|java/awt/Menu|countItems|()I|8-25::0\n\
+M|java/awt/MenuBar|countMenus|()I|8-25::0\n\
+M|java/awt/MenuComponent|getPeer|()Ljava/awt/peer/MenuComponentPeer;|8-8::0\n\
+M|java/awt/MenuComponent|postEvent|(Ljava/awt/Event;)Z|8-25::0\n\
+M|java/awt/MenuContainer|postEvent|(Ljava/awt/Event;)Z|8-25::0\n\
+M|java/awt/MenuItem|disable|()V|8-25::0\n\
+M|java/awt/MenuItem|enable|()V|8-25::0\n\
+M|java/awt/MenuItem|enable|(Z)V|8-25::0\n\
+M|java/awt/Polygon|getBoundingBox|()Ljava/awt/Rectangle;|8-25::0\n\
+M|java/awt/Polygon|inside|(II)Z|8-25::0\n\
+M|java/awt/PrintJob|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|java/awt/Rectangle|inside|(II)Z|8-25::0\n\
+M|java/awt/Rectangle|move|(II)V|8-25::0\n\
+M|java/awt/Rectangle|reshape|(IIII)V|8-25::0\n\
+M|java/awt/Rectangle|resize|(II)V|8-25::0\n\
+M|java/awt/ScrollPane|layout|()V|8-25::0\n\
+M|java/awt/Scrollbar|getLineIncrement|()I|8-25::0\n\
+M|java/awt/Scrollbar|getPageIncrement|()I|8-25::0\n\
+M|java/awt/Scrollbar|getVisible|()I|8-25::0\n\
+M|java/awt/Scrollbar|setLineIncrement|(I)V|8-25::0\n\
+M|java/awt/Scrollbar|setPageIncrement|(I)V|8-25::0\n\
+M|java/awt/TextArea|appendText|(Ljava/lang/String;)V|8-25::0\n\
+M|java/awt/TextArea|insertText|(Ljava/lang/String;I)V|8-25::0\n\
+M|java/awt/TextArea|minimumSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextArea|minimumSize|(II)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextArea|preferredSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextArea|preferredSize|(II)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextArea|replaceText|(Ljava/lang/String;II)V|8-25::0\n\
+M|java/awt/TextField|minimumSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextField|minimumSize|(I)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextField|preferredSize|()Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextField|preferredSize|(I)Ljava/awt/Dimension;|8-25::0\n\
+M|java/awt/TextField|setEchoCharacter|(C)V|8-25::0\n\
+M|java/awt/Toolkit|getFontList|()[Ljava/lang/String;|8-25::0\n\
+M|java/awt/Toolkit|getFontMetrics|(Ljava/awt/Font;)Ljava/awt/FontMetrics;|8-25::0\n\
+M|java/awt/Toolkit|getFontPeer|(Ljava/lang/String;I)Ljava/awt/peer/FontPeer;|8-8::0\n\
+M|java/awt/Toolkit|getMenuShortcutKeyMask|()I|10-25:10:0\n\
+M|java/awt/Window|applyResourceBundle|(Ljava/lang/String;)V|8-25::0\n\
+M|java/awt/Window|applyResourceBundle|(Ljava/util/ResourceBundle;)V|8-25::0\n\
+M|java/awt/Window|getWarningString|()Ljava/lang/String;|24-25:24:1\n\
+M|java/awt/Window|hide|()V|8-25::0\n\
+M|java/awt/Window|postEvent|(Ljava/awt/Event;)Z|8-25::0\n\
+M|java/awt/Window|reshape|(IIII)V|8-25::0\n\
+M|java/awt/Window|show|()V|8-25::0\n\
+M|java/awt/color/ICC_Profile|finalize|()V|9-15:9:0,16-17:9:1\n\
+F|java/awt/datatransfer/DataFlavor|plainTextFlavor|Ljava/awt/datatransfer/DataFlavor;|8-25::0\n\
+M|java/awt/datatransfer/DataFlavor|equals|(Ljava/lang/String;)Z|8-25::0\n\
+M|java/awt/datatransfer/DataFlavor|normalizeMimeType|(Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+M|java/awt/datatransfer/DataFlavor|normalizeMimeTypeParameter|(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+F|java/awt/event/InputEvent|ALT_GRAPH_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|ALT_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|BUTTON1_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|BUTTON2_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|BUTTON3_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|CTRL_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|META_MASK|I|9-25:9:0\n\
+F|java/awt/event/InputEvent|SHIFT_MASK|I|9-25:9:0\n\
+M|java/awt/event/InputEvent|getModifiers|()I|9-25:9:0\n\
+K|java/awt/event/KeyEvent|(Ljava/awt/Component;IJII)V|8-25::0\n\
+M|java/awt/event/KeyEvent|getKeyModifiersText|(I)Ljava/lang/String;|9-25:9:0\n\
+M|java/awt/event/KeyEvent|setModifiers|(I)V|8-25::0\n\
+M|java/awt/image/ColorModel|finalize|()V|9-15:9:0,16-17:9:1\n\
+M|java/awt/image/IndexColorModel|finalize|()V|9-15:9:0,16-17:9:1\n\
+M|java/awt/image/renderable/RenderContext|concetenateTransform|(Ljava/awt/geom/AffineTransform;)V|8-25::0\n\
+M|java/awt/image/renderable/RenderContext|preConcetenateTransform|(Ljava/awt/geom/AffineTransform;)V|8-25::0\n\
+I|java/beans/AppletInitializer|9-16:9:0,17-25:9:1\n\
+M|java/beans/Beans|instantiate|(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/beans/beancontext/BeanContext;)Ljava/lang/Object;|23-25:23:1\n\
+M|java/beans/Beans|instantiate|(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/beans/beancontext/BeanContext;Ljava/beans/AppletInitializer;)Ljava/lang/Object;|9-16:9:0,17-25:9:1\n\
+I|java/beans/beancontext/BeanContext|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextChild|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextChildComponentProxy|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextChildSupport|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextContainerProxy|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextEvent|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextMembershipEvent|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextMembershipListener|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextProxy|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextServiceAvailableEvent|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextServiceProvider|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextServiceProviderBeanInfo|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextServiceRevokedEvent|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextServiceRevokedListener|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextServices|23-25:23:1\n\
+I|java/beans/beancontext/BeanContextServicesListener|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextServicesSupport|23-25:23:1\n\
+C|java/beans/beancontext/BeanContextSupport|23-25:23:1\n\
+M|java/io/ByteArrayOutputStream|toString|(I)Ljava/lang/String;|8-25::0\n\
+M|java/io/DataInputStream|readLine|()Ljava/lang/String;|8-25::0\n\
+M|java/io/File|toURL|()Ljava/net/URL;|8-25::0\n\
+M|java/io/FileInputStream|finalize|()V|9-9:9:0,10-11:9:1\n\
+M|java/io/FileOutputStream|finalize|()V|9-9:9:0,10-11:9:1\n\
+C|java/io/FilePermission|25-25:25:1\n\
+C|java/io/LineNumberInputStream|8-25::0\n\
+M|java/io/ObjectInputStream|readLine|()Ljava/lang/String;|8-25::0\n\
+M|java/io/ObjectOutputStream$PutField|write|(Ljava/io/ObjectOutput;)V|8-22::0,23-25:1.4:1\n\
+C|java/io/SerializablePermission|25-25:25:1\n\
+K|java/io/StreamTokenizer|(Ljava/io/InputStream;)V|8-25::0\n\
+C|java/io/StringBufferInputStream|8-25::0\n\
+F|java/io/WriteAbortedException|detail|Ljava/lang/Exception;|17-25:17:0\n\
+K|java/lang/Boolean|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Boolean|(Z)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Byte|(B)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Byte|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Character|(C)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+M|java/lang/Character|isJavaLetter|(C)Z|8-8::0,9-25:1.1:0\n\
+M|java/lang/Character|isJavaLetterOrDigit|(C)Z|8-8::0,9-25:1.1:0\n\
+M|java/lang/Character|isSpace|(C)Z|8-8::0,9-25:1.1:0\n\
+F|java/lang/Character$UnicodeBlock|SURROGATES_AREA|Ljava/lang/Character$UnicodeBlock;|8-8::0,9-25:1.5:0\n\
+M|java/lang/Class|newInstance|()Ljava/lang/Object;|9-25:9:0\n\
+M|java/lang/ClassLoader|defineClass|([BII)Ljava/lang/Class;|8-8::0,9-25:1.1:0\n\
+M|java/lang/ClassLoader|getPackage|(Ljava/lang/String;)Ljava/lang/Package;|9-25:9:0\n\
+C|java/lang/Compiler|9-20:9:1\n\
+K|java/lang/Double|(D)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Double|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+M|java/lang/Enum|finalize|()V|18-25:18:1\n\
+K|java/lang/Float|(D)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Float|(F)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Float|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Integer|(I)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Integer|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Long|(J)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Long|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+M|java/lang/Object|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|java/lang/Package|getPackage|(Ljava/lang/String;)Ljava/lang/Package;|9-25:9:0\n\
+M|java/lang/Runtime|exec|(Ljava/lang/String;)Ljava/lang/Process;|18-25:18:0\n\
+M|java/lang/Runtime|exec|(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;|18-25:18:0\n\
+M|java/lang/Runtime|exec|(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;|18-25:18:0\n\
+M|java/lang/Runtime|getLocalizedInputStream|(Ljava/io/InputStream;)Ljava/io/InputStream;|8-8::0,9-9:1.1:1\n\
+M|java/lang/Runtime|getLocalizedOutputStream|(Ljava/io/OutputStream;)Ljava/io/OutputStream;|8-8::0,9-9:1.1:1\n\
+M|java/lang/Runtime|runFinalization|()V|18-25:18:1\n\
+M|java/lang/Runtime|runFinalizersOnExit|(Z)V|8-8::0,9-10:1.2:1\n\
+M|java/lang/Runtime|traceInstructions|(Z)V|9-12:9:1\n\
+M|java/lang/Runtime|traceMethodCalls|(Z)V|9-12:9:1\n\
+M|java/lang/Runtime$Version|major|()I|10-25:10:0\n\
+M|java/lang/Runtime$Version|minor|()I|10-25:10:0\n\
+M|java/lang/Runtime$Version|security|()I|10-25:10:0\n\
+C|java/lang/RuntimePermission|25-25:25:1\n\
+C|java/lang/SecurityManager|17-25:17:1\n\
+F|java/lang/SecurityManager|inCheck|Z|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|checkAwtEventQueueAccess|()V|8-8::0,9-10:1.8:1\n\
+M|java/lang/SecurityManager|checkMemberAccess|(Ljava/lang/Class;I)V|8-8::0,9-10:1.8:1\n\
+M|java/lang/SecurityManager|checkMulticast|(Ljava/net/InetAddress;B)V|8-8::0,9-16:1.4:0,17-23:1.4:1\n\
+M|java/lang/SecurityManager|checkSystemClipboardAccess|()V|8-8::0,9-10:1.8:1\n\
+M|java/lang/SecurityManager|checkTopLevelWindow|(Ljava/lang/Object;)Z|8-8::0,9-10:1.8:1\n\
+M|java/lang/SecurityManager|classDepth|(Ljava/lang/String;)I|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|classLoaderDepth|()I|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|currentClassLoader|()Ljava/lang/ClassLoader;|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|currentLoadedClass|()Ljava/lang/Class;|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|getInCheck|()Z|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|inClass|(Ljava/lang/String;)Z|8-8::0,9-9:1.2:1\n\
+M|java/lang/SecurityManager|inClassLoader|()Z|8-8::0,9-9:1.2:1\n\
+K|java/lang/Short|(Ljava/lang/String;)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/Short|(S)V|9-15:9:0,16-24:9:1,25-25:9:0\n\
+K|java/lang/String|([BI)V|8-8::0,9-25:1.1:0\n\
+K|java/lang/String|([BIII)V|8-8::0,9-25:1.1:0\n\
+M|java/lang/String|formatted|([Ljava/lang/Object;)Ljava/lang/String;|13-13:13:1\n\
+M|java/lang/String|getBytes|(II[BI)V|8-8::0,9-25:1.1:0\n\
+M|java/lang/String|stripIndent|()Ljava/lang/String;|13-13:13:1\n\
+M|java/lang/String|translateEscapes|()Ljava/lang/String;|13-13:13:1\n\
+M|java/lang/System|getSecurityManager|()Ljava/lang/SecurityManager;|17-25:17:1\n\
+M|java/lang/System|runFinalization|()V|18-25:18:1\n\
+M|java/lang/System|runFinalizersOnExit|(Z)V|8-8::0,9-10:1.2:1\n\
+M|java/lang/System|setSecurityManager|(Ljava/lang/SecurityManager;)V|17-25:17:1\n\
+M|java/lang/Thread|checkAccess|()V|17-25:17:1\n\
+M|java/lang/Thread|countStackFrames|()I|8-8::0,9-21:1.2:1\n\
+M|java/lang/Thread|destroy|()V|8-8::0,9-10:1.5:1\n\
+M|java/lang/Thread|getId|()J|19-25:19:0\n\
+M|java/lang/Thread|resume|()V|8-8::0,9-13:1.2:0,14-22:1.2:1\n\
+M|java/lang/Thread|stop|()V|8-8::0,9-17:1.2:0,18-25:1.2:1\n\
+M|java/lang/Thread|stop|(Ljava/lang/Throwable;)V|8-8::0,9-10:1.2:1\n\
+M|java/lang/Thread|suspend|()V|8-8::0,9-13:1.2:0,14-22:1.2:1\n\
+C|java/lang/ThreadDeath|20-25:20:1\n\
+M|java/lang/ThreadGroup|allowThreadSuspension|(Z)Z|8-8::0,9-13:1.2:0,14-20:1.2:1\n\
+M|java/lang/ThreadGroup|checkAccess|()V|17-25:17:1\n\
+M|java/lang/ThreadGroup|destroy|()V|16-25:16:1\n\
+M|java/lang/ThreadGroup|isDaemon|()Z|16-25:16:1\n\
+M|java/lang/ThreadGroup|isDestroyed|()Z|16-25:16:1\n\
+M|java/lang/ThreadGroup|resume|()V|8-8::0,9-13:1.2:0,14-22:1.2:1\n\
+M|java/lang/ThreadGroup|setDaemon|(Z)V|16-25:16:1\n\
+M|java/lang/ThreadGroup|stop|()V|8-8::0,9-15:1.2:0,16-22:1.2:1\n\
+M|java/lang/ThreadGroup|suspend|()V|8-8::0,9-13:1.2:0,14-22:1.2:1\n\
+K|java/lang/invoke/ConstantBootstraps|()V|14-14:14:1\n\
+M|java/lang/invoke/MethodHandles$Lookup|hasPrivateAccess|()Z|14-25:14:0\n\
+C|java/lang/management/ManagementPermission|25-25:25:1\n\
+M|java/lang/management/MemoryMXBean|getObjectPendingFinalizationCount|()I|18-25:18:0\n\
+M|java/lang/ref/Reference|isEnqueued|()Z|16-25:16:0\n\
+K|java/lang/reflect/AccessibleObject|()V|17-25:17:0\n\
+M|java/lang/reflect/AccessibleObject|isAccessible|()Z|9-25:9:0\n\
+K|java/lang/reflect/Modifier|()V|14-14:14:1\n\
+M|java/lang/reflect/Proxy|getProxyClass|(Ljava/lang/ClassLoader;[Ljava/lang/Class;)Ljava/lang/Class;|9-25::0\n\
+C|java/lang/reflect/ReflectPermission|25-25:25:1\n\
+F|java/math/BigDecimal|ROUND_CEILING|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_DOWN|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_FLOOR|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_HALF_DOWN|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_HALF_EVEN|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_HALF_UP|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_UNNECESSARY|I|9-25:9:0\n\
+F|java/math/BigDecimal|ROUND_UP|I|9-25:9:0\n\
+M|java/math/BigDecimal|divide|(Ljava/math/BigDecimal;I)Ljava/math/BigDecimal;|9-25:9:0\n\
+M|java/math/BigDecimal|divide|(Ljava/math/BigDecimal;II)Ljava/math/BigDecimal;|9-25:9:0\n\
+M|java/math/BigDecimal|setScale|(II)Ljava/math/BigDecimal;|9-25:9:0\n\
+M|java/net/DatagramSocket|setDatagramSocketImplFactory|(Ljava/net/DatagramSocketImplFactory;)V|17-25:17:0\n\
+M|java/net/DatagramSocketImpl|getTTL|()B|8-22::0,23-25:1.2:1\n\
+M|java/net/DatagramSocketImpl|setTTL|(B)V|8-22::0,23-25:1.2:1\n\
+F|java/net/HttpURLConnection|HTTP_SERVER_ERROR|I|8-25::0\n\
+M|java/net/HttpURLConnection|getPermission|()Ljava/security/Permission;|25-25:25:1\n\
+M|java/net/MulticastSocket|getInterface|()Ljava/net/InetAddress;|14-25:14:0\n\
+M|java/net/MulticastSocket|getLoopbackMode|()Z|14-25:14:0\n\
+M|java/net/MulticastSocket|getTTL|()B|8-22::0,23-25:1.2:1\n\
+M|java/net/MulticastSocket|joinGroup|(Ljava/net/InetAddress;)V|14-25:14:0\n\
+M|java/net/MulticastSocket|leaveGroup|(Ljava/net/InetAddress;)V|14-25:14:0\n\
+M|java/net/MulticastSocket|send|(Ljava/net/DatagramPacket;B)V|8-22::0,23-25:1.4:1\n\
+M|java/net/MulticastSocket|setInterface|(Ljava/net/InetAddress;)V|14-25:14:0\n\
+M|java/net/MulticastSocket|setLoopbackMode|(Z)V|14-25:14:0\n\
+M|java/net/MulticastSocket|setTTL|(B)V|8-22::0,23-25:1.2:1\n\
+C|java/net/NetPermission|25-25:25:1\n\
+M|java/net/ServerSocket|setSocketFactory|(Ljava/net/SocketImplFactory;)V|17-25:17:0\n\
+K|java/net/Socket|(Ljava/lang/String;IZ)V|8-22::0,23-25:1.1:1\n\
+K|java/net/Socket|(Ljava/net/InetAddress;IZ)V|8-22::0,23-25:1.1:1\n\
+M|java/net/Socket|setSocketImplFactory|(Ljava/net/SocketImplFactory;)V|17-25:17:0\n\
+K|java/net/URL|(Ljava/lang/String;)V|20-25:20:0\n\
+K|java/net/URL|(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V|20-25:20:0\n\
+K|java/net/URL|(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/net/URLStreamHandler;)V|20-25:20:0\n\
+K|java/net/URL|(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V|20-25:20:0\n\
+K|java/net/URL|(Ljava/net/URL;Ljava/lang/String;)V|20-25:20:0\n\
+K|java/net/URL|(Ljava/net/URL;Ljava/lang/String;Ljava/net/URLStreamHandler;)V|20-25:20:0\n\
+M|java/net/URLConnection|getDefaultRequestProperty|(Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+M|java/net/URLConnection|getPermission|()Ljava/security/Permission;|25-25:25:1\n\
+M|java/net/URLConnection|setDefaultRequestProperty|(Ljava/lang/String;Ljava/lang/String;)V|8-25::0\n\
+K|java/net/URLDecoder|()V|16-16:16:1\n\
+M|java/net/URLDecoder|decode|(Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+M|java/net/URLEncoder|encode|(Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+C|java/net/URLPermission|25-25:25:1\n\
+M|java/net/URLStreamHandler|setURL|(Ljava/net/URL;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)V|8-25::0\n\
+C|java/nio/file/LinkPermission|25-25:25:1\n\
+C|java/rmi/RMISecurityException|8-25::0\n\
+K|java/rmi/RMISecurityException|(Ljava/lang/String;)V|8-25::0\n\
+K|java/rmi/RMISecurityException|(Ljava/lang/String;Ljava/lang/String;)V|8-25::0\n\
+C|java/rmi/RMISecurityManager|8-16::0,17-25:1.8:1\n\
+C|java/rmi/ServerRuntimeException|8-25::0\n\
+K|java/rmi/ServerRuntimeException|(Ljava/lang/String;Ljava/lang/Exception;)V|8-25::0\n\
+C|java/rmi/activation/Activatable|15-16:15:1\n\
+C|java/rmi/activation/ActivateFailedException|15-16:15:1\n\
+C|java/rmi/activation/ActivationDesc|15-16:15:1\n\
+C|java/rmi/activation/ActivationException|15-16:15:1\n\
+C|java/rmi/activation/ActivationGroup|15-16:15:1\n\
+C|java/rmi/activation/ActivationGroupDesc|15-16:15:1\n\
+C|java/rmi/activation/ActivationGroupID|15-16:15:1\n\
+C|java/rmi/activation/ActivationGroup_Stub|15-16:15:1\n\
+C|java/rmi/activation/ActivationID|15-16:15:1\n\
+I|java/rmi/activation/ActivationInstantiator|15-16:15:1\n\
+I|java/rmi/activation/ActivationMonitor|15-16:15:1\n\
+I|java/rmi/activation/ActivationSystem|15-16:15:1\n\
+I|java/rmi/activation/Activator|15-16:15:1\n\
+C|java/rmi/activation/UnknownGroupException|15-16:15:1\n\
+C|java/rmi/activation/UnknownObjectException|15-16:15:1\n\
+M|java/rmi/dgc/VMID|isUnique|()Z|8-25::0\n\
+I|java/rmi/registry/RegistryHandler|8-25::0\n\
+M|java/rmi/registry/RegistryHandler|registryImpl|(I)Ljava/rmi/registry/Registry;|8-25::0\n\
+M|java/rmi/registry/RegistryHandler|registryStub|(Ljava/lang/String;I)Ljava/rmi/registry/Registry;|8-25::0\n\
+I|java/rmi/server/LoaderHandler|8-25::0\n\
+M|java/rmi/server/LoaderHandler|getSecurityContext|(Ljava/lang/ClassLoader;)Ljava/lang/Object;|8-25::0\n\
+M|java/rmi/server/LoaderHandler|loadClass|(Ljava/lang/String;)Ljava/lang/Class;|8-25::0\n\
+M|java/rmi/server/LoaderHandler|loadClass|(Ljava/net/URL;Ljava/lang/String;)Ljava/lang/Class;|8-25::0\n\
+C|java/rmi/server/LogStream|8-25::0\n\
+M|java/rmi/server/LogStream|getDefaultStream|()Ljava/io/PrintStream;|8-25::0\n\
+M|java/rmi/server/LogStream|getOutputStream|()Ljava/io/OutputStream;|8-25::0\n\
+M|java/rmi/server/LogStream|log|(Ljava/lang/String;)Ljava/rmi/server/LogStream;|8-25::0\n\
+M|java/rmi/server/LogStream|parseLevel|(Ljava/lang/String;)I|8-25::0\n\
+M|java/rmi/server/LogStream|setDefaultStream|(Ljava/io/PrintStream;)V|8-25::0\n\
+M|java/rmi/server/LogStream|setOutputStream|(Ljava/io/OutputStream;)V|8-25::0\n\
+M|java/rmi/server/LogStream|toString|()Ljava/lang/String;|8-25::0\n\
+M|java/rmi/server/LogStream|write|(I)V|8-25::0\n\
+M|java/rmi/server/LogStream|write|([BII)V|8-25::0\n\
+C|java/rmi/server/Operation|8-25::0\n\
+K|java/rmi/server/Operation|(Ljava/lang/String;)V|8-25::0\n\
+M|java/rmi/server/Operation|getOperation|()Ljava/lang/String;|8-25::0\n\
+M|java/rmi/server/Operation|toString|()Ljava/lang/String;|8-25::0\n\
+M|java/rmi/server/RMIClassLoader|getSecurityContext|(Ljava/lang/ClassLoader;)Ljava/lang/Object;|8-25::0\n\
+M|java/rmi/server/RMIClassLoader|loadClass|(Ljava/lang/String;)Ljava/lang/Class;|8-25::0\n\
+I|java/rmi/server/RemoteCall|8-25::0\n\
+M|java/rmi/server/RemoteCall|done|()V|8-25::0\n\
+M|java/rmi/server/RemoteCall|executeCall|()V|8-25::0\n\
+M|java/rmi/server/RemoteCall|getInputStream|()Ljava/io/ObjectInput;|8-25::0\n\
+M|java/rmi/server/RemoteCall|getOutputStream|()Ljava/io/ObjectOutput;|8-25::0\n\
+M|java/rmi/server/RemoteCall|getResultStream|(Z)Ljava/io/ObjectOutput;|8-25::0\n\
+M|java/rmi/server/RemoteCall|releaseInputStream|()V|8-25::0\n\
+M|java/rmi/server/RemoteCall|releaseOutputStream|()V|8-25::0\n\
+F|java/rmi/server/RemoteRef|serialVersionUID|J|12-25::0\n\
+M|java/rmi/server/RemoteRef|done|(Ljava/rmi/server/RemoteCall;)V|8-25::0\n\
+M|java/rmi/server/RemoteRef|invoke|(Ljava/rmi/server/RemoteCall;)V|8-25::0\n\
+M|java/rmi/server/RemoteRef|newCall|(Ljava/rmi/server/RemoteObject;[Ljava/rmi/server/Operation;IJ)Ljava/rmi/server/RemoteCall;|8-25::0\n\
+C|java/rmi/server/RemoteStub|8-25::0\n\
+M|java/rmi/server/RemoteStub|setRef|(Ljava/rmi/server/RemoteStub;Ljava/rmi/server/RemoteRef;)V|8-25::0\n\
+I|java/rmi/server/ServerRef|8-25::0\n\
+F|java/rmi/server/ServerRef|serialVersionUID|J|12-25::0\n\
+I|java/rmi/server/Skeleton|8-25::0\n\
+M|java/rmi/server/Skeleton|dispatch|(Ljava/rmi/Remote;Ljava/rmi/server/RemoteCall;IJ)V|8-25::0\n\
+M|java/rmi/server/Skeleton|getOperations|()[Ljava/rmi/server/Operation;|8-25::0\n\
+C|java/rmi/server/SkeletonMismatchException|8-25::0\n\
+K|java/rmi/server/SkeletonMismatchException|(Ljava/lang/String;)V|8-25::0\n\
+C|java/rmi/server/SkeletonNotFoundException|8-25::0\n\
+C|java/rmi/server/SocketSecurityException|8-25::0\n\
+M|java/rmi/server/UnicastRemoteObject|exportObject|(Ljava/rmi/Remote;)Ljava/rmi/server/RemoteStub;|8-25::0\n\
+C|java/security/AccessControlContext|17-25:17:1\n\
+C|java/security/AccessControlException|17-25:17:1\n\
+C|java/security/AccessController|17-25:17:1\n\
+K|java/security/AuthProvider|(Ljava/lang/String;DLjava/lang/String;)V|9-25:9:0\n\
+I|java/security/Certificate|8-8::0,9-9:1.2:0,10-25:1.2:1\n\
+I|java/security/DomainCombiner|17-25:17:1\n\
+C|java/security/Identity|8-8::0,9-9:1.2:0,10-25:1.2:1\n\
+C|java/security/IdentityScope|8-8::0,9-9:1.2:0,10-25:1.2:1\n\
+F|java/security/Key|serialVersionUID|J|12-25::0\n\
+C|java/security/Policy|17-25:17:1\n\
+I|java/security/Policy$Parameters|17-25:17:1\n\
+C|java/security/PolicySpi|17-25:17:1\n\
+F|java/security/PrivateKey|serialVersionUID|J|12-25::0\n\
+K|java/security/Provider|(Ljava/lang/String;DLjava/lang/String;)V|9-25:9:0\n\
+M|java/security/Provider|getVersion|()D|9-25:9:0\n\
+F|java/security/PublicKey|serialVersionUID|J|12-25::0\n\
+M|java/security/Security|getAlgorithmProperty|(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;|8-25::0\n\
+C|java/security/SecurityPermission|25-25:25:1\n\
+M|java/security/Signature|getParameter|(Ljava/lang/String;)Ljava/lang/Object;|8-25::0\n\
+M|java/security/Signature|setParameter|(Ljava/lang/String;Ljava/lang/Object;)V|8-25::0\n\
+M|java/security/SignatureSpi|engineGetParameter|(Ljava/lang/String;)Ljava/lang/Object;|8-25::0\n\
+M|java/security/SignatureSpi|engineSetParameter|(Ljava/lang/String;Ljava/lang/Object;)V|8-25::0\n\
+C|java/security/Signer|8-8::0,9-9:1.2:0,10-25:1.2:1\n\
+C|java/security/UnresolvedPermission|25-25:25:1\n\
+I|java/security/acl/Acl|9-9:9:0,10-13:9:1\n\
+I|java/security/acl/AclEntry|9-9:9:0,10-13:9:1\n\
+C|java/security/acl/AclNotFoundException|9-9:9:0,10-13:9:1\n\
+I|java/security/acl/Group|9-9:9:0,10-13:9:1\n\
+C|java/security/acl/LastOwnerException|9-9:9:0,10-13:9:1\n\
+C|java/security/acl/NotOwnerException|9-9:9:0,10-13:9:1\n\
+I|java/security/acl/Owner|9-9:9:0,10-13:9:1\n\
+I|java/security/acl/Permission|9-9:9:0,10-13:9:1\n\
+M|java/security/cert/X509CRL|getIssuerDN|()Ljava/security/Principal;|16-25:16:0\n\
+M|java/security/cert/X509CRLSelector|addIssuerName|(Ljava/lang/String;)V|16-25:16:0\n\
+M|java/security/cert/X509CertSelector|getIssuerAsString|()Ljava/lang/String;|16-25:16:0\n\
+M|java/security/cert/X509CertSelector|getSubjectAsString|()Ljava/lang/String;|16-25:16:0\n\
+M|java/security/cert/X509CertSelector|setIssuer|(Ljava/lang/String;)V|16-25:16:0\n\
+M|java/security/cert/X509CertSelector|setSubject|(Ljava/lang/String;)V|16-25:16:0\n\
+M|java/security/cert/X509Certificate|getIssuerDN|()Ljava/security/Principal;|16-25:16:0\n\
+M|java/security/cert/X509Certificate|getSubjectDN|()Ljava/security/Principal;|16-25:16:0\n\
+F|java/security/interfaces/DSAPrivateKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/DSAPublicKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/ECPrivateKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/ECPublicKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/RSAMultiPrimePrivateCrtKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/RSAPrivateCrtKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/RSAPrivateKey|serialVersionUID|J|12-25::0\n\
+F|java/security/interfaces/RSAPublicKey|serialVersionUID|J|12-25::0\n\
+F|java/security/spec/PSSParameterSpec|DEFAULT|Ljava/security/spec/PSSParameterSpec;|19-25:19:0\n\
+K|java/security/spec/PSSParameterSpec|(I)V|19-25:19:0\n\
+M|java/sql/CallableStatement|getBigDecimal|(II)Ljava/math/BigDecimal;|8-8::0,9-25:1.2:0\n\
+K|java/sql/Date|(III)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|getHours|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|getMinutes|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|getSeconds|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|setHours|(I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|setMinutes|(I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Date|setSeconds|(I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/DriverManager|getLogStream|()Ljava/io/PrintStream;|8-8::0,9-25:1.2:0\n\
+M|java/sql/DriverManager|setLogStream|(Ljava/io/PrintStream;)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/PreparedStatement|setUnicodeStream|(ILjava/io/InputStream;I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/ResultSet|getBigDecimal|(II)Ljava/math/BigDecimal;|8-8::0,9-25:1.2:0\n\
+M|java/sql/ResultSet|getBigDecimal|(Ljava/lang/String;I)Ljava/math/BigDecimal;|8-8::0,9-25:1.2:0\n\
+M|java/sql/ResultSet|getUnicodeStream|(I)Ljava/io/InputStream;|8-8::0,9-25:1.2:0\n\
+M|java/sql/ResultSet|getUnicodeStream|(Ljava/lang/String;)Ljava/io/InputStream;|8-8::0,9-25:1.2:0\n\
+K|java/sql/Time|(III)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|getDate|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|getDay|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|getMonth|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|getYear|()I|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|setDate|(I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|setMonth|(I)V|8-8::0,9-25:1.2:0\n\
+M|java/sql/Time|setYear|(I)V|8-8::0,9-25:1.2:0\n\
+K|java/sql/Timestamp|(IIIIIII)V|8-8::0,9-25:1.2:0\n\
+K|java/util/Date|(III)V|8-25::0\n\
+K|java/util/Date|(IIIII)V|8-25::0\n\
+K|java/util/Date|(IIIIII)V|8-25::0\n\
+K|java/util/Date|(Ljava/lang/String;)V|8-25::0\n\
+M|java/util/Date|UTC|(IIIIII)J|8-25::0\n\
+M|java/util/Date|getDate|()I|8-25::0\n\
+M|java/util/Date|getDay|()I|8-25::0\n\
+M|java/util/Date|getHours|()I|8-25::0\n\
+M|java/util/Date|getMinutes|()I|8-25::0\n\
+M|java/util/Date|getMonth|()I|8-25::0\n\
+M|java/util/Date|getSeconds|()I|8-25::0\n\
+M|java/util/Date|getTimezoneOffset|()I|8-25::0\n\
+M|java/util/Date|getYear|()I|8-25::0\n\
+M|java/util/Date|parse|(Ljava/lang/String;)J|8-25::0\n\
+M|java/util/Date|setDate|(I)V|8-25::0\n\
+M|java/util/Date|setHours|(I)V|8-25::0\n\
+M|java/util/Date|setMinutes|(I)V|8-25::0\n\
+M|java/util/Date|setMonth|(I)V|8-25::0\n\
+M|java/util/Date|setSeconds|(I)V|8-25::0\n\
+M|java/util/Date|setYear|(I)V|8-25::0\n\
+M|java/util/Date|toGMTString|()Ljava/lang/String;|8-25::0\n\
+M|java/util/Date|toLocaleString|()Ljava/lang/String;|8-25::0\n\
+K|java/util/Locale|(Ljava/lang/String;)V|19-25:19:0\n\
+K|java/util/Locale|(Ljava/lang/String;Ljava/lang/String;)V|19-25:19:0\n\
+K|java/util/Locale|(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V|19-25:19:0\n\
+C|java/util/Observable|9-25:9:0\n\
+I|java/util/Observer|9-25:9:0\n\
+M|java/util/Properties|save|(Ljava/io/OutputStream;Ljava/lang/String;)V|8-25::0\n\
+C|java/util/PropertyPermission|25-25:25:1\n\
+M|java/util/concurrent/Executors|privilegedCallable|(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Callable;|17-25:17:1\n\
+M|java/util/concurrent/Executors|privilegedCallableUsingCurrentClassLoader|(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Callable;|17-25:17:1\n\
+M|java/util/concurrent/Executors|privilegedThreadFactory|()Ljava/util/concurrent/ThreadFactory;|17-25:17:1\n\
+M|java/util/concurrent/ThreadPoolExecutor|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|java/util/concurrent/atomic/AtomicBoolean|weakCompareAndSet|(ZZ)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicInteger|weakCompareAndSet|(II)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicIntegerArray|weakCompareAndSet|(III)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicLong|weakCompareAndSet|(JJ)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicLongArray|weakCompareAndSet|(IJJ)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicReference|weakCompareAndSet|(Ljava/lang/Object;Ljava/lang/Object;)Z|9-25:9:0\n\
+M|java/util/concurrent/atomic/AtomicReferenceArray|weakCompareAndSet|(ILjava/lang/Object;Ljava/lang/Object;)Z|9-25:9:0\n\
+F|java/util/jar/Attributes$Name|EXTENSION_INSTALLATION|Ljava/util/jar/Attributes$Name;|8-25::0\n\
+F|java/util/jar/Attributes$Name|IMPLEMENTATION_URL|Ljava/util/jar/Attributes$Name;|8-25::0\n\
+F|java/util/jar/Attributes$Name|IMPLEMENTATION_VENDOR_ID|Ljava/util/jar/Attributes$Name;|8-25::0\n\
+C|java/util/jar/Pack200|11-13:11:1\n\
+I|java/util/jar/Pack200$Packer|11-13:11:1\n\
+M|java/util/jar/Pack200$Packer|addPropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+M|java/util/jar/Pack200$Packer|removePropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+I|java/util/jar/Pack200$Unpacker|11-13:11:1\n\
+M|java/util/jar/Pack200$Unpacker|addPropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+M|java/util/jar/Pack200$Unpacker|removePropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+M|java/util/logging/LogManager|addPropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+M|java/util/logging/LogManager|checkAccess|()V|17-25:17:1\n\
+M|java/util/logging/LogManager|getLoggingMXBean|()Ljava/util/logging/LoggingMXBean;|9-25:9:0\n\
+M|java/util/logging/LogManager|removePropertyChangeListener|(Ljava/beans/PropertyChangeListener;)V|8-8::0\n\
+M|java/util/logging/LogRecord|getThreadID|()I|16-25:16:0\n\
+M|java/util/logging/LogRecord|setMillis|(J)V|9-25::0\n\
+M|java/util/logging/LogRecord|setThreadID|(I)V|16-25:16:0\n\
+F|java/util/logging/Logger|global|Ljava/util/logging/Logger;|8-25::0\n\
+M|java/util/logging/Logger|logrb|(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V|8-25::0\n\
+M|java/util/logging/Logger|logrb|(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)V|8-25::0\n\
+M|java/util/logging/Logger|logrb|(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V|8-25::0\n\
+M|java/util/logging/Logger|logrb|(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)V|8-25::0\n\
+I|java/util/logging/LoggingMXBean|9-25:9:0\n\
+C|java/util/logging/LoggingPermission|25-25:25:1\n\
+M|java/util/zip/Deflater|finalize|()V|9-9:9:0,10-11:9:1\n\
+M|java/util/zip/Deflater|getTotalIn|()I|23-25:23:0\n\
+M|java/util/zip/Deflater|getTotalOut|()I|23-25:23:0\n\
+M|java/util/zip/Inflater|finalize|()V|9-9:9:0,10-11:9:1\n\
+M|java/util/zip/Inflater|getTotalIn|()I|23-25:23:0\n\
+M|java/util/zip/Inflater|getTotalOut|()I|23-25:23:0\n\
+C|java/util/zip/ZipError|24-25:24:1\n\
+M|java/util/zip/ZipFile|finalize|()V|9-9:9:0,10-11:9:1\n\
+C|javax/accessibility/AccessibleResourceBundle|8-25::0\n\
+F|javax/crypto/SecretKey|serialVersionUID|J|12-25::0\n\
+F|javax/crypto/interfaces/DHPrivateKey|serialVersionUID|J|12-25::0\n\
+F|javax/crypto/interfaces/DHPublicKey|serialVersionUID|J|12-25::0\n\
+F|javax/crypto/interfaces/PBEKey|serialVersionUID|J|12-25::0\n\
+F|javax/crypto/spec/OAEPParameterSpec|DEFAULT|Ljavax/crypto/spec/OAEPParameterSpec;|19-25:19:0\n\
+F|javax/imageio/spi/ImageReaderSpi|STANDARD_INPUT_TYPE|[Ljava/lang/Class;|8-25::0\n\
+F|javax/imageio/spi/ImageWriterSpi|STANDARD_OUTPUT_TYPE|[Ljava/lang/Class;|8-25::0\n\
+M|javax/imageio/spi/ServiceRegistry|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/imageio/stream/FileCacheImageInputStream|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/imageio/stream/FileImageInputStream|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/imageio/stream/FileImageOutputStream|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/imageio/stream/ImageInputStreamImpl|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/imageio/stream/MemoryCacheImageInputStream|finalize|()V|9-17:9:0,18-25:9:1\n\
+M|javax/jws/HandlerChain|name|()Ljava/lang/String;|8-10::0\n\
+A|javax/jws/soap/InitParam|8-10::0\n\
+A|javax/jws/soap/SOAPMessageHandler|8-10::0\n\
+A|javax/jws/soap/SOAPMessageHandlers|8-10::0\n\
+K|javax/lang/model/util/AbstractAnnotationValueVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/AbstractAnnotationValueVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/AbstractElementVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/AbstractElementVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/AbstractTypeVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/AbstractTypeVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/ElementKindVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/ElementKindVisitor6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/ElementKindVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/ElementKindVisitor7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/lang/model/util/ElementScanner6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/ElementScanner6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/ElementScanner7|()V|12-25:12:0\n\
+K|javax/lang/model/util/ElementScanner7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleAnnotationValueVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleAnnotationValueVisitor6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleAnnotationValueVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleAnnotationValueVisitor7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleElementVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleElementVisitor6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleElementVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleElementVisitor7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleTypeVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleTypeVisitor6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/SimpleTypeVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/SimpleTypeVisitor7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/lang/model/util/TypeKindVisitor6|()V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/TypeKindVisitor6|(Ljava/lang/Object;)V|9-9::0,10-25:9:0\n\
+K|javax/lang/model/util/TypeKindVisitor7|()V|12-25:12:0\n\
+K|javax/lang/model/util/TypeKindVisitor7|(Ljava/lang/Object;)V|12-25:12:0\n\
+K|javax/management/AttributeValueExp|()V|8-25::0\n\
+M|javax/management/AttributeValueExp|setMBeanServer|(Ljavax/management/MBeanServer;)V|8-25::0\n\
+C|javax/management/DefaultLoaderRepository|8-25::0\n\
+C|javax/management/MBeanPermission|25-25:25:1\n\
+M|javax/management/MBeanServer|deserialize|(Ljava/lang/String;Ljavax/management/ObjectName;[B)Ljava/io/ObjectInputStream;|8-8::0,9-25:1.5:0\n\
+M|javax/management/MBeanServer|deserialize|(Ljava/lang/String;[B)Ljava/io/ObjectInputStream;|8-8::0,9-25:1.5:0\n\
+M|javax/management/MBeanServer|deserialize|(Ljavax/management/ObjectName;[B)Ljava/io/ObjectInputStream;|8-8::0,9-25:1.5:0\n\
+C|javax/management/MBeanServerPermission|25-25:25:1\n\
+C|javax/management/MBeanTrustPermission|25-25:25:1\n\
+M|javax/management/StringValueExp|setMBeanServer|(Ljavax/management/MBeanServer;)V|8-25::0\n\
+M|javax/management/ValueExp|setMBeanServer|(Ljavax/management/MBeanServer;)V|8-25::0\n\
+C|javax/management/loading/DefaultLoaderRepository|8-25::0\n\
+C|javax/management/loading/MLet|20-22:20:1\n\
+C|javax/management/loading/MLetContent|20-22:20:1\n\
+I|javax/management/loading/MLetMBean|20-22:20:1\n\
+C|javax/management/loading/PrivateMLet|20-22:20:1\n\
+K|javax/management/modelmbean/DescriptorSupport|(Ljava/lang/String;)V|25-25:25:1\n\
+M|javax/management/modelmbean/DescriptorSupport|toXMLString|()Ljava/lang/String;|25-25:25:1\n\
+C|javax/management/modelmbean/XMLParseException|25-25:25:1\n\
+M|javax/management/monitor/CounterMonitor|getDerivedGauge|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/CounterMonitor|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+M|javax/management/monitor/CounterMonitor|getThreshold|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/CounterMonitor|setThreshold|(Ljava/lang/Number;)V|8-25::0\n\
+M|javax/management/monitor/CounterMonitorMBean|getDerivedGauge|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/CounterMonitorMBean|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+M|javax/management/monitor/CounterMonitorMBean|getThreshold|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/CounterMonitorMBean|setThreshold|(Ljava/lang/Number;)V|8-25::0\n\
+M|javax/management/monitor/GaugeMonitor|getDerivedGauge|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/GaugeMonitor|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+M|javax/management/monitor/GaugeMonitorMBean|getDerivedGauge|()Ljava/lang/Number;|8-25::0\n\
+M|javax/management/monitor/GaugeMonitorMBean|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+F|javax/management/monitor/Monitor|alreadyNotified|I|8-25::0\n\
+F|javax/management/monitor/Monitor|dbgTag|Ljava/lang/String;|8-25::0\n\
+M|javax/management/monitor/Monitor|getObservedObject|()Ljavax/management/ObjectName;|8-25::0\n\
+M|javax/management/monitor/Monitor|setObservedObject|(Ljavax/management/ObjectName;)V|8-25::0\n\
+M|javax/management/monitor/MonitorMBean|getObservedObject|()Ljavax/management/ObjectName;|8-25::0\n\
+M|javax/management/monitor/MonitorMBean|setObservedObject|(Ljavax/management/ObjectName;)V|8-25::0\n\
+M|javax/management/monitor/StringMonitor|getDerivedGauge|()Ljava/lang/String;|8-25::0\n\
+M|javax/management/monitor/StringMonitor|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+M|javax/management/monitor/StringMonitorMBean|getDerivedGauge|()Ljava/lang/String;|8-25::0\n\
+M|javax/management/monitor/StringMonitorMBean|getDerivedGaugeTimeStamp|()J|8-25::0\n\
+F|javax/management/openmbean/OpenType|ALLOWED_CLASSNAMES|[Ljava/lang/String;|8-25::0\n\
+K|javax/management/relation/RoleStatus|()V|16-25:16:1\n\
+M|javax/management/remote/JMXConnector|getMBeanServerConnection|(Ljavax/security/auth/Subject;)Ljavax/management/MBeanServerConnection;|21-25:21:1\n\
+C|javax/management/remote/SubjectDelegationPermission|25-25:25:1\n\
+F|javax/management/remote/rmi/RMIConnectorServer|CREDENTIAL_TYPES|Ljava/lang/String;|10-14:10:1\n\
+C|javax/management/remote/rmi/RMIIIOPServerImpl|9-20::0\n\
+F|javax/naming/Context|APPLET|Ljava/lang/String;|9-16::0,17-23:9:1\n\
+F|javax/naming/Name|serialVersionUID|J|12-25::0\n\
+F|javax/naming/directory/Attribute|serialVersionUID|J|12-25::0\n\
+M|javax/net/ssl/HandshakeCompletedEvent|getPeerCertificateChain|()[Ljavax/security/cert/X509Certificate;|9-12:9:0,13-25:9:1\n\
+C|javax/net/ssl/SSLPermission|25-25:25:1\n\
+M|javax/net/ssl/SSLSession|getPeerCertificateChain|()[Ljavax/security/cert/X509Certificate;|9-12:9:0,13-25:9:1\n\
+C|javax/security/auth/AuthPermission|25-25:25:1\n\
+C|javax/security/auth/Policy|8-8::0,9-9:1.4:0,10-10:1.4:1\n\
+C|javax/security/auth/PrivateCredentialPermission|25-25:25:1\n\
+M|javax/security/auth/Subject|doAs|(Ljavax/security/auth/Subject;Ljava/security/PrivilegedAction;)Ljava/lang/Object;|18-25:18:1\n\
+M|javax/security/auth/Subject|doAs|(Ljavax/security/auth/Subject;Ljava/security/PrivilegedExceptionAction;)Ljava/lang/Object;|18-25:18:1\n\
+M|javax/security/auth/Subject|doAsPrivileged|(Ljavax/security/auth/Subject;Ljava/security/PrivilegedAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;|17-25:17:1\n\
+M|javax/security/auth/Subject|doAsPrivileged|(Ljavax/security/auth/Subject;Ljava/security/PrivilegedExceptionAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;|17-25:17:1\n\
+M|javax/security/auth/Subject|getSubject|(Ljava/security/AccessControlContext;)Ljavax/security/auth/Subject;|17-25:17:1\n\
+C|javax/security/auth/SubjectDomainCombiner|17-25:17:1\n\
+C|javax/security/auth/kerberos/DelegationPermission|25-25:25:1\n\
+C|javax/security/auth/kerberos/ServicePermission|25-25:25:1\n\
+C|javax/security/cert/Certificate|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/CertificateEncodingException|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/CertificateException|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/CertificateExpiredException|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/CertificateNotYetValidException|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/CertificateParsingException|9-12:9:0,13-25:9:1\n\
+C|javax/security/cert/X509Certificate|9-12:9:0,13-25:9:1\n\
+C|javax/sound/sampled/AudioPermission|24-25:24:1\n\
+M|javax/sql/rowset/BaseRowSet|setUnicodeStream|(ILjava/io/InputStream;I)V|8-25::0\n\
+F|javax/sql/rowset/CachedRowSet|COMMIT_ON_ACCEPT_CHANGES|Z|8-25::0\n\
+M|javax/swing/AbstractButton|getLabel|()Ljava/lang/String;|8-25::0\n\
+M|javax/swing/AbstractButton|setLabel|(Ljava/lang/String;)V|8-25::0\n\
+M|javax/swing/FocusManager|disableSwingFocusManager|()V|8-25::0\n\
+M|javax/swing/FocusManager|isFocusManagerEnabled|()Z|8-25::0\n\
+F|javax/swing/ImageIcon|component|Ljava/awt/Component;|8-25::0\n\
+F|javax/swing/ImageIcon|tracker|Ljava/awt/MediaTracker;|8-25::0\n\
+M|javax/swing/InputVerifier|shouldYieldFocus|(Ljavax/swing/JComponent;)Z|9-25:9:0\n\
+C|javax/swing/JApplet|9-16:9:0,17-25:9:1\n\
+M|javax/swing/JComponent|disable|()V|8-25::0\n\
+M|javax/swing/JComponent|enable|()V|8-25::0\n\
+M|javax/swing/JComponent|getNextFocusableComponent|()Ljava/awt/Component;|8-25::0\n\
+M|javax/swing/JComponent|hide|()V|8-25::0\n\
+M|javax/swing/JComponent|isManagingFocus|()Z|8-25::0\n\
+M|javax/swing/JComponent|requestDefaultFocus|()Z|8-25::0\n\
+M|javax/swing/JComponent|reshape|(IIII)V|8-25::0\n\
+M|javax/swing/JComponent|setNextFocusableComponent|(Ljava/awt/Component;)V|8-25::0\n\
+F|javax/swing/JComponent$AccessibleJComponent|accessibleFocusHandler|Ljava/awt/event/FocusListener;|8-25::0\n\
+C|javax/swing/JComponent$AccessibleJComponent$AccessibleFocusHandler|9-25::0\n\
+M|javax/swing/JInternalFrame|getMenuBar|()Ljavax/swing/JMenuBar;|8-25::0\n\
+M|javax/swing/JInternalFrame|getWarningString|()Ljava/lang/String;|24-25:24:1\n\
+M|javax/swing/JInternalFrame|setMenuBar|(Ljavax/swing/JMenuBar;)V|8-25::0\n\
+M|javax/swing/JList|getSelectedValues|()[Ljava/lang/Object;|8-25::0\n\
+M|javax/swing/JMenuBar|getComponentAtIndex|(I)Ljava/awt/Component;|8-25::0\n\
+M|javax/swing/JPasswordField|getText|()Ljava/lang/String;|8-25::0\n\
+M|javax/swing/JPasswordField|getText|(II)Ljava/lang/String;|8-25::0\n\
+M|javax/swing/JPopupMenu|getComponentAtIndex|(I)Ljava/awt/Component;|8-25::0\n\
+F|javax/swing/JRootPane|defaultPressAction|Ljavax/swing/JRootPane$DefaultAction;|8-8::0\n\
+F|javax/swing/JRootPane|defaultReleaseAction|Ljavax/swing/JRootPane$DefaultAction;|8-8::0\n\
+M|javax/swing/JRootPane|getMenuBar|()Ljavax/swing/JMenuBar;|8-25::0\n\
+M|javax/swing/JRootPane|setMenuBar|(Ljavax/swing/JMenuBar;)V|8-25::0\n\
+M|javax/swing/JTable|createScrollPaneForTable|(Ljavax/swing/JTable;)Ljavax/swing/JScrollPane;|8-25::0\n\
+M|javax/swing/JTable|sizeColumnsToFit|(Z)V|8-25::0\n\
+F|javax/swing/JViewport|backingStore|Z|8-25::0\n\
+M|javax/swing/JViewport|isBackingStoreEnabled|()Z|8-25::0\n\
+M|javax/swing/JViewport|setBackingStoreEnabled|(Z)V|8-25::0\n\
+M|javax/swing/KeyStroke|getKeyStroke|(CZ)Ljavax/swing/KeyStroke;|8-25::0\n\
+M|javax/swing/RepaintManager|addDirtyRegion|(Ljava/applet/Applet;IIII)V|9-16:9:0,17-25:9:1\n\
+M|javax/swing/ScrollPaneLayout|getViewportBorderBounds|(Ljavax/swing/JScrollPane;)Ljava/awt/Rectangle;|8-25::0\n\
+M|javax/swing/SwingUtilities|findFocusOwner|(Ljava/awt/Component;)Ljava/awt/Component;|8-25::0\n\
+M|javax/swing/plaf/TextUI|getToolTipText|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;)Ljava/lang/String;|9-25:9:0\n\
+M|javax/swing/plaf/TextUI|modelToView|(Ljavax/swing/text/JTextComponent;I)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/TextUI|modelToView|(Ljavax/swing/text/JTextComponent;ILjavax/swing/text/Position$Bias;)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/TextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;)I|9-25:9:0\n\
+M|javax/swing/plaf/TextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;[Ljavax/swing/text/Position$Bias;)I|9-25:9:0\n\
+F|javax/swing/plaf/basic/BasicDesktopPaneUI|closeKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicDesktopPaneUI|maximizeKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicDesktopPaneUI|minimizeKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicDesktopPaneUI|navigateKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicDesktopPaneUI|navigateKey2|Ljavax/swing/KeyStroke;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicDirectoryModel|intervalAdded|(Ljavax/swing/event/ListDataEvent;)V|17-18:17:0,19-25:17:1\n\
+M|javax/swing/plaf/basic/BasicDirectoryModel|intervalRemoved|(Ljavax/swing/event/ListDataEvent;)V|17-18:17:0,19-25:17:1\n\
+M|javax/swing/plaf/basic/BasicDirectoryModel|lt|(Ljava/io/File;Ljava/io/File;)Z|17-18:17:0,19-25:17:1\n\
+F|javax/swing/plaf/basic/BasicInternalFrameUI|openMenuKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+C|javax/swing/plaf/basic/BasicMenuItemUI$MouseInputHandler|17-18:17:0,19-25:17:1\n\
+C|javax/swing/plaf/basic/BasicScrollPaneUI$HSBChangeListener|17-18:17:0,19-25:17:1\n\
+C|javax/swing/plaf/basic/BasicScrollPaneUI$PropertyChangeHandler|17-18:17:0,19-25:17:1\n\
+C|javax/swing/plaf/basic/BasicScrollPaneUI$VSBChangeListener|17-18:17:0,19-25:17:1\n\
+C|javax/swing/plaf/basic/BasicScrollPaneUI$ViewportChangeHandler|17-18:17:0,19-25:17:1\n\
+K|javax/swing/plaf/basic/BasicSliderUI|()V|23-24:23:1\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|dividerResizeToggleKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|downKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|endKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|homeKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|keyboardDownRightListener|Ljava/awt/event/ActionListener;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|keyboardEndListener|Ljava/awt/event/ActionListener;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|keyboardHomeListener|Ljava/awt/event/ActionListener;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|keyboardResizeToggleListener|Ljava/awt/event/ActionListener;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|keyboardUpLeftListener|Ljava/awt/event/ActionListener;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|leftKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|rightKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicSplitPaneUI|upKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|createKeyboardDownRightListener|()Ljava/awt/event/ActionListener;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|createKeyboardEndListener|()Ljava/awt/event/ActionListener;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|createKeyboardHomeListener|()Ljava/awt/event/ActionListener;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|createKeyboardResizeToggleListener|()Ljava/awt/event/ActionListener;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|createKeyboardUpLeftListener|()Ljava/awt/event/ActionListener;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicSplitPaneUI|getDividerBorderSize|()I|8-25::0\n\
+F|javax/swing/plaf/basic/BasicTabbedPaneUI|downKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicTabbedPaneUI|leftKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicTabbedPaneUI|rightKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicTabbedPaneUI|upKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicTextUI|modelToView|(Ljavax/swing/text/JTextComponent;I)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/basic/BasicTextUI|modelToView|(Ljavax/swing/text/JTextComponent;ILjavax/swing/text/Position$Bias;)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/basic/BasicTextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;)I|9-25:9:0\n\
+M|javax/swing/plaf/basic/BasicTextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;[Ljavax/swing/text/Position$Bias;)I|9-25:9:0\n\
+F|javax/swing/plaf/basic/BasicToolBarUI|downKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicToolBarUI|leftKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicToolBarUI|rightKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+F|javax/swing/plaf/basic/BasicToolBarUI|upKey|Ljavax/swing/KeyStroke;|8-25::0\n\
+M|javax/swing/plaf/basic/BasicToolBarUI|createFloatingFrame|(Ljavax/swing/JToolBar;)Ljavax/swing/JFrame;|17-18:17:0,19-25:17:1\n\
+M|javax/swing/plaf/metal/MetalComboBoxUI|editablePropertyChanged|(Ljava/beans/PropertyChangeEvent;)V|8-25::0\n\
+M|javax/swing/plaf/metal/MetalComboBoxUI|removeListeners|()V|8-25::0\n\
+C|javax/swing/plaf/metal/MetalComboBoxUI$MetalComboPopup|8-25::0\n\
+C|javax/swing/plaf/metal/MetalFileChooserUI$FileRenderer|9-25:9:0\n\
+C|javax/swing/plaf/metal/MetalFileChooserUI$SingleClickListener|9-25:9:0\n\
+M|javax/swing/plaf/metal/MetalScrollPaneUI|uninstallListeners|(Ljavax/swing/JScrollPane;)V|8-25::0\n\
+M|javax/swing/plaf/multi/MultiTextUI|modelToView|(Ljavax/swing/text/JTextComponent;I)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/multi/MultiTextUI|modelToView|(Ljavax/swing/text/JTextComponent;ILjavax/swing/text/Position$Bias;)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/plaf/multi/MultiTextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;)I|9-25:9:0\n\
+M|javax/swing/plaf/multi/MultiTextUI|viewToModel|(Ljavax/swing/text/JTextComponent;Ljava/awt/Point;[Ljavax/swing/text/Position$Bias;)I|9-25:9:0\n\
+M|javax/swing/plaf/synth/SynthLookAndFeel|load|(Ljava/net/URL;)V|21-24:21:1\n\
+F|javax/swing/table/TableColumn|resizedPostingDisableCount|I|8-25::0\n\
+M|javax/swing/table/TableColumn|disableResizedPosting|()V|8-25::0\n\
+M|javax/swing/table/TableColumn|enableResizedPosting|()V|8-25::0\n\
+C|javax/swing/text/DefaultTextUI|8-25::0\n\
+M|javax/swing/text/JTextComponent|modelToView|(I)Ljava/awt/Rectangle;|9-25:9:0\n\
+M|javax/swing/text/JTextComponent|viewToModel|(Ljava/awt/Point;)I|9-25:9:0\n\
+M|javax/swing/text/LabelView|getFontMetrics|()Ljava/awt/FontMetrics;|8-25::0\n\
+M|javax/swing/text/PasswordView|drawEchoCharacter|(Ljava/awt/Graphics;IIC)I|9-25:9:0\n\
+M|javax/swing/text/PasswordView|drawSelectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+M|javax/swing/text/PasswordView|drawUnselectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+M|javax/swing/text/PlainView|drawLine|(ILjava/awt/Graphics;II)V|9-25:9:0\n\
+M|javax/swing/text/PlainView|drawSelectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+M|javax/swing/text/PlainView|drawUnselectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+M|javax/swing/text/TableView|createTableCell|(Ljavax/swing/text/Element;)Ljavax/swing/text/TableView$TableCell;|8-25::0\n\
+C|javax/swing/text/TableView$TableCell|8-25::0\n\
+M|javax/swing/text/Utilities|drawTabbedText|(Ljavax/swing/text/Segment;IILjava/awt/Graphics;Ljavax/swing/text/TabExpander;I)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getBreakLocation|(Ljavax/swing/text/Segment;Ljava/awt/FontMetrics;IILjavax/swing/text/TabExpander;I)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getPositionAbove|(Ljavax/swing/text/JTextComponent;II)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getPositionBelow|(Ljavax/swing/text/JTextComponent;II)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getTabbedTextOffset|(Ljavax/swing/text/Segment;Ljava/awt/FontMetrics;IILjavax/swing/text/TabExpander;I)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getTabbedTextOffset|(Ljavax/swing/text/Segment;Ljava/awt/FontMetrics;IILjavax/swing/text/TabExpander;IZ)I|9-25:9:0\n\
+M|javax/swing/text/Utilities|getTabbedTextWidth|(Ljavax/swing/text/Segment;Ljava/awt/FontMetrics;ILjavax/swing/text/TabExpander;I)I|9-25:9:0\n\
+M|javax/swing/text/View|modelToView|(ILjava/awt/Shape;)Ljava/awt/Shape;|8-25::0\n\
+M|javax/swing/text/View|viewToModel|(FFLjava/awt/Shape;)I|8-25::0\n\
+M|javax/swing/text/WrappedPlainView|drawLine|(IILjava/awt/Graphics;II)V|9-25:9:0\n\
+M|javax/swing/text/WrappedPlainView|drawSelectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+M|javax/swing/text/WrappedPlainView|drawUnselectedText|(Ljava/awt/Graphics;IIII)I|9-25:9:0\n\
+F|javax/swing/text/html/FormView|RESET|Ljava/lang/String;|8-25::0\n\
+F|javax/swing/text/html/FormView|SUBMIT|Ljava/lang/String;|8-25::0\n\
+M|javax/swing/text/html/HTMLEditorKit$InsertHTMLTextAction|insertAtBoundry|(Ljavax/swing/JEditorPane;Ljavax/swing/text/html/HTMLDocument;ILjavax/swing/text/Element;Ljava/lang/String;Ljavax/swing/text/html/HTML$Tag;Ljavax/swing/text/html/HTML$Tag;)V|8-25::0\n\
+M|javax/swing/tree/DefaultTreeSelectionModel|notifyPathChange|(Ljava/util/Vector;Ljavax/swing/tree/TreePath;)V|8-25::0\n\
+M|javax/tools/StandardJavaFileManager|getJavaFileObjectsFromPaths|(Ljava/lang/Iterable;)Ljava/lang/Iterable;|13-25:13:0\n\
+K|javax/tools/ToolProvider|()V|14-15:14:1\n\
+M|javax/tools/ToolProvider|getSystemToolClassLoader|()Ljava/lang/ClassLoader;|9-9::0,10-25:9:0\n\
+M|javax/xml/bind/JAXBContext|createValidator|()Ljavax/xml/bind/Validator;|9-10::0\n\
+M|javax/xml/stream/XMLEventFactory|newInstance|(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljavax/xml/stream/XMLEventFactory;|9-25:1.7:0\n\
+M|javax/xml/stream/XMLInputFactory|newFactory|()Ljavax/xml/stream/XMLInputFactory;|9-9:1.7:0\n\
+M|javax/xml/stream/XMLInputFactory|newInstance|(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljavax/xml/stream/XMLInputFactory;|9-25:1.7:0\n\
+M|javax/xml/stream/XMLOutputFactory|newInstance|(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljavax/xml/stream/XMLInputFactory;|9-25:1.7:0\n\
+M|jdk/nashorn/api/scripting/AbstractJSObject|toNumber|()D|8-8::0\n\
+M|jdk/nashorn/api/scripting/JSObject|toNumber|()D|8-8::0\n\
+M|jdk/nashorn/api/scripting/ScriptObjectMirror|toNumber|()D|8-8::0\n\
+M|org/ietf/jgss/GSSContext|acceptSecContext|(Ljava/io/InputStream;Ljava/io/OutputStream;)V|11-25:11:0\n\
+M|org/ietf/jgss/GSSContext|getMIC|(Ljava/io/InputStream;Ljava/io/OutputStream;Lorg/ietf/jgss/MessageProp;)V|11-25:11:0\n\
+M|org/ietf/jgss/GSSContext|initSecContext|(Ljava/io/InputStream;Ljava/io/OutputStream;)I|11-25:11:0\n\
+M|org/ietf/jgss/GSSContext|unwrap|(Ljava/io/InputStream;Ljava/io/OutputStream;Lorg/ietf/jgss/MessageProp;)V|11-25:11:0\n\
+M|org/ietf/jgss/GSSContext|verifyMIC|(Ljava/io/InputStream;Ljava/io/InputStream;Lorg/ietf/jgss/MessageProp;)V|11-25:11:0\n\
+M|org/ietf/jgss/GSSContext|wrap|(Ljava/io/InputStream;Ljava/io/OutputStream;Lorg/ietf/jgss/MessageProp;)V|11-25:11:0\n\
+M|org/omg/CORBA/Any|extract_Principal|()Lorg/omg/CORBA/Principal;|8-10::0\n\
+M|org/omg/CORBA/Any|insert_Principal|(Lorg/omg/CORBA/Principal;)V|8-10::0\n\
+I|org/omg/CORBA/DynAny|8-10::0\n\
+I|org/omg/CORBA/DynArray|8-10::0\n\
+I|org/omg/CORBA/DynEnum|8-10::0\n\
+I|org/omg/CORBA/DynFixed|8-10::0\n\
+I|org/omg/CORBA/DynSequence|8-10::0\n\
+I|org/omg/CORBA/DynStruct|8-10::0\n\
+I|org/omg/CORBA/DynUnion|8-10::0\n\
+I|org/omg/CORBA/DynValue|8-10::0\n\
+C|org/omg/CORBA/DynamicImplementation|8-10::0\n\
+M|org/omg/CORBA/DynamicImplementation|invoke|(Lorg/omg/CORBA/ServerRequest;)V|8-10::0\n\
+M|org/omg/CORBA/ORB|create_basic_dyn_any|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynAny;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_any|(Lorg/omg/CORBA/Any;)Lorg/omg/CORBA/DynAny;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_array|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynArray;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_enum|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynEnum;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_sequence|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynSequence;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_struct|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynStruct;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_dyn_union|(Lorg/omg/CORBA/TypeCode;)Lorg/omg/CORBA/DynUnion;|8-10::0\n\
+M|org/omg/CORBA/ORB|create_recursive_sequence_tc|(II)Lorg/omg/CORBA/TypeCode;|8-10::0\n\
+M|org/omg/CORBA/ORB|get_current|()Lorg/omg/CORBA/Current;|8-10::0\n\
+C|org/omg/CORBA/Principal|8-10::0\n\
+M|org/omg/CORBA/Principal|name|()[B|8-10::0\n\
+M|org/omg/CORBA/Principal|name|([B)V|8-10::0\n\
+C|org/omg/CORBA/PrincipalHolder|8-10::0\n\
+M|org/omg/CORBA/ServerRequest|except|(Lorg/omg/CORBA/Any;)V|8-10::0\n\
+M|org/omg/CORBA/ServerRequest|op_name|()Ljava/lang/String;|8-10::0\n\
+M|org/omg/CORBA/ServerRequest|params|(Lorg/omg/CORBA/NVList;)V|8-10::0\n\
+M|org/omg/CORBA/ServerRequest|result|(Lorg/omg/CORBA/Any;)V|8-10::0\n\
+K|org/omg/CORBA/TCKind|(I)V|8-10::0\n\
+M|org/omg/CORBA/portable/InputStream|read_Principal|()Lorg/omg/CORBA/Principal;|8-10::0\n\
+M|org/omg/CORBA/portable/OutputStream|write_Principal|(Lorg/omg/CORBA/Principal;)V|8-10::0\n\
+I|org/xml/sax/AttributeList|9-25:1.5:0\n\
+I|org/xml/sax/DocumentHandler|9-25:1.5:0\n\
+C|org/xml/sax/HandlerBase|10-25:1.5:0\n\
+I|org/xml/sax/Parser|9-25:1.5:0\n\
+C|org/xml/sax/helpers/AttributeListImpl|10-25:1.5:0\n\
+C|org/xml/sax/helpers/ParserFactory|9-25:1.5:0\n\
+C|org/xml/sax/helpers/XMLReaderFactory|9-25:9:0\n\
+M|sun/misc/Unsafe|defineClass|(Ljava/lang/String;[BIILjava/lang/ClassLoader;Ljava/security/ProtectionDomain;)Ljava/lang/Class;|9-10:9:1\n\
+M|sun/reflect/Reflection|getCallerClass|(I)Ljava/lang/Class;|9-10::1\n\
+";
+
+/// Exact `OpenJDK` `--list` display overrides for deprecated members whose generic type-variable
+/// parameters or return types are formatted differently from their erased JVM descriptors.
+pub(crate) const LIST_DISPLAY_OVERRIDES: &[(&str, &str, &str, &str)] = &[
+    (
+        "java/lang/Class",
+        "newInstance",
+        "()Ljava/lang/Object;",
+        "null java.lang.Class.newInstance()",
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicReference",
+        "weakCompareAndSet",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+        "boolean java.util.concurrent.atomic.AtomicReference.weakCompareAndSet()",
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicReferenceArray",
+        "weakCompareAndSet",
+        "(ILjava/lang/Object;Ljava/lang/Object;)Z",
+        "boolean java.util.concurrent.atomic.AtomicReferenceArray.weakCompareAndSet(int)",
+    ),
+    (
+        "javax/lang/model/util/ElementKindVisitor6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.ElementKindVisitor6()",
+    ),
+    (
+        "javax/lang/model/util/ElementKindVisitor7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.ElementKindVisitor7()",
+    ),
+    (
+        "javax/lang/model/util/ElementScanner6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.ElementScanner6()",
+    ),
+    (
+        "javax/lang/model/util/ElementScanner7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.ElementScanner7()",
+    ),
+    (
+        "javax/lang/model/util/SimpleAnnotationValueVisitor6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleAnnotationValueVisitor6()",
+    ),
+    (
+        "javax/lang/model/util/SimpleAnnotationValueVisitor7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleAnnotationValueVisitor7()",
+    ),
+    (
+        "javax/lang/model/util/SimpleElementVisitor6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleElementVisitor6()",
+    ),
+    (
+        "javax/lang/model/util/SimpleElementVisitor7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleElementVisitor7()",
+    ),
+    (
+        "javax/lang/model/util/SimpleTypeVisitor6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleTypeVisitor6()",
+    ),
+    (
+        "javax/lang/model/util/SimpleTypeVisitor7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.SimpleTypeVisitor7()",
+    ),
+    (
+        "javax/lang/model/util/TypeKindVisitor6",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.TypeKindVisitor6()",
+    ),
+    (
+        "javax/lang/model/util/TypeKindVisitor7",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        "javax.lang.model.util.TypeKindVisitor7()",
+    ),
+    (
+        "javax/security/auth/Subject",
+        "doAs",
+        "(Ljavax/security/auth/Subject;Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+        "null javax.security.auth.Subject.doAs(javax.security.auth.Subject,java.security.PrivilegedAction)",
+    ),
+    (
+        "javax/security/auth/Subject",
+        "doAs",
+        "(Ljavax/security/auth/Subject;Ljava/security/PrivilegedExceptionAction;)Ljava/lang/Object;",
+        "null javax.security.auth.Subject.doAs(javax.security.auth.Subject,java.security.PrivilegedExceptionAction)",
+    ),
+    (
+        "javax/security/auth/Subject",
+        "doAsPrivileged",
+        "(Ljavax/security/auth/Subject;Ljava/security/PrivilegedAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;",
+        "null javax.security.auth.Subject.doAsPrivileged(javax.security.auth.Subject,java.security.PrivilegedAction,java.security.AccessControlContext)",
+    ),
+    (
+        "javax/security/auth/Subject",
+        "doAsPrivileged",
+        "(Ljavax/security/auth/Subject;Ljava/security/PrivilegedExceptionAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;",
+        "null javax.security.auth.Subject.doAsPrivileged(javax.security.auth.Subject,java.security.PrivilegedExceptionAction,java.security.AccessControlContext)",
+    ),
+];

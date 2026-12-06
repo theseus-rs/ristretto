@@ -1,0 +1,603 @@
+//! Deprecated API catalog backed by built-in Java SE 8–25 tables and live bytecode scanning.
+
+use crate::catalog_data::{CATALOG_DATA, LIST_DISPLAY_OVERRIDES};
+use crate::error::Result;
+use crate::model::{DeprecatedEntry, DeprecatedKind, TypeKind, validate_release_and_removal};
+use ristretto_classfile::attributes::{Annotation, AnnotationElement, Attribute};
+use ristretto_classfile::{
+    ClassAccessFlags, ClassFile, ConstantPool, FieldAccessFlags, MethodAccessFlags,
+};
+use std::collections::HashMap;
+#[cfg(feature = "cli")]
+use std::fs::{self, File};
+#[cfg(feature = "cli")]
+use std::io::Read;
+#[cfg(feature = "cli")]
+use std::path::Path;
+
+const DEPRECATED_ANNOTATION_DESCRIPTOR: &str = "Ljava/lang/Deprecated;";
+
+/// Indexed catalog of deprecated Java APIs (types, constructors, methods, and fields).
+///
+/// Can be constructed from the built-in authoritative Java SE release catalog
+/// ([`DeprecatedCatalog::for_release`] for releases 8..=25) or populated dynamically by scanning
+/// `.class` bytes, JAR files, directories, or runtime `JImage` (`lib/modules`) archives for
+/// `@java.lang.Deprecated` annotations.
+#[derive(Clone, Debug, Default)]
+pub struct DeprecatedCatalog {
+    entries: Vec<DeprecatedEntry>,
+    types: HashMap<String, usize>,
+    methods: HashMap<(String, String, String), usize>,
+    fields: HashMap<(String, String), usize>,
+}
+
+impl DeprecatedCatalog {
+    /// Create an empty catalog.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Load the built-in authoritative Java SE deprecated API catalog for the specified release
+    /// (`8..=25`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidRelease`] if `release` is outside `8..=25`.
+    pub fn for_release(release: u16) -> Result<Self> {
+        Self::for_release_filtered(release, false)
+    }
+
+    /// Load the built-in authoritative Java SE deprecated API catalog for the specified release
+    /// (`8..=25`), optionally filtering strictly to `forRemoval = true` APIs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidOption`] if `for_removal` is `true` for release `< 9`, or
+    /// [`crate::Error::InvalidRelease`] if `release` is outside `8..=25`.
+    pub fn for_release_filtered(release: u16, for_removal: bool) -> Result<Self> {
+        validate_release_and_removal(release, for_removal)?;
+
+        let mut catalog = Self::empty();
+        for line in CATALOG_DATA.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(mut entry) = parse_catalog_line(line, release) {
+                if for_removal && !entry.for_removal {
+                    continue;
+                }
+                if matches!(
+                    entry.kind,
+                    DeprecatedKind::Method | DeprecatedKind::Constructor
+                ) && let Some(override_body) =
+                    find_list_override(&entry.owner, &entry.name, &entry.descriptor)
+                {
+                    entry.list_display_override = Some(override_body.to_string());
+                }
+                catalog.add_entry(entry);
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Build a catalog by scanning raw `.class` byte buffers for `@java.lang.Deprecated`
+    /// annotations on classes, fields, constructors, and methods.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ClassFile`] if any `.class` buffer cannot be parsed.
+    pub fn from_classes(classes: &[&[u8]]) -> Result<Self> {
+        let mut catalog = Self::empty();
+        for bytes in classes {
+            catalog.add_class_bytes(bytes)?;
+        }
+        Ok(catalog)
+    }
+
+    /// Build a catalog by scanning all `.class` resources in a JDK `JImage` (`lib/modules`)
+    /// archive for public and protected `@java.lang.Deprecated` annotations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Archive`] if the `JImage` cannot be opened or read.
+    #[cfg(feature = "cli")]
+    pub fn from_jimage(path: &Path) -> Result<Self> {
+        let image = ristretto_jimage::Image::from_file(path).map_err(|e| {
+            crate::Error::Archive(format!("failed to open JImage {}: {e}", path.display()))
+        })?;
+        let mut catalog = Self::empty();
+        for resource_res in &image {
+            let Ok(resource) = resource_res else {
+                continue;
+            };
+            if resource.extension() != "class" || resource.base() == "module-info" {
+                continue;
+            }
+            if let Ok(class_file) = ClassFile::from_slice(resource.data()) {
+                let _ = catalog.add_class_file_filtered(&class_file, true);
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Build a catalog by scanning all `.class` entries in a JAR archive for
+    /// `@java.lang.Deprecated` annotations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`], [`crate::Error::Archive`], or [`crate::Error::ClassFile`] if
+    /// the JAR or any `.class` entry cannot be read.
+    #[cfg(feature = "cli")]
+    pub fn from_jar(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+            crate::Error::Archive(format!("failed to open JAR {}: {e}", path.display()))
+        })?;
+        let mut catalog = Self::empty();
+        for idx in 0..zip.len() {
+            let mut entry = zip.by_index(idx).map_err(|e| {
+                crate::Error::Archive(format!("failed to read JAR entry {}: {e}", path.display()))
+            })?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Ok(name) = entry.name() else {
+                continue;
+            };
+            let name = name.into_owned();
+            if !Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+                || name.ends_with("module-info.class")
+            {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+            entry.read_to_end(&mut bytes)?;
+            catalog.add_class_bytes(&bytes)?;
+        }
+        Ok(catalog)
+    }
+
+    /// Build a catalog by recursively scanning `.class` files in a directory for
+    /// `@java.lang.Deprecated` annotations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Io`] or [`crate::Error::ClassFile`] if reading or parsing fails.
+    #[cfg(feature = "cli")]
+    pub fn from_directory(path: &Path) -> Result<Self> {
+        let mut catalog = Self::empty();
+        scan_dir_into_catalog(path, &mut catalog)?;
+        Ok(catalog)
+    }
+
+    /// Add a single [`DeprecatedEntry`] to this catalog.
+    pub fn add_entry(&mut self, entry: DeprecatedEntry) {
+        let idx = self.entries.len();
+        match entry.kind {
+            DeprecatedKind::Class
+            | DeprecatedKind::Interface
+            | DeprecatedKind::Enum
+            | DeprecatedKind::Annotation => {
+                self.types.insert(entry.owner.clone(), idx);
+            }
+            DeprecatedKind::Constructor | DeprecatedKind::Method => {
+                self.methods.insert(
+                    (
+                        entry.owner.clone(),
+                        entry.name.clone(),
+                        entry.descriptor.clone(),
+                    ),
+                    idx,
+                );
+            }
+            DeprecatedKind::Field => {
+                self.fields
+                    .insert((entry.owner.clone(), entry.name.clone()), idx);
+            }
+        }
+        self.entries.push(entry);
+    }
+
+    /// Merge all entries from `other` into this catalog.
+    pub fn merge(&mut self, other: &Self) {
+        for entry in &other.entries {
+            self.add_entry(entry.clone());
+        }
+    }
+
+    /// Parse raw `.class` bytes and add every `@java.lang.Deprecated` type, field, constructor,
+    /// and method to this catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ClassFile`] if `bytes` cannot be parsed as a class file.
+    pub fn add_class_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let class_file = ClassFile::from_slice(bytes)?;
+        self.add_class_file(&class_file)
+    }
+
+    /// Inspect a parsed [`ClassFile`] and add every `@java.lang.Deprecated` type, field,
+    /// constructor, and method to this catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ClassFile`] if `this_class` cannot be resolved from the constant
+    /// pool.
+    pub fn add_class_file(&mut self, class_file: &ClassFile<'_>) -> Result<()> {
+        self.add_class_file_filtered(class_file, false)
+    }
+
+    /// Inspect a parsed [`ClassFile`] and add `@java.lang.Deprecated` entries, optionally
+    /// restricting to `public`/`protected` API members.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ClassFile`] if `this_class` cannot be resolved from the constant
+    /// pool.
+    pub fn add_class_file_filtered(
+        &mut self,
+        class_file: &ClassFile<'_>,
+        public_or_protected_only: bool,
+    ) -> Result<()> {
+        if class_file.access_flags.contains(ClassAccessFlags::MODULE) {
+            return Ok(());
+        }
+        if public_or_protected_only && !class_file.access_flags.contains(ClassAccessFlags::PUBLIC) {
+            return Ok(());
+        }
+
+        let cp = &class_file.constant_pool;
+        let owner = class_file.class_name()?.to_str_lossy().into_owned();
+        let type_kind = TypeKind::from_access_flags(class_file.access_flags);
+
+        if let Some((since, for_removal)) =
+            extract_deprecated_annotation(cp, &class_file.attributes)
+        {
+            let kind = match type_kind {
+                TypeKind::Class => DeprecatedKind::Class,
+                TypeKind::Interface => DeprecatedKind::Interface,
+                TypeKind::Enum => DeprecatedKind::Enum,
+                TypeKind::Annotation => DeprecatedKind::Annotation,
+            };
+            self.add_entry(DeprecatedEntry::new_type(
+                kind,
+                owner.clone(),
+                since,
+                for_removal,
+            ));
+        }
+
+        for field in &class_file.fields {
+            if public_or_protected_only
+                && !field.access_flags.contains(FieldAccessFlags::PUBLIC)
+                && !field.access_flags.contains(FieldAccessFlags::PROTECTED)
+            {
+                continue;
+            }
+            if let Some((since, for_removal)) = extract_deprecated_annotation(cp, &field.attributes)
+                && let Ok(name) = cp.try_get_utf8(field.name_index)
+                && let Ok(desc) = cp.try_get_utf8(field.descriptor_index)
+            {
+                self.add_entry(DeprecatedEntry::new_field(
+                    owner.clone(),
+                    name.to_str_lossy().into_owned(),
+                    desc.to_str_lossy().into_owned(),
+                    since,
+                    for_removal,
+                ));
+            }
+        }
+
+        for method in &class_file.methods {
+            if public_or_protected_only
+                && !method.access_flags.contains(MethodAccessFlags::PUBLIC)
+                && !method.access_flags.contains(MethodAccessFlags::PROTECTED)
+            {
+                continue;
+            }
+            if let Some((since, for_removal)) =
+                extract_deprecated_annotation(cp, &method.attributes)
+                && let Ok(name) = cp.try_get_utf8(method.name_index)
+                && let Ok(desc) = cp.try_get_utf8(method.descriptor_index)
+            {
+                let name_str = name.to_str_lossy().into_owned();
+                let desc_str = desc.to_str_lossy().into_owned();
+                let entry = if name_str == "<init>" {
+                    DeprecatedEntry::new_constructor(owner.clone(), desc_str, since, for_removal)
+                } else {
+                    DeprecatedEntry::new_method(
+                        owner.clone(),
+                        name_str,
+                        desc_str,
+                        since,
+                        for_removal,
+                    )
+                };
+                self.add_entry(entry);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Look up a deprecated type by JVM internal name (e.g., `java/util/Observable`).
+    #[must_use]
+    pub fn find_type(
+        &self,
+        internal_name: &str,
+        for_removal_only: bool,
+    ) -> Option<&DeprecatedEntry> {
+        let &idx = self.types.get(internal_name)?;
+        let entry = self.entries.get(idx)?;
+        if for_removal_only && !entry.for_removal {
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
+    /// Look up a deprecated method or constructor by `(owner_internal, name, jvm_descriptor)`.
+    #[must_use]
+    pub fn find_method(
+        &self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        for_removal_only: bool,
+    ) -> Option<&DeprecatedEntry> {
+        let key = (owner.to_string(), name.to_string(), descriptor.to_string());
+        let &idx = self.methods.get(&key)?;
+        let entry = self.entries.get(idx)?;
+        if for_removal_only && !entry.for_removal {
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
+    /// Look up a deprecated field by `(owner_internal, field_name)`.
+    #[must_use]
+    pub fn find_field(
+        &self,
+        owner: &str,
+        name: &str,
+        for_removal_only: bool,
+    ) -> Option<&DeprecatedEntry> {
+        let key = (owner.to_string(), name.to_string());
+        let &idx = self.fields.get(&key)?;
+        let entry = self.entries.get(idx)?;
+        if for_removal_only && !entry.for_removal {
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
+    /// Return all entries in this catalog, optionally filtered to `forRemoval = true`.
+    #[must_use]
+    pub fn entries(&self, for_removal_only: bool) -> Vec<&DeprecatedEntry> {
+        self.entries
+            .iter()
+            .filter(|e| !for_removal_only || e.for_removal)
+            .collect()
+    }
+
+    /// Return the total number of entries in this catalog.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` if this catalog contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Extract `since` and `forRemoval` from a `RuntimeVisibleAnnotations` `@java.lang.Deprecated`
+/// annotation on a class, field, or method, if present.
+#[must_use]
+pub fn extract_deprecated_annotation(
+    cp: &ConstantPool<'_>,
+    attributes: &[Attribute],
+) -> Option<(String, bool)> {
+    for attr in attributes {
+        if let Attribute::RuntimeVisibleAnnotations { annotations, .. } = attr {
+            for annotation in annotations {
+                if let Some(info) = parse_deprecated_annotation(cp, annotation) {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_deprecated_annotation(
+    cp: &ConstantPool<'_>,
+    annotation: &Annotation,
+) -> Option<(String, bool)> {
+    let type_desc = cp.try_get_utf8(annotation.type_index).ok()?.to_str_lossy();
+    if type_desc != DEPRECATED_ANNOTATION_DESCRIPTOR {
+        return None;
+    }
+    let mut since = String::new();
+    let mut for_removal = false;
+    for pair in &annotation.elements {
+        let Ok(elem_name) = cp.try_get_utf8(pair.name_index) else {
+            continue;
+        };
+        let elem_name = elem_name.to_str_lossy();
+        match (elem_name.as_ref(), &pair.value) {
+            ("since", AnnotationElement::String { const_value_index }) => {
+                if let Ok(val) = cp.try_get_utf8(*const_value_index) {
+                    since = val.to_str_lossy().into_owned();
+                }
+            }
+            ("forRemoval", AnnotationElement::Boolean { const_value_index }) => {
+                if let Ok(val) = cp.try_get_integer(*const_value_index) {
+                    for_removal = *val != 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((since, for_removal))
+}
+
+fn parse_catalog_line(line: &str, release: u16) -> Option<DeprecatedEntry> {
+    let mut parts = line.split('|');
+    let kind_str = parts.next()?;
+    let owner = parts.next()?;
+
+    let (kind, name, descriptor, spans_str) = match kind_str {
+        "C" => (DeprecatedKind::Class, "", "", parts.next()?),
+        "I" => (DeprecatedKind::Interface, "", "", parts.next()?),
+        "E" => (DeprecatedKind::Enum, "", "", parts.next()?),
+        "A" => (DeprecatedKind::Annotation, "", "", parts.next()?),
+        "K" => {
+            let desc = parts.next()?;
+            let spans = parts.next()?;
+            (DeprecatedKind::Constructor, "<init>", desc, spans)
+        }
+        "F" => {
+            let name = parts.next()?;
+            let desc = parts.next()?;
+            let spans = parts.next()?;
+            (DeprecatedKind::Field, name, desc, spans)
+        }
+        "M" => {
+            let name = parts.next()?;
+            let desc = parts.next()?;
+            let spans = parts.next()?;
+            (DeprecatedKind::Method, name, desc, spans)
+        }
+        _ => return None,
+    };
+
+    let (since, for_removal) = match_release_span(spans_str, release)?;
+    Some(DeprecatedEntry {
+        kind,
+        owner: owner.to_string(),
+        name: name.to_string(),
+        descriptor: descriptor.to_string(),
+        since: since.to_string(),
+        for_removal,
+        list_display_override: None,
+    })
+}
+
+fn match_release_span(spans_str: &str, release: u16) -> Option<(&str, bool)> {
+    for span in spans_str.split(',') {
+        let mut fields = span.split(':');
+        let range = fields.next()?;
+        let since = fields.next()?;
+        let rem = fields.next()?;
+        let (start_s, end_s) = range.split_once('-')?;
+        let start: u16 = start_s.parse().ok()?;
+        let end: u16 = end_s.parse().ok()?;
+        if (start..=end).contains(&release) {
+            return Some((since, rem == "1"));
+        }
+    }
+    None
+}
+
+fn find_list_override(owner: &str, name: &str, descriptor: &str) -> Option<&'static str> {
+    LIST_DISPLAY_OVERRIDES
+        .iter()
+        .find(|&&(o, n, d, _)| o == owner && n == name && d == descriptor)
+        .map(|&(_, _, _, display)| display)
+}
+
+#[cfg(feature = "cli")]
+fn scan_dir_into_catalog(dir: &Path, catalog: &mut DeprecatedCatalog) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            scan_dir_into_catalog(&path, catalog)?;
+        } else if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("class"))
+            && path.file_name().and_then(|n| n.to_str()) != Some("module-info.class")
+        {
+            let bytes = fs::read(&path)?;
+            catalog.add_class_bytes(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MAX_RELEASE, MIN_RELEASE};
+
+    #[test]
+    fn test_catalog_loads_all_supported_releases() {
+        let expected_counts = [
+            (8u16, 470usize),
+            (9, 626),
+            (10, 622),
+            (11, 583),
+            (12, 612),
+            (13, 614),
+            (14, 610),
+            (15, 622),
+            (16, 638),
+            (17, 656),
+            (18, 662),
+            (19, 669),
+            (20, 680),
+            (21, 679),
+            (22, 678),
+            (23, 693),
+            (24, 696),
+            (25, 720),
+        ];
+        for (release, count) in expected_counts {
+            let catalog = DeprecatedCatalog::for_release(release).unwrap();
+            assert_eq!(catalog.len(), count, "entry count for release {release}");
+        }
+        assert!(DeprecatedCatalog::for_release(MIN_RELEASE - 1).is_err());
+        assert!(DeprecatedCatalog::for_release(MAX_RELEASE + 1).is_err());
+        assert!(DeprecatedCatalog::for_release_filtered(8, true).is_err());
+    }
+
+    #[test]
+    fn test_catalog_tracks_for_removal_transitions() {
+        let c11 = DeprecatedCatalog::for_release(11).unwrap();
+        let int_ctor_11 = c11
+            .find_method("java/lang/Integer", "<init>", "(I)V", false)
+            .unwrap();
+        assert_eq!(int_ctor_11.since, "9");
+        assert!(!int_ctor_11.for_removal);
+
+        let c21 = DeprecatedCatalog::for_release(21).unwrap();
+        let int_ctor_21 = c21
+            .find_method("java/lang/Integer", "<init>", "(I)V", true)
+            .unwrap();
+        assert_eq!(int_ctor_21.since, "9");
+        assert!(int_ctor_21.for_removal);
+
+        let c25 = DeprecatedCatalog::for_release(25).unwrap();
+        let finalize = c25
+            .find_method("java/lang/Object", "finalize", "()V", true)
+            .unwrap();
+        assert_eq!(finalize.since, "9");
+        assert!(finalize.for_removal);
+
+        let sm = c25.find_type("java/lang/SecurityManager", true).unwrap();
+        assert_eq!(sm.since, "17");
+        assert!(sm.for_removal);
+    }
+}

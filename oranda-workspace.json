@@ -31,6 +31,10 @@
         "path": "./ristretto_jdb"
       },
       {
+        "slug": "ristretto_jdeprscan",
+        "path": "./ristretto_jdeprscan"
+      },
+      {
         "slug": "ristretto_jdeps",
         "path": "./ristretto_jdeps"
       },
