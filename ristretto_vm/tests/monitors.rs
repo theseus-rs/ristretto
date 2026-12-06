@@ -100,6 +100,7 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
     );
     let mut config = ConfigurationBuilder::new()
         .garbage_collector(gc.clone())
+        .interpreted(true)
         .class_path(class_path().await?);
     if let Ok(home) = std::env::var("RISTRETTO_GC_JAVA_HOME") {
         config = config.java_home(home.into());
@@ -110,7 +111,6 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
     let thread = Thread::new(&Arc::downgrade(&vm), 333);
     let class = vm.class("PortableMonitor").await?;
     let method = class.try_get_method("spin", "([I)V")?;
-    assert!(ristretto_jit::rejection_in(class.class_file(), method.definition()).is_some());
     let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![0])).await?;
     let lock = monitor(&vm, &array)?;
     let weak = GcObjectWeak::new(owner(&array)?, ReferenceKind::Weak);
@@ -387,5 +387,140 @@ async fn virtual_thread_wait_interrupt_caught_and_uncaught_stack_trace() -> Resu
         )
         .await?;
     assert_eq!(result.as_string()?, "ok");
+    Ok(())
+}
+
+#[cfg(all(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ),
+    target_endian = "little",
+    not(any(
+        target_os = "dragonfly",
+        target_os = "solaris",
+        all(target_os = "windows", target_arch = "aarch64")
+    ))
+))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "integration assertions report invariant failures while setup errors propagate"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jit_monitor_enter_exit_and_exception_unwind() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        ristretto_gc::Configuration::builder()
+            .threads(2)
+            .max_heap_bytes(32 * 1024 * 1024)
+            .build(),
+    );
+    let mut config = ConfigurationBuilder::new()
+        .garbage_collector(gc.clone())
+        .batch_compilation(false)
+        .interpreted(false)
+        .class_path(class_path().await?);
+    if let Ok(home) = std::env::var("RISTRETTO_GC_JAVA_HOME") {
+        config = config.java_home(home.into());
+    }
+    let vm = VM::new(config.build()?).await?;
+    assert!(vm.is_jit_enabled());
+    let thread = Thread::new(&Arc::downgrade(&vm), 444);
+    let class = vm.class("PortableMonitor").await?;
+    let method = class.try_get_method("spin", "([I)V")?;
+    assert!(
+        ristretto_jit::rejection_in(class.class_file(), method.definition()).is_none(),
+        "monitorenter/monitorexit method must be JIT-eligible"
+    );
+
+    // Normal exit releases both re-entrant monitor acquisitions.
+    let array = Value::try_new_object_async(&gc, Reference::IntArray(vec![1])).await?;
+    let lock = monitor(&vm, &array)?;
+    assert_eq!(thread.execute(&class, &method, &[array]).await?, None);
+    assert!(!lock.is_owned_by(thread.id()));
+    lock.acquire(999).await?;
+    assert!(lock.release(999)?);
+
+    // Exception unwind (ArrayIndexOutOfBoundsException on empty array) runs the finally
+    // handler and releases both nested monitors.
+    let empty = Value::try_new_object_async(&gc, Reference::IntArray(vec![])).await?;
+    let lock = monitor(&vm, &empty)?;
+    let result = thread.execute(&class, &method, &[empty]).await;
+    assert!(
+        matches!(result, Err(ristretto_vm::Error::Throwable(_))),
+        "{result:?}"
+    );
+    assert!(!lock.is_owned_by(thread.id()));
+    lock.acquire(999).await?;
+    assert!(lock.release(999)?);
+    Ok(())
+}
+
+#[cfg(all(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ),
+    target_endian = "little",
+    not(any(
+        target_os = "dragonfly",
+        target_os = "solaris",
+        all(target_os = "windows", target_arch = "aarch64")
+    ))
+))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "integration assertions report invariant failures while setup errors propagate"
+)]
+#[test]
+fn jit_daemon_reference_processing_does_not_hang_runtime_shutdown() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let weak_vm = runtime.block_on(async {
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::Configuration::builder()
+                .threads(2)
+                .max_heap_bytes(32 * 1024 * 1024)
+                .build(),
+        );
+        let mut config = ConfigurationBuilder::new()
+            .garbage_collector(gc.clone())
+            .interpreted(false);
+        if let Ok(home) = std::env::var("RISTRETTO_GC_JAVA_HOME") {
+            config = config.java_home(home.into());
+        }
+        let vm = VM::new(config.build()?).await?;
+        assert!(vm.is_jit_enabled());
+
+        // Trigger > 16 GC cycles with enqueued WeakReferences so `Reference.processPendingReferences`
+        // and `ReferenceQueue`/`NativeReferenceQueue` exceed the tiered compilation threshold.
+        let mut refs = Vec::new();
+        for _ in 0..24 {
+            let obj = vm.object("java/lang/Object", "", &[] as &[Value]).await?;
+            let weak = vm
+                .object("java/lang/ref/WeakReference", "Ljava/lang/Object;", &[obj])
+                .await?;
+            refs.push(weak);
+            vm.invoke("java/lang/System", "gc()V", &[] as &[Value])
+                .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(refs);
+        let weak_vm = Arc::downgrade(&vm);
+        drop(vm);
+        Ok::<_, ristretto_vm::Error>(weak_vm)
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while weak_vm.strong_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let vm_dropped = weak_vm.strong_count() == 0;
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    assert!(
+        vm_dropped,
+        "VM must drop once caller drops Arc<VM> instead of being pinned by a JIT-parked daemon thread"
+    );
     Ok(())
 }

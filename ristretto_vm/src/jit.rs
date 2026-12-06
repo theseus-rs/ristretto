@@ -336,7 +336,11 @@ impl Compiler {
         class: &Arc<Class>,
         method: &Arc<Method>,
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
-        if self.interpreted || method.is_native() || method.is_abstract() {
+        if self.interpreted
+            || method.is_native()
+            || method.is_abstract()
+            || is_daemon_blocking_method(class, method)
+        {
             return None;
         }
         let key = cache_key(method);
@@ -448,18 +452,7 @@ impl Compiler {
         if self.interpreted || method.is_native() || method.is_abstract() {
             return None;
         }
-        let cname = class.name();
-        // Keep thread entrypoints and long-lived JDK daemon/park loops on the async interpreter so
-        // Tokio task cancellation (`Shutdown.halt0` / runtime shutdown) is never blocked inside
-        // synchronous `block_in_place` calls.
-        if cname.starts_with("java/lang/ref/Reference$")
-            || cname.starts_with("java/lang/ref/Finalizer$")
-            || cname == "java/lang/ref/ReferenceQueue"
-            || cname.starts_with("jdk/internal/ref/CleanerImpl")
-            || (cname == "java/lang/Thread" && method.name() == "run")
-            || (cname == "java/util/concurrent/ForkJoinWorkerThread" && method.name() == "run")
-            || (cname == "java/util/concurrent/ThreadPoolExecutor" && method.name() == "runWorker")
-        {
+        if is_daemon_blocking_method(class, method) {
             return None;
         }
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
@@ -620,6 +613,46 @@ fn is_jdk_class_name(name: &str) -> bool {
         || name.starts_with("jdk/")
         || name.starts_with("sun/")
         || name.starts_with("com/sun/")
+}
+
+/// Returns `true` if `method` is a thread entrypoint, JDK daemon loop, or blocking wait/park
+/// wrapper that must remain on the async interpreter so Tokio task cancellation (`VM::drop`,
+/// `Shutdown.halt0`, and runtime teardown) is never blocked inside synchronous `block_in_place`
+/// calls holding a strong `Arc<VM>`.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool {
+    let cname = class.name();
+    let mname = method.name();
+    (cname == "java/lang/ref/Reference"
+        && matches!(
+            mname,
+            "processPendingReferences" | "waitForReferenceProcessing" | "tryHandlePending"
+        ))
+        || cname.starts_with("java/lang/ref/Reference$")
+        || cname == "java/lang/ref/Finalizer"
+        || cname.starts_with("java/lang/ref/Finalizer$")
+        || cname == "java/lang/ref/ReferenceQueue"
+        || cname.starts_with("java/lang/ref/ReferenceQueue$")
+        || cname == "java/lang/ref/NativeReferenceQueue"
+        || cname.starts_with("java/lang/ref/NativeReferenceQueue$")
+        || cname.starts_with("jdk/internal/ref/CleanerImpl")
+        || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))
+        || (cname == "java/lang/Thread" && matches!(mname, "run" | "sleep" | "join"))
+        || (cname == "java/util/concurrent/locks/LockSupport"
+            && matches!(mname, "park" | "parkNanos" | "parkUntil"))
+        || (cname == "java/util/concurrent/ForkJoinWorkerThread" && mname == "run")
+        || (cname == "java/util/concurrent/ThreadPoolExecutor" && mname == "runWorker")
+        || (cname == "java/util/TimerThread" && matches!(mname, "run" | "mainLoop"))
 }
 
 /// Returns `true` if `method` is `@CallerSensitive` or part of stack-walking / reflection /
@@ -1081,9 +1114,17 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             || method.is_abstract()
             || (!declaring.is_verified() && Thread::should_verify_class(self.vm, declaring))
             || is_stack_sensitive_method(declaring, method)
+            || is_daemon_blocking_method(declaring, method)
             || method
                 .access_flags()
                 .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || method.code().iter().any(|ins| {
+                matches!(
+                    ins,
+                    ristretto_classfile::attributes::Instruction::Monitorenter
+                        | ristretto_classfile::attributes::Instruction::Monitorexit
+                )
+            })
         {
             return false;
         }
@@ -1877,5 +1918,834 @@ mod tests {
         let debug_str = format!("{compiler:?}");
         assert!(debug_str.contains("Compiler"));
         assert!(debug_str.contains("batch_compilation_enabled"));
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "white-box test builds class hierarchy and inspects CallIc transitions across 2/4/5 types and invalidation"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pic_states_and_invalidation_under_live_vm() -> crate::Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+        use ristretto_classloader::{Object, Value};
+        use ristretto_jit::fast::CallIc;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Base class with non-final virtual method `val()I`.
+        let make_class = |name: &str, super_name: &str, ret_val: i8| -> crate::Result<Arc<Class>> {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class(name)?;
+            let super_class = pool.add_class(super_name)?;
+            let code_name = pool.add_utf8("Code")?;
+            let val_name = pool.add_utf8("val")?;
+            let val_desc = pool.add_utf8("()I")?;
+            let method = ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: val_name,
+                descriptor_index: val_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Bipush(ret_val), Instruction::Ireturn],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            };
+            let class = Class::from(
+                None,
+                ClassFile {
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    constant_pool: pool,
+                    this_class,
+                    super_class,
+                    methods: vec![method],
+                    ..Default::default()
+                },
+            )?;
+            Ok(class)
+        };
+
+        let base = make_class("PicWhiteboxBase", "java/lang/Object", 0)?;
+        thread.register_class(base.clone()).await?;
+        let mut subs = Vec::new();
+        for i in 1..=5i8 {
+            let sub = make_class(&format!("PicWhiteboxSub{i}"), "PicWhiteboxBase", i * 10)?;
+            sub.set_parent(Some(base.clone()))?;
+            thread.register_class(sub.clone()).await?;
+            subs.push(sub);
+        }
+
+        // Caller class: `static int call(PicWhiteboxBase b) { return b.val(); }`
+        let mut cpool = ConstantPool::default();
+        let this_class = cpool.add_class("PicWhiteboxCaller")?;
+        let super_class = cpool.add_class("java/lang/Object")?;
+        let base_cp = cpool.add_class("PicWhiteboxBase")?;
+        let val_ref = cpool.add_method_ref(base_cp, "val", "()I")?;
+        let code_name = cpool.add_utf8("Code")?;
+        let call_name = cpool.add_utf8("call")?;
+        let call_desc = cpool.add_utf8("(LPicWhiteboxBase;)I")?;
+        let caller = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cpool,
+                this_class,
+                super_class,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: call_name,
+                    descriptor_index: call_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokevirtual(val_ref),
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: vec![],
+                        attributes: vec![],
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        thread.register_class(caller.clone()).await?;
+        let call_method = caller.try_get_method("call", "(LPicWhiteboxBase;)I")?;
+
+        let objs: Vec<Value> = subs
+            .iter()
+            .map(|c| Value::from_object(gc, Object::new(c.clone()).expect("object")))
+            .collect();
+
+        // Warm call into FastFunction cache & populate bimorphic PIC (2 types).
+        assert_eq!(
+            thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    std::slice::from_ref(objs.first().expect("obj 0")),
+                )
+                .await?,
+            Some(Value::Int(10))
+        );
+        assert_eq!(
+            thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    std::slice::from_ref(objs.get(1).expect("obj 1")),
+                )
+                .await?,
+            Some(Value::Int(20))
+        );
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let fast_fn = compiler
+            .fast_cache
+            .get(&cache_key(&call_method))
+            .and_then(|e| e.clone())
+            .expect("caller compiled to FastFunction");
+        let call_ic = fast_fn.ic_table().calls.first().expect("call IC slot 0");
+        assert_eq!(call_ic.state_value(), CallIc::POLYMORPHIC_FAST);
+        assert_eq!(call_ic.pic_len(), 2);
+
+        // Populate 3rd and 4th receiver types -> still POLYMORPHIC_FAST with 4 entries.
+        assert_eq!(
+            thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    std::slice::from_ref(objs.get(2).expect("obj 2")),
+                )
+                .await?,
+            Some(Value::Int(30))
+        );
+        assert_eq!(
+            thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    std::slice::from_ref(objs.get(3).expect("obj 3")),
+                )
+                .await?,
+            Some(Value::Int(40))
+        );
+        assert_eq!(call_ic.state_value(), CallIc::POLYMORPHIC_FAST);
+        assert_eq!(call_ic.pic_len(), 4);
+
+        // 5th distinct receiver type transitions CallIc to MEGAMORPHIC.
+        assert_eq!(
+            thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    std::slice::from_ref(objs.get(4).expect("obj 4")),
+                )
+                .await?,
+            Some(Value::Int(50))
+        );
+        assert_eq!(call_ic.state_value(), CallIc::MEGAMORPHIC);
+
+        // Class redefinition invalidation resets CallIc slots on retired FastFunctions.
+        vm.invalidate_method_caches();
+        assert_eq!(call_ic.state_value(), CallIc::UNRESOLVED);
+        assert_eq!(call_ic.pic_len(), 0);
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "white-box test builds synthetic synchronized/monitorexit edge-case bytecode methods"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronized_bytecode_edge_cases_under_jit() -> crate::Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+        use ristretto_classloader::{Object, Value};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("SyncEdgeCases")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let code_name = pool.add_utf8("Code")?;
+
+        // 1. `synchronized void overwriteThis()` overwrites local 0 (`this = null`) before return.
+        let m1 = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::SYNCHRONIZED,
+            name_index: pool.add_utf8("overwriteThis")?,
+            descriptor_index: pool.add_utf8("()V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aconst_null,
+                    Instruction::Astore_0,
+                    Instruction::Return,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+
+        // 2. `static void unbalancedExit(Object o)` calls monitorexit without holding the lock.
+        let m2 = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("unbalancedExit")?,
+            descriptor_index: pool.add_utf8("(Ljava/lang/Object;)V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Monitorexit,
+                    Instruction::Return,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+
+        // 3. `synchronized void prematureExit()` manually unlocks `this` before method exit.
+        let m3 = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::SYNCHRONIZED,
+            name_index: pool.add_utf8("prematureExit")?,
+            descriptor_index: pool.add_utf8("()V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Monitorexit,
+                    Instruction::Return,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+
+        let class = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                methods: vec![m1, m2, m3],
+                ..Default::default()
+            },
+        )?;
+        thread.register_class(class.clone()).await?;
+
+        let obj = Value::from_object(gc, Object::new(class.clone())?);
+        let Value::Object(Some(obj_ref)) = &obj else {
+            panic!("expected object");
+        };
+        let monitor_id = ristretto_intrinsics::get_monitor_id(obj_ref).expect("monitor id");
+        let monitor = ristretto_types::VM::monitor_registry(&*vm).monitor(monitor_id);
+
+        // Case 1: overwriting local 0 must still unlock the original `this` receiver.
+        let overwrite_this = class.try_get_method("overwriteThis", "()V")?;
+        assert_eq!(
+            thread
+                .execute(&class, &overwrite_this, std::slice::from_ref(&obj))
+                .await?,
+            None
+        );
+        assert!(
+            !monitor.is_owned_by(thread.id()),
+            "monitor must be released even after local 0 is overwritten with null"
+        );
+
+        // Case 2: unbalanced monitorexit throws IllegalMonitorStateException.
+        let unbalanced_exit = class.try_get_method("unbalancedExit", "(Ljava/lang/Object;)V")?;
+        let err = thread
+            .execute(&class, &unbalanced_exit, std::slice::from_ref(&obj))
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(exc) = err else {
+            panic!("expected Java Throwable, got {err:?}");
+        };
+        assert_eq!(
+            exc.as_object_ref()?.class().name(),
+            "java/lang/IllegalMonitorStateException"
+        );
+
+        // Case 3: premature manual monitorexit inside ACC_SYNCHRONIZED method throws
+        // IllegalMonitorStateException on method exit (proving single monitor acquisition).
+        let premature_exit = class.try_get_method("prematureExit", "()V")?;
+        let err = thread
+            .execute(&class, &premature_exit, std::slice::from_ref(&obj))
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(exc) = err else {
+            panic!("expected Java Throwable, got {err:?}");
+        };
+        assert_eq!(
+            exc.as_object_ref()?.class().name(),
+            "java/lang/IllegalMonitorStateException"
+        );
+        assert!(!monitor.is_owned_by(thread.id()));
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "white-box test builds synthetic invokedynamic bootstrap class covering ConstantCallSite, MutableCallSite, and error replay"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> crate::Result<()>
+    {
+        use ristretto_classfile::attributes::{Attribute, BootstrapMethod, Instruction};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags, ReferenceKind,
+        };
+        use ristretto_classloader::Value;
+        use ristretto_jit::fast::IndyIc;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Build a synthetic class with 3 invokedynamic call sites:
+        // 1. ConstantCallSite targeting static method `addOne(I)I` -> IndyIc::DIRECT_STATIC_FAST
+        // 2. MutableCallSite switching from `addOne` to `addTen` via `setTarget` -> IndyIc::SLOW_ONLY
+        // 3. Broken bootstrap throwing RuntimeException -> BootstrapMethodError cached & replayed!
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("IndyWhitebox")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let code_name = pool.add_utf8("Code")?;
+        let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+
+        let lookup_cls = pool.add_class("java/lang/invoke/MethodHandles$Lookup")?;
+        let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+        let mcs_cls = pool.add_class("java/lang/invoke/MutableCallSite")?;
+        let re_cls = pool.add_class("java/lang/RuntimeException")?;
+        let find_static = pool.add_method_ref(
+            lookup_cls,
+            "findStatic",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+        )?;
+        let ccs_init =
+            pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+        let mcs_init =
+            pool.add_method_ref(mcs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+        let mcs_set_target =
+            pool.add_method_ref(mcs_cls, "setTarget", "(Ljava/lang/invoke/MethodHandle;)V")?;
+        let re_init = pool.add_method_ref(re_cls, "<init>", "(Ljava/lang/String;)V")?;
+        let mcs_field = pool.add_field_ref(
+            this_class,
+            "MUTABLE_CS",
+            "Ljava/lang/invoke/MutableCallSite;",
+        )?;
+        let bsm_count_field = pool.add_field_ref(this_class, "FAIL_COUNT", "I")?;
+        let add_one_str = pool.add_string("addOne")?;
+        let add_ten_str = pool.add_string("addTen")?;
+        let fail_msg_str = pool.add_string("bsm-fail")?;
+        let method_handles_cls = pool.add_class("java/lang/invoke/MethodHandles")?;
+        let mhs_lookup = pool.add_method_ref(
+            method_handles_cls,
+            "lookup",
+            "()Ljava/lang/invoke/MethodHandles$Lookup;",
+        )?;
+        let mt_cls = pool.add_class("java/lang/invoke/MethodType")?;
+        let mt_method_type = pool.add_method_ref(
+            mt_cls,
+            "methodType",
+            "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+        )?;
+        let int_cls = pool.add_class("java/lang/Integer")?;
+        let int_type_field = pool.add_field_ref(int_cls, "TYPE", "Ljava/lang/Class;")?;
+        let str_cls = pool.add_class("java/lang/String")?;
+        let const_str_val = pool.add_string("constant-singleton")?;
+        let mhs_constant = pool.add_method_ref(
+            method_handles_cls,
+            "constant",
+            "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+        )?;
+
+        let bsm_const_ref = pool.add_method_ref(
+            this_class,
+            "bsmConst",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let bsm_const_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_const_ref)?;
+
+        let bsm_mut_ref = pool.add_method_ref(
+            this_class,
+            "bsmMutable",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let bsm_mut_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mut_ref)?;
+
+        let bsm_fail_ref = pool.add_method_ref(
+            this_class,
+            "bsmFail",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let bsm_fail_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_fail_ref)?;
+
+        let bsm_val_ref = pool.add_method_ref(
+            this_class,
+            "bsmConstVal",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let bsm_val_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_val_ref)?;
+
+        let indy_const = pool.add_invoke_dynamic(0, "addOne", "(I)I")?;
+        let indy_mut = pool.add_invoke_dynamic(1, "mutOp", "(I)I")?;
+        let indy_fail = pool.add_invoke_dynamic(2, "failOp", "()V")?;
+        let indy_val = pool.add_invoke_dynamic(3, "getSingleton", "()Ljava/lang/String;")?;
+
+        let fields = vec![
+            ristretto_classfile::Field {
+                access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC
+                    | ristretto_classfile::FieldAccessFlags::STATIC,
+                name_index: pool.add_utf8("MUTABLE_CS")?,
+                descriptor_index: pool.add_utf8("Ljava/lang/invoke/MutableCallSite;")?,
+                field_type: ristretto_classfile::FieldType::Object(
+                    "java/lang/invoke/MutableCallSite".into(),
+                ),
+                attributes: vec![],
+            },
+            ristretto_classfile::Field {
+                access_flags: ristretto_classfile::FieldAccessFlags::PUBLIC
+                    | ristretto_classfile::FieldAccessFlags::STATIC,
+                name_index: pool.add_utf8("FAIL_COUNT")?,
+                descriptor_index: pool.add_utf8("I")?,
+                field_type: ristretto_classfile::FieldType::Base(
+                    ristretto_classfile::BaseType::Int,
+                ),
+                attributes: vec![],
+            },
+        ];
+
+        let methods = vec![
+            // static int addOne(int x) { return x + 1; }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("addOne")?,
+                descriptor_index: pool.add_utf8("(I)I")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 2,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Iload_0,
+                        Instruction::Iconst_1,
+                        Instruction::Iadd,
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static int addTen(int x) { return x + 10; }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("addTen")?,
+                descriptor_index: pool.add_utf8("(I)I")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 2,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Iload_0,
+                        Instruction::Bipush(10),
+                        Instruction::Iadd,
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static CallSite bsmConst(Lookup, String, MethodType)
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("bsmConst")?,
+                descriptor_index: pool.add_utf8(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                )?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 6,
+                    max_locals: 3,
+                    code: vec![
+                        Instruction::New(ccs_cls),
+                        Instruction::Dup,
+                        Instruction::Aload_0,
+                        Instruction::Ldc_w(this_class),
+                        Instruction::Ldc_w(add_one_str),
+                        Instruction::Aload_2,
+                        Instruction::Invokevirtual(find_static),
+                        Instruction::Invokespecial(ccs_init),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static CallSite bsmMutable(Lookup, String, MethodType)
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("bsmMutable")?,
+                descriptor_index: pool.add_utf8(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                )?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 6,
+                    max_locals: 4,
+                    code: vec![
+                        Instruction::New(mcs_cls),
+                        Instruction::Dup,
+                        Instruction::Aload_0,
+                        Instruction::Ldc_w(this_class),
+                        Instruction::Ldc_w(add_one_str),
+                        Instruction::Aload_2,
+                        Instruction::Invokevirtual(find_static),
+                        Instruction::Invokespecial(mcs_init),
+                        Instruction::Dup,
+                        Instruction::Putstatic(mcs_field),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static void switchMutableToAddTen()
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("switchMutableToAddTen")?,
+                descriptor_index: pool.add_utf8("()V")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 6,
+                    max_locals: 0,
+                    code: vec![
+                        Instruction::Getstatic(mcs_field),
+                        Instruction::Invokestatic(mhs_lookup),
+                        Instruction::Ldc_w(this_class),
+                        Instruction::Ldc_w(add_ten_str),
+                        Instruction::Getstatic(int_type_field),
+                        Instruction::Getstatic(int_type_field),
+                        Instruction::Invokestatic(mt_method_type),
+                        Instruction::Invokevirtual(find_static),
+                        Instruction::Invokevirtual(mcs_set_target),
+                        Instruction::Return,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static CallSite bsmFail(Lookup, String, MethodType)
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("bsmFail")?,
+                descriptor_index: pool.add_utf8(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                )?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 3,
+                    max_locals: 3,
+                    code: vec![
+                        Instruction::Getstatic(bsm_count_field),
+                        Instruction::Iconst_1,
+                        Instruction::Iadd,
+                        Instruction::Putstatic(bsm_count_field),
+                        Instruction::New(re_cls),
+                        Instruction::Dup,
+                        Instruction::Ldc_w(fail_msg_str),
+                        Instruction::Invokespecial(re_init),
+                        Instruction::Athrow,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static int callConst(int x) { invokedynamic indy_const }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("callConst")?,
+                descriptor_index: pool.add_utf8("(I)I")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Iload_0,
+                        Instruction::Invokedynamic(indy_const),
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static int callMut(int x) { invokedynamic indy_mut }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("callMut")?,
+                descriptor_index: pool.add_utf8("(I)I")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Iload_0,
+                        Instruction::Invokedynamic(indy_mut),
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static void callFail() { invokedynamic indy_fail }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("callFail")?,
+                descriptor_index: pool.add_utf8("()V")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 0,
+                    max_locals: 0,
+                    code: vec![Instruction::Invokedynamic(indy_fail), Instruction::Return],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static CallSite bsmConstVal(Lookup, String, MethodType)
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("bsmConstVal")?,
+                descriptor_index: pool.add_utf8(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                )?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 4,
+                    max_locals: 3,
+                    code: vec![
+                        Instruction::New(ccs_cls),
+                        Instruction::Dup,
+                        Instruction::Ldc_w(str_cls),
+                        Instruction::Ldc_w(const_str_val),
+                        Instruction::Invokestatic(mhs_constant),
+                        Instruction::Invokespecial(ccs_init),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            // static String callConstVal() { invokedynamic indy_val }
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("callConstVal")?,
+                descriptor_index: pool.add_utf8("()Ljava/lang/String;")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 0,
+                    code: vec![Instruction::Invokedynamic(indy_val), Instruction::Areturn],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+        ];
+
+        let class = Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_21,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                fields,
+                methods,
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr_name,
+                    methods: vec![
+                        BootstrapMethod {
+                            bootstrap_method_ref: bsm_const_mh,
+                            arguments: vec![],
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: bsm_mut_mh,
+                            arguments: vec![],
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: bsm_fail_mh,
+                            arguments: vec![],
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: bsm_val_mh,
+                            arguments: vec![],
+                        },
+                    ],
+                }],
+                ..Default::default()
+            },
+        )?;
+        thread.register_class(class.clone()).await?;
+
+        // 1. ConstantCallSite direct static MH -> caches IndyIc::DIRECT_STATIC_FAST.
+        let call_const = class.try_get_method("callConst", "(I)I")?;
+        assert_eq!(
+            thread
+                .execute(&class, &call_const, &[Value::Int(41)])
+                .await?,
+            Some(Value::Int(42))
+        );
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let const_fn = compiler
+            .fast_cache
+            .get(&cache_key(&call_const))
+            .and_then(|e| e.clone())
+            .expect("callConst compiled");
+        assert_eq!(
+            const_fn
+                .ic_table()
+                .indys
+                .first()
+                .expect("indy IC")
+                .state_value(),
+            IndyIc::DIRECT_STATIC_FAST
+        );
+        // Second call hits native DIRECT_STATIC_FAST fast path!
+        assert_eq!(
+            thread
+                .execute(&class, &call_const, &[Value::Int(99)])
+                .await?,
+            Some(Value::Int(100))
+        );
+
+        // 2. MutableCallSite -> IndyIc::SLOW_ONLY; setTarget() takes effect immediately!
+        let call_mut = class.try_get_method("callMut", "(I)I")?;
+        let switch_mut = class.try_get_method("switchMutableToAddTen", "()V")?;
+        assert_eq!(
+            thread.execute(&class, &call_mut, &[Value::Int(5)]).await?,
+            Some(Value::Int(6))
+        );
+        let mut_fn = compiler
+            .fast_cache
+            .get(&cache_key(&call_mut))
+            .and_then(|e| e.clone())
+            .expect("callMut compiled");
+        assert_eq!(
+            mut_fn
+                .ic_table()
+                .indys
+                .first()
+                .expect("indy IC")
+                .state_value(),
+            IndyIc::SLOW_ONLY
+        );
+        thread.execute(&class, &switch_mut, &[] as &[Value]).await?;
+        assert_eq!(
+            thread.execute(&class, &call_mut, &[Value::Int(5)]).await?,
+            Some(Value::Int(15))
+        );
+
+        // 3. BootstrapMethodError caching & replay without re-running bootstrap method!
+        let call_fail = class.try_get_method("callFail", "()V")?;
+        for _ in 0..3 {
+            let err = thread
+                .execute(&class, &call_fail, &[] as &[Value])
+                .await
+                .unwrap_err();
+            let crate::Error::Throwable(exc) = err else {
+                panic!("expected BootstrapMethodError, got {err:?}");
+            };
+            assert_eq!(
+                exc.as_object_ref()?.class().name(),
+                "java/lang/BootstrapMethodError"
+            );
+        }
+        assert_eq!(
+            class.static_value("FAIL_COUNT")?.as_i32()?,
+            1,
+            "bootstrap method must only execute once; subsequent calls must replay cached LinkageError"
+        );
+
+        // 4. ConstantCallSite wrapping MethodHandles.constant (same pattern as zero-capture
+        // LambdaMetafactory singletons) -> caches IndyIc::CONSTANT_VALUE!
+        let call_const_val = class.try_get_method("callConstVal", "()Ljava/lang/String;")?;
+        let first = thread
+            .execute(&class, &call_const_val, &[] as &[Value])
+            .await?
+            .expect("string result");
+        assert_eq!(first.as_string()?, "constant-singleton");
+        let val_fn = compiler
+            .fast_cache
+            .get(&cache_key(&call_const_val))
+            .and_then(|e| e.clone())
+            .expect("callConstVal compiled");
+        assert_eq!(
+            val_fn
+                .ic_table()
+                .indys
+                .first()
+                .expect("indy IC")
+                .state_value(),
+            IndyIc::CONSTANT_VALUE
+        );
+        let second = thread
+            .execute(&class, &call_const_val, &[] as &[Value])
+            .await?
+            .expect("string result");
+        assert_eq!(second.as_string()?, "constant-singleton");
+        Ok(())
     }
 }

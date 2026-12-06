@@ -21,7 +21,7 @@ use crate::Result;
 use crate::fast::abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
     FAST_INVOKE_VIRTUAL, FastIcTable, FastJitContext, FastShadowFrame, FieldIc, FlatHeapAbi,
-    InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc,
+    IndyIc, InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc,
 };
 use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
@@ -224,6 +224,7 @@ const _: () = assert!(FieldIc::STATE_OFFSET == 0);
 const _: () = assert!(StaticIc::STATE_OFFSET == 0);
 const _: () = assert!(TypeCheckIc::STATE_OFFSET == 0);
 const _: () = assert!(CallIc::STATE_OFFSET == 0);
+const _: () = assert!(IndyIc::STATE_OFFSET == 0);
 
 pub(crate) struct FastHelpers {
     pub(crate) safepoint_poll: FuncRef,
@@ -242,6 +243,10 @@ pub(crate) struct FastHelpers {
     pub(crate) instanceof_slow: FuncRef,
     pub(crate) ldc_slow: FuncRef,
     pub(crate) invoke_slow: FuncRef,
+    pub(crate) invokedynamic_slow: FuncRef,
+    pub(crate) monitorenter: FuncRef,
+    pub(crate) monitorenter_static: FuncRef,
+    pub(crate) monitorexit: FuncRef,
     pub(crate) throw_npe: FuncRef,
     pub(crate) throw_aioobe: FuncRef,
     pub(crate) throw_arith: FuncRef,
@@ -404,6 +409,7 @@ struct IcCursors {
     static_slot: usize,
     type_check: usize,
     call: usize,
+    indy: usize,
 }
 
 struct PrecountState {
@@ -412,6 +418,7 @@ struct PrecountState {
     static_count: usize,
     type_check_count: usize,
     call_count: usize,
+    indy_count: usize,
     max_call_args: usize,
     next_scope_id: usize,
     inline_plan: AHashMap<(usize, usize), (usize, u32)>,
@@ -427,6 +434,7 @@ impl PrecountState {
             static_count: 0,
             type_check_count: 0,
             call_count: 0,
+            indy_count: 0,
             max_call_args: 0,
             next_scope_id: 1,
             inline_plan: AHashMap::default(),
@@ -480,6 +488,7 @@ struct EmitCtx<'a> {
     shadow: &'a ShadowState,
     ctx_ptr: Value,
     class_ptr: Value,
+    method_ptr: Value,
     declaring_class_ptr: usize,
     ic_table_ptr: Value,
     safepoint_flag_ptr: Value,
@@ -564,6 +573,18 @@ impl EmitCtx<'_> {
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
         ptr.state.store(initial_state, Ordering::Relaxed);
         self.cursors.call += 1;
+        Ok(builder
+            .ins()
+            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+    }
+
+    fn next_indy_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
+        let ptr = self
+            .ic_table
+            .indys
+            .get(self.cursors.indy)
+            .ok_or_else(|| InternalError("indy IC index overflow".to_owned()))?;
+        self.cursors.indy += 1;
         Ok(builder
             .ins()
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))

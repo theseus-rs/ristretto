@@ -714,25 +714,50 @@ async fn resolve_dynamic_constant_uncached(
 /// - [JVMS §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6)
 async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
     let thread = frame.thread()?;
-    let key = CallSiteKey::new(
-        frame.class().clone(),
-        frame.method().clone(),
+    let class_file = frame.class_file_arc();
+    resolve_call_site_for_class_file(
+        &thread,
+        frame.class(),
+        frame.method(),
+        &class_file,
         frame.program_counter(),
-    );
+        method_index,
+    )
+    .await
+}
+
+/// Resolves and caches the `CallSite` for an `invokedynamic` site identified by
+/// `(current_class, current_method, bci)` using the exact `ClassFile` version of that frame.
+pub(crate) async fn resolve_call_site_for_class_file(
+    thread: &Arc<Thread>,
+    current_class: &Arc<Class>,
+    current_method: &Arc<ristretto_classloader::Method>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
+    bci: usize,
+    method_index: u16,
+) -> Result<Value> {
+    let key = CallSiteKey::new(current_class.clone(), current_method.clone(), bci);
     thread
         .vm()?
         .call_site_cache()
-        .resolve_with_cache(&thread, key, || {
-            resolve_call_site_uncached(frame, method_index)
+        .resolve_with_cache(thread, key, || {
+            resolve_call_site_uncached_for_class_file(
+                thread,
+                current_class,
+                class_file,
+                method_index,
+            )
         })
         .await
 }
 
 /// Internal function that performs the actual call site resolution without caching.
-async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<Value> {
-    let thread = frame.thread()?;
-    let current_class = frame.class();
-    let class_file = frame.class_file_arc();
+async fn resolve_call_site_uncached_for_class_file(
+    thread: &Arc<Thread>,
+    current_class: &Arc<Class>,
+    class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
+    method_index: u16,
+) -> Result<Value> {
     let constant_pool = &class_file.constant_pool;
 
     // Get the bootstrap method attribute name and type
@@ -750,16 +775,16 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
 
     // Get the bootstrap method
     let bootstrap_method_attribute =
-        get_bootstrap_method_attribute(current_class, &class_file, bootstrap_method_attr_index)?;
+        get_bootstrap_method_attribute(current_class, class_file, bootstrap_method_attr_index)?;
 
     // 2.2 The bootstrap method entry contains:
     //     - bootstrap_method_ref (CONSTANT_MethodHandle_info index)
     //     - num_bootstrap_arguments (count of static arguments)
     //     - bootstrap_arguments[] (array of constant pool indices)
     let handle = resolve_method_handle_in_class_file(
-        &thread,
+        thread,
         current_class,
-        &class_file,
+        class_file,
         bootstrap_method_attribute.bootstrap_method_ref,
     )
     .await?;
@@ -768,16 +793,16 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
     let method_name = thread
         .vm()?
         .string_pool()
-        .intern_java_str(&thread, bootstrap_method_attr_name)
+        .intern_java_str(thread, bootstrap_method_attr_name)
         .await?;
     let method_type =
-        get_method_type(&thread, current_class, &bootstrap_method_attr_descriptor).await?;
+        get_method_type(thread, current_class, &bootstrap_method_attr_descriptor).await?;
 
     // 3.4 Resolve static arguments
     let static_arguments = resolve_static_bootstrap_arguments(
-        &thread,
+        thread,
         current_class,
-        &class_file,
+        class_file,
         &bootstrap_method_attribute,
         &[],
     )
@@ -792,7 +817,7 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
             "in(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
             &[
                 lookup_class.static_value("IMPL_LOOKUP")?,
-                current_class.to_object(&thread).await?,
+                current_class.to_object(thread).await?,
             ],
         )
         .await?;
@@ -801,10 +826,10 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
     let array = Reference::try_from((thread.class("[Ljava/lang/Object;").await?, arguments))?;
     let arguments = Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
 
-    match invoke_call_site_bootstrap(&thread, handle, arguments, method_type).await {
+    match invoke_call_site_bootstrap(thread, handle, arguments, method_type).await {
         Ok(site) => Ok(site),
         Err(error) => {
-            let cause = super::convert_error_to_throwable(&thread, error).await?;
+            let cause = super::convert_error_to_throwable(thread, error).await?;
             let class = cause.as_object_ref()?.class().clone();
             let pass_through_class =
                 if thread.vm()?.java_class_file_version() <= &ristretto_classfile::JAVA_8 {
@@ -826,7 +851,7 @@ async fn resolve_call_site_uncached(frame: &Frame, method_index: u16) -> Result<
                     "Ljava/lang/String;Ljava/lang/Throwable;",
                     &[
                         "CallSite bootstrap method initialization exception"
-                            .to_object(&thread)
+                            .to_object(thread)
                             .await?,
                         cause,
                     ],
@@ -961,9 +986,27 @@ pub(crate) async fn invokedynamic(
     let (argument_types, return_type) = FieldType::parse_method_descriptor(method_descriptor)?;
 
     // Step 4: Get parameters from the operand stack
-    let mut parameters = stack.drain_last(argument_types.len());
+    let parameters = stack.drain_last(argument_types.len());
 
     // Step 5: Invoke the target MethodHandle
+    let result = invoke_method_handle_for_indy(&thread, &target_method_handle, parameters).await?;
+
+    // Step 6: Handle the return value based on the method descriptor
+    if let Some(_return_type) = return_type {
+        // Method has a return value; push it onto the operand stack
+        stack.push(result)?;
+    }
+
+    Ok(ExecutionResult::Continue)
+}
+
+/// Invokes a resolved `CallSite` target `MethodHandle` with `parameters` via its `LambdaForm`
+/// `vmentry` or direct `MemberName` member (shared by both the interpreter and Fast-JIT).
+pub(crate) async fn invoke_method_handle_for_indy(
+    thread: &Arc<Thread>,
+    target_method_handle: &Value,
+    mut parameters: Vec<Value>,
+) -> Result<Value> {
     // Try to get the LambdaForm's vmentry first
     let (form, member) = {
         let mh_ref = target_method_handle.as_object_ref()?;
@@ -972,7 +1015,7 @@ pub(crate) async fn invokedynamic(
         (form, member)
     };
 
-    let result = if let Some(form_val) = &form
+    if let Some(form_val) = &form
         && !form_val.is_null()
     {
         let vmentry = {
@@ -985,35 +1028,24 @@ pub(crate) async fn invokedynamic(
         {
             // Prepend the MethodHandle to parameters for LambdaForm invocation
             parameters.insert(0, target_method_handle.clone());
-            call_method_handle_target(thread.clone(), vmentry_val, parameters).await?
+            call_method_handle_target(thread.clone(), vmentry_val, parameters).await
         } else if let Some(member_val) = &member
             && !member_val.is_null()
         {
-            call_method_handle_target(thread.clone(), member_val, parameters).await?
+            call_method_handle_target(thread.clone(), member_val, parameters).await
         } else {
-            return Err(BootstrapMethodError(
-                "MethodHandle has neither vmentry nor member".to_string(),
+            Err(
+                BootstrapMethodError("MethodHandle has neither vmentry nor member".to_string())
+                    .into(),
             )
-            .into());
         }
     } else if let Some(member_val) = &member
         && !member_val.is_null()
     {
-        call_method_handle_target(thread.clone(), member_val, parameters).await?
+        call_method_handle_target(thread.clone(), member_val, parameters).await
     } else {
-        return Err(BootstrapMethodError(
-            "MethodHandle has neither vmentry nor member".to_string(),
-        )
-        .into());
-    };
-
-    // Step 6: Handle the return value based on the method descriptor
-    if let Some(_return_type) = return_type {
-        // Method has a return value; push it onto the operand stack
-        stack.push(result)?;
+        Err(BootstrapMethodError("MethodHandle has neither vmentry nor member".to_string()).into())
     }
-
-    Ok(ExecutionResult::Continue)
 }
 
 #[cfg(test)]

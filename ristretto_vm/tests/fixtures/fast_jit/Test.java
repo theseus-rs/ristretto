@@ -326,4 +326,377 @@ public final class Test {
         }
         return marker;
     }
+
+    // -----------------------------------------------------------------------
+    // Polymorphic Inline Cache (PIC) fixtures: bimorphic, 4-way, megamorphic,
+    // wide-arg, invokevirtual, invokeinterface, and null receiver NPE.
+    // -----------------------------------------------------------------------
+
+    interface PolyOp {
+        int apply(int x);
+        int applyWide(int a, int b, int c, int d);
+    }
+
+    static abstract class PolyBase implements PolyOp {
+        abstract int calc(int x);
+        abstract int calcWide(int a, int b, int c, int d);
+
+        @Override
+        public int apply(int x) {
+            return calc(x);
+        }
+
+        @Override
+        public int applyWide(int a, int b, int c, int d) {
+            return calcWide(a, b, c, d);
+        }
+    }
+
+    static final class Poly1 extends PolyBase {
+        @Override int calc(int x) { return x + 1; }
+        @Override int calcWide(int a, int b, int c, int d) { return a + b + c + d + 1; }
+    }
+
+    static final class Poly2 extends PolyBase {
+        @Override int calc(int x) { return x + 2; }
+        @Override int calcWide(int a, int b, int c, int d) { return a + b + c + d + 2; }
+    }
+
+    static final class Poly3 extends PolyBase {
+        @Override int calc(int x) { return x + 3; }
+        @Override int calcWide(int a, int b, int c, int d) { return a + b + c + d + 3; }
+    }
+
+    static final class Poly4 extends PolyBase {
+        @Override int calc(int x) { return x + 4; }
+        @Override int calcWide(int a, int b, int c, int d) { return a + b + c + d + 4; }
+    }
+
+    static final class Poly5 extends PolyBase {
+        @Override int calc(int x) { return x + 5; }
+        @Override int calcWide(int a, int b, int c, int d) { return a + b + c + d + 5; }
+    }
+
+    private static int dispatchVirt4(PolyBase p, int x) { return p.calc(x); }
+    private static int dispatchVirt4Wide(PolyBase p, int a, int b, int c, int d) { return p.calcWide(a, b, c, d); }
+    private static int dispatchIface4(PolyOp p, int x) { return p.apply(x); }
+    private static int dispatchIface4Wide(PolyOp p, int a, int b, int c, int d) { return p.applyWide(a, b, c, d); }
+    private static int dispatchVirtMega(PolyBase p, int x) { return p.calc(x); }
+    private static int dispatchIfaceMega(PolyOp p, int x) { return p.apply(x); }
+
+    public static int runPolymorphicVirtualAndInterface() {
+        PolyBase[] four = new PolyBase[] { new Poly1(), new Poly2(), new Poly3(), new Poly4() };
+        PolyBase[] five = new PolyBase[] { new Poly1(), new Poly2(), new Poly3(), new Poly4(), new Poly5() };
+
+        int sum = 0;
+        for (int iter = 0; iter < 64; iter++) {
+            PolyBase p = four[iter & 3];
+            int k = (iter & 3) + 1;
+            int v1 = dispatchVirt4(p, iter);
+            if (v1 != iter + k) throw new AssertionError("virt4 mismatch: " + v1);
+            int v2 = dispatchVirt4Wide(p, iter, 1, 2, 3);
+            if (v2 != iter + 6 + k) throw new AssertionError("virt4Wide mismatch: " + v2);
+            int i1 = dispatchIface4(p, iter);
+            if (i1 != iter + k) throw new AssertionError("iface4 mismatch: " + i1);
+            int i2 = dispatchIface4Wide(p, iter, 1, 2, 3);
+            if (i2 != iter + 6 + k) throw new AssertionError("iface4Wide mismatch: " + i2);
+            sum += v1;
+        }
+
+        // Megamorphic (5 types) virtual & interface dispatch.
+        for (int iter = 0; iter < 50; iter++) {
+            PolyBase p = five[iter % 5];
+            int k = (iter % 5) + 1;
+            if (dispatchVirtMega(p, iter) != iter + k) throw new AssertionError("virtMega mismatch");
+            if (dispatchIfaceMega(p, iter) != iter + k) throw new AssertionError("ifaceMega mismatch");
+        }
+
+        // Null receiver NPE on warmed PIC sites (virtual, wide virtual, interface, megamorphic).
+        int npeCount = 0;
+        try { dispatchVirt4(null, 1); } catch (NullPointerException e) { npeCount++; }
+        try { dispatchVirt4Wide(null, 1, 2, 3, 4); } catch (NullPointerException e) { npeCount++; }
+        try { dispatchIface4(null, 1); } catch (NullPointerException e) { npeCount++; }
+        try { dispatchIface4Wide(null, 1, 2, 3, 4); } catch (NullPointerException e) { npeCount++; }
+        try { dispatchVirtMega(null, 1); } catch (NullPointerException e) { npeCount++; }
+        try { dispatchIfaceMega(null, 1); } catch (NullPointerException e) { npeCount++; }
+        if (npeCount != 6) {
+            throw new AssertionError("expected 6 NPEs, got " + npeCount);
+        }
+        return sum;
+    }
+
+    // -----------------------------------------------------------------------
+    // invokedynamic fixtures: lambdas (zero-capture & capturing), method refs,
+    // and Java 9+ StringConcatFactory.
+    // -----------------------------------------------------------------------
+
+    @FunctionalInterface
+    interface IntOp {
+        int apply(int x);
+    }
+
+    private static int staticTriple(int x) {
+        return x * 3;
+    }
+
+    public static String runInvokedynamicLambdasAndConcat() {
+        int total = 0;
+        // Zero-capture lambda (ConstantCallSite CONSTANT_VALUE fast path).
+        for (int i = 0; i < 64; i++) {
+            IntOp doubleOp = x -> x * 2 + 1;
+            total += doubleOp.apply(i);
+        }
+        // Static method reference.
+        IntOp refOp = Test::staticTriple;
+        total += refOp.apply(10);
+
+        // Capturing lambda (int + String captures).
+        int base = 7;
+        String tag = "indy";
+        java.util.function.Function<Integer, String> fmt = n -> tag + ":" + (base + n);
+        String formatted = fmt.apply(5);
+        if (!"indy:12".equals(formatted)) {
+            throw new AssertionError("capturing lambda mismatch: " + formatted);
+        }
+
+        // Exception thrown inside a lambda body caught by JIT caller.
+        int caught = 0;
+        IntOp throwing = x -> {
+            if (x < 0) throw new IllegalArgumentException("neg:" + x);
+            return x;
+        };
+        try {
+            throwing.apply(-3);
+        } catch (IllegalArgumentException e) {
+            if ("neg:-3".equals(e.getMessage())) {
+                caught = 1;
+            }
+        }
+        if (caught != 1) {
+            throw new AssertionError("lambda exception not caught");
+        }
+
+        // StringConcatFactory multi-arg concatenation.
+        return "total=" + total + ",fmt=" + formatted + ",ok=" + true;
+    }
+
+    // -----------------------------------------------------------------------
+    // synchronized fixtures: ACC_SYNCHRONIZED instance/static, monitorenter/exit,
+    // re-entrancy, null NPE, exception unwind, contention, and wait/notify.
+    // -----------------------------------------------------------------------
+
+    static final class SyncCounter {
+        int count;
+        static int staticCount;
+
+        synchronized int incAndGet() {
+            if (!Thread.holdsLock(this)) {
+                throw new AssertionError("Thread.holdsLock(this) false inside synchronized method");
+            }
+            return innerInc();
+        }
+
+        private synchronized int innerInc() {
+            count++;
+            return count;
+        }
+
+        synchronized void throwInside() {
+            count += 100;
+            throw new IllegalStateException("boom");
+        }
+
+        static synchronized int incStaticAndGet() {
+            if (!Thread.holdsLock(SyncCounter.class)) {
+                throw new AssertionError("Thread.holdsLock(class) false inside static synchronized");
+            }
+            synchronized (SyncCounter.class) {
+                staticCount++;
+                return staticCount;
+            }
+        }
+
+        static synchronized void throwStaticInside() {
+            staticCount += 100;
+            throw new IllegalStateException("static-boom");
+        }
+    }
+
+    public static int runSynchronizedMethodsAndBlocks() {
+        SyncCounter.staticCount = 0;
+        SyncCounter c = new SyncCounter();
+        for (int i = 0; i < 64; i++) {
+            c.incAndGet();
+            SyncCounter.incStaticAndGet();
+        }
+        if (Thread.holdsLock(c) || Thread.holdsLock(SyncCounter.class)) {
+            throw new AssertionError("lock leaked after synchronized method return");
+        }
+
+        // Exception unwind in instance & static synchronized methods must release monitors.
+        int caught = 0;
+        try {
+            c.throwInside();
+        } catch (IllegalStateException e) {
+            caught++;
+        }
+        if (Thread.holdsLock(c)) {
+            throw new AssertionError("instance lock leaked after exception");
+        }
+        try {
+            SyncCounter.throwStaticInside();
+        } catch (IllegalStateException e) {
+            caught++;
+        }
+        if (Thread.holdsLock(SyncCounter.class)) {
+            throw new AssertionError("static lock leaked after exception");
+        }
+
+        // Explicit synchronized blocks (nested re-entrancy + exception unwind + null NPE).
+        Object lock = new Object();
+        int blockSum = 0;
+        for (int i = 0; i < 32; i++) {
+            synchronized (lock) {
+                synchronized (lock) {
+                    if (!Thread.holdsLock(lock)) {
+                        throw new AssertionError("holdsLock false inside synchronized block");
+                    }
+                    blockSum++;
+                }
+            }
+        }
+        if (Thread.holdsLock(lock)) {
+            throw new AssertionError("block lock leaked after return");
+        }
+        try {
+            synchronized (lock) {
+                throw new RuntimeException("block-boom");
+            }
+        } catch (RuntimeException e) {
+            caught++;
+        }
+        if (Thread.holdsLock(lock)) {
+            throw new AssertionError("block lock leaked after exception");
+        }
+        Object nullLock = null;
+        try {
+            synchronized (nullLock) {
+                blockSum += 999;
+            }
+        } catch (NullPointerException e) {
+            caught++;
+        }
+        if (caught != 4) {
+            throw new AssertionError("expected 4 exceptions, got " + caught);
+        }
+        return c.count + SyncCounter.staticCount + blockSum;
+    }
+
+    public static int runSynchronizedContentionStress() throws Exception {
+        SyncCounter.staticCount = 0;
+        final SyncCounter counter = new SyncCounter();
+        final Object blockLock = new Object();
+        final int[] blockCount = new int[1];
+
+        Thread[] threads = new Thread[4];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] = new Thread(() -> {
+                for (int i = 0; i < 500; i++) {
+                    counter.incAndGet();
+                    SyncCounter.incStaticAndGet();
+                    synchronized (blockLock) {
+                        blockCount[0]++;
+                    }
+                }
+            });
+            threads[t].start();
+        }
+        for (Thread th : threads) {
+            th.join();
+        }
+        if (counter.count != 2000 || SyncCounter.staticCount != 2000 || blockCount[0] != 2000) {
+            throw new AssertionError(
+                "lost updates: inst=" + counter.count
+                    + " static=" + SyncCounter.staticCount
+                    + " block=" + blockCount[0]
+            );
+        }
+        return counter.count + SyncCounter.staticCount + blockCount[0];
+    }
+
+    static final class SyncMailbox {
+        private int value;
+        private boolean hasValue;
+
+        synchronized void put(int v) throws InterruptedException {
+            while (hasValue) {
+                wait();
+            }
+            value = v;
+            hasValue = true;
+            notifyAll();
+        }
+
+        synchronized int take() throws InterruptedException {
+            while (!hasValue) {
+                wait();
+            }
+            int v = value;
+            hasValue = false;
+            notifyAll();
+            return v;
+        }
+    }
+
+    public static int runSynchronizedWaitNotify() throws Exception {
+        final SyncMailbox box = new SyncMailbox();
+        final int[] consumedSum = new int[1];
+        final Throwable[] failure = new Throwable[1];
+
+        Thread producer = new Thread(() -> {
+            try {
+                for (int i = 1; i <= 20; i++) {
+                    box.put(i);
+                }
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+        });
+        Thread consumer = new Thread(() -> {
+            try {
+                int s = 0;
+                for (int i = 1; i <= 20; i++) {
+                    s += box.take();
+                }
+                consumedSum[0] = s;
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+        });
+        consumer.start();
+        producer.start();
+        producer.join();
+        consumer.join();
+        if (failure[0] != null) {
+            throw new AssertionError("wait/notify failure", failure[0]);
+        }
+
+        // Also test wait/notify inside explicit synchronized (obj) block.
+        final Object gate = new Object();
+        final boolean[] ready = new boolean[1];
+        Thread notifier = new Thread(() -> {
+            synchronized (gate) {
+                ready[0] = true;
+                gate.notify();
+            }
+        });
+        synchronized (gate) {
+            notifier.start();
+            while (!ready[0]) {
+                gate.wait();
+            }
+        }
+        notifier.join();
+        return consumedSum[0];
+    }
 }

@@ -698,8 +698,10 @@ mod tests {
             vec![
                 Instruction::Bipush(7),
                 Instruction::Pop,
-                Instruction::Aconst_null,
-                Instruction::Monitorenter,
+                Instruction::Nop,
+                Instruction::Jsr(4),
+                Instruction::Return,
+                Instruction::Pop,
                 Instruction::Return,
             ],
             "()V",
@@ -728,7 +730,7 @@ mod tests {
         assert_eq!(fallback.rejection_reason, Some("unsupported_instruction"));
         assert_eq!(
             fallback.rejected_bytecode,
-            Some((4, Instruction::Monitorenter.code()))
+            Some((4, Instruction::Jsr(4).code()))
         );
         assert_eq!(compiled.rejected_bytecode, None);
         assert!(report.methods.iter().any(|r| r.intrinsic_entries > 0));

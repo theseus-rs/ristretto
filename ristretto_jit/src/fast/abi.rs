@@ -314,42 +314,172 @@ impl TypeCheckIc {
     pub const TARGET_TYPE_ID_OFFSET: i32 = offset_of!(Self, target_type_id) as i32;
 }
 
+/// Number of polymorphic `(receiver_type_id, fn_ptr)` slots stored inline in each [`CallIc`].
+pub const PIC_ENTRIES: usize = 4;
+
 /// Inline cache slot for `invokestatic`, `invokespecial`, `invokevirtual`, `invokeinterface`.
 ///
 /// `state`:
 /// - `0` = unresolved
-/// - `1` = direct static/special `FastFunction` target (`fn_ptr`)
-/// - `2` = monomorphic virtual/interface `FastFunction` guarded by `expected_type_id`
+/// - `1` = direct static/special `FastFunction` target (`pic_fn_ptrs[0]`)
+/// - `2` = polymorphic virtual/interface `FastFunction` table (`pic_type_ids[0..pic_count] -> pic_fn_ptrs`)
 /// - `3` = `java/lang/Object.<init>()V` no-op
-/// - `4` = slow VM dispatch fallback
-/// - `5` = populating (claimed via CAS by one thread while publishing target fields)
-/// - `6` = inlined (embedded bytecode fast path valid until invalidated)
-/// - `7` = populating invalidated (slot was invalidated while a writer held `POPULATING`;
-///   the writer still owns exclusive write access and will restore `UNRESOLVED` instead of
-///   publishing its stale target)
+/// - `4` = slow VM dispatch fallback (non-fast static/special target)
+/// - `5` = megamorphic virtual/interface fallback (more than [`PIC_ENTRIES`] receiver types seen)
+/// - `6` = inlined callee guard (invalidated back to `UNRESOLVED` on class redefinition)
+///
+/// Memory-ordering protocol:
+/// - Writers synchronize via `lock` (`0 -> 1`) and verify [`FastIcTable::call_epoch`] so an
+///   in-flight resolution cannot publish a stale target after a concurrent
+///   [`FastIcTable::reset_calls`].
+/// - When publishing a new PIC entry `i`, the writer retains the callee owner, stores
+///   `pic_fn_ptrs[i]` with `Release`, stores `pic_type_ids[i]` (`!= 0`) with `Release`, updates
+///   `pic_count` with `Release`, and publishes `state = POLYMORPHIC_FAST` with `Release`.
+/// - On class redefinition, [`Self::reset`] acquires `lock`, increments `epoch` to an odd value
+///   (`SeqCst`), resets `state = UNRESOLVED`, `pic_count = 0`, and `pic_type_ids[..] = 0`, then
+///   increments `epoch` to the next even value (`SeqCst`).
+/// - Native JIT readers bracket PIC probes with Acquire loads of `epoch` (rejecting odd or
+///   changed epochs to the slow path), guaranteeing tear-free `(type_id, fn_ptr)` dispatch on
+///   both x86-64 and weakly ordered architectures (`AArch64`, `RISC-V`).
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct CallIc {
     pub state: AtomicU32,
-    pub expected_type_id: AtomicU32,
-    pub fn_ptr: AtomicUsize,
+    pub pic_count: AtomicU32,
+    pub epoch: AtomicU32,
+    pub lock: AtomicU32,
+    pub pic_type_ids: [AtomicU32; PIC_ENTRIES],
+    pub pic_fn_ptrs: [AtomicUsize; PIC_ENTRIES],
 }
 
 impl CallIc {
     pub const UNRESOLVED: u32 = 0;
     pub const DIRECT_FAST: u32 = 1;
-    pub const MONOMORPHIC_FAST: u32 = 2;
+    pub const POLYMORPHIC_FAST: u32 = 2;
     pub const NOOP_INIT: u32 = 3;
     pub const SLOW_ONLY: u32 = 4;
-    pub const POPULATING: u32 = 5;
+    pub const MEGAMORPHIC: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
-    /// Set by [`FastIcTable::reset_calls`] when invalidating a slot currently in [`Self::POPULATING`].
-    pub const POPULATING_INVALIDATED: u32 = 7;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
-    pub const EXPECTED_TYPE_ID_OFFSET: i32 = offset_of!(Self, expected_type_id) as i32;
+    pub const PIC_COUNT_OFFSET: i32 = offset_of!(Self, pic_count) as i32;
+    pub const EPOCH_OFFSET: i32 = offset_of!(Self, epoch) as i32;
+    pub const LOCK_OFFSET: i32 = offset_of!(Self, lock) as i32;
+    pub const PIC_TYPE_IDS_OFFSET: i32 = offset_of!(Self, pic_type_ids) as i32;
+    pub const PIC_FN_PTRS_OFFSET: i32 = offset_of!(Self, pic_fn_ptrs) as i32;
+    /// Byte offset of slot 0's function pointer (used by [`Self::DIRECT_FAST`]).
+    pub const FN_PTR_OFFSET: i32 = Self::PIC_FN_PTRS_OFFSET;
+
+    /// Byte offset of `pic_type_ids[slot]` within [`CallIc`].
+    #[inline]
+    #[must_use]
+    pub const fn pic_type_id_offset(slot: usize) -> i32 {
+        Self::PIC_TYPE_IDS_OFFSET + (slot * size_of::<AtomicU32>()) as i32
+    }
+
+    /// Byte offset of `pic_fn_ptrs[slot]` within [`CallIc`].
+    #[inline]
+    #[must_use]
+    pub const fn pic_fn_ptr_offset(slot: usize) -> i32 {
+        Self::PIC_FN_PTRS_OFFSET + (slot * size_of::<AtomicUsize>()) as i32
+    }
+
+    /// Returns the current IC state.
+    #[inline]
+    #[must_use]
+    pub fn state_value(&self) -> u32 {
+        self.state.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of populated polymorphic receiver-type entries (`0..=PIC_ENTRIES`).
+    #[inline]
+    #[must_use]
+    pub fn pic_len(&self) -> usize {
+        self.pic_count.load(Ordering::Acquire) as usize
+    }
+
+    /// Resets this call site back to [`Self::UNRESOLVED`] and clears all PIC type slots under
+    /// the seqlock epoch protocol (used after class redefinition or native-method prefix updates).
+    pub fn reset(&self) {
+        while self
+            .lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        // Bump epoch to odd before clearing so concurrent readers fall back cleanly.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.state.store(Self::UNRESOLVED, Ordering::Release);
+        self.pic_count.store(0, Ordering::Release);
+        for tid in &self.pic_type_ids {
+            tid.store(0, Ordering::Release);
+        }
+        // Keep existing `pic_fn_ptrs` and their retained owners alive so any in-flight call
+        // already past the epoch check completes safely before the next target is published.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.lock.store(0, Ordering::Release);
+    }
+}
+
+/// Inline cache slot for `invokedynamic`.
+///
+/// `state`:
+/// - `0` (`UNRESOLVED`) = not yet linked
+/// - `1` (`CONSTANT_VALUE`) = frozen `ConstantCallSite` returning a constant value in `payload`
+///   (e.g., zero-capture `LambdaMetafactory` singleton or `MethodHandles.constant`)
+/// - `2` (`DIRECT_STATIC_FAST`) = frozen `ConstantCallSite` targeting a direct static `FastFunction`
+/// - `3` (`DIRECT_RECEIVER_FAST`) = frozen `ConstantCallSite` targeting a direct instance
+///   `FastFunction` (null-checks argument 0 before direct `call_indirect`)
+/// - `4` (`SLOW_ONLY`) = dynamic or adapted call site (`MutableCallSite`, `VolatileCallSite`,
+///   capturing lambda constructor, `StringConcatFactory` recipe, or non-JIT target)
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct IndyIc {
+    pub state: AtomicU32,
+    pub epoch: AtomicU32,
+    pub lock: AtomicU32,
+    pub reserved: u32,
+    pub fn_ptr: AtomicUsize,
+    pub payload: AtomicU64,
+}
+
+impl IndyIc {
+    pub const UNRESOLVED: u32 = 0;
+    pub const CONSTANT_VALUE: u32 = 1;
+    pub const DIRECT_STATIC_FAST: u32 = 2;
+    pub const DIRECT_RECEIVER_FAST: u32 = 3;
+    pub const SLOW_ONLY: u32 = 4;
+
+    pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
+    pub const EPOCH_OFFSET: i32 = offset_of!(Self, epoch) as i32;
+    pub const LOCK_OFFSET: i32 = offset_of!(Self, lock) as i32;
     pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
+    pub const PAYLOAD_OFFSET: i32 = offset_of!(Self, payload) as i32;
+
+    /// Returns the current IC state.
+    #[inline]
+    #[must_use]
+    pub fn state_value(&self) -> u32 {
+        self.state.load(Ordering::Acquire)
+    }
+
+    /// Resets this `invokedynamic` IC back to [`Self::UNRESOLVED`] under the seqlock epoch
+    /// protocol (used after class redefinition so constant direct targets re-link cleanly).
+    pub fn reset(&self) {
+        while self
+            .lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.state.store(Self::UNRESOLVED, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.lock.store(0, Ordering::Release);
+    }
 }
 
 /// Target state committed to a [`CallIc`] slot via [`FastIcTable::try_populate_call`] or
@@ -360,8 +490,8 @@ pub enum CallIcTarget {
         fn_ptr: usize,
         owner: Arc<dyn Any + Send + Sync>,
     },
-    /// Monomorphic virtual or interface fast-JIT call guarded by `expected_type_id`.
-    MonomorphicFast {
+    /// Polymorphic virtual or interface fast-JIT call entry guarded by `expected_type_id`.
+    PolymorphicFast {
         expected_type_id: u32,
         fn_ptr: usize,
         owner: Arc<dyn Any + Send + Sync>,
@@ -379,12 +509,12 @@ impl Debug for CallIcTarget {
                 .debug_struct("DirectFast")
                 .field("fn_ptr", &(*fn_ptr as *const ()))
                 .finish_non_exhaustive(),
-            Self::MonomorphicFast {
+            Self::PolymorphicFast {
                 expected_type_id,
                 fn_ptr,
                 ..
             } => f
-                .debug_struct("MonomorphicFast")
+                .debug_struct("PolymorphicFast")
                 .field("expected_type_id", expected_type_id)
                 .field("fn_ptr", &(*fn_ptr as *const ()))
                 .finish_non_exhaustive(),
@@ -397,71 +527,98 @@ impl Debug for CallIcTarget {
 /// Exclusive writer guard for a single [`CallIc`] slot claimed via
 /// [`FastIcTable::begin_populate_call`].
 ///
-/// Guarantees that the slot is never left wedged in [`CallIc::POPULATING`] on panic or early
-/// return, and that [`Self::commit`] refuses to publish a stale target if
-/// [`FastIcTable::reset_calls`] invalidated the slot concurrently.
+/// Holds [`CallIc::lock`] until dropped, guaranteeing the lock is never left wedged on panic or
+/// early return and that [`Self::commit`] refuses to publish a stale target if
+/// [`FastIcTable::reset_calls`] incremented [`FastIcTable::call_epoch`] concurrently.
 #[derive(Debug)]
 pub struct CallIcPopulateGuard<'a> {
     table: &'a FastIcTable,
     ic: &'a CallIc,
-    committed: bool,
+    expected_epoch: u64,
 }
 
 impl CallIcPopulateGuard<'_> {
-    /// Writes target metadata and atomically transitions the slot from [`CallIc::POPULATING`]
-    /// to the resolved state.
+    /// Writes target metadata under [`CallIc::lock`] if no concurrent [`FastIcTable::reset_calls`]
+    /// invalidated `expected_epoch`.
     ///
-    /// Returns `true` if the target was published, or `false` if a concurrent
-    /// [`FastIcTable::reset_calls`] invalidated the slot (in which case the slot is restored to
-    /// [`CallIc::UNRESOLVED`]).
+    /// Returns `true` if the target was published (or already cached in the PIC), or `false` if a
+    /// concurrent invalidation occurred or the slot state was incompatible.
     #[must_use]
-    pub fn commit(mut self, target: CallIcTarget) -> bool {
-        let next_state = match target {
+    pub fn commit(self, target: CallIcTarget) -> bool {
+        if self.table.call_epoch.load(Ordering::SeqCst) != self.expected_epoch {
+            return false;
+        }
+        let cur_state = self.ic.state.load(Ordering::Acquire);
+        match target {
             CallIcTarget::DirectFast { fn_ptr, owner } => {
+                if cur_state != CallIc::UNRESOLVED {
+                    return false;
+                }
                 self.table.retain_owner(owner);
-                self.ic.fn_ptr.store(fn_ptr, Ordering::Relaxed);
-                CallIc::DIRECT_FAST
+                self.ic.pic_fn_ptrs[0].store(fn_ptr, Ordering::Release);
+                self.ic.state.store(CallIc::DIRECT_FAST, Ordering::Release);
             }
-            CallIcTarget::MonomorphicFast {
+            CallIcTarget::PolymorphicFast {
                 expected_type_id,
                 fn_ptr,
                 owner,
             } => {
-                self.table.retain_owner(owner);
-                self.ic
-                    .expected_type_id
-                    .store(expected_type_id, Ordering::Relaxed);
-                self.ic.fn_ptr.store(fn_ptr, Ordering::Relaxed);
-                CallIc::MONOMORPHIC_FAST
+                if expected_type_id == 0
+                    || !matches!(cur_state, CallIc::UNRESOLVED | CallIc::POLYMORPHIC_FAST)
+                {
+                    return false;
+                }
+                let count = (self.ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+                for slot in self.ic.pic_type_ids.iter().take(count) {
+                    if slot.load(Ordering::Acquire) == expected_type_id {
+                        return true;
+                    }
+                }
+                if let (Some(fn_slot), Some(tid_slot)) = (
+                    self.ic.pic_fn_ptrs.get(count),
+                    self.ic.pic_type_ids.get(count),
+                ) {
+                    self.table.retain_owner(owner);
+                    // Publish `fn_ptr` BEFORE `type_id` and `pic_count` so lock-free JIT readers
+                    // observing `pic_type_ids[count] == expected_type_id` via Acquire always see
+                    // the valid `pic_fn_ptrs[count]`.
+                    fn_slot.store(fn_ptr, Ordering::Release);
+                    tid_slot.store(expected_type_id, Ordering::Release);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "count < PIC_ENTRIES (4) always fits in u32"
+                    )]
+                    self.ic
+                        .pic_count
+                        .store((count + 1) as u32, Ordering::Release);
+                    self.ic
+                        .state
+                        .store(CallIc::POLYMORPHIC_FAST, Ordering::Release);
+                } else {
+                    // More than `PIC_ENTRIES` distinct receiver types seen; stop probing inline slots.
+                    self.ic.state.store(CallIc::MEGAMORPHIC, Ordering::Release);
+                }
             }
-            CallIcTarget::NoopInit => CallIc::NOOP_INIT,
-            CallIcTarget::SlowOnly => CallIc::SLOW_ONLY,
-        };
-        let committed = self
-            .ic
-            .state
-            .compare_exchange(
-                CallIc::POPULATING,
-                next_state,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            )
-            .is_ok();
-        if committed {
-            self.committed = true;
+            CallIcTarget::NoopInit => {
+                if cur_state != CallIc::UNRESOLVED {
+                    return false;
+                }
+                self.ic.state.store(CallIc::NOOP_INIT, Ordering::Release);
+            }
+            CallIcTarget::SlowOnly => {
+                if cur_state != CallIc::UNRESOLVED {
+                    return false;
+                }
+                self.ic.state.store(CallIc::SLOW_ONLY, Ordering::Release);
+            }
         }
-        // If `compare_exchange` failed, `reset_calls()` transitioned `POPULATING` to
-        // `POPULATING_INVALIDATED`; dropping `self` with `committed == false` restores
-        // `CallIc::UNRESOLVED`.
-        committed
+        true
     }
 }
 
 impl Drop for CallIcPopulateGuard<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            self.ic.state.store(CallIc::UNRESOLVED, Ordering::Release);
-        }
+        self.ic.lock.store(0, Ordering::Release);
     }
 }
 
@@ -478,6 +635,7 @@ pub struct FastIcTable {
     pub statics: Box<[StaticIc]>,
     pub type_checks: Box<[TypeCheckIc]>,
     pub calls: Box<[CallIc]>,
+    pub indys: Box<[IndyIc]>,
     pub inline_frames: Box<[InlineFrameEntry]>,
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
@@ -493,6 +651,7 @@ impl Debug for FastIcTable {
             .field("statics", &self.statics.len())
             .field("type_checks", &self.type_checks.len())
             .field("calls", &self.calls.len())
+            .field("indys", &self.indys.len())
             .field("inline_frames", &self.inline_frames.len())
             .finish_non_exhaustive()
     }
@@ -512,6 +671,7 @@ impl FastIcTable {
         static_count: usize,
         type_check_count: usize,
         call_count: usize,
+        indy_count: usize,
         inline_frames: Vec<InlineFrameEntry>,
     ) -> Self {
         Self {
@@ -533,6 +693,10 @@ impl FastIcTable {
                 .into_boxed_slice(),
             calls: std::iter::repeat_with(CallIc::default)
                 .take(call_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            indys: std::iter::repeat_with(IndyIc::default)
+                .take(indy_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             inline_frames: inline_frames.into_boxed_slice(),
@@ -562,8 +726,8 @@ impl FastIcTable {
         self.call_epoch.load(Ordering::Acquire)
     }
 
-    /// Claims exclusive writer access to `ic` if it is currently [`CallIc::UNRESOLVED`] and no
-    /// call-site invalidation occurred since `expected_epoch` was captured.
+    /// Claims exclusive writer access (`ic.lock`) to `ic` if no call-site invalidation occurred
+    /// since `expected_epoch` was captured.
     #[must_use]
     pub fn begin_populate_call<'a>(
         &'a self,
@@ -573,18 +737,13 @@ impl FastIcTable {
         if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
             return None;
         }
-        ic.state
-            .compare_exchange(
-                CallIc::UNRESOLVED,
-                CallIc::POPULATING,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            )
+        ic.lock
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire)
             .ok()?;
         let guard = CallIcPopulateGuard {
             table: self,
             ic,
-            committed: false,
+            expected_epoch,
         };
         if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
             return None;
@@ -592,8 +751,8 @@ impl FastIcTable {
         Some(guard)
     }
 
-    /// Atomically populates `ic` with `target` if the slot is [`CallIc::UNRESOLVED`] and no
-    /// [`Self::reset_calls`] invalidation occurred since `expected_epoch` was captured.
+    /// Atomically populates `ic` with `target` if no [`Self::reset_calls`] invalidation occurred
+    /// since `expected_epoch` was captured.
     pub fn try_populate_call(
         &self,
         ic: &CallIc,
@@ -606,34 +765,18 @@ impl FastIcTable {
         guard.commit(target)
     }
 
-    /// Resets all direct call inline-cache slots back to [`CallIc::UNRESOLVED`] (used after
-    /// class redefinition or native-method prefix updates).
+    /// Resets all direct/polymorphic call and `invokedynamic` inline-cache slots back to
+    /// `UNRESOLVED` (used after class redefinition or native-method prefix updates).
     ///
-    /// Increments [`Self::call_epoch`] before scanning slots and transitions any slot currently
-    /// in [`CallIc::POPULATING`] to [`CallIc::POPULATING_INVALIDATED`] so an in-flight resolver
-    /// cannot publish a stale pre-redefinition target after this method returns.
+    /// Increments [`Self::call_epoch`] before resetting slots so any in-flight resolver refuses
+    /// to publish a stale pre-redefinition target.
     pub fn reset_calls(&self) {
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
         for ic in &self.calls {
-            let mut cur = ic.state.load(Ordering::Acquire);
-            loop {
-                let target = match cur {
-                    CallIc::UNRESOLVED | CallIc::POPULATING_INVALIDATED => break,
-                    CallIc::POPULATING => CallIc::POPULATING_INVALIDATED,
-                    _ => CallIc::UNRESOLVED,
-                };
-                match ic.state.compare_exchange_weak(
-                    cur,
-                    target,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-            // An active caller may already have read DIRECT_FAST. Keep its target alive
-            // and callable until a resolver publishes the next target for this slot.
+            ic.reset();
+        }
+        for ic in &self.indys {
+            ic.reset();
         }
     }
 }
@@ -656,6 +799,10 @@ pub mod symbols {
     pub const INSTANCEOF_SLOW: &str = "jit_fast_instanceof_slow";
     pub const LDC_SLOW: &str = "jit_fast_ldc_slow";
     pub const INVOKE_SLOW: &str = "jit_fast_invoke_slow";
+    pub const INVOKEDYNAMIC_SLOW: &str = "jit_fast_invokedynamic_slow";
+    pub const MONITORENTER: &str = "jit_fast_monitorenter";
+    pub const MONITORENTER_STATIC: &str = "jit_fast_monitorenter_static";
+    pub const MONITOREXIT: &str = "jit_fast_monitorexit";
     pub const THROW_NPE: &str = "jit_fast_throw_npe";
     pub const THROW_AIOOBE: &str = "jit_fast_throw_aioobe";
     pub const THROW_ARITH: &str = "jit_fast_throw_arith";

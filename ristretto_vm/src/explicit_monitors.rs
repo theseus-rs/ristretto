@@ -146,6 +146,81 @@ impl Drop for BlockedStatus<'_> {
 }
 
 impl Thread {
+    /// Returns the current monotonic checkpoint for explicit monitor acquisitions on this thread.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn explicit_monitors_checkpoint(&self) -> u64 {
+        self.explicit_monitors.checkpoint()
+    }
+
+    /// Releases any explicit monitors acquired at or after `checkpoint` (used on host unwind).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn cancel_explicit_monitors_since(&self, checkpoint: u64) {
+        self.explicit_monitors.cancel_since(checkpoint);
+    }
+
+    /// Synchronous uncontended fast path for monitor acquisition (`monitorenter` / `ACC_SYNCHRONIZED`).
+    ///
+    /// Returns `Ok(true)` if the monitor was acquired immediately (including re-entrant acquisition),
+    /// or `Ok(false)` if another thread owns the monitor and the caller must fall back to async
+    /// [`Self::enter_monitor`].
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn try_enter_monitor(&self, reference: &GcObject) -> Result<bool> {
+        let vm = self.vm()?;
+        let id = get_monitor_id(reference)
+            .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
+        let monitor = vm.monitor_registry().monitor(id);
+        let logical_id = self.logical_thread_id();
+        if !monitor.try_acquire(logical_id)? {
+            return Ok(false);
+        }
+        let serial = self
+            .explicit_monitors
+            .next_serial
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
+        self.explicit_monitors.held.lock().push(HeldMonitor {
+            serial,
+            monitor_id: id,
+            frame_depth: 0,
+            monitor: Some(monitor),
+            thread_id: logical_id,
+            object: reference.rooted_clone(),
+        });
+        Ok(true)
+    }
+
     pub(crate) async fn enter_monitor(&self, reference: &GcObject) -> Result<()> {
         let vm = self.vm()?;
         let id = get_monitor_id(reference)

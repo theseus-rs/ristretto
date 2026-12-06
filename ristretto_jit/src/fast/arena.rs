@@ -198,6 +198,10 @@ pub(crate) struct HelperDecls {
     instanceof_slow: HelperDecl,
     ldc_slow: HelperDecl,
     invoke_slow: HelperDecl,
+    invokedynamic_slow: HelperDecl,
+    monitorenter: HelperDecl,
+    monitorenter_static: HelperDecl,
+    monitorexit: HelperDecl,
     throw_npe: HelperDecl,
     throw_aioobe: HelperDecl,
     throw_arith: HelperDecl,
@@ -340,6 +344,28 @@ impl HelperDecls {
                 ],
                 &[types::I64],
             )?,
+            // (ctx, bci: i32, class_ptr: ptr, method_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr, args_ptr: ptr, nargs: i32) -> i64
+            invokedynamic_slow: decl(
+                symbols::INVOKEDYNAMIC_SLOW,
+                &[
+                    ptr,
+                    types::I32,
+                    ptr,
+                    ptr,
+                    types::I32,
+                    ptr,
+                    ptr,
+                    ptr,
+                    types::I32,
+                ],
+                &[types::I64],
+            )?,
+            // (ctx, bci: i32, obj: i64)
+            monitorenter: decl(symbols::MONITORENTER, &[ptr, types::I32, types::I64], &[])?,
+            // (ctx, class_ptr: ptr) -> i64
+            monitorenter_static: decl(symbols::MONITORENTER_STATIC, &[ptr, ptr], &[types::I64])?,
+            // (ctx, bci: i32, obj: i64)
+            monitorexit: decl(symbols::MONITOREXIT, &[ptr, types::I32, types::I64], &[])?,
             // (ctx, bci: i32)
             throw_npe: decl(symbols::THROW_NPE, &[ptr, types::I32], &[])?,
             // (ctx, bci: i32, idx: i32, len: i32)
@@ -400,6 +426,10 @@ impl HelperDecls {
             instanceof_slow: self.instanceof_slow.import_into(func),
             ldc_slow: self.ldc_slow.import_into(func),
             invoke_slow: self.invoke_slow.import_into(func),
+            invokedynamic_slow: self.invokedynamic_slow.import_into(func),
+            monitorenter: self.monitorenter.import_into(func),
+            monitorenter_static: self.monitorenter_static.import_into(func),
+            monitorexit: self.monitorexit.import_into(func),
             throw_npe: self.throw_npe.import_into(func),
             throw_aioobe: self.throw_aioobe.import_into(func),
             throw_arith: self.throw_arith.import_into(func),
