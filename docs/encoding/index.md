@@ -7,5 +7,5 @@
 ---
 
 *For more details on Java string encoding, see
-[Java Virtual Machine Spec, Section 4.4.7](https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html#jvms-4.4.7)
+[Java Virtual Machine Spec, Section 4.4.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4.7)
 and [Unicode Standard](https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf#G2630).*

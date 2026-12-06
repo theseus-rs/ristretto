@@ -99,7 +99,7 @@ CESU-8 is a Unicode transformation format similar to UTF-8, but with crucial dif
 
 - [Unicode Consortium: CESU-8 Definition](https://www.unicode.org/reports/tr26/)
 - [Wikipedia: CESU-8](https://en.wikipedia.org/wiki/CESU-8)
-- [Java String Encoding](https://docs.oracle.com/en/java/javase/24/docs/api/java.base/java/nio/charset/Charset.html)
+- [Java String Encoding](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/charset/Charset.html)
 - [Rust String Unicode Docs](https://doc.rust-lang.org/std/string/struct.String.html#utf-8)
 
 ---

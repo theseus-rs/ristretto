@@ -101,13 +101,15 @@ that all encoded strings are compatible with null terminated C strings and legac
 - **When implementing or consuming MUTF-8:**
     - Always handle nulls and surrogate pairs per MUTF-8 rules.
     - Be aware that decoded data may include lone surrogates; these cannot be stored in Rust `String`.
-    - For interoperability, consider working directly with UTF-16 (`Vec<u16>`) for lossless round-trip with Java.
+    - For interoperability, Ristretto preserves raw validated MUTF-8 in `JavaStr` / `JavaString` and decodes to
+      UTF-16 (`Vec<u16>`) via `to_utf16()` for lossless round-trip with Java, reserving lossy conversion to Rust
+      `&str`/`String` for explicit `.to_str_lossy()` / `.to_rust_string()` calls.
 
 ---
 
 ## References
 
-- [Java Virtual Machine Specification, §4.4.7: Modified UTF-8 Strings](https://docs.oracle.com/javase/specs/jvms/se24/html/jvms-4.html#jvms-4.4.7)
+- [Java Virtual Machine Specification, §4.4.7: Modified UTF-8 Strings](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4.7)
 - [Wikipedia: Modified UTF-8](https://en.wikipedia.org/wiki/Modified_UTF-8)
 - [Unicode Standard, Section 3.9: Unicode Encoding Forms](https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf#G2630)
 

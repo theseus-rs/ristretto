@@ -41,6 +41,7 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/invoke/methodhandle.toml` ↔ `tests/conformance/api/invoke/methodhandle/`
 - `docs/conformance/api/reflect/reflection.toml` ↔ `tests/conformance/api/reflect/reflection/`
 - `docs/conformance/api/foreign/ffm.toml` ↔ `tests/conformance/api/foreign/ffm/`
+- `docs/conformance/api/vector/vector.toml` ↔ `tests/conformance/api/vector/vector/`
 - `docs/conformance/api/io_net_security/intrinsics.toml` ↔ `tests/conformance/api/io_net_security/intrinsics/`
 - `docs/conformance/api/io_net_security/io_nio.toml` ↔ `tests/conformance/api/io_net_security/io_nio/`
 - `docs/conformance/api/io_net_security/net.toml` ↔ `tests/conformance/api/io_net_security/net/`
@@ -48,13 +49,15 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 
 **Headless Standard Modules & JPMS (`api/modules/`)**
 - `docs/conformance/api/modules/compiler.toml` ↔ `tests/conformance/api/modules/compiler/`
-- `docs/conformance/api/modules/jpms.toml` ↔ `tests/conformance/api/modules/jpms/`
-- `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
-- `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`
-- `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
-- `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
-- `docs/conformance/api/modules/http_client.toml` ↔ `tests/conformance/api/modules/http_client/`
 - `docs/conformance/api/modules/desktop.toml` ↔ `tests/conformance/api/modules/desktop/`
+- `docs/conformance/api/modules/http_client.toml` ↔ `tests/conformance/api/modules/http_client/`
+- `docs/conformance/api/modules/instrument.toml` ↔ `tests/conformance/api/modules/instrument/`
+- `docs/conformance/api/modules/jfr.toml` ↔ `tests/conformance/api/modules/jfr/`
+- `docs/conformance/api/modules/jpms.toml` ↔ `tests/conformance/api/modules/jpms/`
+- `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`
+- `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
+- `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
+- `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 

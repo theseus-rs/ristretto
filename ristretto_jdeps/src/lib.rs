@@ -9,7 +9,7 @@
 //! and `module-info.java` suggestions.
 //!
 //! When built with `default-features = false`, the library has zero filesystem or native archive
-//! dependencies and compiles cleanly for `wasm32-wasip2` (used directly by the browser playground).
+//! dependencies and compiles cleanly for `wasm32-wasip3` (used directly by the browser playground).
 //!
 //! # Examples
 //!

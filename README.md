@@ -192,9 +192,9 @@ Rust applications can also disassemble `.class` bytes directly:
 ```rust
 use ristretto_javap::{Options, Visibility, format_bytes};
 
-let bytes = std::fs::read("HelloWorld.class") ?;
+let bytes = std::fs::read("HelloWorld.class")?;
 let options = Options::verbose().with_visibility(Visibility::Private);
-let disassembly = format_bytes( & bytes, & options) ?;
+let disassembly = format_bytes(&bytes, &options)?;
 println!("{disassembly}");
 ```
 

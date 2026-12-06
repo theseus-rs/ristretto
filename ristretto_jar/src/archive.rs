@@ -166,7 +166,7 @@ struct StagedEntry {
 
 /// Builder for creating JAR archives in memory or on disk.
 ///
-/// Works on both native targets and `wasm32-wasip2`.
+/// Works on both native targets and `wasm32-wasip3`.
 ///
 /// # Examples
 ///
