@@ -36,6 +36,7 @@ quick-xml = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

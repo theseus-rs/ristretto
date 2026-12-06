@@ -32,9 +32,7 @@ fn run_cli(args: &[&str], stdin_data: &str) -> Result<Output, Box<dyn Error>> {
 }
 
 fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25/bin/jshell");
-    candidate.is_file().then_some(candidate)
+    ristretto_test_util::jdk::find_openjdk_25_tool("jshell")
 }
 
 fn normalize_output(text: &str) -> String {

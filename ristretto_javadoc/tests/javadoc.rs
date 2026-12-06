@@ -267,14 +267,7 @@ fn assert_geometry_html_docs(out_dir: &Path) -> Result<(String, String), Box<dyn
 }
 
 fn local_openjdk_25_javadoc() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let binary = PathBuf::from(home)
-        .join(".ristretto")
-        .join("linux-x64")
-        .join("25")
-        .join("bin")
-        .join("javadoc");
-    binary.is_file().then_some(binary)
+    ristretto_test_util::jdk::find_openjdk_25_tool("javadoc")
 }
 
 #[tokio::test]

@@ -39,11 +39,11 @@ const CLI_DEBUGGEE: &str = r#"public class CliApp {
 "#;
 
 fn find_jdk_bin() -> Option<(PathBuf, PathBuf)> {
-    let home = std::env::var_os("HOME")?;
-    let bin_dir = PathBuf::from(home).join(".ristretto/linux-x64/25/bin");
-    let java = bin_dir.join("java");
-    let javac = bin_dir.join("javac");
-    (java.is_file() && javac.is_file()).then_some((java, javac))
+    let bin_dir = ristretto_test_util::jdk::find_openjdk_25_bin(&["java", "javac"])?;
+    Some((
+        ristretto_test_util::jdk::tool_in_bin(&bin_dir, "java"),
+        ristretto_test_util::jdk::tool_in_bin(&bin_dir, "javac"),
+    ))
 }
 
 fn line_of(source: &str, marker: &str) -> Option<i32> {

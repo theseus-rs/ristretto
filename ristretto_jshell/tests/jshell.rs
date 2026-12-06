@@ -31,9 +31,7 @@ fn normalize_jshell_output(text: &str) -> String {
 }
 
 fn openjdk_25_jshell_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home).join(".ristretto/linux-x64/25/bin/jshell");
-    candidate.is_file().then_some(candidate)
+    ristretto_test_util::jdk::find_openjdk_25_tool("jshell")
 }
 
 #[tokio::test]

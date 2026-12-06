@@ -33,6 +33,7 @@ workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [features]

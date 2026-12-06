@@ -40,6 +40,7 @@ zip = { workspace = true, features = ["deflate"] }
 
 [dev-dependencies]
 indoc = { workspace = true }
+ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [features]

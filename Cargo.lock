@@ -3783,6 +3783,7 @@ dependencies = [
  "jiff",
  "regex",
  "ristretto_classfile",
+ "ristretto_test_util",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -3827,6 +3828,7 @@ version = "0.35.0"
 dependencies = [
  "ristretto_classloader",
  "ristretto_gc",
+ "ristretto_test_util",
  "ristretto_vm",
  "tempfile",
  "thiserror 2.0.21",
@@ -3845,6 +3847,7 @@ dependencies = [
  "jiff",
  "ristretto_classfile",
  "ristretto_jimage",
+ "ristretto_test_util",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -3855,6 +3858,7 @@ dependencies = [
 name = "ristretto_jdb"
 version = "0.35.0"
 dependencies = [
+ "ristretto_test_util",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -3868,6 +3872,7 @@ dependencies = [
  "regex",
  "ristretto_classfile",
  "ristretto_jimage",
+ "ristretto_test_util",
  "tempfile",
  "thiserror 2.0.21",
  "zip",
@@ -3880,6 +3885,7 @@ dependencies = [
  "indexmap",
  "jiff",
  "quick-xml",
+ "ristretto_test_util",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -3920,6 +3926,7 @@ dependencies = [
  "ristretto_classfile",
  "ristretto_jimage",
  "ristretto_jmod",
+ "ristretto_test_util",
  "ristretto_vm",
  "tempfile",
  "thiserror 2.0.21",
@@ -3936,6 +3943,7 @@ dependencies = [
  "jiff",
  "regex",
  "ristretto_classfile",
+ "ristretto_test_util",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -3949,6 +3957,7 @@ version = "0.35.0"
 dependencies = [
  "libc",
  "ristretto_javac",
+ "ristretto_test_util",
  "ristretto_vm",
  "tempfile",
  "thiserror 2.0.21",
