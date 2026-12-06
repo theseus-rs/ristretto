@@ -255,10 +255,7 @@ fn cli_reports_syserr_on_stdout_write_failure() {
 
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk25_bin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let bin = PathBuf::from(home).join(".ristretto/linux-x64/25/bin");
-    (bin.join("jdeps").is_file() && bin.join("javac").is_file() && bin.join("jar").is_file())
-        .then_some(bin)
+    ristretto_test_util::jdk::find_openjdk_25_bin(&["jdeps", "javac", "jar"])
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -288,9 +285,9 @@ fn differential_parity_against_openjdk25_jdeps() {
     let Some(jdk_bin) = find_openjdk25_bin() else {
         return;
     };
-    let jdk_jdeps = jdk_bin.join("jdeps");
-    let jdk_javac = jdk_bin.join("javac");
-    let jdk_jar = jdk_bin.join("jar");
+    let jdk_jdeps = ristretto_test_util::jdk::tool_in_bin(&jdk_bin, "jdeps");
+    let jdk_javac = ristretto_test_util::jdk::tool_in_bin(&jdk_bin, "javac");
+    let jdk_jar = ristretto_test_util::jdk::tool_in_bin(&jdk_bin, "jar");
     let our_jdeps = PathBuf::from(env!("CARGO_BIN_EXE_jdeps"));
 
     let tmp = create_tempdir().unwrap();

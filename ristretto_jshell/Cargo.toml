@@ -45,6 +45,7 @@ tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 ristretto_javac = { path = "../ristretto_javac", version = "0.35.0", default-features = false }
+ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

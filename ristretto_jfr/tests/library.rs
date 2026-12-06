@@ -763,16 +763,35 @@ fn test_print_formats_text_exact_json_xml() {
         .and_then(serde_json::Value::as_array)
         .expect("events array");
     assert_eq!(arr.len(), 6);
+    // Events are sorted per chunk by endTimeTicks (startTime + duration), matching OpenJDK:
+    // JVMInformation (1ms), ExecutionSample (2ms), ObjectAllocationSample (3ms),
+    // InitialSystemProperty (5ms), FileRead (6ms + 12ms = 18ms), AllTypes (4ms + 25ms = 29ms).
     assert_eq!(
         arr.first().and_then(|v| v.get("type")),
         Some(&serde_json::Value::String("jdk.JVMInformation".to_string()))
     );
     assert_eq!(
-        arr.get(3).and_then(|v| v.pointer("/values/uval")),
+        arr.get(3).and_then(|v| v.get("type")),
+        Some(&serde_json::Value::String(
+            "jdk.InitialSystemProperty".to_string()
+        ))
+    );
+    assert_eq!(
+        arr.get(4).and_then(|v| v.get("type")),
+        Some(&serde_json::Value::String("jdk.FileRead".to_string()))
+    );
+    assert_eq!(
+        arr.get(5).and_then(|v| v.get("type")),
+        Some(&serde_json::Value::String(
+            "com.example.AllTypes".to_string()
+        ))
+    );
+    assert_eq!(
+        arr.get(5).and_then(|v| v.pointer("/values/uval")),
         Some(&serde_json::json!(4_294_967_295u64))
     );
     assert_eq!(
-        arr.get(3).and_then(|v| v.pointer("/values/strNull")),
+        arr.get(5).and_then(|v| v.pointer("/values/strNull")),
         Some(&serde_json::Value::Null)
     );
     assert_eq!(

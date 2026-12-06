@@ -441,9 +441,7 @@ fn jmod_bin() -> PathBuf {
 
 #[cfg(not(target_family = "wasm"))]
 fn local_jdk25_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".ristretto/linux-x64/25");
-    (root.join("bin/jmod").is_file() && root.join("jmods").is_dir()).then_some(root)
+    ristretto_test_util::jdk::find_openjdk_25_home(&["jmod"], &["jmods"])
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -451,8 +449,8 @@ fn run_binary(bin: &Path, args: &[&str]) -> std::io::Result<(i32, String, String
     let output = Command::new(bin).args(args).output()?;
     Ok((
         output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
     ))
 }
 
@@ -478,7 +476,7 @@ fn openjdk25_parity_list_describe_and_recorded_hashes() {
     let Some(jdk) = local_jdk25_root() else {
         return;
     };
-    let jdk_jmod = jdk.join("bin/jmod");
+    let jdk_jmod = ristretto_test_util::jdk::tool_path(&jdk, "jmod");
     let jmods_dir = jdk.join("jmods");
     let our_jmod = jmod_bin();
 
@@ -550,7 +548,7 @@ fn openjdk25_cross_tool_create_extract_and_hash_parity() {
     let Some(jdk) = local_jdk25_root() else {
         return;
     };
-    let jdk_jmod = jdk.join("bin/jmod");
+    let jdk_jmod = ristretto_test_util::jdk::tool_path(&jdk, "jmod");
     let our_jmod = jmod_bin();
 
     let dir = create_tempdir().unwrap();

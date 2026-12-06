@@ -151,19 +151,39 @@ pub fn format_event(
     out
 }
 
+/// Returns raw `endTimeTicks` (`startTime + duration`) matching `OpenJDK`'s
+/// `JdkJfrConsumer.eventComparator()` (`Long.compare(e1.endTimeTicks, e2.endTimeTicks)`).
+fn event_end_time_ticks(event: &RecordedEvent) -> i64 {
+    let start = event.get("startTime").and_then(Value::as_i64).unwrap_or(0);
+    let duration = event.get("duration").and_then(Value::as_i64).unwrap_or(0);
+    start.wrapping_add(duration)
+}
+
+/// Decodes and filters events from `chunk`, then stably sorts them by raw `endTimeTicks`
+/// to match `OpenJDK` `EventPrintWriter.print(Path)`.
+fn sorted_chunk_events(chunk: &Chunk, filter: &EventFilter) -> Result<Vec<RecordedEvent>> {
+    let mut events: Vec<RecordedEvent> = chunk
+        .events()?
+        .into_iter()
+        .filter(|event| {
+            chunk
+                .metadata
+                .get_by_id(event.type_id)
+                .is_none_or(|desc| filter.matches_type(desc, &chunk.metadata))
+        })
+        .collect();
+    events.sort_by_key(event_end_time_ticks);
+    Ok(events)
+}
+
 fn format_events_text(
     recording: &Recording,
     options: &PrintOptions,
     out: &mut String,
 ) -> Result<()> {
     for chunk in recording.chunks() {
-        for event in chunk.events()? {
+        for event in sorted_chunk_events(chunk, &options.filter)? {
             let td = chunk.metadata.get_by_id(event.type_id);
-            if let Some(desc) = td
-                && !options.filter.matches_type(desc, &chunk.metadata)
-            {
-                continue;
-            }
             write_event_text(&event, td, chunk, options, out);
             out.push('\n');
         }
@@ -650,13 +670,8 @@ fn format_events_json(
     out.push_str("{\n  \"recording\": {\n    \"events\": [");
     let mut first = true;
     for chunk in recording.chunks() {
-        for event in chunk.events()? {
+        for event in sorted_chunk_events(chunk, &options.filter)? {
             let td = chunk.metadata.get_by_id(event.type_id);
-            if let Some(desc) = td
-                && !options.filter.matches_type(desc, &chunk.metadata)
-            {
-                continue;
-            }
             if !first {
                 out.push_str(", ");
             }
@@ -866,13 +881,8 @@ fn format_events_xml(
     out.push_str("<recording xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");
     out.push_str("  <events>\n");
     for chunk in recording.chunks() {
-        for event in chunk.events()? {
+        for event in sorted_chunk_events(chunk, &options.filter)? {
             let td = chunk.metadata.get_by_id(event.type_id);
-            if let Some(desc) = td
-                && !options.filter.matches_type(desc, &chunk.metadata)
-            {
-                continue;
-            }
             let _ = writeln!(
                 out,
                 "    <event type=\"{}\">",

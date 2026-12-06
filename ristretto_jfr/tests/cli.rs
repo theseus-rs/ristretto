@@ -39,24 +39,10 @@ fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
     )
 }
 
-/// Locates an installed `OpenJDK` home containing both `bin/java` and `bin/jfr`, if present.
+/// Locates an installed `OpenJDK` 25 home containing both `bin/java` and `bin/jfr`, if present.
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk_home() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        candidates.push(PathBuf::from(java_home));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let base = PathBuf::from(home).join(".ristretto");
-        for os_arch in ["linux-x64", "linux-aarch64", "macos-aarch64", "macos-x64"] {
-            for ver in ["25", "21", "17"] {
-                candidates.push(base.join(os_arch).join(ver));
-            }
-        }
-    }
-    candidates
-        .into_iter()
-        .find(|cand| cand.join("bin/java").is_file() && cand.join("bin/jfr").is_file())
+    ristretto_test_util::jdk::find_openjdk_25_home(&["java", "jfr"], &[])
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -65,7 +51,7 @@ fn generate_openjdk_recording(jdk: &Path, out_file: &Path) -> bool {
         "-XX:StartFlightRecording=filename={},dumponexit=true,settings=default",
         out_file.display()
     );
-    Command::new(jdk.join("bin/java"))
+    Command::new(ristretto_test_util::jdk::tool_path(jdk, "java"))
         .arg(&opt)
         .arg("-version")
         .output()
@@ -201,7 +187,7 @@ fn test_openjdk_differential_parity() {
     }
 
     let jfr_bin = env!("CARGO_BIN_EXE_jfr");
-    let jdk_jfr = jdk.join("bin/jfr");
+    let jdk_jfr = ristretto_test_util::jdk::tool_path(&jdk, "jfr");
 
     // 1. Differential `summary`: event counts & byte sizes must match OpenJDK verbatim
     let our_sum = Command::new(jfr_bin)

@@ -416,43 +416,14 @@ fn cli_binary_smoke_test() -> TestResult {
 /// Locate a locally installed `OpenJDK` 25 JDK bin directory (if available).
 #[cfg(not(target_family = "wasm"))]
 fn find_openjdk25_bin() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let base = PathBuf::from(home).join(".ristretto");
-        candidates.push(base.join("linux-x64/25/bin"));
-        candidates.push(base.join("linux-aarch64/25/bin"));
-        candidates.push(base.join("macos-aarch64/25/bin"));
-        candidates.push(base.join("macos-x64/25/bin"));
-    }
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        candidates.push(PathBuf::from(java_home).join("bin"));
-    }
-
-    for bin in candidates {
-        let jar = bin.join(if cfg!(windows) { "jar.exe" } else { "jar" });
-        let javac = bin.join(if cfg!(windows) { "javac.exe" } else { "javac" });
-        let java = bin.join(if cfg!(windows) { "java.exe" } else { "java" });
-        if jar.is_file()
-            && javac.is_file()
-            && java.is_file()
-            && let Ok(out) = Command::new(&jar).arg("--version").output()
-            && out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains(" 25.")
-        {
-            return Some(bin);
-        }
-    }
-    None
+    ristretto_test_util::jdk::find_openjdk_25_bin(&["jar", "javac", "java"])
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn run_tool(bin: &Path, tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let exe = bin.join(if cfg!(windows) {
-        format!("{tool}.exe")
-    } else {
-        tool.to_string()
-    });
-    Command::new(exe).args(args).output()
+    Command::new(ristretto_test_util::jdk::tool_in_bin(bin, tool))
+        .args(args)
+        .output()
 }
 
 #[cfg(not(target_family = "wasm"))]

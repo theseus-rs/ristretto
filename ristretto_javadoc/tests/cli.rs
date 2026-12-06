@@ -17,14 +17,7 @@ use walkdir::WalkDir;
 const JAVADOC_BIN: &str = env!("CARGO_BIN_EXE_javadoc");
 
 fn local_openjdk_25_javadoc() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let binary = PathBuf::from(home)
-        .join(".ristretto")
-        .join("linux-x64")
-        .join("25")
-        .join("bin")
-        .join("javadoc");
-    binary.is_file().then_some(binary)
+    ristretto_test_util::jdk::find_openjdk_25_tool("javadoc")
 }
 
 fn collect_relative_files(root: &Path) -> Result<BTreeSet<String>, Box<dyn Error>> {
