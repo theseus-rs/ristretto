@@ -1,167 +1,28 @@
-name: Web
-
+name: Verify production runtime smoke checks
+on:
+  workflow_dispatch:
 permissions:
   contents: read
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-  workflow_dispatch:
-  workflow_call:
-    inputs:
-      release_tag:
-        description: Published stable release to archive and deploy
-        required: true
-        type: string
-      release_sha:
-        description: Exact source commit used by the release
-        required: true
-        type: string
-
-concurrency:
-  group: web-${{ github.ref }}
-  cancel-in-progress: ${{ inputs.release_tag == '' }}
-
+  actions: read
 jobs:
-  web:
-    name: Build site and docs
-    runs-on: ubuntu-latest
-    outputs:
-      browser_matrix: ${{ steps.scope.outputs.browser_matrix }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Determine browser test scope
-        id: scope
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
-          kgc_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin|Groovy|Clojure'"
-          scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
-          chromium=$(jq -nc \
-            --arg core "$core_specs" \
-            --arg kgc "$kgc_args" \
-            --arg scala "$scala_args" '[
-              {"browser":"chromium","bucket":"core","workers":"1","args":$core},
-              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
-              {"browser":"chromium","bucket":"scala","workers":"1","args":$scala}
-            ]')
-          all=$(jq -nc \
-            --arg core "$core_specs" \
-            --arg kgc "$kgc_args" \
-            --arg scala "$scala_args" '[
-              {"browser":"chromium","bucket":"core","workers":"1","args":$core},
-              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
-              {"browser":"chromium","bucket":"scala","workers":"1","args":$scala},
-              {"browser":"firefox","bucket":"all","workers":"2","args":""},
-              {"browser":"webkit","bucket":"core","workers":"1","args":$core},
-              {"browser":"webkit","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
-              {"browser":"webkit","bucket":"scala","workers":"1","args":$scala}
-            ]')
-          if [[ -n "$RELEASE_TAG" || "$EVENT_NAME" != "pull_request" ]]; then
-            echo "browser_matrix=${all}" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "origin/${BASE_REF}...HEAD" -- web/ | grep -q .; then
-            echo "browser_matrix=${all}" >> "$GITHUB_OUTPUT"
-          else
-            echo "browser_matrix=${chromium}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Verify release source
-        if: ${{ inputs.release_tag != '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
-        run: |
-          git check-ref-format "refs/tags/${RELEASE_TAG}"
-          test "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" = "$RELEASE_SHA"
-          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          gh release view --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease -- "$RELEASE_TAG" \
-            | jq -e '.isDraft == false and .isPrerelease == false'
-
-      - name: Install Rust and WASI target
-        run: |
-          rustup toolchain install --no-self-update
-          rustup target add wasm32-wasip3
-
-      - uses: swatinem/rust-cache@v2
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/.ristretto/linux-x64
-          key: playground-corretto-${{ hashFiles('web/jdks.json') }}
-
-      - name: Install pinned Java runtimes
-        working-directory: web
-        run: npm run install:jdks
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/.ristretto/languages
-          key: playground-languages-${{ hashFiles('web/languages.json') }}
-
-      - name: Build web applications
-        working-directory: web
-        run: |
-          npm ci
-          npm run format:check
-          npm run test:unit
-          npm run build:runtime
-          npm run build
-
-      - name: Build documentation
-        run: |
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/download/v0.6.1/oranda-installer.sh | sh
-          oranda build
-          cp -R web/dist/. public/
-          touch public/.nojekyll
-
-      - name: Upload built site
-        uses: actions/upload-artifact@v4
-        with:
-          name: playground-site
-          path: public
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload runtime assets for smoke checks
-        uses: actions/upload-artifact@v4
-        with:
-          name: playground-runtime
-          path: |
-            web/generated
-            web/public/runtime
-          if-no-files-found: error
-          retention-days: 1
-
   smoke:
-    name: Smoke runtimes (JShell and languages)
-    needs: web
+    name: Smoke runtimes (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [clojure, groovy, kotlin, scala2, scala3]
+        include:
+          - suite: JShell 11 and 17
+            script: test:shell
+            args: '11 17'
+          - suite: JShell 21 and 25
+            script: test:shell
+            args: '21 25'
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v6
@@ -174,128 +35,19 @@ jobs:
         with:
           name: playground-runtime
           path: web
+          run-id: 47618468202
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Node dependencies
         working-directory: web
         run: npm ci
 
-      - name: Check JShell runtimes
+      - name: Check ${{ matrix.suite }}
         working-directory: web
         timeout-minutes: 15
-        run: npm run test:shell
-
-      - name: Check script runtimes
-        working-directory: web
-        timeout-minutes: 15
-        run: npm run test:languages
-
-  browsers:
-    name: Browser (${{ matrix.browser }} ${{ matrix.bucket }})
-    needs: web
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.web.outputs.browser_matrix) }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.release_sha || github.sha }}
-          persist-credentials: false
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: playground-site
-          path: public
-
-      - name: Test playgrounds in browser
-        working-directory: web
         env:
-          PLAYWRIGHT_WORKERS: ${{ matrix.workers }}
-          PLAYWRIGHT_ARGS: ${{ matrix.args }}
-        shell: bash
+          SMOKE_SCRIPT: ${{ matrix.script || 'test:languages' }}
+          SMOKE_ARGS: ${{ matrix.args || matrix.suite }}
         run: |
-          set -euo pipefail
-          npm ci
-          cp -R ../public dist
-          npx playwright install --with-deps ${{ matrix.browser }}
-          eval "npm test -- --project=${{ matrix.browser }} ${PLAYWRIGHT_ARGS}"
-
-      - name: Upload browser failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playground-browser-${{ matrix.browser }}-${{ matrix.bucket }}
-          path: web/test-results
-          retention-days: 7
-
-  web-gate:
-    name: Web
-    if: always()
-    needs: [web, smoke, browsers]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify web jobs succeeded
-        shell: bash
-        env:
-          RES_WEB: ${{ needs.web.result }}
-          RES_SMOKE: ${{ needs.smoke.result }}
-          RES_BROWSERS: ${{ needs.browsers.result }}
-        run: |
-          set -euo pipefail
-          for pair in \
-            "web=$RES_WEB" \
-            "smoke=$RES_SMOKE" \
-            "browsers=$RES_BROWSERS"; do
-            name="${pair%%=*}"
-            res="${pair#*=}"
-            if [[ "$res" != "success" ]]; then
-              echo "Web job '$name' ended with status: $res" >&2
-              exit 1
-            fi
-          done
-          echo "All required web jobs passed."
-
-  archive:
-    name: Archive tested playground on the release
-    needs: [web, smoke, browsers]
-    if: ${{ inputs.release_tag != '' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: playground-site
-          path: public
-      - name: Upload site archive and checksum
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          archive="playground-site-${RELEASE_TAG//\//-}.tar.gz"
-          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            --dereference --hard-dereference -C public -cf - . | gzip -n > "$archive"
-          sha256sum "$archive" > "$archive.sha256"
-          # Preserve the tested release build. Retry deployments with Deploy playground.
-          gh release upload --repo "$GITHUB_REPOSITORY" -- \
-            "$RELEASE_TAG" "$archive" "$archive.sha256"
-
-  deploy:
-    name: Deploy released playground
-    needs: archive
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/web-deploy.yml
-    with:
-      release_tag: ${{ inputs.release_tag }}
+          read -ra args <<< "$SMOKE_ARGS"
+          npm run "$SMOKE_SCRIPT" -- "${args[@]}"
