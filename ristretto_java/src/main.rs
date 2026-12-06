@@ -131,6 +131,34 @@ fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {
     ClassPath::from(&entries)
 }
 
+fn configure_memory_and_gc(
+    cli: &Arguments,
+    mut configuration_builder: ConfigurationBuilder,
+) -> ConfigurationBuilder {
+    let max_heap_bytes = match cli.max_heap_size {
+        Some(0) | None => usize::MAX,
+        Some(bytes) => bytes,
+    };
+    let initial_heap_bytes = cli.initial_heap_size.unwrap_or(0);
+    configuration_builder = configuration_builder
+        .max_heap_size(max_heap_bytes)
+        .initial_heap_size(initial_heap_bytes);
+    if let Some(stack_size) = cli.stack_size
+        && stack_size > 0
+    {
+        configuration_builder = configuration_builder.max_java_stack_size(stack_size);
+    }
+    if let Some(max_metaspace_size) = cli.max_metaspace_size {
+        configuration_builder = configuration_builder.max_metaspace_size(max_metaspace_size);
+    }
+    let gc_config = ristretto_gc::ConfigurationBuilder::new()
+        .max_heap_bytes(max_heap_bytes)
+        .initial_heap_bytes(initial_heap_bytes)
+        .build();
+    let garbage_collector = GarbageCollector::with_config(gc_config);
+    configuration_builder.garbage_collector(garbage_collector)
+}
+
 async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Result<()> {
     if cli.help {
         Arguments::command().print_help()?;
@@ -178,9 +206,7 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
         configuration_builder = configuration_builder.jar(PathBuf::from(jar));
     }
 
-    let gc_config = ristretto_gc::ConfigurationBuilder::new().build();
-    let garbage_collector = GarbageCollector::with_config(gc_config);
-    configuration_builder = configuration_builder.garbage_collector(garbage_collector);
+    configuration_builder = configure_memory_and_gc(&cli, configuration_builder);
 
     if let Some(properties) = &cli.properties {
         for property in properties {

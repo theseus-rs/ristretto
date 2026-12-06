@@ -49,7 +49,7 @@ const _: () = assert!(FastShadowFrame::SLOTS_OFFSET as usize == offset_of!(Shado
 
 /// Returns the flat Immix heap geometry constants for [`ristretto_jit::fast::FastCompiler`].
 #[must_use]
-pub(crate) const fn flat_heap_abi() -> FlatHeapAbi {
+pub(crate) const fn flat_heap_abi(arena_always_contiguous: bool) -> FlatHeapAbi {
     FlatHeapAbi {
         header_size: ristretto_gc::HEADER_SIZE as u32,
         mark_word_offset: ristretto_gc::header::MARK_WORD_OFFSET as u32,
@@ -60,7 +60,7 @@ pub(crate) const fn flat_heap_abi() -> FlatHeapAbi {
         max_immix_object_size: ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE as u32,
         card_shift: ristretto_gc::arena::CARD_SHIFT as u32,
         card_dirty: ristretto_gc::arena::CARD_DIRTY,
-        arena_always_contiguous: cfg!(all(unix, target_pointer_width = "64", not(miri))),
+        arena_always_contiguous,
         type_id_boolean_array: TYPE_ID_BOOLEAN_ARRAY,
         type_id_byte_array: TYPE_ID_BYTE_ARRAY,
         type_id_char_array: TYPE_ID_CHAR_ARRAY,

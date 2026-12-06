@@ -126,7 +126,7 @@ mod vm;
 pub use configuration::{
     AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, JdwpOptions,
     JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens,
-    ModulePatch, ModuleRead, NativeAgent, VerifyMode,
+    ModulePatch, ModuleRead, NativeAgent, VerifyMode, parse_memory_size,
 };
 pub(crate) use frame::Frame;
 pub use java_object::JavaObject;

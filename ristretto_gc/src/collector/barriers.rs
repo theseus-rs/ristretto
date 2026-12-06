@@ -164,7 +164,6 @@ impl GarbageCollector {
             ValidatedHeader::Contiguous(header) => {
                 Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
             }
-            #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
             ValidatedHeader::Slab(header) => {
                 Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
             }

@@ -699,13 +699,27 @@ impl GarbageCollector {
         }
         let limit = self.config.max_heap_bytes;
         let threshold = if limit == usize::MAX {
-            self.config.allocation_threshold
+            if self.config.initial_heap_bytes > 0
+                && self.config.allocation_threshold
+                    == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
+            {
+                self.config.initial_heap_bytes.max(256 * 1024)
+            } else {
+                self.config.allocation_threshold
+            }
         } else if self.config.allocation_threshold
             == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
         {
-            // Scale default young pacing trigger to ~45% of bounded heap (up to 32 MiB) so
-            // 64 MiB+ heaps avoid 1,000+ GCs/sec churn while leaving >50% concurrent headroom.
-            ((limit * 45) / 100).clamp(256 * 1024, 32 * 1024 * 1024)
+            if self.config.initial_heap_bytes > 0 {
+                self.config
+                    .initial_heap_bytes
+                    .min((limit / 2).max(256 * 1024))
+                    .max(256 * 1024)
+            } else {
+                // Scale default young pacing trigger to ~45% of bounded heap (up to 32 MiB) so
+                // 64 MiB+ heaps avoid 1,000+ GCs/sec churn while leaving >50% concurrent headroom.
+                ((limit * 45) / 100).clamp(256 * 1024, 32 * 1024 * 1024)
+            }
         } else {
             self.config
                 .allocation_threshold

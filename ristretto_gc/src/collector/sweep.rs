@@ -429,6 +429,16 @@ impl GarbageCollector {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
+            if self.has_handle_reclaim_hooks.load(Ordering::Acquire) {
+                let handle_id = id.to_i64();
+                let hooks = self
+                    .handle_reclaim_hooks
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for hook in hooks.iter() {
+                    hook(handle_id);
+                }
+            }
         }
         if !hdr.has_drop() || !hdr.is_rust_gc() {
             return;

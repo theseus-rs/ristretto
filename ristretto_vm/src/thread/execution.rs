@@ -461,6 +461,9 @@ impl Thread {
             rust_method =
                 Self::resolve_prefixed_intrinsic(&vm, class_name, method_name, method_descriptor);
         }
+        if rust_method.is_none() && !method.is_native() {
+            self.verify_class_if_needed(&vm, &class).await?;
+        }
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",

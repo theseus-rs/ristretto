@@ -946,3 +946,287 @@ async fn test_throwable_error_formatting_after_vm_drop() -> Result<()> {
     assert!(debug.contains("Throwable"), "unexpected debug: {debug}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_sleep_ignores_unpark_but_wakes_on_interrupt() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+
+    // Unparking a sleeping thread must NOT wake `Thread::sleep` prematurely.
+    let sleeper = thread.clone();
+    let start = std::time::Instant::now();
+    let sleep_task = tokio::spawn(async move { sleeper.sleep(Duration::from_millis(160)).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    thread.unpark();
+    thread.unpark();
+    let interrupted = sleep_task
+        .await
+        .map_err(|error| InternalError(error.to_string()))?;
+    let elapsed = start.elapsed();
+    assert!(!interrupted, "unpark must not report interruption");
+    assert!(
+        elapsed >= Duration::from_millis(130),
+        "LockSupport.unpark woke Thread.sleep prematurely after {elapsed:?}"
+    );
+
+    // The permit granted by `unpark` above should still allow an immediate `park()` return.
+    let park_start = std::time::Instant::now();
+    thread.park(false, 5_000_000_000).await?;
+    assert!(park_start.elapsed() < Duration::from_millis(500));
+
+    // Interrupting a sleeping thread MUST wake it promptly and clear the interrupt flag.
+    let sleeper = thread.clone();
+    let interrupt_start = std::time::Instant::now();
+    let sleep_task = tokio::spawn(async move { sleeper.sleep(Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    thread.interrupt();
+    let interrupted = sleep_task
+        .await
+        .map_err(|error| InternalError(error.to_string()))?;
+    assert!(interrupted, "interrupt must return true from sleep");
+    assert!(
+        interrupt_start.elapsed() < Duration::from_secs(1),
+        "interrupt did not wake Thread.sleep promptly"
+    );
+    assert!(
+        !thread.is_interrupted(false),
+        "interrupted sleep must clear interrupt flag"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_frame_rewind_one_instruction_preserves_valid_boundary() -> Result<()> {
+    let (_vm, thread) = interpreted_test_thread().await?;
+    let object_class = thread.class("java/lang/Object").await?;
+    // Pick a method containing a multi-byte `invokevirtual` instruction (e.g. `Object.wait(long)`).
+    let method = object_class.try_get_method("wait", "(J)V")?;
+    let invoke_idx = method
+        .code()
+        .iter()
+        .position(|ins| matches!(ins, Instruction::Invokevirtual(_)))
+        .expect("Object.wait(long) contains invokevirtual");
+    let invoke_bci = method
+        .instruction_offset(invoke_idx)
+        .expect("valid invokevirtual BCI");
+    let next_bci = method
+        .instruction_offset(invoke_idx + 1)
+        .expect("valid post-call BCI");
+    assert!(
+        next_bci - invoke_bci >= 3,
+        "invokevirtual is a 3-byte instruction"
+    );
+
+    let frame = Frame::new(&Arc::downgrade(&thread), &object_class, &method);
+    frame.set_instruction_index(invoke_idx + 1);
+    assert_eq!(frame.program_counter(), next_bci);
+
+    frame.rewind_one_instruction();
+    assert_eq!(frame.instruction_index_raw(), invoke_idx);
+    assert_eq!(frame.program_counter(), invoke_bci);
+    assert_ne!(frame.instruction_index_raw(), usize::MAX);
+
+    // Direct restore via `set_instruction_index` also preserves exact valid boundary.
+    frame.set_instruction_index(invoke_idx + 1);
+    frame.set_instruction_index(invoke_idx);
+    assert_eq!(frame.instruction_index_raw(), invoke_idx);
+    assert_eq!(frame.program_counter(), invoke_bci);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_verifier_rejects_missing_unassignable_class() -> Result<()> {
+    let configuration = ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(VerifyMode::All)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 3);
+
+    // Build a Java 8 (v52) class whose method `String bad(MissingSub x) { return x; }`
+    // requires verifying `is_assignable("java/lang/String", "example/MissingSub")`.
+    // When `example/MissingSub` fails to load, verification MUST fail rather than optimistically
+    // returning `Ok(true)`.
+    let mut cp = ConstantPool::new();
+    let this_class = cp.add_class("MissingSourceVerifyTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let code_name = cp.add_utf8("Code")?;
+    let method_name = cp.add_utf8("bad")?;
+    let method_desc = cp.add_utf8("(Lexample/MissingSub;)Ljava/lang/String;")?;
+    let class_file = ClassFile {
+        version: ristretto_classfile::JAVA_8,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: cp,
+        this_class,
+        super_class,
+        methods: vec![ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: method_name,
+            descriptor_index: method_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Aload_0, Instruction::Areturn],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let class = Class::from(None, class_file)?;
+    class.set_parent(Some(thread.class("java/lang/Object").await?))?;
+    let result = thread.verify_class_if_needed(&vm, &class).await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
+        ),
+        "expected VerifyError when missing source class cannot be loaded, got {result:?}"
+    );
+
+    // Also verify missing TARGET class (`MissingTarget bad(String x) { return x; }`) is rejected!
+    let mut cp2 = ConstantPool::new();
+    let this_class2 = cp2.add_class("MissingTargetVerifyTest")?;
+    let super_class2 = cp2.add_class("java/lang/Object")?;
+    let code_name2 = cp2.add_utf8("Code")?;
+    let method_name2 = cp2.add_utf8("bad")?;
+    let method_desc2 = cp2.add_utf8("(Ljava/lang/String;)Lexample/MissingTarget;")?;
+    let class_file2 = ClassFile {
+        version: ristretto_classfile::JAVA_8,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: cp2,
+        this_class: this_class2,
+        super_class: super_class2,
+        methods: vec![ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: method_name2,
+            descriptor_index: method_desc2,
+            attributes: vec![Attribute::Code {
+                name_index: code_name2,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Aload_0, Instruction::Areturn],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let class2 = Class::from(None, class_file2)?;
+    class2.set_parent(Some(thread.class("java/lang/Object").await?))?;
+    let result2 = thread.verify_class_if_needed(&vm, &class2).await;
+    assert!(
+        matches!(
+            result2,
+            Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
+        ),
+        "expected VerifyError when missing target class cannot be loaded, got {result2:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_passive_class_loading_defers_verification_until_use() -> Result<()> {
+    use crate::JavaObject;
+
+    let configuration = ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(VerifyMode::All)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 4);
+
+    // Optional helper class whose bytecode references missing optional dependencies
+    // (analogous to Spring's `TransactionAspectSupport$ReactiveTransactionSupport`).
+    let mut opt_cp = ConstantPool::new();
+    let opt_this = opt_cp.add_class("OptionalReactiveSupport")?;
+    let opt_super = opt_cp.add_class("java/lang/Object")?;
+    let opt_code = opt_cp.add_utf8("Code")?;
+    let opt_name = opt_cp.add_utf8("adapt")?;
+    let opt_desc = opt_cp.add_utf8("(Lexample/MissingFlux;)Lexample/MissingPublisher;")?;
+    let opt_class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_8,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: opt_cp,
+            this_class: opt_this,
+            super_class: opt_super,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: opt_name,
+                descriptor_index: opt_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: opt_code,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Aload_0, Instruction::Areturn],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(opt_class.clone()).await?;
+
+    // Outer holder class with a method returning `OptionalReactiveSupport`.
+    let mut holder_cp = ConstantPool::new();
+    let holder_this = holder_cp.add_class("HolderWithOptionalReturn")?;
+    let holder_super = holder_cp.add_class("java/lang/Object")?;
+    let holder_code = holder_cp.add_utf8("Code")?;
+    let holder_name = holder_cp.add_utf8("getSupport")?;
+    let holder_desc = holder_cp.add_utf8("()LOptionalReactiveSupport;")?;
+    let holder_class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_8,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: holder_cp,
+            this_class: holder_this,
+            super_class: holder_super,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: holder_name,
+                descriptor_index: holder_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: holder_code,
+                    max_stack: 1,
+                    max_locals: 0,
+                    code: vec![Instruction::Aconst_null, Instruction::Areturn],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(holder_class.clone()).await?;
+
+    // Inspecting `HolderWithOptionalReturn.class.getDeclaredMethods()` passively loads
+    // `OptionalReactiveSupport` as a return type and MUST NOT eagerly verify its bytecode.
+    let holder_mirror = holder_class.to_object(&thread).await?;
+    let methods = thread
+        .try_invoke(
+            "java/lang/Class",
+            "getDeclaredMethods()[Ljava/lang/reflect/Method;",
+            &[holder_mirror],
+        )
+        .await?;
+    assert!(!methods.is_null());
+    assert!(
+        !opt_class.is_verified(),
+        "passive signature loading via getDeclaredMethods() must not eagerly verify referenced types"
+    );
+
+    // Explicitly initializing `OptionalReactiveSupport` MUST verify it and report VerifyError.
+    let init_res = thread.initialize_class(&opt_class).await;
+    assert!(
+        matches!(
+            init_res,
+            Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
+        ),
+        "expected VerifyError when initializing OptionalReactiveSupport, got {init_res:?}"
+    );
+    Ok(())
+}

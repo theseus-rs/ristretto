@@ -194,10 +194,6 @@ jvm_args = ["-Xmx16m"]
 isolated = true
 timeout_secs = 30
 expect = "If an object allocation requires more heap than the VM can provide after reclamation, it throws OutOfMemoryError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto does not enforce -Xmx heap OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.4"
@@ -208,10 +204,6 @@ jvm_args = ["-Xmx64m", "-XX:MaxMetaspaceSize=16m"]
 isolated = true
 timeout_secs = 30
 expect = "If the method area cannot satisfy a class-data allocation, the VM throws OutOfMemoryError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto does not enforce -XX:MaxMetaspaceSize method-area OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.5"
@@ -229,10 +221,6 @@ jvm_args = ["-Xmx64m", "-XX:MaxMetaspaceSize=16m"]
 isolated = true
 timeout_secs = 30
 expect = "If a new run-time constant pool cannot be allocated in the method area, class creation throws OutOfMemoryError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Ristretto does not enforce -XX:MaxMetaspaceSize constant-pool OutOfMemoryError limits"
 
 [[case]]
 id = "JVMS.2.5.6"

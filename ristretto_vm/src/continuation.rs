@@ -35,6 +35,7 @@ pub(super) struct PendingWaitReacquire {
     pub(super) monitor: Arc<Monitor>,
     pub(super) saved_count: usize,
     pub(super) logical_id: u64,
+    pub(super) wait_instruction_index: Option<usize>,
 }
 
 /// Active continuation mounted on a carrier `Thread`.
@@ -282,11 +283,19 @@ impl Thread {
             let _ = obj.set_value("state", Value::Int(target_state));
         }
         let saved_count = monitor.release_for_wait_vt(logical_id, vt)?;
+        let wait_instruction_index = self
+            .stack
+            .read()
+            .entries
+            .last()
+            .map(|entry| entry.frame.instruction_index_raw())
+            .filter(|&idx| idx != usize::MAX);
         if let Some(mounted) = self.mounted_continuations.write().last_mut() {
             mounted.pending_wait_reacquire = Some(PendingWaitReacquire {
                 monitor,
                 saved_count,
                 logical_id,
+                wait_instruction_index,
             });
         }
         Err(crate::Error::ContinuationPreempt {
@@ -571,15 +580,18 @@ impl Thread {
                     .unwrap_or(false);
                 if interrupted {
                     let _ = self.is_interrupted(true);
-                    // Rewind top frame PC by 1 instruction back onto `invokevirtual wait0` so
-                    // `Object.wait(long)`'s exception table `[wait0..wait0+1)` catches
-                    // `InterruptedException` and invokes `VirtualThread.getAndClearInterrupt()`.
+                    // Rewind top frame cursor back onto the exact `invokevirtual wait0`
+                    // instruction boundary (never `pc - 1` byte offset, which would point into
+                    // the middle of the 3-byte instruction and set `instruction_index = usize::MAX`)
+                    // so `Object.wait(long)`'s exception table catches `InterruptedException` and
+                    // stack traces observe a valid BCI.
                     {
                         let stack = self.stack.read();
                         if let Some(top) = stack.entries.last() {
-                            let pc = top.frame.program_counter();
-                            if pc > 0 {
-                                top.frame.set_program_counter(pc - 1);
+                            if let Some(idx) = pending.wait_instruction_index {
+                                top.frame.set_instruction_index(idx);
+                            } else {
+                                top.frame.rewind_one_instruction();
                             }
                         }
                     }

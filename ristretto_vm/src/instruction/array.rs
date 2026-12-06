@@ -115,6 +115,11 @@ pub(crate) async fn multianewarray(
     let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(index)?;
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
+    if let Some(base) = class.array_base_class()
+        && !base.is_linked()
+    {
+        let _ = ristretto_types::Thread::resolve_class(&*thread, base, false).await?;
+    }
 
     // Pop dimension sizes from stack (in reverse order), then validate outer-to-inner.
     let mut raw_dimensions = Vec::with_capacity(usize::from(dimensions));

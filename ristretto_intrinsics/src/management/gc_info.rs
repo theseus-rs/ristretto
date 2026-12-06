@@ -72,12 +72,20 @@ pub(crate) fn current_pool_snapshot<V: VM + ?Sized>(
         let used = i64::try_from(vm.metrics().loaded_class_bytes.load(Ordering::Relaxed))
             .unwrap_or(i64::MAX);
         let committed = used;
+        let max_metaspace = vm.max_metaspace_bytes();
+        let max = if max_metaspace == usize::MAX {
+            -1
+        } else {
+            i64::try_from(max_metaspace)
+                .unwrap_or(i64::MAX)
+                .max(committed)
+        };
         let mut pool = state.metaspace_pool.write();
         if used > pool.peak_used {
             pool.peak_used = used;
             pool.peak_committed = committed.max(used);
         }
-        Ok((0, used, committed, -1))
+        Ok((0, used, committed, max))
     }
 }
 

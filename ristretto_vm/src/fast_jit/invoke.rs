@@ -159,6 +159,10 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     }
                 };
 
+                if intrinsic.is_none() && !target_method.is_native() {
+                    thread.verify_class_if_needed(&vm, &target_class).await?;
+                }
+
                 // Try to compile callee into a direct `FastFunction` if it's a normal Java method!
                 let fast_callee = if intrinsic.is_none()
                     && !resolved.is_polymorphic

@@ -189,7 +189,9 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
         if let Some(sub_cls) = self.lookup(subclass) {
             return Ok(Self::is_class_subclass(sub_cls, superclass));
         }
-        Ok(true)
+        // Optimistically continue only while `subclass` has not yet been demand-loaded.
+        // Once loading has been attempted and failed, reject rather than silently passing.
+        Ok(!self.is_attempted(subclass))
     }
 
     fn is_assignable(
@@ -218,13 +220,21 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
         // JVMS §4.10.1.2: bytecode verifier treats interface targets as assignable from any reference.
         match self.lookup(target) {
             Some(target_cls) if target_cls.is_interface() => return Ok(true),
-            None if !self.is_attempted(target) => return Ok(true),
-            _ => {}
+            None if !self.is_attempted(target) => {
+                // Queue `source` in the same demand-loading round if also unattempted.
+                let _ = self.lookup(source);
+                return Ok(true);
+            }
+            None => {
+                // `target` was attempted and failed to load; do not optimistically allow assignment.
+                return Ok(false);
+            }
+            Some(_) => {}
         }
         if let Some(source_cls) = self.lookup(source) {
             return Ok(Self::is_class_subclass(source_cls, target));
         }
-        Ok(true)
+        Ok(!self.is_attempted(source))
     }
 
     fn common_superclass(
@@ -294,7 +304,7 @@ impl Thread {
         false
     }
 
-    fn should_verify_class(vm: &Arc<VM>, class: &Arc<Class>) -> bool {
+    pub(crate) fn should_verify_class(vm: &VM, class: &Arc<Class>) -> bool {
         if class.is_array() || class.is_primitive() {
             return false;
         }
@@ -359,17 +369,19 @@ impl Thread {
                 return result;
             }
             let mut loaded_any = false;
+            let mut attempted_new = false;
             for name in missing {
                 let name_str = name.to_str_lossy().into_owned();
                 if !attempted.insert(name_str.clone()) || resolved.contains_key(&name_str) {
                     continue;
                 }
+                attempted_new = true;
                 if let Ok(loaded) = self.load_referenced_class(class, name.as_java_str()).await {
                     Self::insert_hierarchy(&mut resolved, &loaded);
                     loaded_any = true;
                 }
             }
-            if !loaded_any {
+            if !loaded_any && !attempted_new {
                 return result;
             }
         }
@@ -385,7 +397,7 @@ impl Thread {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) async fn verify_class_if_needed(
+    pub(crate) async fn verify_class_if_needed(
         &self,
         vm: &Arc<VM>,
         class: &Arc<Class>,

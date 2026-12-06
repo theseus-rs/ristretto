@@ -118,7 +118,7 @@ pub struct VM {
     ))]
     vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
     /// The monitor registry for object monitors.
-    monitor_registry: MonitorRegistry,
+    monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
     jvmti: Arc<crate::jvmti::JvmtiManager>,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
@@ -246,6 +246,55 @@ impl VM {
     /// Runs the garbage collector for the VM.
     pub fn gc(&self) {
         self.garbage_collector.collect();
+    }
+
+    /// Charges estimated class metadata and constant-pool bytes for `class` against the VM's
+    /// metaspace budget (`-XX:MaxMetaspaceSize`), at most once per `Class` definition.
+    ///
+    /// # Errors
+    /// Returns `OutOfMemoryError("Metaspace")` if the configured metaspace limit is exceeded.
+    pub(crate) fn charge_metaspace_for_class(&self, class: &Class, elapsed_ns: u64) -> Result<()> {
+        if class.is_metaspace_charged() {
+            return Ok(());
+        }
+        let method_bytes: u64 = class
+            .methods()
+            .iter()
+            .map(|m| m.code().len() as u64 + 64)
+            .sum();
+        let total_bytes = 256u64
+            .saturating_add((class.class_file().constant_pool.len() as u64).saturating_mul(24))
+            .saturating_add((class.class_file().fields.len() as u64).saturating_mul(48))
+            .saturating_add(method_bytes);
+        if !class.try_claim_metaspace_charge() {
+            return Ok(());
+        }
+        let is_bootstrap = class.is_primitive()
+            || class.class_loader().ok().flatten().is_some_and(|loader| {
+                loader.loader_type() == Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+            });
+        let max_metaspace = self.configuration.max_metaspace_size();
+        let limit = (max_metaspace != usize::MAX).then(|| {
+            let cap = max_metaspace as u64;
+            if is_bootstrap {
+                cap
+            } else {
+                // Reserve a small slice of the configured metaspace cap for the bootstrap
+                // loader so exhausting metaspace in a user class loader still allows lazy
+                // JDK core classes (e.g. PrintStream encoders, Shutdown, stack traces) to
+                // load while recovering from OutOfMemoryError.
+                let bootstrap_reserve = (cap / 8).min(512 * 1024);
+                cap.saturating_sub(bootstrap_reserve)
+            }
+        });
+        if !self
+            .metrics
+            .try_reserve_class_loaded(total_bytes, method_bytes, elapsed_ns, limit)
+        {
+            class.clear_metaspace_charge();
+            return Err(crate::JavaError::OutOfMemoryError("Metaspace".to_string()).into());
+        }
+        Ok(())
     }
 
     pub(crate) fn out_of_memory_error(&self) -> Option<Value> {
@@ -686,6 +735,10 @@ impl ristretto_types::VM for VM {
 
     fn metrics(&self) -> &ristretto_types::VmMetrics {
         &self.metrics
+    }
+
+    fn max_metaspace_bytes(&self) -> usize {
+        self.configuration.max_metaspace_size()
     }
 
     fn is_jit_enabled(&self) -> bool {

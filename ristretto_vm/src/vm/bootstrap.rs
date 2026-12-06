@@ -91,10 +91,25 @@ impl VM {
                 }
                 startup_trace!("[vm] class loader module config");
 
-                let garbage_collector = configuration
-                    .garbage_collector()
-                    .cloned()
-                    .unwrap_or_else(GarbageCollector::new);
+                let garbage_collector =
+                    configuration
+                        .garbage_collector()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let gc_config = ristretto_gc::ConfigurationBuilder::new()
+                                .max_heap_bytes(configuration.max_heap_size())
+                                .initial_heap_bytes(configuration.initial_heap_size())
+                                .build();
+                            GarbageCollector::with_config(gc_config)
+                        });
+
+                let monitor_registry = Arc::new(MonitorRegistry::new());
+                let weak_monitors = Arc::downgrade(&monitor_registry);
+                garbage_collector.register_handle_reclaim_hook(Arc::new(move |object_id| {
+                    if let Some(registry) = weak_monitors.upgrade() {
+                        registry.remove(object_id);
+                    }
+                }));
 
                 let allow_foreign_host_access = configuration.allows_foreign_host_memory();
                 let vm = Arc::new_cyclic(|vm| Self {
@@ -146,7 +161,7 @@ impl VM {
                         ))
                     ))]
                     vector_type_ids: Box::default(),
-                    monitor_registry: MonitorRegistry::new(),
+                    monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     module_system,
                 });
