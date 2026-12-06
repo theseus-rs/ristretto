@@ -187,6 +187,71 @@ async fn test_one_shot_compile_source() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn one_shot_file_compilation_preserves_paths_and_release() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project with spaces");
+    let output = root.join("compiled classes");
+    fs::create_dir_all(&output)?;
+    let source = root.join("Greeter.java");
+    fs::write(&source, "package app; public class Greeter {}")?;
+    let arguments = [
+        OsString::from("--release"),
+        OsString::from("11"),
+        OsString::from("-d"),
+        output.into_os_string(),
+        source.into_os_string(),
+    ];
+    ristretto_javac::compile(&arguments).await?;
+    let bytes = fs::read(root.join("compiled classes/app/Greeter.class"))?;
+    let class = ristretto_classfile::ClassFile::from_bytes(&bytes)?;
+    assert_eq!(class.version, JAVA_11);
+    assert_eq!(class.class_name()?.to_rust_string(), "app/Greeter");
+    assert!(matches!(
+        ristretto_javac::compile(&["--invalid-javac-option"]).await,
+        Err(Error::InvalidArguments)
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_shot_options_control_all_generated_class_versions() -> TestResult {
+    let sources = [
+        JavaSource::new(
+            "app.Message",
+            "package app; public interface Message { String text(); }",
+        ),
+        JavaSource::new(
+            "app.Greeting",
+            "package app; public class Greeting implements Message { public String text() { return \"hello\"; } }",
+        ),
+    ];
+    let classes = ristretto_javac::compile_sources(&sources, &["--release", "11"]).await?;
+    assert_eq!(classes.len(), 2);
+    for name in ["app.Message", "app.Greeting"] {
+        let bytes = classes.get(name).ok_or("missing generated class")?;
+        assert_eq!(
+            ristretto_classfile::ClassFile::from_bytes(bytes)?.version,
+            JAVA_11
+        );
+    }
+
+    // Records were added after Java 11. The one-shot API must preserve javac's
+    // failure across shutdown, then accept the same source at a supported release.
+    let source = "public record Point(int x) {}";
+    let error =
+        ristretto_javac::compile_source_with_options("Point", source, &["--release", "11"]).await;
+    assert!(matches!(error, Err(Error::CompilationFailed)));
+    let result =
+        ristretto_javac::compile_source_with_options("Point", source, &["--release", "17"]).await?;
+    let bytes = result.get("Point").ok_or("missing record class")?;
+    assert_eq!(
+        ristretto_classfile::ClassFile::from_bytes(bytes)?.version,
+        JAVA_17
+    );
+    Ok(())
+}
+
 fn assert_valid_classes(classes: &CompiledClasses) -> TestResult {
     for (name, bytecode) in classes {
         let class_file = ristretto_classfile::ClassFile::from_bytes(bytecode)?;

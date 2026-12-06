@@ -75,15 +75,20 @@ impl SurfaceDesc {
         {
             let width = usize::from(info.width);
             let height = usize::from(info.height);
+            let row_bytes = usize::from(info.row_bytes);
+            if row_bytes < width * size_of::<u32>() {
+                return Ok(None);
+            }
             let mut pixels = Vec::with_capacity(width * height);
-            for chunk in bytes.as_chunks::<4>().0 {
-                let raw = u32::from_ne_bytes([
-                    chunk.first().copied().unwrap_or(0),
-                    chunk.get(1).copied().unwrap_or(0),
-                    chunk.get(2).copied().unwrap_or(0),
-                    chunk.get(3).copied().unwrap_or(0),
-                ]);
-                pixels.push(raw);
+            for row in bytes.chunks_exact(row_bytes) {
+                pixels.extend(
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .take(width)
+                        .copied()
+                        .map(u32::from_ne_bytes),
+                );
             }
             return Ok(Some(Self {
                 width,
@@ -263,39 +268,17 @@ impl SurfaceDesc {
             (BackingKind::Int, 1) => PixelFormat::IntRgb,
             (BackingKind::Int, 4) => PixelFormat::IntBgr,
             (BackingKind::Int, _) => {
-                if let Some((r_m, g_m, b_m, a_m)) = cm_info.direct_masks {
-                    if r_m == 0x00FF_0000 && g_m == 0x0000_FF00 && b_m == 0x0000_00FF {
-                        if a_m == 0xFF00_0000 {
+                if let Some(masks) = cm_info.direct_masks {
+                    match masks {
+                        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000) => {
                             if cm_info.is_premultiplied {
                                 PixelFormat::IntArgbPre
                             } else {
                                 PixelFormat::IntArgb
                             }
-                        } else if a_m == 0 {
-                            PixelFormat::IntRgb
-                        } else {
-                            PixelFormat::DirectInt {
-                                r_mask: r_m,
-                                g_mask: g_m,
-                                b_mask: b_m,
-                                a_mask: a_m,
-                                r_shift: r_m.trailing_zeros(),
-                                g_shift: g_m.trailing_zeros(),
-                                b_shift: b_m.trailing_zeros(),
-                                a_shift: a_m.trailing_zeros(),
-                            }
                         }
-                    } else {
-                        PixelFormat::DirectInt {
-                            r_mask: r_m,
-                            g_mask: g_m,
-                            b_mask: b_m,
-                            a_mask: a_m,
-                            r_shift: r_m.trailing_zeros(),
-                            g_shift: g_m.trailing_zeros(),
-                            b_shift: b_m.trailing_zeros(),
-                            a_shift: a_m.trailing_zeros(),
-                        }
+                        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0) => PixelFormat::IntRgb,
+                        _ => PixelFormat::direct(masks, cm_info.is_premultiplied),
                     }
                 } else {
                     PixelFormat::IntArgb
@@ -310,13 +293,14 @@ impl SurfaceDesc {
                         rgb,
                         transparent_index: trans,
                     }
-                } else if let Some((r_m, g_m, b_m, a_m)) = cm_info.direct_masks {
-                    if r_m == 0xF800 && g_m == 0x07E0 && b_m == 0x001F {
-                        PixelFormat::Ushort565Rgb
-                    } else if r_m == 0x0F00 && g_m == 0x00F0 && b_m == 0x000F && a_m == 0xF000 {
-                        PixelFormat::Ushort4444Argb
-                    } else {
-                        PixelFormat::Ushort555Rgb
+                } else if let Some(masks) = cm_info.direct_masks {
+                    match masks {
+                        (0xF800, 0x07E0, 0x001F, 0) => PixelFormat::Ushort565Rgb,
+                        (0x7C00, 0x03E0, 0x001F, 0) => PixelFormat::Ushort555Rgb,
+                        (0x0F00, 0x00F0, 0x000F, 0xF000) if !cm_info.is_premultiplied => {
+                            PixelFormat::Ushort4444Argb
+                        }
+                        _ => PixelFormat::direct(masks, cm_info.is_premultiplied),
                     }
                 } else {
                     PixelFormat::UshortGray
@@ -486,47 +470,58 @@ impl SurfaceDesc {
         })
     }
 
+    /// Byte range of an addressable native pixel. `OpenJDK` supports 1, 2 and 4 bytes per pixel.
+    fn raw_pixel_range(&self, x: i32, y: i32) -> Option<std::ops::Range<usize>> {
+        let x = usize::try_from(x).ok()?;
+        let y = usize::try_from(y).ok()?;
+        if x >= self.width
+            || y >= self.height
+            || matches!(self.format, PixelFormat::BytePacked { .. })
+        {
+            return None;
+        }
+        let element_size = match self.backing_kind {
+            BackingKind::Int | BackingKind::OffHeapColorGlyph => 4,
+            BackingKind::Short => 2,
+            BackingKind::Byte => 1,
+        };
+        let pixel_bytes = self.pixel_stride.checked_mul(element_size)?;
+        if !matches!(pixel_bytes, 1 | 2 | 4) {
+            return None;
+        }
+        let row = self
+            .base_offset
+            .checked_add(y.checked_mul(self.scanline_stride)?)?;
+        let element = row.checked_add(x.checked_mul(self.pixel_stride)?)?;
+        let start = element.checked_mul(element_size)?;
+        Some(start..start.checked_add(pixel_bytes)?)
+    }
+
     /// Reads a single raw integer pixel value at `(x, y)` (for `DataBufferNative.getElem`).
     ///
     /// # Errors
     ///
     /// Returns an error if the backing array cannot be accessed.
     pub(crate) fn read_pixel_raw(&self, x: i32, y: i32) -> Result<i32> {
-        if x < 0 || y < 0 {
-            return Ok(0);
-        }
-        let ux = usize::try_from(x).unwrap_or(usize::MAX);
-        let uy = usize::try_from(y).unwrap_or(usize::MAX);
-        if ux >= self.width || uy >= self.height {
-            return Ok(0);
-        }
-        match self.backing_kind {
-            BackingKind::Int => {
-                let data = self.data_array.as_int_vec_ref()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                Ok(data.get(idx).copied().unwrap_or(0))
-            }
-            BackingKind::Short => {
-                let data = self.data_array.as_short_vec_ref()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                Ok(i32::from(
-                    data.get(idx).copied().unwrap_or(0).cast_unsigned(),
-                ))
-            }
-            BackingKind::Byte => {
-                let data = self.data_array.as_byte_vec_ref()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                Ok(i32::from(
-                    data.get(idx).copied().unwrap_or(0).cast_unsigned(),
-                ))
-            }
-            BackingKind::OffHeapColorGlyph => Ok(self
+        let Some(range) = self.raw_pixel_range(x, y) else {
+            return Ok(-1);
+        };
+        if self.backing_kind == BackingKind::OffHeapColorGlyph {
+            return Ok(self
                 .off_heap_argb_pre
                 .as_ref()
-                .and_then(|v| v.get(uy * self.width + ux).copied())
-                .unwrap_or(0)
-                .cast_signed()),
+                .and_then(|pixels| pixels.get(range.start / 4))
+                .map_or(-1, |pixel| pixel.cast_signed()));
         }
+        let data = self.data_array.as_bytes()?;
+        Ok(match data.get(range) {
+            Some(&[byte]) => i32::from(byte),
+            Some(&[first, second]) => i32::from(u16::from_ne_bytes([first, second])),
+            Some(&[first, second, third, fourth]) => {
+                i32::from_ne_bytes([first, second, third, fourth])
+            }
+            _ => -1,
+        })
     }
 
     /// Writes a single raw integer pixel value at `(x, y)` (for `DataBufferNative.setElem`).
@@ -534,44 +529,25 @@ impl SurfaceDesc {
     /// # Errors
     ///
     /// Returns an error if the backing array cannot be accessed.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "narrow pixels store the low bits"
+    )]
     pub(crate) fn write_pixel_raw(&self, x: i32, y: i32, val: i32) -> Result<()> {
-        if x < 0 || y < 0 {
+        if self.backing_kind == BackingKind::OffHeapColorGlyph {
             return Ok(());
         }
-        let ux = usize::try_from(x).unwrap_or(usize::MAX);
-        let uy = usize::try_from(y).unwrap_or(usize::MAX);
-        if ux >= self.width || uy >= self.height {
+        let Some(range) = self.raw_pixel_range(x, y) else {
             return Ok(());
-        }
-        match self.backing_kind {
-            BackingKind::Int => {
-                let mut data = self.data_array.as_int_vec_mut()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                if let Some(slot) = data.get_mut(idx) {
-                    *slot = val;
-                }
+        };
+        let mut data = self.data_array.as_bytes_mut()?;
+        match data.get_mut(range) {
+            Some([byte]) => *byte = val.cast_unsigned() as u8,
+            Some(pixel @ [_, _]) => {
+                pixel.copy_from_slice(&(val.cast_unsigned() as u16).to_ne_bytes());
             }
-            BackingKind::Short => {
-                let mut data = self.data_array.as_short_vec_mut()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                if let Some(slot) = data.get_mut(idx) {
-                    #[expect(clippy::cast_possible_truncation)]
-                    {
-                        *slot = (val.cast_unsigned() as u16).cast_signed();
-                    }
-                }
-            }
-            BackingKind::Byte => {
-                let mut data = self.data_array.as_byte_vec_mut()?;
-                let idx = self.base_offset + uy * self.scanline_stride + ux * self.pixel_stride;
-                if let Some(slot) = data.get_mut(idx) {
-                    #[expect(clippy::cast_possible_truncation)]
-                    {
-                        *slot = (val.cast_unsigned() as u8).cast_signed();
-                    }
-                }
-            }
-            BackingKind::OffHeapColorGlyph => {}
+            Some(pixel @ [_, _, _, _]) => pixel.copy_from_slice(&val.to_ne_bytes()),
+            _ => {}
         }
         Ok(())
     }

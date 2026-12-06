@@ -15,7 +15,7 @@ id = "API.STDLIB.IO_FILE_STREAMS"
 spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "FileOutputStream, FileInputStream, and RandomAccessFile read, write, seek, and delete temporary files accurately."
+expect = "Stream and random-access writes preserve byte ranges. Resizing a file clamps the shared cursor, and rejected resizes preserve its length and position."
 
 [[case]]
 id = "API.STDLIB.NIO_BYTE_BUFFER"
@@ -29,7 +29,7 @@ id = "API.STDLIB.NIO_FILE_CHANNEL"
 spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Files and FileChannel support positional read/write, truncate, and round-trip byte arrays."
+expect = "Files and FileChannel support positional read/write and truncation. Gathering and scattering preserve selected buffer ranges. Positional transfers between files and sockets preserve bytes and advance only the channel whose current position is used."
 
 [[case]]
 id = "API.STDLIB.NIO_FILES_DIRECTORIES_ACCESS"

@@ -653,6 +653,40 @@ mod tests {
     }
 
     #[test]
+    fn filtered_extraction_matches_the_sorted_index_in_both_byte_orders() -> Result<()> {
+        for input in [
+            write_standard_big_endian_image()?,
+            write_standard_little_endian_image()?,
+        ] {
+            let image = Image::from_file(input.path())?;
+            assert_eq!(
+                image.entry_names()?,
+                [STRING_NAME, MODULE_INFO_NAME, EXT_NAME]
+            );
+            let classes = image.list_entries_matching(|name| name.starts_with("/java.base/"))?;
+            assert_eq!(
+                classes.iter().map(EntryInfo::full_name).collect::<Vec<_>>(),
+                [STRING_NAME, MODULE_INFO_NAME]
+            );
+            let output = tempfile::tempdir()?;
+            let report = image.extract_to_matching(output.path(), |name| name == STRING_NAME)?;
+            assert_eq!(report.extracted_count(), 1);
+            assert_eq!(report.extracted_bytes(), u64::try_from(CLASS_DATA.len())?);
+            assert_eq!(
+                std::fs::read(output.path().join("java.base/java/lang/String.class"))?,
+                CLASS_DATA
+            );
+            assert!(!output.path().join("java.base/module-info.class").exists());
+            assert!(!output.path().join("mod").exists());
+            let empty = image.extract_to_matching(output.path(), |name| {
+                name == "/java.base/java/lang/Missing.class"
+            })?;
+            assert_eq!(empty, ExtractReport::default());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_little_endian_get_resource_and_iter() -> Result<()> {
         let temp_file = write_standard_little_endian_image()?;
         let image = Image::from_file(temp_file.path())?;

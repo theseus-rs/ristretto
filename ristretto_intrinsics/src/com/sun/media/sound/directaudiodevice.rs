@@ -908,6 +908,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_audio_formats_have_consistent_pcm_frame_sizes() -> Result<()> {
+        use std::collections::BTreeSet;
+
+        let (_vm, thread) = crate::test::thread().await?;
+        let vector = thread
+            .object("java/util/Vector", "", &[] as &[Value])
+            .await?;
+        let params = Parameters::new(vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(1),
+            vector.clone(),
+        ]);
+        n_get_formats(thread, params).await?;
+        let object = vector.as_object_ref()?;
+        let count = usize::try_from(object.value("elementCount")?.as_i32()?)?;
+        let (_, elements) = object.value("elementData")?.as_class_vec_ref()?;
+        let mut actual = BTreeSet::new();
+        assert!(count <= elements.len());
+        for format in elements.iter().take(count) {
+            let format = format.as_object_ref()?;
+            let rate = format.value("sampleRate")?.as_f32()?.to_bits();
+            let bits = format.value("sampleSizeInBits")?.as_i32()?;
+            let channels = format.value("channels")?.as_i32()?;
+            assert_eq!(format.value("frameSize")?.as_i32()?, bits / 8 * channels);
+            assert_eq!(format.value("frameRate")?.as_f32()?.to_bits(), rate);
+            assert_eq!(format.value("bigEndian")?.as_i32()?, 0);
+            assert!(actual.insert((rate, bits, channels)));
+        }
+        assert_eq!(count, 24);
+        for rate in [8000.0f32, 11025.0, 16000.0, 22050.0, 44100.0, 48000.0] {
+            for bits in [8, 16] {
+                for channels in [1, 2] {
+                    assert!(actual.contains(&(rate.to_bits(), bits, channels)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn playback_write_and_flush_respect_the_queue_capacity() -> Result<()> {
+        use crate::com::sun::media::sound::audio_state::{AudioState, AudioStreamHandle};
+        use ristretto_classloader::Reference;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let audio = vm.resource_manager().get_or_init(AudioState::new)?;
+        let id = audio.next_audio_id();
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        audio.audio_handles().write().insert(
+            id,
+            AudioStreamHandle {
+                buffer: buffer.clone(),
+                sample_rate: 8000,
+                channels: 1,
+                sample_size_bits: 8,
+                frame_size: 1,
+                byte_position: Arc::default(),
+                is_source: true,
+                is_running: Arc::default(),
+                buffer_size_bytes: 3,
+                close_signal: closed.clone(),
+            },
+        );
+        let params = || Parameters::new(vec![Value::Long(id), Value::Int(1)]);
+        let data = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::from(vec![1i8, 2, 3, -1, 5]),
+        )
+        .await?;
+        let write = || {
+            Parameters::new(vec![
+                Value::Long(id),
+                data.clone(),
+                Value::Int(1),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Float(1.0),
+                Value::Float(1.0),
+            ])
+        };
+        assert_eq!(
+            n_get_buffer_size(thread.clone(), params())?,
+            Some(Value::Int(3))
+        );
+        assert_eq!(n_write(thread.clone(), write())?, Some(Value::Int(3)));
+        assert_eq!(*buffer.lock().unwrap(), VecDeque::from([2, 3, 255]));
+        assert_eq!(n_available(thread.clone(), params())?, Some(Value::Int(0)));
+        assert_eq!(n_write(thread.clone(), write())?, Some(Value::Int(0)));
+        assert_eq!(
+            n_is_still_draining(thread.clone(), params())?,
+            Some(Value::from(false))
+        );
+        n_start(thread.clone(), params())?;
+        assert_eq!(
+            n_is_still_draining(thread.clone(), params())?,
+            Some(Value::from(true))
+        );
+        n_stop(thread.clone(), params())?;
+        assert_eq!(
+            n_is_still_draining(thread.clone(), params())?,
+            Some(Value::from(false))
+        );
+        n_flush(thread.clone(), params())?;
+        assert!(buffer.lock().unwrap().is_empty());
+        assert_eq!(n_available(thread.clone(), params())?, Some(Value::Int(3)));
+        n_close(thread, params())?;
+        assert!(closed.load(Ordering::Relaxed));
+        assert!(!audio.audio_handles().read().contains_key(&id));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_n_available() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let mut params = Parameters::default();

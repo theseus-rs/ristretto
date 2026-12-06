@@ -814,6 +814,34 @@ mod tests {
     use ristretto_classloader::JAVA_8_VERSION;
 
     #[tokio::test]
+    async fn boxing_a_vm_value_preserves_its_type_payload_and_reference_identity() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        for (input, wrapper) in [
+            (Value::Int(i32::MIN), "java/lang/Integer"),
+            (Value::Long(i64::MAX), "java/lang/Long"),
+            (Value::Float(f32::MIN_POSITIVE), "java/lang/Float"),
+            (Value::Double(f64::MAX), "java/lang/Double"),
+        ] {
+            let boxed = input.to_object(&thread).await?;
+            let object = boxed.as_object_ref()?;
+            assert_eq!(object.class().name(), wrapper);
+            assert_eq!(object.value("value")?, input);
+        }
+        let original = "already boxed".to_object(&thread).await?;
+        let boxed = original.to_object(&thread).await?;
+        let (Value::Object(Some(original)), Value::Object(Some(boxed))) = (original, boxed) else {
+            panic!("expected a string reference");
+        };
+        assert!(original.ptr_eq(&boxed));
+        assert!(Value::Object(None).to_object(&thread).await?.is_null());
+        assert!(matches!(
+            Value::Unused.to_object(&thread).await,
+            Err(InternalError(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_bool_to_object() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let original_value = true;
@@ -1015,6 +1043,10 @@ mod tests {
         Ok(())
     }
 
+    fn same_reference(left: &Value, right: &Value) -> bool {
+        matches!((left, right), (Value::Object(Some(left)), Value::Object(Some(right))) if left.ptr_eq(right))
+    }
+
     #[tokio::test]
     async fn test_java8_class_loader_mirrors() -> Result<()> {
         let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
@@ -1033,10 +1065,6 @@ mod tests {
             )
             .await?;
         assert!(!system.is_null());
-        let same_reference = |left: &Value, right: &Value| {
-            matches!((left, right), (Value::Object(Some(left)), Value::Object(Some(right)))
-                if left.ptr_eq(right))
-        };
 
         // Use fresh Rust loaders to exercise both conversion paths before caching.
         let loader = ClassLoader::new_builtin(
@@ -1072,6 +1100,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_loader_mirrors_preserve_parentage_and_unnamed_module_identity() -> Result<()> {
+        use ristretto_classloader::ClassPath;
+
+        let (vm, _) = crate::test::thread().await?;
+        let thread = vm.primordial_thread().await?;
+        for intrinsic_api in [false, true] {
+            let parent = ClassLoader::new("custom-parent", ClassPath::new(Vec::new()));
+            let child = ClassLoader::new("custom-child", ClassPath::new(Vec::new()));
+            child.set_parent(Some(parent.clone())).await;
+            let mirror = if intrinsic_api {
+                ristretto_types::JavaObject::to_object(&child, thread.as_ref()).await?
+            } else {
+                child.to_object(&thread).await?
+            };
+            let parent_mirror = parent.to_object(&thread).await?;
+            assert!(same_reference(&mirror, &child.to_object(&thread).await?));
+            for (loader, name) in [(&mirror, "custom-child"), (&parent_mirror, "custom-parent")] {
+                let args = std::slice::from_ref(loader);
+                assert_eq!(
+                    thread
+                        .try_invoke("java/lang/ClassLoader", "getName()Ljava/lang/String;", args)
+                        .await?
+                        .as_string()?,
+                    name
+                );
+                let unnamed = thread
+                    .try_invoke(
+                        "java/lang/ClassLoader",
+                        "getUnnamedModule()Ljava/lang/Module;",
+                        args,
+                    )
+                    .await?;
+                assert!(unnamed.as_object_ref()?.value("name")?.is_null());
+                assert!(same_reference(
+                    &unnamed.as_object_ref()?.value("loader")?,
+                    loader
+                ));
+                assert!(same_reference(
+                    &unnamed,
+                    &thread
+                        .try_invoke(
+                            "java/lang/ClassLoader",
+                            "getUnnamedModule()Ljava/lang/Module;",
+                            args
+                        )
+                        .await?
+                ));
+            }
+            assert!(same_reference(
+                &mirror.as_object_ref()?.value("parent")?,
+                &parent_mirror
+            ));
+            assert!(parent_mirror.as_object_ref()?.value("parent")?.is_null());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_class_to_object() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let original_value = thread.class("[I").await?;
@@ -1079,6 +1165,39 @@ mod tests {
         let object = value.as_object_ref()?;
         let class = object.class();
         assert_eq!("java/lang/Class", class.name());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_bootstrap_mirrors_acquire_the_canonical_java_base_module() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let base = vm
+            .module_system()
+            .get_module_for_package("java/lang")
+            .expect("java.base");
+        let unnamed = create_boot_unnamed_module(&thread).await?;
+        let duplicate_base = create_boot_unnamed_module(&thread).await?;
+        let name = "java.base".to_object(&thread).await?;
+        duplicate_base.as_object_mut()?.set_value("name", name)?;
+        assert!(!same_reference(&duplicate_base, &base));
+
+        for name in ["int", "java/lang/Number"] {
+            let class = thread.class(name).await?;
+            let first = class.to_object(&thread).await?;
+            for early_module in [Value::Object(None), unnamed.clone(), duplicate_base.clone()] {
+                first.as_object_mut()?.set_value("module", early_module)?;
+                let refreshed = class.to_object(&thread).await?;
+                assert!(same_reference(&first, &refreshed));
+                let module = thread
+                    .try_invoke(
+                        "java/lang/Class",
+                        "getModule()Ljava/lang/Module;",
+                        &[refreshed],
+                    )
+                    .await?;
+                assert!(same_reference(&base, &module), "{name}");
+            }
+        }
         Ok(())
     }
 

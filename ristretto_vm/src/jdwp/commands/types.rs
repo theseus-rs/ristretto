@@ -9,7 +9,9 @@ use crate::JavaObject;
 use crate::jdwp::events::{write_tagged_return_value, write_tagged_value};
 use crate::jdwp::ids::IdRegistry;
 use crate::jdwp::protocol::{PacketReader, PacketWriter, error_code, invoke_options, tag};
-use crate::jvmti::{JvmtiEnv, class_signature, collect_loaded_classes, extract_generic_signature};
+use crate::jvmti::{
+    JvmtiEnv, JvmtiError, class_signature, collect_loaded_classes, extract_generic_signature,
+};
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{BaseType, FieldType, JAVA_9};
 use ristretto_classloader::{GcObject, Object, Value};
@@ -40,12 +42,16 @@ pub(super) async fn handle_reference_type(
         }
         // 2: ClassLoader
         2 => {
-            let loader_id = if let Ok(Some(loader)) = class.class_loader()
+            let loader_id = if let Some(loader) =
+                class.class_loader().map_err(|_| error_code::INTERNAL)?
                 && loader.loader_type() != Some(ristretto_classloader::ClassLoaderType::Bootstrap)
-                && let Some(obj) = loader.object().await
-                && !obj.is_null()
             {
-                session.ids.object_id(&obj)
+                let helper = session.vm.new_debug_helper_thread();
+                let object = loader
+                    .to_object(&helper)
+                    .await
+                    .map_err(|_| error_code::INTERNAL)?;
+                session.ids.object_id(&object)
             } else {
                 0
             };
@@ -511,12 +517,17 @@ pub(super) fn handle_method(
             if method.is_native() {
                 return Err(error_code::NATIVE_METHOD);
             }
-            let lines = JvmtiEnv::get_line_number_table(&method).map_err(map_jvmti_error)?;
-            let code_end = method.instruction_offset(method.code().len()).unwrap_or(0);
-            let start = 0i64;
-            let end = i64::try_from(code_end).unwrap_or(0);
-            writer.write_i64(start);
-            writer.write_i64(end);
+            let lines = match JvmtiEnv::get_line_number_table(&method) {
+                Ok(lines) => lines,
+                Err(JvmtiError::AbsentInformation) => Vec::new(),
+                Err(error) => return Err(map_jvmti_error(error)),
+            };
+            let code_length = method
+                .instruction_offset(method.code().len())
+                .and_then(|length| i64::try_from(length).ok())
+                .ok_or(error_code::INTERNAL)?;
+            writer.write_i64(if code_length == 0 { -1 } else { 0 });
+            writer.write_i64(code_length - 1);
             writer.write_i32(i32::try_from(lines.len()).unwrap_or(0));
             for (bci, line) in lines {
                 writer.write_i64(i64::try_from(bci).unwrap_or(0));
@@ -530,8 +541,11 @@ pub(super) fn handle_method(
             if method.is_native() {
                 return Err(error_code::NATIVE_METHOD);
             }
-            let entries =
-                JvmtiEnv::get_local_variable_table(&class, &method).map_err(map_jvmti_error)?;
+            let entries = if method.is_abstract() {
+                Vec::new()
+            } else {
+                JvmtiEnv::get_local_variable_table(&class, &method).map_err(map_jvmti_error)?
+            };
             let mut arg_slots: i32 = i32::from(!method.is_static());
             for param in method.parameters() {
                 arg_slots += match param {
@@ -555,7 +569,11 @@ pub(super) fn handle_method(
         }
         // 3: Bytecodes
         3 => {
-            let bytes = JvmtiEnv::get_bytecodes(&method).map_err(map_jvmti_error)?;
+            let bytes = if method.is_native() || method.is_abstract() {
+                Vec::new()
+            } else {
+                JvmtiEnv::get_bytecodes(&method).map_err(map_jvmti_error)?
+            };
             writer.write_i32(i32::try_from(bytes.len()).unwrap_or(0));
             writer.write_bytes(&bytes);
             Ok(writer)

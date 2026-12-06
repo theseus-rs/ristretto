@@ -26,7 +26,7 @@ pub struct ModuleReference {
     /// The module descriptor.
     descriptor: Arc<ModuleDescriptor>,
     /// The source type.
-    source: ModuleSource,
+    pub(super) source: ModuleSource,
     /// Location of the module (JAR path, jmod path, or system image).
     location: Option<PathBuf>,
     /// Whether this is an automatic module.

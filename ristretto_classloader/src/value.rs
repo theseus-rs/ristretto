@@ -817,6 +817,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn boxed_integral_views_preserve_the_java_value_and_its_unsigned_bits() -> Result<()> {
+        let gc = GarbageCollector::new();
+        for (class, field) in [
+            ("java.lang.Byte", Value::Int(-1)),
+            ("java.lang.Short", Value::Int(-1)),
+            ("java.lang.Integer", Value::Int(-1)),
+            ("java.lang.Long", Value::Long(-1)),
+        ] {
+            let mut staged = Object::new(load_class(class).await?)?;
+            staged.set_value("value", field)?;
+            let value = Value::try_new_object(&gc, Reference::Object(staged.clone()))?;
+            let flat = value.as_reference()?;
+            match class {
+                "java.lang.Byte" => {
+                    assert_eq!((staged.as_u8()?, flat.as_u8()?), (u8::MAX, u8::MAX));
+                    assert_eq!(value.as_i8()?, -1);
+                    assert!(flat.as_u16().is_err());
+                }
+                "java.lang.Short" => {
+                    assert_eq!((staged.as_u16()?, flat.as_u16()?), (u16::MAX, u16::MAX));
+                    assert_eq!(value.as_i16()?, -1);
+                    assert!(flat.as_u32().is_err());
+                }
+                "java.lang.Integer" => {
+                    assert_eq!((staged.as_u32()?, flat.as_u32()?), (u32::MAX, u32::MAX));
+                    assert_eq!(value.as_i32()?, -1);
+                    assert!(flat.as_u64().is_err());
+                }
+                _ => {
+                    assert_eq!((staged.as_u64()?, flat.as_u64()?), (u64::MAX, u64::MAX));
+                    assert_eq!(value.as_i64()?, -1);
+                    assert_eq!((staged.as_isize()?, flat.as_isize()?), (-1, -1));
+                    assert_eq!(
+                        (staged.as_usize()?, flat.as_usize()?),
+                        (usize::MAX, usize::MAX)
+                    );
+                    assert!(flat.as_u8().is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_flat_reference_array_and_equality() -> Result<()> {
         let gc = GarbageCollector::new();
         let arr_class = load_class("[Ljava/lang/Object;").await?;

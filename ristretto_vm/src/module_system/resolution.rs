@@ -210,7 +210,7 @@ impl ModuleSystem {
             .map(PathBuf::from)
             .collect();
 
-        match ModulePathFinder::new(&upgrade_paths).await {
+        match ModulePathFinder::from_upgrade_path(&upgrade_paths).await {
             Ok(upgrade_finder) => {
                 debug!(
                     "Loaded {} modules from upgrade module path",
@@ -299,108 +299,43 @@ impl ModuleSystem {
             root_modules.push("java.instrument".to_string());
         }
 
-        // Add modules from --add-modules
-        Self::add_modules_from_config(&mut root_modules, configuration, finder_chain);
-
-        // For classpath applications (no -m/--module), always include JEP 261 default root
-        // modules in addition to any --add-modules entries.
-        Self::add_default_modules(&mut root_modules, configuration, finder_chain);
-
-        root_modules
-    }
-
-    /// Adds modules from --add-modules configuration.
-    fn add_modules_from_config(
-        root_modules: &mut Vec<String>,
-        configuration: &Configuration,
-        finder_chain: &ModuleFinderChain,
-    ) {
+        // JEP 261 distinguishes roots in the runtime image and its upgrade path from
+        // application modules that become roots only when requested.
+        let mut all_default = configuration.main_module().is_none();
+        let mut all_system = false;
+        let mut all_module_path = false;
         for module in configuration.add_modules() {
-            if module == "ALL-SYSTEM" {
-                // JEP 261: ALL-SYSTEM resolves all system modules (from the runtime image).
-                // Upgrade modules replace system modules, so include both.
-                for reference in finder_chain.find_all() {
-                    if !matches!(
-                        reference.source(),
-                        ModuleSource::System | ModuleSource::Upgrade
-                    ) {
-                        continue;
-                    }
-                    let name = reference.name().to_string();
-                    if !root_modules.contains(&name) {
-                        root_modules.push(name);
-                    }
-                }
-            } else if module == "ALL-MODULE-PATH" {
-                // JEP 261: ALL-MODULE-PATH resolves all observable modules on the module path,
-                // including automatic modules.
-                for reference in finder_chain.find_all() {
-                    if !matches!(
-                        reference.source(),
-                        ModuleSource::ModulePath | ModuleSource::Automatic
-                    ) {
-                        continue;
-                    }
-                    let name = reference.name().to_string();
-                    if !root_modules.contains(&name) {
-                        root_modules.push(name);
-                    }
-                }
-            } else if module == "ALL-DEFAULT" {
-                // ALL-DEFAULT: add modules that export at least one unqualified package,
-                // excluding incubator modules (consistent with add_default_modules)
-                for reference in finder_chain.find_all() {
-                    let name = reference.name().to_string();
-                    if name.starts_with("jdk.incubator.") {
-                        continue;
-                    }
-                    let has_unqualified_export = reference
-                        .descriptor()
-                        .exports
-                        .iter()
-                        .any(|e| e.targets.is_none());
-                    if has_unqualified_export && !root_modules.contains(&name) {
-                        root_modules.push(name);
-                    }
-                }
-            } else if !root_modules.contains(module) {
-                root_modules.push(module.clone());
+            match module.as_str() {
+                "ALL-DEFAULT" => all_default = true,
+                "ALL-SYSTEM" => all_system = true,
+                "ALL-MODULE-PATH" => all_module_path = true,
+                _ if !root_modules.contains(module) => root_modules.push(module.clone()),
+                _ => {}
             }
         }
-    }
-
-    /// Adds default system root modules for classpath applications (no `-m`/`--module`).
-    ///
-    /// Per JEP 261, classpath applications always resolve default root modules alongside any
-    /// `--add-modules` entries, while modular (`-m`) applications only resolve their main module
-    /// plus explicit `--add-modules` roots.
-    fn add_default_modules(
-        root_modules: &mut Vec<String>,
-        configuration: &Configuration,
-        finder_chain: &ModuleFinderChain,
-    ) {
-        if configuration.main_module().is_some() {
-            return;
-        }
-
-        // JEP 261 default root modules for classpath applications:
-        // All observable modules that export at least one package without qualification,
-        // excluding incubator modules.
         for reference in finder_chain.find_all() {
-            let name = reference.name().to_string();
-            if root_modules.contains(&name) {
-                continue;
-            }
-            // Incubator modules are not default root modules
-            if name.starts_with("jdk.incubator.") {
-                continue;
-            }
-            let desc = reference.descriptor();
-            let has_unqualified_exports = desc.exports.iter().any(|e| e.targets.is_none());
-            if has_unqualified_exports {
-                root_modules.push(name);
+            let include = match reference.source() {
+                ModuleSource::System | ModuleSource::Upgrade => {
+                    all_system
+                        || (all_default
+                            && !reference.name().starts_with("jdk.incubator.")
+                            && reference
+                                .descriptor()
+                                .exports
+                                .iter()
+                                .any(|e| e.targets.is_none()))
+                }
+                ModuleSource::ModulePath | ModuleSource::Automatic => all_module_path,
+                ModuleSource::Synthetic => false,
+            };
+            if include {
+                let name = reference.name().to_string();
+                if !root_modules.contains(&name) {
+                    root_modules.push(name);
+                }
             }
         }
+        root_modules
     }
 
     /// Creates a fallback configuration with only command-line overrides.

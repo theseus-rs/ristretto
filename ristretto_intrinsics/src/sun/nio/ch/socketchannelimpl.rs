@@ -71,7 +71,7 @@ pub async fn send_out_of_band_data<T: Thread + 'static>(
             guard.non_blocking,
         )
     };
-    let byte = data.to_ne_bytes()[0];
+    let byte = data.to_le_bytes()[0];
     let result = tokio::task::spawn_blocking(move || {
         loop {
             match cloned.send_out_of_band(&[byte]) {

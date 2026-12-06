@@ -46,6 +46,28 @@ public class Test {
         @Override public void readExternal(ObjectInput in) throws IOException { n = in.readInt(); s = in.readUTF(); }
     }
 
+    static class Parent {
+        static int calls;
+        int initialized;
+        Parent() { initialized = ++calls; }
+    }
+
+    static class Child extends Parent implements Serializable {
+        private static final long serialVersionUID = 1L;
+        static int calls;
+        Child self;
+        Child() { calls++; self = this; }
+    }
+
+    static class NeedsArgument {
+        NeedsArgument(int value) {}
+    }
+
+    static class InvalidChild extends NeedsArgument implements Serializable {
+        private static final long serialVersionUID = 1L;
+        InvalidChild() { super(1); }
+    }
+
     static class NotSer { int x = 1; }
 
     static byte[] toBytes(Object obj) throws IOException {
@@ -73,6 +95,17 @@ public class Test {
         ExtBean eb = (ExtBean) fromBytes(toBytes(new ExtBean(99, "ext")));
         Checks.assertEquals(eb.n, 99, "Externalizable int");
         Checks.assertEquals(eb.s, "ext", "Externalizable UTF");
+
+        Child source = new Child();
+        source.initialized = 99;
+        Object[] graph = (Object[]) fromBytes(toBytes(new Object[]{source, source}));
+        Child copy = (Child) graph[0];
+        Checks.assertTrue(copy != source && copy == graph[1] && copy == copy.self, "shared and cyclic references");
+        Checks.assertEquals(Child.calls, 1, "deserialization skips serializable constructors");
+        Checks.assertEquals(Parent.calls, 2, "deserialization calls the first nonserializable constructor");
+        Checks.assertEquals(copy.initialized, 2, "nonserializable state comes from the constructor");
+        byte[] invalid = toBytes(new InvalidChild());
+        Checks.assertThrows(InvalidClassException.class, () -> fromBytes(invalid), "parent has no default constructor");
 
         Checks.assertThrows(NotSerializableException.class, () -> toBytes(new NotSer()), "NotSerializableException");
 

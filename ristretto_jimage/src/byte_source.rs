@@ -322,6 +322,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn cached_file_reads_strings_and_ranges_across_the_index_boundary() -> Result<()> {
+        let mut temp = make_named_tempfile()?;
+        let data = b"size\0module\0classes\0tail";
+        temp.write_all(data)?;
+        temp.flush()?;
+        for prefix_len in [0, 7, data.len() + 10] {
+            let source =
+                ByteSource::File(Mutex::new(File::open(temp.path())?)).cache_prefix(prefix_len)?;
+            assert_eq!(source.len()?, data.len());
+            for (start, end, expected) in [
+                (12, 19, &b"classes"[..]),
+                (0, 4, &b"size"[..]),
+                (5, 11, &b"module"[..]),
+            ] {
+                let bytes = source.get_bytes(start..end)?;
+                assert_eq!(bytes.as_ref(), expected);
+                assert_eq!(matches!(bytes, Cow::Borrowed(_)), end <= prefix_len);
+                let string = source.get_bytes_to_null(start)?;
+                assert_eq!(string.as_ref(), expected);
+                assert_eq!(matches!(string, Cow::Borrowed(_)), end < prefix_len);
+            }
+            assert!(matches!(
+                source.get_bytes_to_null(20),
+                Err(InvalidIndex(20))
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_byte_source_mmap_get_bytes() -> Result<()> {

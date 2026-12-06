@@ -109,24 +109,22 @@ pub fn emit_data_loss<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let bytes = parameters.pop_long()?;
-    if bytes <= 0 {
-        return Ok(None);
-    }
     let state = jfr_state(&thread)?;
     let mut inner = state.lock()?;
-    inner.cumulative_data_loss = inner.cumulative_data_loss.saturating_add(bytes);
-    if inner.recording {
-        let now_ticks = inner.counter_time();
-        let total = inner.cumulative_data_loss;
-        if let Some(record) = encode_data_loss_event(
-            &inner.metadata_schema,
-            now_ticks,
+    if inner.recording
+        && let Some(schema) = inner.metadata_schema.get("jdk.DataLoss")
+        && inner
+            .event_settings
+            .get(&schema.id)
+            .is_some_and(|setting| setting.enabled)
+    {
+        let record = encode_data_loss_event(
+            schema,
+            inner.counter_time(),
             bytes,
-            total,
             inner.compressed_integers,
-        ) {
-            inner.chunk.pending_events.extend_from_slice(&record);
-        }
+        );
+        inner.chunk.pending_events.extend_from_slice(&record);
     }
     Ok(None)
 }
@@ -323,13 +321,14 @@ pub fn log_event<T: Thread + 'static>(
     let lines_ref = parameters.pop_reference()?;
     let level = parameters.pop_int()?;
     let lines = read_string_array(&Value::Object(lines_ref)).unwrap_or_default();
-    let joined = lines.join("\n");
-    match level {
-        1 => trace!(target: "jfr", system, "{joined}"),
-        2 => debug!(target: "jfr", system, "{joined}"),
-        3 => info!(target: "jfr", system, "{joined}"),
-        4 => warn!(target: "jfr", system, "{joined}"),
-        _ => error!(target: "jfr", system, "{joined}"),
+    for line in lines {
+        match level {
+            1 => trace!(target: "jfr", system, "{line}"),
+            2 => debug!(target: "jfr", system, "{line}"),
+            3 => info!(target: "jfr", system, "{line}"),
+            4 => warn!(target: "jfr", system, "{line}"),
+            _ => error!(target: "jfr", system, "{line}"),
+        }
     }
     Ok(None)
 }

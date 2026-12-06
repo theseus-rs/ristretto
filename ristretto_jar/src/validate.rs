@@ -12,6 +12,7 @@
 use crate::error::Result;
 use crate::manifest::{MANIFEST_ENTRY_NAME, Manifest};
 use crate::module::{MODULE_INFO_ENTRY_NAME, find_module_attr, parse_module_class_file};
+use ristretto_classfile::attributes::{Attribute, RequiresFlags};
 use ristretto_classfile::{
     CLASS_FILE_MAJOR_VERSION_OFFSET, ClassAccessFlags, ClassFile, FieldAccessFlags, JAVA_9,
     MethodAccessFlags,
@@ -225,12 +226,10 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
 
     // 3. Validate base module-info.class if present (and record exported packages for MR check).
     let mut base_module_snapshot: Option<ModuleApiSnapshot> = None;
-    let mut exported_packages: Option<BTreeSet<String>> = None;
     if let Some(mi_bytes) = &base_module_info {
         match parse_module_class_file(mi_bytes) {
             Ok(cf) => match ModuleApiSnapshot::from_class_file(&cf) {
                 Ok(snap) => {
-                    exported_packages = Some(snap.exported_packages.clone());
                     base_module_snapshot = Some(snap);
                 }
                 Err(err) => report.push_error(format!("invalid module-info.class: {err}")),
@@ -277,25 +276,17 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
                     ));
                     continue;
                 }
-                if let Ok(ver_snap) = ModuleApiSnapshot::from_class_file(&cf)
-                    && let Some(base_snap) = &base_module_snapshot
-                {
-                    if ver_snap.name != base_snap.name {
-                        report.push_error(format!(
-                            "entry: {full_name}, module name {} differs from base module {}",
-                            ver_snap.name, base_snap.name
-                        ));
+                match ModuleApiSnapshot::from_class_file(&cf) {
+                    Ok(versioned) => {
+                        if let Some(base) = &base_module_snapshot {
+                            versioned.check_against(base, &full_name, &mut report);
+                        } else {
+                            base_module_snapshot = Some(versioned);
+                        }
                     }
-                    if ver_snap.open != base_snap.open
-                        || ver_snap.exports != base_snap.exports
-                        || ver_snap.opens != base_snap.opens
-                        || ver_snap.uses != base_snap.uses
-                        || ver_snap.provides != base_snap.provides
-                    {
-                        report.push_error(format!(
-                            "entry: {full_name}, contains a module descriptor with different api from earlier version"
-                        ));
-                    }
+                    Err(err) => report.push_error(format!(
+                        "entry: {full_name}, invalid module-info.class: {err}"
+                    )),
                 }
             }
             Err(err) => {
@@ -362,14 +353,18 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
                     }
                 } else if is_mr && cf.access_flags.contains(ClassAccessFlags::PUBLIC) {
                     // New public class in versioned directory without a base counterpart.
-                    let is_concealed = exported_packages.as_ref().is_some_and(|exported| {
+                    let is_concealed = base_module_snapshot.as_ref().is_some_and(|module| {
                         let pkg = rel_path
                             .rsplit_once('/')
                             .map_or("", |(dir, _)| dir)
                             .replace('/', ".");
-                        !exported.contains(&pkg)
+                        module.concealed_packages.contains(&pkg)
                     });
-                    if !is_concealed {
+                    if is_concealed {
+                        report.push_warning(format!(
+                            "Warning: entry {full_name} is a public class\nin a concealed package, placing this jar on the class path will result\nin incompatible public interfaces"
+                        ));
+                    } else {
                         report.push_error(format!(
                             "entry: {full_name}, contains a new public class not found in base entries"
                         ));
@@ -582,7 +577,15 @@ struct ClassApiSnapshot {
     super_class: Option<String>,
     interfaces: BTreeSet<String>,
     fields: BTreeSet<(String, String, u16)>,
-    methods: BTreeSet<(String, String, u16)>,
+    methods: BTreeSet<MethodApi>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct MethodApi {
+    name: String,
+    descriptor: String,
+    flags: u16,
+    exceptions: BTreeSet<String>,
 }
 
 impl ClassApiSnapshot {
@@ -608,31 +611,38 @@ impl ClassApiSnapshot {
         }
 
         let field_vis_mask = FieldAccessFlags::PUBLIC | FieldAccessFlags::PROTECTED;
-        let field_api_mask = FieldAccessFlags::PUBLIC
-            | FieldAccessFlags::PROTECTED
-            | FieldAccessFlags::STATIC
-            | FieldAccessFlags::FINAL;
         let mut fields = BTreeSet::new();
         for field in &cf.fields {
             if field.access_flags.intersects(field_vis_mask) {
                 let name = cp.try_get_utf8(field.name_index)?.to_string();
                 let desc = cp.try_get_utf8(field.descriptor_index)?.to_string();
-                fields.insert((name, desc, (field.access_flags & field_api_mask).bits()));
+                fields.insert((name, desc, field.access_flags.bits()));
             }
         }
 
         let method_vis_mask = MethodAccessFlags::PUBLIC | MethodAccessFlags::PROTECTED;
-        let method_api_mask = MethodAccessFlags::PUBLIC
-            | MethodAccessFlags::PROTECTED
-            | MethodAccessFlags::STATIC
-            | MethodAccessFlags::FINAL
-            | MethodAccessFlags::ABSTRACT;
         let mut methods = BTreeSet::new();
         for method in &cf.methods {
             if method.access_flags.intersects(method_vis_mask) {
                 let name = cp.try_get_utf8(method.name_index)?.to_string();
-                let desc = cp.try_get_utf8(method.descriptor_index)?.to_string();
-                methods.insert((name, desc, (method.access_flags & method_api_mask).bits()));
+                let descriptor = cp.try_get_utf8(method.descriptor_index)?.to_string();
+                let mut exceptions = BTreeSet::new();
+                for attribute in &method.attributes {
+                    if let Attribute::Exceptions {
+                        exception_indexes, ..
+                    } = attribute
+                    {
+                        for &index in exception_indexes {
+                            exceptions.insert(cp.try_get_class(index)?.to_string());
+                        }
+                    }
+                }
+                methods.insert(MethodApi {
+                    name,
+                    descriptor,
+                    flags: method.access_flags.bits(),
+                    exceptions,
+                });
             }
         }
 
@@ -649,12 +659,11 @@ impl ClassApiSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModuleApiSnapshot {
     name: String,
-    open: bool,
-    exported_packages: BTreeSet<String>,
+    requires: BTreeMap<String, (RequiresFlags, Option<String>)>,
     exports: BTreeMap<String, BTreeSet<String>>,
     opens: BTreeMap<String, BTreeSet<String>>,
-    uses: BTreeSet<String>,
     provides: BTreeMap<String, BTreeSet<String>>,
+    concealed_packages: BTreeSet<String>,
 }
 
 impl ModuleApiSnapshot {
@@ -664,15 +673,23 @@ impl ModuleApiSnapshot {
             crate::error::Error::InvalidModule("missing Module attribute".to_string())
         })?;
         let name = cp.try_get_module(module.module_name_index)?.to_string();
-        let open = module
-            .flags
-            .contains(ristretto_classfile::attributes::ModuleAccessFlags::OPEN);
+        let mut requires = BTreeMap::new();
+        for dependency in &module.requires {
+            let version = (dependency.version_index != 0)
+                .then(|| {
+                    cp.try_get_utf8(dependency.version_index)
+                        .map(ToString::to_string)
+                })
+                .transpose()?;
+            requires.insert(
+                cp.try_get_module(dependency.index)?.to_string(),
+                (dependency.flags, version),
+            );
+        }
 
-        let mut exported_packages = BTreeSet::new();
         let mut exports = BTreeMap::new();
         for exp in &module.exports {
             let pkg = cp.try_get_package(exp.index)?.to_string().replace('/', ".");
-            exported_packages.insert(pkg.clone());
             let mut targets = BTreeSet::new();
             for &t in &exp.to_index {
                 targets.insert(cp.try_get_module(t)?.to_string());
@@ -690,30 +707,85 @@ impl ModuleApiSnapshot {
             opens.insert(pkg, targets);
         }
 
-        let mut uses = BTreeSet::new();
-        for &u in &module.uses {
-            uses.insert(cp.try_get_class(u)?.to_string());
+        let mut concealed_packages = BTreeSet::new();
+        for attribute in &cf.attributes {
+            match attribute {
+                Attribute::ModulePackages {
+                    package_indexes, ..
+                } => {
+                    for &index in package_indexes {
+                        concealed_packages
+                            .insert(cp.try_get_package(index)?.to_string().replace('/', "."));
+                    }
+                }
+                Attribute::ModuleMainClass {
+                    main_class_index, ..
+                } => {
+                    if let Some((pkg, _)) = cp
+                        .try_get_class(*main_class_index)?
+                        .to_string()
+                        .rsplit_once('/')
+                    {
+                        concealed_packages.insert(pkg.replace('/', "."));
+                    }
+                }
+                _ => {}
+            }
         }
-
         let mut provides = BTreeMap::new();
         for prov in &module.provides {
             let service = cp.try_get_class(prov.index)?.to_string();
             let mut impls = BTreeSet::new();
             for &w in &prov.with_index {
-                impls.insert(cp.try_get_class(w)?.to_string());
+                let implementation = cp.try_get_class(w)?.to_string();
+                if let Some((pkg, _)) = implementation.rsplit_once('/') {
+                    concealed_packages.insert(pkg.replace('/', "."));
+                }
+                impls.insert(implementation);
             }
             provides.insert(service, impls);
         }
 
+        concealed_packages.retain(|pkg| !exports.contains_key(pkg) && !opens.contains_key(pkg));
         Ok(Self {
             name,
-            open,
-            exported_packages,
+            requires,
             exports,
             opens,
-            uses,
             provides,
+            concealed_packages,
         })
+    }
+
+    fn check_against(&self, base: &Self, entry: &str, report: &mut ValidationReport) {
+        if self.name != base.name {
+            report.push_error(format!(
+                "entry: {entry}, module name {} differs from base module {}",
+                self.name, base.name
+            ));
+        }
+        if self.exports != base.exports
+            || self.opens != base.opens
+            || self.provides != base.provides
+        {
+            report.push_error(format!("entry: {entry}, contains a module descriptor with different api from earlier version"));
+        }
+        // A versioned descriptor may vary its uses and non-transitive platform dependencies.
+        let platform_module = |name: &str| name.starts_with("java.") || name.starts_with("jdk.");
+        for (name, requirement) in &self.requires {
+            if base.requires.get(name) != Some(requirement)
+                && (requirement.0.contains(RequiresFlags::TRANSITIVE) || !platform_module(name))
+            {
+                report.push_error(format!(
+                    "entry: {entry}, adds disallowed requirement {name}"
+                ));
+            }
+        }
+        for (name, requirement) in &base.requires {
+            if self.requires.get(name) != Some(requirement) && !platform_module(name) {
+                report.push_error(format!("entry: {entry}, drops requirement {name}"));
+            }
+        }
     }
 }
 
@@ -782,6 +854,60 @@ mod tests {
             zip.finish()?;
         }
         Ok(cursor.into_inner())
+    }
+
+    #[test]
+    fn validation_reports_misplaced_classes_and_release_directories_together() -> Result<()> {
+        let class = synthetic_class(
+            "p/Entry",
+            ristretto_classfile::JAVA_8,
+            ClassAccessFlags::PUBLIC,
+            "()I",
+        )?;
+        let bytes = raw_zip(&[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n",
+            ),
+            ("p/Other.class", &class),
+            ("module-info.class", &class),
+            ("META-INF/versions/readme", b"notes"),
+            ("META-INF/versions/latest/p/Entry.class", &class),
+            ("META-INF/versions/8/p/Entry.class", &class),
+            ("META-INF/versions/8/module-info.class", &class),
+            ("META-INF/versions/11/module-info.class", &class),
+            ("META-INF/versions/11/p/Other.class", &class),
+        ])?;
+        let report = validate_jar_bytes(&bytes)?;
+        let errors = report.errors();
+        for (entry, reason) in [
+            ("p/Other.class", "does not match path"),
+            ("invalid module-info.class", "ACC_MODULE"),
+            ("META-INF/versions/readme", "outside release directory"),
+            (
+                "META-INF/versions/latest/p/Entry.class",
+                "invalid release version directory",
+            ),
+            (
+                "META-INF/versions/8/p/Entry.class",
+                "invalid target release 8",
+            ),
+            (
+                "META-INF/versions/8/module-info.class",
+                "invalid target release 8",
+            ),
+            ("META-INF/versions/11/module-info.class", "ACC_MODULE"),
+            ("META-INF/versions/11/p/Other.class", "does not match path"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|message| message.contains(entry) && message.contains(reason)),
+                "missing {entry} ({reason}) in {errors:?}"
+            );
+        }
+        assert_eq!(errors.len(), 8);
+        Ok(())
     }
 
     #[test]

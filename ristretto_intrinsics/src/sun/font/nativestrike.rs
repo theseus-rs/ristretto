@@ -143,6 +143,58 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn registered_xlfd_font_scales_glyphs_and_releases_its_context() -> Result<()> {
+        use crate::sun::font::{nativefont, nativestrikedisposer};
+        use ristretto_classloader::Reference;
+        use std::path::Path;
+
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/RistrettoTestFont.ttf");
+        assert_eq!(engine.register_extra_font_file(&path).len(), 1);
+        let name = b"-misc-RistrettoTestFont-medium-r-normal--10-100-72-72-p-60-iso10646-1\0";
+        let bytes: Vec<i8> = name.iter().map(|b| b.cast_signed()).collect();
+        let xlfd = Value::new_object(vm.garbage_collector(), Reference::from(bytes));
+        let exists = || Parameters::new(vec![xlfd.clone()]);
+        assert_eq!(
+            nativefont::font_exists(thread.clone(), exists())?,
+            Some(true.into())
+        );
+        let count = nativefont::count_glyphs(
+            thread.clone(),
+            Parameters::new(vec![xlfd.clone(), 10.into()]),
+        )?;
+        assert_eq!(count, Some(Value::Int(5)));
+        let context = create_scaler_context(
+            thread.clone(),
+            Parameters::new(vec![xlfd.clone(), 10.into(), Value::Double(2.0)]),
+        )?
+        .expect("registered font strike");
+        let context_arg = || Parameters::new(vec![context.clone()]);
+        assert_eq!(get_max_glyph(thread.clone(), context_arg())?, count);
+        let glyph = || Parameters::new(vec![context.clone(), 2.into()]);
+        assert_eq!(
+            nativefont::get_glyph_advance(thread.clone(), glyph())?,
+            Some(Value::Float(12.0))
+        );
+        let image =
+            nativefont::get_glyph_image_no_default(thread.clone(), glyph())?.expect("rasterized A");
+        assert_ne!(image, Value::Long(0));
+        nativestrikedisposer::free_native_scaler_context(thread.clone(), context_arg())?;
+        assert_eq!(
+            get_max_glyph(thread.clone(), context_arg())?,
+            Some(Value::Int(0))
+        );
+        engine.unregister_extra_font_file(&path);
+        assert_eq!(
+            nativefont::font_exists(thread, exists())?,
+            Some(false.into())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_create_null_scaler_context() -> Result<()> {
         let (_vm, thread) = crate::test::java8_thread().await?;
         let result = create_null_scaler_context(thread, Parameters::default())?;

@@ -663,3 +663,26 @@ impl JvmtiEventCallbacks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_native_event_numbers_have_distinct_notification_bits() {
+        let mut enabled = 0;
+        for code in 50..=90 {
+            if matches!(code, 72 | 77..=79 | 85) {
+                assert_eq!(JvmtiEvent::from_code(code), None, "reserved event {code}");
+                continue;
+            }
+            let event = JvmtiEvent::from_code(code).expect("recognized JVMTI event");
+            assert_eq!(event as i32, code);
+            assert_eq!(event.bit(), 1u64 << (code - 50));
+            assert_eq!(enabled & event.bit(), 0, "event {code} shares a bit");
+            enabled |= event.bit();
+        }
+        assert_eq!(JvmtiEvent::from_code(49), None);
+        assert_eq!(JvmtiEvent::from_code(91), None);
+    }
+}

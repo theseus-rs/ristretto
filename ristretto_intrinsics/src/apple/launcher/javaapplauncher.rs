@@ -98,12 +98,74 @@ pub async fn native_invoke_non_public<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_classloader::Reference;
+    use ristretto_types::JavaObject;
 
     #[tokio::test]
     async fn test_native_convert_and_release() -> Result<()> {
-        let (_vm, thread) = crate::test::java8_thread().await?;
-        let result = native_convert_and_release(thread, Parameters::new(vec![Value::Long(0)]))?;
-        assert_eq!(result, Some(Value::Object(None)));
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let value = "application arguments".to_object(&thread).await?;
+        JavaAppLauncherRegistry::for_vm(vm.as_ref())?
+            .objects
+            .write()
+            .insert(1, value.clone());
+        for (handle, expected) in [
+            (0, Value::Object(None)),
+            (1, value),
+            (1, Value::Object(None)),
+        ] {
+            let result = native_convert_and_release(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(handle)]),
+            )?;
+            assert_eq!(result, Some(expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invokes_the_reflected_private_static_overload_with_the_launch_arguments() -> Result<()>
+    {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let arrays = thread
+            .class("java/util/Arrays")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let object_array = thread
+            .class("[Ljava/lang/Object;")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let types = Reference::try_from((
+            thread.class("[Ljava/lang/Class;").await?,
+            vec![object_array],
+        ))?;
+        let method = vm
+            .invoke(
+                "java.lang.Class",
+                "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                &[
+                    arrays.clone(),
+                    "legacyMergeSort".to_object(&thread).await?,
+                    Value::new_object(vm.garbage_collector(), types),
+                ],
+            )
+            .await?
+            .expect("private Java 8 Arrays method");
+        let a = "a".to_object(&thread).await?;
+        let z = "z".to_object(&thread).await?;
+        let strings = Reference::try_from((
+            thread.class("[Ljava/lang/String;").await?,
+            vec![z.clone(), a.clone()],
+        ))?;
+        let args = Value::new_object(vm.garbage_collector(), strings);
+        let result =
+            native_invoke_non_public(thread, Parameters::new(vec![arrays, method, args.clone()]))
+                .await?;
+        assert_eq!(result, None);
+        let sorted: Vec<Value> = args.try_into()?;
+        assert_eq!(sorted, [a, z]);
         Ok(())
     }
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import definitions from '../languages.json' with { type: 'json' };
 import { LOAD_TIMEOUT, SCRIPT_TIMEOUT } from '../shared/protocol.ts';
 
-const CHILD_TIMEOUT_MS = LOAD_TIMEOUT + 2 * SCRIPT_TIMEOUT + 5_000;
+const CHILD_TIMEOUT_MS = LOAD_TIMEOUT + SCRIPT_TIMEOUT + 5_000;
 
 // A parent process enforces a deadline even if synchronous WASM execution blocks Node.
 if (!process.argv.includes('--child')) {
@@ -23,11 +23,11 @@ if (!process.argv.includes('--child')) {
       : Math.min(4, Math.max(1, availableParallelism())),
   );
 
-  function runTarget(target) {
+  function runAction(target, action) {
     return new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
-        ['--import', 'tsx', fileURLToPath(import.meta.url), target, '--child'],
+        ['--import', 'tsx', fileURLToPath(import.meta.url), target, action, '--child'],
         { stdio: ['ignore', 'pipe', 'pipe'] },
       );
       let output = '';
@@ -39,7 +39,7 @@ if (!process.argv.includes('--child')) {
       });
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
-        reject(new Error(`${target} smoke timed out\n${output}`));
+        reject(new Error(`${target} ${action} timed out\n${output}`));
       }, CHILD_TIMEOUT_MS);
       child.on('error', (error) => {
         clearTimeout(timer);
@@ -49,7 +49,10 @@ if (!process.argv.includes('--child')) {
         clearTimeout(timer);
         process.stdout.write(output);
         if (code === 0) resolve();
-        else reject(new Error(`${target} smoke failed (code=${code}, signal=${signal ?? 'none'})`));
+        else
+          reject(
+            new Error(`${target} ${action} failed (code=${code}, signal=${signal ?? 'none'})`),
+          );
       });
     });
   }
@@ -58,7 +61,8 @@ if (!process.argv.includes('--child')) {
   const workers = Array.from({ length: concurrency }, async () => {
     while (queue.length > 0) {
       const target = queue.shift();
-      await runTarget(target);
+      // The playground terminates the language worker after each action.
+      for (const action of ['check', 'run']) await runAction(target, action);
     }
   });
   await Promise.all(workers);
@@ -92,40 +96,39 @@ if (!process.argv.includes('--child')) {
     name,
     new Uint8Array(readFileSync(new URL(`../public/runtime/${entry.file}`, import.meta.url))),
   ]);
-  for (const action of ['check', 'run']) {
-    const events = [];
-    const started = performance.now();
-    const engine = await createEngine(assets, (event) => {
-      events.push(event);
-      if (event.type === 'phase' || event.type === 'error' || event.type === 'output')
-        console.log(target, event);
-    });
-    await engine.execute({
-      id: 1,
-      action,
-      language: target.startsWith('scala') ? 'scala' : target,
-      scalaVersion: target === 'scala2' ? '2.13' : '3',
-      javaVersion: 25,
-      className: 'Main',
-      source: examples[target].hello.source,
-    });
-    assert.equal(events.at(-1)?.type, 'done', JSON.stringify(events));
-    assert.deepEqual(
-      events.filter((event) => event.type === 'phase').map((event) => event.phase),
-      [action === 'check' ? 'checking' : 'running'],
-    );
-    assert.equal(
-      events.filter((event) => event.type === 'checked').length,
-      action === 'check' ? 1 : 0,
-    );
-    const output = events
-      .filter((event) => event.type === 'output' && event.stream === 'stdout')
-      .map((event) => event.text)
-      .join('');
-    if (action === 'check') assert.equal(output, '');
-    else assert.match(output, /Hello, world! ☕/);
-    console.log(
-      `${target} ${action} passed in ${((performance.now() - started) / 1000).toFixed(2)}s`,
-    );
-  }
+  const action = process.argv[3];
+  const events = [];
+  const started = performance.now();
+  const engine = await createEngine(assets, (event) => {
+    events.push(event);
+    if (event.type === 'phase' || event.type === 'error' || event.type === 'output')
+      console.log(target, event);
+  });
+  await engine.execute({
+    id: 1,
+    action,
+    language: target.startsWith('scala') ? 'scala' : target,
+    scalaVersion: target === 'scala2' ? '2.13' : '3',
+    javaVersion: 25,
+    className: 'Main',
+    source: examples[target].hello.source,
+  });
+  assert.equal(events.at(-1)?.type, 'done', JSON.stringify(events));
+  assert.deepEqual(
+    events.filter((event) => event.type === 'phase').map((event) => event.phase),
+    [action === 'check' ? 'checking' : 'running'],
+  );
+  assert.equal(
+    events.filter((event) => event.type === 'checked').length,
+    action === 'check' ? 1 : 0,
+  );
+  const output = events
+    .filter((event) => event.type === 'output' && event.stream === 'stdout')
+    .map((event) => event.text)
+    .join('');
+  if (action === 'check') assert.equal(output, '');
+  else assert.match(output, /Hello, world! ☕/);
+  console.log(
+    `${target} ${action} passed in ${((performance.now() - started) / 1000).toFixed(2)}s`,
+  );
 }

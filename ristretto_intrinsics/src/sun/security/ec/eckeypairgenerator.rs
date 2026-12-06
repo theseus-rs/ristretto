@@ -3,7 +3,7 @@ use crate::sun::security::ec::common::{
     key_exception_error, read_java_bytes,
 };
 use ristretto_classfile::JAVA_11;
-use ristretto_classfile::VersionSpecification::Equal;
+use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 #[intrinsic_method(
     "sun/security/ec/ECKeyPairGenerator.generateECKeyPair(I[B[B)[Ljava/lang/Object;",
-    Equal(JAVA_11)
+    LessThanOrEqual(JAVA_11)
 )]
 pub async fn generate_ec_key_pair<T: Thread + 'static>(
     thread: Arc<T>,
@@ -52,7 +52,7 @@ pub async fn generate_ec_key_pair<T: Thread + 'static>(
 
 #[intrinsic_method(
     "sun/security/ec/ECKeyPairGenerator.isCurveSupported([B)Z",
-    Equal(JAVA_11)
+    LessThanOrEqual(JAVA_11)
 )]
 pub fn is_curve_supported<T: Thread + 'static>(
     _thread: Arc<T>,

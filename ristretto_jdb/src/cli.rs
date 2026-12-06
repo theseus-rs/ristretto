@@ -15,6 +15,7 @@ use crate::session::{
 };
 use help::{CONNECTORS_TEXT, HELP_TEXT, INTERACTIVE_HELP_TEXT};
 use parse::split_first_word;
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
@@ -105,7 +106,8 @@ struct InteractiveShell {
     pending_watchpoints: Vec<(String, String, WatchKind)>,
     pending_catches: Vec<(String, bool, bool)>,
     excludes: Vec<String>,
-    monitors: Vec<String>,
+    monitors: BTreeMap<usize, String>,
+    next_monitor_id: usize,
     last_command: Option<String>,
     repeat_enabled: bool,
     should_exit: bool,
@@ -124,7 +126,8 @@ impl InteractiveShell {
             pending_watchpoints: Vec::new(),
             pending_catches: Vec::new(),
             excludes: DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect(),
-            monitors: Vec::new(),
+            monitors: BTreeMap::new(),
+            next_monitor_id: 1,
             last_command: None,
             repeat_enabled: false,
             should_exit: false,
@@ -144,7 +147,8 @@ impl InteractiveShell {
             pending_watchpoints: Vec::new(),
             pending_catches: Vec::new(),
             excludes,
-            monitors: Vec::new(),
+            monitors: BTreeMap::new(),
+            next_monitor_id: 1,
             last_command: None,
             repeat_enabled: false,
             should_exit: false,
@@ -588,7 +592,7 @@ impl InteractiveShell {
             return Ok(());
         }
         if processed.stopped {
-            let cmds = self.monitors.clone();
+            let cmds: Vec<_> = self.monitors.values().cloned().collect();
             for mon in cmds {
                 self.dispatch_command(&mon, stdout, stderr);
             }
@@ -611,6 +615,7 @@ mod tests {
     use super::*;
     use crate::protocol::SuspendPolicy;
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -692,6 +697,56 @@ mod tests {
 
         assert!(parse_args(&vec_s(&["-unknownflag"])).is_err());
         assert!(parse_args(&vec_s(&["-attach"])).is_err());
+    }
+
+    #[test]
+    fn connector_arguments_preserve_target_arguments_and_vm_options() {
+        let launch = parse_args(&vec_s(&[
+            "-connect",
+            "com.sun.jdi.CommandLineLaunch:home=/local/jdk,vmexec=java-debug,main=Example 'two words',options=-ea '-Dtitle=first second',suspend=n,includevirtualthreads=y",
+        ])).expect("parse launch connector");
+        assert_eq!(launch.main_class.as_deref(), Some("Example"));
+        assert_eq!(launch.main_args, ["two words"]);
+        assert_eq!(launch.vm_options, ["-ea", "-Dtitle=first second"]);
+        assert_eq!(
+            launch.java_bin,
+            Some(PathBuf::from("/local/jdk").join("bin").join("java-debug"))
+        );
+        assert_eq!(
+            launch.mode,
+            ConnectMode::Launch {
+                launch_immediately: true,
+                suspend: false
+            }
+        );
+        assert!(launch.track_all_threads);
+        for (connector, address, timeout_ms) in [
+            ("com.sun.jdi.SocketListen:", "0", None),
+            (
+                "com.sun.jdi.SocketListen:port=8001,localAddress=localhost,timeout=250",
+                "localhost:8001",
+                Some(250),
+            ),
+        ] {
+            let opts =
+                parse_args(&vec_s(&["-connect", connector])).expect("parse listen connector");
+            assert_eq!(
+                opts.mode,
+                ConnectMode::Listen {
+                    address: address.to_string(),
+                    timeout_ms
+                }
+            );
+        }
+        for connector in [
+            "com.sun.jdi.SocketAttach:hostname=localhost",
+            "unknown.Connector:port=1234",
+        ] {
+            assert!(
+                parse_args(&vec_s(&["-connect", connector])).is_err(),
+                "{connector}"
+            );
+        }
     }
 
     #[test]

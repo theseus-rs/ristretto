@@ -535,3 +535,47 @@ pub async fn c_get_mechanism_info<T: Thread + 'static>(
         Err(wasm_unsupported(&thread).await)
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn provider_mutex_callbacks_serialize_native_threads() {
+        let mut handle = ptr::null_mut();
+        // SAFETY: The provider owns this out-pointer and destroys the mutex after both threads finish.
+        assert_eq!(unsafe { rust_create_mutex(&raw mut handle) }, CKR_OK);
+        assert!(!handle.is_null());
+        // SAFETY: The handle is live and currently unlocked.
+        assert_eq!(unsafe { rust_lock_mutex(handle) }, CKR_OK);
+        let shared = AtomicPtr::new(handle);
+        let (started, starting) = mpsc::channel();
+        let (entered, entering) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let handle = shared.load(Ordering::Relaxed);
+                started.send(()).expect("announce waiter");
+                // SAFETY: The owning thread keeps the handle alive until the worker has joined.
+                assert_eq!(unsafe { rust_lock_mutex(handle) }, CKR_OK);
+                entered.send(()).expect("announce entry");
+                // SAFETY: This thread holds the mutex.
+                assert_eq!(unsafe { rust_unlock_mutex(handle) }, CKR_OK);
+            });
+            starting.recv().expect("waiter started");
+            assert_eq!(
+                entering.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            // SAFETY: The creating thread still owns the mutex.
+            assert_eq!(unsafe { rust_unlock_mutex(handle) }, CKR_OK);
+            entering
+                .recv_timeout(Duration::from_secs(10))
+                .expect("waiter acquired released mutex");
+        });
+        // SAFETY: There are no remaining owners or waiters.
+        assert_eq!(unsafe { rust_destroy_mutex(handle) }, CKR_OK);
+    }
+}

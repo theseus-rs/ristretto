@@ -206,7 +206,7 @@ impl EventManager {
         true
     }
 
-    /// Clears all registered `BREAKPOINT` event requests and removes all breakpoints.
+    /// Releases all breakpoint requests owned by this debugger session.
     pub(crate) fn clear_all_breakpoints(&self, jvmti: &JvmtiManager) {
         let bp_ids: Vec<i32> = self
             .requests
@@ -219,7 +219,6 @@ impl EventManager {
                 Self::cleanup_request(&req, jvmti);
             }
         }
-        jvmti.clear_all_breakpoints();
     }
 
     /// Clears every registered event request (used on `VirtualMachine.Dispose` / disconnect).
@@ -815,7 +814,7 @@ fn encode_single_event(
                 writer.write_location(&catch_loc);
             } else {
                 writer.write_location(&JdwpLocation {
-                    type_tag: 0,
+                    type_tag: super::protocol::type_tag::CLASS,
                     class_id: 0,
                     method_id: 0,
                     index: 0,
@@ -986,6 +985,411 @@ pub(crate) fn write_tagged_return_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clearing_debugger_breakpoints_preserves_other_clients_and_event_kinds() -> Result<()> {
+        let (_vm, _thread, class) = crate::test::class().await?;
+        let method = class.try_get_method("test", "()V")?;
+        let jvmti = JvmtiManager::new();
+        let manager = EventManager::new();
+        let shared = BreakpointKey::new(&class, &method, 0);
+        jvmti
+            .set_breakpoint(shared.clone())
+            .expect("agent breakpoint");
+        for key in [shared.clone(), BreakpointKey::new(&class, &method, 1)] {
+            jvmti.add_breakpoint_ref(key.clone());
+            manager
+                .insert_request(
+                    event_kind::BREAKPOINT,
+                    suspend_policy::ALL,
+                    vec![],
+                    Some(key),
+                    None,
+                    None,
+                )
+                .expect("debugger breakpoint");
+        }
+        let entry = manager
+            .insert_request(
+                event_kind::METHOD_ENTRY,
+                suspend_policy::NONE,
+                vec![],
+                None,
+                None,
+                None,
+            )
+            .expect("entry request");
+        manager.clear_all_breakpoints(&jvmti);
+        assert!(!jvmti.has_breakpoint_at(&class, &method, 1));
+        assert!(jvmti.has_breakpoint_at(&class, &method, 0));
+        assert!(manager.clear_request(entry, &jvmti));
+        jvmti
+            .clear_breakpoint(&shared)
+            .expect("remove agent breakpoint");
+        assert!(!jvmti.has_breakpoint_at(&class, &method, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counted_prepare_request_applies_class_and_source_filters() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let manager = EventManager::new();
+        let ids = IdRegistry::new();
+        let jvmti = JvmtiManager::new();
+        let number = thread.class("java/lang/Number").await?;
+        let requested = manager
+            .insert_request(
+                event_kind::CLASS_PREPARE,
+                suspend_policy::ALL,
+                vec![
+                    EventModifier::ClassOnly(ids.reference_type_id(&number)),
+                    EventModifier::ClassMatch("java.lang.*".into()),
+                    EventModifier::ClassExclude("*.Long".into()),
+                    EventModifier::SourceNameMatch("Integer.java".into()),
+                    EventModifier::Count(2),
+                ],
+                None,
+                None,
+                None,
+            )
+            .expect("register counted class prepare request");
+        let every_prepare = manager
+            .insert_request(
+                event_kind::CLASS_PREPARE,
+                suspend_policy::EVENT_THREAD,
+                vec![],
+                None,
+                None,
+                None,
+            )
+            .expect("register unrestricted class prepare request");
+        let integer = thread.class("java/lang/Integer").await?;
+        for (class, should_stop_all) in [
+            (thread.class("java/lang/String").await?, false),
+            (integer.clone(), false),
+            (thread.class("java/lang/Long").await?, false),
+            (thread.class("java/lang/Double").await?, false),
+            (integer.clone(), true),
+            (integer, false),
+        ] {
+            let event = JvmtiEventData::ClassPrepare {
+                thread_id: thread.id(),
+                class,
+            };
+            let (policy, mut matched) = manager.match_event(&event, &ids, &jvmti);
+            matched.sort_unstable();
+            if should_stop_all {
+                assert_eq!(policy, suspend_policy::ALL);
+                assert_eq!(
+                    matched,
+                    [
+                        (requested, event_kind::CLASS_PREPARE),
+                        (every_prepare, event_kind::CLASS_PREPARE)
+                    ]
+                );
+            } else {
+                assert_eq!(policy, suspend_policy::EVENT_THREAD);
+                assert_eq!(matched, [(every_prepare, event_kind::CLASS_PREPARE)]);
+            }
+        }
+        assert!(!manager.clear_request(requested, &jvmti));
+        assert!(manager.clear_request(every_prepare, &jvmti));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn debugger_decodes_consecutive_method_returns_at_the_declared_width() {
+        use ristretto_classfile::{BaseType, FieldType};
+        use ristretto_jdb::{IdSizes, PacketReader, TaggedValue};
+
+        let ids = IdRegistry::new();
+        let mut writer = PacketWriter::new();
+        let values = [
+            (BaseType::Boolean, Value::Int(1), TaggedValue::Boolean(true)),
+            (BaseType::Byte, Value::Int(-120), TaggedValue::Byte(-120)),
+            (
+                BaseType::Char,
+                Value::Int(0xFF00),
+                TaggedValue::Char(0xFF00),
+            ),
+            (
+                BaseType::Short,
+                Value::Int(-1234),
+                TaggedValue::Short(-1234),
+            ),
+            (
+                BaseType::Int,
+                Value::Int(i32::MIN),
+                TaggedValue::Int(i32::MIN),
+            ),
+            (
+                BaseType::Long,
+                Value::Long(i64::MAX),
+                TaggedValue::Long(i64::MAX),
+            ),
+            (
+                BaseType::Float,
+                Value::Float(-1.25),
+                TaggedValue::Float(-1.25),
+            ),
+            (
+                BaseType::Double,
+                Value::Double(3.5),
+                TaggedValue::Double(3.5),
+            ),
+        ];
+        for (kind, value, _) in &values {
+            write_tagged_return_value(
+                &mut writer,
+                Some(&FieldType::Base(*kind)),
+                Some(value),
+                &ids,
+            );
+        }
+        write_tagged_return_value(&mut writer, None, None, &ids);
+        let bytes = writer.into_bytes();
+        let mut reader = PacketReader::new(&bytes, IdSizes::default());
+        for (_, _, expected) in values {
+            assert_eq!(reader.read_tagged_value().expect("method return"), expected);
+        }
+        assert_eq!(
+            reader.read_tagged_value().expect("void return"),
+            TaggedValue::Void
+        );
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn held_packets_preserve_order_and_dispose_drops_pending_events() {
+        let manager = EventManager::new();
+        let start = manager.build_vm_start_packet(suspend_policy::ALL, 17);
+        let death = manager.build_vm_death_packet(suspend_policy::NONE, &[23]);
+        manager.hold_events();
+        assert!(manager.maybe_hold(start.clone()).is_none());
+        manager.hold_events();
+        assert!(manager.maybe_hold(death.clone()).is_none());
+        assert_eq!(manager.release_events(), [start.clone(), death.clone()]);
+        assert_eq!(manager.release_events(), Vec::<Vec<u8>>::new());
+        manager.hold_events();
+        assert!(manager.maybe_hold(start).is_none());
+        manager.clear_all(&JvmtiManager::new());
+        assert_eq!(manager.release_events(), Vec::<Vec<u8>>::new());
+        assert_eq!(manager.maybe_hold(death.clone()), Some(death));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_watchpoint_packet(
+        bytes: &[u8],
+        kind: u8,
+        site: JdwpLocation,
+        watched: u64,
+        receiver: u64,
+    ) -> Result<()> {
+        use ristretto_jdb::{Event, IdSizes, PacketReader, TaggedValue};
+        let packet = CommandPacket::decode(bytes)?;
+        let mut reader = PacketReader::new(&packet.data, IdSizes::default());
+        let decoded = reader
+            .read_composite_event()
+            .map_err(|error| crate::Error::InternalError(error.to_string()))?;
+        let (got_site, field, object) = match decoded.events.as_slice() {
+            [
+                Event::FieldAccess {
+                    location,
+                    field_id,
+                    object,
+                    ..
+                },
+            ] if kind == event_kind::FIELD_ACCESS => (location, field_id, object),
+            [
+                Event::FieldModification {
+                    location,
+                    field_id,
+                    object,
+                    value_to_be: TaggedValue::Int(-5),
+                    ..
+                },
+            ] if kind == event_kind::FIELD_MODIFICATION => (location, field_id, object),
+            other => {
+                return Err(crate::Error::InternalError(format!(
+                    "unexpected field event {other:?}"
+                )));
+            }
+        };
+        assert_eq!(
+            (got_site.class_id, got_site.method_id, got_site.index),
+            (site.class_id, site.method_id, site.index)
+        );
+        assert_eq!(*field, watched);
+        assert_eq!(object.object_id, receiver);
+        assert_eq!(reader.remaining(), 0);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn watchpoint_filters_and_packets_identify_the_field_and_access_site() -> Result<()> {
+        use crate::jvmti::JvmtiLocation;
+
+        let (_vm, thread) = crate::test::thread().await?;
+        let point = thread.class("java/awt/Point").await?;
+        let receiver = thread
+            .object("java/awt/Point", "II", &[Value::Int(2), Value::Int(3)])
+            .await?;
+        let method = point.try_get_method("move", "(II)V")?;
+        let ids = IdRegistry::new();
+        let declaring = ids.reference_type_id(&point);
+        let watched = ids.field_id(&point, "x");
+        let site = ids.location(&point, &method, 2);
+        let manager = EventManager::new();
+        let jvmti = JvmtiManager::new();
+        for kind in [event_kind::FIELD_ACCESS, event_kind::FIELD_MODIFICATION] {
+            let request = manager
+                .insert_request(
+                    kind,
+                    suspend_policy::EVENT_THREAD,
+                    vec![
+                        EventModifier::FieldOnly {
+                            declaring,
+                            field_id: watched,
+                        },
+                        EventModifier::LocationOnly(site),
+                    ],
+                    None,
+                    None,
+                    None,
+                )
+                .expect("register watchpoint");
+            for (name, bci) in [("y", 2), ("x", 5), ("x", 2)] {
+                let location = JvmtiLocation {
+                    class: point.clone(),
+                    method: method.clone(),
+                    bci,
+                };
+                let event = if kind == event_kind::FIELD_ACCESS {
+                    JvmtiEventData::FieldAccess {
+                        thread_id: thread.id(),
+                        location,
+                        field_class: point.clone(),
+                        field_name: name.into(),
+                        object: Some(receiver.clone()),
+                    }
+                } else {
+                    JvmtiEventData::FieldModification {
+                        thread_id: thread.id(),
+                        location,
+                        field_class: point.clone(),
+                        field_name: name.into(),
+                        object: Some(receiver.clone()),
+                        new_value: Value::Int(-5),
+                    }
+                };
+                let (policy, matched) = manager.match_event(&event, &ids, &jvmti);
+                if name != "x" || bci != 2 {
+                    assert_eq!(matched, Vec::<(i32, u8)>::new());
+                    continue;
+                }
+                assert_eq!(policy, suspend_policy::EVENT_THREAD);
+                assert_eq!(matched, [(request, kind)]);
+                let bytes = manager.build_composite_packet(policy, &matched, &event, &ids, 11);
+                check_watchpoint_packet(&bytes, kind, site, watched, ids.object_id(&receiver))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn debugger_receives_only_the_requested_caught_or_uncaught_exception() -> Result<()> {
+        use crate::jvmti::JvmtiLocation;
+        use ristretto_classloader::Object;
+        use ristretto_jdb::{Event, IdSizes, PacketReader, TypeTag};
+
+        let (vm, thread, class) = crate::test::class().await?;
+        let method = class.try_get_method("test", "()V")?;
+        let location = JvmtiLocation {
+            class,
+            method,
+            bci: 4,
+        };
+        let manager = EventManager::new();
+        let ids = IdRegistry::new();
+        let jvmti = JvmtiManager::new();
+        let runtime_error = thread.class("java/lang/RuntimeException").await?;
+        let thrown_class = thread.class("java/lang/IllegalArgumentException").await?;
+        let exception = Value::try_from_object(vm.garbage_collector(), Object::new(thrown_class)?)?;
+        let other = thread.class("java/io/IOException").await?;
+        let register = |filter: &Arc<Class>, caught, uncaught| {
+            manager
+                .insert_request(
+                    event_kind::EXCEPTION,
+                    suspend_policy::EVENT_THREAD,
+                    vec![EventModifier::ExceptionOnly {
+                        exception_or_null: ids.reference_type_id(filter),
+                        caught,
+                        uncaught,
+                    }],
+                    None,
+                    None,
+                    None,
+                )
+                .expect("exception request")
+        };
+        let caught_request = register(&runtime_error, true, false);
+        let uncaught_request = register(&runtime_error, false, true);
+        register(&other, true, true);
+
+        for (caught, expected_request) in [(true, caught_request), (false, uncaught_request)] {
+            let event = JvmtiEventData::Exception {
+                thread_id: thread.id(),
+                location: location.clone(),
+                exception: exception.clone(),
+                catch_location: caught.then(|| JvmtiLocation {
+                    bci: 17,
+                    ..location.clone()
+                }),
+            };
+            let (policy, matches) = manager.match_event(&event, &ids, &jvmti);
+            assert_eq!(policy, suspend_policy::EVENT_THREAD);
+            assert_eq!(matches, [(expected_request, event_kind::EXCEPTION)]);
+            let bytes = manager.build_composite_packet(policy, &matches, &event, &ids, 31);
+            let command = CommandPacket::decode(&bytes)?;
+            let mut reader = PacketReader::new(&command.data, IdSizes::default());
+            let packet = reader
+                .read_composite_event()
+                .expect("debugger must decode the exception");
+            let [
+                Event::Exception {
+                    request_id,
+                    thread,
+                    location: site,
+                    exception: object,
+                    catch_location: handler,
+                },
+            ] = packet.events.as_slice()
+            else {
+                return Err(crate::Error::InternalError(format!(
+                    "expected one exception event, got {:?}",
+                    packet.events
+                )));
+            };
+            assert_eq!((*request_id, *thread), (expected_request, 31));
+            assert_eq!(object.object_id, ids.object_id(&exception));
+            assert_eq!(site.index, 4);
+            assert_eq!(handler.type_tag, TypeTag::Class);
+            let handler_ids = (handler.class_id, handler.method_id, handler.index);
+            assert_eq!(
+                handler_ids,
+                if caught {
+                    (site.class_id, site.method_id, 17)
+                } else {
+                    (0, 0, 0)
+                }
+            );
+            assert_eq!(reader.remaining(), 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_matches_glob() {

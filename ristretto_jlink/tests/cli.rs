@@ -17,9 +17,11 @@ use ristretto_classfile::{
 use ristretto_jimage::{Endian, Image};
 use ristretto_jlink::cli::{EXIT_CMDERR, EXIT_ERROR, EXIT_OK, run};
 use ristretto_jmod::{CreateOptions, create_jmod};
+#[cfg(not(target_family = "wasm"))]
+use ristretto_test_util::jdk::tool_path;
 use std::fs;
 #[cfg(not(target_family = "wasm"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 
@@ -239,7 +241,7 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
             "# jlink argfile\n\
              --module-path \"{}\"\n\
              --add-modules java.base\n\
-             --strip-debug\n\
+             \"--strip-\\\r\n  debug\r\n\
              --compress=zip-6\n\
              --endian big\n\
              --no-header-files\n\
@@ -314,14 +316,6 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_local_jdk25() -> Option<PathBuf> {
-    ristretto_test_util::jdk::find_openjdk_25_home(
-        &["java", "javac", "jar", "jimage"],
-        &["jmods/java.base.jmod"],
-    )
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn jlink_bin() -> &'static str {
     env!("CARGO_BIN_EXE_jlink")
 }
@@ -345,7 +339,10 @@ fn cli_binary_help_and_version() -> std::io::Result<()> {
 #[expect(clippy::too_many_lines)]
 async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(jdk25) = find_local_jdk25() else {
+    let Some(jdk25) = ristretto_test_util::jdk::find_openjdk_25_home(
+        &["java", "javac", "jar", "jimage"],
+        &["jmods/java.base.jmod"],
+    ) else {
         return Ok(());
     };
     let tmp = create_tempdir()?;
@@ -372,7 +369,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
 
     let classes_out = tmp.path().join("compiled/demo.hello");
     fs::create_dir_all(&classes_out)?;
-    let javac_status = Command::new(ristretto_test_util::jdk::tool_path(&jdk25, "javac"))
+    let javac_status = Command::new(tool_path(&jdk25, "javac"))
         .arg("-d")
         .arg(&classes_out)
         .arg(src_dir.join("module-info.java"))
@@ -383,7 +380,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
     let mod_jar_dir = tmp.path().join("mlib");
     fs::create_dir_all(&mod_jar_dir)?;
     let demo_jar = mod_jar_dir.join("demo.hello.jar");
-    let jar_status = Command::new(ristretto_test_util::jdk::tool_path(&jdk25, "jar"))
+    let jar_status = Command::new(tool_path(&jdk25, "jar"))
         .arg("--create")
         .arg("--file")
         .arg(&demo_jar)
@@ -470,7 +467,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
         }
     }
 
-    let jimage_bin = ristretto_test_util::jdk::tool_path(&jdk25, "jimage");
+    let jimage_bin = tool_path(&jdk25, "jimage");
     for subcmd in ["info", "list", "verify"] {
         let res = Command::new(&jimage_bin)
             .arg(subcmd)
@@ -484,7 +481,7 @@ async fn end_to_end_openjdk25_hotspot_and_ristretto_vm_boot()
     }
 
     // 4. Boot the generated <tmp>/bin/java directly with OpenJDK 25 HotSpot!
-    let java_bin = ristretto_test_util::jdk::tool_path(&custom_img, "java");
+    let java_bin = tool_path(&custom_img, "java");
     let ver_out = Command::new(&java_bin).arg("-version").output()?;
     assert!(
         ver_out.status.success(),
@@ -605,13 +602,16 @@ fn verify_extra_plugins_on_jdk25(
         String::from_utf8_lossy(&res.stderr)
     );
 
-    assert!(!ristretto_test_util::jdk::tool_path(&out_extra, "java").exists());
-    let custom_launcher = out_extra.join("bin").join(if cfg!(windows) {
-        "custom.bat"
-    } else {
-        "custom"
-    });
-    assert!(custom_launcher.is_file());
+    assert!(!tool_path(&out_extra, "java").exists());
+    assert!(
+        out_extra
+            .join(if cfg!(windows) {
+                "bin/custom.bat"
+            } else {
+                "bin/custom"
+            })
+            .is_file()
+    );
     assert!(!out_extra.join("lib/classlist").exists());
     assert!(!out_extra.join("include").exists());
     assert!(!out_extra.join("man").exists());
@@ -657,5 +657,106 @@ fn verify_extra_plugins_on_jdk25(
     assert!(suggest_stdout.contains("Suggested providers:"));
     assert!(suggest_stdout.contains("jdk.charsets"));
 
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn suggest_providers_respects_observable_modules_and_reports_missing_services()
+-> std::io::Result<()> {
+    let Some(jdk) =
+        ristretto_test_util::jdk::find_openjdk_25_home(&["jlink"], &["jmods/java.base.jmod"])
+    else {
+        return Ok(());
+    };
+    let jmods = jdk.join("jmods");
+    let jlink = tool_path(&jdk, "jlink");
+    for services in [
+        "java.util.spi.ToolProvider",
+        "java.sql.Driver",
+        "java.nio.charset.spi.CharsetProvider,java.util.spi.ToolProvider,example.Missing",
+    ] {
+        let args = [
+            "--module-path",
+            jmods.to_str().unwrap(),
+            "--limit-modules",
+            "java.base,jdk.jdeps",
+            "--suggest-providers",
+            services,
+        ];
+        let reference = Command::new(&jlink).args(args).output()?;
+        assert!(reference.status.success());
+        let (code, out, err) = run_cli(&args);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            String::from_utf8_lossy(&reference.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            "{services}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn automatic_module_diagnostics_use_the_same_identity_as_openjdk() -> std::io::Result<()> {
+    use std::io::Write;
+    let Some(jdk) =
+        ristretto_test_util::jdk::find_openjdk_25_home(&["jlink"], &["jmods/java.base.jmod"])
+    else {
+        return Ok(());
+    };
+    let workspace = create_tempdir()?;
+    let system = jdk.join("jmods");
+    for (name, headers, identity) in [
+        ("sample-data-1.2.3.jar", "", "sample.data"),
+        (
+            "renamed-2.jar",
+            "Automatic-Module-Name: chosen.\r\n example\r\n",
+            "chosen.example",
+        ),
+        (
+            "sections-only.jar",
+            "\r\nName: data.txt\r\nAutomatic-Module-Name: other.name\r\n",
+            "sections.only",
+        ),
+    ] {
+        let directory = workspace.path().join(identity);
+        fs::create_dir_all(&directory)?;
+        let archive = directory.join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("META-INF/MANIFEST.MF", options)?;
+        write!(zip, "Manifest-Version: 1.0\r\n{headers}\r\n")?;
+        zip.start_file("data.txt", options)?;
+        zip.write_all(b"module discovery")?;
+        drop(zip.finish()?);
+        for entry in [&archive, &directory] {
+            let path = std::env::join_paths([entry, &system]).map_err(std::io::Error::other)?;
+            for tool in [tool_path(&jdk, "jlink"), env!("CARGO_BIN_EXE_jlink").into()] {
+                let output = Command::new(&tool)
+                    .arg("--module-path")
+                    .arg(&path)
+                    .args(["--add-modules", identity, "--output"])
+                    .arg(workspace.path().join("image"))
+                    .output()?;
+                let diagnostic = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!output.status.success());
+                assert!(
+                    diagnostic.contains(&format!(
+                        "automatic module cannot be used with jlink: {identity} from "
+                    )) && diagnostic.contains(name),
+                    "{}: {diagnostic}",
+                    tool.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
