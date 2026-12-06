@@ -8,7 +8,12 @@ pub(crate) fn reqwest_client() -> reqwest::Result<reqwest::Client> {
 
         static INIT: Once = Once::new();
         INIT.call_once(|| {
-            drop(rustls::crypto::ring::default_provider().install_default());
+            #[expect(
+                deprecated,
+                reason = "tls-rustls-ring explicitly selects the ring CryptoProvider"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            drop(provider.install_default());
         });
     }
 

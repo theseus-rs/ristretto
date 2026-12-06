@@ -9,10 +9,13 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "Example prints the parsed class file")]
 
-use anyhow::{Result, bail};
 use ristretto_classfile::ClassFile;
 use std::env;
+use std::error::Error;
 use std::fs;
+
+/// Convenience result alias used by this example.
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Entry point that parses, verifies, and prints the `.class` file passed on the command line.
 fn main() -> Result<()> {
@@ -28,7 +31,7 @@ fn main() -> Result<()> {
 fn read_class(args: &[String]) -> Result<ClassFile<'static>> {
     let [_, file_name] = args else {
         let program = args.first().map_or("read_class", String::as_str);
-        bail!("Usage: {program} <file_name>");
+        return Err(format!("Usage: {program} <file_name>").into());
     };
     let bytes = fs::read(file_name)?;
     let class_file = ClassFile::from_bytes(&bytes)?;

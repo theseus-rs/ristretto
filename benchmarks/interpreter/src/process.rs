@@ -1,6 +1,6 @@
 //! Deadline-bounded process I/O and per-child resource measurements.
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Error, Result};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,9 @@ impl ManagedChild {
     fn spawn(command: &mut Command) -> Result<Self> {
         command.process_group(0).kill_on_drop(true);
         let child = command.spawn()?;
-        let group = Pid::from_raw(i32::try_from(child.id().context("Missing child PID")?)?);
+        let group = Pid::from_raw(i32::try_from(
+            child.id().ok_or_else(|| Error::msg("Missing child PID"))?,
+        )?);
         Ok(Self {
             child,
             group,
@@ -57,7 +59,7 @@ impl ManagedChild {
     async fn wait(&mut self, limit: Duration) -> Result<ExitStatus> {
         let status = timeout(limit, self.child.wait())
             .await
-            .context("VM shutdown timed out")??;
+            .map_err(|_| Error::msg("VM shutdown timed out"))??;
         self.finished = true;
         Ok(status)
     }
@@ -78,7 +80,9 @@ impl Drop for ManagedChild {
 }
 
 fn command(args: &[String], env: &Environment, cwd: &Path) -> Result<Command> {
-    let (program, arguments) = args.split_first().context("Empty command")?;
+    let (program, arguments) = args
+        .split_first()
+        .ok_or_else(|| Error::msg("Empty command"))?;
     let mut command = Command::new(program);
     command
         .args(arguments)
@@ -124,10 +128,11 @@ pub async fn capture(
 
 pub async fn output(args: &[String], env: &Environment, cwd: &Path) -> Result<String> {
     let (status, mut stdout, stderr) = capture(args, env, cwd, Duration::from_secs(120)).await?;
-    ensure!(
-        status.success(),
-        "Command {args:?} failed: {stdout}{stderr}"
-    );
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "Command {args:?} failed: {stdout}{stderr}"
+        )));
+    }
     stdout.push_str(&stderr);
     Ok(stdout.trim().to_owned())
 }
@@ -136,12 +141,15 @@ async fn line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, limit: Duration) 
     let mut bytes = Vec::new();
     let count = timeout(limit, reader.take(102).read_until(b'\n', &mut bytes))
         .await
-        .context("VM output timed out")??;
-    ensure!(count > 0, "VM closed stdout before completing the protocol");
-    ensure!(
-        count <= 101 && bytes.last() == Some(&b'\n'),
-        "Oversized or unterminated protocol line"
-    );
+        .map_err(|_| Error::msg("VM output timed out"))??;
+    if count == 0 {
+        return Err(Error::msg(
+            "VM closed stdout before completing the protocol",
+        ));
+    }
+    if count > 101 || bytes.last() != Some(&b'\n') {
+        return Err(Error::msg("Oversized or unterminated protocol line"));
+    }
     bytes.pop();
     Ok(String::from_utf8(bytes)?)
 }
@@ -152,24 +160,28 @@ async fn expect<R: AsyncRead + Unpin>(
     limit: Duration,
 ) -> Result<()> {
     let actual = line(reader, limit).await?;
-    ensure!(
-        actual == marker,
-        "Expected protocol marker {marker:?}, got {actual:?}"
-    );
+    if actual != marker {
+        return Err(Error::msg(format!(
+            "Expected protocol marker {marker:?}, got {actual:?}"
+        )));
+    }
     Ok(())
 }
 
 pub fn verify(samples: &[Sample], expected: Option<i64>) -> Result<i64> {
-    let checksum = samples.first().context("No samples returned")?.checksum;
-    ensure!(
-        samples.iter().all(|s| s.checksum == checksum),
-        "Checksum changed across samples"
-    );
-    if let Some(expected) = expected {
-        ensure!(
-            expected == checksum,
+    let checksum = samples
+        .first()
+        .ok_or_else(|| Error::msg("No samples returned"))?
+        .checksum;
+    if !samples.iter().all(|s| s.checksum == checksum) {
+        return Err(Error::msg("Checksum changed across samples"));
+    }
+    if let Some(expected) = expected
+        && expected != checksum
+    {
+        return Err(Error::msg(format!(
             "Checksum mismatch: expected {expected}, got {checksum}"
-        );
+        )));
     }
     Ok(checksum)
 }
@@ -182,7 +194,7 @@ pub fn resource_usage(text: &str, macos: bool) -> Result<(u64, f64, f64)> {
                 rss = Some(
                     line.split_whitespace()
                         .next()
-                        .context("Missing RSS")?
+                        .ok_or_else(|| Error::msg("Missing RSS"))?
                         .parse::<u64>()?,
                 );
             } else if let Some(value) = line.strip_prefix("user ") {
@@ -196,7 +208,7 @@ pub fn resource_usage(text: &str, macos: bool) -> Result<(u64, f64, f64)> {
                     .trim()
                     .parse::<u64>()?
                     .checked_mul(1024)
-                    .context("RSS overflow")?,
+                    .ok_or_else(|| Error::msg("RSS overflow"))?,
             );
         } else if let Some(value) = line.strip_prefix("User time (seconds):") {
             user = Some(value.trim().parse()?);
@@ -205,9 +217,9 @@ pub fn resource_usage(text: &str, macos: bool) -> Result<(u64, f64, f64)> {
         }
     }
     Ok((
-        rss.context("Missing peak RSS from /usr/bin/time")?,
-        user.context("Missing user CPU time")?,
-        system.context("Missing system CPU time")?,
+        rss.ok_or_else(|| Error::msg("Missing peak RSS from /usr/bin/time"))?,
+        user.ok_or_else(|| Error::msg("Missing user CPU time"))?,
+        system.ok_or_else(|| Error::msg("Missing system CPU time"))?,
     ))
 }
 
@@ -234,8 +246,18 @@ pub async fn run_fork(
         .stdout(Stdio::piped())
         .stderr(errors.try_clone()?);
     let mut child = ManagedChild::spawn(&mut cmd)?;
-    let mut input = child.child.stdin.take().context("Missing stdin")?;
-    let mut reader = BufReader::new(child.child.stdout.take().context("Missing stdout")?);
+    let mut input = child
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::msg("Missing stdin"))?;
+    let mut reader = BufReader::new(
+        child
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::msg("Missing stdout"))?,
+    );
     let measured = async {
         expect(&mut reader, "H", limit).await?;
         input.write_all(b"G\n").await?;
@@ -248,7 +270,7 @@ pub async fn run_fork(
                 expect(&mut reader, "D", limit).await
             })
             .await
-            .context("VM sample timed out")??;
+            .map_err(|_| Error::msg("VM sample timed out"))??;
             let elapsed_ns = elapsed_ns(begin)?;
             let checksum = line(&mut reader, limit).await?.parse()?;
             measurements.push(Sample {
@@ -258,20 +280,27 @@ pub async fn run_fork(
         }
         drop(input);
         let status = child.wait(limit).await?;
-        ensure!(status.success(), "VM exited with status {status}");
+        if !status.success() {
+            return Err(Error::msg(format!("VM exited with status {status}")));
+        }
         let mut tail = Vec::new();
         timeout(limit, reader.take(1).read_to_end(&mut tail))
             .await
-            .context("VM stdout did not close")??;
-        ensure!(tail.is_empty(), "Unexpected trailing VM output");
-        Ok::<_, anyhow::Error>(measurements)
+            .map_err(|_| Error::msg("VM stdout did not close"))??;
+        if !tail.is_empty() {
+            return Err(Error::msg("Unexpected trailing VM output"));
+        }
+        Ok::<_, Error>(measurements)
     }
     .await;
     let measurements = match measured {
         Ok(measurements) => measurements,
         Err(error) => {
             child.stop().await;
-            bail!("{error:#}; stderr: {}", read_file(&mut errors)?);
+            return Err(Error::msg(format!(
+                "{error}; stderr: {}",
+                read_file(&mut errors)?
+            )));
         }
     };
     let resource_text = std::fs::read_to_string(usage.path())?;

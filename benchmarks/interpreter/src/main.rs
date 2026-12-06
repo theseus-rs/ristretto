@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod chart;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod error;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod process;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod report;
@@ -16,9 +18,9 @@ mod tests;
 mod workloads;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use anyhow::Result;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use clap::{Parser, Subcommand};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use error::Result;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 

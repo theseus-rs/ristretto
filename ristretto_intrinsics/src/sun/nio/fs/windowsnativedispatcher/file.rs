@@ -387,7 +387,7 @@ pub async fn create_symbolic_link0<T: Thread + 'static>(
             flags.cast_unsigned(),
         )
     };
-    if !ok {
+    if ok == 0 {
         return Err(throw_windows_exception(&thread, last_windows_error()).await);
     }
     Ok(None)

@@ -4,8 +4,8 @@
     reason = "Sample counts and elapsed nanoseconds fit the precision needed for descriptive statistics"
 )]
 
+use crate::error::{Error, Result};
 use crate::workloads::Workload;
-use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 pub const RNG_NAME: &str = "SplitMix64 with rejection sampling and Fisher-Yates shuffle";
@@ -13,7 +13,7 @@ pub const RNG_NAME: &str = "SplitMix64 with rejection sampling and Fisher-Yates 
 pub fn put(value: &mut Value, key: impl Into<String>, entry: Value) -> Result<()> {
     value
         .as_object_mut()
-        .context("Expected JSON object")?
+        .ok_or_else(|| Error::msg("Expected JSON object"))?
         .insert(key.into(), entry);
     Ok(())
 }
@@ -36,7 +36,9 @@ impl Random {
 
     pub fn index(&mut self, length: usize) -> Result<usize> {
         let bound = u64::try_from(length)?;
-        ensure!(bound > 0, "Cannot sample an empty collection");
+        if bound == 0 {
+            return Err(Error::msg("Cannot sample an empty collection"));
+        }
         let ceiling = u64::MAX - u64::MAX % bound;
         loop {
             let value = self.next();
@@ -59,8 +61,10 @@ pub fn number(value: &Value, key: &str) -> Result<f64> {
     let result = value
         .get(key)
         .and_then(Value::as_f64)
-        .with_context(|| ["Missing numeric field ", key].concat())?;
-    ensure!(result.is_finite(), "Non-finite field {key}");
+        .ok_or_else(|| Error::msg(["Missing numeric field ", key].concat()))?;
+    if !result.is_finite() {
+        return Err(Error::msg(format!("Non-finite field {key}")));
+    }
     Ok(result)
 }
 
@@ -68,22 +72,23 @@ pub fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
         .get(key)
         .and_then(Value::as_str)
-        .with_context(|| ["Missing string field ", key].concat())
+        .ok_or_else(|| Error::msg(["Missing string field ", key].concat()))
 }
 
 pub fn median(values: &[f64]) -> Result<f64> {
-    ensure!(
-        !values.is_empty() && values.iter().all(|x| x.is_finite()),
-        "Median requires finite, nonempty samples"
-    );
+    if values.is_empty() || !values.iter().all(|x| x.is_finite()) {
+        return Err(Error::msg("Median requires finite, nonempty samples"));
+    }
     let mut ordered = values.to_vec();
     ordered.sort_by(f64::total_cmp);
-    let middle = *ordered.get(ordered.len() / 2).context("Missing median")?;
+    let middle = *ordered
+        .get(ordered.len() / 2)
+        .ok_or_else(|| Error::msg("Missing median"))?;
     if ordered.len().is_multiple_of(2) {
         Ok((middle
             + ordered
                 .get(ordered.len() / 2 - 1)
-                .context("Missing lower median")?)
+                .ok_or_else(|| Error::msg("Missing lower median"))?)
             / 2.0)
     } else {
         Ok(middle)
@@ -94,7 +99,7 @@ pub fn sample_median(record: &Value) -> Result<f64> {
     let samples = record
         .get("samples")
         .and_then(Value::as_array)
-        .context("Missing samples")?;
+        .ok_or_else(|| Error::msg("Missing samples"))?;
     median(
         &samples
             .iter()
@@ -107,10 +112,9 @@ pub fn bootstrap_ratio(left: &[f64], right: &[f64]) -> Result<(Option<f64>, Opti
     if left.len().min(right.len()) < 3 {
         return Ok((None, None));
     }
-    ensure!(
-        left.iter().chain(right).all(|x| x.is_finite() && *x > 0.0),
-        "Ratios require positive finite samples"
-    );
+    if !left.iter().chain(right).all(|x| x.is_finite() && *x > 0.0) {
+        return Err(Error::msg("Ratios require positive finite samples"));
+    }
     let mut rng = Random::new(42);
     let mut ratios = Vec::with_capacity(10_000);
     for _ in 0..10_000 {
@@ -119,7 +123,7 @@ pub fn bootstrap_ratio(left: &[f64], right: &[f64]) -> Result<(Option<f64>, Opti
                 values
                     .get(rng.index(values.len())?)
                     .copied()
-                    .context("Invalid random index")
+                    .ok_or_else(|| Error::msg("Invalid random index"))
             })
             .take(values.len())
             .collect::<Result<Vec<_>>>()?;
@@ -155,15 +159,13 @@ pub fn summarize(records: &[Value], selected: &[Workload], forks: usize) -> Resu
             let units = group
                 .first()
                 .and_then(|r| r["units"].as_u64())
-                .context("Missing units")?;
-            ensure!(
-                units > 0 && group.iter().all(|r| r["units"].as_u64() == Some(units)),
-                "Inconsistent batch sizes"
-            );
-            ensure!(
-                common_units.is_none_or(|n| n == units),
-                "Runtimes measured different unit counts"
-            );
+                .ok_or_else(|| Error::msg("Missing units"))?;
+            if units == 0 || !group.iter().all(|r| r["units"].as_u64() == Some(units)) {
+                return Err(Error::msg("Inconsistent batch sizes"));
+            }
+            if common_units.is_some_and(|n| n != units) {
+                return Err(Error::msg("Runtimes measured different unit counts"));
+            }
             common_units = Some(units);
             put(&mut row, "units", json!(units))?;
             let medians = group
@@ -171,7 +173,9 @@ pub fn summarize(records: &[Value], selected: &[Workload], forks: usize) -> Resu
                 .map(|r| sample_median(r))
                 .collect::<Result<Vec<_>>>()?;
             let center = median(&medians)?;
-            ensure!(center > 0.0, "Zero elapsed time");
+            if center <= 0.0 {
+                return Err(Error::msg("Zero elapsed time"));
+            }
             centers.push(center);
             let mean = medians.iter().sum::<f64>() / medians.len() as f64;
             let cv = (medians.len() > 1).then(|| {
@@ -258,12 +262,12 @@ mod tests {
             work: "two operations",
         }];
         let rows = summarize(&records, &workloads, 3)?;
-        let row = rows.first().context("No summary")?;
+        let row = rows.first().ok_or_else(|| Error::msg("No summary"))?;
         assert_eq!(row["ratio"], 2.0);
         assert_eq!(row["openjdk_median_ns_per_unit"], 10.0);
         assert_eq!(row["ristretto_forks"], 3);
         assert_eq!(bootstrap_ratio(&[20.0], &[10.0])?, (None, None));
-        records.first_mut().context("No record")?["units"] = json!(3);
+        records.first_mut().ok_or_else(|| Error::msg("No record"))?["units"] = json!(3);
         assert!(summarize(&records, &workloads, 3).is_err());
         Ok(())
     }

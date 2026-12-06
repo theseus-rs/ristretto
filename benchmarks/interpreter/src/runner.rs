@@ -10,11 +10,11 @@
     reason = "CLI reports benchmark progress and failures"
 )]
 
+use crate::error::{Error, Result};
 use crate::process::{self, Environment};
 use crate::report::{empty_directory, write_json, write_report};
 use crate::statistics::{RNG_NAME, Random, put, sample_median};
 use crate::workloads::{WORKLOADS, Workload};
-use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -76,7 +76,11 @@ pub fn sha256(path: &Path) -> Result<String> {
         if count == 0 {
             break;
         }
-        digest.update(buffer.get(..count).context("Invalid read size")?);
+        digest.update(
+            buffer
+                .get(..count)
+                .ok_or_else(|| Error::msg("Invalid read size"))?,
+        );
     }
     let mut hex = String::with_capacity(64);
     for byte in digest.finalize() {
@@ -165,7 +169,7 @@ impl Suite {
         let mut command = self
             .commands
             .get(runtime)
-            .context("Unknown runtime")?
+            .ok_or_else(|| Error::msg("Unknown runtime"))?
             .clone();
         command.extend([
             "InterpreterBench".into(),
@@ -183,8 +187,13 @@ impl Suite {
             let value = serde_json::to_value(&result)?;
             record
                 .as_object_mut()
-                .context("Invalid record")?
-                .extend(value.as_object().context("Invalid fork")?.clone());
+                .ok_or_else(|| Error::msg("Invalid record"))?
+                .extend(
+                    value
+                        .as_object()
+                        .ok_or_else(|| Error::msg("Invalid fork"))?
+                        .clone(),
+                );
             process::verify(&result.samples, batch.expected)
         }
         .await;
@@ -196,7 +205,7 @@ impl Suite {
             }
             Err(error) => {
                 put(&mut record, "status", json!("error"))?;
-                put(&mut record, "error", json!(format!("{error:#}")))?;
+                put(&mut record, "error", json!(error.to_string()))?;
                 self.save(record)?;
                 Err(error)
             }
@@ -281,7 +290,7 @@ impl Suite {
         let mut no_cds = self
             .commands
             .get("openjdk")
-            .context("Missing OpenJDK")?
+            .ok_or_else(|| Error::msg("Missing OpenJDK"))?
             .clone();
         no_cds.insert(2, "-Xshare:off".into());
         self.commands.insert("openjdk_no_cds".into(), no_cds);
@@ -297,7 +306,7 @@ impl Suite {
                 let mut command = self
                     .commands
                     .get(runtime)
-                    .context("Missing runtime")?
+                    .ok_or_else(|| Error::msg("Missing runtime"))?
                     .clone();
                 command.push(program.into());
                 let phase = if iteration == 0 {
@@ -319,10 +328,11 @@ impl Suite {
                     } else {
                         "Hello, interpreter!\n"
                     };
-                    ensure!(
-                        status.success() && stdout == expected,
-                        "Bad startup result: {status}; stdout: {stdout}; stderr: {stderr}"
-                    );
+                    if !status.success() || stdout != expected {
+                        return Err(Error::msg(format!(
+                            "Bad startup result: {status}; stdout: {stdout}; stderr: {stderr}"
+                        )));
+                    }
                     Ok(stderr)
                 });
                 match result {
@@ -332,7 +342,7 @@ impl Suite {
                     }
                     Err(error) => {
                         put(&mut record, "status", json!("error"))?;
-                        put(&mut record, "error", json!(format!("{error:#}")))?;
+                        put(&mut record, "error", json!(error.to_string()))?;
                     }
                 }
                 self.save(record)?;
@@ -382,13 +392,16 @@ fn saved_units(rows: &[Value], name: &str) -> Result<u32> {
     let row = rows
         .iter()
         .find(|r| r["benchmark"] == name)
-        .with_context(|| ["Missing calibration for ", name].concat())?;
-    ensure!(row["complete"] == true, "Incomplete calibration for {name}");
-    let units = row["units"].as_u64().context("Invalid saved unit count")?;
-    ensure!(
-        (1..=10_000_000).contains(&units),
-        "Saved unit count out of range"
-    );
+        .ok_or_else(|| Error::msg(["Missing calibration for ", name].concat()))?;
+    if row["complete"] != true {
+        return Err(Error::msg(format!("Incomplete calibration for {name}")));
+    }
+    let units = row["units"]
+        .as_u64()
+        .ok_or_else(|| Error::msg("Invalid saved unit count"))?;
+    if !(1..=10_000_000).contains(&units) {
+        return Err(Error::msg("Saved unit count out of range"));
+    }
     Ok(u32::try_from(units)?)
 }
 
@@ -406,22 +419,18 @@ pub async fn run(mut options: Options) -> Result<()> {
         options.target_ms = 1.0;
         options.startup_runs = 3;
     }
-    ensure!(
-        options.forks > 0 && options.samples > 0 && options.startup_runs > 0,
-        "Counts must be positive"
-    );
-    ensure!(
-        options.target_ms.is_finite() && options.target_ms > 0.0,
-        "Target must be positive and finite"
-    );
-    ensure!(
-        options.timeout.is_finite() && options.timeout > 0.0,
-        "Timeout must be positive and finite"
-    );
-    ensure!(
-        i32::try_from(options.seed).is_ok(),
-        "Seed must fit a nonnegative Java int"
-    );
+    if options.forks == 0 || options.samples == 0 || options.startup_runs == 0 {
+        return Err(Error::msg("Counts must be positive"));
+    }
+    if !options.target_ms.is_finite() || options.target_ms <= 0.0 {
+        return Err(Error::msg("Target must be positive and finite"));
+    }
+    if !options.timeout.is_finite() || options.timeout <= 0.0 {
+        return Err(Error::msg("Timeout must be positive and finite"));
+    }
+    if i32::try_from(options.seed).is_err() {
+        return Err(Error::msg("Seed must fit a nonnegative Java int"));
+    }
     options.jdk_home = options.jdk_home.canonicalize()?;
     let output = options.output.clone().unwrap_or_else(|| {
         root.join("target/interpreter-bench")
@@ -436,7 +445,9 @@ pub async fn run(mut options: Options) -> Result<()> {
             .args(["build", "--release", "--locked", "-p", "ristretto_java"])
             .current_dir(&root)
             .status()?;
-        ensure!(status.success(), "Release build failed");
+        if !status.success() {
+            return Err(Error::msg("Release build failed"));
+        }
     }
     let ristretto = options
         .ristretto
@@ -447,10 +458,9 @@ pub async fn run(mut options: Options) -> Result<()> {
     options.output = Some(output.clone());
     let selected = if let Some(names) = &options.benchmarks {
         let names = names.split(',').chain(["control"]).collect::<BTreeSet<_>>();
-        ensure!(
-            names.iter().all(|n| WORKLOADS.iter().any(|w| &w.name == n)),
-            "Unknown benchmark name"
-        );
+        if !names.iter().all(|n| WORKLOADS.iter().any(|w| &w.name == n)) {
+            return Err(Error::msg("Unknown benchmark name"));
+        }
         WORKLOADS
             .iter()
             .copied()
@@ -510,7 +520,10 @@ pub async fn run(mut options: Options) -> Result<()> {
     }
     let (mut versions, mut runtime_info) = (BTreeMap::new(), BTreeMap::new());
     for (runtime, command) in &commands {
-        let mut version_command = command.get(..2).context("Incomplete command")?.to_vec();
+        let mut version_command = command
+            .get(..2)
+            .ok_or_else(|| Error::msg("Incomplete command"))?
+            .to_vec();
         version_command.push("-version".into());
         versions.insert(
             runtime.clone(),
@@ -522,18 +535,18 @@ pub async fn run(mut options: Options) -> Result<()> {
         let home = info
             .lines()
             .find_map(|line| line.strip_prefix("java.home="))
-            .context("Missing java.home")?;
-        ensure!(
-            Path::new(home).canonicalize()? == options.jdk_home,
-            "{runtime} uses the wrong JDK library"
-        );
+            .ok_or_else(|| Error::msg("Missing java.home"))?;
+        if Path::new(home).canonicalize()? != options.jdk_home {
+            return Err(Error::msg(format!("{runtime} uses the wrong JDK library")));
+        }
         runtime_info.insert(runtime.clone(), info);
     }
-    let reference = versions.get("openjdk").context("Missing OpenJDK version")?;
-    ensure!(
-        reference.contains("OpenJDK") && reference.contains("interpreted mode"),
-        "Reference must be OpenJDK in interpreted mode"
-    );
+    let reference = versions
+        .get("openjdk")
+        .ok_or_else(|| Error::msg("Missing OpenJDK version"))?;
+    if !reference.contains("OpenJDK") || !reference.contains("interpreted mode") {
+        return Err(Error::msg("Reference must be OpenJDK in interpreted mode"));
+    }
     versions.insert(
         "rustc".into(),
         process::output(&args(&["rustc", "--version"]), &env, &root).await?,
@@ -557,7 +570,7 @@ pub async fn run(mut options: Options) -> Result<()> {
         info.lines()
             .find_map(|line| line.strip_prefix("MemTotal:"))
             .and_then(|s| s.split_whitespace().next())
-            .context("Missing total memory")?
+            .ok_or_else(|| Error::msg("Missing total memory"))?
             .parse::<u64>()?
             * 1024
     };
@@ -573,7 +586,7 @@ pub async fn run(mut options: Options) -> Result<()> {
             let path = entry?.path();
             Ok((
                 path.file_name()
-                    .context("Missing class filename")?
+                    .ok_or_else(|| Error::msg("Missing class filename"))?
                     .to_string_lossy()
                     .into_owned(),
                 sha256(&path)?,
@@ -593,10 +606,9 @@ pub async fn run(mut options: Options) -> Result<()> {
         let saved: Value =
             serde_json::from_slice(&std::fs::read(directory.join("metadata.json"))?)?;
         for field in ["/sha256/classes", "/sha256/jdk_modules", "/options/seed"] {
-            ensure!(
-                saved.pointer(field) == metadata.pointer(field),
-                "Calibration mismatch: {field}"
-            );
+            if saved.pointer(field) != metadata.pointer(field) {
+                return Err(Error::msg(format!("Calibration mismatch: {field}")));
+            }
         }
         let rows: Vec<Value> =
             serde_json::from_slice(&std::fs::read(directory.join("summary.json"))?)?;
@@ -633,7 +645,7 @@ pub async fn run(mut options: Options) -> Result<()> {
             Ok(batch) => {
                 calibrated.insert(work.name, batch);
             }
-            Err(error) => eprintln!("  FAILED {}: {error:#}", work.name),
+            Err(error) => eprintln!("  FAILED {}: {error}", work.name),
         }
     }
     let mut rng = Random::new(options.order_seed);
@@ -645,7 +657,9 @@ pub async fn run(mut options: Options) -> Result<()> {
             .collect::<Vec<_>>();
         rng.shuffle(&mut order)?;
         for work in order {
-            let (units, checksum) = *calibrated.get(work.name).context("Missing calibration")?;
+            let (units, checksum) = *calibrated
+                .get(work.name)
+                .ok_or_else(|| Error::msg("Missing calibration"))?;
             let mut runtimes = ["openjdk", "ristretto"];
             rng.shuffle(&mut runtimes)?;
             for runtime in runtimes {
@@ -665,7 +679,7 @@ pub async fn run(mut options: Options) -> Result<()> {
                         work.name,
                         sample_median(&record)? / 1e6
                     ),
-                    Err(error) => eprintln!("  FAILED {} {runtime}: {error:#}", work.name),
+                    Err(error) => eprintln!("  FAILED {} {runtime}: {error}", work.name),
                 }
             }
         }
@@ -677,18 +691,20 @@ pub async fn run(mut options: Options) -> Result<()> {
         == metadata
             .pointer("/sha256/ristretto")
             .and_then(Value::as_str)
-            .context("Missing binary hash")?;
+            .ok_or_else(|| Error::msg("Missing binary hash"))?;
     put(&mut metadata, "binary_unchanged", json!(unchanged))?;
     write_json(&output.join("metadata.json"), &metadata)?;
     let rows = write_report(&output, &metadata, &suite.records, &selected)?;
     println!("Report: {}", output.join("report.md").display());
-    ensure!(
-        unchanged
-            && rows.len() == selected.len()
-            && rows.iter().all(|r| r["complete"] == true)
-            && suite.records.iter().all(|r| r["status"] == "ok"),
-        "Benchmark run failed or is incomplete; see raw.jsonl and report.md"
-    );
+    if !(unchanged
+        && rows.len() == selected.len()
+        && rows.iter().all(|r| r["complete"] == true)
+        && suite.records.iter().all(|r| r["status"] == "ok"))
+    {
+        return Err(Error::msg(
+            "Benchmark run failed or is incomplete; see raw.jsonl and report.md",
+        ));
+    }
     Ok(())
 }
 

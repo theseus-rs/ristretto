@@ -23,7 +23,6 @@ indexmap = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 criterion = { workspace = true }
 flate2 = { workspace = true }
 indoc = { workspace = true }
