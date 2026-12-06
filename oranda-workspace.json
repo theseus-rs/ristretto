@@ -51,6 +51,10 @@
         "path": "./ristretto_jmod"
       },
       {
+        "slug": "ristretto_jnativescan",
+        "path": "./ristretto_jnativescan"
+      },
+      {
         "slug": "ristretto_jshell",
         "path": "./ristretto_jshell"
       }

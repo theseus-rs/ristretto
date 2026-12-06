@@ -68,6 +68,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for assembling custom Java runtime images as a CLI or pure-Rust library.
 - **Ristretto `jmod` tool:** See [ristretto_jmod](https://theseus-rs.github.io/ristretto/ristretto_jmod/)
   for CLI installation and Rust library usage.
+- **Ristretto `jnativescan` scanner:** See [ristretto_jnativescan](https://theseus-rs.github.io/ristretto/ristretto_jnativescan/)
+  for detecting `native` method declarations and restricted JDK method calls from the CLI or Rust.
 - **Ristretto `jshell` REPL:** See [ristretto_jshell](https://theseus-rs.github.io/ristretto/ristretto_jshell/)
   for CLI installation and Rust embedding instructions.
 - **Source & Rust crates:** Browse the repository on
