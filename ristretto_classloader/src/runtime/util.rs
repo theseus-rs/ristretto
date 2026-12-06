@@ -1,6 +1,8 @@
 use crate::runtime::bootstrap::DEFAULT_JAVA_VERSION;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use crate::runtime::http;
+use crate::runtime::checksums;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use crate::runtime::http::{self, DownloadedArchive};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::runtime::models::Release;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -10,6 +12,8 @@ use ristretto_classfile::{JAVA_8, JAVA_11};
 use std::env;
 #[cfg(not(target_family = "wasm"))]
 use std::env::consts;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::path::Path;
 use std::sync::LazyLock;
 use tracing::debug;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -37,19 +41,31 @@ static GITHUB_TOKEN: LazyLock<Option<String>> = LazyLock::new(|| match env::var(
 static USER_AGENT: LazyLock<String> =
     LazyLock::new(|| concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")).to_string());
 
+/// A published Corretto release archive along with its expected SHA-256 checksum, if available.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReleaseArchive {
+    pub(crate) version: String,
+    pub(crate) sha256: Option<String>,
+}
+
 /// Get a runtime archive for the given version requirement. If the version requirement is a partial
 /// version, the latest release matching the partial version will be returned. If the version
 /// requirement is a major version, the latest release for that major version will be returned. If
 /// the version requirement is a `*`, the latest LTS release supported by the runtime will be
 /// returned.
 ///
-/// The archive is downloaded for the host OS / architecture.
+/// The archive is downloaded for the host OS / architecture and verified against its expected
+/// SHA-256 digest before returning.
 ///
 /// # Errors
 ///
-/// An error will be returned if the request fails or if the version requirement is not supported.
+/// An error will be returned if the request fails, if SHA-256 verification fails or no checksum is
+/// published, or if the version requirement is not supported.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub(crate) async fn get_runtime_archive(version: &str) -> Result<(String, String, Vec<u8>)> {
+pub(crate) async fn get_runtime_archive(
+    version: &str,
+) -> Result<(String, String, DownloadedArchive)> {
     let (os, arch) = host_os_arch();
     get_runtime_archive_for(version, os, arch).await
 }
@@ -69,40 +85,75 @@ fn resolve_version_requirement(version: &str) -> String {
 ///
 /// # Errors
 ///
-/// An error will be returned if the request fails or if the version requirement is not supported.
+/// An error will be returned if the request fails, if SHA-256 verification fails or no checksum is
+/// published, or if the version requirement is not supported.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) async fn get_runtime_archive_for(
     version: &str,
     os: &str,
     arch: &str,
-) -> Result<(String, String, Vec<u8>)> {
+) -> Result<(String, String, DownloadedArchive)> {
+    get_runtime_archive_for_in(version, os, arch, None).await
+}
+
+/// Get a runtime archive for the given version requirement and explicit OS / architecture, placing
+/// the temporary downloaded archive file inside `temp_dir` when provided.
+///
+/// # Errors
+///
+/// An error will be returned if the request fails, if SHA-256 verification fails or no checksum is
+/// published, or if the version requirement is not supported.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) async fn get_runtime_archive_for_in(
+    version: &str,
+    os: &str,
+    arch: &str,
+    temp_dir: Option<&Path>,
+) -> Result<(String, String, DownloadedArchive)> {
     let version = resolve_version_requirement(version);
     let version = version.as_str();
 
     let major_version = parse_major_version(version);
-    if major_version == 0 {
+    if major_version == 0 || !is_valid_version_spec(version) {
         return Err(Error::UnsupportedVersion(version.to_string()));
     }
 
     let version_parts = version.chars().filter(|&c| c == '.').count() + 1;
     if major_version == JAVA_8.java() && version_parts == 4 || version_parts == 5 {
-        let (file_name, archive) = download_archive_for(version, os, arch).await?;
+        let (file_name, archive) = download_archive_for(version, os, arch, temp_dir).await?;
         return Ok((version.to_string(), file_name, archive));
     }
 
     let major_version = major_version.to_string();
-    let release_versions = get_release_versions(major_version.as_str(), os, arch).await?;
-    for release_version in release_versions {
-        if matches_version(&release_version, version) {
-            match download_archive_for(release_version.as_str(), os, arch).await {
-                Ok((file_name, archive)) => {
-                    return Ok((release_version, file_name, archive));
+    let release_archives = get_release_archives(major_version.as_str(), os, arch).await?;
+    let mut last_error = None;
+    for release in release_archives {
+        if matches_version(&release.version, version) {
+            let (file_name, url) = archive_location(&release.version, os, arch);
+            let Some(expected_sha256) = release.sha256 else {
+                let error =
+                    Error::ArchiveError(format!("No SHA-256 checksum found for {file_name}"));
+                warn!("Skipping release without SHA-256 checksum: {error}");
+                last_error = Some(error);
+                continue;
+            };
+            match download_verified_archive(&url, &file_name, &expected_sha256, temp_dir).await {
+                Ok(archive) => {
+                    return Ok((release.version, file_name, archive));
+                }
+                Err(error @ Error::ChecksumMismatch { .. }) => {
+                    return Err(error);
                 }
                 Err(error) => {
                     warn!("Unable to download archive: {error}");
+                    last_error = Some(error);
                 }
             }
         }
+    }
+
+    if let Some(error) = last_error {
+        return Err(error);
     }
 
     Err(Error::UnsupportedVersion(version.to_string()))
@@ -153,14 +204,16 @@ pub(crate) fn host_os_arch() -> (&'static str, &'static str) {
 ///
 /// # Errors
 ///
-/// An error will be returned if the request fails
+/// An error will be returned if the request fails or SHA-256 verification fails.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-async fn download_archive(version: &str) -> Result<(String, Vec<u8>)> {
+async fn download_archive(version: &str) -> Result<(String, DownloadedArchive)> {
     let (os, arch) = host_os_arch();
-    download_archive_for(version, os, arch).await
+    download_archive_for(version, os, arch, None).await
 }
 
-/// Download a runtime archive for the given version targeting the specified OS / architecture.
+/// Download a runtime archive for the given version targeting the specified OS / architecture,
+/// verifying its SHA-256 digest against the pinned checksum table (for default LTS releases) or
+/// the Corretto GitHub release body (for non-default releases).
 ///
 /// `os` is one of `"macos"`, `"linux"`, `"alpine-linux"`, or `"windows"`. `arch` is one of
 /// `"x64"`, `"x86"`, or `"aarch64"`. Note that internally `"macos"` is mapped to corretto's
@@ -168,27 +221,80 @@ async fn download_archive(version: &str) -> Result<(String, Vec<u8>)> {
 ///
 /// # Errors
 ///
-/// An error will be returned if the request fails
+/// An error will be returned if the request fails, if no SHA-256 checksum can be found, or if the
+/// downloaded archive does not match the expected SHA-256 digest.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) async fn download_archive_for(
     version: &str,
     os: &str,
     arch: &str,
-) -> Result<(String, Vec<u8>)> {
-    let headers = vec![("user-agent".to_string(), USER_AGENT.clone())];
+    temp_dir: Option<&Path>,
+) -> Result<(String, DownloadedArchive)> {
     let (file_name, url) = archive_location(version, os, arch);
-    debug!("Downloading archive: {url}");
-    let archive = http::get_bytes(&url, &headers, &[]).await?;
+    let expected_sha256 = resolve_expected_sha256(version, os, arch, &file_name, &url).await?;
+    let archive = download_verified_archive(&url, &file_name, &expected_sha256, temp_dir).await?;
     Ok((file_name, archive))
 }
 
-/// Construct the archive name and URL for a Corretto version and platform.
+/// Download an archive from `url` into a temporary file while computing its SHA-256 digest and
+/// fail closed if the digest does not match `expected_sha256`.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-fn archive_location(version: &str, os: &str, arch: &str) -> (String, String) {
-    let (corretto_os, corretto_arch, extension) = match os {
-        "macos" => {
+pub(crate) async fn download_verified_archive(
+    url: &str,
+    file_name: &str,
+    expected_sha256: &str,
+    temp_dir: Option<&Path>,
+) -> Result<DownloadedArchive> {
+    let headers = vec![("user-agent".to_string(), USER_AGENT.clone())];
+    debug!("Downloading archive: {url}");
+    let (archive, actual_sha256) =
+        http::download_to_temp_file(url, &headers, &[], temp_dir).await?;
+    checksums::verify_sha256(file_name, expected_sha256, &actual_sha256)?;
+    Ok(archive)
+}
+
+/// Extract the expected SHA-256 digest for `url` from `release`, failing closed if missing.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn extract_release_sha256(release: &Release, file_name: &str, url: &str) -> Result<String> {
+    release
+        .body
+        .as_deref()
+        .and_then(|body| checksums::extract_sha256_from_body(body, url))
+        .ok_or_else(|| Error::ArchiveError(format!("No SHA-256 checksum found for {file_name}")))
+}
+
+/// Resolve the expected SHA-256 digest for an explicit Corretto version and platform.
+///
+/// Checks the compiled-in pinned checksum table first (avoiding GitHub API calls for the 5
+/// default LTS versions) and falls back to querying the Corretto GitHub release tag metadata.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+async fn resolve_expected_sha256(
+    version: &str,
+    os: &str,
+    arch: &str,
+    file_name: &str,
+    url: &str,
+) -> Result<String> {
+    if let Some(sha256) = checksums::pinned_sha256(version, os, arch) {
+        return Ok(sha256.to_string());
+    }
+    let major_version = parse_major_version(version);
+    let release = get_release_by_tag(&major_version.to_string(), version).await?;
+    extract_release_sha256(&release, file_name, url)
+}
+
+/// Normalize `(os, arch)` to the canonical platform target that [`archive_location`] downloads for
+/// a given Corretto `version`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub(crate) fn normalize_os_arch<'a>(
+    version: &str,
+    os: &'a str,
+    arch: &str,
+) -> (&'a str, &'static str) {
+    match os {
+        "macos" | "macosx" => {
             let arch = if arch == "x64" { "x64" } else { "aarch64" };
-            ("macosx", arch, ".tar.gz")
+            ("macos", arch)
         }
         "windows" => {
             let major_version = parse_major_version(version);
@@ -197,12 +303,23 @@ fn archive_location(version: &str, os: &str, arch: &str) -> (String, String) {
             } else {
                 "x64"
             };
-            ("windows", arch, "-jdk.zip")
+            ("windows", arch)
         }
         _ => {
             let arch = if arch == "aarch64" { "aarch64" } else { "x64" };
-            (os, arch, ".tar.gz")
+            (os, arch)
         }
+    }
+}
+
+/// Construct the archive name and URL for a Corretto version and platform.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn archive_location(version: &str, os: &str, arch: &str) -> (String, String) {
+    let (normalized_os, corretto_arch) = normalize_os_arch(version, os, arch);
+    let (corretto_os, extension) = match normalized_os {
+        "macos" => ("macosx", ".tar.gz"),
+        "windows" => ("windows", "-jdk.zip"),
+        other => (other, ".tar.gz"),
     };
 
     let file_name = [
@@ -225,6 +342,15 @@ fn archive_location(version: &str, os: &str, arch: &str) -> (String, String) {
     (file_name, url)
 }
 
+/// Validate that a version spec consists solely of numeric dot/hyphen-separated components.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn is_valid_version_spec(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .split(['.', '-'])
+            .all(|part| !part.is_empty() && part.parse::<u32>().is_ok())
+}
+
 /// Match a complete version or a prefix ending at a version-component boundary.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn matches_version(release_version: &str, version: &str) -> bool {
@@ -234,15 +360,9 @@ fn matches_version(release_version: &str, version: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-/// Get the published release versions for a given major version and platform.
-/// Returns versions in descending numeric order.
-///
-/// # Errors
-///
-/// An error will be returned if the request fails
+/// Build the HTTP headers used for GitHub Releases API requests.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-async fn get_release_versions(major_version: &str, os: &str, arch: &str) -> Result<Vec<String>> {
-    let url = format!("https://api.github.com/repos/corretto/corretto-{major_version}/releases");
+fn github_api_headers() -> http::Headers {
     let mut headers = vec![
         ("user-agent".to_string(), USER_AGENT.clone()),
         (
@@ -253,6 +373,34 @@ async fn get_release_versions(major_version: &str, os: &str, arch: &str) -> Resu
     if let Some(token) = &*GITHUB_TOKEN {
         headers.push(("authorization".to_string(), ["Bearer ", token].concat()));
     }
+    headers
+}
+
+/// Fetch a single Corretto GitHub release by its exact tag name.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+async fn get_release_by_tag(major_version: &str, tag: &str) -> Result<Release> {
+    let url = format!(
+        "https://api.github.com/repos/corretto/corretto-{major_version}/releases/tags/{tag}"
+    );
+    let headers = github_api_headers();
+    debug!("Getting release metadata: {url}");
+    http::get_json(&url, &headers, &[]).await
+}
+
+/// Get the published release versions and SHA-256 digests for a given major version and platform.
+/// Returns releases in descending numeric order.
+///
+/// # Errors
+///
+/// An error will be returned if the request fails.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+async fn get_release_archives(
+    major_version: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Vec<ReleaseArchive>> {
+    let url = format!("https://api.github.com/repos/corretto/corretto-{major_version}/releases");
+    let headers = github_api_headers();
 
     debug!("Getting release versions: {url}");
     let mut page = 1u32;
@@ -269,18 +417,33 @@ async fn get_release_versions(major_version: &str, os: &str, arch: &str) -> Resu
         page += 1;
     }
 
-    let versions = available_release_versions(&releases, os, arch);
-    debug!("Release versions for {os}-{arch}: {versions:?}");
+    let archives = available_release_archives(&releases, os, arch);
+    debug!("Release archives for {os}-{arch}: {archives:?}");
 
-    Ok(versions)
+    Ok(archives)
+}
+
+/// Get the published release versions for a given major version and platform.
+/// Returns versions in descending numeric order.
+///
+/// # Errors
+///
+/// An error will be returned if the request fails
+#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
+async fn get_release_versions(major_version: &str, os: &str, arch: &str) -> Result<Vec<String>> {
+    Ok(get_release_archives(major_version, os, arch)
+        .await?
+        .into_iter()
+        .map(|release| release.version)
+        .collect())
 }
 
 /// Only consider archives published for this platform. Corretto normally links downloads in the
 /// release body rather than attaching GitHub assets. A release may list older builds for other
 /// platforms, so require the exact version's URL, not merely the platform name or archive filename.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-fn available_release_versions(releases: &[Release], os: &str, arch: &str) -> Vec<String> {
-    let mut versions = releases
+fn available_release_archives(releases: &[Release], os: &str, arch: &str) -> Vec<ReleaseArchive> {
+    let mut archives = releases
         .iter()
         .filter_map(|release| {
             let version = &release.tag_name;
@@ -292,21 +455,42 @@ fn available_release_versions(releases: &[Release], os: &str, arch: &str) -> Vec
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .ok()?;
             let (_, url) = archive_location(version, os, arch);
-            let published = release
+            let published_in_assets = release
                 .assets
                 .iter()
-                .any(|asset| asset.browser_download_url == url)
-                || release.body.as_deref().is_some_and(|body| {
-                    body.split(|character: char| {
-                        character.is_whitespace() || matches!(character, '(' | ')' | '<' | '>')
-                    })
-                    .any(|link| link == url)
+                .any(|asset| asset.browser_download_url == url);
+            let published_in_body = release
+                .body
+                .as_deref()
+                .is_some_and(|body| checksums::contains_exact_url(body, &url));
+            if !(published_in_assets || published_in_body) {
+                return None;
+            }
+            let sha256 = checksums::pinned_sha256(version, os, arch)
+                .map(str::to_string)
+                .or_else(|| {
+                    let body = release.body.as_deref()?;
+                    checksums::extract_sha256_from_body(body, &url)
                 });
-            published.then(|| (components, version.clone()))
+            Some((
+                components,
+                ReleaseArchive {
+                    version: version.clone(),
+                    sha256,
+                },
+            ))
         })
         .collect::<Vec<_>>();
-    versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    versions.into_iter().map(|(_, version)| version).collect()
+    archives.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    archives.into_iter().map(|(_, archive)| archive).collect()
+}
+
+#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
+fn available_release_versions(releases: &[Release], os: &str, arch: &str) -> Vec<String> {
+    available_release_archives(releases, os, arch)
+        .into_iter()
+        .map(|release| release.version)
+        .collect()
 }
 
 /// Parse the major version from a version string. Returns 0 if the major version cannot be parsed
@@ -519,7 +703,7 @@ mod tests {
         let (version, file_name, archive) = get_runtime_archive(expected_version).await?;
         assert_eq!(expected_version, version);
         assert!(file_name.contains(expected_version));
-        assert_ne!(archive, [] as [u8; 0]);
+        assert!(archive.len()? > 0);
         Ok(())
     }
 
@@ -534,7 +718,7 @@ mod tests {
         let (version, file_name, archive) = get_runtime_archive(&partial_version).await?;
         assert!(version.starts_with(&partial_version));
         assert!(file_name.contains(&partial_version));
-        assert_ne!(archive, [] as [u8; 0]);
+        assert!(archive.len()? > 0);
         Ok(())
     }
 
@@ -545,7 +729,7 @@ mod tests {
         let (version, file_name, archive) = get_runtime_archive(major_version).await?;
         assert!(version.starts_with(major_version));
         assert!(file_name.contains(major_version));
-        assert_ne!(archive, [] as [u8; 0]);
+        assert!(archive.len()? > 0);
         Ok(())
     }
 
@@ -555,7 +739,7 @@ mod tests {
         let (version, _file_name, archive) = get_runtime_archive("*").await?;
         let expected_major_version = DEFAULT_MAJOR_VERSION.to_string();
         assert!(version.starts_with(expected_major_version.as_str()));
-        assert_ne!(archive, [] as [u8; 0]);
+        assert!(archive.len()? > 0);
         Ok(())
     }
 
@@ -570,6 +754,9 @@ mod tests {
     async fn test_get_runtime_archive_invalid() {
         let result = get_runtime_archive("0").await;
         assert!(matches!(result, Err(Error::UnsupportedVersion(_))));
+
+        let traversal = get_runtime_archive("21.0.1.2.3/../../evil").await;
+        assert!(matches!(traversal, Err(Error::UnsupportedVersion(_))));
     }
 
     #[tokio::test]
@@ -577,7 +764,70 @@ mod tests {
     async fn test_download_archive() -> Result<()> {
         let version = JAVA_21_VERSION;
         let (_file_name, archive) = download_archive(version).await?;
-        assert_ne!(archive, [] as [u8; 0]);
+        assert!(archive.len()? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_available_release_archives_captures_sha256() {
+        let sha_new = "2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948";
+        let releases = [
+            release(
+                "21.0.9.11.1",
+                Some(&format!(
+                    "|[Linux x64](https://docs.aws.amazon.com)|JDK|[amazon-corretto-21.0.9.11.1-linux-x64.tar.gz](https://corretto.aws/downloads/resources/21.0.9.11.1/amazon-corretto-21.0.9.11.1-linux-x64.tar.gz)|`d57a8686739a5e1c1a5fc0a1530cb089` /<br /> `{sha_new}`|[Download](https://corretto.aws/downloads/resources/21.0.9.11.1/amazon-corretto-21.0.9.11.1-linux-x64.tar.gz.sig)|"
+                )),
+            ),
+            release(
+                "21.0.0.1.1",
+                Some(
+                    "|[Linux x64]|JDK|[amazon-corretto-21.0.0.1.1-linux-x64.tar.gz](https://corretto.aws/downloads/resources/21.0.0.1.1/amazon-corretto-21.0.0.1.1-linux-x64.tar.gz)|`d57a8686739a5e1c1a5fc0a1530cb089`||",
+                ),
+            ),
+        ];
+        assert_eq!(
+            available_release_archives(&releases, "linux", "x64"),
+            [
+                ReleaseArchive {
+                    version: "21.0.9.11.1".to_string(),
+                    sha256: Some(sha_new.to_string()),
+                },
+                ReleaseArchive {
+                    version: "21.0.0.1.1".to_string(),
+                    sha256: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_release_sha256_fails_closed_when_missing() -> Result<()> {
+        let (file_name, url) = archive_location("21.0.9.11.1", "linux", "x64");
+        let sha = "2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948";
+        let with_sha = release(
+            "21.0.9.11.1",
+            Some(&format!(
+                "|[Linux x64]|JDK|[{file_name}]({url})|`d57a8686739a5e1c1a5fc0a1530cb089` /<br /> `{sha}`||"
+            )),
+        );
+        assert_eq!(extract_release_sha256(&with_sha, &file_name, &url)?, sha);
+
+        let without_sha = release(
+            "21.0.9.11.1",
+            Some(&format!(
+                "|[Linux x64]|JDK|[{file_name}]({url})|`d57a8686739a5e1c1a5fc0a1530cb089`||"
+            )),
+        );
+        assert!(matches!(
+            extract_release_sha256(&without_sha, &file_name, &url),
+            Err(Error::ArchiveError(message)) if message.contains(&file_name)
+        ));
+
+        let empty_body = release("21.0.9.11.1", None);
+        assert!(matches!(
+            extract_release_sha256(&empty_body, &file_name, &url),
+            Err(Error::ArchiveError(_))
+        ));
         Ok(())
     }
 
