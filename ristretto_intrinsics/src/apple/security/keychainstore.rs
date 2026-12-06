@@ -1174,7 +1174,6 @@ fn signed_to_bytes(bytes: &[i8]) -> Vec<u8> {
     bytes.iter().map(|&byte| byte.cast_unsigned()).collect()
 }
 
-#[expect(clippy::too_many_lines)]
 async fn scan_keychain_impl<T: Thread + 'static>(
     thread: Arc<T>,
     receiver: Value,
@@ -1183,9 +1182,18 @@ async fn scan_keychain_impl<T: Thread + 'static>(
     if receiver.is_null() {
         return Ok(None);
     }
-    let keychain = state(thread.as_ref())?;
     let scanned = security_ffi::scan_keychain(store_name.as_deref());
+    install_keychain_entries(&thread, &receiver, scanned).await?;
+    Ok(None)
+}
 
+#[expect(clippy::too_many_lines)]
+async fn install_keychain_entries<T: Thread + 'static>(
+    thread: &Arc<T>,
+    receiver: &Value,
+    scanned: security_ffi::ScanResults,
+) -> Result<()> {
+    let keychain = state(thread.as_ref())?;
     let vm = thread.vm()?;
     let base_class = thread.class("apple/security/KeychainStore").await?;
     let trusted_cert_method_with_trust = base_class.method(
@@ -1204,7 +1212,7 @@ async fn scan_keychain_impl<T: Thread + 'static>(
 
         for entry in scanned.trusted_certs {
             let cert_handle = keychain.insert(entry.cert_ref);
-            let alias = entry.alias.to_object(&thread).await?;
+            let alias = entry.alias.to_object(thread).await?;
             let der_value = Value::try_new_object_async(
                 vm.garbage_collector(),
                 Reference::from(bytes_to_signed(&entry.der)),
@@ -1215,7 +1223,7 @@ async fn scan_keychain_impl<T: Thread + 'static>(
                 let trust_list = thread.object("java/util/ArrayList", "", &[]).await?;
                 for token in entry.trust_tokens {
                     let elem = match token {
-                        Some(text) => text.to_object(&thread).await?,
+                        Some(text) => text.to_object(thread).await?,
                         None => Value::Object(None),
                     };
                     let _ = thread
@@ -1286,7 +1294,7 @@ async fn scan_keychain_impl<T: Thread + 'static>(
             let der_2d_ref = Reference::try_from((byte_2d_class.clone(), der_elements))?;
             let der_2d_val =
                 Value::try_new_object_async(vm.garbage_collector(), der_2d_ref).await?;
-            let alias = entry.alias.to_object(&thread).await?;
+            let alias = entry.alias.to_object(thread).await?;
 
             let _ = thread
                 .execute(
@@ -1305,7 +1313,7 @@ async fn scan_keychain_impl<T: Thread + 'static>(
         }
     }
 
-    Ok(None)
+    Ok(())
 }
 
 #[intrinsic_method(
@@ -1471,71 +1479,51 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(clippy::too_many_lines)]
     async fn test_root_keychain_store_loads_system_roots_java25() -> Result<()> {
-        // Verify full native Security.framework scan of macOS SystemRootCertificates.keychain.
-        let scanned = security_ffi::scan_keychain(Some("ROOT"));
-        assert_ne!(
-            scanned.trusted_certs.len(),
-            0,
-            "expected macOS SystemRootCertificates.keychain to contain trusted roots"
+        let (vm, _) = crate::test::thread().await?;
+        let root_store = vm
+            .object("apple/security/KeychainStore$ROOT", "", &[] as &[Value])
+            .await?;
+        verify_trusted_entries(&vm, root_store).await
+    }
+
+    #[tokio::test]
+    async fn legacy_keychain_accepts_the_same_system_root_certificates() -> Result<()> {
+        let (vm, _) = crate::test::java8_thread().await?;
+        let store = vm
+            .object("apple/security/KeychainStore", "", &[] as &[Value])
+            .await?;
+        verify_trusted_entries(&vm, store).await
+    }
+
+    async fn verify_trusted_entries(vm: &Arc<ristretto_vm::VM>, root_store: Value) -> Result<()> {
+        let mut scanned = security_ffi::scan_keychain(Some("ROOT"));
+        assert!(
+            !scanned.trusted_certs.is_empty(),
+            "expected system root certificates"
         );
         for entry in &scanned.trusted_certs {
-            assert_ne!(entry.alias, "");
+            assert!(!entry.alias.is_empty());
             assert_eq!(entry.der.first(), Some(&0x30));
             if !entry.trust_tokens.is_empty() {
                 assert_eq!(entry.trust_tokens.last(), Some(&None));
             }
         }
-
-        // Feed a bounded sample of real system root certs through `KeychainStore$ROOT`
-        // `createTrustedCertEntry` so debug-mode interpreter tests stay fast while exercising
-        // full Java X.509 certificate parsing, trust-setting parsing, and KeyStore entry APIs.
-        let (vm, thread) = crate::test::thread().await?;
-        let root_store = vm
-            .object("apple/security/KeychainStore$ROOT", "", &[] as &[Value])
-            .await?;
-        let sample_count = scanned.trusted_certs.len().min(3);
-        let keychain = state(thread.as_ref())?;
-        for entry in scanned.trusted_certs.into_iter().take(sample_count) {
-            let cert_handle = keychain.insert(entry.cert_ref);
-            let alias = entry.alias.to_object(&thread).await?;
-            let der_value = Value::try_new_object_async(
-                vm.garbage_collector(),
-                Reference::from(bytes_to_signed(&entry.der)),
-            )
-            .await?;
-            let trust_list = vm
-                .object("java/util/ArrayList", "", &[] as &[Value])
-                .await?;
-            for token in entry.trust_tokens {
-                let elem = match token {
-                    Some(text) => text.to_object(&thread).await?,
-                    None => Value::Object(None),
-                };
-                let _ = vm
-                    .invoke(
-                        "java/util/ArrayList",
-                        "add(Ljava/lang/Object;)Z",
-                        &[trust_list.clone(), elem],
-                    )
-                    .await?;
-            }
-            let _ = vm
-                .invoke(
-                    "apple/security/KeychainStore",
-                    "createTrustedCertEntry(Ljava/lang/String;Ljava/util/List;JJ[B)V",
-                    &[
-                        root_store.clone(),
-                        alias,
-                        trust_list,
-                        Value::Long(cert_handle),
-                        Value::Long(entry.creation_ms),
-                        der_value,
-                    ],
-                )
-                .await?;
-        }
+        // Parsing every system certificate is expensive in debug builds.
+        scanned.trusted_certs.truncate(3);
+        let expected_der: Vec<_> = scanned
+            .trusted_certs
+            .iter()
+            .map(|entry| entry.der.clone())
+            .collect();
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("primordial thread")
+            .thread
+            .clone();
+        install_keychain_entries(&thread, &root_store, scanned).await?;
 
         let size = vm
             .invoke(
@@ -1588,7 +1576,12 @@ mod tests {
             )
             .await?
             .expect("cert");
-        assert!(!cert.is_null());
+        let cert_class = cert.as_object_ref()?.class().name().to_string();
+        let encoded = vm
+            .invoke(cert_class, "getEncoded()[B", &[cert])
+            .await?
+            .expect("encoded certificate");
+        assert!(expected_der.contains(&signed_to_bytes(&encoded.as_byte_vec_ref()?)));
         Ok(())
     }
 

@@ -709,3 +709,78 @@ cont
         );
     }
 }
+
+#[test]
+fn popping_a_stepped_frame_repeats_the_call_and_stop_delivers_the_selected_throwable() {
+    use ristretto_jdb::{DebugSession, JdwpClient, LaunchConfig, LaunchingConnector};
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let source = r#"public class Replay {
+        static int calls;
+        static int read(RuntimeException problem) {
+            calls++;
+            return calls + 2; // BREAK
+        }
+        public static void main(String[] args) {
+            RuntimeException problem = new IllegalStateException("from debugger");
+            try { System.out.println("unexpected result " + read(problem)); }
+            catch (RuntimeException caught) {
+                System.out.println("calls=" + calls + " same=" + (caught == problem));
+            }
+        }
+    }"#;
+    let dir = compile_app(&javac, "Replay", source).expect("compile Replay");
+    let mut cfg = LaunchConfig::new("Replay");
+    cfg.java_bin = Some(java);
+    cfg.vm_options = vec!["-cp".into(), dir.path().to_string_lossy().into_owned()];
+    let (transport, process) = LaunchingConnector::launch(&cfg).expect("launch");
+    let client = JdwpClient::connect(Box::new(transport)).expect("JDWP handshake");
+    let mut session = DebugSession::new(client);
+    let timeout = Some(Duration::from_secs(10));
+    session.wait_for_stop(timeout).expect("VM start");
+    let line = line_of(source, "// BREAK").expect("return statement");
+    session
+        .set_breakpoint_at_line("Replay", line)
+        .expect("breakpoint");
+    session.cont().expect("continue");
+    session.wait_for_stop(timeout).expect("first call");
+    let thread = session.current_thread().expect("event thread");
+    let script = format!(
+        "print calls\nstepi\npop\nwhere\ncont\nprint calls\nclear Replay:{line}\nkill 0x{thread:x} problem\ncont\n"
+    );
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    assert_eq!(
+        ristretto_jdb::cli::run_with_session(
+            session,
+            Cursor::new(script),
+            &mut output,
+            &mut errors
+        ),
+        0
+    );
+    let output = String::from_utf8(output).expect("debugger output");
+    assert!(
+        errors.is_empty(),
+        "{}\n{output}",
+        String::from_utf8_lossy(&errors)
+    );
+    for expected in [
+        "calls = 1",
+        "Step completed:",
+        "Popped frame.",
+        "[1] Replay.main",
+        "calls = 2",
+        "killed thread 0x",
+        "The application exited",
+    ] {
+        assert!(output.contains(expected), "{expected} in {output}");
+    }
+    let (status, stdout, stderr) = process.wait_with_output().expect("wait for Replay");
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "calls=2 same=true");
+}

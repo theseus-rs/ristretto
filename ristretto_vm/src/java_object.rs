@@ -1015,6 +1015,10 @@ mod tests {
         Ok(())
     }
 
+    fn same_reference(left: &Value, right: &Value) -> bool {
+        matches!((left, right), (Value::Object(Some(left)), Value::Object(Some(right))) if left.ptr_eq(right))
+    }
+
     #[tokio::test]
     async fn test_java8_class_loader_mirrors() -> Result<()> {
         let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
@@ -1033,10 +1037,6 @@ mod tests {
             )
             .await?;
         assert!(!system.is_null());
-        let same_reference = |left: &Value, right: &Value| {
-            matches!((left, right), (Value::Object(Some(left)), Value::Object(Some(right)))
-                if left.ptr_eq(right))
-        };
 
         // Use fresh Rust loaders to exercise both conversion paths before caching.
         let loader = ClassLoader::new_builtin(
@@ -1068,6 +1068,64 @@ mod tests {
                 .await?
                 .is_null()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_loader_mirrors_preserve_parentage_and_unnamed_module_identity() -> Result<()> {
+        use ristretto_classloader::ClassPath;
+
+        let (vm, _) = crate::test::thread().await?;
+        let thread = vm.primordial_thread().await?;
+        for intrinsic_api in [false, true] {
+            let parent = ClassLoader::new("custom-parent", ClassPath::new(Vec::new()));
+            let child = ClassLoader::new("custom-child", ClassPath::new(Vec::new()));
+            child.set_parent(Some(parent.clone())).await;
+            let mirror = if intrinsic_api {
+                ristretto_types::JavaObject::to_object(&child, thread.as_ref()).await?
+            } else {
+                child.to_object(&thread).await?
+            };
+            let parent_mirror = parent.to_object(&thread).await?;
+            assert!(same_reference(&mirror, &child.to_object(&thread).await?));
+            for (loader, name) in [(&mirror, "custom-child"), (&parent_mirror, "custom-parent")] {
+                let args = std::slice::from_ref(loader);
+                assert_eq!(
+                    thread
+                        .try_invoke("java/lang/ClassLoader", "getName()Ljava/lang/String;", args)
+                        .await?
+                        .as_string()?,
+                    name
+                );
+                let unnamed = thread
+                    .try_invoke(
+                        "java/lang/ClassLoader",
+                        "getUnnamedModule()Ljava/lang/Module;",
+                        args,
+                    )
+                    .await?;
+                assert!(unnamed.as_object_ref()?.value("name")?.is_null());
+                assert!(same_reference(
+                    &unnamed.as_object_ref()?.value("loader")?,
+                    loader
+                ));
+                assert!(same_reference(
+                    &unnamed,
+                    &thread
+                        .try_invoke(
+                            "java/lang/ClassLoader",
+                            "getUnnamedModule()Ljava/lang/Module;",
+                            args
+                        )
+                        .await?
+                ));
+            }
+            assert!(same_reference(
+                &mirror.as_object_ref()?.value("parent")?,
+                &parent_mirror
+            ));
+            assert!(parent_mirror.as_object_ref()?.value("parent")?.is_null());
+        }
         Ok(())
     }
 

@@ -328,6 +328,54 @@ fn fallback_linker_end_to_end() -> Result<()> {
     })
 }
 
+#[test]
+fn fallback_linker_matches_the_host_for_callback_and_buffer_layouts() -> Result<()> {
+    let home = common::java::home(JAVA_25_VERSION)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for (name, source) in [
+        (
+            "fallback_scalar_callbacks",
+            include_str!("../../tests/conformance/api/foreign/ffm/linker_upcalls/Test.java"),
+        ),
+        (
+            "fallback_nested_callbacks",
+            include_str!(
+                "../../tests/conformance/api/foreign/ffm/linker_nested_upcalls_and_critical_arrays/Test.java"
+            ),
+        ),
+        (
+            "fallback_structs",
+            include_str!(
+                "../../tests/conformance/api/foreign/ffm/linker_structs_and_capture_state/Test.java"
+            ),
+        ),
+    ] {
+        let classes = compile_java_source(JAVA_25_VERSION, name, source, &[])?;
+        let mut java = common::java::command(&home, "java");
+        java.arg("--enable-native-access=ALL-UNNAMED")
+            .arg("-cp")
+            .arg(&classes)
+            .arg("Test");
+        let expected = common::process::run(&mut java, Duration::from_secs(45))?;
+        assert_eq!(expected.exit_code, Some(0), "{name}: {}", expected.stderr);
+        let output = SharedBuffer::default();
+        let config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&classes)))
+            .main_class("Test")
+            .add_system_property("jdk.internal.foreign.CABI", "FALLBACK")
+            .stdout(Arc::new(tokio::sync::Mutex::new(output.clone())))
+            .build()?;
+        runtime.block_on(async { VM::new(config).await?.invoke_main(&[] as &[&str]).await })?;
+        assert_eq!(
+            output.into_string(),
+            expected.stdout.replace("\r\n", "\n"),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
 const ABI_STRUCTS_AND_FOREIGN_THREAD_SOURCE: &str = r#"
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
