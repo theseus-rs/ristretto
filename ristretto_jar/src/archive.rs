@@ -8,6 +8,7 @@ use crate::module::{
 };
 use crate::timestamp::{JarTimestamp, format_zip_datetime_verbose};
 use indexmap::IndexMap;
+use ristretto_classfile::JAVA_9;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Display};
 use std::fs::{self, File};
@@ -1423,7 +1424,7 @@ pub fn update_jar_bytes(
 ///
 /// Returns [`Error::InvalidRelease`] if `version < 9`.
 pub fn validate_release_version(version: u16) -> Result<u16> {
-    if version < 9 {
+    if version < JAVA_9.java() {
         return Err(Error::InvalidRelease(version.to_string()));
     }
     Ok(version)
@@ -1440,7 +1441,7 @@ fn is_versioned_module_info(name: &str) -> bool {
     name.strip_prefix("META-INF/versions/")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(ver, inner)| {
-            ver.parse::<u16>().is_ok_and(|v| v >= 9) && inner == MODULE_INFO_ENTRY_NAME
+            ver.parse::<u16>().is_ok_and(|v| v >= JAVA_9.java()) && inner == MODULE_INFO_ENTRY_NAME
         })
 }
 

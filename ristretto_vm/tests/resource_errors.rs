@@ -11,6 +11,7 @@ mod common;
 
 use common::{java, process};
 use regex::Regex;
+use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::Result;
 use serde::Serialize;
@@ -22,7 +23,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const VERSIONS: &[u8] = &[8, 11, 17, 21, 25];
+const VERSIONS: &[u16] = &[
+    JAVA_8.java(),
+    JAVA_11.java(),
+    JAVA_17.java(),
+    JAVA_21.java(),
+    JAVA_25.java(),
+];
 const MEMORY_CASES: &[&str] = &[
     "heap-object",
     "heap-reference",
@@ -144,7 +151,7 @@ impl Mode {
 struct Options {
     root: PathBuf,
     output: PathBuf,
-    versions: Vec<u8>,
+    versions: Vec<u16>,
     filter: Regex,
     timeout: Duration,
     skip_native: bool,
@@ -200,12 +207,12 @@ impl Options {
     }
 }
 
-fn parse_versions(value: &str) -> Result<Vec<u8>> {
+fn parse_versions(value: &str) -> Result<Vec<u16>> {
     let mut versions = Vec::new();
     for part in value.split(',') {
         let version = part
             .trim()
-            .parse::<u8>()
+            .parse::<u16>()
             .map_err(|error| InternalError(error.to_string()))?;
         if !VERSIONS.contains(&version) || versions.contains(&version) {
             return Err(InternalError(
@@ -227,7 +234,7 @@ enum Status {
 
 #[derive(Debug, Serialize)]
 struct CaseResult {
-    version: u8,
+    version: u16,
     test: String,
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,7 +376,7 @@ fn run_matrix(options: &Options, report: &mut Report) -> Result<()> {
     Ok(())
 }
 
-fn jdk_home(version: u8) -> Result<PathBuf> {
+fn jdk_home(version: u16) -> Result<PathBuf> {
     for variable in [
         format!("JAVA{version}_HOME"),
         format!("JAVA_HOME_{version}_X64"),
@@ -393,13 +400,13 @@ fn jdk_home(version: u8) -> Result<PathBuf> {
     java::home(&version.to_string())
 }
 
-fn validate_jdk(version: u8, banner: &str) -> Result<()> {
+fn validate_jdk(version: u16, banner: &str) -> Result<()> {
     let pattern = Regex::new(r#"version "(?:1\.)?(\d+)"#)
         .map_err(|error| InternalError(error.to_string()))?;
     let major = pattern
         .captures(banner)
         .and_then(|captures| captures.get(1))
-        .and_then(|major| major.as_str().parse::<u8>().ok());
+        .and_then(|major| major.as_str().parse::<u16>().ok());
     if major != Some(version)
         || !banner.contains("64-Bit")
         || !banner.contains("OpenJDK")
@@ -438,7 +445,7 @@ fn compile_native(options: &Options, home: &Path, library: &Path) -> Result<()> 
 fn run_family(
     options: &Options,
     report: &mut Report,
-    version: u8,
+    version: u16,
     home: &Path,
     native: &Path,
     family: Family,
@@ -483,7 +490,7 @@ fn run_family(
             if reason.is_none() {
                 let mut java = java::command(home, "java");
                 java.args(jvm_flags(version, family, case, mode));
-                if version >= 25 {
+                if version >= JAVA_25.java() {
                     java.args([
                         "--enable-native-access=ALL-UNNAMED",
                         "--sun-misc-unsafe-memory-access=allow",
@@ -525,8 +532,8 @@ fn run_family(
     Ok(())
 }
 
-fn skip_reason(version: u8, case: &str, skip_native: bool) -> Option<&'static str> {
-    if case == "virtual-thread" && version < 21 {
+fn skip_reason(version: u16, case: &str, skip_native: bool) -> Option<&'static str> {
+    if case == "virtual-thread" && version < JAVA_21.java() {
         Some("virtual threads require Java 21+")
     } else if skip_native && matches!(case, "jni" | "native-thread") {
         Some("explicit RISTRETTO_RESOURCE_SKIP_NATIVE=1")
@@ -543,7 +550,7 @@ fn passed(output: &process::Output, expected: &str) -> bool {
     output.success() && passes.next() == Some(expected) && passes.next().is_none()
 }
 
-fn jvm_flags(version: u8, family: Family, case: &str, mode: Mode) -> Vec<String> {
+fn jvm_flags(version: u16, family: Family, case: &str, mode: Mode) -> Vec<String> {
     let heap = if case == "compressed-class-space" {
         "128m"
     } else if family == Family::Stack || matches!(case, "metaspace" | "constant-pool") {
@@ -553,11 +560,12 @@ fn jvm_flags(version: u8, family: Family, case: &str, mode: Mode) -> Vec<String>
     };
     // Use a small stack so compiled recursion overflows before the fixture's depth limit.
     // HotSpot 8 on Apple Silicon requires at least 640 KiB to start.
-    let stack = if version == 8 && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "-Xss640k"
-    } else {
-        "-Xss256k"
-    };
+    let stack =
+        if version == JAVA_8.java() && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "-Xss640k"
+        } else {
+            "-Xss256k"
+        };
     let mut flags = vec![
         "-Xms16m".to_string(),
         format!("-Xmx{heap}"),
@@ -637,11 +645,11 @@ fn validates_versions_and_jvm_identity() -> Result<()> {
         assert!(parse_versions(invalid).is_err());
     }
     let java8 = "openjdk version \"1.8.0_502\"\nOpenJDK 64-Bit Server VM";
-    assert!(validate_jdk(8, java8).is_ok());
-    assert!(validate_jdk(11, java8).is_err());
-    assert!(validate_jdk(8, "openjdk version \"1.8.0_502\"\nOpenJ9 VM").is_err());
-    assert!(skip_reason(17, "virtual-thread", false).is_some());
-    assert!(skip_reason(21, "virtual-thread", false).is_none());
-    assert!(skip_reason(25, "jni", true).is_some());
+    assert!(validate_jdk(JAVA_8.java(), java8).is_ok());
+    assert!(validate_jdk(JAVA_11.java(), java8).is_err());
+    assert!(validate_jdk(JAVA_8.java(), "openjdk version \"1.8.0_502\"\nOpenJ9 VM").is_err());
+    assert!(skip_reason(JAVA_17.java(), "virtual-thread", false).is_some());
+    assert!(skip_reason(JAVA_21.java(), "virtual-thread", false).is_none());
+    assert!(skip_reason(JAVA_25.java(), "jni", true).is_some());
     Ok(())
 }

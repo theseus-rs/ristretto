@@ -64,6 +64,40 @@ pub const JAVA_26: Version = Version::Java26 { minor: 0 };
 /// Java 27 class file version.
 pub const JAVA_27: Version = Version::Java27 { minor: 0 };
 
+/// The offset between a Java major release version and its `ClassFile` major version.
+///
+/// Java 1.0 has class file major version 45 (`1 + 44`), Java 8 has major version 52 (`8 + 44`),
+/// and so on.
+pub const CLASS_FILE_MAJOR_VERSION_OFFSET: u16 = 44;
+
+const JAVA_1_0_2_MAJOR: u16 = 45;
+const JAVA_1_2_MAJOR: u16 = 46;
+const JAVA_1_3_MAJOR: u16 = 47;
+const JAVA_1_4_MAJOR: u16 = 48;
+const JAVA_5_MAJOR: u16 = 49;
+const JAVA_6_MAJOR: u16 = 50;
+const JAVA_7_MAJOR: u16 = 51;
+const JAVA_8_MAJOR: u16 = 52;
+const JAVA_9_MAJOR: u16 = 53;
+const JAVA_10_MAJOR: u16 = 54;
+const JAVA_11_MAJOR: u16 = 55;
+const JAVA_12_MAJOR: u16 = 56;
+const JAVA_13_MAJOR: u16 = 57;
+const JAVA_14_MAJOR: u16 = 58;
+const JAVA_15_MAJOR: u16 = 59;
+const JAVA_16_MAJOR: u16 = 60;
+const JAVA_17_MAJOR: u16 = 61;
+const JAVA_18_MAJOR: u16 = 62;
+const JAVA_19_MAJOR: u16 = 63;
+const JAVA_20_MAJOR: u16 = 64;
+const JAVA_21_MAJOR: u16 = 65;
+const JAVA_22_MAJOR: u16 = 66;
+const JAVA_23_MAJOR: u16 = 67;
+const JAVA_24_MAJOR: u16 = 68;
+const JAVA_25_MAJOR: u16 = 69;
+const JAVA_26_MAJOR: u16 = 70;
+const JAVA_27_MAJOR: u16 = 71;
+
 /// Minor version number that indicates a Java preview release.
 ///
 /// The value 65535 (0xFFFF) is used to indicate a preview version of Java.
@@ -191,33 +225,33 @@ impl Version {
         }
 
         let version = match major {
-            45 => Self::Java1_0_2 { minor },
-            46 => Self::Java1_2 { minor },
-            47 => Self::Java1_3 { minor },
-            48 => Self::Java1_4 { minor },
-            49 => Self::Java5 { minor },
-            50 => Self::Java6 { minor },
-            51 => Self::Java7 { minor },
-            52 => Self::Java8 { minor },
-            53 => Self::Java9 { minor },
-            54 => Self::Java10 { minor },
-            55 => Self::Java11 { minor },
-            56 => Self::Java12 { minor },
-            57 => Self::Java13 { minor },
-            58 => Self::Java14 { minor },
-            59 => Self::Java15 { minor },
-            60 => Self::Java16 { minor },
-            61 => Self::Java17 { minor },
-            62 => Self::Java18 { minor },
-            63 => Self::Java19 { minor },
-            64 => Self::Java20 { minor },
-            65 => Self::Java21 { minor },
-            66 => Self::Java22 { minor },
-            67 => Self::Java23 { minor },
-            68 => Self::Java24 { minor },
-            69 => Self::Java25 { minor },
-            70 => Self::Java26 { minor },
-            71 => Self::Java27 { minor },
+            JAVA_1_0_2_MAJOR => Self::Java1_0_2 { minor },
+            JAVA_1_2_MAJOR => Self::Java1_2 { minor },
+            JAVA_1_3_MAJOR => Self::Java1_3 { minor },
+            JAVA_1_4_MAJOR => Self::Java1_4 { minor },
+            JAVA_5_MAJOR => Self::Java5 { minor },
+            JAVA_6_MAJOR => Self::Java6 { minor },
+            JAVA_7_MAJOR => Self::Java7 { minor },
+            JAVA_8_MAJOR => Self::Java8 { minor },
+            JAVA_9_MAJOR => Self::Java9 { minor },
+            JAVA_10_MAJOR => Self::Java10 { minor },
+            JAVA_11_MAJOR => Self::Java11 { minor },
+            JAVA_12_MAJOR => Self::Java12 { minor },
+            JAVA_13_MAJOR => Self::Java13 { minor },
+            JAVA_14_MAJOR => Self::Java14 { minor },
+            JAVA_15_MAJOR => Self::Java15 { minor },
+            JAVA_16_MAJOR => Self::Java16 { minor },
+            JAVA_17_MAJOR => Self::Java17 { minor },
+            JAVA_18_MAJOR => Self::Java18 { minor },
+            JAVA_19_MAJOR => Self::Java19 { minor },
+            JAVA_20_MAJOR => Self::Java20 { minor },
+            JAVA_21_MAJOR => Self::Java21 { minor },
+            JAVA_22_MAJOR => Self::Java22 { minor },
+            JAVA_23_MAJOR => Self::Java23 { minor },
+            JAVA_24_MAJOR => Self::Java24 { minor },
+            JAVA_25_MAJOR => Self::Java25 { minor },
+            JAVA_26_MAJOR => Self::Java26 { minor },
+            JAVA_27_MAJOR => Self::Java27 { minor },
             _ => return Err(InvalidVersion { major, minor }),
         };
 
@@ -239,35 +273,35 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn major(&self) -> u16 {
+    pub const fn major(&self) -> u16 {
         match self {
-            Self::Java1_0_2 { .. } | Self::Java1_1 { .. } => 45,
-            Self::Java1_2 { .. } => 46,
-            Self::Java1_3 { .. } => 47,
-            Self::Java1_4 { .. } => 48,
-            Self::Java5 { .. } => 49,
-            Self::Java6 { .. } => 50,
-            Self::Java7 { .. } => 51,
-            Self::Java8 { .. } => 52,
-            Self::Java9 { .. } => 53,
-            Self::Java10 { .. } => 54,
-            Self::Java11 { .. } => 55,
-            Self::Java12 { .. } => 56,
-            Self::Java13 { .. } => 57,
-            Self::Java14 { .. } => 58,
-            Self::Java15 { .. } => 59,
-            Self::Java16 { .. } => 60,
-            Self::Java17 { .. } => 61,
-            Self::Java18 { .. } => 62,
-            Self::Java19 { .. } => 63,
-            Self::Java20 { .. } => 64,
-            Self::Java21 { .. } => 65,
-            Self::Java22 { .. } => 66,
-            Self::Java23 { .. } => 67,
-            Self::Java24 { .. } => 68,
-            Self::Java25 { .. } => 69,
-            Self::Java26 { .. } => 70,
-            Self::Java27 { .. } => 71,
+            Self::Java1_0_2 { .. } | Self::Java1_1 { .. } => JAVA_1_0_2_MAJOR,
+            Self::Java1_2 { .. } => JAVA_1_2_MAJOR,
+            Self::Java1_3 { .. } => JAVA_1_3_MAJOR,
+            Self::Java1_4 { .. } => JAVA_1_4_MAJOR,
+            Self::Java5 { .. } => JAVA_5_MAJOR,
+            Self::Java6 { .. } => JAVA_6_MAJOR,
+            Self::Java7 { .. } => JAVA_7_MAJOR,
+            Self::Java8 { .. } => JAVA_8_MAJOR,
+            Self::Java9 { .. } => JAVA_9_MAJOR,
+            Self::Java10 { .. } => JAVA_10_MAJOR,
+            Self::Java11 { .. } => JAVA_11_MAJOR,
+            Self::Java12 { .. } => JAVA_12_MAJOR,
+            Self::Java13 { .. } => JAVA_13_MAJOR,
+            Self::Java14 { .. } => JAVA_14_MAJOR,
+            Self::Java15 { .. } => JAVA_15_MAJOR,
+            Self::Java16 { .. } => JAVA_16_MAJOR,
+            Self::Java17 { .. } => JAVA_17_MAJOR,
+            Self::Java18 { .. } => JAVA_18_MAJOR,
+            Self::Java19 { .. } => JAVA_19_MAJOR,
+            Self::Java20 { .. } => JAVA_20_MAJOR,
+            Self::Java21 { .. } => JAVA_21_MAJOR,
+            Self::Java22 { .. } => JAVA_22_MAJOR,
+            Self::Java23 { .. } => JAVA_23_MAJOR,
+            Self::Java24 { .. } => JAVA_24_MAJOR,
+            Self::Java25 { .. } => JAVA_25_MAJOR,
+            Self::Java26 { .. } => JAVA_26_MAJOR,
+            Self::Java27 { .. } => JAVA_27_MAJOR,
         }
     }
 
@@ -288,7 +322,7 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn minor(&self) -> u16 {
+    pub const fn minor(&self) -> u16 {
         match self {
             Self::Java1_0_2 { minor }
             | Self::Java1_1 { minor }
@@ -339,8 +373,8 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn java(&self) -> u16 {
-        self.major() - 44
+    pub const fn java(&self) -> u16 {
+        self.major() - CLASS_FILE_MAJOR_VERSION_OFFSET
     }
 
     /// Returns true if the current major version supports the given version.
@@ -364,7 +398,7 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn supports(&self, version: &Self) -> bool {
+    pub const fn supports(&self, version: &Self) -> bool {
         self.major() >= version.major()
     }
 
@@ -386,7 +420,7 @@ impl Version {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     #[must_use]
-    pub fn is_preview(&self) -> bool {
+    pub const fn is_preview(&self) -> bool {
         self.major() >= JAVA_12.major() && self.minor() == JAVA_PREVIEW_MINOR_VERSION
     }
 
@@ -637,15 +671,16 @@ impl VersionSpecification {
 mod test {
     use super::*;
 
-    const MIN_MAJOR: u16 = 45;
-    const MAX_MAJOR: u16 = 71;
+    const MIN_MAJOR: u16 = JAVA_1_0_2.major();
+    const MAX_MAJOR: u16 = JAVA_27.major();
 
     #[test]
     fn all_known_versions() -> Result<()> {
         let versions = [
             JAVA_1_0_2, JAVA_1_1, JAVA_1_2, JAVA_1_3, JAVA_1_4, JAVA_5, JAVA_6, JAVA_7, JAVA_8,
             JAVA_9, JAVA_10, JAVA_11, JAVA_12, JAVA_13, JAVA_14, JAVA_15, JAVA_16, JAVA_17,
-            JAVA_18, JAVA_19, JAVA_20, JAVA_21, JAVA_22, JAVA_23, JAVA_24, JAVA_25,
+            JAVA_18, JAVA_19, JAVA_20, JAVA_21, JAVA_22, JAVA_23, JAVA_24, JAVA_25, JAVA_26,
+            JAVA_27,
         ];
 
         for (index, version) in versions.iter().enumerate() {
@@ -659,7 +694,10 @@ mod test {
             assert!(version.to_string().starts_with("Java "));
             assert_eq!(major, MIN_MAJOR + index);
             assert_eq!(version.minor(), 0);
-            assert_eq!(version.java(), version.major() - 44);
+            assert_eq!(
+                version.java(),
+                version.major() - CLASS_FILE_MAJOR_VERSION_OFFSET
+            );
         }
 
         Ok(())
@@ -689,10 +727,10 @@ mod test {
         );
         assert_eq!(
             Err(InvalidVersion {
-                major: 56,
+                major: JAVA_12.major(),
                 minor: 42
             }),
-            Version::from(56, 42)
+            Version::from(JAVA_12.major(), 42)
         );
     }
 

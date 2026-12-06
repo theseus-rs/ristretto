@@ -5,7 +5,7 @@ use crate::analyzer::ArchiveInput;
 use crate::error::{Error, Result};
 use crate::extractor::{ExtractedClass, extract_bytes};
 use crate::module_info::{ModuleDescriptor, ModuleIndex};
-use ristretto_classfile::ClassFile;
+use ristretto_classfile::{ClassFile, JAVA_9};
 use ristretto_jimage::Image;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -713,7 +713,10 @@ fn load_jar_archive(
             let Ok(entry_version) = ver_str.parse::<u16>() else {
                 continue;
             };
-            if entry_version < 9 || entry_version > target_version || rel_class.is_empty() {
+            if entry_version < JAVA_9.java()
+                || entry_version > target_version
+                || rel_class.is_empty()
+            {
                 continue;
             }
             let replace = selected_classes
