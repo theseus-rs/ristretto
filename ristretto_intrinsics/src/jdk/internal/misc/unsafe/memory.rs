@@ -66,8 +66,8 @@ pub fn copy_memory_0<T: Thread + 'static>(
     match (src_is_null, dst_is_null) {
         (true, true) => {
             // native-to-native
-            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes);
-            foreign_memory::write_bytes(native_mem, destination_offset, &data);
+            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes)?;
+            foreign_memory::write_bytes(native_mem, destination_offset, &data)?;
         }
         (false, true) => {
             // array-to-native
@@ -81,7 +81,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
                 if copy_len > 0 {
                     let source_bytes =
                         bounds::range(src_bytes, src_off..src_off + copy_len, "copyMemory0")?;
-                    foreign_memory::write_bytes(native_mem, destination_offset, source_bytes);
+                    foreign_memory::write_bytes(native_mem, destination_offset, source_bytes)?;
                 }
             }
         }
@@ -90,7 +90,7 @@ pub fn copy_memory_0<T: Thread + 'static>(
             let Value::Object(Some(dst_ref)) = &destination else {
                 return Ok(None);
             };
-            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes);
+            let data = foreign_memory::read_bytes(native_mem, source_offset, bytes)?;
             let mut guard = dst_ref.as_reference_mut()?;
             if let Some(dst_bytes) = guard.as_bytes_mut() {
                 let dst_off = usize::try_from(destination_offset)?;
@@ -181,7 +181,7 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
 
     // Read source bytes (supporting both null-base native memory and heap primitive arrays)
     let src_slice_owned: Vec<u8> = if src.is_null() {
-        foreign_memory::read_bytes(native_mem, src_offset_raw, bytes)
+        foreign_memory::read_bytes(native_mem, src_offset_raw, bytes)?
     } else {
         let src_offset = usize::try_from(src_offset_raw)?;
         let src_ref = src.as_reference()?;
@@ -215,7 +215,7 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
 
     // Write to destination (supporting both null-base native memory and heap primitive arrays)
     if dest.is_null() {
-        foreign_memory::write_bytes(native_mem, dest_offset_raw, &swapped);
+        foreign_memory::write_bytes(native_mem, dest_offset_raw, &swapped)?;
         return Ok(None);
     }
 
@@ -340,7 +340,7 @@ pub fn set_memory_0<T: Thread + 'static>(
     if object.is_null() {
         // Null base means native memory
         let vm = thread.vm()?;
-        foreign_memory::set_bytes(vm.native_memory(), offset, bytes, value);
+        foreign_memory::set_bytes(vm.native_memory(), offset, bytes, value)?;
         return Ok(None);
     }
 

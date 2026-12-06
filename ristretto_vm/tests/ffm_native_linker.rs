@@ -334,6 +334,7 @@ fn fallback_linker_end_to_end() -> Result<()> {
             .java_version(JAVA_25_VERSION)
             .class_path(ClassPath::from(std::slice::from_ref(&class_dir)))
             .main_class("Test")
+            .add_runtime_argument("--enable-native-access=ALL-UNNAMED")
             .add_system_property("jdk.internal.foreign.CABI", "FALLBACK")
             .stdout(Arc::new(tokio::sync::Mutex::new(stdout.clone())))
             .build()?;
@@ -390,6 +391,7 @@ fn fallback_linker_matches_the_host_for_callback_and_buffer_layouts() -> Result<
             .java_version(JAVA_25_VERSION)
             .class_path(ClassPath::from(std::slice::from_ref(&classes)))
             .main_class("Test")
+            .add_runtime_argument("--enable-native-access=ALL-UNNAMED")
             .add_system_property("jdk.internal.foreign.CABI", "FALLBACK")
             .stdout(Arc::new(tokio::sync::Mutex::new(output.clone())))
             .build()?;
@@ -608,7 +610,8 @@ fn hfa_large_structs_and_foreign_os_thread_upcalls_native_and_fallback() -> Resu
         for cabi in [None, Some("FALLBACK")] {
             let mut builder = ConfigurationBuilder::new()
                 .java_version(JAVA_25_VERSION)
-                .class_path(ClassPath::from(std::slice::from_ref(&class_dir)));
+                .class_path(ClassPath::from(std::slice::from_ref(&class_dir)))
+                .allow_native_memory_access(true);
             if let Some(mode) = cabi {
                 builder = builder.add_system_property("jdk.internal.foreign.CABI", mode);
             }
@@ -741,6 +744,119 @@ fn jdk17_incubating_clinker_downcall_and_upcall() -> Result<()> {
             "jdk17_qsort=-3,0,4,8,12\n",
         );
         assert_eq!(stdout.into_string(), expected);
+        Ok(())
+    })
+}
+
+const RAW_HOST_GATING_SOURCE: &str = r#"
+import java.lang.reflect.Field;
+import sun.misc.Unsafe;
+
+public class Test {
+    public static void main(String[] args) throws Throwable {
+        long hostAddr = Long.parseLong(args[0]);
+        Field f = Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        Unsafe u = (Unsafe) f.get(null);
+
+        try {
+            int value = u.getInt(hostAddr);
+            System.out.println("host_read=ok:" + Integer.toHexString(value));
+        } catch (InternalError e) {
+            System.out.println("host_read=blocked");
+        }
+
+        try {
+            u.putInt(hostAddr, 0x22334455);
+            System.out.println("host_write=ok");
+        } catch (InternalError e) {
+            System.out.println("host_write=blocked");
+        }
+
+        long managed = u.allocateMemory(16);
+        u.putInt(managed, 0x13579bdf);
+        System.out.println("managed_read=" + Integer.toHexString(u.getInt(managed)));
+        try {
+            u.getInt(managed + 14);
+            System.out.println("oob_read=unexpected");
+        } catch (InternalError e) {
+            System.out.println("oob_read=blocked");
+        }
+        u.freeMemory(managed);
+        try {
+            u.getInt(managed);
+            System.out.println("freed_read=unexpected");
+        } catch (InternalError e) {
+            System.out.println("freed_read=blocked");
+        }
+    }
+}
+"#;
+
+#[test]
+fn raw_host_memory_access_is_gated_by_default_and_never_allows_freed_or_oob_managed_memory()
+-> Result<()> {
+    let class_dir = compile_java_source(
+        JAVA_25_VERSION,
+        "raw_host_gating",
+        RAW_HOST_GATING_SOURCE,
+        &[],
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let host_buf = Box::new([0x1122_3344i32, 0x5566_7788i32, 0, 0]);
+    let host_addr = i64::try_from(std::ptr::from_ref(host_buf.as_ref()).addr())?;
+    let host_addr_arg = host_addr.to_string();
+
+    runtime.block_on(async {
+        // Default VM blocks raw host access while keeping in-bounds managed memory working.
+        let blocked_out = SharedBuffer::default();
+        let default_config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&class_dir)))
+            .main_class("Test")
+            .stdout(Arc::new(tokio::sync::Mutex::new(blocked_out.clone())))
+            .build()?;
+        let default_vm = VM::new(default_config).await?;
+        default_vm.invoke_main(&[host_addr_arg.as_str()]).await?;
+        assert_eq!(
+            blocked_out.into_string(),
+            concat!(
+                "host_read=blocked\n",
+                "host_write=blocked\n",
+                "managed_read=13579bdf\n",
+                "oob_read=blocked\n",
+                "freed_read=blocked\n",
+            )
+        );
+        assert_eq!(host_buf.first().copied(), Some(0x1122_3344));
+
+        // Opting in via ConfigurationBuilder enables raw host access, while still blocking
+        // partially-OOB and freed VM-managed allocations.
+        let allowed_out = SharedBuffer::default();
+        let allowed_config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&class_dir)))
+            .main_class("Test")
+            .allow_native_memory_access(true)
+            .stdout(Arc::new(tokio::sync::Mutex::new(allowed_out.clone())))
+            .build()?;
+        let allowed_vm = VM::new(allowed_config).await?;
+        allowed_vm.invoke_main(&[host_addr_arg.as_str()]).await?;
+        assert_eq!(
+            allowed_out.into_string(),
+            concat!(
+                "host_read=ok:11223344\n",
+                "host_write=ok\n",
+                "managed_read=13579bdf\n",
+                "oob_read=blocked\n",
+                "freed_read=blocked\n",
+            )
+        );
+        assert_eq!(host_buf.first().copied(), Some(0x2233_4455));
+        drop(host_buf);
         Ok(())
     })
 }

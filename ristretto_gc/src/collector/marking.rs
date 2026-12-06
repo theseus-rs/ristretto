@@ -1,6 +1,7 @@
 use super::{
-    CollectionKind, CycleStage, GarbageCollector, MARK_BARRIERS_OPEN, MarkBarrier, MarkWork,
-    OldCardSource, TraceProgress, lock,
+    BarrierState, CollectionKind, CycleStage, GarbageCollector, MARK_BARRIERS_COUNT_MASK,
+    MARK_BARRIERS_OPEN, MARK_BARRIERS_SWEEPING, MarkBarrier, MarkWork, OldCardSource,
+    TraceProgress, lock,
 };
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use crate::arena::{BLOCK_HEADER_SIZE, CARD_SIZE};
@@ -169,6 +170,11 @@ impl GarbageCollector {
                 })
                 .collect()
         };
+        if !dirty_external.is_empty() {
+            // Pair with `mark_external_los_card`'s SeqCst fence to prevent Store-Load reordering
+            // between clearing `dirty_card` and scanning fields of `dirty_external`.
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
         for obj_hdr in dirty_external {
             // SAFETY: `obj_hdr` is a live OLD external LOS header.
             let obj = unsafe { &*obj_hdr };
@@ -457,6 +463,36 @@ impl GarbageCollector {
         }
     }
 
+    /// Returns true if a non-external-LOS `hdr` is live for `cycle_id` (marked, old during Young,
+    /// or G1-TAMS newborn).
+    pub(super) fn is_live_for_cycle_non_external(
+        hdr: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u32,
+    ) -> bool {
+        if hdr.is_null() {
+            return false;
+        }
+        // SAFETY: `hdr` belongs to an active Immix block or Arena LOS span.
+        let obj = unsafe { &*hdr };
+        if kind == CollectionKind::Young && obj.is_old() {
+            return true;
+        }
+        if !obj.is_los() {
+            // SAFETY: non-LOS object resides inside a 64 KiB Immix block.
+            let blk = unsafe { &*BlockHeader::from_interior_ptr(hdr.cast::<u8>()) };
+            let offset = (hdr as usize) & BLOCK_MASK;
+            return blk.sweep_cycle_id.load(Ordering::Acquire) != cycle_id
+                || blk.is_granule_marked(offset);
+        }
+        // Arena LOS span head block (`sweep_cycle_id` holds `born_cycle_id`).
+        // SAFETY: Arena LOS header lives at `BLOCK_HEADER_SIZE` inside its head block.
+        let blk = unsafe { &*BlockHeader::from_interior_ptr(hdr.cast::<u8>()) };
+        blk.sweep_cycle_id.load(Ordering::Acquire) >= cycle_id
+            || blk.tams_cycle_id.load(Ordering::Acquire) >= cycle_id
+            || blk.los_marked_cycle_id.load(Ordering::Acquire) == cycle_id
+    }
+
     /// Returns true if `hdr` is live for `cycle_id` (marked, old during Young, or G1-TAMS newborn).
     pub(super) fn is_live_for_cycle(
         &self,
@@ -469,25 +505,13 @@ impl GarbageCollector {
         }
         // SAFETY: `hdr` has not been swept yet during `RefProcess`.
         let obj = unsafe { &*hdr };
-        if kind == CollectionKind::Young && obj.is_old() {
-            return true;
-        }
-        if !obj.is_los() {
-            // SAFETY: non-LOS object resides inside a 64 KiB Immix block.
-            let blk = unsafe { &*BlockHeader::from_interior_ptr(hdr.cast::<u8>()) };
-            let offset = (hdr as usize) & BLOCK_MASK;
-            return blk.sweep_cycle_id.load(Ordering::Acquire) != cycle_id
-                || blk.is_granule_marked(offset);
-        }
         if obj.is_external_los() {
+            if kind == CollectionKind::Young && obj.is_old() {
+                return true;
+            }
             return self.arena.is_external_los_live(hdr, cycle_id);
         }
-        // Arena LOS span head block (`sweep_cycle_id` holds `born_cycle_id`).
-        // SAFETY: Arena LOS header lives at `BLOCK_HEADER_SIZE` inside its head block.
-        let blk = unsafe { &*BlockHeader::from_interior_ptr(hdr.cast::<u8>()) };
-        blk.sweep_cycle_id.load(Ordering::Acquire) >= cycle_id
-            || blk.tams_cycle_id.load(Ordering::Acquire) >= cycle_id
-            || blk.los_marked_cycle_id.load(Ordering::Acquire) == cycle_id
+        Self::is_live_for_cycle_non_external(hdr, kind, cycle_id)
     }
 
     #[inline]
@@ -779,14 +803,40 @@ impl GarbageCollector {
         }
         self.active_mark_barriers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                if state & MARK_BARRIERS_OPEN == 0 {
+                if state & MARK_BARRIERS_OPEN == 0
+                    || (state & MARK_BARRIERS_COUNT_MASK) == MARK_BARRIERS_COUNT_MASK
+                {
                     None
                 } else {
-                    state.checked_add(1)
+                    Some(state + 1)
                 }
             })
             .ok()
             .map(|_| MarkBarrier(&self.active_mark_barriers))
+    }
+
+    pub(super) fn begin_mark_barrier_or_sweep_state(&self) -> BarrierState<'_> {
+        let mut state = self.active_mark_barriers.load(Ordering::Acquire);
+        loop {
+            if state & MARK_BARRIERS_OPEN != 0 {
+                if (state & MARK_BARRIERS_COUNT_MASK) == MARK_BARRIERS_COUNT_MASK {
+                    return BarrierState::Sweeping;
+                }
+                match self.active_mark_barriers.compare_exchange_weak(
+                    state,
+                    state + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return BarrierState::Marking(MarkBarrier(&self.active_mark_barriers)),
+                    Err(observed) => state = observed,
+                }
+            } else if state & MARK_BARRIERS_SWEEPING != 0 {
+                return BarrierState::Sweeping;
+            } else {
+                return BarrierState::Idle;
+            }
+        }
     }
 
     pub(super) fn close_mark_barriers(&self, kind: CollectionKind, cycle_id: u32) -> bool {
@@ -795,12 +845,17 @@ impl GarbageCollector {
                 return false;
             }
             let queue = lock(&self.mark_queue);
-            // Closing the same atomic word used for admission prevents a new
-            // barrier from entering between the zero-count check and closure.
+            // Atomically close mark-barrier admission and enter sweeping in a single CAS
+            // on the same word so recovery callers observe zero gap between marking and sweeping.
             if queue.is_empty()
                 && self
                     .active_mark_barriers
-                    .compare_exchange(MARK_BARRIERS_OPEN, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(
+                        MARK_BARRIERS_OPEN,
+                        MARK_BARRIERS_SWEEPING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
                     .is_ok()
             {
                 self.satb_active.store(0, Ordering::Release);

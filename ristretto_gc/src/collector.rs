@@ -195,6 +195,8 @@ impl MarkWork {
 unsafe impl Send for MarkWork {}
 
 const MARK_BARRIERS_OPEN: usize = 1 << (usize::BITS - 1);
+const MARK_BARRIERS_SWEEPING: usize = 1 << (usize::BITS - 2);
+const MARK_BARRIERS_COUNT_MASK: usize = !(MARK_BARRIERS_OPEN | MARK_BARRIERS_SWEEPING);
 
 /// Keeps an admitted mutator barrier inside the current marking phase until publication.
 struct MarkBarrier<'a>(&'a AtomicUsize);
@@ -203,6 +205,16 @@ impl Drop for MarkBarrier<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
+}
+
+/// Atomic snapshot of GC barrier admission / sweeping state for safe handle & raw-pointer rooting.
+enum BarrierState<'a> {
+    /// No collection cycle is sweeping and mark barriers are not active.
+    Idle,
+    /// Marking or reference processing is active; holding the guard prevents sweep from starting.
+    Marking(MarkBarrier<'a>),
+    /// Mark barriers have closed and sweeping/finishing is in progress for the active cycle.
+    Sweeping,
 }
 
 /// Header retained in the flat-reference registry until sweeping removes it.

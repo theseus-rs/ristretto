@@ -158,7 +158,7 @@ pub fn get_address<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Long(
-        foreign_memory::read_i64(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_i64(vm.native_memory(), address)?.unwrap_or_default(),
     )))
 }
 
@@ -192,7 +192,7 @@ pub fn get_byte_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(i32::from(
-        foreign_memory::read_i8(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_i8(vm.native_memory(), address)?.unwrap_or_default(),
     ))))
 }
 
@@ -225,7 +225,7 @@ pub fn get_char_1<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let value = foreign_memory::read_i16(vm.native_memory(), address).unwrap_or_default();
+    let value = foreign_memory::read_i16(vm.native_memory(), address)?.unwrap_or_default();
     Ok(Some(Value::Int(i32::from(value.cast_unsigned()))))
 }
 
@@ -259,7 +259,7 @@ pub fn get_double_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Double(
-        foreign_memory::read_f64(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_f64(vm.native_memory(), address)?.unwrap_or_default(),
     )))
 }
 
@@ -293,7 +293,7 @@ pub fn get_float_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Float(
-        foreign_memory::read_f32(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_f32(vm.native_memory(), address)?.unwrap_or_default(),
     )))
 }
 
@@ -327,7 +327,7 @@ pub fn get_int_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(
-        foreign_memory::read_i32(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_i32(vm.native_memory(), address)?.unwrap_or_default(),
     )))
 }
 
@@ -369,7 +369,7 @@ pub fn get_long_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Long(
-        foreign_memory::read_i64(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_i64(vm.native_memory(), address)?.unwrap_or_default(),
     )))
 }
 
@@ -425,7 +425,7 @@ pub fn get_short_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     Ok(Some(Value::Int(i32::from(
-        foreign_memory::read_i16(vm.native_memory(), address).unwrap_or_default(),
+        foreign_memory::read_i16(vm.native_memory(), address)?.unwrap_or_default(),
     ))))
 }
 
@@ -534,7 +534,7 @@ pub fn put_address<T: Thread + 'static>(
     let value = parameters.pop_long()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    foreign_memory::write_i64(vm.native_memory(), address, value);
+    foreign_memory::write_i64(vm.native_memory(), address, value)?;
     Ok(None)
 }
 
@@ -569,7 +569,7 @@ pub fn put_byte_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    foreign_memory::write_i8(vm.native_memory(), address, value as i8);
+    foreign_memory::write_i8(vm.native_memory(), address, value as i8)?;
     Ok(None)
 }
 
@@ -604,7 +604,7 @@ pub fn put_char_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    foreign_memory::write_i16(vm.native_memory(), address, value as i16);
+    foreign_memory::write_i16(vm.native_memory(), address, value as i16)?;
     Ok(None)
 }
 
@@ -638,7 +638,7 @@ pub fn put_double_1<T: Thread + 'static>(
     let value = parameters.pop_double()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    foreign_memory::write_f64(vm.native_memory(), address, value);
+    foreign_memory::write_f64(vm.native_memory(), address, value)?;
     Ok(None)
 }
 
@@ -672,7 +672,7 @@ pub fn put_float_1<T: Thread + 'static>(
     let value = parameters.pop_float()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    foreign_memory::write_f32(vm.native_memory(), address, value);
+    foreign_memory::write_f32(vm.native_memory(), address, value)?;
     Ok(None)
 }
 
@@ -706,7 +706,7 @@ pub fn put_int_1<T: Thread + 'static>(
     let value = parameters.pop_int()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    foreign_memory::write_i32(vm.native_memory(), address, value);
+    foreign_memory::write_i32(vm.native_memory(), address, value)?;
     Ok(None)
 }
 
@@ -740,7 +740,7 @@ pub fn put_long_1<T: Thread + 'static>(
     let value = parameters.pop_long()?;
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
-    foreign_memory::write_i64(vm.native_memory(), address, value);
+    foreign_memory::write_i64(vm.native_memory(), address, value)?;
     Ok(None)
 }
 
@@ -830,7 +830,7 @@ pub fn put_short_1<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     #[expect(clippy::cast_possible_truncation)]
-    foreign_memory::write_i16(vm.native_memory(), address, value as i16);
+    foreign_memory::write_i16(vm.native_memory(), address, value as i16)?;
     Ok(None)
 }
 

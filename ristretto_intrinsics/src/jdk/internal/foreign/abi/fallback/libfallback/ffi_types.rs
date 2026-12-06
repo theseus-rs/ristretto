@@ -211,20 +211,20 @@ pub(super) fn cif_registry<V: VM + ?Sized>(vm: &V) -> Result<Arc<FallbackCifRegi
 
 pub(super) fn read_usize_from_mem(native_mem: &NativeMemory, addr: i64) -> Option<usize> {
     if size_of::<usize>() == 8 {
-        foreign_memory::read_i64(native_mem, addr)
-            .map(|v| usize::try_from(v.cast_unsigned()).ok())?
+        let v = foreign_memory::read_i64(native_mem, addr).ok()??;
+        usize::try_from(v.cast_unsigned()).ok()
     } else {
-        foreign_memory::read_i32(native_mem, addr)
-            .map(|v| usize::try_from(v.cast_unsigned()).ok())?
+        let v = foreign_memory::read_i32(native_mem, addr).ok()??;
+        usize::try_from(v.cast_unsigned()).ok()
     }
 }
 
-pub(super) fn write_usize_to_mem(native_mem: &NativeMemory, addr: i64, value: usize) {
+pub(super) fn write_usize_to_mem(native_mem: &NativeMemory, addr: i64, value: usize) -> Option<()> {
     if size_of::<usize>() == 8 {
-        foreign_memory::write_i64(native_mem, addr, (value as u64).cast_signed());
+        foreign_memory::write_i64(native_mem, addr, (value as u64).cast_signed()).ok()
     } else {
         #[expect(clippy::cast_possible_truncation)]
-        foreign_memory::write_i32(native_mem, addr, (value as u32).cast_signed());
+        foreign_memory::write_i32(native_mem, addr, (value as u32).cast_signed()).ok()
     }
 }
 
@@ -267,7 +267,9 @@ pub(super) fn compute_and_decode_ffi_type(
     let tag_off = align_off + 2;
     let elems_off = i64::try_from(std::mem::offset_of!(RawFfiType, elements)).ok()?;
 
-    let tag = foreign_memory::read_i16(native_mem, type_ptr + tag_off)?.cast_unsigned();
+    let tag = foreign_memory::read_i16(native_mem, type_ptr + tag_off)
+        .ok()??
+        .cast_unsigned();
     match tag {
         FFI_TYPE_VOID_TAG => Some(FfiTypeDesc::Void),
         FFI_TYPE_UINT8_TAG => Some(FfiTypeDesc::U8),
@@ -306,7 +308,7 @@ pub(super) fn compute_and_decode_ffi_type(
                 max_align = max_align.max(elem_align);
                 offset = offset.div_ceil(elem_align) * elem_align;
                 if offsets_ptr != 0 {
-                    write_usize_to_mem(native_mem, offsets_ptr + idx * ptr_size, offset);
+                    write_usize_to_mem(native_mem, offsets_ptr + idx * ptr_size, offset)?;
                 }
                 let elem_size = elem_desc.byte_size();
                 fields.push((offset, elem_desc));
@@ -314,13 +316,14 @@ pub(super) fn compute_and_decode_ffi_type(
                 idx += 1;
             }
             let total_size = offset.div_ceil(max_align) * max_align;
-            write_usize_to_mem(native_mem, type_ptr + size_off, total_size);
+            write_usize_to_mem(native_mem, type_ptr + size_off, total_size)?;
             #[expect(clippy::cast_possible_truncation)]
             foreign_memory::write_i16(
                 native_mem,
                 type_ptr + align_off,
                 (max_align as u16).cast_signed(),
-            );
+            )
+            .ok()?;
             Some(FfiTypeDesc::Struct {
                 size: total_size,
                 alignment: max_align,

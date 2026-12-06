@@ -407,9 +407,20 @@ impl BlockHeader {
             .fetch_add(charged_bytes, Ordering::Relaxed);
     }
 
-    /// Marks the inline card containing `offset` dirty (used on Wasm32/Miri).
+    /// Marks the inline card containing `offset` dirty (used on Wasm32/Miri/Windows).
+    ///
+    /// Executes a `SeqCst` fence first to pair with `scan_and_clear_dirty_cards` and eliminate
+    /// Dekker store-load reordering between the preceding reference write and card observation.
     #[inline]
     pub fn mark_inline_card(&self, offset: usize) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.mark_inline_card_unfenced(offset);
+    }
+
+    /// Marks the inline card containing `offset` dirty after the caller has already emitted a
+    /// `SeqCst` fence covering the preceding reference store(s).
+    #[inline]
+    pub(super) fn mark_inline_card_unfenced(&self, offset: usize) {
         let card = (offset & BLOCK_MASK) >> CARD_SHIFT;
         if let Some(slot) = self.cards.get(card)
             && slot.load(Ordering::Relaxed) != CARD_DIRTY

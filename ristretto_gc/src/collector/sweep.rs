@@ -325,6 +325,7 @@ impl GarbageCollector {
         let duration = {
             let mut cycle = lock(&self.cycle);
             cycle.stage = CycleStage::Idle;
+            self.active_mark_barriers.store(0, Ordering::Release);
             self.cycle_active.store(false, Ordering::Release);
             cycle.total_generation += 1;
             match kind {

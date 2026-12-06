@@ -146,7 +146,7 @@ fn marshal_upcall_args_aarch64(
                         stack_off += 8;
                         read_ne_u64_slice(&b).cast_signed()
                     };
-                    foreign_memory::read_bytes(native_mem, ptr_addr, *size)
+                    foreign_memory::read_bytes(native_mem, ptr_addr, *size).unwrap_or_default()
                 }
             }
             scalar => {
@@ -329,6 +329,7 @@ fn marshal_upcall_args_win64(
                     raw.get(..*size).map_or_else(Vec::new, <[u8]>::to_vec)
                 } else {
                     foreign_memory::read_bytes(native_mem, word.cast_signed(), *size)
+                        .unwrap_or_default()
                 }
             }
             scalar => {

@@ -13,40 +13,40 @@ use std::sync::Arc;
 fn read_scalar_u64(native_mem: &NativeMemory, ty: &FfiTypeDesc, ptr: i64) -> Result<u64> {
     match ty {
         FfiTypeDesc::U8 => Ok(u64::from(
-            foreign_memory::read_i8(native_mem, ptr)
+            foreign_memory::read_i8(native_mem, ptr)?
                 .unwrap_or(0)
                 .cast_unsigned(),
         )),
         FfiTypeDesc::S8 => {
-            Ok(i64::from(foreign_memory::read_i8(native_mem, ptr).unwrap_or(0)).cast_unsigned())
+            Ok(i64::from(foreign_memory::read_i8(native_mem, ptr)?.unwrap_or(0)).cast_unsigned())
         }
         FfiTypeDesc::U16 => Ok(u64::from(
-            foreign_memory::read_i16(native_mem, ptr)
+            foreign_memory::read_i16(native_mem, ptr)?
                 .unwrap_or(0)
                 .cast_unsigned(),
         )),
         FfiTypeDesc::S16 => {
-            Ok(i64::from(foreign_memory::read_i16(native_mem, ptr).unwrap_or(0)).cast_unsigned())
+            Ok(i64::from(foreign_memory::read_i16(native_mem, ptr)?.unwrap_or(0)).cast_unsigned())
         }
         FfiTypeDesc::U32 => Ok(u64::from(
-            foreign_memory::read_i32(native_mem, ptr)
+            foreign_memory::read_i32(native_mem, ptr)?
                 .unwrap_or(0)
                 .cast_unsigned(),
         )),
         FfiTypeDesc::S32 => {
-            Ok(i64::from(foreign_memory::read_i32(native_mem, ptr).unwrap_or(0)).cast_unsigned())
+            Ok(i64::from(foreign_memory::read_i32(native_mem, ptr)?.unwrap_or(0)).cast_unsigned())
         }
         FfiTypeDesc::U64 | FfiTypeDesc::S64 | FfiTypeDesc::Pointer => {
-            Ok(foreign_memory::read_i64(native_mem, ptr)
+            Ok(foreign_memory::read_i64(native_mem, ptr)?
                 .unwrap_or(0)
                 .cast_unsigned())
         }
         FfiTypeDesc::F32 => Ok(u64::from(
-            foreign_memory::read_f32(native_mem, ptr)
+            foreign_memory::read_f32(native_mem, ptr)?
                 .unwrap_or(0.0)
                 .to_bits(),
         )),
-        FfiTypeDesc::F64 => Ok(foreign_memory::read_f64(native_mem, ptr)
+        FfiTypeDesc::F64 => Ok(foreign_memory::read_f64(native_mem, ptr)?
             .unwrap_or(0.0)
             .to_bits()),
         FfiTypeDesc::Void | FfiTypeDesc::Struct { .. } => {
@@ -75,7 +75,7 @@ fn resolve_arg_ptr_override(
         && let Some(base) = bases.get(arg_idx)
         && !base.is_null()
     {
-        let offset = foreign_memory::read_i64(native_mem, val_ptr).unwrap_or(0);
+        let offset = foreign_memory::read_i64(native_mem, val_ptr)?.unwrap_or(0);
         let addr = resolve_heap_or_native_address(base, offset)?;
         return Ok(Some(addr.cast_unsigned()));
     }
@@ -134,7 +134,7 @@ fn marshal_downcall_aarch64(
         let val_ptr = foreign_memory::read_i64(
             native_mem,
             args.avalues_addr + i64::try_from(arg_idx)? * ptr_size,
-        )
+        )?
         .unwrap_or(0);
         let is_macos_vararg =
             cfg!(target_os = "macos") && cif.nfixedargs.is_some_and(|fixed| arg_idx >= fixed);
@@ -142,7 +142,7 @@ fn marshal_downcall_aarch64(
         match arg_ty {
             FfiTypeDesc::Void => {}
             FfiTypeDesc::F32 if !windows_variadic => {
-                let bits = foreign_memory::read_f32(native_mem, val_ptr)
+                let bits = foreign_memory::read_f32(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if is_macos_vararg {
@@ -157,7 +157,7 @@ fn marshal_downcall_aarch64(
                 }
             }
             FfiTypeDesc::F64 if !windows_variadic => {
-                let bits = foreign_memory::read_f64(native_mem, val_ptr)
+                let bits = foreign_memory::read_f64(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if !is_macos_vararg && let Some(vec_slot) = frame.vec_in.get_mut(next_vec) {
@@ -170,7 +170,7 @@ fn marshal_downcall_aarch64(
             FfiTypeDesc::Struct {
                 size, alignment, ..
             } => {
-                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size);
+                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size)?;
                 let stack_align = if is_macos_vararg {
                     8
                 } else if cfg!(target_os = "macos") {
@@ -318,12 +318,12 @@ fn marshal_downcall_sysv(
         let val_ptr = foreign_memory::read_i64(
             native_mem,
             args.avalues_addr + i64::try_from(arg_idx)? * ptr_size,
-        )
+        )?
         .unwrap_or(0);
         match arg_ty {
             FfiTypeDesc::Void => {}
             FfiTypeDesc::F32 => {
-                let bits = foreign_memory::read_f32(native_mem, val_ptr)
+                let bits = foreign_memory::read_f32(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if let Some(vec_slot) = frame.vec_in.get_mut(next_vec) {
@@ -334,7 +334,7 @@ fn marshal_downcall_sysv(
                 }
             }
             FfiTypeDesc::F64 => {
-                let bits = foreign_memory::read_f64(native_mem, val_ptr)
+                let bits = foreign_memory::read_f64(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if let Some(vec_slot) = frame.vec_in.get_mut(next_vec) {
@@ -345,7 +345,7 @@ fn marshal_downcall_sysv(
                 }
             }
             FfiTypeDesc::Struct { size, .. } => {
-                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size);
+                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size)?;
                 if let Some(eightbytes) = arg_ty.sysv_eightbytes() {
                     let need_vec = eightbytes.iter().filter(|&&is_sse| is_sse).count();
                     let need_gpr = eightbytes.len() - need_vec;
@@ -436,12 +436,12 @@ fn marshal_downcall_win64(
         let val_ptr = foreign_memory::read_i64(
             native_mem,
             args.avalues_addr + i64::try_from(arg_idx)? * ptr_size,
-        )
+        )?
         .unwrap_or(0);
         match arg_ty {
             FfiTypeDesc::Void => {}
             FfiTypeDesc::F32 => {
-                let bits = foreign_memory::read_f32(native_mem, val_ptr)
+                let bits = foreign_memory::read_f32(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if slot < 4 {
@@ -457,7 +457,7 @@ fn marshal_downcall_win64(
                 slot += 1;
             }
             FfiTypeDesc::F64 => {
-                let bits = foreign_memory::read_f64(native_mem, val_ptr)
+                let bits = foreign_memory::read_f64(native_mem, val_ptr)?
                     .unwrap_or(0.0)
                     .to_bits();
                 if slot < 4 {
@@ -473,7 +473,7 @@ fn marshal_downcall_win64(
                 slot += 1;
             }
             FfiTypeDesc::Struct { size, .. } => {
-                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size);
+                let bytes = foreign_memory::read_bytes(native_mem, val_ptr, *size)?;
                 let word = if matches!(*size, 1 | 2 | 4 | 8) {
                     let mut w = [0u8; 8];
                     if let (Some(dst), Some(src)) = (w.get_mut(..*size), bytes.get(..*size)) {
@@ -517,13 +517,6 @@ fn marshal_downcall_win64(
     Ok(used_indirect_ret)
 }
 
-#[cfg_attr(
-    not(target_arch = "aarch64"),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "aarch64 HFA return marshaling performs fallible offset conversion"
-    )
-)]
 fn write_fallback_downcall_return(
     native_mem: &NativeMemory,
     rtype: &FfiTypeDesc,
@@ -538,7 +531,7 @@ fn write_fallback_downcall_return(
                 native_mem,
                 rvalue_addr,
                 (frame.gpr_out[0] as u8).cast_signed(),
-            );
+            )?;
         }
         FfiTypeDesc::U16 | FfiTypeDesc::S16 => {
             #[expect(clippy::cast_possible_truncation)]
@@ -546,7 +539,7 @@ fn write_fallback_downcall_return(
                 native_mem,
                 rvalue_addr,
                 (frame.gpr_out[0] as u16).cast_signed(),
-            );
+            )?;
         }
         FfiTypeDesc::U32 | FfiTypeDesc::S32 => {
             #[expect(clippy::cast_possible_truncation)]
@@ -554,16 +547,16 @@ fn write_fallback_downcall_return(
                 native_mem,
                 rvalue_addr,
                 (frame.gpr_out[0] as u32).cast_signed(),
-            );
+            )?;
         }
         FfiTypeDesc::U64 | FfiTypeDesc::S64 | FfiTypeDesc::Pointer => {
-            foreign_memory::write_i64(native_mem, rvalue_addr, frame.gpr_out[0].cast_signed());
+            foreign_memory::write_i64(native_mem, rvalue_addr, frame.gpr_out[0].cast_signed())?;
         }
         FfiTypeDesc::F32 => {
-            foreign_memory::write_bytes(native_mem, rvalue_addr, &frame.vec_out[0][..4]);
+            foreign_memory::write_bytes(native_mem, rvalue_addr, &frame.vec_out[0][..4])?;
         }
         FfiTypeDesc::F64 => {
-            foreign_memory::write_bytes(native_mem, rvalue_addr, &frame.vec_out[0][..8]);
+            foreign_memory::write_bytes(native_mem, rvalue_addr, &frame.vec_out[0][..8])?;
         }
         FfiTypeDesc::Struct { size, .. } => {
             #[cfg(target_arch = "aarch64")]
@@ -573,7 +566,7 @@ fn write_fallback_downcall_return(
                     for (k, vec_slot) in frame.vec_out.iter().take(count).enumerate() {
                         let off = i64::try_from(k * elem_size)?;
                         if let Some(bytes) = vec_slot.get(..elem_size) {
-                            foreign_memory::write_bytes(native_mem, rvalue_addr + off, bytes);
+                            foreign_memory::write_bytes(native_mem, rvalue_addr + off, bytes)?;
                         }
                     }
                 } else {
@@ -581,7 +574,7 @@ fn write_fallback_downcall_return(
                     raw[..8].copy_from_slice(&frame.gpr_out[0].to_ne_bytes());
                     raw[8..16].copy_from_slice(&frame.gpr_out[1].to_ne_bytes());
                     if let Some(slice) = raw.get(..(*size).min(16)) {
-                        foreign_memory::write_bytes(native_mem, rvalue_addr, slice);
+                        foreign_memory::write_bytes(native_mem, rvalue_addr, slice)?;
                     }
                 }
             }
@@ -608,7 +601,7 @@ fn write_fallback_downcall_return(
                         }
                     }
                     if let Some(slice) = raw.get(..(*size).min(16)) {
-                        foreign_memory::write_bytes(native_mem, rvalue_addr, slice);
+                        foreign_memory::write_bytes(native_mem, rvalue_addr, slice)?;
                     }
                 }
             }
@@ -616,7 +609,7 @@ fn write_fallback_downcall_return(
             {
                 let raw = frame.gpr_out[0].to_ne_bytes();
                 if let Some(slice) = raw.get(..(*size).min(8)) {
-                    foreign_memory::write_bytes(native_mem, rvalue_addr, slice);
+                    foreign_memory::write_bytes(native_mem, rvalue_addr, slice)?;
                 }
             }
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

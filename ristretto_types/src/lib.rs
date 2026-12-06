@@ -62,7 +62,7 @@ pub use metrics::{ThreadMetrics, VmMetrics, WaitingLockInfo};
 pub use module_access::{
     ALL_UNNAMED, AccessCheckResult, DefinedModule, ModuleAccess, package_from_class_name,
 };
-pub use native_memory::NativeMemory;
+pub use native_memory::{NativeAccessResult, NativeMemory};
 pub use parameters::Parameters;
 pub use resource_manager::ResourceManager;
 pub use rust_value::{RustValue, ValueConversion};

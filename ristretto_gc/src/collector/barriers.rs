@@ -1,8 +1,8 @@
-use super::{GarbageCollector, HandlePtr, MarkWork, Trace, lock};
-use crate::arena::{BLOCK_MASK, BlockHeader, DropEntry};
+use super::{BarrierState, CollectionKind, GarbageCollector, HandlePtr, MarkWork, Trace, lock};
+use crate::arena::{BLOCK_MASK, BlockHeader, DropEntry, GEN_OLD, ValidatedHeader};
 use crate::gc::Gc;
 use crate::handles::GlobalRootSlot;
-use crate::header::{HeapRef, ObjectHeader};
+use crate::header::{HEADER_SIZE, HeapRef, ObjectHeader};
 use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
 use std::sync::Arc;
@@ -91,20 +91,15 @@ impl GarbageCollector {
     /// returning a newly rooted `(*mut ObjectHeader, GlobalRootSlot)` if still live.
     #[must_use]
     pub fn lookup_flat_handle(&self, handle: i64) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        if handle == 0 {
+            return None;
+        }
         let id = ObjectId::from_i64(handle);
-        let header = self.lookup_handle(id)?;
-        if !self.is_live_header_with_id(header, id) {
-            return None;
-        }
-        // Reject Rust `Gc<T>` allocations (`RUST_KIND_BIT` set) so they can never be
-        // type-confused with flat JVM objects or arrays sharing `handle_index`.
-        // SAFETY: `is_live_header_with_id` verified `header` belongs to an active block/LOS.
-        if unsafe { (&*header).is_rust_gc() } {
-            return None;
-        }
-        self.shade_for_resurrection(header);
-        let slot = self.insert_global_root(header);
-        Some((header, slot))
+        self.try_root_handle(id, |hdr| {
+            // Reject Rust `Gc<T>` allocations (`RUST_KIND_BIT` set) so they can never be
+            // type-confused with flat JVM objects or arrays sharing `handle_index`.
+            !hdr.is_rust_gc() && hdr.type_id != 0 && self.types().get(hdr.type_id).is_some()
+        })
     }
 
     /// Validates a raw heap `ObjectHeader` address and roots it as a live flat JVM object or array.
@@ -117,30 +112,129 @@ impl GarbageCollector {
         &self,
         address: usize,
     ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
-        if address == 0 || !address.is_multiple_of(align_of::<ObjectHeader>()) {
-            return None;
+        self.try_root_header_addr(address, None, |hdr| {
+            !hdr.is_rust_gc() && hdr.type_id != 0 && self.types().get(hdr.type_id).is_some()
+        })
+    }
+
+    /// Resolves `id` in `handle_index` and atomically validates + roots the header while holding
+    /// `handle_index.read()` so concurrent `destroy_dead_header` / `dealloc_external_los` cannot
+    /// drop or free the target between lookup and root registration.
+    pub(crate) fn try_root_handle(
+        &self,
+        id: ObjectId,
+        check_header: impl Fn(&ObjectHeader) -> bool,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let handles = self
+            .handle_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let header = handles.get(&id)?.0;
+        self.try_root_header_addr(header as usize, Some(id), check_header)
+    }
+
+    /// Validates a raw payload address and atomically roots its header if live and matching
+    /// `check_header`.
+    pub(crate) fn try_root_payload_addr(
+        &self,
+        payload_addr: usize,
+        check_header: impl Fn(&ObjectHeader) -> bool,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let header_addr = payload_addr.checked_sub(HEADER_SIZE)?;
+        self.try_root_header_addr(header_addr, None, check_header)
+    }
+
+    fn is_validated_header_live_in_active_sweep(&self, validated: &ValidatedHeader<'_>) -> bool {
+        let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
+        if cycle_id == 0 {
+            return true;
         }
-        let header = std::ptr::with_exposed_provenance_mut::<ObjectHeader>(address);
-        if !self.arena.is_active_header(header) {
-            return None;
-        }
-        // Shade before rooting so a concurrent SATB mark cannot miss the newly rooted object,
-        // then re-verify the header is still active to close any race with concurrent sweeping.
-        self.shade_for_resurrection(header);
-        let slot = self.insert_global_root(header);
-        if !self.arena.is_active_header(header) {
-            self.remove_global_root_with_satb(slot, header);
-            return None;
-        }
-        // SAFETY: `header` is rooted and verified to belong to an active block or LOS span.
-        let (is_rust_gc, type_id) = unsafe {
-            let hdr = &*header;
-            (hdr.is_rust_gc(), hdr.type_id)
+        let kind = if self.active_kind.load(Ordering::Acquire) != 0 {
+            CollectionKind::Full
+        } else {
+            CollectionKind::Young
         };
-        if is_rust_gc || type_id == 0 || self.types().get(type_id).is_none() {
-            self.remove_global_root_with_satb(slot, header);
-            return None;
+        match validated {
+            ValidatedHeader::ExternalLos(entry) => {
+                (kind == CollectionKind::Young && entry.generation == GEN_OLD)
+                    || entry.born_cycle_id >= cycle_id
+                    || entry.marked_cycle_id.load(Ordering::Acquire) == cycle_id
+            }
+            #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+            ValidatedHeader::Contiguous(header) => {
+                Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
+            }
+            #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+            ValidatedHeader::Slab(header) => {
+                Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
+            }
         }
+    }
+
+    /// Validates `header_addr`, verifies optional `expected_id` and `check_header` without
+    /// racing against concurrent sweep or `dealloc_external_los`, and atomically roots the header
+    /// in `GlobalRoots` (and shades it if concurrent marking is open).
+    pub(crate) fn try_root_header_addr(
+        &self,
+        header_addr: usize,
+        expected_id: Option<ObjectId>,
+        check_header: impl Fn(&ObjectHeader) -> bool,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let initial_state = self.begin_mark_barrier_or_sweep_state();
+        let matches_header = |header: *mut ObjectHeader| -> bool {
+            // SAFETY: caller validated `header` inside an active Immix block/LOS span or locked
+            // slab/external-LOS entry and rejected doomed objects when sweeping is active.
+            let hdr = unsafe { &*header };
+            if let Some(expected) = expected_id {
+                let expected_raw = expected.to_i64().cast_unsigned();
+                if hdr.existing_id() != Some(expected_raw) {
+                    return false;
+                }
+            }
+            check_header(hdr)
+        };
+
+        let (header, slot, late_barrier) =
+            self.arena.with_validated_header(header_addr, |validated| {
+                let header = validated.header();
+                #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+                let is_contiguous = matches!(validated, ValidatedHeader::Contiguous(_));
+                #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+                let is_contiguous = false;
+
+                if matches!(initial_state, BarrierState::Sweeping)
+                    && !self.is_validated_header_live_in_active_sweep(&validated)
+                {
+                    return None;
+                }
+                if !matches_header(header) {
+                    return None;
+                }
+                let slot = self.insert_global_root(header);
+                if matches!(initial_state, BarrierState::Marking(_)) {
+                    return Some((header, slot, None));
+                }
+                let post_state = self.begin_mark_barrier_or_sweep_state();
+                let still_valid = (!is_contiguous
+                    || (self.arena.is_active_header(header) && matches_header(header)))
+                    && (!matches!(post_state, BarrierState::Sweeping)
+                        || self.is_validated_header_live_in_active_sweep(&validated));
+                if !still_valid {
+                    let _ = self.global_roots.remove(slot);
+                    return None;
+                }
+                let late = match post_state {
+                    BarrierState::Marking(guard) => Some(guard),
+                    BarrierState::Idle | BarrierState::Sweeping => None,
+                };
+                Some((header, slot, late))
+            })?;
+
+        if matches!(initial_state, BarrierState::Marking(_)) || late_barrier.is_some() {
+            self.enqueue_mark_root(header);
+        }
+        drop(late_barrier);
+        drop(initial_state);
         Some((header, slot))
     }
 
@@ -291,14 +385,6 @@ impl GarbageCollector {
         }
     }
 
-    pub(crate) fn lookup_handle(&self, id: ObjectId) -> Option<*mut ObjectHeader> {
-        self.handle_index
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .map(|h| h.0)
-    }
-
     /// Verifies safely (without dereferencing reclaimed memory) that `header` is a currently
     /// live allocation inside this collector matching `expected_id`.
     #[must_use]
@@ -307,45 +393,59 @@ impl GarbageCollector {
         header: *mut ObjectHeader,
         expected_id: ObjectId,
     ) -> bool {
-        if !self.arena.is_active_header(header) {
+        if header.is_null() {
             return false;
         }
-        // SAFETY: `is_active_header` verified `header` belongs to an active block or LOS span.
-        let existing = unsafe { (&*header).existing_id() };
         let expected = expected_id.to_i64().cast_unsigned();
-        existing.is_none_or(|id| id == expected)
+        self.arena
+            .with_validated_header(header as usize, |validated| {
+                // SAFETY: `with_validated_header` verified `header` belongs to an active block or
+                // locked slab/external-LOS entry.
+                let existing = unsafe { (&*validated.header()).existing_id() };
+                (existing == Some(expected)).then_some(())
+            })
+            .is_some()
     }
 
     /// Registers `root` as a manual global root and returns its removal token ID.
     ///
     /// # Panics
     /// Panics if `root` belongs to a different collector or points to an expired/reclaimed edge.
+    #[expect(
+        clippy::expect_used,
+        reason = "documented panicking contract on expired edge"
+    )]
     pub fn add_root<T: Trace>(&self, root: &Gc<T>) -> usize {
         assert!(
             root.belongs_to(self),
             "cannot register root from a foreign collector"
         );
-        assert!(
-            self.is_live_header_with_id(root.header_ptr(), root.identity()),
-            "cannot register an expired heap edge as a root"
-        );
-        self.insert_global_root(root.header_ptr()).as_usize()
+        let (_, slot) = self
+            .try_root_header_addr(root.header_ptr() as usize, Some(root.identity()), |hdr| {
+                hdr.is_rust_gc()
+            })
+            .expect("cannot register an expired heap edge as a root");
+        slot.as_usize()
     }
 
     /// Wraps `root` in a new [`GcRootGuard<T>`].
     ///
     /// # Panics
     /// Panics if `root` belongs to a different collector or points to an expired/reclaimed edge.
+    #[expect(
+        clippy::expect_used,
+        reason = "documented panicking contract on expired edge"
+    )]
     pub fn create_root_guard<T: Trace>(self: &Arc<Self>, root: Gc<T>) -> GcRootGuard<T> {
         assert!(
             root.belongs_to(self),
             "cannot create root guard for a handle from a foreign collector"
         );
-        assert!(
-            self.is_live_header_with_id(root.header_ptr(), root.identity()),
-            "cannot create root guard for an expired heap edge"
-        );
-        let slot = self.insert_global_root(root.header_ptr());
+        let (_, slot) = self
+            .try_root_header_addr(root.header_ptr() as usize, Some(root.identity()), |hdr| {
+                hdr.is_rust_gc()
+            })
+            .expect("cannot create root guard for an expired heap edge");
         GcRootGuard::new(self.clone(), slot, root)
     }
 
@@ -377,13 +477,18 @@ impl GarbageCollector {
 
     /// Returns true if the managed payload at `address` is currently in the young generation.
     #[must_use]
-    pub fn is_young_allocation(&self, address: usize) -> bool {
+    pub(crate) fn is_young_allocation(&self, address: usize) -> bool {
+        let Some(header_addr) = address.checked_sub(HEADER_SIZE) else {
+            return false;
+        };
         self.arena
-            .header_from_payload_addr(address)
-            .is_some_and(|hdr| {
-                // SAFETY: `header_from_payload_addr` validated `hdr` against active arena storage.
-                unsafe { !(&*hdr).is_old() }
+            .with_validated_header(header_addr, |validated| {
+                // SAFETY: `with_validated_header` validated `header` against active storage
+                // (and holds slab/external-LOS locks where applicable).
+                let is_young = unsafe { !(&*validated.header()).is_old() };
+                Some(is_young)
             })
+            .unwrap_or(false)
     }
 
     /// Marks `owner`'s generational card dirty (remembered set).

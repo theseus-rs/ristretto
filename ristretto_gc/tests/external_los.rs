@@ -68,7 +68,7 @@ fn external_los_promotion_retains_younger_children_and_reclaims_cycles() -> Resu
     for _ in 0..3 {
         young(&gc);
     }
-    assert!(!gc.is_young_allocation(parent.as_ptr() as usize));
+    assert_eq!(gc.statistics()?.objects_promoted, 1);
 
     let child = node(&gc, &drops);
     let weak = GcWeak::new(&child, ReferenceKind::Weak, 0);

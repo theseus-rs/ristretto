@@ -94,15 +94,15 @@ impl<T> Gc<T> {
         }
     }
 
-    /// Creates a `Gc<T>` owning a newly registered root for an already-live header.
-    pub(crate) fn from_live_header_rooted(
+    /// Creates a `Gc<T>` owning an already-registered global root `slot` for `header`.
+    pub(crate) fn from_rooted_slot(
         collector: &Arc<GarbageCollector>,
         header: *mut ObjectHeader,
+        slot: GlobalRootSlot,
     ) -> Self {
         let identity = Self::read_or_init_header_id(header);
-        let slot = collector.insert_global_root(header);
         let payload = ObjectHeader::payload_ptr(header).cast::<T>();
-        // SAFETY: `header` is non-null and initialized with `T` at `HEADER_SIZE`.
+        // SAFETY: `header` is non-null, rooted via `slot`, and initialized with `T` at `HEADER_SIZE`.
         let ptr = unsafe { NonNull::new_unchecked(payload) };
         Self {
             ptr,
@@ -115,6 +115,15 @@ impl<T> Gc<T> {
                 header,
             })),
         }
+    }
+
+    /// Creates a `Gc<T>` owning a newly registered root for an already-live header.
+    pub(crate) fn from_live_header_rooted(
+        collector: &Arc<GarbageCollector>,
+        header: *mut ObjectHeader,
+    ) -> Self {
+        let slot = collector.insert_global_root(header);
+        Self::from_rooted_slot(collector, header, slot)
     }
 
     /// Creates an edge (non-owning) `Gc<T>` pointing to `header`.
@@ -334,18 +343,14 @@ impl<T> Gc<T> {
             return Err(Error::InvalidPointer("null object handle".to_owned()));
         }
         let id = ObjectId::from_i64(handle);
-        let header = collector.lookup_handle(id).ok_or_else(|| {
-            Error::InvalidPointer(format!("unknown or reclaimed handle {handle}"))
-        })?;
-        // SAFETY: `lookup_handle` verified the object is still live while checking.
-        let hdr = unsafe { &*header };
-        if !hdr.is_rust_gc() || !rust_type_matches::<T>(hdr.type_id) {
-            return Err(Error::InvalidPointer(format!(
-                "handle {handle} type mismatch"
-            )));
-        }
-        collector.shade_for_resurrection(header);
-        Ok(Self::from_live_header_rooted(collector, header))
+        let (header, slot) = collector
+            .try_root_handle(id, |hdr| {
+                hdr.is_rust_gc() && rust_type_matches::<T>(hdr.type_id)
+            })
+            .ok_or_else(|| {
+                Error::InvalidPointer(format!("unknown, reclaimed, or mismatched handle {handle}"))
+            })?;
+        Ok(Self::from_rooted_slot(collector, header, slot))
     }
 
     /// Returns true if `self` and `other` point to the exact same managed object.
@@ -411,7 +416,7 @@ impl<T> Gc<T> {
     /// Recovers an owning rooted `Gc<T>` from a raw payload address on `collector`.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidPointer`] if the address is null, not live, or wrong type.
+    /// Returns [`Error::InvalidPointer`] if the address is null, unaligned, not live, or wrong type.
     pub fn from_raw_rooted(collector: &Arc<GarbageCollector>, address: i64) -> Result<Self>
     where
         T: Trace + 'static,
@@ -421,19 +426,14 @@ impl<T> Gc<T> {
         }
         let addr = usize::try_from(address.cast_unsigned())
             .map_err(|_| Error::InvalidPointer("raw address out of range".to_owned()))?;
-        let header = collector
-            .arena()
-            .header_from_payload_addr(addr)
-            .ok_or_else(|| Error::InvalidPointer(format!("unrecognized address {addr:#x}")))?;
-        // SAFETY: `header` was validated against active heap storage.
-        let type_id = unsafe { (&*header).type_id };
-        if !rust_type_matches::<T>(type_id) {
-            return Err(Error::InvalidPointer(
-                "raw address type mismatch".to_owned(),
-            ));
-        }
-        collector.shade_for_resurrection(header);
-        Ok(Self::from_live_header_rooted(collector, header))
+        let (header, slot) = collector
+            .try_root_payload_addr(addr, |hdr| {
+                hdr.is_rust_gc() && rust_type_matches::<T>(hdr.type_id)
+            })
+            .ok_or_else(|| {
+                Error::InvalidPointer(format!("unrecognized or mismatched raw address {addr:#x}"))
+            })?;
+        Ok(Self::from_rooted_slot(collector, header, slot))
     }
 
     /// Unsafely obtains a mutable reference to the managed value.
@@ -462,6 +462,10 @@ impl<T> Gc<T> {
     /// # Panics
     /// Panics if cloning an unrooted heap edge whose target object was already reclaimed.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "documented panicking contract on expired edge"
+    )]
     pub fn rooted_clone(&self) -> Self {
         match &self.owner {
             Owner::Root(root) => Self {
@@ -473,12 +477,14 @@ impl<T> Gc<T> {
             },
             Owner::Edge(weak) => {
                 if let Some(gc) = weak.upgrade() {
-                    assert!(
-                        gc.is_live_header_with_id(self.header, self.identity),
-                        "cannot clone an expired or reclaimed GC edge"
-                    );
-                    gc.shade_for_resurrection(self.header);
-                    Self::from_live_header_rooted(&gc, self.header)
+                    let (header, slot) = gc
+                        .try_root_header_addr(
+                            self.header as usize,
+                            Some(self.identity),
+                            ObjectHeader::is_rust_gc,
+                        )
+                        .expect("cannot clone an expired or reclaimed GC edge");
+                    Self::from_rooted_slot(&gc, header, slot)
                 } else {
                     assert!(
                         self.header.is_null() || weak.ptr_eq(&Weak::new()),
@@ -511,13 +517,16 @@ impl<T> Gc<T> {
             }),
             Owner::Edge(weak) => {
                 if let Some(gc) = weak.upgrade() {
-                    if !gc.is_live_header_with_id(self.header, self.identity) {
+                    let Some((header, slot)) = gc.try_root_header_addr(
+                        self.header as usize,
+                        Some(self.identity),
+                        ObjectHeader::is_rust_gc,
+                    ) else {
                         return Err(Error::InvalidPointer(
                             "cannot clone an expired or reclaimed GC edge".to_owned(),
                         ));
-                    }
-                    gc.shade_for_resurrection(self.header);
-                    Ok(Self::from_live_header_rooted(&gc, self.header))
+                    };
+                    Ok(Self::from_rooted_slot(&gc, header, slot))
                 } else if weak.ptr_eq(&Weak::new()) {
                     Ok(Self {
                         ptr: self.ptr,
@@ -561,15 +570,18 @@ impl<T> Gc<T> {
                 "handle belongs to a different collector".to_owned(),
             ));
         }
-        if !collector.is_live_header_with_id(self.header, self.identity) {
-            return Err(Error::InvalidPointer(
-                "handle refers to a reclaimed object".to_owned(),
-            ));
-        }
-        let slot = collector.insert_global_root(self.header);
+        let (header, slot) = collector
+            .try_root_header_addr(
+                self.header as usize,
+                Some(self.identity),
+                ObjectHeader::is_rust_gc,
+            )
+            .ok_or_else(|| {
+                Error::InvalidPointer("handle refers to a reclaimed object".to_owned())
+            })?;
         let edge = Self {
             ptr: self.ptr,
-            header: self.header,
+            header,
             identity: self.identity,
             phantom: PhantomData,
             owner: Owner::Edge(Arc::downgrade(collector)),

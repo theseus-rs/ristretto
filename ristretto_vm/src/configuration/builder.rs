@@ -55,6 +55,7 @@ pub struct ConfigurationBuilder {
     batch_compilation: bool,
     preview_features: bool,
     finalization_enabled: bool,
+    allow_native_memory_access: bool,
     verify_mode: VerifyMode,
     max_java_stack_size: usize,
     // Garbage collector
@@ -113,6 +114,7 @@ impl ConfigurationBuilder {
             batch_compilation: true,
             preview_features: false,
             finalization_enabled: true,
+            allow_native_memory_access: false,
             verify_mode: VerifyMode::default(),
             max_java_stack_size: DEFAULT_MAX_JAVA_STACK_SIZE,
             garbage_collector: None,
@@ -280,6 +282,17 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn finalization_enabled(mut self, finalization_enabled: bool) -> Self {
         self.finalization_enabled = finalization_enabled;
+        self
+    }
+
+    /// Configure whether arbitrary raw host native memory access outside VM-managed allocations
+    /// is permitted (defaults to `false`).
+    ///
+    /// Foreign host pointer access is also automatically enabled when `--enable-native-access`
+    /// or `jdk.module.enable.native.access.*` is passed to the VM.
+    #[must_use]
+    pub fn allow_native_memory_access(mut self, allow_native_memory_access: bool) -> Self {
+        self.allow_native_memory_access = allow_native_memory_access;
         self
     }
 
@@ -516,6 +529,7 @@ impl ConfigurationBuilder {
             batch_compilation: self.batch_compilation,
             preview_features: self.preview_features,
             finalization_enabled: self.finalization_enabled,
+            allow_native_memory_access: self.allow_native_memory_access,
             verify_mode: self.verify_mode,
             max_java_stack_size,
             garbage_collector: self.garbage_collector,
@@ -558,6 +572,10 @@ impl Debug for ConfigurationBuilder {
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)
             .field("finalization_enabled", &self.finalization_enabled)
+            .field(
+                "allow_native_memory_access",
+                &self.allow_native_memory_access,
+            )
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("module_path", &self.module_path)

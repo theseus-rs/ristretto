@@ -116,6 +116,37 @@ impl GarbageCollector {
         }
     }
 
+    /// Acquires `reference_lock` only once `mark_queue` is completely drained while holding
+    /// `reference_lock`, eliminating the window where a referent newly shaded via
+    /// `GcWeak::upgrade`, `FlatWeak::upgrade_rooted`, or `read_referent_barrier` leaves its
+    /// transitive children unmarked when reference clearing inspects `Soft`/`Weak`/`Phantom`
+    /// referents.
+    ///
+    /// Never blocks on a contended `cell::RwLock` while holding `reference_lock` (releasing
+    /// `reference_lock` before retrying if non-blocking tracing reports `Busy`), preventing any
+    /// lock-order inversion with mutators holding `cell::RwLock::write() -> GcWeak::clear()`.
+    fn acquire_ref_lock_with_drained_marks(
+        &self,
+        kind: CollectionKind,
+        cycle_id: u32,
+    ) -> Option<MutexGuard<'_, ()>> {
+        loop {
+            if !self.drain_mark_queue(kind, cycle_id, true) {
+                return None;
+            }
+            let ref_guard = lock(&self.reference_lock);
+            // Non-blocking drain (`force_complete = false`) traces all newly shaded referents
+            // and their transitive children under `reference_lock` without ever blocking on a
+            // mutator's `cell::RwLock` guard.
+            if self.drain_mark_queue(kind, cycle_id, false) {
+                return Some(ref_guard);
+            }
+            drop(ref_guard);
+            #[cfg(not(target_family = "wasm"))]
+            std::thread::yield_now();
+        }
+    }
+
     /// Exact 5-step Java Reference Processor (`Soft -> Weak -> Final -> Tentative Enqueue -> Phantom`).
     #[expect(clippy::too_many_lines, reason = "five ordered Java reference phases")]
     pub(super) fn execute_ref_process(&self, kind: CollectionKind, cycle_id: u32) {
@@ -128,14 +159,13 @@ impl GarbageCollector {
         let live_flat_refs: Vec<(*mut ObjectHeader, ReferenceKind, usize)>;
         let mut final_marked_any = false;
 
-        // Drain any SATB/mutation work enqueued after remark before weak/soft clearing.
-        let _ = self.drain_mark_queue(kind, cycle_id, true);
-
-        // Scope 1: Soft/Weak clearing and Final reference discovery under `reference_lock`.
-        // Always release `reference_lock` before calling `drain_mark_queue()` so tracing
-        // `cell::RwLock::read()` can never invert lock order with `RwLock::write() -> GcWeak::clear()`.
+        // Scope 1: Acquire `reference_lock` with `mark_queue` fully drained under the lock so
+        // every referent upgraded via `GcWeak::upgrade` / `read_referent_barrier` has all of its
+        // transitive children marked before Soft/Weak clearing runs.
         {
-            let _ref_guard = lock(&self.reference_lock);
+            let Some(_ref_guard) = self.acquire_ref_lock_with_drained_marks(kind, cycle_id) else {
+                return;
+            };
             live_slots = {
                 let mut guard = lock(&self.weak_slots);
                 let mut active = Vec::with_capacity(guard.len());
@@ -275,11 +305,15 @@ impl GarbageCollector {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
         }
 
-        // Scope 2: Enqueue reachable Soft/Weak/Final owners, process Phantom references,
-        // and prune unreachable flat Reference objects before Sweep.
+        // Scope 2: Re-acquire `reference_lock` with `mark_queue` drained under the lock before
+        // enqueueing reachable Soft/Weak/Final owners and processing Phantom references.
+        // If the current thread holds a `cell::RwLock` guard preventing a full drain, still
+        // acquire `reference_lock` so tentative enqueues from Scope 1 are never lost.
         let mut phantom_retained_any = false;
         {
-            let _ref_guard = lock(&self.reference_lock);
+            let _ref_guard = self
+                .acquire_ref_lock_with_drained_marks(kind, cycle_id)
+                .unwrap_or_else(|| lock(&self.reference_lock));
             // Step 3: Enqueue tentative Soft/Weak/Final owners that are now reachable
             // (either strongly OR via Finalization!).
             for (slot, owner) in tentative_enqueues {
@@ -391,7 +425,23 @@ impl GarbageCollector {
         if phantom_retained_any {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
         }
-        // Step 5: Prune unreachable flat Reference objects and foreign-slot owners before Sweep!
+
+        if woke_waiters {
+            let wakers: Vec<Waker> = lock(&self.pending_wakers).drain(..).collect();
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+
+        // Close mark-barrier admission and finish draining every admitted barrier's transitive
+        // closure BEFORE pruning `flat_refs` and `foreign_slots`, so no late-shaded surviving
+        // object can ever be pruned from tracking tables before Sweep.
+        if !self.close_mark_barriers(kind, cycle_id) {
+            return;
+        }
+
+        // Step 5: Prune unreachable flat Reference objects and foreign-slot owners now that
+        // mark barriers are closed and all surviving objects for `cycle_id` are definitively marked.
         {
             let mut guard = lock(&self.flat_refs);
             guard.retain(|entry| self.is_live_for_cycle(entry.0, kind, cycle_id));
@@ -413,19 +463,6 @@ impl GarbageCollector {
                 }
             }
             drop(dropped_foreign);
-        }
-
-        if woke_waiters {
-            let wakers: Vec<Waker> = lock(&self.pending_wakers).drain(..).collect();
-            for waker in wakers {
-                waker.wake();
-            }
-        }
-
-        // Close admission only when every admitted barrier has published and the
-        // transitive mark queue is empty. Keep SATB enabled while tracing late work.
-        if !self.close_mark_barriers(kind, cycle_id) {
-            return;
         }
 
         if examined > 0 {

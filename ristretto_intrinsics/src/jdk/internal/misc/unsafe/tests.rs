@@ -868,3 +868,246 @@ async fn test_writeback_pre_sync_0() -> Result<()> {
     assert_eq!(result, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_unsafe_rejects_partially_oob_native_memory() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let addr = vm
+        .native_memory()
+        .allocate(8)
+        .expect("native memory allocation");
+    vm.native_memory().write_i32(addr, 0x1122_3344);
+
+    // Valid in-bounds read succeeds.
+    assert_eq!(
+        get_int(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(addr)])
+        )
+        .await?,
+        Some(Value::Int(0x1122_3344))
+    );
+
+    // Enable foreign host access as well; partially-OOB managed allocations
+    // must STILL be rejected rather than falling through to raw host dereferences.
+    vm.native_memory().set_allow_foreign_host_access(true);
+
+    // Partially OOB read/write/CAS spanning bytes 6..10 of an 8-byte allocation.
+    assert!(matches!(
+        get_int(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(addr + 6)])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        put_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr + 6),
+                Value::Int(0x5566_7788)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr + 6),
+                Value::Int(0),
+                Value::Int(1)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        set_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Long(12),
+                Value::Int(0x7F)
+            ])
+        ),
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        copy_memory_0(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Long(12),
+            ])
+        ),
+        Err(InternalError(_))
+    ));
+    vm.native_memory().free(addr);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unsafe_rejects_freed_native_memory() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let addr = vm
+        .native_memory()
+        .allocate(8)
+        .expect("native memory allocation");
+    vm.native_memory().write_i32(addr, 0x1122_3344);
+    vm.native_memory().set_allow_foreign_host_access(true);
+    vm.native_memory().free(addr);
+
+    assert!(matches!(
+        get_int(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(addr)])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        put_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Int(0x0102_0304)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Int(0x1122_3344),
+                Value::Int(0x5566_7788)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        set_memory_0(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(addr),
+                Value::Long(4),
+                Value::Int(0x5A)
+            ])
+        ),
+        Err(InternalError(_))
+    ));
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn test_unsafe_gates_raw_host_memory_access() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    assert!(!vm.allow_native_memory_access());
+
+    let host_buf = Box::new([0x1122_3344i32, 0x5566_7788i32, 0, 0]);
+    let host_addr = i64::try_from(std::ptr::from_ref(host_buf.as_ref()).addr())
+        .expect("host pointer fits in i64");
+
+    // Raw host pointer accesses are rejected by default without mutating host memory.
+    assert!(matches!(
+        get_int(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(host_addr)])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        put_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(host_addr),
+                Value::Int(0x7654_3210)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(host_addr),
+                Value::Int(0x1122_3344),
+                Value::Int(0x7654_3210)
+            ])
+        )
+        .await,
+        Err(InternalError(_))
+    ));
+    assert!(matches!(
+        set_memory_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(host_addr),
+                Value::Long(4),
+                Value::Int(0x2A)
+            ])
+        ),
+        Err(InternalError(_))
+    ));
+    assert_eq!(host_buf.first().copied(), Some(0x1122_3344));
+
+    // Explicitly opting in enables raw host access.
+    vm.native_memory().set_allow_foreign_host_access(true);
+    assert!(vm.allow_native_memory_access());
+    assert_eq!(
+        get_int(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::Long(host_addr)])
+        )
+        .await?,
+        Some(Value::Int(0x1122_3344))
+    );
+    assert_eq!(
+        compare_and_exchange_int(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Long(host_addr),
+                Value::Int(0x1122_3344),
+                Value::Int(0x2233_4455)
+            ])
+        )
+        .await?,
+        Some(Value::Int(0x1122_3344))
+    );
+    assert_eq!(host_buf.first().copied(), Some(0x2233_4455));
+
+    put_int(
+        thread,
+        Parameters::new(vec![
+            Value::Object(None),
+            Value::Long(host_addr),
+            Value::Int(0x3344_5566),
+        ]),
+    )
+    .await?;
+    assert_eq!(host_buf.first().copied(), Some(0x3344_5566));
+    drop(host_buf);
+    Ok(())
+}

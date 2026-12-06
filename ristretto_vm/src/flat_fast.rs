@@ -16,7 +16,9 @@ use ristretto_classloader::gc_object::{
     flat_read_prim_elem_raw, flat_read_ref_elem_checked, flat_try_write_ref_elem_fast,
     flat_write_byte_elem_raw, flat_write_field_raw, flat_write_prim_elem_raw,
 };
-use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue};
+use ristretto_classloader::{
+    AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue,
+};
 use ristretto_gc::{GarbageCollector, HeapRef};
 use std::sync::{Arc, OnceLock};
 
@@ -142,7 +144,7 @@ pub(crate) fn write_byte_elem(href: HeapRef, index: i32, value: i32) -> FastArra
 /// Lock-free typed primitive array load (`caload`, `saload`, `iaload`, `laload`, `faload`, `daload`).
 #[inline]
 #[must_use]
-pub(crate) fn read_prim_elem<T: Copy>(
+pub(crate) fn read_prim_elem<T: AtomicPrimitiveElement>(
     href: HeapRef,
     expected_type_id: u32,
     index: i32,
@@ -154,7 +156,7 @@ pub(crate) fn read_prim_elem<T: Copy>(
 /// Lock-free typed primitive array store (`castore`, `sastore`, `iastore`, `lastore`, `fastore`, `dastore`).
 #[inline]
 #[must_use]
-pub(crate) fn write_prim_elem<T: Copy>(
+pub(crate) fn write_prim_elem<T: AtomicPrimitiveElement>(
     href: HeapRef,
     expected_type_id: u32,
     index: i32,

@@ -835,8 +835,9 @@ impl EmitCtx<'_> {
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));
-            // Atomic store orders the prior reference write before card publication on weak
-            // architectures (AArch64 `stlrb`) and against concurrent card clearing.
+            // Full SeqCst fence + atomic card store closes the Dekker store-load race against
+            // concurrent `scan_and_clear_dirty_cards` on x86-64, AArch64, and RISC-V.
+            builder.ins().fence();
             builder
                 .ins()
                 .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
@@ -867,6 +868,9 @@ impl EmitCtx<'_> {
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));
+            // Full SeqCst fence + atomic card store closes the Dekker store-load race against
+            // concurrent `scan_and_clear_dirty_cards` on x86-64, AArch64, and RISC-V.
+            builder.ins().fence();
             builder
                 .ins()
                 .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
