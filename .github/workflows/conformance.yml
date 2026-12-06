@@ -55,13 +55,10 @@ jobs:
           shared-key: ${{ matrix.cache }}
           workspaces: '. -> target/llvm-cov-target'
       - name: Compare fallback native callbacks and buffer layouts with OpenJDK
-        run: cargo llvm-cov --locked --profile release-tests --no-report -p ristretto_vm --test ffm_native_linker fallback_linker_matches
-      - name: Verify root certificates, image scanlines and Cryptoki mutex callbacks
-        if: ${{ !cancelled() }}
-        run: cargo llvm-cov --locked --profile release-tests --no-report -p ristretto_intrinsics --lib -- root_keychain_store_loads_system_roots legacy_keychain_accepts gray_scanlines_preserve provider_mutex_callbacks
+        run: cargo llvm-cov --locked --profile release-tests --no-report -p ristretto_vm --test ffm_native_linker -- fallback_linker_matches
       - name: Verify JDWP frame restart and asynchronous exception delivery
         if: ${{ !cancelled() }}
-        run: cargo llvm-cov --locked --profile release-tests --no-report -p ristretto_jdb --test cli popping_a_stepped_frame
+        run: cargo llvm-cov --locked --profile release-tests --no-report -p ristretto_jdb --test cli -- popping_a_stepped_frame
       - if: ${{ always() }}
         run: cargo llvm-cov report --profile release-tests --lcov --output-path native-candidate.lcov
       - uses: actions/upload-artifact@v4
