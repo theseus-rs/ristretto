@@ -255,4 +255,35 @@ mod tests {
         assert_eq!(result, Some(Value::Long(7)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_awt_bold_font_initialization() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let font_name = "SansSerif".to_object(&thread).await?;
+        let font = vm
+            .object(
+                "java.awt.Font",
+                "Ljava/lang/String;II",
+                &[font_name, Value::Int(1), Value::Int(18)],
+            )
+            .await?;
+        let family = vm
+            .try_invoke(
+                "java.awt.Font",
+                "getFamily()Ljava/lang/String;",
+                std::slice::from_ref(&font),
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(family, "SansSerif");
+
+        let description = vm
+            .try_invoke("java.awt.Font", "toString()Ljava/lang/String;", &[font])
+            .await?
+            .as_string()?;
+        assert!(description.contains("family=SansSerif"), "{description}");
+        assert!(description.contains("style=bold"), "{description}");
+        assert!(description.contains("size=18"), "{description}");
+        Ok(())
+    }
 }

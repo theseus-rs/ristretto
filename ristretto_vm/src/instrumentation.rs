@@ -785,6 +785,9 @@ impl Thread {
             capabilities,
             always_transform_non_retransformable,
         );
+        if capabilities.can_redefine_classes || capabilities.can_retransform_classes {
+            vm.invalidate_method_caches();
+        }
 
         let impl_class = self.class("sun/instrument/InstrumentationImpl").await?;
         let gc = vm.garbage_collector();

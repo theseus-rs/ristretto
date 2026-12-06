@@ -629,8 +629,30 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
 ))]
 struct VmInlineProvider<'a> {
     vm: &'a VM,
+    allow_inlining: bool,
     by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+fn can_redefine_classes(vm: &VM) -> bool {
+    vm.is_debug_active()
+        || ristretto_types::InstrumentationManager::for_vm(vm).is_ok_and(|manager| {
+            manager.agents().iter().any(|agent| {
+                let caps = agent.capabilities();
+                caps.can_redefine_classes || caps.can_retransform_classes
+            })
+        })
 }
 
 #[cfg(all(
@@ -828,6 +850,7 @@ async fn preload_inline_provider<'a>(
 
     VmInlineProvider {
         vm,
+        allow_inlining: !can_redefine_classes(vm),
         by_ptr,
         by_name,
     }
@@ -875,7 +898,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         cp_index: u16,
         f: &mut ristretto_jit::fast::InlineCalleeCallback<'_>,
     ) -> bool {
-        if invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE {
+        if !self.allow_inlining || invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE {
             return false;
         }
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {

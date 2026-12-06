@@ -2,7 +2,7 @@ use crate::bounds;
 use crate::java::lang::class::get_class_name;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-use ristretto_classloader::{FlatReference, Value};
+use ristretto_classloader::{FlatReference, FlatReferenceMut, Value};
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, PoisonedLock};
@@ -11,9 +11,8 @@ use ristretto_types::JavaError::{
     ArrayIndexOutOfBoundsException, ArrayStoreException, NullPointerException,
     WrongMethodTypeException,
 };
-use ristretto_types::Thread;
 use ristretto_types::method_resolution::receiver_class;
-use ristretto_types::{Assignable, Parameters, Result, VM};
+use ristretto_types::{Assignable, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -54,18 +53,71 @@ enum AccessMode {
     GetAndBitwiseXorAcquire = 30,
 }
 
+/// Element types supported by `VarHandleByteArrayAs*$ArrayHandle` views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteArrayViewKind {
+    Short,
+    Char,
+    Int,
+    Long,
+    Float,
+    Double,
+}
+
+impl ByteArrayViewKind {
+    const fn byte_size(self) -> usize {
+        match self {
+            Self::Short | Self::Char => 2,
+            Self::Int | Self::Float => 4,
+            Self::Long | Self::Double => 8,
+        }
+    }
+}
+
 /// The storage type of a `VarHandle`, determined structurally from its fields.
 #[derive(Debug)]
 enum VarHandleStorage {
-    FieldInstance { field_offset: usize },
-    FieldStatic { field_offset: usize },
+    FieldInstance {
+        field_offset: usize,
+    },
+    FieldStatic {
+        field_offset: usize,
+    },
     Array,
+    ByteArrayView {
+        kind: ByteArrayViewKind,
+        big_endian: bool,
+    },
+}
+
+/// Map a JDK `VarHandleByteArrayAs*$ArrayHandle` class name to its element kind.
+fn byte_array_view_kind(class_name: &str) -> Option<ByteArrayViewKind> {
+    match class_name {
+        "java/lang/invoke/VarHandleByteArrayAsShorts$ArrayHandle" => Some(ByteArrayViewKind::Short),
+        "java/lang/invoke/VarHandleByteArrayAsChars$ArrayHandle" => Some(ByteArrayViewKind::Char),
+        "java/lang/invoke/VarHandleByteArrayAsInts$ArrayHandle" => Some(ByteArrayViewKind::Int),
+        "java/lang/invoke/VarHandleByteArrayAsLongs$ArrayHandle" => Some(ByteArrayViewKind::Long),
+        "java/lang/invoke/VarHandleByteArrayAsFloats$ArrayHandle" => Some(ByteArrayViewKind::Float),
+        "java/lang/invoke/VarHandleByteArrayAsDoubles$ArrayHandle" => {
+            Some(ByteArrayViewKind::Double)
+        }
+        _ => None,
+    }
 }
 
 /// Classify a `VarHandle` by inspecting its fields structurally to determine how it performs
 /// access.
-fn classify_var_handle(var_handle: &Value) -> Option<VarHandleStorage> {
+fn classify_var_handle(var_handle: &Value, mode: AccessMode) -> Option<VarHandleStorage> {
     let vh_ref = var_handle.as_object_ref().ok()?;
+
+    // Plain get/set on `VarHandleByteArrayAs*$ArrayHandle` allow unaligned access.
+    // Ordered and atomic modes check alignment and mode support via the JDK fallback.
+    if matches!(mode, AccessMode::Get | AccessMode::Set)
+        && let Some(kind) = byte_array_view_kind(vh_ref.class().name())
+    {
+        let big_endian = vh_ref.value("be").ok()?.as_bool().ok()?;
+        return Some(VarHandleStorage::ByteArrayView { kind, big_endian });
+    }
 
     // Array VarHandles have an `ashift` field
     if vh_ref.value("ashift").is_ok() {
@@ -134,6 +186,37 @@ fn apply_numeric_result(old: &Value, result: i64) -> Result<Value> {
 
 /// A mode yields a return value and, when the operation succeeds, a new storage value.
 impl AccessMode {
+    /// Returns the `java.lang.invoke.VarHandle$AccessType` ordinal for this access mode.
+    const fn access_type_ordinal(self) -> usize {
+        match self {
+            Self::Get | Self::GetVolatile | Self::GetAcquire | Self::GetOpaque => 0,
+            Self::Set | Self::SetVolatile | Self::SetRelease | Self::SetOpaque => 1,
+            Self::CompareAndSet
+            | Self::WeakCompareAndSetPlain
+            | Self::WeakCompareAndSet
+            | Self::WeakCompareAndSetAcquire
+            | Self::WeakCompareAndSetRelease => 2,
+            Self::CompareAndExchange
+            | Self::CompareAndExchangeAcquire
+            | Self::CompareAndExchangeRelease => 3,
+            Self::GetAndSet
+            | Self::GetAndSetAcquire
+            | Self::GetAndSetRelease
+            | Self::GetAndAdd
+            | Self::GetAndAddAcquire
+            | Self::GetAndAddRelease
+            | Self::GetAndBitwiseOr
+            | Self::GetAndBitwiseOrRelease
+            | Self::GetAndBitwiseOrAcquire
+            | Self::GetAndBitwiseAnd
+            | Self::GetAndBitwiseAndRelease
+            | Self::GetAndBitwiseAndAcquire
+            | Self::GetAndBitwiseXor
+            | Self::GetAndBitwiseXorRelease
+            | Self::GetAndBitwiseXorAcquire => 4,
+        }
+    }
+
     fn read_only(self) -> bool {
         self.load_ordering().is_some()
     }
@@ -257,6 +340,9 @@ impl AccessMode {
                 .await?;
         } else if storage.is_some() && !self.read_only() {
             let form = handle.as_object_ref()?.value("vform")?;
+            if let Some(member) = cached_member_name(&form, self)? {
+                return Ok(Some(member));
+            }
             return thread
                 .try_invoke(
                     "java/lang/invoke/VarForm",
@@ -274,9 +360,8 @@ impl AccessMode {
             .class("java/lang/invoke/VarHandle$AccessMode")
             .await?;
         let values = class.static_value("$VALUES")?;
-        let array = values.as_reference()?;
-        let (_, elements) = array.as_class_vec_ref()?;
-        Ok(bounds::index(&elements, self as usize, "VarHandle access mode")?.clone())
+        array_element_if_non_null(&values, self as usize)?
+            .ok_or_else(|| InternalError(format!("VarHandle access mode {self:?} out of bounds")))
     }
 }
 
@@ -488,6 +573,25 @@ async fn adapt_operands<T: Thread + 'static>(
     Ok(())
 }
 
+async fn resolve_access_mode_type<T: Thread + 'static>(
+    thread: &T,
+    var_handle: &Value,
+    mode: AccessMode,
+) -> Result<(Value, Option<Value>)> {
+    if let Some(cached) = cached_access_mode_type(var_handle, mode)? {
+        return Ok((cached, None));
+    }
+    let value = mode.java_value(thread).await?;
+    let resolved = thread
+        .try_invoke(
+            "java/lang/invoke/VarHandle",
+            "accessModeType(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodType;",
+            &[var_handle.clone(), value.clone()],
+        )
+        .await?;
+    Ok((resolved, Some(value)))
+}
+
 #[async_method]
 async fn invoke_var_handle_access_mode<T: Thread + 'static>(
     thread: &Arc<T>,
@@ -498,17 +602,10 @@ async fn invoke_var_handle_access_mode<T: Thread + 'static>(
     let mut args = parameters.into_vec();
     let original = bounds::index(&args, 0, "VarHandle receiver")?.clone();
     let handle = lazy_initializing_target(&original)?.unwrap_or_else(|| original.clone());
-    let storage = classify_var_handle(&handle);
+    let storage = classify_var_handle(&handle, mode);
     let mut return_types = None;
 
-    let mode_value = mode.java_value(&**thread).await?;
-    let target_type = thread
-        .try_invoke(
-            "java/lang/invoke/VarHandle",
-            "accessModeType(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodType;",
-            &[original.clone(), mode_value.clone()],
-        )
-        .await?;
+    let (target_type, mode_value) = resolve_access_mode_type(&**thread, &original, mode).await?;
     let mismatch = call_site.filter(|site| !values_equal(site, &target_type));
     if mismatch.is_some()
         && original
@@ -590,6 +687,9 @@ async fn invoke_var_handle_access_mode<T: Thread + 'static>(
                 .await
             }
             Some(VarHandleStorage::Array) => dispatch_array(&**thread, mode, operands).await,
+            Some(VarHandleStorage::ByteArrayView { kind, big_endian }) => {
+                dispatch_byte_array_view(thread, mode, kind, big_endian, operands).await
+            }
             None => invoke_via_method_handle(thread, args, mode, mode_value).await,
         }?
     };
@@ -768,6 +868,267 @@ async fn dispatch_array<T: Thread + 'static>(
     }
 }
 
+fn valid_byte_array_view_index(index: i32, length: usize, byte_size: usize) -> Option<usize> {
+    let valid_length = length.saturating_sub(byte_size - 1);
+    let idx = usize::try_from(index).ok()?;
+    (idx < valid_length).then_some(idx)
+}
+
+async fn byte_array_view_oob_error<T: Thread + 'static>(
+    thread: &Arc<T>,
+    index: i32,
+    length: usize,
+    byte_size: usize,
+) -> ristretto_types::Error {
+    let valid_length = i64::try_from(length)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(byte_size - 1).unwrap_or(0));
+    let is_java_11 = thread
+        .vm()
+        .is_ok_and(|vm| vm.java_class_file_version() <= &JAVA_11);
+    if is_java_11 || valid_length < 0 {
+        let class_name = if is_java_11 {
+            // JDK 11 passes a null formatter to Preconditions.checkIndex, throwing
+            // IndexOutOfBoundsException rather than ArrayIndexOutOfBoundsException.
+            "java/lang/IndexOutOfBoundsException"
+        } else {
+            "java/lang/ArrayIndexOutOfBoundsException"
+        };
+        let message = format!("Index {index} out of bounds for length {valid_length}");
+        if let Ok(message_value) = message.to_object(thread).await
+            && let Ok(throwable) = thread
+                .object(class_name, "Ljava/lang/String;", &[message_value])
+                .await
+        {
+            return ristretto_types::Error::Throwable(throwable);
+        }
+    }
+    ArrayIndexOutOfBoundsException {
+        index,
+        length: length.saturating_sub(byte_size - 1),
+    }
+    .into()
+}
+
+fn decode_byte_array_view(
+    kind: ByteArrayViewKind,
+    big_endian: bool,
+    slice: &[u8],
+) -> Result<Value> {
+    match kind {
+        ByteArrayViewKind::Short => {
+            let bytes: [u8; 2] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view short slice".into()))?;
+            let value = if big_endian {
+                i16::from_be_bytes(bytes)
+            } else {
+                i16::from_le_bytes(bytes)
+            };
+            Ok(Value::Int(i32::from(value)))
+        }
+        ByteArrayViewKind::Char => {
+            let bytes: [u8; 2] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view char slice".into()))?;
+            let value = if big_endian {
+                u16::from_be_bytes(bytes)
+            } else {
+                u16::from_le_bytes(bytes)
+            };
+            Ok(Value::Int(i32::from(value)))
+        }
+        ByteArrayViewKind::Int => {
+            let bytes: [u8; 4] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view int slice".into()))?;
+            let value = if big_endian {
+                i32::from_be_bytes(bytes)
+            } else {
+                i32::from_le_bytes(bytes)
+            };
+            Ok(Value::Int(value))
+        }
+        ByteArrayViewKind::Long => {
+            let bytes: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view long slice".into()))?;
+            let value = if big_endian {
+                i64::from_be_bytes(bytes)
+            } else {
+                i64::from_le_bytes(bytes)
+            };
+            Ok(Value::Long(value))
+        }
+        ByteArrayViewKind::Float => {
+            let bytes: [u8; 4] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view float slice".into()))?;
+            let bits = if big_endian {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            };
+            Ok(Value::Float(f32::from_bits(bits)))
+        }
+        ByteArrayViewKind::Double => {
+            let bytes: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| InternalError("Invalid byte array view double slice".into()))?;
+            let bits = if big_endian {
+                u64::from_be_bytes(bytes)
+            } else {
+                u64::from_le_bytes(bytes)
+            };
+            Ok(Value::Double(f64::from_bits(bits)))
+        }
+    }
+}
+
+fn encode_byte_array_view(
+    kind: ByteArrayViewKind,
+    big_endian: bool,
+    operand: &Value,
+    slice: &mut [u8],
+) -> Result<()> {
+    match kind {
+        ByteArrayViewKind::Short => {
+            #[expect(clippy::cast_possible_truncation)]
+            let value = operand.as_i32()? as i16;
+            let bytes = if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+        ByteArrayViewKind::Char => {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let value = operand.as_i32()? as u16;
+            let bytes = if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+        ByteArrayViewKind::Int => {
+            let value = operand.as_i32()?;
+            let bytes = if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+        ByteArrayViewKind::Long => {
+            let value = operand.as_i64()?;
+            let bytes = if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+        ByteArrayViewKind::Float => {
+            let bits = operand.as_f32()?.to_bits();
+            let bytes = if big_endian {
+                bits.to_be_bytes()
+            } else {
+                bits.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+        ByteArrayViewKind::Double => {
+            let bits = operand.as_f64()?.to_bits();
+            let bytes = if big_endian {
+                bits.to_be_bytes()
+            } else {
+                bits.to_le_bytes()
+            };
+            slice.copy_from_slice(&bytes);
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_byte_array_view<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mode: AccessMode,
+    kind: ByteArrayViewKind,
+    big_endian: bool,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let [target, index, operands @ ..] = args else {
+        return Err(InternalError(
+            "Missing VarHandle byte array view coordinates".into(),
+        ));
+    };
+    if target.is_null() {
+        return Err(NullPointerException(None).into());
+    }
+    let index = index.as_i32()?;
+    let byte_size = kind.byte_size();
+
+    match mode {
+        AccessMode::Get => {
+            let oob_len = {
+                let reference = target.as_reference()?;
+                let bytes = match &*reference {
+                    FlatReference::ByteArray(_) => reference
+                        .as_bytes()
+                        .ok_or_else(|| InternalError("Expected byte array".into()))?,
+                    other => {
+                        return Err(ClassCastException {
+                            source_class_name: other.class_name()?.replace('/', "."),
+                            target_class_name: "[B".to_owned(),
+                        }
+                        .into());
+                    }
+                };
+                if let Some(idx) = valid_byte_array_view_index(index, bytes.len(), byte_size) {
+                    let slice = bounds::range(bytes, idx..idx + byte_size, "byte array view read")?;
+                    let value = decode_byte_array_view(kind, big_endian, slice)?;
+                    return Ok(Some(value));
+                }
+                bytes.len()
+            };
+            Err(byte_array_view_oob_error(thread, index, oob_len, byte_size).await)
+        }
+        AccessMode::Set => {
+            let operand = operands
+                .last()
+                .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+            let oob_len = {
+                let mut reference = target.as_reference_mut()?;
+                if !matches!(&*reference, FlatReferenceMut::ByteArray(_)) {
+                    drop(reference);
+                    let source_class_name = target.as_reference()?.class_name()?.replace('/', ".");
+                    return Err(ClassCastException {
+                        source_class_name,
+                        target_class_name: "[B".to_owned(),
+                    }
+                    .into());
+                }
+                let bytes = reference
+                    .as_bytes_mut()
+                    .ok_or_else(|| InternalError("Expected byte array".into()))?;
+                if let Some(idx) = valid_byte_array_view_index(index, bytes.len(), byte_size) {
+                    let slice =
+                        bounds::range_mut(bytes, idx..idx + byte_size, "byte array view write")?;
+                    encode_byte_array_view(kind, big_endian, operand, slice)?;
+                    return Ok(None);
+                }
+                bytes.len()
+            };
+            Err(byte_array_view_oob_error(thread, index, oob_len, byte_size).await)
+        }
+        _ => Err(InternalError(format!(
+            "Unsupported byte array view fast-path mode: {mode:?}"
+        ))),
+    }
+}
+
 /// Compare two values for equality using their actual `Value` types.
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -779,6 +1140,45 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Object(Some(a_ref)), Value::Object(Some(b_ref))) => a_ref.ptr_eq(b_ref),
         _ => false,
     }
+}
+
+/// Read a single non-null element from an object array without cloning the whole array.
+fn array_element_if_non_null(table: &Value, index: usize) -> Result<Option<Value>> {
+    let Value::Object(Some(obj)) = table else {
+        return Ok(None);
+    };
+    let Some(length) = obj.array_len() else {
+        return Ok(None);
+    };
+    if index >= length {
+        return Ok(None);
+    }
+    let element = obj.array_get_ordered(index, Ordering::Acquire)?;
+    Ok((!element.is_null()).then_some(element))
+}
+
+/// Read the `MethodType` cached by the JDK for an access mode's `AccessType`.
+/// Java 11/17 keep the table in `TypesAndInvokers`; newer JDKs store it on `VarHandle`.
+fn cached_access_mode_type(var_handle: &Value, access_mode: AccessMode) -> Result<Option<Value>> {
+    let table = {
+        let handle = var_handle.as_object_ref()?;
+        if let Ok(table) = handle.value("methodTypeTable") {
+            table
+        } else {
+            let invokers = handle.value("typesAndInvokers")?;
+            if invokers.is_null() {
+                return Ok(None);
+            }
+            invokers.as_object_ref()?.value("methodType_table")?
+        }
+    };
+    array_element_if_non_null(&table, access_mode.access_type_ordinal())
+}
+
+/// Read a cached `MemberName` from `VarForm.memberName_table`.
+fn cached_member_name(form: &Value, access_mode: AccessMode) -> Result<Option<Value>> {
+    let table = form.as_object_ref()?.value("memberName_table")?;
+    array_element_if_non_null(&table, access_mode as usize)
 }
 
 /// Read the unbound access handle cached by the JDK. Java 11/17 keep the table
@@ -802,15 +1202,7 @@ fn cached_access_handle(var_handle: &Value, access_mode: AccessMode) -> Result<O
             invokers.as_object_ref()?.value("methodHandle_table")?
         }
     };
-    if table.is_null() {
-        return Ok(None);
-    }
-    let table = table.as_reference()?;
-    let (_, handles) = table.as_class_vec_ref()?;
-    Ok(handles
-        .get(access_mode as usize)
-        .filter(|handle| !handle.is_null())
-        .cloned())
+    array_element_if_non_null(&table, access_mode as usize)
 }
 
 /// Invoke an access handle for storage types implemented by the JDK.
@@ -825,7 +1217,7 @@ async fn invoke_via_method_handle<T: Thread + 'static>(
     thread: &Arc<T>,
     all_params: Vec<Value>,
     access_mode: AccessMode,
-    access_mode_value: Value,
+    access_mode_value: Option<Value>,
 ) -> Result<Option<Value>> {
     let (var_handle, remaining_args) = all_params.split_first().ok_or_else(|| {
         InternalError("VarHandle fallback requires at least the VarHandle".to_string())
@@ -838,6 +1230,10 @@ async fn invoke_via_method_handle<T: Thread + 'static>(
     }
     let var_handle = var_handle.clone();
     let remaining_args = remaining_args.to_vec();
+    let access_mode_value = match access_mode_value {
+        Some(value) => value,
+        None => access_mode.java_value(&**thread).await?,
+    };
 
     let mh_result = thread
         .invoke(
@@ -1255,6 +1651,638 @@ mod tests {
         )?;
         assert_eq!(Some(Value::Int(7)), result);
         assert_eq!(Value::Int(5), target.as_object_ref()?.value(offset)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_byte_array_view_subword() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let buffer = Value::new_object(gc, Reference::ByteArray(vec![0i8; 16]));
+
+        // Short (BE & LE, including negative sign-extension)
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Short,
+            true,
+            &[buffer.clone(), Value::Int(1), Value::Int(-0x1234)],
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Int(-0x1234)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Short,
+                true,
+                &[buffer.clone(), Value::Int(1)],
+            )
+            .await?
+        );
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Short,
+            false,
+            &[buffer.clone(), Value::Int(3), Value::Int(0x1234)],
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Int(0x1234)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Short,
+                false,
+                &[buffer.clone(), Value::Int(3)],
+            )
+            .await?
+        );
+
+        // Char (zero-extended >= 0x8000)
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Char,
+            true,
+            &[buffer.clone(), Value::Int(1), Value::Int(0x89AB)],
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Int(0x89AB)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Char,
+                true,
+                &[buffer, Value::Int(1)],
+            )
+            .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_byte_array_view_int_long() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let buffer = Value::new_object(gc, Reference::ByteArray(vec![0i8; 16]));
+
+        // Int (BE & LE)
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Int,
+            true,
+            &[buffer.clone(), Value::Int(1), Value::Int(0x1234_5678)],
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Int(0x1234_5678)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Int,
+                true,
+                &[buffer.clone(), Value::Int(1)],
+            )
+            .await?
+        );
+        assert_eq!(
+            Some(Value::Int(0x7856_3412)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Int,
+                false,
+                &[buffer.clone(), Value::Int(1)],
+            )
+            .await?
+        );
+
+        // Long (BE & LE)
+        let sample_long = 0x0123_4567_89AB_CDEFu64.cast_signed();
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Long,
+            true,
+            &[buffer.clone(), Value::Int(3), Value::Long(sample_long)],
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Long(sample_long)),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Long,
+                true,
+                &[buffer.clone(), Value::Int(3)],
+            )
+            .await?
+        );
+        assert_eq!(
+            Some(Value::Long(sample_long.swap_bytes())),
+            dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Long,
+                false,
+                &[buffer, Value::Int(3)],
+            )
+            .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_byte_array_view_floats() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let buffer = Value::new_object(gc, Reference::ByteArray(vec![0i8; 16]));
+
+        // Float (raw NaN bits preserved)
+        let nan_float = f32::from_bits(0x7FC0_1234);
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Float,
+            true,
+            &[buffer.clone(), Value::Int(5), Value::Float(nan_float)],
+        )
+        .await?;
+        let read_float = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Float,
+            true,
+            &[buffer.clone(), Value::Int(5)],
+        )
+        .await?
+        .expect("float");
+        assert_eq!(read_float.as_f32()?.to_bits(), nan_float.to_bits());
+
+        // Double (raw NaN bits preserved, LE)
+        let nan_double = f64::from_bits(0x7FF8_0000_0000_5678);
+        dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Double,
+            false,
+            &[buffer.clone(), Value::Int(7), Value::Double(nan_double)],
+        )
+        .await?;
+        let read_double = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Double,
+            false,
+            &[buffer, Value::Int(7)],
+        )
+        .await?
+        .expect("double");
+        assert_eq!(read_double.as_f64()?.to_bits(), nan_double.to_bits());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_byte_array_view_type_errors() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Null target -> NullPointerException
+        let result = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Long,
+            true,
+            &[Value::Object(None), Value::Int(0)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(NullPointerException(_)))
+        ));
+
+        // Non-byte[] target -> ClassCastException
+        let int_array = Value::new_object(gc, Reference::IntArray(vec![0; 4]));
+        let result = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Int,
+            true,
+            &[int_array.clone(), Value::Int(0)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(ClassCastException { .. }))
+        ));
+        let result = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Set,
+            ByteArrayViewKind::Int,
+            true,
+            &[int_array, Value::Int(0), Value::Int(1)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(ClassCastException { .. }))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_byte_array_view_oob_errors() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Out-of-bounds / negative / array shorter than element size (OpenJDK reports negative bound)
+        let short_buf = Value::new_object(gc, Reference::ByteArray(vec![0i8; 4]));
+        for bad_index in [-1, 0, 1] {
+            let err = dispatch_byte_array_view(
+                &thread,
+                AccessMode::Get,
+                ByteArrayViewKind::Long,
+                true,
+                &[short_buf.clone(), Value::Int(bad_index)],
+            )
+            .await
+            .expect_err("expected ArrayIndexOutOfBoundsException");
+            let ristretto_types::Error::Throwable(throwable) = err else {
+                panic!("expected Java Throwable, got {err:?}");
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/ArrayIndexOutOfBoundsException"
+            );
+            let message = thread
+                .try_invoke(
+                    "java/lang/Throwable",
+                    "getMessage()Ljava/lang/String;",
+                    &[throwable],
+                )
+                .await?
+                .as_string()?;
+            assert_eq!(
+                message,
+                format!("Index {bad_index} out of bounds for length -3")
+            );
+        }
+        let result = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Int,
+            true,
+            &[short_buf, Value::Int(1)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                ArrayIndexOutOfBoundsException {
+                    index: 1,
+                    length: 1
+                }
+            ))
+        ));
+        let eight_buf = Value::new_object(gc, Reference::ByteArray(vec![0i8; 8]));
+        let result = dispatch_byte_array_view(
+            &thread,
+            AccessMode::Get,
+            ByteArrayViewKind::Int,
+            true,
+            &[eight_buf, Value::Int(5)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                ArrayIndexOutOfBoundsException {
+                    index: 5,
+                    length: 5
+                }
+            ))
+        ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_byte_array_view_varhandle_caches_access_mode_type() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let long_array_class = thread.class("[J").await?.to_object(&thread).await?;
+        let byte_order_class = thread.class("java/nio/ByteOrder").await?;
+        let big_endian = byte_order_class.static_value("BIG_ENDIAN")?;
+
+        let vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "byteArrayViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;",
+                &[long_array_class, big_endian],
+            )
+            .await?;
+
+        assert!(matches!(
+            classify_var_handle(&vh, AccessMode::Get),
+            Some(VarHandleStorage::ByteArrayView {
+                kind: ByteArrayViewKind::Long,
+                big_endian: true
+            })
+        ));
+        assert!(classify_var_handle(&vh, AccessMode::GetVolatile).is_none());
+
+        let gc = vm.garbage_collector();
+        let bytes = Value::new_object(gc, Reference::ByteArray(vec![0i8; 16]));
+        let sample = 0x1122_3344_5566_7788i64;
+
+        set(
+            thread.clone(),
+            Parameters::new(vec![
+                vh.clone(),
+                bytes.clone(),
+                Value::Int(2),
+                Value::Long(sample),
+            ]),
+        )
+        .await?;
+        assert!(cached_access_mode_type(&vh, AccessMode::Set)?.is_some());
+
+        let first = get(
+            thread.clone(),
+            Parameters::new(vec![vh.clone(), bytes.clone(), Value::Int(2)]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Long(sample)), first);
+        assert!(cached_access_mode_type(&vh, AccessMode::Get)?.is_some());
+
+        // Second call uses the cached accessModeType
+        let second = get(thread, Parameters::new(vec![vh, bytes, Value::Int(2)])).await?;
+        assert_eq!(Some(Value::Long(sample)), second);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_byte_array_view_varhandle_java11_cache_and_oob() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let int_array_class = thread.class("[I").await?.to_object(&thread).await?;
+        let byte_order_class = thread.class("java/nio/ByteOrder").await?;
+        let big_endian = byte_order_class.static_value("BIG_ENDIAN")?;
+
+        let vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "byteArrayViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;",
+                &[int_array_class, big_endian],
+            )
+            .await?;
+
+        let gc = vm.garbage_collector();
+        let bytes = Value::new_object(gc, Reference::ByteArray(vec![0i8; 8]));
+
+        set(
+            thread.clone(),
+            Parameters::new(vec![
+                vh.clone(),
+                bytes.clone(),
+                Value::Int(1),
+                Value::Int(0x1234_5678),
+            ]),
+        )
+        .await?;
+        // Java 11 caches MethodTypes in typesAndInvokers.methodType_table
+        assert!(cached_access_mode_type(&vh, AccessMode::Set)?.is_some());
+
+        let loaded = get(
+            thread.clone(),
+            Parameters::new(vec![vh.clone(), bytes.clone(), Value::Int(1)]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Int(0x1234_5678)), loaded);
+        assert!(cached_access_mode_type(&vh, AccessMode::Get)?.is_some());
+
+        // JDK 11 throws IndexOutOfBoundsException (not ArrayIndexOutOfBoundsException) with valid length 5
+        let err = get(
+            thread.clone(),
+            Parameters::new(vec![vh.clone(), bytes.clone(), Value::Int(5)]),
+        )
+        .await
+        .expect_err("expected IndexOutOfBoundsException on JDK 11");
+        let ristretto_types::Error::Throwable(throwable) = err else {
+            panic!("expected Java Throwable, got {err:?}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/IndexOutOfBoundsException"
+        );
+        let message = thread
+            .try_invoke(
+                "java/lang/Throwable",
+                "getMessage()Ljava/lang/String;",
+                &[throwable],
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(message, "Index 5 out of bounds for length 5");
+
+        // Same for Set OOB on JDK 11
+        let set_err = set(
+            thread,
+            Parameters::new(vec![vh, bytes, Value::Int(5), Value::Int(1)]),
+        )
+        .await
+        .expect_err("expected IndexOutOfBoundsException on JDK 11 set");
+        let ristretto_types::Error::Throwable(set_throwable) = set_err else {
+            panic!("expected Java Throwable, got {set_err:?}");
+        };
+        assert_eq!(
+            set_throwable.as_object_ref()?.class().name(),
+            "java/lang/IndexOutOfBoundsException"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cached_member_name_and_final_field_rejection() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let int_array_class = thread.class("[I").await?.to_object(&thread).await?;
+        let array_vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "arrayElementVarHandle(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                &[int_array_class],
+            )
+            .await?;
+
+        let array = Value::new_object(vm.garbage_collector(), Reference::IntArray(vec![0; 4]));
+        set(
+            thread.clone(),
+            Parameters::new(vec![
+                array_vh.clone(),
+                array.clone(),
+                Value::Int(2),
+                Value::Int(99),
+            ]),
+        )
+        .await?;
+        let vform = array_vh.as_object_ref()?.value("vform")?;
+        assert!(cached_member_name(&vform, AccessMode::Set)?.is_some());
+
+        // Second set reuses cached MemberName and updates value cleanly
+        set(
+            thread.clone(),
+            Parameters::new(vec![
+                array_vh.clone(),
+                array.clone(),
+                Value::Int(2),
+                Value::Int(100),
+            ]),
+        )
+        .await?;
+        assert_eq!(
+            Some(Value::Int(100)),
+            get(
+                thread.clone(),
+                Parameters::new(vec![array_vh, array, Value::Int(2)]),
+            )
+            .await?
+        );
+
+        // Final static field must still throw UnsupportedOperationException on set
+        let lookup = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "publicLookup()Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[] as &[Value],
+            )
+            .await?;
+        let string_class = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let field_name = "CASE_INSENSITIVE_ORDER".to_object(&thread).await?;
+        let comparator_class = thread
+            .class("java/util/Comparator")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let final_vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles$Lookup",
+                "findStaticVarHandle(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                &[lookup, string_class, field_name, comparator_class],
+            )
+            .await?;
+
+        let err = set(thread, Parameters::new(vec![final_vh, Value::Object(None)]))
+            .await
+            .expect_err("expected UnsupportedOperationException for final field set");
+        let ristretto_types::Error::Throwable(throwable) = err else {
+            panic!("expected Java Throwable, got {err:?}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/UnsupportedOperationException"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_byte_array_view_exact_and_adapted_call_site() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let long_array_class = thread.class("[J").await?.to_object(&thread).await?;
+        let byte_order_class = thread.class("java/nio/ByteOrder").await?;
+        let big_endian = byte_order_class.static_value("BIG_ENDIAN")?;
+
+        let vh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "byteArrayViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;",
+                &[long_array_class, big_endian],
+            )
+            .await?;
+        let exact_vh = thread
+            .try_invoke(
+                "java/lang/invoke/VarHandle",
+                "withInvokeExactBehavior()Ljava/lang/invoke/VarHandle;",
+                std::slice::from_ref(&vh),
+            )
+            .await?;
+
+        // Build call-site MethodType (Object, int)long — mismatched vs exact (byte[], int)long
+        let long_class = thread.class("long").await?.to_object(&thread).await?;
+        let object_class = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let int_class = thread.class("int").await?.to_object(&thread).await?;
+        let class_array_class = thread.class("[Ljava/lang/Class;").await?;
+        let ptypes = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((class_array_class, vec![object_class, int_class]))?,
+        );
+        let adapted_site = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[long_class, ptypes],
+            )
+            .await?;
+
+        let bytes = Value::new_object(vm.garbage_collector(), Reference::ByteArray(vec![0i8; 16]));
+        let sample = 0x0F1E_2D3C_4B5A_6978i64;
+        set(
+            thread.clone(),
+            Parameters::new(vec![
+                vh.clone(),
+                bytes.clone(),
+                Value::Int(3),
+                Value::Long(sample),
+            ]),
+        )
+        .await?;
+
+        // Exact VarHandle rejects mismatched call-site type
+        let mut exact_params = Parameters::new(vec![exact_vh, bytes.clone(), Value::Int(3)]);
+        exact_params.call_site_type = Some(adapted_site.clone());
+        let exact_err = get(thread.clone(), exact_params).await;
+        assert!(matches!(
+            exact_err,
+            Err(ristretto_types::Error::JavaError(WrongMethodTypeException(
+                _
+            )))
+        ));
+
+        // Non-exact VarHandle adapts (Object, int)long to (byte[], int)long and reads via fast path
+        let mut adapted_params = Parameters::new(vec![vh, bytes, Value::Int(3)]);
+        adapted_params.call_site_type = Some(adapted_site);
+        let adapted_value = get(thread, adapted_params).await?;
+        assert_eq!(Some(Value::Long(sample)), adapted_value);
         Ok(())
     }
 

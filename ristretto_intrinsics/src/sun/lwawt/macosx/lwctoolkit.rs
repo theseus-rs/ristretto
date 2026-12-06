@@ -266,10 +266,15 @@ mod tests {
     async fn test_init_appkit() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = init_appkit(
+            thread.clone(),
+            Parameters::new(vec![Value::Object(None), Value::from(false)]),
+        )?;
+        assert_eq!(result, None);
+        let headless_result = init_appkit(
             thread,
             Parameters::new(vec![Value::Object(None), Value::from(true)]),
         )?;
-        assert_eq!(result, None);
+        assert_eq!(headless_result, None);
         Ok(())
     }
 
