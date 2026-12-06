@@ -2,8 +2,8 @@
 authors.workspace = true
 categories.workspace = true
 description = "A Java compliant JImage reader, writer, library, and CLI."
-documentation = "https://theseus-rs.github.io/ristretto/ristretto_jimage/"
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_jimage/"
 keywords = ["java", "jimage", "modules", "cli"]
 license.workspace = true
 name = "ristretto_jimage"

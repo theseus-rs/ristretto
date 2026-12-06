@@ -2,8 +2,8 @@
 authors.workspace = true
 categories.workspace = true
 description = "A Java compliant javadoc API documentation generator library and CLI."
-documentation = "https://theseus-rs.github.io/ristretto/ristretto_javadoc/"
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_javadoc/"
 keywords = ["java", "javadoc", "documentation", "cli"]
 license.workspace = true
 name = "ristretto_javadoc"

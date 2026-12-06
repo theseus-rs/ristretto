@@ -37,6 +37,9 @@ jobs:
       - name: Validate conformance catalogs and 1:1 inventory
         run: python3 docs/conformance/matrix.py
 
+      - name: Test CI helper scripts
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+
       - name: Audit dependencies
         run: |
           cargo audit \

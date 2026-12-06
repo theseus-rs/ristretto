@@ -196,5 +196,8 @@ jobs:
                 exit 1
                 ;;
             esac
-            gh release upload "${tag}" "${archive}.tar.gz" "${archive}.sha256" --clobber
+            python3 .github/scripts/upload_release_assets.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --tag "${tag}" \
+              "${archive}.tar.gz" "${archive}.sha256"
           fi

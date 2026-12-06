@@ -2,8 +2,8 @@
 authors.workspace = true
 categories.workspace = true
 description = "A Java compliant jshell REPL library and CLI."
-documentation = "https://theseus-rs.github.io/ristretto/ristretto_jshell/"
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_jshell/"
 keywords = ["java", "jshell", "repl", "cli"]
 license.workspace = true
 name = "ristretto_jshell"
@@ -44,7 +44,7 @@ tokio = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-ristretto_javac = { path = "../ristretto_javac", version = "0.36.0", default-features = false }
+ristretto_javac = { path = "../ristretto_javac", default-features = false }
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
