@@ -602,6 +602,7 @@ jobs:
             --exclude ristretto_jfr \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \
+            --exclude ristretto_serialver \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
             --exclude spring_boot \
@@ -629,6 +630,7 @@ jobs:
             --exclude ristretto_jfr \
             --exclude ristretto_jshell \
             --exclude ristretto_playground \
+            --exclude ristretto_serialver \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
             --exclude spring_boot \

@@ -1,0 +1,45 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant serialver serialVersionUID library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_serialver/"
+edition.workspace = true
+keywords = ["java", "serialver", "serialization", "bytecode", "cli"]
+license.workspace = true
+name = "ristretto_serialver"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "C2B3ACB9-EEC6-41C7-8C18-D70D68721FF4"
+path-guid = "711277F8-67BD-42D4-930F-0BFEF119AD67"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_serialver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "serialver"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0", default-features = false, optional = true }
+sha1 = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:ristretto_jimage", "dep:zip"]

@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto serialver"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_serialver",
+          "binstall": "cargo binstall ristretto_serialver"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}
