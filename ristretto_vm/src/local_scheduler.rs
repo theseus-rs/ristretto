@@ -14,10 +14,33 @@ mod wasi {
     use std::rc::Rc;
     use tokio::task::LocalSet;
 
-    std::thread_local! {
-        pub(super) static SETS: RefCell<BTreeMap<u64, Rc<LocalSet>>> = const { RefCell::new(BTreeMap::new()) };
-        pub(super) static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+    #[cfg(target_feature = "atomics")]
+    compile_error!("WASI LocalScheduler requires single-threaded wasm (without atomics)");
+
+    pub(super) struct WasmGlobal<T>(T);
+
+    #[expect(
+        unsafe_code,
+        reason = "wasm32-wasi without atomics is single-threaded; WASI P3 tears down TLS on every component export return, so scheduler state must live in instance-global storage"
+    )]
+    // SAFETY: Compilation fails above if `target_feature = "atomics"` is enabled, so only a single
+    // thread accesses this static inside a Wasm instance.
+    unsafe impl<T> Sync for WasmGlobal<T> {}
+
+    impl<T> WasmGlobal<T> {
+        pub(super) const fn new(value: T) -> Self {
+            Self(value)
+        }
+
+        pub(super) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+            f(&self.0)
+        }
     }
+
+    pub(super) static SETS: WasmGlobal<RefCell<BTreeMap<u64, Rc<LocalSet>>>> =
+        WasmGlobal::new(RefCell::new(BTreeMap::new()));
+    pub(super) static ACTIVE: WasmGlobal<Cell<Option<u64>>> = WasmGlobal::new(Cell::new(None));
+
     pub(super) struct Active(pub(super) Option<u64>);
     impl Drop for Active {
         fn drop(&mut self) {

@@ -25,6 +25,7 @@ class TargetTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         validate_target(before, after, runtime)
 
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "requires Linux sched_getaffinity")
     def test_wasm_cli_runs_through_the_frozen_runtime_and_preserves_raw_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -36,9 +37,9 @@ if sys.argv[1:] == ['--version']:
     print('fixture-runtime 1')
     raise SystemExit(0)
 assert sys.argv[1] == 'run'
-assert sys.argv[2:6] == ['-W', 'max-wasm-stack=8388608', '--argv0', 'mechanisms']
-assert pathlib.Path(sys.argv[6]).read_bytes().startswith(b'\\0asm')
-work, policy, operations, diagnostics = sys.argv[7:]
+assert sys.argv[2:10] == ['-W', 'max-wasm-stack=8388608', '-W', 'component-model-async', '-S', 'p3', '--argv0', 'mechanisms']
+assert pathlib.Path(sys.argv[10]).read_bytes().startswith(b'\\0asm')
+work, policy, operations, diagnostics = sys.argv[11:]
 operations = int(operations)
 if policy == 'counted':
     print('preserved fixture failure', file=sys.stderr)
@@ -88,9 +89,10 @@ class MechanismInvocationTests(unittest.TestCase):
                 self.assertEqual(result.stdout, INVOCATION_NAME)
 
     def test_duplicate_policy_rows_are_rejected(self):
+        cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("mechanisms.py")),
                                  "--before", "unused", "--after", "unused", "--output", "unused",
-                                 "--cpu", str(min(os.sched_getaffinity(0))),
+                                 "--cpu", str(cpu),
                                  "--policies", "baseline", "baseline"],
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
@@ -100,6 +102,10 @@ class MechanismInvocationTests(unittest.TestCase):
         from mechanisms import invocation, INVOCATION_NAME
         command, executable = invocation("input.wasm", ["allocation"], "wasmtime")
         self.assertIsNone(executable)
+        self.assertEqual(command[:8], [
+            "wasmtime", "run", "-W", "max-wasm-stack=8388608",
+            "-W", "component-model-async", "-S", "p3",
+        ])
         self.assertEqual(command[command.index("--argv0") + 1], INVOCATION_NAME)
         self.assertEqual(command[-2:], ["input.wasm", "allocation"])
 

@@ -8,8 +8,8 @@ export CARGO_TARGET_DIR="$PWD/../packaged-feature-target"
 python3 .github/scripts/check-packaged-features.py \
   ristretto_gc \
   ristretto_vm/execution-profile ristretto_vm/pause-recorder ristretto_vm/execution-measurement
-rustup target add wasm32-wasip2
-python3 .github/scripts/check-packaged-features.py --target wasm32-wasip2 \
+rustup target add wasm32-wasip3
+python3 .github/scripts/check-packaged-features.py --target wasm32-wasip3 \
   ristretto_vm/execution-profile
 ```
 

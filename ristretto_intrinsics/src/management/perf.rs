@@ -519,7 +519,10 @@ async fn build_perf_snapshot<T: Thread + 'static>(thread: &Arc<T>) -> Result<Val
 }
 
 fn validate_lvmid(lvmid: i32) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
     let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    #[cfg(target_family = "wasm")]
+    let self_pid = 1;
     if lvmid == 0 || lvmid == self_pid {
         Ok(())
     } else {

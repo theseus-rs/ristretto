@@ -1268,7 +1268,7 @@ mod tests {
         assert!(!module_system.can_read("my.module", "java.sql"));
     }
 
-    // WASIp2 does not implement `std::env::temp_dir`, which `tempfile::tempdir` requires.
+    // WASIp3 does not implement `std::env::temp_dir`, which `tempfile::tempdir` requires.
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test]
     async fn test_classpath_configuration_is_reused() {

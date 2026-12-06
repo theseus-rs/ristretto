@@ -14,6 +14,12 @@ pub(crate) enum ByteSource {
     Bytes(Vec<u8>),
     /// File with mutex for thread-safe access
     File(Mutex<File>),
+    /// File with cached byte length and in-memory index prefix (used on targets without mmap)
+    CachedFile {
+        file: Mutex<File>,
+        length: usize,
+        prefix: Vec<u8>,
+    },
     /// Memory-mapped file (not available in WebAssembly)
     #[cfg(not(target_family = "wasm"))]
     MemoryMap(memmap2::Mmap),
@@ -42,6 +48,34 @@ impl ByteSource {
         Ok(Self::File(Mutex::new(file)))
     }
 
+    /// Reads the leading `prefix_len` bytes of a file-backed source into memory along with the
+    /// file's total length, avoiding repeated seeks, reads, and metadata queries for index lookups
+    /// on targets without memory-mapped I/O.
+    pub(crate) fn cache_prefix(self, prefix_len: usize) -> Result<Self> {
+        match self {
+            Self::File(file) => {
+                let (length, prefix) = {
+                    let guard = &mut lock_file(&file)?;
+                    #[cfg(target_pointer_width = "64")]
+                    let length = file_len(guard);
+                    #[cfg(not(target_pointer_width = "64"))]
+                    let length = file_len(guard)?;
+                    let cached_len = prefix_len.min(length);
+                    guard.seek(SeekFrom::Start(0))?;
+                    let mut prefix = vec![0u8; cached_len];
+                    guard.read_exact(&mut prefix)?;
+                    (length, prefix)
+                };
+                Ok(Self::CachedFile {
+                    file,
+                    length,
+                    prefix,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
     /// Reads a range of bytes from the underlying byte source.
     ///
     /// # Errors
@@ -63,6 +97,16 @@ impl ByteSource {
                 Ok(Cow::Borrowed(bytes))
             }
             Self::File(file) => {
+                let file = &mut lock_file(file)?;
+                file.seek(SeekFrom::Start(start as u64))?;
+                let mut buffer = vec![0u8; end - start];
+                file.read_exact(&mut buffer)?;
+                Ok(Cow::Owned(buffer))
+            }
+            Self::CachedFile { file, prefix, .. } => {
+                if let Some(bytes) = prefix.get(start..end) {
+                    return Ok(Cow::Borrowed(bytes));
+                }
                 let file = &mut lock_file(file)?;
                 file.seek(SeekFrom::Start(start as u64))?;
                 let mut buffer = vec![0u8; end - start];
@@ -94,33 +138,18 @@ impl ByteSource {
                     .ok_or(InvalidIndex(start_index))?;
                 Ok(Cow::Borrowed(bytes))
             }
-            Self::File(file) => {
-                let file = &mut lock_file(file)?;
-                file.seek(SeekFrom::Start(start_index as u64))?;
-                let mut buffer = Vec::new();
-                let mut read_buffer = [0u8; 64];
-
-                loop {
-                    let bytes_read = file.read(&mut read_buffer)?;
-                    if bytes_read == 0 {
-                        break;
-                    }
-
-                    let read_bytes = read_buffer
-                        .get(..bytes_read)
+            Self::File(file) => read_file_to_null(file, start_index),
+            Self::CachedFile { file, prefix, .. } => {
+                if let Some(bytes_slice) = prefix.get(start_index..)
+                    && let Some(length) = memchr::memchr(0, bytes_slice)
+                {
+                    let end_index = start_index + length;
+                    let bytes = prefix
+                        .get(start_index..end_index)
                         .ok_or(InvalidIndex(start_index))?;
-                    if let Some(null_position) = memchr::memchr(0, read_bytes) {
-                        let prefix = read_bytes
-                            .get(..null_position)
-                            .ok_or(InvalidIndex(start_index))?;
-                        buffer.extend_from_slice(prefix);
-                        return Ok(Cow::Owned(buffer));
-                    }
-
-                    buffer.extend_from_slice(read_bytes);
+                    return Ok(Cow::Borrowed(bytes));
                 }
-
-                Err(InvalidIndex(start_index))
+                read_file_to_null(file, start_index)
             }
             #[cfg(not(target_family = "wasm"))]
             Self::MemoryMap(mmap) => {
@@ -150,6 +179,7 @@ impl ByteSource {
                     file_len(file)?
                 }
             }
+            Self::CachedFile { length, .. } => *length,
             #[cfg(not(target_family = "wasm"))]
             Self::MemoryMap(mmap) => mmap.len(),
         };
@@ -163,6 +193,35 @@ fn lock_file(file: &Mutex<File>) -> Result<MutexGuard<'_, File>> {
         Ok(file) => Ok(file),
         Err(error) => Err(PoisonedLock(error.to_string())),
     }
+}
+
+fn read_file_to_null(file: &Mutex<File>, start_index: usize) -> Result<Cow<'static, [u8]>> {
+    let file = &mut lock_file(file)?;
+    file.seek(SeekFrom::Start(start_index as u64))?;
+    let mut buffer = Vec::new();
+    let mut read_buffer = [0u8; 64];
+
+    loop {
+        let bytes_read = file.read(&mut read_buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        let read_bytes = read_buffer
+            .get(..bytes_read)
+            .ok_or(InvalidIndex(start_index))?;
+        if let Some(null_position) = memchr::memchr(0, read_bytes) {
+            let prefix = read_bytes
+                .get(..null_position)
+                .ok_or(InvalidIndex(start_index))?;
+            buffer.extend_from_slice(prefix);
+            return Ok(Cow::Owned(buffer));
+        }
+
+        buffer.extend_from_slice(read_bytes);
+    }
+
+    Err(InvalidIndex(start_index))
 }
 
 #[inline]

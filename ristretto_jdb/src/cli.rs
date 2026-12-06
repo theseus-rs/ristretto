@@ -585,7 +585,7 @@ pub fn run<R: BufRead, W1: Write, W2: Write>(
 
 /// Runs the interactive `jdb` command loop directly against an existing [`DebugSession`].
 ///
-/// Works on all targets including `wasm32-wasip2` (e.g. with [`crate::InMemoryTransport`]).
+/// Works on all targets including `wasm32-wasip3` (e.g. with [`crate::InMemoryTransport`]).
 pub fn run_with_session<R: BufRead, W1: Write, W2: Write>(
     session: DebugSession,
     stdin: R,
@@ -801,6 +801,14 @@ impl InteractiveShell {
         }
     }
 
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            reason = "wasm targets cannot spawn a target JVM"
+        )
+    )]
     fn launch_target<W1: Write>(
         &mut self,
         override_class: Option<String>,
@@ -898,6 +906,13 @@ impl InteractiveShell {
         self.exit_code
     }
 
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "wasm targets have no child process output to flush"
+        )
+    )]
     fn shutdown<W1: Write>(&mut self, stdout: &mut W1) {
         if let Some(session) = self.session.take()
             && !session.is_vm_dead()

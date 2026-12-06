@@ -10,5 +10,5 @@ export function wasiReleaseDirectory(root) {
       encoding: 'utf8',
     },
   );
-  return join(JSON.parse(metadata).target_directory, 'wasm32-wasip2', 'release');
+  return join(JSON.parse(metadata).target_directory, 'wasm32-wasip3', 'release');
 }

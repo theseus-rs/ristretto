@@ -6,7 +6,7 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 `ristretto_jar` provides a pure-Rust, Java compliant `jar` archive library (including
-WebAssembly `wasm32-wasip2` support) and an OpenJDK-compatible `jar` command-line program.
+WebAssembly `wasm32-wasip3` support) and an OpenJDK-compatible `jar` command-line program.
 
 ## CLI
 

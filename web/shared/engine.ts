@@ -1,5 +1,11 @@
-import { cli, filesystem, http } from '@bytecodealliance/preview2-shim';
+import { filesystem, http } from '@bytecodealliance/preview2-shim';
 import { WASIShim } from '@bytecodealliance/preview2-shim/instantiation';
+import {
+  cli as preview3Cli,
+  clocks as preview3Clocks,
+  filesystem as preview3Filesystem,
+  random as preview3Random,
+} from '@bytecodealliance/preview3-shim';
 import { unzipSync } from 'fflate';
 import { instantiate, type ImportObject } from '../generated/runner.js';
 import { EventDecoder, OUTPUT_LIMIT, type Event, type Request } from './protocol';
@@ -31,6 +37,97 @@ filesystem.types.Descriptor.prototype.openAt = function (...args) {
   }
 };
 
+// @bytecodealliance/preview3-shim enqueues bytes one-by-one into a ReadableStream inside
+// readViaStream, causing millions of JSPI round-trips when reading JDK archives. Yielding
+// Uint8Array chunks directly from the in-memory preview2 stream preserves semantics while
+// letting jco's PendingValueQueue copy whole 64 KiB blocks at once.
+const preview2ReadViaStream = filesystem.types.Descriptor.prototype.readViaStream;
+let capturingReadStream = false;
+let capturedReadStream: ReturnType<typeof preview2ReadViaStream> | undefined;
+filesystem.types.Descriptor.prototype.readViaStream = function (offset) {
+  const stream = preview2ReadViaStream.call(this, offset);
+  if (capturingReadStream) {
+    capturedReadStream = stream;
+    // Hand preview3-shim a closed stub so its eager ReadableStream.pull() never steals bytes.
+    return {
+      blockingRead() {
+        throw { tag: 'closed' };
+      },
+    } as unknown as ReturnType<typeof preview2ReadViaStream>;
+  }
+  return stream;
+};
+const preview3ReadViaStream = preview3Filesystem.types.Descriptor.prototype.readViaStream;
+preview3Filesystem.types.Descriptor.prototype.readViaStream = function (offset) {
+  capturedReadStream = undefined;
+  capturingReadStream = true;
+  let fallback: ReturnType<typeof preview3ReadViaStream>;
+  try {
+    fallback = preview3ReadViaStream.call(this, offset);
+  } finally {
+    capturingReadStream = false;
+  }
+  const input = capturedReadStream as ReturnType<typeof preview2ReadViaStream> | undefined;
+  capturedReadStream = undefined;
+  if (!input) return fallback;
+  type ReadResult = { tag: 'ok'; val: undefined } | { tag: 'err'; val: { tag: string } };
+  let resolveResult!: (value: ReadResult) => void;
+  const result = new Promise<ReadResult>((resolve) => {
+    resolveResult = resolve;
+  });
+  let settled = false;
+  const settle = (value: ReadResult) => {
+    if (!settled) {
+      settled = true;
+      resolveResult(value);
+    }
+  };
+  const stream = {
+    [Symbol.iterator]() {
+      let chunkSize = 4096n;
+      return {
+        next(): IteratorResult<Uint8Array> {
+          try {
+            const bytes = input.blockingRead(chunkSize);
+            if (chunkSize < 65536n) chunkSize *= 2n;
+            if (bytes.byteLength === 0) {
+              settle({ tag: 'ok', val: undefined });
+              return { done: true, value: undefined };
+            }
+            return { done: false, value: bytes };
+          } catch (error) {
+            if (
+              typeof error === 'object' &&
+              error !== null &&
+              'tag' in error &&
+              error.tag === 'closed'
+            ) {
+              settle({ tag: 'ok', val: undefined });
+              return { done: true, value: undefined };
+            }
+            const tag =
+              typeof error === 'string'
+                ? error
+                : typeof error === 'object' &&
+                    error !== null &&
+                    'tag' in error &&
+                    typeof error.tag === 'string'
+                  ? error.tag
+                  : 'other';
+            settle({ tag: 'err', val: { tag } });
+            return { done: true, value: undefined };
+          }
+        },
+        return(): IteratorResult<Uint8Array> {
+          settle({ tag: 'ok', val: undefined });
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+  return [stream, result] as unknown as ReturnType<typeof preview3ReadViaStream>;
+};
+
 /** Instantiate once per worker. Repeated calls retain JShell's VM and in-memory files. */
 export async function createEngine(assets: Assets, emit: (event: Event) => void) {
   let request: Request;
@@ -38,14 +135,30 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   let terminal: Event | undefined;
   let stopped = false;
   let outputSize = 0;
+  let outputChunks = 0;
+  let outputLimitExceeded = false;
+  let stopComponent: (() => void) | undefined;
+  let notifyTerminal: (() => void) | undefined;
   const send = (event: Event) => {
     if (terminal || event.id !== request?.id) return;
     if (event.type === 'output') {
       outputSize += encoder.encode(event.text).length;
-      if (outputSize > OUTPUT_LIMIT) throw new Error('Output exceeded 1 MiB; session stopped.');
+      if (outputSize > OUTPUT_LIMIT) {
+        outputLimitExceeded = true;
+        stopped = true;
+        terminal = {
+          id: request.id,
+          type: 'error',
+          message: 'Output exceeded 1 MiB; session stopped.',
+        };
+        notifyTerminal?.();
+        stopComponent?.();
+        return;
+      }
     }
     if (['error', 'done', 'ready', 'completions'].includes(event.type)) {
       terminal = event;
+      notifyTerminal?.();
       return;
     }
     emit(event);
@@ -81,24 +194,31 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   filesystem.types.Descriptor.prototype.readlinkAt = () => {
     throw 'invalid';
   };
-  cli._setCwd('/workspace');
-  cli._setEnv({});
-  cli._setArgs(['ristretto_playground']);
-  cli._setStdin({
+  preview3Cli._setCwd('/workspace');
+  preview3Cli._setEnv({});
+  preview3Cli._setArgs(['ristretto_playground']);
+  preview3Cli._setStdin({
     blockingRead() {
       throw { tag: 'closed' };
     },
   });
-  cli._setStdout({ write: (bytes) => decoder.push(bytes) });
+  preview3Cli._setStdout({
+    write: (bytes) => {
+      outputChunks++;
+      decoder.push(bytes);
+    },
+  });
   const stderr = new TextDecoder();
-  cli._setStderr({
-    write: (bytes) =>
+  preview3Cli._setStderr({
+    write: (bytes) => {
+      outputChunks++;
       send({
         id: request.id,
         type: 'output',
         stream: 'stderr',
         text: stderr.decode(bytes, { stream: true }),
-      }),
+      });
+    },
   });
   const shim = new WASIShim({
     sandbox: { enableNetwork: false },
@@ -111,16 +231,73 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
       },
     },
   });
+  const preview2Imports = shim.getImportObject();
+  const drainOutput = async (closing: boolean) => {
+    if (closing) {
+      try {
+        await preview3Cli._shutdown();
+      } catch {
+        // Ignore shutdown failures when the guest already exited or trapped.
+      }
+      return;
+    }
+    // preview3-shim transfers stdout/stderr chunks asynchronously on a persistent stream
+    // that stays open across requests, and jco schedules stream completion on setTimeout.
+    // Wait for queued stream reads to deliver the terminal event without closing the reader.
+    for (let idleTicks = 0; !terminal && idleTicks < 5;) {
+      const before = outputChunks;
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          notifyTerminal = undefined;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 0);
+        notifyTerminal = finish;
+      });
+      idleTicks = outputChunks === before ? idleTicks + 1 : 0;
+    }
+    await preview3Cli._flush();
+  };
+  const preview3Base = {
+    'wasi:cli/environment': preview3Cli.environment,
+    'wasi:cli/exit': preview3Cli.exit,
+    'wasi:cli/stderr': preview3Cli.stderr,
+    'wasi:cli/stdin': preview3Cli.stdin,
+    'wasi:cli/stdout': preview3Cli.stdout,
+    'wasi:cli/terminal-input': preview3Cli.terminalInput,
+    'wasi:cli/terminal-output': preview3Cli.terminalOutput,
+    'wasi:cli/terminal-stderr': preview3Cli.terminalStderr,
+    'wasi:cli/terminal-stdin': preview3Cli.terminalStdin,
+    'wasi:cli/terminal-stdout': preview3Cli.terminalStdout,
+    'wasi:cli/types': {},
+    'wasi:clocks/monotonic-clock': {
+      ...preview2Imports['wasi:clocks/monotonic-clock'],
+      ...preview3Clocks.monotonicClock,
+    },
+    'wasi:clocks/system-clock': preview3Clocks.systemClock,
+    'wasi:clocks/types': preview3Clocks.types,
+    'wasi:filesystem/preopens': preview3Filesystem.preopens,
+    'wasi:filesystem/types': preview3Filesystem.types,
+    'wasi:random/insecure-seed': preview3Random.insecureSeed,
+    'wasi:random/random': preview3Random.random,
+  };
+  const preview3Versioned = Object.fromEntries(
+    Object.entries(preview3Base).map(([key, value]) => [`${key}@0.3.0`, value]),
+  );
   // Jco's JS uses unversioned keys; its declarations also include versioned aliases.
   const imports = {
-    ...shim.getImportObject(),
+    ...preview2Imports,
     ...shim.getImportObject({ asVersion: '0.2.12' }),
+    ...preview3Base,
+    ...preview3Versioned,
   } as unknown as ImportObject;
   const component = await instantiate(async (name) => {
     const bytes = files.get(name);
     if (!bytes) throw new Error(`Missing runtime module: ${name}`);
     return WebAssembly.compile(bytes);
   }, imports);
+  stopComponent = () => (component as { _util?: { stop?: () => void } })._util?.stop?.();
   return {
     async execute(next: Request) {
       if (stopped) {
@@ -142,13 +319,14 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
       request = next;
       terminal = undefined;
       outputSize = 0;
+      outputLimitExceeded = false;
       try {
-        if (!component.startRequest(JSON.stringify(request))) {
+        if (!(await component.startRequest(JSON.stringify(request)))) {
           throw new Error('A Java request is already running.');
         }
         const turns = new MessageChannel();
         try {
-          while (!component.pollRequest()) {
+          while (!outputLimitExceeded && !(await component.pollRequest())) {
             await new Promise<void>((resume) => {
               turns.port1.onmessage = () => resume();
               turns.port2.postMessage(null);
@@ -158,11 +336,14 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
           turns.port1.close();
           turns.port2.close();
         }
+        await drainOutput(outputLimitExceeded);
         decoder.flush(request.id);
         if (!terminal) throw new Error('Java exited without a result.');
       } catch (error) {
         // A host exit or trap bypasses the guest's request-slot cleanup.
         stopped = true;
+        await drainOutput(true);
+        decoder.flush(request.id);
         if (
           typeof error === 'object' &&
           error !== null &&

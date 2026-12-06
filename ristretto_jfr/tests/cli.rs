@@ -4,9 +4,23 @@
 
 use ristretto_jfr::cli::{EXIT_ERROR, EXIT_SUCCESS, run};
 use std::io::Cursor;
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
 use tempfile::TempDir;
+
+fn create_tempdir() -> std::io::Result<TempDir> {
+    #[cfg(target_family = "wasm")]
+    {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        TempDir::new_in(base)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TempDir::new()
+    }
+}
 
 fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -26,6 +40,7 @@ fn run_in_process(args: &[&str], stdin_data: &str) -> (u8, String, String) {
 }
 
 /// Locates an installed `OpenJDK` home containing both `bin/java` and `bin/jfr`, if present.
+#[cfg(not(target_family = "wasm"))]
 fn find_openjdk_home() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
@@ -44,6 +59,7 @@ fn find_openjdk_home() -> Option<PathBuf> {
         .find(|cand| cand.join("bin/java").is_file() && cand.join("bin/jfr").is_file())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn generate_openjdk_recording(jdk: &Path, out_file: &Path) -> bool {
     let opt = format!(
         "-XX:StartFlightRecording=filename={},dumponexit=true,settings=default",
@@ -102,7 +118,7 @@ fn test_cli_help_version_and_errors() {
 
 #[test]
 fn test_cli_configure_interactive_and_merge() {
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = create_tempdir().expect("tempdir");
 
     // 1. --input none + adding custom settings
     let minimal = tmp.path().join("minimal.jfc");
@@ -155,6 +171,7 @@ fn test_cli_configure_interactive_and_merge() {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn test_cli_binary_subprocess_smoke() {
     let bin = env!("CARGO_BIN_EXE_jfr");
@@ -167,6 +184,7 @@ fn test_cli_binary_subprocess_smoke() {
     assert!(stdout.contains("jfr (Ristretto"));
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -176,7 +194,7 @@ fn test_openjdk_differential_parity() {
     let Some(jdk) = find_openjdk_home() else {
         return;
     };
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = create_tempdir().expect("tempdir");
     let sample = tmp.path().join("sample.jfr");
     if !generate_openjdk_recording(&jdk, &sample) {
         return;

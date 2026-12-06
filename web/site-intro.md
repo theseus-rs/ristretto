@@ -3,7 +3,7 @@
 Ristretto is an embeddable Java Virtual Machine, `javac` compiler, and `javap` bytecode
 disassembler written in Rust, supporting **Java 8, 11, 17, 21, and 25** with a **zero-STW
 generational Immix GC**, a **Cranelift fast-path JIT**, and **client-side WebAssembly
-(`wasm32-wasip2`)** execution.
+(`wasm32-wasip3`)** execution.
 
 ### Try JVM Languages in Your Browser
 
@@ -20,7 +20,7 @@ both pages with the dropdown beside the Ristretto name.
 - **Embeddable & Async-Native:** Run JVM bytecode and `javac` directly inside Rust/Tokio
   applications with virtualized I/O, in-memory compilation, Maven POM parsing, and dependency
   resolution.
-- **Zero-Server Browser & Edge WASM:** Permissively licensed (MIT / Apache-2.0) `wasm32-wasip2`
+- **Zero-Server Browser & Edge WASM:** Permissively licensed (MIT / Apache-2.0) `wasm32-wasip3`
   execution for browser playgrounds, interactive documentation, and sandboxed edge workloads.
 - **Zero-STW Immix GC + Cranelift JIT:** Flat packed heap layout, inline TLAB allocation, and
   parallel mark/sweep with zero global stop-the-world pauses across `x86_64`, `aarch64`, and

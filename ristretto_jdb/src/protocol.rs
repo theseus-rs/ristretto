@@ -1,7 +1,7 @@
 //! Java Debug Wire Protocol (JDWP) binary codec, constants, and JNI signature utilities.
 //!
 //! This module is target-independent and compiles cleanly on native platforms as well as
-//! `wasm32-wasip2`.
+//! `wasm32-wasip3`.
 
 use crate::error::{Error, Result};
 use std::fmt;

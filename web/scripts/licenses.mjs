@@ -66,7 +66,7 @@ export function licenses(root, playground) {
   const metadata = JSON.parse(
     execFileSync(
       'cargo',
-      ['metadata', '--locked', '--format-version', '1', '--filter-platform', 'wasm32-wasip2'],
+      ['metadata', '--locked', '--format-version', '1', '--filter-platform', 'wasm32-wasip3'],
       { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
     ),
   );

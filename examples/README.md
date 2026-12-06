@@ -101,7 +101,7 @@ environment variables (checked in order):
 ## WebAssembly Compatibility
 
 All example crates compile under workspace checks for both native targets and WebAssembly
-(`wasm32-unknown-unknown` and `wasm32-wasip2`). The `ristretto_vm` examples automatically switch to
+(`wasm32-unknown-unknown` and `wasm32-wasip3`). The `ristretto_vm` examples automatically switch to
 a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
 [`resolver`](resolver/README.md) and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because `ristretto_resolver`
 expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` targets native hosts).

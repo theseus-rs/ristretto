@@ -63,14 +63,14 @@ if __name__ == "__main__":
     print(f"All workspace targets, features and dependency kinds: {expected}")
 
     for package, targets in [
-        ("ristretto_classloader", [None, "wasm32-wasip2"]),
-        ("ristretto_vm", [None, "wasm32-wasip2"]),
-        ("ristretto_java", [None, "wasm32-wasip2"]),
+        ("ristretto_classloader", [None, "wasm32-wasip3"]),
+        ("ristretto_vm", [None, "wasm32-wasip3"]),
+        ("ristretto_java", [None, "wasm32-wasip3"]),
         ("ristretto_javac", [None]),
-        ("ristretto_playground", ["wasm32-wasip2", "wasm32-unknown-unknown"]),
+        ("ristretto_playground", ["wasm32-wasip3", "wasm32-unknown-unknown"]),
     ]:
         for target in targets:
             verify(package, target, expected)
             verify(package, target, expected, ["--all-features"], build_deps=True)
-    for target in ("wasm32-unknown-unknown", "wasm32-wasip2", "wasm64-unknown-unknown"):
+    for target in ("wasm32-unknown-unknown", "wasm32-wasip3", "wasm64-unknown-unknown"):
         verify("ristretto_java", target, expected, ["--no-default-features"])

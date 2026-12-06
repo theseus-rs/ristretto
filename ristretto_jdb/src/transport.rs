@@ -211,7 +211,7 @@ pub fn server_handshake<S: Read + Write>(stream: &mut S) -> Result<()> {
     Ok(())
 }
 
-/// In-memory channel-backed JDWP [`Transport`] that works on all targets including `wasm32-wasip2`.
+/// In-memory channel-backed JDWP [`Transport`] that works on all targets including `wasm32-wasip3`.
 pub struct InMemoryTransport {
     rx: Receiver<Packet>,
     tx: Sender<Packet>,
