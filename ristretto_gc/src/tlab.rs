@@ -427,6 +427,11 @@ impl Tlab {
         slot.shadow_frame_top
             .store(self.shadow_frame_top.cast_mut(), Ordering::Release);
         let target_epoch = collector.handshake().current_epoch();
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        slot.acknowledge_self_recorded(target_epoch, collector.pause_recorder(), |ptr| {
+            collector.enqueue_mark_root(ptr);
+        });
+        #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
         slot.acknowledge_self(target_epoch, |ptr| {
             collector.enqueue_mark_root(ptr);
         });

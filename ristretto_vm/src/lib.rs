@@ -27,7 +27,7 @@
 //! - `url`: enables URL-based classpath loading.
 //! - `startup-trace`: enables startup phase tracing diagnostics.
 //! - `execution-profile`: enables opt-in JIT/interpreter method execution profiling.
-//! - `pause-recorder`: Linux-only bounded pause telemetry recorder for zero-STW audits.
+//! - `pause-recorder`: cross-platform bounded mutator stall telemetry recorder.
 //! - `execution-measurement`: combines `execution-profile` and `pause-recorder` for bounded
 //!   measurement windows.
 //!
@@ -76,11 +76,7 @@
 
 mod call_site_cache;
 mod configuration;
-#[cfg(all(
-    feature = "execution-measurement",
-    target_os = "linux",
-    target_has_atomic = "64"
-))]
+#[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
 pub mod execution_measurement;
 #[cfg(feature = "execution-profile")]
 pub mod execution_profile;
@@ -101,11 +97,7 @@ mod flat_fast;
 mod frame;
 mod instruction;
 mod intrinsic_methods;
-#[cfg(all(
-    feature = "pause-recorder",
-    target_os = "linux",
-    target_has_atomic = "64"
-))]
+#[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
 mod measurement;
 
 pub use intrinsic_methods::{

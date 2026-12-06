@@ -665,6 +665,10 @@ impl GarbageCollector {
             // instead of risking OOM under a burst of allocations, unless a managed cell guard
             // is held on this thread (to preserve lock ordering with `RwLock::trace`).
             if !has_cell_guards && live.saturating_add(min_bytes) > (limit * 9) / 10 {
+                #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+                let _stall = self.pause_recorder().map(|recorder| {
+                    recorder.record_stall(crate::pause_recorder::StallKind::AllocationAssist)
+                });
                 let _ = self.step();
             }
         }
@@ -681,6 +685,10 @@ impl GarbageCollector {
             return self.arena.acquire_empty_block(self.current_tams_cycle_id());
         }
         // Arena out of free blocks -> run a full collection and retry once.
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        let _stall = self.pause_recorder().map(|recorder| {
+            recorder.record_stall(crate::pause_recorder::StallKind::MakeRoomRecovery)
+        });
         self.collect_full()?;
         self.arena.acquire_empty_block(self.current_tams_cycle_id())
     }
@@ -744,6 +752,10 @@ impl GarbageCollector {
             .diagnostics
             .allocation_recovery
             .measure(self.config.diagnostics);
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        let _stall = self.pause_recorder().map(|recorder| {
+            recorder.record_stall(crate::pause_recorder::StallKind::MakeRoomRecovery)
+        });
         // Try young collection first if we haven't already; then full collection.
         self.run_collection_to_completion(CollectionKind::Young)?;
         if self
@@ -799,6 +811,10 @@ impl GarbageCollector {
             .diagnostics
             .async_allocation_recovery
             .measure(self.config.diagnostics);
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        let _stall = self.pause_recorder().map(|recorder| {
+            recorder.record_stall(crate::pause_recorder::StallKind::MakeRoomRecovery)
+        });
         self.collect_full_async().await?;
         if self
             .managed_bytes

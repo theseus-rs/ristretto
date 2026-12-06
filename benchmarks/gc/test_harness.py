@@ -167,7 +167,19 @@ class ProtocolTests(unittest.TestCase):
         for count in [1, 127, 128, 129, 1029]:
             marks = [n & 127 for n in range(count)]
             self.assertEqual(expected_checksum("roots", count), sum(sum(m + j for j in range(16)) for m in marks))
-            self.assertEqual(expected_checksum("allocation", count), sum(2 * m for m in marks))
+            for wl in ("allocation", "mixed", "reference-array", "multi-thread", "fragmentation"):
+                self.assertEqual(expected_checksum(wl, count), sum(2 * m for m in marks))
+
+    def test_stress_workloads_command_and_validation(self):
+        for wl in ("multi-thread", "fragmentation"):
+            options = SimpleNamespace(jdk=Path("/jdk"), heap_mib=64, workers=2, cpus=[0, 2],
+                                      workload=wl, seconds=1, warmup=1, rate=0, seed=42)
+            cmd = command_for("ristretto-candidate-jit", options, Path("/classes"),
+                              Path("/run"), Path("/gc_compare"), Path("/gc_compare.wasm"))
+            self.assertEqual(cmd[6], wl)
+            data = measurement()
+            data["workload"] = wl
+            validate(data, wl, 10, 1, 42)
 
     def test_overload_is_retained_not_silently_accepted_as_completed(self):
         data = measurement()

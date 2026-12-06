@@ -48,6 +48,8 @@ DEFAULT_SCHEDULED_RATES = {
     "roots": 5_000_000,
     "mixed": 5_000_000,
     "reference-array": 350_000,
+    "multi-thread": 1_000_000,
+    "fragmentation": 250_000,
 }
 
 DEFAULT_WASI_SCHEDULED_RATES = {
@@ -56,12 +58,22 @@ DEFAULT_WASI_SCHEDULED_RATES = {
     "roots": 20_000,
     "mixed": 80_000,
     "reference-array": 40_000,
+    "fragmentation": 10_000,
 }
 
 WORKLOAD_ORDER = ["control", "allocation", "roots", "mixed", "reference-array"]
 
 
 def detect_cpu_model():
+    if sys.platform == "darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=5
+            ).strip()
+            if brand:
+                return brand
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
             if line.startswith("model name"):
@@ -72,6 +84,12 @@ def detect_cpu_model():
 
 
 def detect_memory_gib():
+    if sys.platform == "darwin":
+        try:
+            raw = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=5).strip()
+            return round(int(raw) / (1024 ** 3), 1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemTotal:"):
@@ -99,7 +117,13 @@ def load_summary(directory):
 
 
 def extract_gc_stats(raw_rows):
-    """Aggregate median GC counts and HotSpot pause timings per (runtime, workload, rate)."""
+    """Aggregate median GC counts, HotSpot GC-phase pauses, and observed mutator stalls.
+
+    Ristretto has no global STW rendezvous by design and therefore does not emit
+    HotSpot-style `-Xlog:gc*` global STW pause lines. Rather than fabricating `0.0`
+    for `gc_phase_pause_max_ms`, leave HotSpot phase-pause fields as `None` for
+    Ristretto and record observed per-operation mutator stall maxima (`service_max_ms`).
+    """
     from collections import defaultdict
     import statistics
 
@@ -109,12 +133,15 @@ def extract_gc_stats(raw_rows):
             continue
         obs = row.get("gc_observation") or {}
         key = (row["runtime"], row["workload"], row["rate"])
+        service_max_ns = (row.get("measurement") or {}).get("service", {}).get("max_ns")
+        service_max_ms = service_max_ns / 1e6 if service_max_ns is not None else None
         if "ristretto" in obs:
             buckets[key].append({
                 "collections": obs["ristretto"].get("collections_completed"),
-                "gc_phase_pause_count": 0,
-                "gc_phase_pause_max_ms": 0.0,
-                "gc_phase_pause_total_ms": 0.0,
+                "gc_phase_pause_count": None,
+                "gc_phase_pause_max_ms": None,
+                "gc_phase_pause_total_ms": None,
+                "mutator_service_max_ms": service_max_ms,
             })
         elif "gc_phase_pause_ms" in obs:
             p = obs["gc_phase_pause_ms"]
@@ -123,16 +150,19 @@ def extract_gc_stats(raw_rows):
                 "gc_phase_pause_count": p.get("count"),
                 "gc_phase_pause_max_ms": p.get("max"),
                 "gc_phase_pause_total_ms": p.get("total"),
+                "mutator_service_max_ms": service_max_ms,
             })
     result = {}
     for key, items in buckets.items():
         cols = [x["collections"] for x in items if x["collections"] is not None]
         pmax = [x["gc_phase_pause_max_ms"] for x in items if x["gc_phase_pause_max_ms"] is not None]
         ptot = [x["gc_phase_pause_total_ms"] for x in items if x["gc_phase_pause_total_ms"] is not None]
+        smax = [x["mutator_service_max_ms"] for x in items if x["mutator_service_max_ms"] is not None]
         result[key] = {
             "collections_median": statistics.median(cols) if cols else None,
             "gc_phase_pause_max_ms_median": statistics.median(pmax) if pmax else None,
             "gc_phase_pause_total_ms_median": statistics.median(ptot) if ptot else None,
+            "mutator_service_max_ms_median": statistics.median(smax) if smax else None,
         }
     return result
 
@@ -188,6 +218,7 @@ def collect_results(run_dirs, common_meta, runtimes, workloads, scheduled_rates)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jdk", type=Path, required=True, help="Path to JDK 24+ home")
+    parser.add_argument("--wasm-jdk", type=Path, help="Optional Linux JDK home for wasm-* runtimes on non-Linux hosts")
     parser.add_argument("--ristretto", type=Path, default=ROOT / "target/release/examples/gc_compare")
     parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip3/release/examples/gc_compare.wasm")
     parser.add_argument("--wasmtime", type=Path, help="Path to wasmtime binary (required when running wasm-* runtimes)")
@@ -231,6 +262,8 @@ def main():
         if args.wasmtime is None:
             parser.error("--wasmtime is required when running wasm-* runtimes")
         base_flags.extend(["--wasm", str(args.wasm), "--wasmtime", str(args.wasmtime)])
+        if args.wasm_jdk is not None:
+            base_flags.extend(["--wasm-jdk", str(args.wasm_jdk)])
 
     run_dirs = []
     sat_dir = args.raw_dir / "saturation"
@@ -256,6 +289,7 @@ def main():
     common_meta = {
         "mode": args.mode,
         "cpus": args.cpus,
+        "cpu_affinity_enforced": sys.platform == "linux",
         "workers": args.workers,
         "heap_mib": args.heap_mib,
         "seconds": args.seconds,

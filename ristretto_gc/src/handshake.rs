@@ -325,12 +325,38 @@ impl MutatorSlot {
     }
 
     /// Called by the owning mutator when `safepoint_flag != 0` at a safepoint poll.
-    pub fn acknowledge_self(
+    pub fn acknowledge_self(&self, target_epoch: u64, root_sink: impl FnMut(*mut ObjectHeader)) {
+        self.acknowledge_self_inner(
+            target_epoch,
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            None,
+            root_sink,
+        );
+    }
+
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+    pub(crate) fn acknowledge_self_recorded(
         &self,
         target_epoch: u64,
+        pause_recorder: Option<&crate::pause_recorder::PauseRecorder>,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        self.acknowledge_self_inner(target_epoch, pause_recorder, root_sink);
+    }
+
+    fn acknowledge_self_inner(
+        &self,
+        target_epoch: u64,
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))] pause_recorder: Option<
+            &crate::pause_recorder::PauseRecorder,
+        >,
         mut root_sink: impl FnMut(*mut ObjectHeader),
     ) {
         if self.acked_epoch.load(Ordering::Acquire) < target_epoch {
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            let _stall = pause_recorder.map(|recorder| {
+                recorder.record_stall(crate::pause_recorder::StallKind::HandshakeSelfScan)
+            });
             // SAFETY: called by the owning mutator at its own safepoint poll.
             unsafe {
                 self.scan_roots_and_satb(&mut root_sink);
@@ -472,6 +498,48 @@ impl HandshakeCoordinator {
         self_slot: Option<&MutatorSlot>,
         alloc_mark_word: u64,
         diagnostics_enabled: bool,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) -> u64 {
+        self.execute_handshake_inner(
+            self_slot,
+            alloc_mark_word,
+            diagnostics_enabled,
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            None,
+            root_sink,
+        )
+    }
+
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+    pub(crate) fn execute_handshake_recorded(
+        &self,
+        self_slot: Option<&MutatorSlot>,
+        alloc_mark_word: u64,
+        diagnostics_enabled: bool,
+        pause_recorder: Option<&crate::pause_recorder::PauseRecorder>,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) -> u64 {
+        self.execute_handshake_inner(
+            self_slot,
+            alloc_mark_word,
+            diagnostics_enabled,
+            pause_recorder,
+            root_sink,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "asynchronous thread-local handshake coordination across attached, detached, and Wasm slots"
+    )]
+    fn execute_handshake_inner(
+        &self,
+        self_slot: Option<&MutatorSlot>,
+        alloc_mark_word: u64,
+        diagnostics_enabled: bool,
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))] pause_recorder: Option<
+            &crate::pause_recorder::PauseRecorder,
+        >,
         mut root_sink: impl FnMut(*mut ObjectHeader),
     ) -> u64 {
         let _measure = self.handshake_timing.measure(diagnostics_enabled);
@@ -502,6 +570,9 @@ impl HandshakeCoordinator {
             {
                 tlab.alloc_mark_word = alloc_mark_word;
             }
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            current.acknowledge_self_recorded(target_epoch, pause_recorder, &mut root_sink);
+            #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
             current.acknowledge_self(target_epoch, &mut root_sink);
         }
 
@@ -561,6 +632,12 @@ impl HandshakeCoordinator {
                             {
                                 tlab.alloc_mark_word = alloc_mark_word;
                             }
+                            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+                            let _stall = pause_recorder.map(|recorder| {
+                                recorder.record_stall(
+                                    crate::pause_recorder::StallKind::HandshakeSelfScan,
+                                )
+                            });
                             // SAFETY: single-threaded Wasm cooperative execution.
                             unsafe {
                                 slot.scan_roots_and_satb(&mut root_sink);

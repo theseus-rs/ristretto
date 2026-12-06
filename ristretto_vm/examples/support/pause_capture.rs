@@ -1,6 +1,8 @@
 //! Process identity is prepared before collectors exist; export follows shutdown.
-use ristretto_gc::pause_recorder::{MeasurementBoundary, PauseRecorder, RECORDER};
-use serde_json::{Value, json};
+use ristretto_gc::pause_recorder::{
+    COVERED_MUTATOR_STALL_SOURCES, MeasurementBoundary, PauseRecorder, RECORDER, StallKindSummary,
+};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,16 +33,24 @@ impl Capture {
         };
         let capacity = std::env::var("RISTRETTO_PAUSE_CAPACITY")
             .map_or(Ok(65_536), |value| value.parse::<usize>())?;
-        let binary = std::env::current_exe()?;
+        #[cfg(not(target_family = "wasm"))]
+        let binary_sha256 = Some(digest(&std::env::current_exe()?)?);
+        #[cfg(target_family = "wasm")]
+        let binary_sha256: Option<String> = None;
+        let runtime_prefix = if cfg!(target_family = "wasm") {
+            "wasm"
+        } else {
+            "ristretto"
+        };
         let identity = json!({
             "run_id": std::env::var("RISTRETTO_QUALIFICATION_RUN_ID").ok(),
             "policy_sha256": std::env::var("RISTRETTO_QUALIFICATION_POLICY_SHA256").ok(),
             "source_archive_sha256": std::env::var("RISTRETTO_SOURCE_ARCHIVE_SHA256").ok(),
-            "binary_sha256": digest(&binary)?,
+            "binary_sha256": binary_sha256,
             "workload_sha256": workload_digest(Path::new(classes))?,
             "process_id": std::process::id(),
             "recorder_capacity": capacity,
-            "runtime": format!("ristretto-{policy}"),
+            "runtime": format!("{runtime_prefix}-{policy}"),
             "workload": workload,
             "duration_ms": duration.parse::<u64>()?,
             "warmup_ms": warmup.parse::<u64>()?,
@@ -74,60 +84,91 @@ impl Capture {
             .iter()
             .map(|event| {
                 json!({
-                    "sequence": event.sequence, "source": "publication",
-                    "kind": "equivalent_global_stall",
-                    "requested_ns": event.requested_ns,
-                    "acquired_ns": event.acquired_ns,
-                    "released_ns": event.released_ns,
+                    "sequence": event.sequence,
+                    "kind": event.kind.as_str(),
+                    "start_ns": event.start_ns,
+                    "end_ns": event.end_ns,
                 })
             })
             .collect();
+        let stalls_by_kind = summaries_json(&snapshot.by_kind);
+        let measurement_stalls_by_kind = snapshot
+            .measurement_by_kind()
+            .map(|summaries| summaries_json(&summaries));
         let pair = snapshot.measurement_begin.zip(snapshot.measurement_end);
         let window = pair.map(|(begin, end)| {
             json!({
-                "start_ns": begin.timestamp_ns, "end_ns": end.timestamp_ns,
+                "start_ns": begin.timestamp_ns,
+                "end_ns": end.timestamp_ns,
             })
         });
-        let gc_exposure = pair.map(|(begin, end)| json!({
-            "scope": "measurement",
-            "collections_completed_lower_bound": end.collections_before.checked_sub(begin.collections_after),
-            "collections_completed_upper_bound": end.collections_after.checked_sub(begin.collections_before),
-        }));
+        let gc_exposure = pair.map(|(begin, end)| {
+            json!({
+                "scope": "measurement",
+                "collections_completed_lower_bound": end.collections_before.checked_sub(begin.collections_after),
+                "collections_completed_upper_bound": end.collections_after.checked_sub(begin.collections_before),
+            })
+        });
         println!(
             "RISTRETTO_PAUSES {}",
             json!({
-                "schema_version": 2, "diagnostic_only": true, "qualification": false,
-                "identity": self.identity, "recorder": RECORDER,
+                "schema_version": 3,
+                "diagnostic_only": true,
+                "qualification": false,
+                "identity": self.identity,
+                "recorder": RECORDER,
                 "scope": "instrumented_collector_lifetime",
                 "clock": ristretto_gc::clock::monotonic_clock_name(),
                 "capture_start_ns": snapshot.capture_start_ns,
                 "capture_end_ns": snapshot.capture_end_ns,
                 "clock_resolution_ns": snapshot.clock_resolution_ns,
                 "capture_complete": false,
-                "instrumented_capture_complete": completed && snapshot.dropped_events == 0
-                    && snapshot.open_events == 0 && snapshot.clock_errors == 0
-                    && snapshot.publication_attempts == snapshot.publication_acquisitions
-                        + snapshot.publication_failed_attempts,
+                "instrumented_capture_complete": completed
+                    && snapshot.dropped_events == 0
+                    && snapshot.open_events == 0
+                    && snapshot.clock_errors == 0,
+                "global_stw_rendezvous_by_design": false,
                 "global_source_coverage_complete": false,
-                "global_stop_sources": ["publication"],
-                "uncovered_global_stop_sources": ["allocation_recovery", "gc_safepoint"],
+                "covered_mutator_stall_sources": COVERED_MUTATOR_STALL_SOURCES,
+                "mutator_stall_model": "no global STW rendezvous by design; per-mutator stalls arise from thread-local handshake self-scans, >90% occupancy allocation assists, and 100% occupancy make_room recovery",
                 "measurement_window": window,
                 "measurement_boundaries": {
-                    "state": snapshot.measurement_state, "errors": snapshot.measurement_errors,
+                    "state": snapshot.measurement_state,
+                    "errors": snapshot.measurement_errors,
                     "begin": snapshot.measurement_begin.map(boundary_json),
                     "end": snapshot.measurement_end.map(boundary_json),
                 },
                 "gc_exposure": gc_exposure,
-                "mutator_admission_waits_recorded": false,
-                "publication_attempts": snapshot.publication_attempts,
-                "publication_acquisitions": snapshot.publication_acquisitions,
-                "publication_failed_attempts": snapshot.publication_failed_attempts,
-                "dropped_events": snapshot.dropped_events, "open_events": snapshot.open_events,
-                "clock_errors": snapshot.clock_errors, "events": events,
+                "total_stalls": snapshot.total_stalls,
+                "dropped_events": snapshot.dropped_events,
+                "open_events": snapshot.open_events,
+                "clock_errors": snapshot.clock_errors,
+                "stalls_by_kind": stalls_by_kind,
+                "measurement_stalls_by_kind": measurement_stalls_by_kind,
+                "events": events,
             })
         );
         Ok(())
     }
+}
+
+fn summaries_json(summaries: &[StallKindSummary; 3]) -> Value {
+    let mut map = Map::new();
+    for summary in summaries {
+        map.insert(
+            summary.kind.as_str().to_owned(),
+            json!({
+                "count": summary.count,
+                "completed": summary.completed,
+                "retained": summary.retained,
+                "open": summary.open,
+                "total_ns": summary.total_ns,
+                "max_ns": summary.max_ns,
+                "p99_ns": summary.p99_ns,
+            }),
+        );
+    }
+    Value::Object(map)
 }
 
 fn boundary_json(boundary: MeasurementBoundary) -> Value {

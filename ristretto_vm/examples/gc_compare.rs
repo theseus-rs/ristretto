@@ -8,20 +8,12 @@ use ristretto_gc::{Configuration, GarbageCollector};
 use ristretto_vm::{ClassPath, ConfigurationBuilder, VM};
 use std::path::PathBuf;
 
-#[cfg(all(
-    feature = "pause-recorder",
-    target_os = "linux",
-    target_has_atomic = "64"
-))]
+#[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
 #[path = "support/pause_capture.rs"]
 mod pause_capture;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     let capture = pause_capture::Capture::new()?;
     #[cfg(not(target_family = "wasm"))]
     let mut runtime = if std::env::args()
@@ -40,25 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_all().build()?;
     let result = runtime.block_on(run(
-        #[cfg(all(
-            feature = "pause-recorder",
-            target_os = "linux",
-            target_has_atomic = "64"
-        ))]
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         capture.recorder(),
-        #[cfg(all(
-            feature = "execution-measurement",
-            target_os = "linux",
-            target_has_atomic = "64"
-        ))]
+        #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
         capture.identity(),
     ));
     drop(runtime);
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     capture.finish(result.is_ok())?;
     result
 }
@@ -68,17 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     reason = "explicit benchmark runtime setup and evidence export"
 )]
 async fn run(
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
-    recorder: std::sync::Arc<ristretto_gc::pause_recorder::PauseRecorder>,
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))] recorder: std::sync::Arc<
+        ristretto_gc::pause_recorder::PauseRecorder,
+    >,
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     execution_identity: serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -120,11 +93,7 @@ async fn run(
         _ => return Err("unknown collector policy".into()),
     };
     let counted = matches!(policy, "stock-counted" | "candidate");
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     let gc_configuration = Configuration {
         pause_recorder: Some(recorder),
         ..gc_configuration
@@ -146,11 +115,7 @@ async fn run(
     if workers == 0 {
         gc.stop()?;
     }
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     vm.arm_execution_measurement(ristretto_vm::execution_measurement::Limits {
         methods: std::env::var("RISTRETTO_EXECUTION_METHOD_LIMIT")
             .map_or(Ok(4096), |value| value.parse::<usize>())?,
@@ -169,11 +134,7 @@ async fn run(
         "main invocation, including main-class loading, warmup and reporting",
     );
     let result = Box::pin(context.scope(vm.invoke_main(&parameters))).await;
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     println!(
         "RISTRETTO_EXECUTION_MEASUREMENT {}",
         serde_json::json!({
@@ -204,11 +165,7 @@ async fn run(
         statistics.collections_completed
     );
     vm.wait_for_non_daemon_threads().await?;
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     gc.stop()?;
     Ok(())
 }

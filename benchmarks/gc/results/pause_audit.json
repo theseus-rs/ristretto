@@ -1,42 +1,452 @@
-[
-  {
-    "workload": "allocation",
+{
+  "schema_version": 3,
+  "recorder": "ristretto-mutator-stall-v3",
+  "global_stw_rendezvous_by_design": false,
+  "covered_mutator_stall_sources": [
+    "handshake_self_scan",
+    "allocation_assist",
+    "make_room_recovery"
+  ],
+  "environment": {
+    "host": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "cpu_model": "Apple M3 Max",
+    "logical_cpus": 16,
+    "memory_gib": 64.0,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "java": "openjdk version \"25.0.5\" 2026-10-20 LTS\nOpenJDK Runtime Environment Corretto-25.0.5.0.9 (build 25.0.5+9-LTS)\nOpenJDK 64-Bit Server VM Corretto-25.0.5.0.9 (build 25.0.5+9-LTS, mixed mode, sharing)",
+    "heap_mib": 64,
+    "workers": 2,
+    "warmup_seconds": 2,
     "measured_seconds": 5,
-    "collections_measured_min": 1544,
-    "collections_measured_max": 1544,
-    "collections_total": 2208,
-    "stw_events": 0,
-    "dropped_events": 0,
-    "instrumented_capture_complete": true
+    "runtime": "ristretto-candidate-jit",
+    "clock": "process_instant_ns"
   },
-  {
-    "workload": "roots",
-    "measured_seconds": 5,
-    "collections_measured_min": 1336,
-    "collections_measured_max": 1336,
-    "collections_total": 1859,
-    "stw_events": 0,
-    "dropped_events": 0,
-    "instrumented_capture_complete": true
-  },
-  {
-    "workload": "mixed",
-    "measured_seconds": 5,
-    "collections_measured_min": 4810,
-    "collections_measured_max": 4810,
-    "collections_total": 6704,
-    "stw_events": 0,
-    "dropped_events": 0,
-    "instrumented_capture_complete": true
-  },
-  {
-    "workload": "reference-array",
-    "measured_seconds": 5,
-    "collections_measured_min": 33589,
-    "collections_measured_max": 33589,
-    "collections_total": 47070,
-    "stw_events": 0,
-    "dropped_events": 0,
-    "instrumented_capture_complete": true
-  }
-]
+  "workloads": [
+    {
+      "workload": "allocation",
+      "measured_seconds": 5,
+      "collections_measured_min": 720,
+      "collections_measured_max": 720,
+      "collections_total": 1207,
+      "completed_ops": 69812247,
+      "service_max_us": 125.42,
+      "total_stalls": 2414,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 2414,
+          "count": 2414,
+          "max_ns": 5375,
+          "open": 0,
+          "p99_ns": 1334,
+          "retained": 2414,
+          "total_ns": 790432
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 1440,
+          "count": 1440,
+          "max_ns": 5375,
+          "open": 0,
+          "p99_ns": 1375,
+          "retained": 1440,
+          "total_ns": 506431
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    },
+    {
+      "workload": "roots",
+      "measured_seconds": 5,
+      "collections_measured_min": 690,
+      "collections_measured_max": 690,
+      "collections_total": 1025,
+      "completed_ops": 35024774,
+      "service_max_us": 125.92,
+      "total_stalls": 2050,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 2050,
+          "count": 2050,
+          "max_ns": 7208,
+          "open": 0,
+          "p99_ns": 1333,
+          "retained": 2050,
+          "total_ns": 877312
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 1380,
+          "count": 1380,
+          "max_ns": 7208,
+          "open": 0,
+          "p99_ns": 1292,
+          "retained": 1380,
+          "total_ns": 598359
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    },
+    {
+      "workload": "mixed",
+      "measured_seconds": 5,
+      "collections_measured_min": 3636,
+      "collections_measured_max": 3636,
+      "collections_total": 5294,
+      "completed_ops": 50710241,
+      "service_max_us": 168.38,
+      "total_stalls": 10588,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 10588,
+          "count": 10588,
+          "max_ns": 5625,
+          "open": 0,
+          "p99_ns": 958,
+          "retained": 10588,
+          "total_ns": 2378394
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 7272,
+          "count": 7272,
+          "max_ns": 5625,
+          "open": 0,
+          "p99_ns": 917,
+          "retained": 7272,
+          "total_ns": 1524192
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    },
+    {
+      "workload": "reference-array",
+      "measured_seconds": 5,
+      "collections_measured_min": 17102,
+      "collections_measured_max": 17102,
+      "collections_total": 23714,
+      "completed_ops": 4675010,
+      "service_max_us": 198.96,
+      "total_stalls": 41312,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 41311,
+          "count": 41311,
+          "max_ns": 6625,
+          "open": 0,
+          "p99_ns": 458,
+          "retained": 41311,
+          "total_ns": 5113183
+        },
+        "make_room_recovery": {
+          "completed": 1,
+          "count": 1,
+          "max_ns": 647709,
+          "open": 0,
+          "p99_ns": 647709,
+          "retained": 1,
+          "total_ns": 647709
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 29763,
+          "count": 29763,
+          "max_ns": 6625,
+          "open": 0,
+          "p99_ns": 417,
+          "retained": 29763,
+          "total_ns": 3602028
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    },
+    {
+      "workload": "multi-thread",
+      "measured_seconds": 5,
+      "collections_measured_min": 1092,
+      "collections_measured_max": 1092,
+      "collections_total": 1670,
+      "completed_ops": 47299695,
+      "service_max_us": 160.5,
+      "total_stalls": 6201,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 6201,
+          "count": 6201,
+          "max_ns": 34292,
+          "open": 0,
+          "p99_ns": 3833,
+          "retained": 6201,
+          "total_ns": 2647145
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 4054,
+          "count": 4054,
+          "max_ns": 10958,
+          "open": 0,
+          "p99_ns": 4083,
+          "retained": 4054,
+          "total_ns": 1777131
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    },
+    {
+      "workload": "fragmentation",
+      "measured_seconds": 5,
+      "collections_measured_min": 8485,
+      "collections_measured_max": 8485,
+      "collections_total": 11955,
+      "completed_ops": 4352407,
+      "service_max_us": 176.67,
+      "total_stalls": 21493,
+      "dropped_events": 0,
+      "open_events": 0,
+      "instrumented_capture_complete": true,
+      "stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 21493,
+          "count": 21493,
+          "max_ns": 5708,
+          "open": 0,
+          "p99_ns": 541,
+          "retained": 21493,
+          "total_ns": 3875908
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      },
+      "measurement_stalls_by_kind": {
+        "allocation_assist": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        },
+        "handshake_self_scan": {
+          "completed": 15329,
+          "count": 15329,
+          "max_ns": 5708,
+          "open": 0,
+          "p99_ns": 500,
+          "retained": 15329,
+          "total_ns": 2732271
+        },
+        "make_room_recovery": {
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
+          "open": 0,
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
+        }
+      }
+    }
+  ]
+}

@@ -88,9 +88,10 @@ def command_for(runtime, options, classes, run_dir, binary, wasm, binary_before=
     if runtime.startswith("ristretto-"):
         return [str(binary), str(options.jdk), str(classes), str(options.heap_mib), str(options.workers), runtime.removeprefix("ristretto-"), *workload]
     if runtime.startswith("wasm-"):
+        wasm_jdk = getattr(options, "wasm_jdk", None) or options.jdk
         return [str(options.wasmtime), "run", "-W", "max-wasm-stack=8388608",
                 "-W", "component-model-async", "-S", "p3", "-S", "http",
-                "--dir", f"{options.jdk}::/jdk", "--dir", f"{classes}::/classes",
+                "--dir", f"{wasm_jdk}::/jdk", "--dir", f"{classes}::/classes",
                 str(wasm), "/jdk", "/classes", str(options.heap_mib), "0", runtime.removeprefix("wasm-"), *workload]
     base_runtime = runtime.removesuffix("-int")
     if base_runtime not in HOTSPOT_COLLECTORS:
@@ -145,11 +146,50 @@ def execute(command, directory, timeout, cpus, environment, budget=None, record_
     if record_identity:
         command = [sys.executable, str(HERE / "process_identity.py"),
                    str(directory / "process_identity.json"), *command]
-    wrapped = ["/usr/bin/time", "-f", 'RESOURCE {"user_s":%U,"system_s":%S,"peak_rss_kib":%M}',
-               "-o", str(resource_file), "--", *command]
     started = time.monotonic()
     resource_samples = []
     interval = max(1, timeout / 99999)
+    if sys.platform == "darwin":
+        resources = None
+        with (directory / "stdout.txt").open("w") as stdout, (directory / "stderr.txt").open("w") as stderr:
+            child = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=stdout, stderr=stderr,
+                                     start_new_session=True)
+            try:
+                while True:
+                    pid, raw_status, rusage = os.wait4(child.pid, os.WNOHANG)
+                    if pid == child.pid:
+                        if os.WIFEXITED(raw_status):
+                            code = os.WEXITSTATUS(raw_status)
+                        elif os.WIFSIGNALED(raw_status):
+                            code = -os.WTERMSIG(raw_status)
+                        else:
+                            code = 1
+                        child.returncode = code
+                        resources = {
+                            "user_s": round(rusage.ru_utime, 4),
+                            "system_s": round(rusage.ru_stime, 4),
+                            # On macOS ru_maxrss is reported in bytes.
+                            "peak_rss_kib": int(rusage.ru_maxrss // 1024),
+                        }
+                        resource_file.write_text(f"RESOURCE {json.dumps(resources)}\n")
+                        status = "ok" if code == 0 else "failed"
+                        break
+                    if time.monotonic() >= started + timeout:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(0.005)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                os.wait4(child.pid, 0)
+                child.returncode = -signal.SIGKILL
+                code, status = child.returncode, "timeout"
+            except BaseException:
+                os.killpg(child.pid, signal.SIGKILL)
+                os.wait4(child.pid, 0)
+                raise
+        return {"status": status, "exit_code": code, "process_wall_s": time.monotonic() - started,
+                "resources": resources, "resource_samples": resource_samples}
+    wrapped = ["/usr/bin/time", "-f", 'RESOURCE {"user_s":%U,"system_s":%S,"peak_rss_kib":%M}',
+               "-o", str(resource_file), "--", *command]
     def initialize_child():
         os.sched_setaffinity(0, cpus)
         if budget is not None:
@@ -241,13 +281,16 @@ def freeze_sources(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jdk", type=Path, required=True, help="JDK 24+; same libraries for all runtimes")
+    parser.add_argument("--wasm-jdk", type=Path, help="Optional Linux JDK home for wasm-* runtimes on non-Linux hosts (defaults to --jdk)")
     parser.add_argument("--ristretto", type=Path, default=ROOT / "target/release/examples/gc_compare")
     parser.add_argument("--ristretto-before", type=Path, help="frozen prior build for native '-before' rows; both builds need provenance")
     parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip3/release/examples/gc_compare.wasm")
     parser.add_argument("--wasm-before", type=Path, help="frozen prior build for Wasm '-before' rows; both builds need provenance")
     parser.add_argument("--wasmtime", type=Path)
     parser.add_argument("--runtimes", nargs="+", choices=RUNTIMES, default=RUNTIMES[:4])
-    parser.add_argument("--workloads", nargs="+", choices=["control", "allocation", "roots", "mixed", "reference-array"], default=["allocation", "roots", "mixed"])
+    parser.add_argument("--workloads", nargs="+",
+                        choices=["control", "allocation", "roots", "mixed", "reference-array", "multi-thread", "fragmentation"],
+                        default=["allocation", "roots", "mixed"])
     parser.add_argument("--rates", nargs="+", type=int, default=[0, 1000], help="0: saturation; positive: fixed offered operations/s")
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=10)
@@ -262,7 +305,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True, help="new directory; existing evidence is never overwritten")
     parser.add_argument("--pause-recording", action="store_true",
-                        help="diagnostic publication capture; requires pause-recorder build")
+                        help="diagnostic mutator stall capture; requires pause-recorder build")
     parser.add_argument("--pause-capacity", type=int, default=65536,
                         help="fixed pause slots per diagnostic process; overflow stays incomplete")
     parser.add_argument("--acceptance-policy", type=Path,
@@ -270,16 +313,18 @@ def main():
     options = parser.parse_args()
     if not 1 <= options.pause_capacity <= 2**32 - 1:
         parser.error("invalid pause recorder capacity")
-    if sys.platform != "linux":
-        parser.error("resource capture currently requires Linux")
+    if sys.platform not in {"linux", "darwin"}:
+        parser.error("resource capture currently requires Linux or macOS")
     if not 1 <= options.seconds <= 86400 or not 0 <= options.warmup <= 86400 or options.repeats < 1:
         parser.error("invalid duration, warmup or repetitions")
     if options.heap_mib < 32 or options.workers < 0 or any(r < 0 or r > 10**9 for r in options.rates):
         parser.error("invalid heap, workers or offered rate")
     if not -(2**31) <= options.seed < 2**31 or len(set(options.cpus)) != len(options.cpus):
         parser.error("invalid seed or duplicate CPUs")
-    if not set(options.cpus) <= os.sched_getaffinity(0):
+    if sys.platform == "linux" and not set(options.cpus) <= os.sched_getaffinity(0):
         parser.error("requested CPUs are outside available affinity")
+    if sys.platform != "linux" and (options.cgroup_parent or options.acceptance_policy):
+        parser.error("cgroup limits and acceptance qualification require Linux")
     if options.timeout <= options.seconds + options.warmup:
         parser.error("timeout must exceed warmup plus measured duration")
     supplied = [options.cgroup_parent is not None, options.rss_mib is not None, options.cpu_quota is not None]
@@ -298,6 +343,8 @@ def main():
             probe.close()
     options.output = options.output.resolve()
     options.jdk = options.jdk.resolve()
+    if options.wasm_jdk is not None:
+        options.wasm_jdk = options.wasm_jdk.resolve()
     environment = dict(os.environ)
     removed = {}
     for key in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "JAVA_HOME", "RISTRETTO_JDK_HOME",

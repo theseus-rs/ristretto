@@ -15,7 +15,9 @@ All allocation workloads escape into a static root array, validate element integ
 | `allocation` | Allocate and publish a 256-byte `byte[]`, write/read endpoints | TLAB bump-pointer speed, nursery turnover, card/SATB barriers |
 | `roots` | Allocate and publish a 16-node linked list, traverse and sum all nodes | Object graph allocation, pointer chasing, write barriers, marking |
 | `mixed` | Allocate 32 B–4,096 B `byte[]` plus a 1 MiB array every 4,096 ops | Immix line recycling + coalescing Large Object Space (LOS) |
-| `reference-array` | Allocate a 4,097-element `Object[]` with `Node` endpoint markers | LOS reference arrays, card-table scanning, LOS reclamation & zeroing |
+| `reference-array` | Allocate a 4,097-element `Object[]` with `Node` endpoint markers | LOS reference arrays (sparse 2-slot writes), card-table scanning, selective LOS re-zeroing |
+| `multi-thread` | 4 concurrent mutator threads (main + 3 helpers) mutating local and shared `Node` graphs & `byte[]` | Multi-threaded GC handshake coordination, concurrent write barriers, and allocator contention |
+| `fragmentation` | Pre-populated ~20.5 MiB (~32% of 64 MiB heap) sparse old-gen survivors + short-lived churn + densely written `Object[4097]` | High live-set ratio, non-compacting Immix fragmentation, full GC reclamation, and full-card array zeroing |
 
 Two measurement regimes are supported:
 
@@ -24,7 +26,7 @@ Two measurement regimes are supported:
 
 ## Build and Run
 
-Requires Linux, Python 3.11+, GNU `/usr/bin/time`, and a local JDK 25+ installation (and `wasmtime` + `wasm32-wasip3` target for WASI runs).
+Requires Linux or macOS (`--cgroup-parent` and acceptance qualification require Linux + GNU `/usr/bin/time`), Python 3.11+, and a local JDK 25+ installation (and `wasmtime` + `wasm32-wasip3` target for WASI runs).
 
 ```sh
 # Build native benchmark driver

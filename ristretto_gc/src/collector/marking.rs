@@ -38,6 +38,17 @@ impl GarbageCollector {
                 unsafe { &*ptr }
             });
         let mut discovered_roots = Vec::with_capacity(256);
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        self.handshake.execute_handshake_recorded(
+            self_slot,
+            self.current_alloc_mark_word(),
+            self.config.diagnostics,
+            self.pause_recorder(),
+            |hdr| {
+                discovered_roots.push(hdr);
+            },
+        );
+        #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
         self.handshake.execute_handshake(
             self_slot,
             self.current_alloc_mark_word(),
@@ -343,6 +354,17 @@ impl GarbageCollector {
                 unsafe { &*ptr }
             });
         let mut satb_roots = Vec::new();
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+        self.handshake.execute_handshake_recorded(
+            self_slot,
+            self.current_alloc_mark_word(),
+            self.config.diagnostics,
+            self.pause_recorder(),
+            |hdr| {
+                satb_roots.push(hdr);
+            },
+        );
+        #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
         self.handshake.execute_handshake(
             self_slot,
             self.current_alloc_mark_word(),

@@ -53,6 +53,8 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 [dev-dependencies]
 criterion = { workspace = true }
 regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
@@ -64,8 +66,6 @@ rayon = { workspace = true }
 ristretto_jdb = { path = "../ristretto_jdb" }
 ristretto_test_util = { path = "../ristretto_test_util" }
 ristretto_resolver = { path = "../ristretto_resolver" }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
@@ -83,7 +83,7 @@ tls-rustls-ring = [
     "ristretto_classloader/tls-rustls-ring",
 ]
 startup-trace = []
-# Linux-only bounded pause telemetry recorder for zero-STW verification.
+# Cross-platform bounded mutator stall telemetry recorder (`clock::monotonic_time_ns`).
 pause-recorder = ["ristretto_gc/pause-recorder"]
 execution-measurement = ["execution-profile", "pause-recorder"]
 execution-profile = ["dep:serde", "dep:serde_json"]

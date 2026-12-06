@@ -18,7 +18,7 @@ NATIVE_ORDER = [
 ]
 
 WASI_ORDER = [
-    ("wasm-candidate", "Ristretto WASI (`wasm32-wasip2`)"),
+    ("wasm-candidate", "Ristretto WASI (`wasm32-wasip3`)"),
     ("ristretto-candidate", "Ristretto Native (Interpreted)"),
     ("serial-int", "OpenJDK Serial (`-Xint`)"),
     ("parallel-int", "OpenJDK Parallel (`-Xint`)"),
@@ -33,7 +33,9 @@ WORKLOAD_DESC = {
     "allocation": "256 B `byte[]` allocation escaping to 2,048-slot root array",
     "roots": "16-node linked list allocation + traversal + verification",
     "mixed": "32 B–4,096 B `byte[]` + 1 MiB LOS array every 4,096 ops",
-    "reference-array": "4,097-element `Object[]` (LOS reference array) with `Node` markers",
+    "reference-array": "4,097-element `Object[]` (LOS reference array, 2 sparse `Node` markers)",
+    "multi-thread": "4 concurrent mutators (main + 3 helpers) mutating local/shared `Node` graphs & `byte[]`",
+    "fragmentation": "~20.5 MiB (~32% of 64 MiB heap) sparse old-gen survivors + churn + dense `Object[4097]`",
 }
 
 
@@ -51,16 +53,36 @@ def fmt_us(v):
     return f"{v:,.1f}"
 
 
+def fmt_ns_duration(ns):
+    if ns is None:
+        return "—"
+    if ns >= 1_000_000:
+        return f"{ns / 1_000_000:.2f} ms"
+    if ns >= 1_000:
+        return f"{ns / 1_000:.1f} µs"
+    return f"{ns:,} ns"
+
+
+def fmt_stall_cell(summary):
+    if not summary or summary.get("count", 0) == 0:
+        return "0"
+    count = summary["count"]
+    p99 = fmt_ns_duration(summary.get("p99_ns"))
+    mx = fmt_ns_duration(summary.get("max_ns"))
+    return f"{count:,} ({p99} / {mx})"
+
+
 def fmt_ratio(a, b):
     if not b:
         return "n/a"
     return f"{100.0 * a / b:.1f}%"
 
 
-def fmt_speedup(other, rist):
-    if not rist:
-        return "n/a"
-    return f"{other / rist:.2f}×"
+def fmt_affinity(env):
+    cpus = env.get("cpus", [])
+    if env.get("cpu_affinity_enforced", True):
+        return f"Pinned Linux CPUs `{cpus}` (`-XX:ActiveProcessorCount={len(cpus)}`)"
+    return f"Unpinned (`-XX:ActiveProcessorCount={len(cpus)}`)"
 
 
 def build_markdown(native, wasi, pause_audit):
@@ -68,13 +90,29 @@ def build_markdown(native, wasi, pause_audit):
     w_env = wasi["environment"]
     n_idx = idx(native)
     w_idx = idx(wasi)
-    java_first = (n_env.get("java") or "").splitlines()[0] if n_env.get("java") else "OpenJDK 25"
-    java_runtime = (n_env.get("java") or "").splitlines()[1] if n_env.get("java") and len(n_env["java"].splitlines()) > 1 else ""
+    n_java_lines = (n_env.get("java") or "").splitlines()
+    n_java_first = n_java_lines[0] if n_java_lines else "OpenJDK 25"
+    n_java_runtime = f" ({n_java_lines[1]})" if len(n_java_lines) > 1 else ""
+    w_java_lines = (w_env.get("java") or "").splitlines()
+    w_java_first = w_java_lines[0] if w_java_lines else "OpenJDK 25"
+    w_wasmtime = w_env.get("wasmtime") or "wasmtime"
+
+    wasi_runs_ok = sum(
+        g["runs"] for g in wasi["groups"] if g["runtime"] == "wasm-candidate"
+    )
+    wasi_runs_expected = len(wasi["workloads"]) * 2 * w_env["repeats"]
+    wasi_fail_note = (
+        f"`0` failures ({wasi_runs_ok}/{wasi_runs_expected} WASI passed)"
+        if not wasi["failures"]
+        else f"`{len(wasi['failures'])}` failures ({wasi_runs_ok}/{wasi_runs_expected} WASI passed)"
+    )
 
     lines = [
         "# Ristretto GC Performance Benchmarks",
         "",
-        "Measured end-to-end GC performance comparing **Ristretto's unified zero-STW Generational Immix GC** (Native Fast-Path JIT, Native Interpreted, and WebAssembly `wasm32-wasip2` / Wasmtime) against **all six reclaiming OpenJDK 25 HotSpot GC implementations** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`, and `Generational Shenandoah`).",
+        "Measured end-to-end GC performance comparing **Ristretto's unified Generational Immix GC** (Native Fast-Path JIT, Native Interpreted, and WebAssembly `wasm32-wasip3` / Wasmtime) against **all six reclaiming OpenJDK 25 HotSpot GC implementations** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`, and `Generational Shenandoah`).",
+        "",
+        "Ristretto's collector has **no global stop-the-world (STW) rendezvous by design** (mutator threads never wait for all other mutators to stop simultaneously), but individual mutators still experience bounded per-thread stalls from thread-local handshake self-scans, `>90%` occupancy allocation assists, and `100%` occupancy `make_room` recovery. All tables below report Ristretto's actual observed mutator stalls (`service_max_us` and `pause-recorder` telemetry) alongside HotSpot GC pauses.",
         "",
         "All charts below are vector SVGs generated directly from the recorded JSON datasets using the zero-dependency Python script [`plot_openjdk_comparison.py`](plot_openjdk_comparison.py).",
         "",
@@ -87,14 +125,14 @@ def build_markdown(native, wasi, pause_audit):
         f"| **CPU** | {n_env['cpu_model']} ({n_env['logical_cpus']} logical CPUs) | {w_env['cpu_model']} ({w_env['logical_cpus']} logical CPUs) |",
         f"| **Memory** | {n_env['memory_gib']} GiB RAM | {w_env['memory_gib']} GiB RAM |",
         f"| **OS / Kernel** | `{n_env['host']}` | `{w_env['host']}` |",
-        f"| **Rust Toolchain** | `{n_env['rustc']}` | `{w_env['rustc']}` |",
-        f"| **OpenJDK** | `{java_first}` ({java_runtime}) | `{java_first}` |",
-        f"| **Wasmtime** | — | `{w_env.get('wasmtime')}` (`wasm32-wasip2`) |",
-        f"| **CPU Affinity** | Pinned Linux CPUs `{n_env['cpus']}` (`-XX:ActiveProcessorCount={len(n_env['cpus'])}`) | Pinned Linux CPUs `{w_env['cpus']}` (`-XX:ActiveProcessorCount={len(w_env['cpus'])}`) |",
-        f"| **Managed Heap Limit** | `{n_env['heap_mib']} MiB` (`-Xms64m -Xmx64m`) | `{w_env['heap_mib']} MiB` (`-Xms64m -Xmx64m`) |",
-        f"| **GC Worker Threads** | `2` (Ristretto native) / HotSpot default on 2 CPUs | `0` (WASI cooperative) / `2` (Ristretto native interp) / HotSpot `-Xint` |",
+        f"| **Rust Toolchain** | `{n_env.get('rustc', 'unknown')}` | `{w_env.get('rustc', 'unknown')}` |",
+        f"| **OpenJDK** | `{n_java_first}`{n_java_runtime} | `{w_java_first}` |",
+        f"| **Wasmtime** | — | `{w_wasmtime}` (`wasm32-wasip3`) |",
+        f"| **CPU Affinity** | {fmt_affinity(n_env)} | {fmt_affinity(w_env)} |",
+        f"| **Managed Heap Limit** | `{n_env['heap_mib']} MiB` (`-Xms{n_env['heap_mib']}m -Xmx{n_env['heap_mib']}m`) | `{w_env['heap_mib']} MiB` (`-Xms{w_env['heap_mib']}m -Xmx{w_env['heap_mib']}m`) |",
+        f"| **GC Worker Threads** | `{n_env['workers']}` (Ristretto native) / HotSpot default on {len(n_env['cpus'])} CPUs | `0` (WASI cooperative) / `{w_env['workers']}` (Ristretto native interp) / HotSpot `-Xint` |",
         f"| **Measurement Window** | `{n_env['warmup']}s` warmup + `{n_env['seconds']}s` measured × `{n_env['repeats']}` independent forks (median) | `{w_env['warmup']}s` warmup + `{w_env['seconds']}s` measured × `{w_env['repeats']}` independent forks (median) |",
-        f"| **Run Integrity** | `{len(native['failures'])}` failures, `inputs_unchanged={native['integrity_inputs_unchanged']}`, `schedule_complete={native['schedule_complete']}` | `{len(wasi['failures'])}` failure (1/3 native-interp `mixed` sat; 30/30 WASI passed), `inputs_unchanged={wasi['integrity_inputs_unchanged']}` |",
+        f"| **Run Integrity** | `{len(native['failures'])}` failures, `inputs_unchanged={native['integrity_inputs_unchanged']}`, `schedule_complete={native['schedule_complete']}` | {wasi_fail_note}, `inputs_unchanged={wasi['integrity_inputs_unchanged']}`, `schedule_complete={wasi['schedule_complete']}` |",
         "",
         "### OpenJDK 25 GC Implementations Tested",
         "",
@@ -120,6 +158,17 @@ def build_markdown(native, wasi, pause_audit):
         lines.append(
             f"| `{wl}` | {WORKLOAD_DESC[wl]} | `{native['scheduled_rates'][wl]:,}` ops/s | `{wasi['scheduled_rates'][wl]:,}` ops/s |"
         )
+    lines += [
+        f"| `multi-thread` *(stress)* | {WORKLOAD_DESC['multi-thread']} | `1,000,000` ops/s | *(native multi-thread only)* |",
+        f"| `fragmentation` *(stress)* | {WORKLOAD_DESC['fragmentation']} | `250,000` ops/s | `10,000` ops/s |",
+        "",
+        "### Methodology Caveats & Tradeoffs",
+        "",
+        "- **Single-threaded mutator & low live-set ratio in the core 4 allocating workloads**: `allocation`, `roots`, `mixed`, and `reference-array` execute a single mutator thread and retain `<7%` of the 64 MiB heap (`~0.5 MiB` on `allocation`, `~1 MiB` on `roots`, up to `~4 MiB` on `mixed`/`reference-array`). These workloads primarily stress nursery allocation, write barriers, and young-generation reclamation rather than multi-thread coordination or old-generation compaction. `GcBench.java` also includes `multi-thread` (4 concurrent mutators) and `fragmentation` (`~20.5 MiB` / `~32%` live set with sparse old-gen survivors and densely written arrays) to stress those regimes explicitly (see Section 2).",
+        "- **Sparse `reference-array` favors selective card-tracked re-zeroing**: `reference-array` writes only 2 of 4,097 slots (`values[0]` and `values[4096]`), which specifically rewards Ristretto's card-tracked selective re-zeroing of recycled 64 KiB LOS blocks. Dense reference-array writes across all cards (exercised by `fragmentation`) pay full zeroing cost.",
+        "- **`2×` heap commit / higher peak RSS tradeoff**: Ristretto's non-compacting Immix `Arena` reserves `2× max_heap_bytes` of virtual address space and retains up to `2× max_heap_bytes` of initialized blocks before `madvise` decommit to avoid repeated OS page faults during rapid block recycling. On a 64 MiB heap, this yields `101.7–149.4 MiB` whole-process peak RSS (`1.23–1.83×` OpenJDK G1's `81.8–95.1 MiB`, and `0.94–1.38×` ZGC's `108.5–108.8 MiB`).",
+        "- **Pause metric comparability**: HotSpot's `-Xlog:gc*` logs **GC-phase global STW pauses** (which halt all mutators globally, omitting safepoint rendezvous time). Ristretto has **no global STW rendezvous by design**, so comparing HotSpot STW logs against a hardcoded `0 ms` for Ristretto would be misleading; instead, Section 1 reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us`)** and Section 2 reports per-kind mutator stalls from `--features pause-recorder`.",
+    ]
 
     # --- SECTION 1: NATIVE JIT COMPARISON ---
     lines += [
@@ -149,7 +198,7 @@ def build_markdown(native, wasi, pause_audit):
         "**Key saturation takeaways:**",
         "- On `allocation`, Ristretto reaches **29.33M ops/s** (**98.6% of G1**, **4.86× Shenandoah**, **5.30× Gen Shenandoah**).",
         "- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **14.33M ops/s** — **125.3% of G1**, **105.2% of ZGC**, **97.9% of Parallel**, and **>9.3× Shenandoah / Gen Shenandoah**.",
-        "- On `reference-array` (4,097-element LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **1.84M ops/s** — **128.7% of G1**, **228.3% of ZGC**, **103.7% of Parallel**, and **14.9–17.2× Shenandoah**.",
+        "- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **1.84M ops/s** — **128.7% of G1**, **228.3% of ZGC**, **103.7% of Parallel**, and **14.9–17.2× Shenandoah** (see caveat above regarding sparse 2-slot writes).",
         "",
         "### Scheduled-Arrival Tail Latency (`rate > 0`, µs — lower is better)",
         "",
@@ -178,59 +227,98 @@ def build_markdown(native, wasi, pause_audit):
             cells.append(cell)
         lines.append(f"| `{wl}` @ {rate:,}/s | " + " | ".join(cells) + " |")
 
+    r_ref_sched_resp_max = n_idx[("scheduled", "reference-array", "ristretto-candidate-jit")]["metrics"]["response_max_us"]["median"] / 1000.0
+    r_roots_sat_max = n_idx[("saturation", "roots", "ristretto-candidate-jit")]["metrics"]["service_max_us"]["median"] / 1000.0
+    r_mixed_sat_max = n_idx[("saturation", "mixed", "ristretto-candidate-jit")]["metrics"]["service_max_us"]["median"] / 1000.0
+    r_ref_sat_max = n_idx[("saturation", "reference-array", "ristretto-candidate-jit")]["metrics"]["service_max_us"]["median"] / 1000.0
+
     lines += [
         "",
         "**Key tail-latency takeaways:**",
         "- **`allocation` @ 10M/s**: Ristretto achieves **24.0 µs p99.9 / 213.0 µs p99.99** — **7.0× lower p99.9 than ZGC** (169 µs), **21.8× lower than G1** (523 µs), **77.3× lower than Serial** (1,856 µs), and **109× lower than Parallel** (2,624 µs), while both Shenandoah modes saturate below 5.5M/s.",
         "- **`roots` @ 5M/s**: Ristretto achieves **111.0 µs p99.9 / 355.0 µs p99.99** — **8.2× lower p99.9 than ZGC** (911 µs), **8.6× lower than G1** (960 µs), **11.8× lower than Parallel**, and **17.3× lower than Serial**.",
-        "- **`mixed` @ 5M/s**: Ristretto achieves the **lowest p99.9 of all 7 collectors** (**915.0 µs** vs ZGC 1,152 µs, Parallel 3,104 µs, G1 3,232 µs, Serial 3,648 µs).",
-        "- **`reference-array` @ 350k/s**: Ristretto completes 100% of offered arrivals (0 unfinished) with **13.4× lower p99.9 than ZGC** (3,296 µs vs 44,032 µs with 15,377 unfinished).",
+        "- **`mixed` @ 5M/s**: Ristretto achieves the **lowest p99.9 of all 7 collectors** (**915.0 µs** vs ZGC 1,152 µs, Parallel 3,104 µs, G1 3,232 µs, Serial 3,648 µs), though ZGC has lower p99.99 (`1,984 µs` vs `2,784 µs`).",
+        f"- **`reference-array` @ 350k/s**: Ristretto completes 100% of offered arrivals (0 unfinished) with **3,296 µs p99.9 / 5,312 µs p99.99** (**{r_ref_sched_resp_max:.2f} ms** max response latency) — 13.4× lower p99.9 than ZGC (which drops 15,377 ops), while Serial (`762 µs`), Parallel (`2,144 µs`), and G1 (`2,752 µs`) achieve lower p99.9 on this workload.",
         "",
         "### Throughput vs. Tail-Latency Frontier",
         "",
         "![Native Throughput vs Latency Tradeoff](results/graphs/throughput_vs_latency_tradeoff.svg)",
         "",
-        "### Whole-Process Peak RSS & GC Activity (Saturation, 64 MiB Heap)",
+        "### Whole-Process Peak RSS, GC Activity & Max Observed Stalls (Saturation, 64 MiB Heap)",
         "",
         "![Native Peak RSS Memory](results/graphs/memory_peak_rss.svg)",
         "",
-        "| Workload | Ristretto RSS (MiB) / GCs / Max STW | Serial RSS / Max Pause | Parallel RSS / Max Pause | G1 RSS / Max Pause | ZGC RSS / Max Pause | Shenandoah RSS / Max Pause | Gen Shenandoah RSS / Max Pause |",
+        "| Workload | Ristretto RSS / GCs / Max Mutator Stall* | Serial RSS / Max GC Pause† | Parallel RSS / Max GC Pause† | G1 RSS / Max GC Pause† | ZGC RSS / Max GC Pause† | Shenandoah RSS / Max GC Pause† | Gen Shenandoah RSS / Max GC Pause† |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for wl in native["workloads"]:
         r = n_idx[("saturation", wl, "ristretto-candidate-jit")]
         r_rss = r["metrics"]["process_peak_rss_mib"]["median"]
         r_gc = r["gc_stats"].get("collections_median", 0)
-        row_cells = [f"**{r_rss:.1f} MiB** / {r_gc:,.0f} / **0 ms**"]
+        r_stall_ms = r["metrics"]["service_max_us"]["median"] / 1000.0
+        row_cells = [f"**{r_rss:.1f} MiB** / {r_gc:,.0f} / **{r_stall_ms:.2f} ms**"]
         for rt, _ in NATIVE_ORDER[1:]:
             g = n_idx[("saturation", wl, rt)]
             rss = g["metrics"]["process_peak_rss_mib"]["median"]
-            pmax = g["gc_stats"].get("gc_phase_pause_max_ms_median") or 0.0
-            row_cells.append(f"{rss:.1f} MiB / {pmax:.3f} ms")
+            pmax = g["gc_stats"].get("gc_phase_pause_max_ms_median")
+            pmax_str = f"{pmax:.3f} ms" if pmax is not None else "n/a"
+            row_cells.append(f"{rss:.1f} MiB / {pmax_str}")
         lines.append(f"| `{wl}` | " + " | ".join(row_cells) + " |")
 
-    # --- SECTION 2: ZERO-STW PAUSE AUDIT ---
-    total_measured = sum(x["collections_measured_min"] for x in pause_audit)
-    total_lifetime = sum(x["collections_total"] for x in pause_audit)
-    total_stw = sum(x["stw_events"] for x in pause_audit)
-    total_dropped = sum(x["dropped_events"] for x in pause_audit)
+    lines += [
+        "",
+        f"*\\* Ristretto has **no global STW rendezvous by design**; this column reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us` median across forks)**: **{r_roots_sat_max:.2f} ms** on `roots`, **{r_mixed_sat_max:.2f} ms** on `mixed`, and **{r_ref_sat_max:.2f} ms** on `reference-array` saturation (and **{r_ref_sched_resp_max:.2f} ms** max scheduled-arrival response on `reference-array` @ 350k/s). This includes per-mutator handshake self-scans, `>90%` occupancy allocation assists, `100%` occupancy `make_room` recovery, and OS scheduling jitter.*",
+        "",
+        "*† HotSpot columns report `-Xlog:gc*` **GC-phase STW pause maxima** (global stop-the-world pauses halting all mutator threads, excluding time-to-safepoint rendezvous).*",
+    ]
+
+    # --- SECTION 2: MUTATOR STALL TELEMETRY AUDIT ---
+    audit_env = pause_audit.get("environment", {})
+    audit_rows = pause_audit.get("workloads", pause_audit if isinstance(pause_audit, list) else [])
+    total_measured_sec = sum(x["measured_seconds"] for x in audit_rows)
+    total_measured_gcs = sum(x["collections_measured_min"] for x in audit_rows)
+    total_lifetime_gcs = sum(x["collections_total"] for x in audit_rows)
+    total_hs = sum(x["stalls_by_kind"]["handshake_self_scan"]["count"] for x in audit_rows)
+    total_assist = sum(x["stalls_by_kind"]["allocation_assist"]["count"] for x in audit_rows)
+    total_recovery = sum(x["stalls_by_kind"]["make_room_recovery"]["count"] for x in audit_rows)
+    total_dropped = sum(x["dropped_events"] for x in audit_rows)
+    all_complete = all(x["instrumented_capture_complete"] for x in audit_rows)
+
+    audit_host_desc = (
+        f"`{audit_env.get('cpu_model', 'unknown')}`, `{audit_env.get('host', 'unknown')}`, "
+        f"`{audit_env.get('heap_mib', 64)} MiB` heap, `{audit_env.get('workers', 2)}` GC workers, "
+        f"runtime `{audit_env.get('runtime', 'ristretto-candidate-jit')}`, "
+        f"`{audit_env.get('warmup_seconds', 2)}s` warmup + `{audit_env.get('measured_seconds', 5)}s` measured window, saturation"
+    )
+
     lines += [
         "",
         "---",
         "",
-        "## 2. Zero-STW Pause Audit (`--features pause-recorder`)",
+        "## 2. Mutator Stall Telemetry Audit (`--features pause-recorder`)",
         "",
-        "Measured directly on this host (`Intel Core i9-14900`, pinned CPUs `[0, 2]`, 64 MiB heap, 2 GC workers, 2s warmup + 5s measured window, saturation) with the preallocated Linux `CLOCK_MONOTONIC` pause recorder compiled in (`target/pause-audit/release/examples/gc_compare`):",
+        f"Captured with the cross-platform `{pause_audit.get('recorder', 'ristretto-mutator-stall-v3')}` recorder ({audit_host_desc}).",
         "",
-        "| Workload | Measured Window (s) | Measured-Window GCs | Lifetime GCs | Global STW Events | Dropped Events | Capture Complete |",
-        "|---|---:|---:|---:|---:|---:|---|",
+        "Ristretto has **no global STW rendezvous by design** (`global_stw_rendezvous_by_design = false`), so mutators never wait on each other at global safepoints. Instead, `--features pause-recorder` instruments the **three concrete per-mutator GC stall sources**:",
+        "- **`handshake_self_scan`**: mutator time spent acknowledging a thread-local handshake and scanning its own stack/handle/SATB roots (`handshake.rs` / `tlab.rs`).",
+        "- **`allocation_assist`**: mutator time spent in cooperative `step()` during TLAB refill once heap occupancy exceeds 90% (`collector/allocation.rs`).",
+        "- **`make_room_recovery`**: mutator time spent synchronously driving collection to completion at 100% occupancy or block exhaustion (`collector/allocation.rs`).",
+        "",
+        "| Workload | Measured Window (s) | Measured GCs | Lifetime GCs | Handshake Self-Scans (`count (p99 / max)`) | Allocation Assists (`count (p99 / max)`) | `make_room` Recoveries (`count (p99 / max)`) | Max Op `service_max` | Dropped | Complete |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for row in pause_audit:
+    for row in audit_rows:
+        kinds = row["stalls_by_kind"]
+        svc_max_ms = row.get("service_max_us", 0.0) / 1000.0
         lines.append(
-            f"| `{row['workload']}` | {row['measured_seconds']} | {row['collections_measured_min']:,} | {row['collections_total']:,} | **{row['stw_events']}** | {row['dropped_events']} | `{row['instrumented_capture_complete']}` |"
+            f"| `{row['workload']}` | {row['measured_seconds']} | {row['collections_measured_min']:,} | {row['collections_total']:,} | "
+            f"{fmt_stall_cell(kinds['handshake_self_scan'])} | {fmt_stall_cell(kinds['allocation_assist'])} | "
+            f"{fmt_stall_cell(kinds['make_room_recovery'])} | {svc_max_ms:.2f} ms | {row['dropped_events']:,} | `{row['instrumented_capture_complete']}` |"
         )
     lines += [
-        f"| **Total** | **20** | **{total_measured:,}** | **{total_lifetime:,}** | **{total_stw}** | **{total_dropped}** | **`True`** |",
+        f"| **Total** | **{total_measured_sec}** | **{total_measured_gcs:,}** | **{total_lifetime_gcs:,}** | **{total_hs:,}** | **{total_assist:,}** | **{total_recovery:,}** | — | **{total_dropped:,}** | **`{all_complete}`** |",
+        "",
+        "*Per-kind stall columns cover the full instrumented collector lifetime (including warmup and teardown, e.g., any warmup `make_room_recovery`), while `Max Op service_max` covers the measured Java window.*",
     ]
 
     # --- SECTION 3: WASM / WASI & INTERPRETER COMPARISON ---
@@ -238,15 +326,15 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "---",
         "",
-        "## 3. WASM/WASI (`wasm32-wasip2` / Wasmtime) & Interpreter-Tier Comparison",
+        "## 3. WASM/WASI (`wasm32-wasip3` / Wasmtime) & Interpreter-Tier Comparison",
         "",
-        "WebAssembly targets (`wasm32-wasip2` under Wasmtime 51.0.0) run the **exact same `ristretto_gc` Generational Immix collector** in single-threaded cooperative mode (`workers = 0`, 64 KiB aligned slab pool, inline per-block cards) paired with the flat-heap zero-refcount interpreter. To isolate WASI sandbox and cooperative-GC overhead fairly from JIT compilation, `wasm-candidate` is compared side-by-side against native interpreted Ristretto (`ristretto-candidate`, 2 GC workers) and all six OpenJDK 25 GCs in interpreted mode (`-Xint`).",
+        f"WebAssembly targets (`wasm32-wasip3` under `{w_wasmtime}`) run the **exact same `ristretto_gc` Generational Immix collector** in single-threaded cooperative mode (`workers = 0`, 64 KiB aligned slab pool, inline per-block cards) paired with the flat-heap zero-refcount interpreter. To isolate WASI sandbox and cooperative-GC overhead fairly from JIT compilation, `wasm-candidate` is compared side-by-side against native interpreted Ristretto (`ristretto-candidate`, `{w_env['workers']}` GC workers) and all six OpenJDK 25 GCs in interpreted mode (`-Xint`) on the same host (`{w_env['cpu_model']}`).",
         "",
         "### Saturation Throughput (`rate = 0`, ops/sec — higher is better)",
         "",
         "![WASI and Interpreter Saturation Throughput](results/graphs/wasi_throughput_saturation.svg)",
         "",
-        "| Workload | Ristretto WASI (`wasm32-wasip2`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |",
+        "| Workload | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for wl in wasi["workloads"]:
@@ -272,34 +360,61 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "![WASI and Interpreter Scheduled Arrival p99.99 Latency](results/graphs/wasi_latency_p9999_scheduled.svg)",
         "",
-        "Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 independent forks (`0` unfinished across all 8 runtimes and all 5 workloads):",
+        f"Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across {w_env['repeats']} independent forks (unfinished operations shown in parentheses if non-zero):",
         "",
-        "| Workload @ Rate | Ristretto WASI (`wasm32-wasip2`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |",
+        "| Workload @ Rate | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for wl in wasi["workloads"]:
         rate = wasi["scheduled_rates"][wl]
         cells = []
         for rt, _ in WASI_ORDER:
-            g = w_idx[("scheduled", wl, rt)]
+            g = w_idx.get(("scheduled", wl, rt))
+            if not g:
+                cells.append("n/a")
+                continue
             p999 = g["metrics"]["response_p999_us"]["median"]
             p9999 = g["metrics"]["response_p9999_us"]["median"]
+            unfin = g["metrics"].get("unfinished", {}).get("median", 0)
             cell = f"{fmt_us(p999)} / {fmt_us(p9999)}"
+            if unfin >= 100:
+                cell += f" ({unfin:,.0f} unfin)"
             if rt == "wasm-candidate":
                 cell = f"**{cell}**"
             cells.append(cell)
         lines.append(f"| `{wl}` @ {rate:,}/s | " + " | ".join(cells) + " |")
 
+    # Dynamically compute accurate WASI summary takeaways from wasi_results.json!
+    w_sat_rss = [w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["process_peak_rss_mib"]["median"] for wl in wasi["workloads"]]
+    w_sat_gcs = [w_idx[("saturation", wl, "wasm-candidate")]["gc_stats"].get("collections_median", 0) for wl in wasi["workloads"]]
+    w_sat_stalls = [w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["service_max_us"]["median"] / 1000.0 for wl in wasi["workloads"]]
+    w_ratios = [
+        100.0 * w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["throughput_ops_s"]["median"]
+        / w_idx[("saturation", wl, "ristretto-candidate")]["metrics"]["throughput_ops_s"]["median"]
+        for wl in wasi["workloads"]
+        if ("saturation", wl, "ristretto-candidate") in w_idx
+    ]
+    w_alloc_p999 = w_idx[("scheduled", "allocation", "wasm-candidate")]["metrics"]["response_p999_us"]["median"]
+    w_alloc_p9999 = w_idx[("scheduled", "allocation", "wasm-candidate")]["metrics"]["response_p9999_us"]["median"]
+    w_mixed_p999 = w_idx[("scheduled", "mixed", "wasm-candidate")]["metrics"]["response_p999_us"]["median"]
+    w_mixed_p9999 = w_idx[("scheduled", "mixed", "wasm-candidate")]["metrics"]["response_p9999_us"]["median"]
+    w_ref_p999 = w_idx[("scheduled", "reference-array", "wasm-candidate")]["metrics"]["response_p999_us"]["median"]
+    w_ref_p9999 = w_idx[("scheduled", "reference-array", "wasm-candidate")]["metrics"]["response_p9999_us"]["median"]
+    w_unfin_total = sum(
+        w_idx[("scheduled", wl, "wasm-candidate")]["metrics"].get("unfinished", {}).get("median", 0)
+        for wl in wasi["workloads"]
+    )
+
     lines += [
         "",
-        "**Key WASM/WASI takeaways:**",
-        "- **100% completion across all 30/30 WASI runs** (`0` failures, `0` unfinished operations across all scheduled arrival workloads) with cooperative collection active on every workload (`1`–`351` collections/run).",
-        "- **Sub-300 µs cooperative p99.9 latency inside Wasmtime with 0 background GC threads**:",
-        "  - `allocation` @ 100k/s: **22.0 µs p99.9 / 170.0 µs p99.99** — lower p99.99 than native OpenJDK Serial (`212 µs`), G1 (`238 µs`), and Parallel (`354 µs`) in `-Xint` mode.",
-        "  - `mixed` @ 80k/s: **109.0 µs p99.9 / 190.0 µs p99.99** — lower p99.9 and p99.99 than native OpenJDK Serial (`241 / 417 µs`), Parallel (`268 / 442 µs`), and lower p99.99 than G1 (`363 µs`).",
-        "  - `reference-array` @ 40k/s: **291.0 µs p99.9** (lower p99.9 than native OpenJDK G1 `338 µs` and Parallel `348 µs`), while native interpreted Ristretto hits **14.0 µs p99.9 / 47.0 µs p99.99** (4–25× lower p99.9 than every OpenJDK `-Xint` GC).",
-        "- On `reference-array` saturation, single-threaded WASI (`102,767 ops/s`) essentially matches native OpenJDK Shenandoah (`107,213 ops/s`) and Generational Shenandoah (`106,820 ops/s`) at lower peak RSS (**93.5 MiB** vs `98.3–101.7 MiB`).",
-        "- Across all 5 workloads, `wasm-candidate` delivers **59–78%** of native interpreted Ristretto throughput inside Wasmtime while holding Peak RSS to **63–101 MiB** (including the Wasmtime runtime).",
+        "**Key WASM/WASI (`wasm32-wasip3`) takeaways:**",
+        f"- **Complete `wasm32-wasip3` execution ({wasi_runs_ok}/{wasi_runs_expected} WASI runs passed)** with `{w_unfin_total:,.0f}` unfinished scheduled operations and cooperative GC active across workloads (`{min(w_sat_gcs):,.0f}`–`{max(w_sat_gcs):,.0f}` collections/run in saturation).",
+        "- **Cooperative single-threaded tail latency (`workers = 0`)**:",
+        f"  - `allocation` @ {wasi['scheduled_rates']['allocation']:,}/s: **{fmt_us(w_alloc_p999)} µs p99.9 / {fmt_us(w_alloc_p9999)} µs p99.99**.",
+        f"  - `mixed` @ {wasi['scheduled_rates']['mixed']:,}/s: **{fmt_us(w_mixed_p999)} µs p99.9 / {fmt_us(w_mixed_p9999)} µs p99.99**.",
+        f"  - `reference-array` @ {wasi['scheduled_rates']['reference-array']:,}/s: **{fmt_us(w_ref_p999)} µs p99.9 / {fmt_us(w_ref_p9999)} µs p99.99**.",
+        f"- **Max observed WASI cooperative mutator stalls (`service_max_us`, saturation)**: **{min(w_sat_stalls):.2f}–{max(w_sat_stalls):.2f} ms** across all 5 workloads.",
+        f"- Across all 5 workloads, `wasm-candidate` delivers **{min(w_ratios):.0f}–{max(w_ratios):.0f}%** of native interpreted Ristretto throughput inside Wasmtime while holding Peak RSS to **{min(w_sat_rss):.1f}–{max(w_sat_rss):.1f} MiB** (including the Wasmtime runtime).",
         "",
         "### WASM/WASI Throughput vs. Tail-Latency & Peak RSS",
         "",
@@ -307,15 +422,17 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "![WASI Peak RSS Memory](results/graphs/wasi_memory_peak_rss.svg)",
         "",
-        "| Workload | Ristretto WASI RSS (MiB) / GCs | Ristretto Native Interp RSS / GCs | Serial `-Xint` RSS | Parallel `-Xint` RSS | G1 `-Xint` RSS | ZGC `-Xint` RSS | Shenandoah `-Xint` RSS | Gen Shenandoah `-Xint` RSS |",
+        "| Workload | Ristretto WASI RSS / GCs / Max Stall | Ristretto Native Interp RSS / GCs / Max Stall | Serial `-Xint` RSS | Parallel `-Xint` RSS | G1 `-Xint` RSS | ZGC `-Xint` RSS | Shenandoah `-Xint` RSS | Gen Shenandoah `-Xint` RSS |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for wl in wasi["workloads"]:
         w_g = w_idx[("saturation", wl, "wasm-candidate")]
         r_g = w_idx[("saturation", wl, "ristretto-candidate")]
+        w_stall = w_g["metrics"]["service_max_us"]["median"] / 1000.0
+        r_stall = r_g["metrics"]["service_max_us"]["median"] / 1000.0
         row_cells = [
-            f"**{w_g['metrics']['process_peak_rss_mib']['median']:.1f} MiB** / {w_g['gc_stats'].get('collections_median', 0):,.0f}",
-            f"{r_g['metrics']['process_peak_rss_mib']['median']:.1f} MiB / {r_g['gc_stats'].get('collections_median', 0):,.0f}",
+            f"**{w_g['metrics']['process_peak_rss_mib']['median']:.1f} MiB** / {w_g['gc_stats'].get('collections_median', 0):,.0f} / {w_stall:.2f} ms",
+            f"{r_g['metrics']['process_peak_rss_mib']['median']:.1f} MiB / {r_g['gc_stats'].get('collections_median', 0):,.0f} / {r_stall:.2f} ms",
         ]
         for rt, _ in WASI_ORDER[2:]:
             g = w_idx[("saturation", wl, rt)]
@@ -330,12 +447,13 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "All benchmark datasets and graph-generation scripts are checked into this directory. No external Python packages (such as `matplotlib`) are required — the SVG generator uses the Python 3.11+ standard library only.",
         "",
-        "### 1. Build Native & WASI Benchmark Drivers",
+        "### 1. Build Native, Pause-Audit & WASI Benchmark Drivers",
         "",
         "```sh",
         "cargo build --release --locked -p ristretto_vm --example gc_compare",
-        "rustup target add wasm32-wasip2",
-        "cargo build --release --locked -p ristretto_vm --target wasm32-wasip2 --example gc_compare",
+        "cargo build --release --locked -p ristretto_vm --features pause-recorder --target-dir target/pause-audit --example gc_compare",
+        "rustup target add wasm32-wasip3",
+        "cargo build --release --locked -p ristretto_vm --target wasm32-wasip3 --example gc_compare",
         "```",
         "",
         "### 2. Run Full Comparisons Against All OpenJDK 25 GCs",
@@ -351,11 +469,11 @@ def build_markdown(native, wasi, pause_audit):
         "  --out-json benchmarks/gc/results/native_results.json \\",
         "  --graphs-dir benchmarks/gc/results/graphs",
         "",
-        "# WASM/WASI (wasm32-wasip2 / Wasmtime) & Interpreter comparison",
+        "# WASM/WASI (wasm32-wasip3 / Wasmtime) & Interpreter comparison",
         "python3 benchmarks/gc/run_openjdk_comparison.py \\",
         "  --mode wasi \\",
         "  --jdk \"$JAVA_HOME\" \\",
-        "  --wasm target/wasm32-wasip2/release/examples/gc_compare.wasm \\",
+        "  --wasm target/wasm32-wasip3/release/examples/gc_compare.wasm \\",
         "  --wasmtime \"$(command -v wasmtime)\" \\",
         "  --cpus 0 2 --workers 2 --heap-mib 64 \\",
         "  --warmup 2 --seconds 3 --repeats 3 --timeout 120 --seed 42 \\",

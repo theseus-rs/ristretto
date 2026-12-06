@@ -10,11 +10,7 @@ macro_rules! registry {
             LazyLock::new(|| {
                 let mut registry = IntrinsicRegistry::new(&$version);
                 ristretto_intrinsics::register(&mut registry)?;
-                #[cfg(all(
-                    feature = "pause-recorder",
-                    target_os = "linux",
-                    target_has_atomic = "64"
-                ))]
+                #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
                 crate::measurement::register(&mut registry)?;
                 Ok(registry)
             });
