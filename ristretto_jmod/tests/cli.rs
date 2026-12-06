@@ -323,7 +323,7 @@ fn cli_full_lifecycle_and_argfiles() {
         &argfile,
         format!(
             "# Create demo.a via argfile\n\
-             create\n\
+             \"cre\\\r\n  ate\r\n\
              --class-path \"{}\"\n\
              --config \"{}\"\n\
              --cmds \"{}\"\n\

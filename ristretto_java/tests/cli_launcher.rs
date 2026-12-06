@@ -33,6 +33,80 @@ fn command(executable: &Path, directory: &Path, version: &str) -> Command {
 }
 
 #[tokio::test]
+async fn uncaught_main_exception_uses_the_thread_handler_and_preserves_cause_and_suppressed()
+-> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("Failures.java");
+    fs::write(
+        &source,
+        r#"public class Failures {
+    static void fail() {
+        IllegalStateException inner = new IllegalStateException();
+        IllegalArgumentException outer = new IllegalArgumentException("outer", inner);
+        outer.addSuppressed(new UnsupportedOperationException("suppressed"));
+        throw outer;
+    }
+    public static void main(String[] args) {
+        if (args.length > 0) {
+            Thread.currentThread().setName("application");
+            Thread.currentThread().setUncaughtExceptionHandler((thread, error) -> {
+                if (args[0].equals("broken")) throw new IllegalStateException("handler failed");
+                if (args[0].equals("exit")) System.exit(7);
+                System.err.println(thread.getName() + ": " + error);
+            });
+        }
+        fail();
+    }
+}"#,
+    )?;
+    let compiled = Command::new(jdk.join("bin/javac"))
+        .args(["--release", "8", "-g"])
+        .arg(&source)
+        .output()?;
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for version in [ristretto_classloader::JAVA_8_VERSION, JAVA_25_VERSION] {
+        let (home, _, _) = runtime::version_class_loader(version).await?;
+        for handler in ["default", "custom", "broken", "exit"] {
+            let mut reference = None;
+            for executable in [home.join("bin/java"), env!("CARGO_BIN_EXE_java").into()] {
+                let mut launch = command(&executable, directory.path(), version);
+                launch.args(["-cp", ".", "Failures"]);
+                if handler != "default" {
+                    launch.arg(handler);
+                }
+                let output = launch.output()?;
+                assert_eq!(
+                    output.status.code(),
+                    Some(if handler == "exit" { 7 } else { 1 })
+                );
+                assert_eq!(output.stdout.as_slice(), b"");
+                let error = String::from_utf8(output.stderr)?.replace("\r\n", "\n");
+                if let Some(expected) = &reference {
+                    assert_eq!(&error, expected, "{version}, handler={handler}");
+                } else {
+                    match handler {
+                        "custom" => assert_eq!(error.trim(), "application: java.lang.IllegalArgumentException: outer"),
+                        "broken" => assert!(error.contains("java.lang.IllegalStateException thrown from the UncaughtExceptionHandler in thread \"application\""), "{error}"),
+                        "exit" => assert!(error.is_empty(), "{error}"),
+                        _ => {
+                            assert!(error.contains("Suppressed: java.lang.UnsupportedOperationException: suppressed"), "{error}");
+                            assert!(error.contains("Caused by: java.lang.IllegalStateException\n"), "{error}");
+                        }
+                    }
+                    reference = Some(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn extra_help_uses_the_requested_stream_when_redirected() -> TestResult {
     let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
     let directory = tempfile::tempdir()?;

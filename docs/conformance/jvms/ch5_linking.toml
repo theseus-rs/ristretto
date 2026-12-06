@@ -512,7 +512,7 @@ id = "JVMS.5.4.5.TRANSITIVE_OVERRIDE"
 spec = ["s5_4_5"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Transitive package-private overriding across an intermediate foreign package dispatches pkgA.C -> pkgA.A without overriding pkgB.B."
+expect = "Transitive package-private overriding across an intermediate foreign package dispatches pkgA.C -> pkgA.A without overriding pkgB.B. A public override in the original package allows a descendant in another package to override transitively."
 
 [[case]]
 id = "JVMS.5.4.6.ABSTRACT_CLASS_SUPERSEDES_DEFAULT"

@@ -224,6 +224,63 @@ fn test_cli_configure_interactive_and_merge() {
     );
 }
 
+#[test]
+fn configure_expands_empty_controls_and_updates_bound_settings() {
+    let tmp = create_tempdir().expect("tempdir");
+    let input = tmp.path().join("controls.jfc");
+    let output = tmp.path().join("capture.jfc");
+    std::fs::write(
+        &input,
+        r#"<configuration version="2.0" label="Latency">
+        <event name="jdk.ThreadSleep">
+            <setting name="enabled" control="capture"/>
+            <setting name="threshold" control="latency"/>
+        </event>
+        <control>
+            <flag name="capture" label="Capture"/>
+            <text name="latency" label="Latency" contentType="timespan"
+                  minimum="0 s" description="Minimum length"/>
+        </control>
+    </configuration>"#,
+    )
+    .expect("write configuration");
+    let (status, _, error) = run_in_process(
+        &[
+            "configure",
+            "--input",
+            input.to_str().expect("UTF-8 path"),
+            "capture=true",
+            "latency=25ms",
+            "--output",
+            output.to_str().expect("UTF-8 path"),
+        ],
+        "",
+    );
+    assert_eq!(status, EXIT_SUCCESS, "{error}");
+    let xml = std::fs::read_to_string(output).expect("read configured file");
+    let config = ristretto_jfr::Configuration::parse_xml(&xml).expect("parse configured output");
+    let settings = &config
+        .events
+        .get("jdk.ThreadSleep")
+        .expect("sleep event")
+        .settings;
+    for (setting, control, value) in [
+        ("enabled", "capture", "true"),
+        ("threshold", "latency", "25 ms"),
+    ] {
+        let actual = settings.get(setting).expect("bound setting");
+        assert_eq!(actual.control.as_deref(), Some(control));
+        assert_eq!(actual.value, value);
+    }
+    for attribute in [
+        r#"minimum="0 s""#,
+        r#"description="Minimum length""#,
+        r#"contentType="timespan""#,
+    ] {
+        assert!(xml.contains(attribute), "{xml}");
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn test_cli_binary_subprocess_smoke() {
@@ -538,6 +595,7 @@ fn test_views_group_recorded_runtime_events() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    check_scrubbed_notes(&jdk, dir.path());
     let bytes = std::fs::read(dir.path().join("views.jfr")).expect("read recording");
     let recording = Recording::from_bytes(&bytes).expect("parse recorded events");
     let options = ViewOptions {
@@ -561,6 +619,8 @@ fn test_views_group_recorded_runtime_events() {
             .expect(group);
         assert!(row.trim_start().starts_with(allocated), "{name}: {row}");
     }
+    check_recorded_vm_and_latencies(&recording, &options, &reference)
+        .expect("recorded durations and VM information");
     check_runtime_views(&recording, &options).expect("recorded runtime views");
     let writes = render_view(&recording, "file-writes-by-path", &options).expect("write totals");
     let row = writes
@@ -585,6 +645,111 @@ fn test_views_group_recorded_runtime_events() {
     let site =
         reference_exception_site(&jdk, &dir.path().join("views.jfr")).expect("OpenJDK top frame");
     assert!(sites.contains(&site), "{sites}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn check_scrubbed_notes(jdk: &Path, dir: &Path) {
+    let notes = |file: &Path| {
+        let recording = ristretto_jfr::Recording::open(file).expect("open scrubbed file");
+        let mut sequences: Vec<i64> = recording
+            .events()
+            .expect("read retained events")
+            .iter()
+            .filter(|event| event.type_name == "ristretto.ReportNote")
+            .map(|event| event.get_i64("sequence").expect("note sequence"))
+            .collect();
+        sequences.sort_unstable();
+        sequences
+    };
+    let input = dir.join("views.jfr");
+    assert_eq!(notes(&input), [1, 2]);
+    let cases: [([&str; 4], &[i64]); 3] = [
+        (
+            [
+                "--include-categories",
+                "Fixture",
+                "--exclude-threads",
+                "main",
+            ],
+            &[2],
+        ),
+        (
+            [
+                "--exclude-categories",
+                "Fixture",
+                "--include-threads",
+                "main",
+            ],
+            &[],
+        ),
+        (
+            [
+                "--include-threads",
+                "main",
+                "--include-events",
+                "ristretto.ReportNote",
+            ],
+            &[1],
+        ),
+    ];
+    for (index, (arguments, expected)) in cases.into_iter().enumerate() {
+        for (name, tool) in [
+            ("jdk", tool_path(jdk, "jfr")),
+            ("ristretto", PathBuf::from(env!("CARGO_BIN_EXE_jfr"))),
+        ] {
+            let out = dir.join(format!("{name}-{index}.jfr"));
+            let result = Command::new(tool)
+                .arg("scrub")
+                .args(arguments)
+                .arg(&input)
+                .arg(&out)
+                .output()
+                .expect("scrub recording");
+            assert!(
+                result.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(notes(&out), expected, "{name} {arguments:?}");
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "asserts OpenJDK recording values"
+)]
+fn check_recorded_vm_and_latencies(
+    recording: &ristretto_jfr::Recording,
+    options: &ristretto_jfr::ViewOptions,
+    reference: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = |name| {
+        reference
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .ok_or("missing reference value")
+    };
+    let vm = ristretto_jfr::render_view(recording, "jvm-information", options)?;
+    let pid = format!("PID: {}", expected("vm-pid=")?);
+    assert!(vm.lines().any(|line| line.trim() == pid), "{vm}");
+    assert!(vm.contains("-Dristretto.view.profile=fixture"), "{vm}");
+    let view = ristretto_jfr::render_view(recording, "latencies-by-type", options)?;
+    let row = view
+        .lines()
+        .find_map(|line| line.strip_prefix("Report Delay"))
+        .ok_or("missing timed custom event")?;
+    let mut durations = Vec::new();
+    for nanos in expected("delay-nanos=")?.split_whitespace() {
+        durations.push(ristretto_jfr::format::format_duration_text(
+            nanos.parse()?,
+            false,
+        ));
+    }
+    let fields = row.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(fields, format!("2 {}", durations.join(" ")));
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]

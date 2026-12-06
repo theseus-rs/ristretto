@@ -297,7 +297,7 @@ fn cli_create_list_update_extract_compat_stream_argfile_and_index() -> TestResul
     fs::write(
         &argfile,
         format!(
-            "# create from argfile\n--create\n--file \"{}\"\n-C \"{}\" top.txt\n",
+            "# create from argfile\r\n\"--cre\\\r\n   ate\r\n--file \"{}\"\n-C \"{}\" top.txt\n",
             at_jar.display().to_string().replace('\\', "\\\\"),
             input_dir.display().to_string().replace('\\', "\\\\"),
         ),
@@ -1042,6 +1042,126 @@ fn multi_release_module_dependencies_match_openjdk_validation() -> TestResult {
             let (code, _, err) = run_cli(&args);
             assert_eq!(code == EXIT_OK, valid, "{first}: {err}");
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn new_versioned_classes_respect_module_package_visibility() -> TestResult {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let Some(bin) = find_openjdk25_bin() else {
+        return Ok(());
+    };
+    let work = create_tempdir()?;
+    let root = work.path();
+    let descriptor = root.join("module-info.java");
+    fs::write(&descriptor, "module example { exports api; opens spi; }")?;
+    let mut args = vec![descriptor];
+    for pkg in ["api", "spi", "impl"] {
+        fs::create_dir_all(root.join(pkg))?;
+        for (name, visibility) in [("Anchor", "public"), ("Extra", "public"), ("Helper", "")] {
+            let path = root.join(pkg).join(format!("{name}.java"));
+            fs::write(
+                &path,
+                format!("package {pkg}; {visibility} class {name} {{}}"),
+            )?;
+            args.push(path);
+        }
+    }
+    let compilation = Command::new(ristretto_test_util::jdk::tool_in_bin(&bin, "javac"))
+        .args(["--release", "11"])
+        .args(&args)
+        .output()?;
+    assert!(
+        compilation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let packaged = root.join("base.jar");
+    let mut jar = Command::new(ristretto_test_util::jdk::tool_in_bin(&bin, "jar"));
+    jar.args(["--create", "--file"]).arg(&packaged);
+    for name in [
+        "module-info.class",
+        "api/Anchor.class",
+        "spi/Anchor.class",
+        "impl/Anchor.class",
+    ] {
+        jar.arg("-C").arg(root).arg(name);
+    }
+    let output = jar.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut base = zip::ZipArchive::new(fs::File::open(packaged)?)?;
+    let mut descriptor_with_packages = Vec::new();
+    std::io::Read::read_to_end(
+        &mut base.by_name("module-info.class")?,
+        &mut descriptor_with_packages,
+    )?;
+    let bare_descriptor = fs::read(root.join("module-info.class"))?;
+    for (pkg, class, descriptor, valid) in [
+        ("api", "Extra", &descriptor_with_packages, false),
+        ("spi", "Extra", &descriptor_with_packages, false),
+        ("impl", "Extra", &descriptor_with_packages, true),
+        ("impl", "Anchor", &descriptor_with_packages, true),
+        ("impl", "Extra", &bare_descriptor, false),
+        ("api", "Helper", &bare_descriptor, true),
+    ] {
+        let path = root.join("versioned.jar");
+        let options = SimpleFileOptions::default();
+        let mut zip = ZipWriter::new(fs::File::create(&path)?);
+        zip.start_file("META-INF/MANIFEST.MF", options)?;
+        zip.write_all(b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n")?;
+        zip.start_file("module-info.class", options)?;
+        zip.write_all(descriptor)?;
+        for name in ["api/Anchor.class", "spi/Anchor.class", "impl/Anchor.class"] {
+            zip.start_file(name, options)?;
+            zip.write_all(&fs::read(root.join(name))?)?;
+        }
+        let entry = format!("{pkg}/{class}.class");
+        zip.start_file(format!("META-INF/versions/11/{entry}"), options)?;
+        zip.write_all(&fs::read(root.join(&entry))?)?;
+        drop(zip.finish()?);
+        assert_versioned_class_validation(&bin, &path, &entry, valid)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_versioned_class_validation(
+    bin: &Path,
+    path: &Path,
+    entry: &str,
+    valid: bool,
+) -> TestResult {
+    let reference = run_tool(
+        bin,
+        "jar",
+        &["--validate", "--file", path.to_str().ok_or("jar path")?],
+    )?;
+    assert_eq!(
+        reference.status.success(),
+        valid,
+        "{entry}: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let report = validate_jar(path)?;
+    assert_eq!(report.is_valid(), valid, "{entry}: {report:?}");
+    if valid {
+        let (status, out, err) =
+            run_cli(&["--validate", "--file", path.to_str().ok_or("jar path")?]);
+        assert_eq!(status, EXIT_OK);
+        assert_eq!(out.as_bytes(), reference.stdout);
+        assert_eq!(
+            err,
+            String::from_utf8_lossy(&reference.stderr).replace("\r\n", "\n")
+        );
     }
     Ok(())
 }

@@ -290,6 +290,13 @@ async fn test_abort_throws_internal_error() {
 
 #[tokio::test]
 async fn flushing_writers_preserves_committed_and_unfinished_events() -> Result<()> {
+    // Initializing the JDK's EventWriter can start a Java thread on WASI.
+    tokio::task::LocalSet::new()
+        .run_until(check_event_writers())
+        .await
+}
+
+async fn check_event_writers() -> Result<()> {
     for version in [
         ristretto_classloader::JAVA_17_VERSION,
         ristretto_classloader::JAVA_25_VERSION,

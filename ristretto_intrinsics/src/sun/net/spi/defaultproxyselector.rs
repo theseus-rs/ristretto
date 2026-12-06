@@ -1078,6 +1078,69 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn system_proxy_conversion_preserves_type_and_unresolved_endpoint() -> Result<()> {
+        let (vm, _) = crate::test::thread().await?;
+        let thread = vm
+            .thread_handles()
+            .get(&1)
+            .await
+            .expect("main thread")
+            .thread
+            .clone();
+        let class = thread.class("java/net/Proxy").await?;
+        let direct = resolved_proxy_to_java(&thread, &ResolvedProxy::Direct).await?;
+        assert_eq!(direct, class.static_value("NO_PROXY")?);
+        let kind = thread.class("java/net/Proxy$Type").await?;
+        for (resolved, name, port) in [
+            (
+                ResolvedProxy::Http("proxy.example".into(), 8080),
+                "HTTP",
+                8080,
+            ),
+            (
+                ResolvedProxy::Socks("proxy.example".into(), 1080),
+                "SOCKS",
+                1080,
+            ),
+        ] {
+            let proxy = resolved_proxy_to_java(&thread, &resolved).await?;
+            let actual = vm
+                .try_invoke(
+                    "java/net/Proxy",
+                    "type()Ljava/net/Proxy$Type;",
+                    std::slice::from_ref(&proxy),
+                )
+                .await?;
+            assert_eq!(actual, kind.static_value(name)?);
+            let addr = vm
+                .try_invoke(
+                    "java/net/Proxy",
+                    "address()Ljava/net/SocketAddress;",
+                    &[proxy],
+                )
+                .await?;
+            let class = "java/net/InetSocketAddress";
+            let receiver = std::slice::from_ref(&addr);
+            assert!(
+                vm.try_invoke(class, "isUnresolved()Z", receiver)
+                    .await?
+                    .as_bool()?
+            );
+            assert_eq!(
+                vm.try_invoke(class, "getHostString()Ljava/lang/String;", receiver)
+                    .await?
+                    .as_string()?,
+                "proxy.example"
+            );
+            assert_eq!(
+                vm.try_invoke(class, "getPort()I", receiver).await?,
+                Value::Int(port)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_init_and_null_lookups() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let initialized = init(Arc::clone(&thread), Parameters::default())?

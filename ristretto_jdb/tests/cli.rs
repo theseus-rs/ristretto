@@ -43,6 +43,38 @@ const CLI_DEBUGGEE: &str = r#"public class CliApp {
 }
 "#;
 
+const EVENT_DEBUGGEE: &str = r#"public class EventApp {
+    static class Problem extends RuntimeException {}
+    int value;
+    Thread contender;
+    volatile boolean done;
+    synchronized void change() {
+        contender = new Thread(() -> {
+            synchronized (this) {}
+            while (!done) Thread.yield();
+        }, "event-contender");
+        contender.start();
+        long deadline = System.nanoTime() + 10_000_000_000L;
+        while (contender.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() > deadline) throw new AssertionError("contender did not block");
+            Thread.yield();
+        }
+        synchronized (this) {
+            value += 7;
+            try { throw new Problem(); }
+            catch (Problem expected) { value = 8; }
+        }
+    }
+    public static void main(String[] args) throws InterruptedException {
+        EventApp app = new EventApp();
+        app.change();
+        app.done = true;
+        app.contender.join();
+        System.out.println("EVENT_DONE " + app.value);
+    }
+}
+"#;
+
 fn find_jdk_bin() -> Option<(PathBuf, PathBuf)> {
     let bin_dir = ristretto_test_util::jdk::find_openjdk_25_bin(&["java", "javac"])?;
     Some((
@@ -239,22 +271,7 @@ fn deferred_events_identify_field_access_exception_and_monitor_owner() {
     let Some((java, javac)) = find_jdk_bin() else {
         return;
     };
-    let source = r#"public class EventApp {
-    static class Problem extends RuntimeException {}
-    int value;
-    synchronized void change() {
-        value += 7;
-        try { throw new Problem(); }
-        catch (Problem expected) { value = 8; }
-    }
-    public static void main(String[] args) {
-        EventApp app = new EventApp();
-        app.change();
-        System.out.println("EVENT_DONE " + app.value);
-    }
-}
-"#;
-    let dir = compile_app(&javac, "EventApp", source).expect("compile event fixture");
+    let dir = compile_app(&javac, "EventApp", EVENT_DEBUGGEE).expect("compile event fixture");
     let mut child = Command::new(JDB_BIN)
         .env("JDB_JAVA_BIN", java)
         .arg("-classpath")
@@ -298,7 +315,8 @@ cont
         "Set deferred watchpoint EventApp.value",
         "Field (EventApp.value) access encountered",
         "Field (EventApp.value) is modified, will be 7",
-        "Owned by: main, entry count: 1",
+        "Owned by: main, entry count: 2",
+        "Waiting thread: event-contender",
         "Removed: watchpoint EventApp.value",
         "Exception occurred: EventApp$Problem (caught)",
         "this.value = 7",
@@ -320,6 +338,64 @@ cont
         2,
         "{stdout}"
     );
+}
+
+#[test]
+fn overloaded_breakpoints_distinguish_array_and_varargs_signatures() {
+    let Some((java, javac)) = find_jdk_bin() else {
+        return;
+    };
+    let source = r#"public class Overload {
+        static int apply(String[] names, int[][] values) { return names.length + values[0][0]; }
+        static int apply(String one) { return one.length(); }
+        static int apply(int... values) { return values[0]; }
+        public static void main(String[] args) {
+            System.out.println("total " + (apply("hello") + apply(new String[]{"one"}, new int[][]{{27}}) + apply(3, 7)));
+        }
+    }"#;
+    let dir = compile_app(&javac, "Overload", source).expect("compile overloads");
+    let mut child = Command::new(JDB_BIN)
+        .env("JDB_JAVA_BIN", java)
+        .arg("-classpath")
+        .arg(dir.path())
+        .arg("Overload")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch debugger");
+    let script = b"stop in Overload.main
+run
+stop in Overload.apply
+stop in Overload.apply(int...)
+stop in Overload.apply(java.lang.String[], int[][])
+cont
+print values[0][0]
+cont
+print values[1]
+cont
+";
+    child
+        .stdin
+        .take()
+        .expect("debugger input")
+        .write_all(script)
+        .expect("write commands");
+    let output = child.wait_with_output().expect("debugger output");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}\n{errors}");
+    assert!(
+        text.contains("overloaded") || errors.contains("overloaded"),
+        "{text}\n{errors}"
+    );
+    assert_eq!(text.matches("Breakpoint hit:").count(), 3, "{text}");
+    for expected in ["values[0][0] = 27", "values[1] = 7", "total 36"] {
+        assert!(
+            text.contains(expected),
+            "missing {expected} in {text}\n{errors}"
+        );
+    }
 }
 
 #[test]

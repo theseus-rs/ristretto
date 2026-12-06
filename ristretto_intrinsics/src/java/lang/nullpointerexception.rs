@@ -187,6 +187,15 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
         stack.get(index)
     }
 
+    /// Duplicate the top JVM slots and insert the copy below the indicated number of slots.
+    fn duplicate_slots(stack: &mut Vec<Source>, count: usize, beneath: usize) -> Option<()> {
+        let top = stack.len().checked_sub(count)?;
+        let start = top.checked_sub(beneath)?;
+        stack.extend_from_within(top..);
+        stack.get_mut(start..)?.rotate_right(count);
+        Some(())
+    }
+
     #[expect(clippy::too_many_lines)]
     #[expect(clippy::match_same_arms)]
     fn analyze(&self, target_bci: usize) -> Option<String> {
@@ -277,6 +286,17 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     if descriptor == "D" || descriptor == "J" {
                         stack.push(Source::Unknown);
                     }
+                }
+
+                Instruction::Putfield(idx) | Instruction::Putstatic(idx) => {
+                    let (_, _, descriptor) = self.resolve_field(*idx);
+                    let value_slots = if matches!(descriptor.as_str(), "J" | "D") {
+                        2
+                    } else {
+                        1
+                    };
+                    let receiver = usize::from(matches!(instruction, Instruction::Putfield(_)));
+                    stack.truncate(stack.len().checked_sub(value_slots + receiver)?);
                 }
 
                 Instruction::Invokevirtual(idx)
@@ -379,34 +399,12 @@ impl<T: Send + Sync> NpeAnalyzer<T> {
                     stack.pop();
                     stack.pop();
                 }
-                Instruction::Dup => {
-                    if let Some(last) = stack.last() {
-                        stack.push(last.clone());
-                    }
-                }
-                Instruction::Dup_x1 if stack.len() >= 2 => {
-                    let v1 = stack.pop()?;
-                    let v2 = stack.pop()?;
-                    stack.push(v1.clone());
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-                Instruction::Dup_x2 if stack.len() >= 3 => {
-                    let v1 = stack.pop()?;
-                    let v2 = stack.pop()?;
-                    let v3 = stack.pop()?;
-                    stack.push(v1.clone());
-                    stack.push(v3);
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-                Instruction::Dup2 if stack.len() >= 2 => {
-                    let values = stack
-                        .get(stack.len().saturating_sub(2)..)
-                        .unwrap_or_default()
-                        .to_vec();
-                    stack.extend(values);
-                }
+                Instruction::Dup => Self::duplicate_slots(&mut stack, 1, 0)?,
+                Instruction::Dup_x1 => Self::duplicate_slots(&mut stack, 1, 1)?,
+                Instruction::Dup_x2 => Self::duplicate_slots(&mut stack, 1, 2)?,
+                Instruction::Dup2 => Self::duplicate_slots(&mut stack, 2, 0)?,
+                Instruction::Dup2_x1 => Self::duplicate_slots(&mut stack, 2, 1)?,
+                Instruction::Dup2_x2 => Self::duplicate_slots(&mut stack, 2, 2)?,
                 Instruction::Swap if stack.len() >= 2 => {
                     let len = stack.len();
                     stack.swap(len - 1, len - 2);

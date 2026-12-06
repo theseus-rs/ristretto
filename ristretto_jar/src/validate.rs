@@ -358,9 +358,13 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
                             .rsplit_once('/')
                             .map_or("", |(dir, _)| dir)
                             .replace('/', ".");
-                        !module.exports.contains_key(&pkg) && !module.opens.contains_key(&pkg)
+                        module.concealed_packages.contains(&pkg)
                     });
-                    if !is_concealed {
+                    if is_concealed {
+                        report.push_warning(format!(
+                            "Warning: entry {full_name} is a public class\nin a concealed package, placing this jar on the class path will result\nin incompatible public interfaces"
+                        ));
+                    } else {
                         report.push_error(format!(
                             "entry: {full_name}, contains a new public class not found in base entries"
                         ));
@@ -659,6 +663,7 @@ struct ModuleApiSnapshot {
     exports: BTreeMap<String, BTreeSet<String>>,
     opens: BTreeMap<String, BTreeSet<String>>,
     provides: BTreeMap<String, BTreeSet<String>>,
+    concealed_packages: BTreeSet<String>,
 }
 
 impl ModuleApiSnapshot {
@@ -702,22 +707,53 @@ impl ModuleApiSnapshot {
             opens.insert(pkg, targets);
         }
 
+        let mut concealed_packages = BTreeSet::new();
+        for attribute in &cf.attributes {
+            match attribute {
+                Attribute::ModulePackages {
+                    package_indexes, ..
+                } => {
+                    for &index in package_indexes {
+                        concealed_packages
+                            .insert(cp.try_get_package(index)?.to_string().replace('/', "."));
+                    }
+                }
+                Attribute::ModuleMainClass {
+                    main_class_index, ..
+                } => {
+                    if let Some((pkg, _)) = cp
+                        .try_get_class(*main_class_index)?
+                        .to_string()
+                        .rsplit_once('/')
+                    {
+                        concealed_packages.insert(pkg.replace('/', "."));
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut provides = BTreeMap::new();
         for prov in &module.provides {
             let service = cp.try_get_class(prov.index)?.to_string();
             let mut impls = BTreeSet::new();
             for &w in &prov.with_index {
-                impls.insert(cp.try_get_class(w)?.to_string());
+                let implementation = cp.try_get_class(w)?.to_string();
+                if let Some((pkg, _)) = implementation.rsplit_once('/') {
+                    concealed_packages.insert(pkg.replace('/', "."));
+                }
+                impls.insert(implementation);
             }
             provides.insert(service, impls);
         }
 
+        concealed_packages.retain(|pkg| !exports.contains_key(pkg) && !opens.contains_key(pkg));
         Ok(Self {
             name,
             requires,
             exports,
             opens,
             provides,
+            concealed_packages,
         })
     }
 

@@ -75,4 +75,4 @@ id = "API.LANG.HELPFUL_NULL_POINTER_MESSAGES"
 spec = ["lang"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
-expect = "Helpful NullPointerException messages identify the failed field, array, method, throw or monitor operation and include nested field names, array subscripts, and overloaded method signatures. User-constructed exceptions retain their explicit message."
+expect = "Helpful NullPointerException messages identify the failed field, array, method, throw or monitor operation and include nested field names, array subscripts, and overloaded method signatures, including when argument evaluation assigns a field or array element. User-constructed exceptions retain their explicit message."

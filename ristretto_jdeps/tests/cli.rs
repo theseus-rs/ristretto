@@ -888,7 +888,8 @@ fn assert_module_locations(jdk: &Path, modules: &Path) {
 #[test]
 fn module_path_finds_dependencies_in_jars_and_exploded_modules() {
     use ristretto_test_util::jdk::{find_openjdk_25_home, tool_path};
-    let Some(jdk) = find_openjdk_25_home(&["jdeps", "javac", "jar"], &["lib/modules"]) else {
+    let Some(jdk) = find_openjdk_25_home(&["jdeps", "javac", "jar", "jmod"], &["lib/modules"])
+    else {
         return;
     };
     let workspace = create_tempdir().unwrap();
@@ -971,6 +972,44 @@ fn module_path_finds_dependencies_in_jars_and_exploded_modules() {
             assert_eq!(status, EXIT_OK, "{err}");
             assert_eq!(out, expected, "{mode} {path}");
         }
+    }
+
+    assert_jmod_dependencies(&jdk, &app, &archive, workspace.path());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_jmod_dependencies(jdk: &Path, app: &Path, archive: &Path, workspace: &Path) {
+    use ristretto_test_util::jdk::tool_path;
+
+    // Ristretto also accepts a packaged JMOD as a target. Compare its class section
+    // with the same exploded module analyzed by the reference jdeps.
+    let jmod = workspace.join("demo.app.jmod");
+    let app_path = app.to_string_lossy();
+    let module_path = archive.to_string_lossy();
+    let system = jdk.to_string_lossy();
+    let jmod_path = jmod.to_string_lossy();
+    let (status, _, err) = run_bin(
+        &tool_path(jdk, "jmod"),
+        &["create", "--class-path", &app_path, &jmod_path],
+    );
+    assert_eq!(status, 0, "{err}");
+    for mode in ["--list-deps", "--list-reduced-deps", "--print-module-deps"] {
+        let args = |target| {
+            [
+                mode,
+                "--system",
+                &system,
+                "--module-path",
+                &module_path,
+                target,
+            ]
+        };
+        let (status, reference, err) = run_bin(&tool_path(jdk, "jdeps"), &args(&app_path));
+        assert_eq!(status, 0, "{err}");
+        assert!(reference.contains("demo.api"), "{reference}");
+        let (status, result, err) = run_cli(&args(&jmod_path));
+        assert_eq!(status, EXIT_OK, "{err}");
+        assert_eq!(result, reference, "{mode}");
     }
 }
 

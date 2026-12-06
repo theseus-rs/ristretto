@@ -897,6 +897,64 @@ mod tests {
     }
 
     #[test]
+    fn selecting_an_override_honors_loader_boundaries_and_widened_access()
+    -> Result<(), MethodResolutionError> {
+        let first = ClassLoader::new("first", ClassPath::new(Vec::new()));
+        let second = ClassLoader::new("second", ClassPath::new(Vec::new()));
+        let base = class(
+            "p/Base",
+            None,
+            Some(&first),
+            &[
+                ("run", MethodAccessFlags::empty()),
+                ("hidden", MethodAccessFlags::PRIVATE),
+                ("utility", MethodAccessFlags::STATIC),
+            ],
+        )?;
+        let resolved = base.resolve_method("run", "()V")?;
+        let foreign = class(
+            "p/Foreign",
+            Some(&base),
+            Some(&second),
+            &[("run", MethodAccessFlags::PUBLIC)],
+        )?;
+        assert!(Arc::ptr_eq(
+            &base,
+            &foreign.select_method(&resolved)?.declaring_class
+        ));
+        let bridge = class(
+            "p/Bridge",
+            Some(&foreign),
+            Some(&first),
+            &[("run", MethodAccessFlags::PROTECTED)],
+        )?;
+        let leaf = class(
+            "q/Leaf",
+            Some(&bridge),
+            Some(&second),
+            &[
+                ("run", MethodAccessFlags::PUBLIC),
+                ("hidden", MethodAccessFlags::PUBLIC),
+            ],
+        )?;
+        assert!(Arc::ptr_eq(
+            &leaf,
+            &leaf.select_method(&resolved)?.declaring_class
+        ));
+        let hidden = base.resolve_method("hidden", "()V")?;
+        assert!(Arc::ptr_eq(
+            &base,
+            &leaf.select_method(&hidden)?.declaring_class
+        ));
+        let utility = base.resolve_method("utility", "()V")?;
+        assert!(matches!(
+            leaf.select_method(&utility),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn selection_can_defer_abstract_target_rejection() -> Result<(), MethodResolutionError> {
         let base = class("Base", None, None, &[("run", MethodAccessFlags::PUBLIC)])?;
         let receiver = class(

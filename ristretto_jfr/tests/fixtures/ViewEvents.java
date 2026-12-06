@@ -11,6 +11,23 @@ import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 
 class ViewEvents {
+    @jdk.jfr.Name("ristretto.ReportDelay")
+    @jdk.jfr.Label("Report Delay")
+    static final class ReportDelay extends jdk.jfr.Event { }
+
+    @jdk.jfr.Name("ristretto.ReportNote")
+    @jdk.jfr.Category({"Fixture", "Notes"})
+    static final class ReportNote extends jdk.jfr.Event {
+        int sequence;
+        Thread owner;
+        static void record(int sequence, Thread owner) {
+            ReportNote note = new ReportNote();
+            note.sequence = sequence;
+            note.owner = owner;
+            note.commit();
+        }
+    }
+
     static final class ContendedLock { }
 
     static final class AllocationSlot { }
@@ -53,6 +70,8 @@ class ViewEvents {
 
     public static void main(String[] args) throws Exception {
         try (Recording recording = new Recording()) {
+            recording.enable(ReportDelay.class).withoutThreshold();
+            recording.enable(ReportNote.class);
             recording.enable("jdk.GarbageCollection").withoutThreshold();
             recording.enable("jdk.ObjectAllocationOutsideTLAB").withStackTrace();
             recording.enable("jdk.SocketRead").withoutThreshold();
@@ -61,13 +80,24 @@ class ViewEvents {
             recording.enable("jdk.FileWrite").withoutThreshold();
             recording.enable("jdk.JavaExceptionThrow").withStackTrace();
             recording.enable("jdk.JavaMonitorEnter").withoutThreshold().withStackTrace();
-            for (String event : new String[]{"jdk.BooleanFlag", "jdk.InitialSystemProperty",
+            for (String event : new String[]{"jdk.BooleanFlag", "jdk.InitialSystemProperty", "jdk.JVMInformation",
                     "jdk.OSInformation", "jdk.CPUInformation", "jdk.PhysicalMemory",
                     "jdk.ThreadAllocationStatistics", "jdk.GCConfiguration", "jdk.GCHeapConfiguration",
                     "jdk.CompilerConfiguration", "jdk.GCTLABConfiguration"}) {
                 recording.enable(event).with("period", "endChunk");
             }
             recording.start();
+            for (int millis : new int[] {2, 8}) {
+                ReportDelay delay = new ReportDelay();
+                delay.begin();
+                Thread.sleep(millis);
+                delay.commit();
+            }
+            Thread main = Thread.currentThread();
+            ReportNote.record(1, main);
+            Thread reporter = new Thread(() -> ReportNote.record(2, main), "view-reporter");
+            reporter.start();
+            reporter.join();
             recordContention();
             Thread allocator = new Thread(ViewEvents::recordAllocations, "view-allocator");
             allocator.start();
@@ -91,13 +121,25 @@ class ViewEvents {
         }
         long bytes = 0;
         int samples = 0;
+        long delaySum = 0;
+        long delayMax = 0;
+        int delays = 0;
         for (RecordedEvent event : RecordingFile.readAllEvents(Path.of("views.jfr"))) {
+            if (event.getEventType().getName().equals("ristretto.ReportDelay")) {
+                long nanos = event.getDuration().toNanos();
+                delaySum += nanos;
+                delayMax = Math.max(delayMax, nanos);
+                delays++;
+            }
             if (event.getEventType().getName().equals("jdk.ObjectAllocationOutsideTLAB") &&
                     event.getClass("objectClass").getName().equals(AllocationSlot[].class.getName())) {
                 bytes += event.getLong("allocationSize");
                 samples++;
             }
         }
+        if (delays != 2 || delayMax == 0) throw new AssertionError("expected two timed events");
+        System.out.println("delay-nanos=" + delaySum / delays + " " + delayMax);
+        System.out.printf(Locale.US, "vm-pid=%,d%n", ProcessHandle.current().pid());
         if (samples < 2) throw new AssertionError("expected multiple large allocations: " + samples);
         System.out.printf(Locale.ROOT, "allocated=%.1f MB%n", bytes / (1024.0 * 1024.0));
     }

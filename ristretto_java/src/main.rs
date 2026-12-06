@@ -270,7 +270,11 @@ async fn execute_vm(
     let result = match execution {
         Ok(()) => Ok(()),
         Err(Error::Exit(code)) => Err(Error::Exit(code)),
-        Err(error) => process_error(error),
+        Err(Throwable(throwable)) => dispatch_uncaught_exception(vm, throwable).await,
+        Err(error) => {
+            eprintln!("{error}");
+            Err(error)
+        }
     };
 
     // Wait for all non-daemon threads to complete before exiting.
@@ -370,6 +374,46 @@ fn parse_system_property(property: &str) -> Result<(&str, &str)> {
         )));
     }
     Ok((key, value))
+}
+
+async fn dispatch_uncaught_exception(vm: &VM, throwable: Value) -> Result<()> {
+    let thread = vm
+        .try_invoke(
+            "java/lang/Thread",
+            "currentThread()Ljava/lang/Thread;",
+            &[] as &[Value],
+        )
+        .await?;
+    match vm
+        .invoke(
+            "java/lang/Thread",
+            "dispatchUncaughtException(Ljava/lang/Throwable;)V",
+            &[thread.clone(), throwable.clone()],
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(Throwable(handler_error)) => {
+            let class = handler_error
+                .as_object_ref()?
+                .class()
+                .name()
+                .replace('/', ".");
+            let name = vm
+                .try_invoke("java/lang/Thread", "getName()Ljava/lang/String;", &[thread])
+                .await?
+                .as_string()?;
+            eprintln!(
+                "\nException: {class} thrown from the UncaughtExceptionHandler in thread \"{name}\""
+            );
+        }
+        Err(error @ Error::Exit(_)) => return Err(error),
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(error);
+        }
+    }
+    Err(Throwable(throwable))
 }
 
 fn process_error(error: Error) -> Result<()> {

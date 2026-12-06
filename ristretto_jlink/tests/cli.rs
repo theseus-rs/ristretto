@@ -241,7 +241,7 @@ fn cli_synthetic_link_argfile_save_opts_and_plugins() -> ristretto_jlink::Result
             "# jlink argfile\n\
              --module-path \"{}\"\n\
              --add-modules java.base\n\
-             --strip-debug\n\
+             \"--strip-\\\r\n  debug\r\n\
              --compress=zip-6\n\
              --endian big\n\
              --no-header-files\n\

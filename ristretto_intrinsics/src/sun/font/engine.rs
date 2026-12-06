@@ -283,4 +283,4 @@ impl FontEngine {
 }
 
 #[cfg(test)]
-const TEST_FONT: &[u8] = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");
+pub(super) const TEST_FONT: &[u8] = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");

@@ -2,7 +2,7 @@ import support.Checks;
 
 public class Test {
     static class Node {
-        Object value; int[] numbers; Node next; RuntimeException problem;
+        Object value; int[] numbers; Node next; RuntimeException problem; long revision;
         void accept(long bits, double ratio, int index) {}
     }
     static Node empty() { return null; }
@@ -26,6 +26,7 @@ public class Test {
     }
     static long[] revisions = {9L, 17L};
     static double scale = 3.5;
+    static long revision;
     static int sink;
     static Object result;
     static void expect(String operation, Runnable action) {
@@ -71,6 +72,18 @@ public class Test {
                 -scale / 2.0, (int) (revisions[1] >> 1)));
         printDetail(() -> shared.next.accept(revisions[0] ^ revisions[1],
                 (double) revisions[0] - scale, (int) (scale + revisions[1])));
+        // Assignment expressions duplicate values around the field or array destination.
+        printDetail(() -> result = (shared.next = empty()).value);
+        printDetail(() -> result = (children[135] = shared.next).value);
+        printDetail(() -> shared.next.accept(shared.revision = revisions[0], scale, 1));
+        printDetail(() -> shared.next.accept(revisions[1] = shared.revision, scale, 2));
+        printDetail(() -> shared.next.accept(++revisions[0], scale, 3));
+        printDetail(() -> shared.next.accept(revision = revisions[1], scale, 4));
+        printDetail(() -> {
+            long revision = revisions[0];
+            double ratio = scale;
+            shared.next.accept(revision, ratio, (int) ratio);
+        });
         printDetail(() -> result = values.get(3));
         printDetail(() -> result = lookup(1, new int[2], 4L).value);
         printDetail(() -> result = children[125].value);

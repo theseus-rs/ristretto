@@ -2697,4 +2697,4 @@ id = "JVMS.4.10.2.SUBROUTINE_DEEP"
 spec = ["s4_10_2"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "Legacy v49 nested jsr/ret subroutines execute identically across interpreter and JIT."
+expect = "Legacy v49 nested jsr/ret subroutines preserve return addresses. Typed and catch-all handlers inside a shared subroutine return to the correct jsr_w or jsr caller."

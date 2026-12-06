@@ -1,4 +1,7 @@
 import java.awt.Color;
+import java.awt.color.ColorSpace;
+import java.awt.color.ICC_ColorSpace;
+import java.awt.color.ICC_Profile;
 import java.awt.Graphics2D;
 import java.awt.geom.AffineTransform;
 import java.awt.image.AffineTransformOp;
@@ -12,12 +15,77 @@ import java.awt.image.Raster;
 import java.awt.image.WritableRaster;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.util.Arrays;
+import java.util.Iterator;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReadParam;
+import javax.imageio.ImageReader;
+import javax.imageio.ImageTypeSpecifier;
+import javax.imageio.stream.ImageInputStream;
 
 public class Test {
     private static void assertNear(String label, int actual, int expected, int tol) {
         if (Math.abs(actual - expected) > tol) {
             throw new AssertionError(label + ": expected " + expected + " +/- " + tol + ", got " + actual);
+        }
+    }
+
+    private static void checkEmbeddedJpegProfile(byte[] jpeg, BufferedImage baseline) throws Exception {
+        ICC_Profile profile = ICC_Profile.getInstance(ColorSpace.CS_LINEAR_RGB);
+        byte[] data = profile.getData();
+        int split = data.length / 2;
+        // Keep JFIF as the first marker and insert two APP2 profile segments immediately after it.
+        if ((jpeg[3] & 255) != 0xe0) throw new AssertionError("missing JFIF marker");
+        int pos = 4 + ((jpeg[4] & 255) << 8) + (jpeg[5] & 255);
+        for (int[] sequence : new int[][] {{1, 2}, {2, 1}}) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(buffer);
+            out.write(jpeg, 0, pos);
+            for (int index : sequence) {
+                int start = index == 1 ? 0 : split;
+                int size = index == 1 ? split : data.length - split;
+                out.writeShort(0xffe2);
+                out.writeShort(16 + size);
+                out.writeBytes("ICC_PROFILE");
+                out.writeByte(0);
+                out.writeByte(index);
+                out.writeByte(2);
+                out.write(data, start, size);
+            }
+            out.write(jpeg, pos, jpeg.length - pos);
+            ImageReader reader = ImageIO.getImageReadersByFormatName("jpeg").next();
+            try (ImageInputStream input = ImageIO.createImageInputStream(new ByteArrayInputStream(buffer.toByteArray()))) {
+                reader.setInput(input);
+                Iterator<ImageTypeSpecifier> types = reader.getImageTypes(0);
+                ImageTypeSpecifier embedded = null;
+                while (types.hasNext()) {
+                    ImageTypeSpecifier type = types.next();
+                    ColorSpace space = type.getColorModel().getColorSpace();
+                    if (space instanceof ICC_ColorSpace && space.getType() == ColorSpace.TYPE_RGB) {
+                        ICC_Profile candidate = ((ICC_ColorSpace) space).getProfile();
+                        if (Arrays.equals(profile.getData(ICC_Profile.icSigRedTRCTag), candidate.getData(ICC_Profile.icSigRedTRCTag))
+                                && Arrays.equals(profile.getData(ICC_Profile.icSigRedColorantTag), candidate.getData(ICC_Profile.icSigRedColorantTag))) {
+                            embedded = type;
+                            break;
+                        }
+                    }
+                }
+                if (embedded == null) throw new AssertionError("missing embedded RGB profile");
+                ImageReadParam param = reader.getDefaultReadParam();
+                param.setDestination(embedded.createBufferedImage(baseline.getWidth(), baseline.getHeight()));
+                BufferedImage decoded = reader.read(0, param);
+                int rgb = baseline.getRGB(3, 3);
+                float[] encoded = new Color(rgb).getRGBColorComponents(null);
+                float[] expected = ColorSpace.getInstance(ColorSpace.CS_LINEAR_RGB).toRGB(encoded);
+                int actual = decoded.getRGB(3, 3);
+                for (int band = 0; band < 3; band++) {
+                    assertNear("embedded JPEG channel", (actual >>> (16 - 8 * band)) & 255,
+                            Math.round(255 * expected[band]), 4);
+                }
+            } finally {
+                reader.dispose();
+            }
         }
     }
 
@@ -175,6 +243,7 @@ public class Test {
                 throw new AssertionError("ImageIO.read failed for " + fmt);
             }
             int tol = "jpg".equals(fmt) ? 25 : 2;
+            if ("jpg".equals(fmt)) checkEmbeddedJpegProfile(baos.toByteArray(), decoded);
             int left = decoded.getRGB(3, 8);
             int right = decoded.getRGB(12, 8);
             assertNear(fmt + "-left-r", (left >>> 16) & 0xFF, 220, tol);

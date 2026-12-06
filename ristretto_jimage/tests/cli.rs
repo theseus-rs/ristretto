@@ -332,7 +332,7 @@ fn cli_writer_info_list_extract_verify_and_argfiles() {
     let escaped_img = img_str.replace('\\', "\\\\");
     fs::write(
         &argfile,
-        format!("# test argfile\ninfo\n\"{escaped_img}\"\n"),
+        format!("# test argfile\r\n\"in\\\r\n   fo\r\n\"{escaped_img}\"\n"),
     )
     .unwrap();
     let (code, out, err) = run_cli(&[&format!("@{}", argfile.display())]);

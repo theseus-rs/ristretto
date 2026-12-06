@@ -5,6 +5,7 @@ use super::types::{
     BreakpointEntry, BreakpointOptions, BreakpointTarget, ExceptionCatchEntry, RequestStatus,
     WatchKind, WatchpointEntry,
 };
+use crate::client::MethodInfo;
 use crate::error::{Error, Result};
 use crate::protocol::{
     EventKind, EventModifier, Location, StepDepth, StepSize, SuspendPolicy, TypeTag,
@@ -133,36 +134,31 @@ impl DebugSession {
                 method_name,
                 arg_types,
             } => {
-                let mut locations = Vec::new();
-                for method in &methods {
-                    if method.name != *method_name {
-                        continue;
-                    }
-                    if let Some(expected_args) = arg_types
-                        && !method_matches_arg_types(&method.signature, expected_args)
-                    {
-                        continue;
-                    }
-                    let bci = self
-                        .line_table(class_id, method.method_id)
-                        .and_then(|t| {
-                            let first = t.lines.first()?;
-                            u64::try_from(first.line_code_index).ok()
-                        })
-                        .unwrap_or(0);
-                    locations.push(Location {
-                        type_tag,
-                        class_id,
-                        method_id: method.method_id,
-                        index: bci,
-                    });
-                }
-                if locations.is_empty() {
-                    return Err(Error::NotFound(format!(
-                        "method {class_name}.{method_name} not found"
+                let mut matches = methods.iter().filter(|method| {
+                    method.name == *method_name
+                        && arg_types
+                            .as_ref()
+                            .is_none_or(|args| method_matches_arg_types(method, args))
+                });
+                let method = matches.next().ok_or_else(|| {
+                    Error::NotFound(format!("method {class_name}.{method_name} not found"))
+                })?;
+                if arg_types.is_none() && matches.next().is_some() {
+                    return Err(Error::InvalidCommand(format!(
+                        "Method {method_name} is overloaded; specify arguments"
                     )));
                 }
-                Ok(locations)
+                let method_id = method.method_id;
+                let index = self
+                    .line_table(class_id, method_id)
+                    .and_then(|table| u64::try_from(table.lines.first()?.line_code_index).ok())
+                    .unwrap_or(0);
+                Ok(vec![Location {
+                    type_tag,
+                    class_id,
+                    method_id,
+                    index,
+                }])
             }
         }
     }
@@ -538,18 +534,33 @@ impl DebugSession {
     }
 }
 
-fn method_matches_arg_types(descriptor: &str, expected: &[String]) -> bool {
-    let Some((actual, _)) = parse_method_signature(descriptor) else {
+fn method_matches_arg_types(method: &MethodInfo, expected: &[String]) -> bool {
+    let Some((actual, _)) = parse_method_signature(&method.signature) else {
         return false;
     };
     if actual.len() != expected.len() {
         return false;
     }
-    actual.iter().zip(expected).all(|(act, exp)| {
-        let exp = exp.trim();
-        act == exp
-            || act
-                .rsplit_once('.')
-                .is_some_and(|(_, simple)| simple == exp)
-    })
+    actual
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .all(|(index, (act, exp))| {
+            let mut act = act.as_str();
+            let mut exp = exp.trim();
+            if method.is_varargs()
+                && index + 1 == actual.len()
+                && let Some(element) = exp.strip_suffix("...")
+            {
+                let Some(actual_element) = act.strip_suffix("[]") else {
+                    return false;
+                };
+                exp = element;
+                act = actual_element;
+            }
+            act == exp
+                || act
+                    .rsplit_once('.')
+                    .is_some_and(|(_, simple)| simple == exp)
+        })
 }

@@ -44,7 +44,7 @@ spec = ["image", "imageio"]
 java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
-expect = "ConvolveOp, AffineTransformOp, and LookupOp operate on images and interleaved byte and unsigned-short raster samples. Convolution and reflection honor the channel masks and offsets of packed RGB and ARGB child rasters. ImageIO encodes and decodes PNG, GIF, and JPEG in headless mode."
+expect = "ConvolveOp, AffineTransformOp, and LookupOp operate on images and interleaved byte and unsigned-short raster samples. Convolution and reflection honor the channel masks and offsets of packed RGB and ARGB child rasters. ImageIO encodes and decodes PNG, GIF, and JPEG in headless mode. The JPEG reader reconstructs split ICC profiles in sequence-number order and applies the embedded color space to decoded pixels."
 
 [[case]]
 id = "API.MODULES.JAVA2D_COLOR_MANAGEMENT"
@@ -53,6 +53,14 @@ java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
 expect = "ICC_Profile tag inspection/editing, built-in ColorSpace conversions, and ColorConvertOp image filtering succeed accurately in headless mode."
+
+[[case]]
+id = "API.MODULES.JAVA2D_ICC_PROFILE_EDITS"
+spec = ["color"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+system_properties = { "java.awt.headless" = "true" }
+expect = "An edited ICC profile preserves its new rendering intent and independent channel curves after serialization. Invalid header and curve writes preserve the prior values."
 
 [[case]]
 id = "API.MODULES.JAVA2D_FONTS_SHAPING_AND_TEXT"
@@ -84,7 +92,7 @@ spec = ["java2d", "image", "color"]
 java = "$all"
 evidence = ["Test.java#main"]
 system_properties = { "java.awt.headless" = "true" }
-expect = "Graphics2D blits preserve primary colors and transparency in packed and unsigned-short palettes and custom direct color models, without modifying adjacent packed indices. Animated indexed images preserve colors across palette changes and negative scanline strides."
+expect = "Graphics2D blits preserve primary colors and transparency in packed and unsigned-short palettes and custom direct color models, without modifying adjacent packed indices. Animated indexed images preserve colors across palette changes and negative scanline strides. Indexed partial updates to a true-color image preserve the surrounding pixels."
 
 [[case]]
 id = "API.MODULES.JAVA2D_NATIVE_RASTER_ELEMENTS"

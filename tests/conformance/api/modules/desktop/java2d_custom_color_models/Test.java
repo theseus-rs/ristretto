@@ -5,8 +5,10 @@ import java.awt.Point;
 import java.awt.Toolkit;
 import java.awt.color.ColorSpace;
 import java.awt.image.BufferedImage;
+import java.awt.image.ColorModel;
 import java.awt.image.DataBuffer;
 import java.awt.image.DirectColorModel;
+import java.awt.image.ImageConsumer;
 import java.awt.image.IndexColorModel;
 import java.awt.image.MemoryImageSource;
 import java.awt.image.Raster;
@@ -104,8 +106,43 @@ public class Test {
         }
     }
 
+    private static void checkIndexedUpdateToRgbImage() {
+        // A producer may announce a new color model after delivering the first true-color block.
+        int[] background = {RED, RED, RED, RED, RED, RED};
+        int[] palette = new int[256];
+        palette[200] = GREEN;
+        palette[255] = BLUE;
+        IndexColorModel announced = bytePalette(palette);
+        palette[200] = BLUE;
+        palette[255] = GREEN;
+        IndexColorModel changed = bytePalette(palette);
+        MemoryImageSource source = new MemoryImageSource(3, 2, background, 0, 3) {
+            @Override
+            public void startProduction(ImageConsumer consumer) {
+                ColorModel rgb = ColorModel.getRGBdefault();
+                consumer.setDimensions(3, 2);
+                consumer.setColorModel(rgb);
+                consumer.setPixels(0, 0, 3, 2, rgb, background, 0, 3);
+                consumer.setColorModel(announced);
+                byte[] pixels = {0, (byte) 255, (byte) 200, 0, (byte) 200, (byte) 255};
+                consumer.setPixels(1, 0, 2, 2, announced, pixels, 1, 3);
+                consumer.setPixels(1, 1, 1, 1, changed, pixels, 1, 1);
+                consumer.imageComplete(ImageConsumer.STATICIMAGEDONE);
+            }
+        };
+        Toolkit toolkit = Toolkit.getDefaultToolkit();
+        Image image = toolkit.createImage(source);
+        try {
+            toolkit.prepareImage(image, -1, -1, null);
+            checkFrame(image, RED, BLUE, GREEN, RED, GREEN, BLUE);
+        } finally {
+            image.flush();
+        }
+    }
+
     public static void main(String[] args) {
         checkAnimatedPalette();
+        checkIndexedUpdateToRgbImage();
         checkPalette(2, DataBuffer.TYPE_BYTE);
         checkPalette(4, DataBuffer.TYPE_BYTE);
         checkPalette(16, DataBuffer.TYPE_USHORT);

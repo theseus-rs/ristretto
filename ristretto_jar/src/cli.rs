@@ -11,7 +11,7 @@ use crate::index::generate_index;
 use crate::manifest::Manifest;
 use crate::module::{ModuleArchive, ModuleResolutionFlags, WarnIfResolved, path_to_file_url};
 use crate::timestamp::JarTimestamp;
-use crate::validate::{ValidationSeverity, validate_jar_bytes};
+use crate::validate::validate_jar_bytes;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -298,7 +298,7 @@ pub fn run<RIn: Read, WOut: Write, WErr: Write>(
                 EXIT_ERROR
             }
         },
-        Mode::Validate => run_validate(&parsed, stdin, stdout, stderr),
+        Mode::Validate => run_validate(&parsed, stdin, stderr),
     }
 }
 
@@ -691,10 +691,9 @@ fn write_module_description<RIn: Read, WOut: Write, WErr: Write>(
     Ok(())
 }
 
-fn run_validate<RIn: Read, WOut: Write, WErr: Write>(
+fn run_validate<RIn: Read, WErr: Write>(
     parsed: &ParsedArgs,
     stdin: &mut RIn,
-    stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> u8 {
     let bytes = match read_input_archive(parsed.file.as_deref(), stdin) {
@@ -714,14 +713,7 @@ fn run_validate<RIn: Read, WOut: Write, WErr: Write>(
     };
 
     for issue in &report.issues {
-        match issue.severity {
-            ValidationSeverity::Warning => {
-                let _ = writeln!(stdout, "{}", issue.message);
-            }
-            ValidationSeverity::Error => {
-                let _ = writeln!(stderr, "{}", issue.message);
-            }
-        }
+        let _ = writeln!(stderr, "{}", issue.message);
     }
 
     if report.is_valid() {

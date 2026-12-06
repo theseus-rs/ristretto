@@ -1543,6 +1543,36 @@ mod tests {
     }
 
     #[test]
+    fn lab_and_xyz_profiles_convert_neutral_patches_in_both_directions() {
+        use super::super::icc::CLASS_COLORSPACE;
+
+        let lab = profile(CLASS_ABSTRACT, CS_LAB, CS_LAB, Vec::new());
+        let xyz = profile(CLASS_COLORSPACE, CS_XYZ, CS_XYZ, Vec::new());
+        let lab8 = PixelFormat::from_raw((10 << 16) | (3 << 3) | 1);
+        let xyz16 = PixelFormat::from_raw((9 << 16) | (3 << 3) | 2);
+        let patches = [0, 128, 128, 128, 128, 128, 255, 128, 128];
+        let forward = ColorTransform::compile(&[lab.clone(), xyz.clone()], 1, lab8, xyz16).unwrap();
+        let mut encoded = [0; 18];
+        forward.transform_row(&patches, &mut encoded, 3);
+        let samples: Vec<_> = encoded
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+            .collect();
+        // Neutral Lab maps to the D50 white point scaled by relative luminance.
+        let expected = [0, 0, 0, 5871, 6089, 5023, 31595, 32768, 27031];
+        for (sample, reference) in samples.iter().zip(expected) {
+            assert!(sample.abs_diff(reference) <= 1, "{samples:?}");
+        }
+        let inverse = ColorTransform::compile(&[xyz, lab], 1, xyz16, lab8).unwrap();
+        let mut restored = [0; 9];
+        inverse.transform_row(&encoded, &mut restored, 3);
+        assert_eq!(restored, patches);
+    }
+
+    #[test]
     fn legacy_icc_lut_tags_interpolate_between_inverted_endpoints() {
         for signature in [TYPE_MFT1, TYPE_MFT2] {
             let mut tag = gray_lut(signature, [255, 0]);
