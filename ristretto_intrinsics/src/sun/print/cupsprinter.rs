@@ -14,45 +14,35 @@ const DEFAULT_CUPS_PORT: i32 = 631;
 const DEFAULT_CUPS_SERVER: &str = "localhost";
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Returns the CUPS server hostname, honoring the `CUPS_SERVER` environment variable used by
-/// libcups.  When the variable contains a `host:port` pair only the host portion is returned to
-/// match `cupsServer()` semantics.  Returns `None` when the variable is unset or empty so the
-/// caller can fall back to the default value.
-fn cups_server_from_env() -> Option<String> {
-    let raw = env::var("CUPS_SERVER").ok()?;
-    let raw = raw.trim();
-    if raw.is_empty() {
+/// Splits the optional port from a CUPS server address, preserving bracketed IPv6 hosts.
+fn cups_server_address() -> Option<(String, Option<u16>)> {
+    let setting = env::var("CUPS_SERVER").ok()?;
+    let address = setting.trim();
+    if address.is_empty() {
         return None;
     }
-    let host = if raw.starts_with('[') {
-        raw
-    } else {
-        raw.rsplit_once(':').map_or(raw, |(host, _)| host)
-    };
-    Some(host.trim_matches(|c| c == '[' || c == ']').to_string())
+    if !address.starts_with('/')
+        && let Some((host, port)) = address.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+        && port != 0
+    {
+        return Some((host.to_string(), Some(port)));
+    }
+    Some((address.to_string(), None))
 }
 
-/// Returns the IPP/CUPS port number, honoring the `IPP_PORT` environment variable and the
-/// optional `:port` suffix on `CUPS_SERVER`.  Falls back to the IANA CUPS port (631) when neither
-/// is set.
+/// An explicit server port takes precedence over the default IPP port.
 fn cups_port_from_env() -> i32 {
-    if let Ok(value) = env::var("IPP_PORT")
-        && let Ok(port) = value.trim().parse::<i32>()
-        && (1..=65_535).contains(&port)
-    {
-        return port;
-    }
-    if let Ok(value) = env::var("CUPS_SERVER") {
-        let value = value.trim();
-        if !value.starts_with('[')
-            && let Some((_, port_str)) = value.rsplit_once(':')
-            && let Ok(port) = port_str.parse::<i32>()
-            && (1..=65_535).contains(&port)
-        {
-            return port;
-        }
-    }
-    DEFAULT_CUPS_PORT
+    let port = cups_server_address().and_then(|(_, port)| port).or_else(|| {
+        env::var("IPP_PORT").ok()?.trim().parse::<u16>().ok().filter(|port| *port != 0)
+    });
+    port.map_or(DEFAULT_CUPS_PORT, i32::from)
+}
+
+fn cups_server_root() -> PathBuf {
+    env::var_os("CUPS_SERVERROOT")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from("/etc/cups"), PathBuf::from)
 }
 
 /// Returns the candidate `lpoptions` files in the order CUPS itself searches them: per-user
@@ -65,7 +55,7 @@ fn lpoptions_paths() -> Vec<PathBuf> {
         paths.push(home.join(".cups").join("lpoptions"));
         paths.push(home.join(".lpoptions"));
     }
-    paths.push(PathBuf::from("/etc/cups/lpoptions"));
+    paths.push(cups_server_root().join("lpoptions"));
     paths
 }
 
@@ -147,7 +137,7 @@ fn ppd_path_for(printer: &str) -> Option<PathBuf> {
     if printer.is_empty() || printer.contains(['/', '\\', '\0']) {
         return None;
     }
-    Some(PathBuf::from(["/etc/cups/ppd/", printer, ".ppd"].concat()))
+    Some(cups_server_root().join("ppd").join(format!("{printer}.ppd")))
 }
 
 /// Reads the PPD file associated with a printer.
@@ -291,7 +281,7 @@ fn cups_available() -> bool {
     if env::var("CUPS_SERVER").is_ok() || env::var("IPP_PORT").is_ok() {
         return true;
     }
-    PathBuf::from("/etc/cups").is_dir()
+    cups_server_root().is_dir()
 }
 
 #[intrinsic_method("sun/print/CUPSPrinter.canConnect(Ljava/lang/String;I)Z", Any)]
@@ -368,7 +358,7 @@ pub async fn get_cups_server<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let server = cups_server_from_env().unwrap_or_else(|| DEFAULT_CUPS_SERVER.to_string());
+    let server = cups_server_address().map_or_else(|| DEFAULT_CUPS_SERVER.to_string(), |(host, _)| host);
     let value = server.to_object(&*thread).await?;
     Ok(Some(value))
 }
@@ -669,7 +659,7 @@ mod tests {
         assert!(ppd_path_for("").is_none());
         assert_eq!(
             ppd_path_for("HP_LaserJet").unwrap(),
-            PathBuf::from("/etc/cups/ppd/HP_LaserJet.ppd")
+            cups_server_root().join("ppd/HP_LaserJet.ppd")
         );
     }
 

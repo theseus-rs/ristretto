@@ -53,7 +53,7 @@ java = "$all"
 evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
-expect = "IPv4 datagrams preserve message boundaries and peer addresses across connected and unconnected channels, including truncated reads, nonblocking receives, and communication after disconnect on Java 17 and later."
+expect = "IPv4 and available IPv6 loopback datagrams preserve message boundaries and peer addresses across connected and unconnected channels, including truncated reads, nonblocking receives, and communication after disconnect on Java 17 and later."
 
 [[case]]
 id = "API.NET.MULTICAST_MEMBERSHIP"

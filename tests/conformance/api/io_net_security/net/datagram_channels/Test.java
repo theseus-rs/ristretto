@@ -1,5 +1,6 @@
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.StandardProtocolFamily;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
@@ -7,10 +8,9 @@ import java.nio.channels.NotYetConnectedException;
 import support.Checks;
 
 public class Test {
-    public static void main(String[] args) throws Exception {
-        InetAddress loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
-        try (DatagramChannel a = DatagramChannel.open(StandardProtocolFamily.INET);
-             DatagramChannel b = DatagramChannel.open(StandardProtocolFamily.INET)) {
+    private static void checkFamily(StandardProtocolFamily family, InetAddress loopback) throws Exception {
+        try (DatagramChannel a = DatagramChannel.open(family);
+             DatagramChannel b = DatagramChannel.open(family)) {
             a.bind(new InetSocketAddress(loopback, 0));
             b.bind(new InetSocketAddress(loopback, 0));
             b.configureBlocking(false);
@@ -51,6 +51,15 @@ public class Test {
                 Checks.assertTrue(b.getLocalAddress().equals(a.receive(reply)), "post-disconnect sender");
                 Checks.assertEquals(42, (int) reply.get(0), "post-disconnect payload");
             }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        checkFamily(StandardProtocolFamily.INET, InetAddress.getByName("127.0.0.1"));
+        InetAddress v6 = InetAddress.getByName("::1");
+        if (NetworkInterface.getByInetAddress(v6) != null) {
+            checkFamily(StandardProtocolFamily.INET6, v6);
+            System.out.println("IPv6 datagram channels passed");
         }
         System.out.println("datagram channels passed");
     }

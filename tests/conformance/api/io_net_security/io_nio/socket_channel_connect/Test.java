@@ -1,6 +1,7 @@
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.nio.ByteBuffer;
 import java.nio.channels.AlreadyConnectedException;
 import java.nio.channels.NoConnectionPendingException;
@@ -29,8 +30,7 @@ public class Test {
         }
     }
 
-    public static void main(String[] args) throws Exception {
-        InetAddress ip = InetAddress.getByName("127.0.0.1");
+    private static void checkLoopback(InetAddress ip) throws Exception {
         try (ServerSocketChannel server = ServerSocketChannel.open();
              SocketChannel client = SocketChannel.open()) {
             server.bind(new InetSocketAddress(ip, 0));
@@ -67,6 +67,15 @@ public class Test {
         try (SocketChannel failed = SocketChannel.open()) {
             Checks.assertThrows(ConnectException.class, () -> connect(failed, closedPort), "asynchronous refusal");
             Checks.assertFalse(failed.isOpen(), "failed finishConnect closes the channel");
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        checkLoopback(InetAddress.getByName("127.0.0.1"));
+        InetAddress v6 = InetAddress.getByName("::1");
+        if (NetworkInterface.getByInetAddress(v6) != null) {
+            checkLoopback(v6);
+            System.out.println("IPv6 socket channel connect passed");
         }
         System.out.println("socket channel connect passed");
     }

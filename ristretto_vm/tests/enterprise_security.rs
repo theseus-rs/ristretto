@@ -821,6 +821,7 @@ async fn test_keychain_identity() -> Result<()> {
         class,
         &[("fixture.cert", cert), ("fixture.pkcs12", pkcs12)],
         &[],
+        &[],
         "KEYCHAIN_IDENTITY_OK",
     )
     .await
@@ -855,6 +856,7 @@ async fn test_nss_message_recovery() -> Result<()> {
             "sun.security.pkcs11.wrapper",
             "ALL-UNNAMED",
         )],
+        &[],
         "NSS message recovery passed",
     )
     .await
@@ -888,6 +890,10 @@ async fn test_authenticated_kerberos_exchange() -> Result<()> {
         class,
         &properties,
         &[],
+        &[
+            ("java.security.jgss", "sun.security.jgss", "ALL-UNNAMED"),
+            ("java.security.jgss", "sun.security.jgss.wrapper", "ALL-UNNAMED"),
+        ],
         "Kerberos exchange passed",
     )
     .await
@@ -917,6 +923,7 @@ async fn test_virtual_pcsc_reader_and_card() -> Result<()> {
             "sun.security.smartcardio.library",
             library.to_string_lossy().into_owned(),
         )],
+        &[],
         &[],
         "virtual smart card passed",
     )
@@ -950,6 +957,7 @@ async fn test_pkcs11_native_key_round_trips() -> Result<()> {
             "sun.security.pkcs11.wrapper",
             "ALL-UNNAMED",
         )],
+        &[],
         "token key round trips passed",
     )
     .await
@@ -994,6 +1002,7 @@ async fn test_external_pkcs11_token() -> Result<()> {
             "sun.security.pkcs11.wrapper",
             "ALL-UNNAMED",
         )],
+        &[],
         "external token operations passed",
     )
     .await
@@ -1004,6 +1013,7 @@ async fn compare_provider_with_openjdk(
     class: &str,
     properties: &[(&str, String)],
     exports: &[(&str, &str, &str)],
+    opens: &[(&str, &str, &str)],
     expected: &str,
 ) -> Result<()> {
     let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
@@ -1017,6 +1027,9 @@ async fn compare_provider_with_openjdk(
     for (module, package, target) in exports {
         java.arg("--add-exports")
             .arg(format!("{module}/{package}={target}"));
+    }
+    for (module, package, target) in opens {
+        java.arg("--add-opens").arg(format!("{module}/{package}={target}"));
     }
     let reference = java.arg("-cp").arg(work_dir).arg(class).output()?;
     if !reference.status.success() {
@@ -1032,7 +1045,7 @@ async fn compare_provider_with_openjdk(
         class,
         &[],
         properties,
-        &[],
+        opens,
         exports,
     )
     .await?;

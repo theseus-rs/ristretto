@@ -63,8 +63,8 @@ pub fn free_memory<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Runtime.gc()V", Any)]
-pub fn gc<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
-    thread.vm()?.garbage_collector().collect();
+pub async fn gc<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
+    thread.vm()?.garbage_collector().collect_full_async().await?;
     Ok(None)
 }
 
@@ -179,9 +179,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_gc() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = gc(thread, Parameters::default())?;
+        let (vm, thread) = crate::test::thread().await?;
+        let collector = vm.garbage_collector();
+        let target = ristretto_gc::Gc::try_new(collector, 42_i32)?;
+        let phantom = ristretto_gc::GcWeak::new(&target, ristretto_gc::ReferenceKind::Phantom, 0);
+        assert!(phantom.refers_to(&target));
+        drop(target);
+        let result = gc(thread, Parameters::default()).await?;
         assert_eq!(result, None);
+        assert!(phantom.is_cleared());
         Ok(())
     }
 

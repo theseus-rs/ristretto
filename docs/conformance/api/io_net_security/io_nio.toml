@@ -123,7 +123,7 @@ id = "API.IONIO.SOCKET_CHANNEL_CONNECT"
 spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
-expect = "A nonblocking SocketChannel completes or reports refusal through connect readiness. Connected peers report reciprocal addresses, deliver queued data before half-close EOF, and failed connections close the channel."
+expect = "A nonblocking SocketChannel completes or reports refusal through connect readiness on IPv4 and available IPv6 loopback interfaces. Connected peers report reciprocal addresses, deliver queued data before half-close EOF, and failed connections close the channel."
 
 [[case]]
 id = "API.IONIO.SOCKET_CHANNEL_INTERRUPT"

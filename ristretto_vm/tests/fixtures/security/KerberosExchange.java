@@ -1,3 +1,5 @@
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -33,6 +35,11 @@ public class KerberosExchange {
             check(acceptor.getSrcName().equals(client.getName()), "client principal");
             check(initiator.getTargName().equals(server.getName()), "service principal");
             check(acceptor.getMech().equals(krb5) && initiator.getLifetime() > 0, "mechanism and lifetime");
+
+            checkNativeInquiry(initiator, krb5);
+            checkNativeInquiry(acceptor, krb5);
+            checkNativeCredential(client, krb5, true);
+            checkNativeCredential(server, krb5, false);
 
             byte[] text = "protected message".getBytes(StandardCharsets.UTF_8);
             check(initiator.getWrapSizeLimit(0, true, 4096) >= text.length, "wrap size limit");
@@ -74,6 +81,49 @@ public class KerberosExchange {
         }
         checkDefaultCredentials(manager, service, krb5);
         System.out.println("Kerberos exchange passed");
+    }
+
+    private static Object field(Class<?> declaringClass, Object receiver, String name) throws Exception {
+        Field field = declaringClass.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(receiver);
+    }
+
+    private static Object call(Object receiver, String name, Class<?>[] types, Object... args) throws Exception {
+        Method method = receiver.getClass().getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        return method.invoke(receiver, args);
+    }
+
+    // The Java provider caches these values. Query the native handles independently so stale
+    // credentials or exchanged source and target names cannot be hidden by those caches.
+    private static void checkNativeInquiry(GSSContext context, Oid krb5) throws Exception {
+        Object nativeContext = field(Class.forName("sun.security.jgss.GSSContextImpl"), context, "mechCtxt");
+        Object stub = field(nativeContext.getClass(), nativeContext, "cStub");
+        long handle = (Long) field(nativeContext.getClass(), nativeContext, "pContext");
+        Class<?>[] reference = {long.class};
+        check(krb5.equals(call(stub, "getContextMech", reference, handle)), "negotiated mechanism");
+        for (boolean source : new boolean[]{true, false}) {
+            long name = (Long) call(stub, "getContextName", new Class<?>[]{long.class, boolean.class}, handle, source);
+            try {
+                Object[] display = (Object[]) call(stub, "displayName", reference, name);
+                check(display[0].equals((source ? context.getSrcName() : context.getTargName()).toString()),
+                        "native context principal " + source);
+            } finally {
+                call(stub, "releaseName", reference, name);
+            }
+        }
+    }
+
+    private static void checkNativeCredential(GSSCredential credential, Oid mech, boolean initiate) throws Exception {
+        Method getElement = Class.forName("sun.security.jgss.GSSCredentialImpl")
+                .getDeclaredMethod("getElement", Oid.class, boolean.class);
+        getElement.setAccessible(true);
+        Object element = getElement.invoke(credential, mech, initiate);
+        Object stub = field(element.getClass(), element, "cStub");
+        long handle = (Long) field(element.getClass(), element, "pCred");
+        int usage = (Integer) call(stub, "getCredUsage", new Class<?>[]{long.class}, handle);
+        check(usage == credential.getUsage(mech), "native credential usage " + initiate);
     }
 
     private static void checkDefaultCredentials(GSSManager manager, GSSName service, Oid krb5) throws Exception {

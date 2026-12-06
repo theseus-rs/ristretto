@@ -440,3 +440,58 @@ async fn inherited_channel_reflects_the_socket_on_standard_input() -> TestResult
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cups_server_options_and_printer_capabilities() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let ppd = root.join("ppd");
+    fs::create_dir(&ppd)?;
+    fs::write(
+        ppd.join("Office.ppd"),
+        r#"*PPD-Adobe: "4.3"
+*DefaultPageSize: A4
+*PageSize Letter/US Letter: ""
+*PageSize A4: ""
+*PaperDimension Letter: "612 792"
+*PaperDimension A4: "595 842"
+*ImageableArea Letter: "12 12 600 780"
+*ImageableArea A4: "10 10 585 832"
+*OutputBin Upper/Top Tray: ""
+*DefaultResolution: 600dpi
+*Resolution 300x600dpi: ""
+*Resolution 600dpi: ""
+"#,
+    )?;
+    fs::write(root.join("lpoptions"), "Default Office\nDest Photo/draft\n")?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/CupsPrinterConfiguration.java");
+    let compile = Command::new(jdk.join("bin/javac")).arg("-d").arg(root).arg(source).output()?;
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let java = Path::new(env!("CARGO_BIN_EXE_java"));
+    for (executable, server, ip_port, host, port, capabilities) in [
+        (jdk.join("bin/java"), "[::1]:17631", Some("16310"), "[::1]", "17631", false),
+        (java.to_owned(), "[::1]:17631", Some("16310"), "[::1]", "17631", false),
+        (java.to_owned(), "localhost", Some("18631"), "localhost", "18631", true),
+    ] {
+        let mut run = command(&executable, root, JAVA_25_VERSION);
+        run.env("JAVA_HOME", &jdk)
+            .env("CUPS_SERVERROOT", root)
+            .env("CUPS_SERVER", server)
+            .env("HOME", root)
+            .env_remove("LPDEST")
+            .env_remove("PRINTER")
+            .env_remove("IPP_PORT");
+        if let Some(override_port) = ip_port {
+            run.env("IPP_PORT", override_port);
+        }
+        run.args(["--add-opens", "java.desktop/sun.print=ALL-UNNAMED", "-cp", ".", "CupsPrinterConfiguration", host, port]);
+        if capabilities {
+            run.arg("capabilities");
+        }
+        let output = run.output()?;
+        assert!(output.status.success(), "{} {server}: {}", executable.display(), String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(())
+}

@@ -1747,3 +1747,36 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, not(target_os = "linux"), not(target_family = "wasm")))]
+#[tokio::test]
+async fn java8_socket_operations_report_sctp_unavailable() -> Result<()> {
+    use ristretto_classfile::{FieldType, JavaStr};
+    use ristretto_types::{Error, IntrinsicMethod, IntrinsicRegistry};
+
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let mut registry = IntrinsicRegistry::new(&JAVA_8);
+    crate::registry::register(&mut registry)?;
+    let mut checked = Vec::new();
+    for (&signature, method) in registry.methods() {
+        let Some(operation) = signature.strip_prefix("sun/nio/ch/sctp/SctpNet.") else {
+            continue;
+        };
+        let (name, descriptor) = operation.split_at(operation.find('(').expect("method descriptor"));
+        let (types, _) = FieldType::parse_method_descriptor(JavaStr::try_from_str(descriptor).expect("ASCII descriptor"))?;
+        let arguments = types.iter().map(|field| match field {
+            FieldType::Base(_) => Value::Int(0),
+            FieldType::Object(_) | FieldType::Array(_) => Value::Object(None),
+        }).collect();
+        let parameters = Parameters::new(arguments);
+        let result = match method {
+            IntrinsicMethod::Sync(call) => call(thread.clone(), parameters),
+            IntrinsicMethod::Async(call) => call(thread.clone(), parameters).await,
+        };
+        assert!(matches!(result, Err(Error::JavaError(JavaError::UnsupportedOperationException(ref message))) if message.contains("SCTP")), "{name}: {result:?}");
+        checked.push(name);
+    }
+    checked.sort_unstable();
+    assert_eq!(checked, ["bindx", "branch0", "close0", "connect0", "getInitMsgOption0", "getIntOption0", "getLocalAddresses0", "getPrimAddrOption0", "getRemoteAddresses0", "init", "listen0", "preClose0", "setInitMsgOption0", "setIntOption0", "setPeerPrimAddrOption0", "setPrimAddrOption0", "shutdown0", "socket0"]);
+    Ok(())
+}

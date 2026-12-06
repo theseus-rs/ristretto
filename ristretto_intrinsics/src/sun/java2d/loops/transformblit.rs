@@ -81,6 +81,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn translated_blit_respects_the_destination_clip() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let image_class = "java/awt/image/BufferedImage";
+        let src = vm.object(image_class, "III", &[4, 2, 2].map(Value::Int)).await?;
+        let dst = vm.object(image_class, "III", &[4, 2, 2].map(Value::Int)).await?;
+        for (x, rgb) in [(0, 0xffff_0000u32), (1, 0xff00_ff00), (2, 0xff00_00ff)] {
+            vm.invoke(image_class, "setRGB(III)V",
+                &[src.clone(), Value::Int(x), Value::Int(0), Value::Int(rgb.cast_signed())]).await?;
+        }
+        let create_data = "createData(Ljava/awt/image/BufferedImage;)Lsun/java2d/SurfaceData;";
+        let src_data = vm.try_invoke("sun/awt/image/BufImgSurfaceData", create_data, &[src]).await?;
+        let dst_data = vm.try_invoke("sun/awt/image/BufImgSurfaceData", create_data, std::slice::from_ref(&dst)).await?;
+        let clip = vm.try_invoke("sun/java2d/pipe/Region", "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;", &[1, 0, 2, 1].map(Value::Int)).await?;
+        let translate = vm.try_invoke("java/awt/geom/AffineTransform", "getTranslateInstance(DD)Ljava/awt/geom/AffineTransform;", &[1.0, 0.0].map(Value::Double)).await?;
+        transform(thread.clone(), Parameters::new(vec![
+            Value::Object(None), src_data, dst_data, Value::Object(None), clip, translate,
+            Value::Int(1), Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(4), Value::Int(2),
+        ]))?;
+        let mut pixels = Vec::new();
+        for y in 0..2 {
+            for x in 0..4 {
+                let pixel = vm.try_invoke(image_class, "getRGB(II)I", &[dst.clone(), Value::Int(x), Value::Int(y)]).await?;
+                pixels.push(pixel.as_i32()?.cast_unsigned());
+            }
+        }
+        assert_eq!(pixels, [0, 0xffff_0000, 0xff00_ff00, 0, 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_transform_null() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let result = transform(
