@@ -115,3 +115,13 @@ spec = ["mhs", "mh"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "DirectMethodHandle static, virtual, special, interface invocations and reference field getters execute accurately across invokeExact, invoke, and invokeWithArguments."
+
+[[case]]
+id = "API.INVOKE.REFLECTIVE_EXIT_PROPAGATION"
+spec = ["mhs", "mh"]
+java = "$all"
+oracle = "exit_code"
+isolated = true
+test_arguments = "method_invoke;mh_invoke_exact;bmh_insert_args;constructor_exit"
+evidence = ["Test.java#main"]
+expect = "System.exit invoked through Method.invoke, MethodHandle.invokeExact, BoundMethodHandle insertArguments, or findConstructor propagates the exit code directly and executes the target exactly once."

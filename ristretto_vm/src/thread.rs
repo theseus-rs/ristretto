@@ -1963,7 +1963,8 @@ impl Thread {
                     thread_id: self.id,
                     class: class.clone(),
                 });
-            self.service_debug_suspend_simple(&vm).await?;
+            drop(vm);
+            self.service_debug_suspend_simple().await?;
         }
         Ok(class)
     }
@@ -2512,8 +2513,14 @@ impl Thread {
         let Some(id) = get_monitor_id(&owner) else {
             return Ok(MonitorGuard::default());
         };
-        let vm = self.vm()?;
-        let monitor = vm.monitor_registry().monitor(id);
+        let (monitor, track_time) = {
+            let vm = self.vm()?;
+            let monitor = vm.monitor_registry().monitor(id);
+            let track_time = ristretto_types::VM::metrics(&*vm)
+                .thread_contention_monitoring_enabled
+                .load(Ordering::Relaxed);
+            (monitor, track_time)
+        };
         let logical_id = self.logical_thread_id();
         if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
             struct SyncBlockedGuard<'a> {
@@ -2540,9 +2547,6 @@ impl Thread {
                 &carrier,
                 ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
             );
-            let track_time = ristretto_types::VM::metrics(&*vm)
-                .thread_contention_monitoring_enabled
-                .load(Ordering::Relaxed);
             self.metrics
                 .set_waiting_monitor(id, Value::Object(Some(owner.rooted_clone())), true);
             let _guard = SyncBlockedGuard {
@@ -2769,10 +2773,11 @@ impl Thread {
     ) -> Result<DispatchResult> {
         #[cfg(not(target_family = "wasm"))]
         crate::native_stack::check_entry()?;
-        let vm = self.vm()?;
-
         let arguments = call.parameters.as_values(caller.as_deref())?;
-        let scoped_access = Self::begin_scoped_access(&vm, &call.method, &arguments);
+        let scoped_access = {
+            let vm = self.vm()?;
+            Self::begin_scoped_access(&vm, &call.method, &arguments)
+        };
         let monitor_guard = match self
             .acquire_sync_monitor(&call.class, &call.method, &arguments)
             .await
@@ -2797,7 +2802,7 @@ impl Thread {
         };
         drop(arguments);
 
-        self.dispatch_ordinary_method(vm, call, caller, monitor_guard, scoped_access)
+        self.dispatch_ordinary_method(call, caller, monitor_guard, scoped_access)
             .await
     }
 
@@ -2807,12 +2812,12 @@ impl Thread {
     )]
     async fn dispatch_ordinary_method(
         &self,
-        vm: Arc<VM>,
         call: MethodCall,
         caller: Option<&mut FrameState>,
         mut monitor_guard: MonitorGuard,
         scoped_access: Option<Arc<ScopedAccess>>,
     ) -> Result<DispatchResult> {
+        let vm = self.vm()?;
         let MethodCall {
             intrinsic,
             class,
@@ -3242,14 +3247,19 @@ impl Thread {
             if self.service_safepoints(base_depth).await? {
                 continue;
             }
-            let vm = self.vm()?;
-            let debug_active = !self.debug_exempt && vm.is_debug_active();
+            // Keep `Arc<VM>` tightly scoped so suspended daemon threads never hold a strong VM
+            // reference across `.await` points (which would prevent VM shutdown and `LocalSet`
+            // teardown).
+            let debug_active = !self.debug_exempt && self.vm()?.is_debug_active();
             if debug_active {
-                match self.debug_before_instruction(&vm, base_depth).await? {
+                match self.debug_before_instruction(base_depth).await? {
                     DebugStepOutcome::Continue => {}
                     DebugStepOutcome::ForceEarlyReturn(value) => {
-                        let (has_return_type, monitor_result) =
-                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?;
+                        let (has_return_type, monitor_result) = if let Ok(vm) = self.vm() {
+                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
+                        } else {
+                            self.pop_frame_releasing_monitor()?
+                        };
                         if let Err(error) = monitor_result {
                             Box::pin(self.propagate_error(base_depth, error, false)).await?;
                             continue;
@@ -3283,7 +3293,10 @@ impl Thread {
                     }
                 }
             }
-            let batch = self.run_sync_interpreter(&vm, base_depth);
+            let batch = {
+                let vm = self.vm()?;
+                self.run_sync_interpreter(&vm, base_depth)
+            };
             if self.service_safepoints(base_depth).await? {
                 continue;
             }
@@ -3352,11 +3365,12 @@ impl Thread {
             match result {
                 Ok(None) => {}
                 Ok(Some(value)) => {
-                    let (has_return_type, monitor_result) = if debug_active {
-                        self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
-                    } else {
-                        self.pop_frame_releasing_monitor()?
-                    };
+                    let (has_return_type, monitor_result) =
+                        if debug_active && let Ok(vm) = self.vm() {
+                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
+                        } else {
+                            self.pop_frame_releasing_monitor()?
+                        };
                     if let Err(error) = monitor_result {
                         Box::pin(self.propagate_error(base_depth, error, false)).await?;
                         continue;
@@ -3387,14 +3401,13 @@ impl Thread {
         mut error: crate::Error,
         skip_current: bool,
     ) -> Result<()> {
-        let vm = self.vm().ok();
-        let debug_active = !self.debug_exempt && vm.as_ref().is_some_and(|v| v.is_debug_active());
-        if debug_active && let Some(vm_ref) = &vm {
-            self.service_debug_suspend_simple(vm_ref).await?;
+        let debug_active = !self.debug_exempt && self.vm().is_ok_and(|vm| vm.is_debug_active());
+        if debug_active {
+            self.service_debug_suspend_simple().await?;
         }
         if skip_current {
-            let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
-                self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+            let (_, monitor_result) = if debug_active && let Ok(vm) = self.vm() {
+                self.pop_frame_releasing_monitor_debug(&vm, true, None)?
             } else {
                 self.pop_frame_releasing_monitor()?
             };
@@ -3414,14 +3427,14 @@ impl Thread {
             drop(active);
             match result {
                 Ok(()) => {
-                    if debug_active && let Some(vm_ref) = &vm {
-                        self.service_debug_suspend_simple(vm_ref).await?;
+                    if debug_active {
+                        self.service_debug_suspend_simple().await?;
                     }
                     return Ok(());
                 }
                 Err(next_error) => {
-                    let (_, monitor_result) = if let (true, Some(vm_ref)) = (debug_active, &vm) {
-                        self.pop_frame_releasing_monitor_debug(vm_ref, true, None)?
+                    let (_, monitor_result) = if debug_active && let Ok(vm) = self.vm() {
+                        self.pop_frame_releasing_monitor_debug(&vm, true, None)?
                     } else {
                         self.pop_frame_releasing_monitor()?
                     };
@@ -3538,10 +3551,10 @@ impl Thread {
 
         let parameters = process_values(self, parameters).await?;
         let mut constructor_parameters = Vec::with_capacity(parameters.len() + 1);
-        let vm = self.vm()?;
-        let gc = vm.garbage_collector();
-        let instance = Object::new_in_async(gc, class.clone()).await?;
-        let object = Value::try_from_object_async(gc, instance).await?;
+        let gc = self.vm()?.garbage_collector().clone();
+        let instance = Object::new_in_async(&gc, class.clone()).await?;
+        let object = Value::try_from_object_async(&gc, instance).await?;
+        drop(gc);
         constructor_parameters.push(object.clone());
         constructor_parameters.extend(parameters);
         Box::pin(self.execute(&class, &constructor, &constructor_parameters)).await?;
@@ -3740,16 +3753,12 @@ impl Thread {
     }
 
     /// Evaluates suspension, breakpoints, and single-stepping before executing the next bytecode.
-    async fn debug_before_instruction(
-        &self,
-        vm: &Arc<VM>,
-        base_depth: usize,
-    ) -> Result<DebugStepOutcome> {
-        let jvmti = vm.jvmti_manager();
+    async fn debug_before_instruction(&self, base_depth: usize) -> Result<DebugStepOutcome> {
+        let jvmti = self.vm()?.jvmti_manager().clone();
         let thread_state = jvmti.thread_state(self.id);
 
         // 1. Service any existing suspension or queued debugger action first.
-        match self.service_debug_suspend(vm, base_depth).await? {
+        match self.service_debug_suspend(&jvmti, base_depth).await? {
             DebugStepOutcome::Continue => {}
             outcome => return Ok(outcome),
         }
@@ -3801,14 +3810,14 @@ impl Thread {
 
         // 4. If a Breakpoint or SingleStep event suspended this thread, park BEFORE executing
         //    the instruction at `bci`. Upon resume, return `Continue` so the instruction executes.
-        self.service_debug_suspend(vm, base_depth).await
+        self.service_debug_suspend(&jvmti, base_depth).await
     }
 
     /// Parks this thread while suspended, servicing `InvokeMethod` / `NewInstance` /
     /// `ForceEarlyReturn` / `PopFrames` / `AsyncStop` actions cleanly.
     async fn service_debug_suspend(
         &self,
-        vm: &Arc<VM>,
+        jvmti: &Arc<crate::jvmti::JvmtiManager>,
         _base_depth: usize,
     ) -> Result<DebugStepOutcome> {
         struct ParkedGuard<'a>(&'a crate::jvmti::ThreadDebugState);
@@ -3825,7 +3834,6 @@ impl Thread {
             }
         }
 
-        let jvmti = vm.jvmti_manager();
         let state = jvmti.thread_state(self.id);
         if !state.should_suspend() && !state.has_pending_action() {
             return Ok(DebugStepOutcome::Continue);
@@ -3834,7 +3842,7 @@ impl Thread {
         let _parked_guard = ParkedGuard(&state);
 
         loop {
-            if let Some(code) = vm.exit_code() {
+            if let Some(code) = self.vm().ok().and_then(|vm| vm.exit_code()) {
                 return Err(crate::Error::Exit(code));
             }
             if jvmti.is_shutting_down() {
@@ -3857,8 +3865,10 @@ impl Thread {
                         let resumed_others = if request.single_threaded {
                             Vec::new()
                         } else {
-                            let all_ids: Vec<u64> =
-                                vm.thread_handles().read().await.keys().copied().collect();
+                            let all_ids: Vec<u64> = {
+                                let vm = self.vm()?;
+                                vm.thread_handles().read().await.keys().copied().collect()
+                            };
                             let mut resumed = Vec::new();
                             for tid in all_ids {
                                 if tid != self.id
@@ -3910,7 +3920,7 @@ impl Thread {
             if !state.should_suspend()
                 || state.has_pending_action()
                 || jvmti.is_shutting_down()
-                || vm.exit_code().is_some()
+                || self.vm().ok().and_then(|vm| vm.exit_code()).is_some()
             {
                 continue;
             }
@@ -3920,11 +3930,20 @@ impl Thread {
 
     /// Parks this thread while suspended outside the interpreter bytecode loop (e.g. at `VMStart`,
     /// `ClassPrepare`, or `Exception` boundaries).
-    pub(crate) async fn service_debug_suspend_simple(&self, vm: &Arc<VM>) -> Result<()> {
-        if self.debug_exempt || !vm.is_debug_active() {
+    pub(crate) async fn service_debug_suspend_simple(&self) -> Result<()> {
+        if self.debug_exempt {
             return Ok(());
         }
-        match self.service_debug_suspend(vm, 0).await? {
+        let jvmti = {
+            let Ok(vm) = self.vm() else {
+                return Ok(());
+            };
+            if !vm.is_debug_active() {
+                return Ok(());
+            }
+            vm.jvmti_manager().clone()
+        };
+        match self.service_debug_suspend(&jvmti, 0).await? {
             DebugStepOutcome::Continue
             | DebugStepOutcome::ForceEarlyReturn(_)
             | DebugStepOutcome::PopFrames(_) => Ok(()),

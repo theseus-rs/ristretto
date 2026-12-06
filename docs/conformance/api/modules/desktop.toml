@@ -21,6 +21,15 @@ system_properties = { "java.awt.headless" = "true" }
 expect = "Headless java.awt.Font resolves logical font families, styles, derivation, and string representations consistently."
 
 [[case]]
+id = "API.MODULES.AWT_DEFAULT_HEADLESS_FONTS"
+spec = ["awt"]
+java = "$jdk17_plus"
+os = "macos"
+oracle = "spec"
+evidence = ["Test.java#main"]
+expect = "On macOS without java.awt.headless set, Ristretto defaults to headless mode and resolves logical java.awt.Font families and styles cleanly."
+
+[[case]]
 id = "API.MODULES.JAVA2D_SOFTWARE_RENDERING"
 spec = ["java2d", "image"]
 java = "$all"

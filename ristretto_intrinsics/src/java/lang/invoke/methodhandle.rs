@@ -1147,7 +1147,10 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
                 Ok(result) => return Ok(result),
                 Err(
                     error @ (ristretto_types::Error::Throwable(_)
-                    | ristretto_types::Error::JavaError(_)),
+                    | ristretto_types::Error::JavaError(_)
+                    | ristretto_types::Error::Exit(_)
+                    | ristretto_types::Error::ContinuationYield
+                    | ristretto_types::Error::ContinuationPreempt { .. }),
                 ) => return Err(error),
                 Err(e) => {
                     debug!(
@@ -1194,13 +1197,18 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
                 return Ok(result);
             }
             Err(e) => {
-                // If the error is a Java exception (Throwable), propagate it rather than
+                // If the error is a Java exception (Throwable/JavaError) or VM control-flow
+                // signal (Exit, ContinuationYield, ContinuationPreempt), propagate it rather than
                 // falling through to the fallback path. The fallback can corrupt arguments
                 // by prepending BMH carrier objects as method arguments. Only VM internal
                 // errors should trigger the fallback dispatch.
                 if matches!(
                     e,
-                    ristretto_types::Error::Throwable(_) | ristretto_types::Error::JavaError(_)
+                    ristretto_types::Error::Throwable(_)
+                        | ristretto_types::Error::JavaError(_)
+                        | ristretto_types::Error::Exit(_)
+                        | ristretto_types::Error::ContinuationYield
+                        | ristretto_types::Error::ContinuationPreempt { .. }
                 ) {
                     return Err(e);
                 }
@@ -1858,6 +1866,62 @@ mod tests {
             Reference::Object(Object::new(method_handle_class)?),
         );
         assert_eq!(None, method_handle_return_class(&method_handle)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_exact_propagates_system_exit_through_bound_method_handle() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let lookup = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "publicLookup()Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[] as &[Value],
+            )
+            .await?;
+        let system_class = thread
+            .class("java/lang/System")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let exit_name = "exit".to_object(&thread).await?;
+        let void_class = thread.class("void").await?.to_object(&thread).await?;
+        let int_class = thread.class("int").await?.to_object(&thread).await?;
+        let exit_type = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[void_class, int_class],
+            )
+            .await?;
+        let exit_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles$Lookup",
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[lookup, system_class, exit_name, exit_type],
+            )
+            .await?;
+        let object_array_class = thread.class("[Ljava/lang/Object;").await?;
+        let boxed_code = thread
+            .object("java/lang/Integer", "I", &[Value::Int(13)])
+            .await?;
+        let bound_args = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::try_from((object_array_class, vec![boxed_code]))?,
+        );
+        let bound_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[exit_mh, Value::Int(0), bound_args],
+            )
+            .await?;
+
+        let result = invoke_exact(thread, Parameters::new(vec![bound_mh])).await;
+        assert!(
+            matches!(result, Err(ristretto_types::Error::Exit(13))),
+            "expected Error::Exit(13), got {result:?}"
+        );
         Ok(())
     }
 }

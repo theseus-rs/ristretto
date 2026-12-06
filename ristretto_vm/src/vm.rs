@@ -882,11 +882,9 @@ impl VM {
         if self.jvmti.jdwp_start_gate().is_armed() {
             self.jvmti.jdwp_start_gate().wait_until_released().await;
         }
-        if self.is_debug_active()
-            && let Some(vm_arc) = self.vm.upgrade()
-        {
+        if self.is_debug_active() {
             let thread = self.primordial_thread().await?;
-            thread.service_debug_suspend_simple(&vm_arc).await?;
+            thread.service_debug_suspend_simple().await?;
         }
         Ok(())
     }
