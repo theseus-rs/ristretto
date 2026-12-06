@@ -63,8 +63,8 @@ pub fn free_memory<T: Thread + 'static>(
 }
 
 #[intrinsic_method("java/lang/Runtime.gc()V", Any)]
-pub fn gc<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
-    thread.vm()?.garbage_collector().collect();
+pub async fn gc<T: Thread + 'static>(thread: Arc<T>, _parameters: Parameters) -> Result<Option<Value>> {
+    thread.vm()?.garbage_collector().collect_full_async().await?;
     Ok(None)
 }
 
@@ -180,7 +180,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = gc(thread, Parameters::default())?;
+        let result = gc(thread, Parameters::default()).await?;
         assert_eq!(result, None);
         Ok(())
     }

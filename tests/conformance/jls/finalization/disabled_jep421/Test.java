@@ -46,13 +46,21 @@ public class Test {
     static void testReferencesAndCleanerStillWork() throws InterruptedException {
         ReferenceQueue<DisabledTarget> pq = new ReferenceQueue<DisabledTarget>();
         PhantomReference<DisabledTarget> phantom = allocPhantom(pq);
+        int requests = 0;
         long deadline = System.nanoTime() + 15_000_000_000L;
         Reference<? extends DisabledTarget> delivered;
         do {
+            requests++;
             System.gc();
             delivered = pq.remove(100);
         } while (delivered == null && System.nanoTime() < deadline);
-        FinalizationHelper.check(phantom.refersTo(null), "phantom referent was never cleared");
+        if (!phantom.refersTo(null)) {
+            long total = 0;
+            for (java.lang.management.GarbageCollectorMXBean collector : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+                total += collector.getCollectionCount();
+            }
+            throw new AssertionError("phantom referent still reachable after " + requests + " explicit collections, completed since startup: " + total);
+        }
         FinalizationHelper.check(delivered == phantom, "cleared phantom was never delivered to its queue");
         FinalizationHelper.check(pq.poll() == null, "phantom was delivered twice");
 
