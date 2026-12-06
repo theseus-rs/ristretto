@@ -111,6 +111,33 @@ extern "C" fn native_call_vec4d_upcall(
     cb(input, factor)
 }
 
+extern "C" fn native_call_spilled_vectors(
+    callback: extern "C" fn(Vec4d, Vec4d, Vec4d, f32, f64) -> f64,
+) -> f64 {
+    callback(
+        Vec4d {
+            a: 1.0,
+            b: 2.0,
+            c: 3.0,
+            d: 4.0,
+        },
+        Vec4d {
+            a: 5.0,
+            b: 6.0,
+            c: 7.0,
+            d: 8.0,
+        },
+        Vec4d {
+            a: 9.0,
+            b: 10.0,
+            c: 11.0,
+            d: 12.0,
+        },
+        -3.5,
+        7.25,
+    )
+}
+
 extern "C" fn native_call_on_foreign_thread(
     cb: extern "C" fn(i64, i64) -> i64,
     lhs: i64,
@@ -415,6 +442,25 @@ public class Test {
         return out;
     }
 
+    private static double weightedVectors(MemorySegment a, MemorySegment b, MemorySegment c, float f, double d) {
+        double sum = f * 13 + d * 14;
+        int weight = 1;
+        for (MemorySegment vector : new MemorySegment[]{a, b, c}) {
+            for (int i = 0; i < 4; i++) sum += weight++ * vector.getAtIndex(ValueLayout.JAVA_DOUBLE, i);
+        }
+        return sum;
+    }
+
+    private static double checkSpilledVectors(Linker linker, Arena arena, long caller) throws Throwable {
+        FunctionDescriptor signature = FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE,
+                VEC4D, VEC4D, VEC4D, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_DOUBLE);
+        MethodHandle target = MethodHandles.lookup().findStatic(Test.class, "weightedVectors", signature.toMethodType());
+        MemorySegment callback = linker.upcallStub(target, signature, arena);
+        MethodHandle call = linker.downcallHandle(MemorySegment.ofAddress(caller),
+                FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.ADDRESS));
+        return (double)call.invokeExact(callback);
+    }
+
     private static long foreignThreadAdd(long a, long b) {
         if (Thread.currentThread() == null) {
             throw new AssertionError("Thread.currentThread() was null on foreign OS thread");
@@ -422,7 +468,7 @@ public class Test {
         return a * 100L + b;
     }
 
-    public static String runChecks(long vec4dFn, long big4Fn, long vec4dUpcallCaller, long foreignThreadCaller, long mixedCaller) throws Throwable {
+    public static String runChecks(long vec4dFn, long big4Fn, long vec4dUpcallCaller, long foreignThreadCaller, long mixedCaller, long vectorCaller) throws Throwable {
         Linker linker = Linker.nativeLinker();
         try (Arena arena = Arena.ofConfined()) {
             // 1. 4-double HFA struct pass & return
@@ -521,7 +567,7 @@ public class Test {
             MemorySegment output = (MemorySegment) mixed.invokeExact((SegmentAllocator)arena, stub, input);
             String mixedOut = output.get(ValueLayout.JAVA_DOUBLE, 0) + "," + output.get(ValueLayout.JAVA_LONG, 8);
 
-            return hfaOut + "|" + bigOut + "|" + upcallHfaOut + "|" + foreignRes + "|" + mixedOut;
+            return hfaOut + "|" + bigOut + "|" + upcallHfaOut + "|" + foreignRes + "|" + mixedOut + "|" + checkSpilledVectors(linker, arena, vectorCaller);
         }
     }
 }
@@ -551,6 +597,9 @@ fn hfa_large_structs_and_foreign_os_thread_upcalls_native_and_fallback() -> Resu
     let mixed_caller = (native_call_mixed_upcall as *const ())
         .expose_provenance()
         .cast_signed() as i64;
+    let vector_caller = (native_call_spilled_vectors as *const ())
+        .expose_provenance()
+        .cast_signed() as i64;
     let foreign_thread_caller = (native_call_on_foreign_thread as *const ())
         .expose_provenance()
         .cast_signed() as i64;
@@ -567,19 +616,21 @@ fn hfa_large_structs_and_foreign_os_thread_upcalls_native_and_fallback() -> Resu
             let result = vm
                 .try_invoke(
                     "Test",
-                    "runChecks(JJJJJ)Ljava/lang/String;",
+                    "runChecks(JJJJJJ)Ljava/lang/String;",
                     &[
                         Value::Long(vec4d_fn),
                         Value::Long(big4_fn),
                         Value::Long(vec4d_upcall_caller),
                         Value::Long(foreign_thread_caller),
                         Value::Long(mixed_caller),
+                        Value::Long(vector_caller),
                     ],
                 )
                 .await?
                 .as_string()?;
             assert_eq!(
-                result, "11.5,22.5,33.5,44.5|30,61,92,123|2.5,5.0,7.5,10.0|789|15.0,4999999994",
+                result,
+                "11.5,22.5,33.5,44.5|30,61,92,123|2.5,5.0,7.5,10.0|789|15.0,4999999994|706.0",
                 "mismatch for CABI={cabi:?}"
             );
         }

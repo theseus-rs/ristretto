@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   native:
-    name: Native font and launcher tests on ${{ matrix.os }}
+    name: Native callback arguments on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,23 +54,15 @@ jobs:
         with:
           shared-key: ${{ matrix.cache }}
           workspaces: '. -> target/llvm-cov-target'
-      - name: Verify glyph geometry, open fonts and registered strikes
-        run: |
-          cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_intrinsics --lib -- registered_mac_font registered_xlfd_font scaled_glyph_vector file_font_reads_from_its_open
-      - name: Compare launcher exceptions and debugger monitor states
-        shell: bash
-        run: |
-          cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_java --test cli_launcher -- uncaught_main_exception
-          cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_jdb --test cli -- deferred_events_identify overloaded_breakpoints
-      - name: Compare modular archive diagnostics and recording views
-        shell: bash
-        run: |
-          cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_jar --test cli -- new_versioned_classes
-          cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_jfr --test cli -- test_views_group_recorded_runtime_events configure_expands_empty_controls
+      - name: Verify native and fallback callbacks against the host ABI
+        run: cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_vm --test ffm_native_linker -- hfa_large_structs
+      - name: Verify getline and rewind on an open Unix stream
+        if: runner.os == 'macOS'
+        run: cargo llvm-cov --locked --no-report --profile release-tests -p ristretto_intrinsics --lib -- file_line_lengths_track
       - if: ${{ always() }}
         run: cargo llvm-cov report --profile release-tests --lcov --output-path native-candidate.lcov
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: font-launcher-${{ matrix.os }}
+          name: native-callback-${{ matrix.os }}
           path: native-candidate.lcov
