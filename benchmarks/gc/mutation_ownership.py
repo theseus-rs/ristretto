@@ -88,7 +88,8 @@ def main():
             executable = inputs[label]["path"]
             command = [metadata["argv0"], *arguments]
             if runner:
-                command = [runner, "run", "--argv0", metadata["argv0"], executable, *arguments]
+                command = [runner, "run", "-W", "component-model-async", "-S", "p3",
+                           "--argv0", metadata["argv0"], executable, *arguments]
                 executable = None
             row = {"repeat": repeat, "mode": mode, "length": length, "policy": policy,
                    "operations": operations, "binary": label, "command": command,

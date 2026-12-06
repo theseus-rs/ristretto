@@ -17,7 +17,8 @@
     "test:languages": "node --import tsx scripts/smoke-languages.mjs"
   },
   "dependencies": {
-    "@bytecodealliance/preview2-shim": "0.23.0",
+    "@bytecodealliance/preview2-shim": "0.31.1",
+    "@bytecodealliance/preview3-shim": "0.14.1",
     "@codemirror/lang-java": "6.0.2",
     "@codemirror/language": "6.12.4",
     "@codemirror/legacy-modes": "6.5.2",

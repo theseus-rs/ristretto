@@ -38,7 +38,7 @@ jobs:
       - name: Install Rust and WASI target
         run: |
           rustup toolchain install --no-self-update
-          rustup target add wasm32-wasip2
+          rustup target add wasm32-wasip3
 
       - name: Install Linux dependencies
         run: .github/scripts/setup-linux.sh
@@ -72,7 +72,7 @@ jobs:
 
       - name: Build the packaged WASI interpreter and collector
         run: |
-          python3 .github/scripts/check-packaged-features.py --target wasm32-wasip2 \
+          python3 .github/scripts/check-packaged-features.py --target wasm32-wasip3 \
             ristretto_vm/execution-profile
 
   release-builds:
@@ -138,7 +138,7 @@ jobs:
             target: x86_64-pc-windows-msvc
           - platform: wasm32
             os: ubuntu-latest
-            target: wasm32-wasip2
+            target: wasm32-wasip3
 
     steps:
       - name: Checkout source code
@@ -158,7 +158,7 @@ jobs:
         if: ${{ matrix.platform == 'wasm32' }}
         run: |
           rustup toolchain install --no-self-update
-          rustup target add wasm32-unknown-unknown wasm32-wasip2
+          rustup target add wasm32-unknown-unknown wasm32-wasip3
 
       - name: Install Linux dependencies
         if: ${{ startsWith(matrix.platform, 'linux') }}
@@ -193,13 +193,12 @@ jobs:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
-          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
           RUST_LOG: info
         run: |
           cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
           cargo build --workspace --target wasm32-unknown-unknown
 
-      - name: Check and build wasm32-wasip2
+      - name: Check and build wasm32-wasip3
         if: ${{ matrix.platform == 'wasm32' }}
         env:
           CARGO_TERM_COLOR: always
@@ -208,8 +207,8 @@ jobs:
           RUSTC_BOOTSTRAP: 1
           RUST_LOG: info
         run: |
-          cargo clippy --workspace --tests --target wasm32-wasip2 -- -D warnings
-          cargo build --workspace --target wasm32-wasip2
+          cargo clippy --workspace --tests --target wasm32-wasip3 -- -D warnings
+          cargo build --workspace --target wasm32-wasip3
 
       - name: Install wasmtime
         if: ${{ matrix.platform == 'wasm32' }}
@@ -223,7 +222,7 @@ jobs:
           cargo build -p ristretto_gc --example wasm_smoke --target wasm32-unknown-unknown
           wasmtime run --invoke gc_smoke target/wasm32-unknown-unknown/debug/examples/wasm_smoke.wasm
 
-      - name: Tests (wasm32-wasip2)
+      - name: Tests (wasm32-wasip3)
         if: ${{ matrix.platform == 'wasm32' }}
         env:
           CARGO_TERM_COLOR: always
@@ -231,9 +230,9 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
           RUSTC_BOOTSTRAP: 1
-          CARGO_TARGET_WASM32_WASIP2_RUNNER: "wasmtime -W max-wasm-stack=8388608 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
+          CARGO_TARGET_WASM32_WASIP3_RUNNER: "wasmtime -W max-wasm-stack=8388608 -W component-model-async -S p3 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
         run: |
-          cargo test --profile release-tests --workspace --tests --target wasm32-wasip2 -- --test-threads=1
+          cargo test --profile release-tests --workspace --tests --target wasm32-wasip3 -- --test-threads=1
 
       - name: Install cargo-llvm-cov
         if: ${{ matrix.platform == 'macos-arm' }}

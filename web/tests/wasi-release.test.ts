@@ -26,7 +26,7 @@ test('uses the same WASI release directory as Cargo with config and environment 
     });
     delete process.env[key];
   }
-  assert.equal(wasiReleaseDirectory(root), join(root, 'configured', 'wasm32-wasip2', 'release'));
+  assert.equal(wasiReleaseDirectory(root), join(root, 'configured', 'wasm32-wasip3', 'release'));
   process.env.CARGO_TARGET_DIR = join(root, 'custom');
-  assert.equal(wasiReleaseDirectory(root), join(root, 'custom', 'wasm32-wasip2', 'release'));
+  assert.equal(wasiReleaseDirectory(root), join(root, 'custom', 'wasm32-wasip3', 'release'));
 });

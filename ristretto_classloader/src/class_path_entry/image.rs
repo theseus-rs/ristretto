@@ -74,18 +74,19 @@ impl Image {
         let mut module_indices: AHashMap<String, u16> =
             AHashMap::with_capacity_and_hasher(100, RandomState::new());
 
-        for resource in &image {
-            let resource = resource.map_err(|error| ArchiveError(error.to_string()))?;
-            if resource.extension() != "class" || resource.base() == "module-info" {
+        let entries = image
+            .list_entries()
+            .map_err(|error| ArchiveError(error.to_string()))?;
+        for entry in &entries {
+            let Some((module, package, _class_name)) = parse_jimage_class_entry(entry.full_name())
+            else {
                 continue;
-            }
+            };
 
-            let package = resource.parent();
             if packages.contains_key(package) {
                 continue;
             }
 
-            let module = resource.module();
             let module_index = if let Some(&index) = module_indices.get(module) {
                 index
             } else {
@@ -248,23 +249,37 @@ impl Image {
     /// if the class names cannot be read.
     #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn class_names(&self) -> Result<Vec<String>> {
-        let resources = self.image.iter();
-        let mut classes = Vec::with_capacity(resources.len());
-        for resource in resources {
-            let resource = resource.map_err(|error| ArchiveError(error.to_string()))?;
-            if resource.extension() == "class" && resource.base() != "module-info" {
-                let mut name = String::new();
-                if !resource.parent().is_empty() {
-                    name.push_str(resource.parent());
-                    name.push('/');
-                }
-                name.push_str(resource.base());
-                classes.push(name);
+        let entries = self
+            .image
+            .list_entries()
+            .map_err(|error| ArchiveError(error.to_string()))?;
+        let mut classes = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            if let Some((_module, _package, class_name)) =
+                parse_jimage_class_entry(entry.full_name())
+            {
+                classes.push(class_name.to_string());
             }
         }
         classes.sort();
         Ok(classes)
     }
+}
+
+/// Parses a `JImage` resource full name (e.g. `/java.base/java/lang/Object.class`) into
+/// `(module, package, class_name)` for non-`module-info` `.class` entries.
+fn parse_jimage_class_entry(full_name: &str) -> Option<(&str, &str, &str)> {
+    let (module, rest) = if let Some(stripped) = full_name.strip_prefix('/') {
+        stripped.split_once('/').unwrap_or(("", stripped))
+    } else {
+        ("", full_name)
+    };
+    let class_name = rest.strip_suffix(".class")?;
+    let (package, base) = class_name.rsplit_once('/').unwrap_or(("", class_name));
+    if base == "module-info" {
+        return None;
+    }
+    Some((module, package, class_name))
 }
 
 impl Clone for Image {

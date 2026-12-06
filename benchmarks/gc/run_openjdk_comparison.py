@@ -189,7 +189,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jdk", type=Path, required=True, help="Path to JDK 24+ home")
     parser.add_argument("--ristretto", type=Path, default=ROOT / "target/release/examples/gc_compare")
-    parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip2/release/examples/gc_compare.wasm")
+    parser.add_argument("--wasm", type=Path, default=ROOT / "target/wasm32-wasip3/release/examples/gc_compare.wasm")
     parser.add_argument("--wasmtime", type=Path, help="Path to wasmtime binary (required when running wasm-* runtimes)")
     parser.add_argument("--mode", choices=["native", "wasi"], default="native",
                         help="Preset runtime/rate matrix: 'native' (JIT) or 'wasi' (WASI + interpreter tiers)")

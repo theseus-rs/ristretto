@@ -22,6 +22,7 @@ def measure(binary, shape, runner, collection):
     argv = ['marking_births', shape]
     if runner:
         argv = [str(runner), 'run', '-W', 'max-wasm-stack=8388608',
+                '-W', 'component-model-async', '-S', 'p3',
                 '--argv0', 'marking_births', str(binary), shape]
     if collection == 'young':
         argv.append(collection)

@@ -617,12 +617,12 @@ impl JdwpClient {
 
         #[cfg(target_family = "wasm")]
         {
-            if let Some(raw) = self
+            let next_raw = self
                 .raw_events
                 .lock()
                 .map_err(|_| Error::Protocol("JDWP event queue lock poisoned".to_string()))?
-                .pop_front()
-            {
+                .pop_front();
+            if let Some(raw) = next_raw {
                 let mut reader = PacketReader::new(&raw, self.id_sizes());
                 return reader.read_composite_event();
             }
@@ -2280,7 +2280,7 @@ fn read_nested_type_list(r: &mut PacketReader<'_>) -> Result<Vec<NestedTypeInfo>
     Ok(types)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::protocol::{ErrorCode, Event};

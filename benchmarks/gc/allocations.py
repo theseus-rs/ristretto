@@ -93,7 +93,7 @@ def main():
             directory.mkdir()
             command = [binaries[label]["path"], policy, str(args.operations), args.mode]
             if runtime:
-                command = [runtime["path"], "run", *command]
+                command = [runtime["path"], "run", "-W", "component-model-async", "-S", "p3", *command]
             row = {"repeat": repeat, "policy": policy, "binary": label, "command": command, "directory": directory.name}
             with_budget = Budget(args.cgroup_parent, args.rss_mib * 1024**2, 100000)
             try:

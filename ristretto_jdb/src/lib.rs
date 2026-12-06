@@ -9,7 +9,7 @@
 //!
 //! - [`protocol`]: Complete JDWP wire protocol codec (`Packet`, `CommandSet`, `ErrorCode`, `Tag`,
 //!   `EventKind`, `EventModifier`, `CompositeEvent`, `PacketReader`, `PacketWriter`, and JNI type
-//!   signature utilities). Compiles on all targets including `wasm32-wasip2`.
+//!   signature utilities). Compiles on all targets including `wasm32-wasip3`.
 //! - [`transport`]: [`Transport`] trait, [`InMemoryTransport`] (all targets), plus native TCP
 //!   `dt_socket` [`SocketTransport`], [`SocketListener`], and [`LaunchingConnector`].
 //! - [`client`]: Multiplexed [`JdwpClient`] correlating command replies while delivering

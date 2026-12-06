@@ -68,7 +68,8 @@ if (!process.argv.includes('--child')) {
     resolve(specifier, context, next) {
       return next(
         specifier,
-        specifier.startsWith('@bytecodealliance/preview2-shim')
+        specifier.startsWith('@bytecodealliance/preview2-shim') ||
+          specifier.startsWith('@bytecodealliance/preview3-shim')
           ? {
               ...context,
               conditions: context.conditions.filter((condition) => condition !== 'node'),

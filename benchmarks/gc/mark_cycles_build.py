@@ -13,6 +13,8 @@ from paired_measurement import sha256
 
 def compiled_example(messages, source, fixture, target_dir):
     library = (source / 'ristretto_gc/src/lib.rs').resolve()
+    fixture = Path(fixture).resolve()
+    target_dir = Path(target_dir).resolve()
     producers = {}
     for line in messages.splitlines():
         item = json.loads(line)
@@ -116,7 +118,7 @@ def main():
     if args.features:
         command += ['--features', ','.join(args.features)]
     if args.target == 'wasm':
-        command += ['--target', 'wasm32-wasip2']
+        command += ['--target', 'wasm32-wasip3']
     receipt = None
     if args.build:
         if args.output.exists() or binary.exists():

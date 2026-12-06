@@ -662,6 +662,46 @@ struct ReloadEntry {
     drop: bool,
 }
 
+#[cfg(target_family = "wasm")]
+mod wasm_state {
+    #[cfg(target_feature = "atomics")]
+    compile_error!("playground wasm state requires single-threaded wasm (without atomics)");
+
+    /// Instance-global storage that persists across WASI P3 component export calls.
+    ///
+    /// On `wasm32-wasip3`, `wasi-libc` allocates and destroys `thread_local!` storage on each
+    /// component export invocation (`__wasm_task_hook`), which would otherwise drop active
+    /// request futures and cached VM sessions between `start_request`, `poll_request`, and
+    /// subsequent requests.
+    pub(super) struct WasmGlobal<T>(T);
+
+    #[expect(
+        unsafe_code,
+        reason = "wasm32 without atomics is single-threaded; component exports execute sequentially on one instance"
+    )]
+    // SAFETY: Compilation fails above if `target_feature = "atomics"` is enabled, so only a single
+    // thread accesses this static inside a Wasm instance.
+    unsafe impl<T> Sync for WasmGlobal<T> {}
+
+    impl<T> WasmGlobal<T> {
+        pub(super) const fn new(value: T) -> Self {
+            Self(value)
+        }
+
+        pub(super) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+            f(&self.0)
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+static SHELL: wasm_state::WasmGlobal<RefCell<Option<ShellSession>>> =
+    wasm_state::WasmGlobal::new(RefCell::new(None));
+#[cfg(target_family = "wasm")]
+static COMPILER: wasm_state::WasmGlobal<RefCell<Option<CompilerSession>>> =
+    wasm_state::WasmGlobal::new(RefCell::new(None));
+
+#[cfg(not(target_family = "wasm"))]
 thread_local! {
     static SHELL: RefCell<Option<ShellSession>> = const { RefCell::new(None) };
     static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
@@ -821,16 +861,22 @@ mod host_turn;
 )]
 mod component {
     wit_bindgen::generate!({ path: "wit", world: "playground" });
+    use super::wasm_state::WasmGlobal;
     use std::cell::RefCell;
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::OnceLock;
 
     type RequestFuture = Pin<Box<dyn Future<Output = ()>>>;
     struct Engine;
-    thread_local! {
-        static REQUEST: RefCell<Option<RequestFuture>> = const { RefCell::new(None) };
-        static RUNTIME: Result<tokio::runtime::Runtime, std::io::Error> = super::host_turn::runtime();
+    static REQUEST: WasmGlobal<RefCell<Option<RequestFuture>>> =
+        WasmGlobal::new(RefCell::new(None));
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, std::io::Error>> = OnceLock::new();
+
+    fn with_runtime<R>(f: impl FnOnce(&Result<tokio::runtime::Runtime, std::io::Error>) -> R) -> R {
+        f(RUNTIME.get_or_init(super::host_turn::runtime))
     }
+
     impl Guest for Engine {
         fn start_request(request: String) -> bool {
             REQUEST.with(|slot| {
@@ -849,16 +895,24 @@ mod component {
 
         fn poll_request() -> bool {
             REQUEST.with(|slot| {
-                let Ok(mut slot) = slot.try_borrow_mut() else { return false };
-                let Some(request) = slot.as_mut() else { return true };
-                let finished = RUNTIME.with(|runtime| match runtime {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(request) = slot.as_mut() else {
+                    return true;
+                };
+                let finished = with_runtime(|runtime| match runtime {
                     Ok(runtime) => super::host_turn::drive(runtime, request.as_mut()).is_ready(),
                     Err(error) => {
-                        let _result = super::emit(&serde_json::json!({"id": 0, "type": "error", "message": error.to_string()}));
+                        let _result = super::emit(
+                            &serde_json::json!({"id": 0, "type": "error", "message": error.to_string()}),
+                        );
                         true
                     }
                 });
-                if finished { *slot = None; }
+                if finished {
+                    *slot = None;
+                }
                 finished
             })
         }
@@ -874,10 +928,12 @@ mod component {
                     report_busy(&request);
                     return;
                 }
-                RUNTIME.with(|runtime| match runtime {
+                with_runtime(|runtime| match runtime {
                     Ok(runtime) => runtime.block_on(super::handle_request(request.as_bytes())),
                     Err(error) => {
-                        let _result = super::emit(&serde_json::json!({"id": 0, "type": "error", "message": error.to_string()}));
+                        let _result = super::emit(
+                            &serde_json::json!({"id": 0, "type": "error", "message": error.to_string()}),
+                        );
                     }
                 });
             });

@@ -34,7 +34,7 @@ When upgrading Rust, refresh [the toolchain notices](licenses/README.md) alongsi
 `rust-toolchain.toml`; the build rejects notices for a different compiler revision.
 
 ```sh
-rustup target add wasm32-wasip2
+rustup target add wasm32-wasip3
 cd web
 npm ci
 npm run install:jdks

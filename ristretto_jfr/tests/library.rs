@@ -16,6 +16,18 @@ use ristretto_jfr::{
 };
 use tempfile::TempDir;
 
+fn create_tempdir() -> std::io::Result<TempDir> {
+    #[cfg(target_family = "wasm")]
+    {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        TempDir::new_in(base)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TempDir::new()
+    }
+}
+
 /// Builds a rich synthetic JFR v2.1 chunk exercising primitives, all 6 string encodings,
 /// multi-checkpoint chains, nested constant-pool structs (`Thread`, `ThreadGroup`, `Class`,
 /// `ClassLoader`, `Method`, `StackTrace`, `StackFrame`, `Symbol`, `FrameType`), and multiple event types.
@@ -887,7 +899,7 @@ fn test_scrub_ordered_filters_and_multi_chunk_round_trip() {
 
 #[test]
 fn test_disassemble_and_assemble_round_trip() {
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = create_tempdir().expect("tempdir");
     let c1 = build_synthetic_chunk(true, 1_700_000_000_000_000_000, 1_000_000_000);
     let c2 = build_synthetic_chunk(true, 1_700_000_002_000_000_000, 1_000_000_000);
     let c3 = build_synthetic_chunk(true, 1_700_000_004_000_000_000, 1_000_000_000);

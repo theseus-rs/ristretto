@@ -99,14 +99,18 @@ impl Image {
     }
 
     fn from_byte_source(byte_source: ByteSource) -> Result<Self> {
-        let bytes = byte_source.get_bytes(0..HEADER_SIZE)?;
-        let header_bytes = bytes.as_ref();
-        let magic = header_bytes.get(..4).ok_or(Error::InvalidIndex(0))?;
-        let endian = endian_from_magic(magic)?;
-        let header = match endian {
-            Endian::Little => Header::from_bytes::<LittleEndian>(header_bytes)?,
-            Endian::Big => Header::from_bytes::<BigEndian>(header_bytes)?,
+        let (endian, header) = {
+            let bytes = byte_source.get_bytes(0..HEADER_SIZE)?;
+            let header_bytes = bytes.as_ref();
+            let magic = header_bytes.get(..4).ok_or(Error::InvalidIndex(0))?;
+            let endian = endian_from_magic(magic)?;
+            let header = match endian {
+                Endian::Little => Header::from_bytes::<LittleEndian>(header_bytes)?,
+                Endian::Big => Header::from_bytes::<BigEndian>(header_bytes)?,
+            };
+            (endian, header)
         };
+        let byte_source = byte_source.cache_prefix(header.data_offset())?;
 
         Ok(Self {
             endian,

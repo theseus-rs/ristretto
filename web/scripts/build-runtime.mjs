@@ -17,6 +17,7 @@ import { zipSync } from 'fflate';
 import { licenses } from './licenses.mjs';
 import jdks from '../jdks.json' with { type: 'json' };
 import { buildLanguages } from './build-languages.mjs';
+import { optimizeRunner } from './optimize-runner.mjs';
 import { wasiReleaseDirectory } from './wasi-release.mjs';
 
 const playground = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,12 +29,12 @@ const run = (command, args, options = {}) =>
 if (!process.argv.includes('--skip-rust')) {
   run(
     'cargo',
-    ['build', '--locked', '-p', 'ristretto_playground', '--target', 'wasm32-wasip2', '--release'],
+    ['build', '--locked', '-p', 'ristretto_playground', '--target', 'wasm32-wasip3', '--release'],
     {
       env: {
         ...process.env,
         RUSTC_BOOTSTRAP: '1',
-        CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS: '-C link-arg=-zstack-size=8388608',
+        CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS: '-C link-arg=-zstack-size=8388608',
       },
     },
   );
@@ -54,6 +55,7 @@ const { files } = await transpileBytes(
     emitTypescriptDeclarations: true,
   },
 );
+optimizeRunner(files);
 const manifest = {
   jdks: {},
   files: {},

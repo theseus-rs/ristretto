@@ -8,7 +8,7 @@
 //! - Flat 16-byte [`ObjectHeader`] shared by flat JVM objects/arrays and the Rust [`Gc<T>`] facade
 //! - Zero read barrier, 2-instruction flat card-table write barrier (Native) / inline block cards (Wasm32 & Miri),
 //!   and guarded SATB pre-write barrier
-//! - Same single collector across Native JVM (background workers), `WASIp2`, and Browser Wasm (cooperative `step`)
+//! - Same single collector across Native JVM (background workers), `WASIp3`, and Browser Wasm (cooperative `step`)
 
 #![allow(unsafe_code)]
 

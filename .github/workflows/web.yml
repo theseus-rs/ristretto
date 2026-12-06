@@ -94,7 +94,7 @@ jobs:
       - name: Install Rust and WASI target
         run: |
           rustup toolchain install --no-self-update
-          rustup target add wasm32-wasip2
+          rustup target add wasm32-wasip3
 
       - uses: swatinem/rust-cache@v2
 
