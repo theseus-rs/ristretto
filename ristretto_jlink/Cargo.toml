@@ -32,9 +32,9 @@ workspace = true
 [dependencies]
 indexmap = { workspace = true }
 regex = { workspace = true }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.35.0" }
-ristretto_jimage = { path = "../ristretto_jimage", version = "0.35.0", default-features = false }
-ristretto_jmod = { path = "../ristretto_jmod", version = "0.35.0", default-features = false }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0", default-features = false }
+ristretto_jmod = { path = "../ristretto_jmod", version = "0.36.0", default-features = false }
 thiserror = { workspace = true }
 walkdir = { workspace = true }
 zip = { workspace = true, features = ["deflate"] }
