@@ -54,7 +54,23 @@ impl Write for SharedBuffer {
     }
 }
 
-#[tokio::test]
+#[cfg_attr(
+    all(
+        target_endian = "little",
+        not(target_os = "dragonfly"),
+        not(any(target_arch = "mips", target_arch = "mips64"))
+    ),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(
+    any(
+        target_endian = "big",
+        target_os = "dragonfly",
+        target_arch = "mips",
+        target_arch = "mips64"
+    ),
+    tokio::test
+)]
 async fn legacy_doclet_generates_the_same_class_page_as_jdk8() -> Result<(), Box<dyn Error>> {
     let (jdk, _, _) = runtime::version_class_loader(JAVA_8_VERSION).await?;
     let dir = tempfile::tempdir()?;
@@ -78,7 +94,6 @@ async fn legacy_doclet_generates_the_same_class_page_as_jdk8() -> Result<(), Box
     );
     let config = ConfigurationBuilder::new()
         .java_version(JAVA_8_VERSION)
-        .interpreted(true)
         .build()?;
     let tool = Javadoc::new(config).await?;
     assert_eq!(tool.java_major_version(), 8);
@@ -319,10 +334,7 @@ async fn test_generate_html_docs_reuse_and_openjdk_parity() -> Result<(), Box<dy
     let private_out_dir = temp_dir.path().join("docs-private");
     let rectangle_path = write_sample_project(&source_root)?;
 
-    let mut builder = ConfigurationBuilder::new();
-    if cfg!(target_os = "windows") {
-        builder = builder.interpreted(true);
-    }
+    let builder = ConfigurationBuilder::new();
     let javadoc = Javadoc::new(builder.build()?).await?;
     assert!(javadoc.java_major_version() >= JAVA_25.java());
 
@@ -408,9 +420,6 @@ async fn test_streams_exit_codes_and_vm_options() -> Result<(), Box<dyn Error>> 
     let mut builder = ConfigurationBuilder::new()
         .stdout(Arc::new(Mutex::new(stdout_buffer.clone())))
         .stderr(Arc::new(Mutex::new(stderr_buffer.clone())));
-    if cfg!(target_os = "windows") {
-        builder = builder.interpreted(true);
-    }
     builder = apply_vm_options(builder, &parsed.vm_options)?;
     let javadoc = Javadoc::new(builder.build()?).await?;
 

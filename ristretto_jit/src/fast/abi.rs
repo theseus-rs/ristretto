@@ -7,10 +7,11 @@
     reason = "small #[repr(C)] struct field offsets always fit in i32/u32"
 )]
 
+use crate::fast::arena::SharedJitArena;
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Maximum native call depth for fast JIT-to-JIT calls before throwing `StackOverflowError`.
@@ -322,6 +323,10 @@ impl TypeCheckIc {
 /// - `3` = `java/lang/Object.<init>()V` no-op
 /// - `4` = slow VM dispatch fallback
 /// - `5` = populating (claimed via CAS by one thread while publishing target fields)
+/// - `6` = inlined (embedded bytecode fast path valid until invalidated)
+/// - `7` = populating invalidated (slot was invalidated while a writer held `POPULATING`;
+///   the writer still owns exclusive write access and will restore `UNRESOLVED` instead of
+///   publishing its stale target)
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct CallIc {
@@ -339,10 +344,125 @@ impl CallIc {
     pub const POPULATING: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
+    /// Set by [`FastIcTable::reset_calls`] when invalidating a slot currently in [`Self::POPULATING`].
+    pub const POPULATING_INVALIDATED: u32 = 7;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const EXPECTED_TYPE_ID_OFFSET: i32 = offset_of!(Self, expected_type_id) as i32;
     pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
+}
+
+/// Target state committed to a [`CallIc`] slot via [`FastIcTable::try_populate_call`] or
+/// [`CallIcPopulateGuard::commit`].
+pub enum CallIcTarget {
+    /// Static or special direct fast-JIT call target.
+    DirectFast {
+        fn_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+    },
+    /// Monomorphic virtual or interface fast-JIT call guarded by `expected_type_id`.
+    MonomorphicFast {
+        expected_type_id: u32,
+        fn_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+    },
+    /// Elidable `java/lang/Object.<init>()V` invocation.
+    NoopInit,
+    /// Permanently dispatch via the VM slow path until invalidated.
+    SlowOnly,
+}
+
+impl Debug for CallIcTarget {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectFast { fn_ptr, .. } => f
+                .debug_struct("DirectFast")
+                .field("fn_ptr", &(*fn_ptr as *const ()))
+                .finish_non_exhaustive(),
+            Self::MonomorphicFast {
+                expected_type_id,
+                fn_ptr,
+                ..
+            } => f
+                .debug_struct("MonomorphicFast")
+                .field("expected_type_id", expected_type_id)
+                .field("fn_ptr", &(*fn_ptr as *const ()))
+                .finish_non_exhaustive(),
+            Self::NoopInit => f.write_str("NoopInit"),
+            Self::SlowOnly => f.write_str("SlowOnly"),
+        }
+    }
+}
+
+/// Exclusive writer guard for a single [`CallIc`] slot claimed via
+/// [`FastIcTable::begin_populate_call`].
+///
+/// Guarantees that the slot is never left wedged in [`CallIc::POPULATING`] on panic or early
+/// return, and that [`Self::commit`] refuses to publish a stale target if
+/// [`FastIcTable::reset_calls`] invalidated the slot concurrently.
+#[derive(Debug)]
+pub struct CallIcPopulateGuard<'a> {
+    table: &'a FastIcTable,
+    ic: &'a CallIc,
+    committed: bool,
+}
+
+impl CallIcPopulateGuard<'_> {
+    /// Writes target metadata and atomically transitions the slot from [`CallIc::POPULATING`]
+    /// to the resolved state.
+    ///
+    /// Returns `true` if the target was published, or `false` if a concurrent
+    /// [`FastIcTable::reset_calls`] invalidated the slot (in which case the slot is restored to
+    /// [`CallIc::UNRESOLVED`]).
+    #[must_use]
+    pub fn commit(mut self, target: CallIcTarget) -> bool {
+        let next_state = match target {
+            CallIcTarget::DirectFast { fn_ptr, owner } => {
+                self.table.retain_owner(owner);
+                self.ic.fn_ptr.store(fn_ptr, Ordering::Relaxed);
+                CallIc::DIRECT_FAST
+            }
+            CallIcTarget::MonomorphicFast {
+                expected_type_id,
+                fn_ptr,
+                owner,
+            } => {
+                self.table.retain_owner(owner);
+                self.ic
+                    .expected_type_id
+                    .store(expected_type_id, Ordering::Relaxed);
+                self.ic.fn_ptr.store(fn_ptr, Ordering::Relaxed);
+                CallIc::MONOMORPHIC_FAST
+            }
+            CallIcTarget::NoopInit => CallIc::NOOP_INIT,
+            CallIcTarget::SlowOnly => CallIc::SLOW_ONLY,
+        };
+        let committed = self
+            .ic
+            .state
+            .compare_exchange(
+                CallIc::POPULATING,
+                next_state,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if committed {
+            self.committed = true;
+        }
+        // If `compare_exchange` failed, `reset_calls()` transitioned `POPULATING` to
+        // `POPULATING_INVALIDATED`; dropping `self` with `committed == false` restores
+        // `CallIc::UNRESOLVED`.
+        committed
+    }
+}
+
+impl Drop for CallIcPopulateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ic.state.store(CallIc::UNRESOLVED, Ordering::Release);
+        }
+    }
 }
 
 /// Call-kind discriminant passed to `jit_fast_invoke_slow`.
@@ -359,6 +479,9 @@ pub struct FastIcTable {
     pub type_checks: Box<[TypeCheckIc]>,
     pub calls: Box<[CallIc]>,
     pub inline_frames: Box<[InlineFrameEntry]>,
+    /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
+    /// call resolutions from populating [`CallIc`] slots after class redefinition.
+    call_epoch: AtomicU64,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -413,6 +536,7 @@ impl FastIcTable {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             inline_frames: inline_frames.into_boxed_slice(),
+            call_epoch: AtomicU64::new(0),
             owners: Mutex::new(Vec::new()),
         }
     }
@@ -427,12 +551,87 @@ impl FastIcTable {
         guard.push(owner);
     }
 
+    /// Returns the current call-site invalidation epoch for this IC table.
+    ///
+    /// Callers must capture this epoch *before* resolving a target method so
+    /// [`Self::try_populate_call`] / [`Self::begin_populate_call`] can reject stale resolutions if
+    /// [`Self::reset_calls`] runs concurrently (e.g. during class redefinition).
+    #[inline]
+    #[must_use]
+    pub fn call_epoch(&self) -> u64 {
+        self.call_epoch.load(Ordering::Acquire)
+    }
+
+    /// Claims exclusive writer access to `ic` if it is currently [`CallIc::UNRESOLVED`] and no
+    /// call-site invalidation occurred since `expected_epoch` was captured.
+    #[must_use]
+    pub fn begin_populate_call<'a>(
+        &'a self,
+        ic: &'a CallIc,
+        expected_epoch: u64,
+    ) -> Option<CallIcPopulateGuard<'a>> {
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return None;
+        }
+        ic.state
+            .compare_exchange(
+                CallIc::UNRESOLVED,
+                CallIc::POPULATING,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        let guard = CallIcPopulateGuard {
+            table: self,
+            ic,
+            committed: false,
+        };
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Atomically populates `ic` with `target` if the slot is [`CallIc::UNRESOLVED`] and no
+    /// [`Self::reset_calls`] invalidation occurred since `expected_epoch` was captured.
+    pub fn try_populate_call(
+        &self,
+        ic: &CallIc,
+        expected_epoch: u64,
+        target: CallIcTarget,
+    ) -> bool {
+        let Some(guard) = self.begin_populate_call(ic, expected_epoch) else {
+            return false;
+        };
+        guard.commit(target)
+    }
+
     /// Resets all direct call inline-cache slots back to [`CallIc::UNRESOLVED`] (used after
     /// class redefinition or native-method prefix updates).
+    ///
+    /// Increments [`Self::call_epoch`] before scanning slots and transitions any slot currently
+    /// in [`CallIc::POPULATING`] to [`CallIc::POPULATING_INVALIDATED`] so an in-flight resolver
+    /// cannot publish a stale pre-redefinition target after this method returns.
     pub fn reset_calls(&self) {
+        self.call_epoch.fetch_add(1, Ordering::SeqCst);
         for ic in &self.calls {
-            ic.state
-                .store(CallIc::UNRESOLVED, std::sync::atomic::Ordering::Release);
+            let mut cur = ic.state.load(Ordering::Acquire);
+            loop {
+                let target = match cur {
+                    CallIc::UNRESOLVED | CallIc::POPULATING_INVALIDATED => break,
+                    CallIc::POPULATING => CallIc::POPULATING_INVALIDATED,
+                    _ => CallIc::UNRESOLVED,
+                };
+                match ic.state.compare_exchange_weak(
+                    cur,
+                    target,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
             // An active caller may already have read DIRECT_FAST. Keep its target alive
             // and callable until a resolver publishes the next target for this slot.
         }
@@ -477,26 +676,7 @@ pub struct FastFunction {
     arg_kinds: Arc<[FastValueKind]>,
     return_kind: FastValueKind,
     ic_table: Arc<FastIcTable>,
-    module: Arc<FastModuleOwner>,
-}
-
-struct FastModuleOwner {
-    module: Mutex<Option<cranelift::jit::JITModule>>,
-}
-
-impl Drop for FastModuleOwner {
-    fn drop(&mut self) {
-        let module = match self.module.get_mut() {
-            Ok(m) => m,
-            Err(e) => e.into_inner(),
-        };
-        if let Some(module) = module.take() {
-            // SAFETY: this `Arc` is the final owner of the JIT code memory.
-            unsafe {
-                module.free_memory();
-            }
-        }
-    }
+    _arena: Arc<SharedJitArena>,
 }
 
 impl Debug for FastFunction {
@@ -510,7 +690,8 @@ impl Debug for FastFunction {
 }
 
 impl FastFunction {
-    /// Creates a finalized [`FastFunction`] owning its `JITModule` and pinned [`FastIcTable`].
+    /// Creates a finalized [`FastFunction`] sharing ownership of its [`SharedJitArena`] and pinned
+    /// [`FastIcTable`].
     #[must_use]
     pub(crate) fn new(
         entry_point: *const u8,
@@ -518,7 +699,7 @@ impl FastFunction {
         arg_kinds: Vec<FastValueKind>,
         return_kind: FastValueKind,
         ic_table: Arc<FastIcTable>,
-        module: cranelift::jit::JITModule,
+        arena: Arc<SharedJitArena>,
     ) -> Self {
         Self {
             entry_point: entry_point as usize,
@@ -526,9 +707,7 @@ impl FastFunction {
             arg_kinds: Arc::from(arg_kinds),
             return_kind,
             ic_table,
-            module: Arc::new(FastModuleOwner {
-                module: Mutex::new(Some(module)),
-            }),
+            _arena: arena,
         }
     }
 

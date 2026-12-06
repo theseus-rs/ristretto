@@ -50,17 +50,7 @@ async fn common_main() -> ExitCode {
     };
 
     let mut configuration = ConfigurationBuilder::new();
-    // Complex compiler/javadoc diagnostic paths currently expose JIT state corruption on Windows.
-    // Keep the CLI on the interpreter there until the Cranelift ABI boundary is reliable.
-    if cfg!(target_os = "windows") {
-        configuration = configuration.interpreted(true);
-    }
     if let Ok(java_version) = env::var("JAVA_VERSION") {
-        // Java 8's legacy javadoc doclet hits a fast-JIT loop stall during UTF-8 resource copying;
-        // disable fast-JIT batch compilation when targeting Java 8.
-        if ristretto_javadoc::is_java_8_version(&java_version) {
-            configuration = configuration.batch_compilation(false);
-        }
         configuration = configuration.java_version(java_version);
     }
     if let Some(class_path) = env::var_os("CLASSPATH") {

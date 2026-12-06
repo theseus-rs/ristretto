@@ -367,14 +367,6 @@ impl VM {
         configuration: &Configuration,
         metrics: Arc<ristretto_types::VmMetrics>,
     ) -> Option<Compiler> {
-        // Cranelift-generated code currently corrupts JVM state on the Windows ARM64 ABI during
-        // sufficiently complex workloads such as javac. Keep this target on the interpreter until
-        // the JIT ABI boundary is reliable there.
-        if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            warn!("JIT is not supported on Windows ARM64; falling back to interpreter");
-            return None;
-        }
-
         let compiler = Compiler::with_metrics(
             configuration.batch_compilation(),
             configuration.interpreted(),

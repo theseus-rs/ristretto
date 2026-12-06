@@ -3897,6 +3897,7 @@ version = "0.36.0"
 dependencies = [
  "ahash",
  "cranelift",
+ "cranelift-codegen",
  "indexmap",
  "ristretto_classfile",
  "thiserror 2.0.21",

@@ -7,11 +7,7 @@
         target_arch = "riscv64"
     ),
     target_endian = "little",
-    not(any(
-        target_os = "dragonfly",
-        target_os = "solaris",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
+    not(any(target_os = "dragonfly", target_os = "solaris"))
 ))]
 #![expect(
     clippy::panic_in_result_fn,

@@ -393,6 +393,45 @@ impl Compiler {
             target_os = "solaris"
         ))
     ))]
+    fn compile_fast_detached(
+        &self,
+        thread: &Thread,
+        class_file: &ristretto_classfile::ClassFile<'_>,
+        method_def: &ristretto_classfile::Method,
+        class_ptr: usize,
+        method_ptr: usize,
+        inliner: &VmInlineProvider<'_>,
+    ) -> ristretto_jit::Result<ristretto_jit::fast::FastFunction> {
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let heap = crate::fast_jit::flat_heap_abi();
+        // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
+        // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
+        // only reads immutable class/method metadata and never accesses GC heap objects.
+        let compile = || {
+            stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+                self.fast_compiler.compile_with_inliner(
+                    class_file, method_def, class_ptr, method_ptr, heap, &symbols, inliner,
+                )
+            })
+        };
+        if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        }
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
     pub(crate) async fn compile_fast_eager(
         &self,
         vm: &VM,
@@ -439,8 +478,6 @@ impl Compiler {
             class_file: class_file.clone(),
         });
         let inliner = preload_inline_provider(vm, thread, &root_owner, method).await;
-        let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap = crate::fast_jit::flat_heap_abi();
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let compile_started = ristretto_types::metrics::monotonic_now();
@@ -448,13 +485,12 @@ impl Compiler {
         self.execution_recorder.starting(class, method);
         #[cfg(feature = "execution-profile")]
         let started = std::time::Instant::now();
-        let compiled = match self.fast_compiler.compile_with_inliner(
+        let compiled = match self.compile_fast_detached(
+            thread,
             &class_file,
             method.definition(),
             class_ptr,
             method_ptr,
-            heap,
-            &symbols,
             &inliner,
         ) {
             Ok(function) => {
@@ -655,6 +691,9 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
 struct VmInlineProvider<'a> {
     vm: &'a VM,
     allow_inlining: bool,
+    /// Pointer to the root `CompiledClassOwner` when compiling `<clinit>`, allowing the class
+    /// initializer to fold writes to its own `static final` primitive fields while `BeingInitialized`.
+    root_is_clinit_ptr: Option<usize>,
     by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
 }
@@ -877,6 +916,8 @@ async fn preload_inline_provider<'a>(
     VmInlineProvider {
         vm,
         allow_inlining: !can_redefine_classes(vm),
+        root_is_clinit_ptr: (root_method.name() == "<clinit>")
+            .then_some(Arc::as_ptr(root_owner) as usize),
         by_ptr,
         by_name,
     }
@@ -1114,7 +1155,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             .access_flags
             .contains(ristretto_classfile::ClassAccessFlags::FINAL)
             && (layout.instance_size as usize) <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE;
-        let declaring_ptr = Arc::as_ptr(&declaring_class) as usize;
+        let declaring_ptr = self.owner_ptr_for_class(caller_class_ptr, &declaring_class);
         Some(ristretto_jit::fast::ResolvedInstanceField {
             byte_offset,
             is_volatile: flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE),
@@ -1132,15 +1173,27 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
     ) -> Option<ristretto_jit::fast::ResolvedStaticField> {
         let (declaring_class, field) = self.resolve_accessible_field(caller_class_ptr, cp_index)?;
         let flags = field.access_flags();
-        if !flags.contains(ristretto_classfile::FieldAccessFlags::STATIC)
-            || !matches!(declaring_class.is_initialized(), Ok(true))
-        {
+        if !flags.contains(ristretto_classfile::FieldAccessFlags::STATIC) {
+            return None;
+        }
+        let compiling_own_clinit = self.root_is_clinit_ptr == Some(caller_class_ptr)
+            && self
+                .by_ptr
+                .get(&caller_class_ptr)
+                .is_some_and(|caller_owner| Arc::ptr_eq(&caller_owner.class, &declaring_class));
+        let init_ok = matches!(declaring_class.is_initialized(), Ok(true))
+            || (compiling_own_clinit
+                && !matches!(
+                    declaring_class.initialization_state(),
+                    Ok(ristretto_classloader::InitializationState::Failed { .. })
+                ));
+        if !init_ok {
             return None;
         }
         let slot = declaring_class.field_storage_slot(&field).ok()?;
         let storage = declaring_class.static_storage(slot).ok()?;
         let cell_ptr = storage.raw_cell_ptr() as usize;
-        let declaring_ptr = Arc::as_ptr(&declaring_class) as usize;
+        let declaring_ptr = self.owner_ptr_for_class(caller_class_ptr, &declaring_class);
         let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((storage, declaring_class));
         Some(ristretto_jit::fast::ResolvedStaticField {
             cell_ptr,
@@ -1194,6 +1247,21 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
     ))
 ))]
 impl VmInlineProvider<'_> {
+    /// Returns the `*const CompiledClassOwner` pointer identity corresponding to `declaring_class`
+    /// so `FastCompiler`'s `emit.declaring_class_ptr == resolved.declaring_class_ptr` check
+    /// compares matching pointer domains (`*const CompiledClassOwner` vs `*const CompiledClassOwner`).
+    fn owner_ptr_for_class(&self, caller_class_ptr: usize, declaring_class: &Arc<Class>) -> usize {
+        if let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr)
+            && Arc::ptr_eq(&caller_owner.class, declaring_class)
+        {
+            return caller_class_ptr;
+        }
+        self.by_name
+            .get(declaring_class.name())
+            .filter(|owner| Arc::ptr_eq(&owner.class, declaring_class))
+            .map_or(0, |owner| Arc::as_ptr(owner) as usize)
+    }
+
     fn resolve_accessible_field(
         &self,
         caller_class_ptr: usize,
@@ -1264,7 +1332,6 @@ impl VmInlineProvider<'_> {
 mod tests {
     use super::*;
 
-    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mixed_width_duplication_executes_through_fast_jit() -> crate::Result<()> {
         use ristretto_classfile::attributes::{Attribute, Instruction};
@@ -1331,6 +1398,446 @@ mod tests {
             assert_eq!(method.interpreter_entries, 0);
         }
         let _ = vm;
+        Ok(())
+    }
+
+    fn build_final_instance_folding_class() -> crate::Result<Arc<Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags,
+            FieldType, MethodAccessFlags,
+        };
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("FinalInstanceFolding")?;
+        let object_class = pool.add_class("java/lang/Object")?;
+        let object_init_ref = pool.add_method_ref(object_class, "<init>", "()V")?;
+        let field_name = pool.add_utf8("value")?;
+        let field_desc = pool.add_utf8("I")?;
+        let field_ref = pool.add_field_ref(this_class, "value", "I")?;
+        let code_name = pool.add_utf8("Code")?;
+        let init_name = pool.add_utf8("<init>")?;
+        let init_desc = pool.add_utf8("(I)V")?;
+        let read_name = pool.add_utf8("read")?;
+        let read_desc = pool.add_utf8("()I")?;
+        let bad_name = pool.add_utf8("illegalWrite")?;
+        let bad_desc = pool.add_utf8("(I)V")?;
+
+        Ok(Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_25,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+                constant_pool: pool,
+                this_class,
+                super_class: object_class,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PRIVATE | FieldAccessFlags::FINAL,
+                    name_index: field_name,
+                    descriptor_index: field_desc,
+                    field_type: FieldType::Base(BaseType::Int),
+                    attributes: vec![],
+                }],
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: init_name,
+                        descriptor_index: init_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 2,
+                            code: vec![
+                                Instruction::Aload_0,
+                                Instruction::Invokespecial(object_init_ref),
+                                Instruction::Aload_0,
+                                Instruction::Iload_1,
+                                Instruction::Putfield(field_ref),
+                                Instruction::Return,
+                            ],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: read_name,
+                        descriptor_index: read_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 1,
+                            code: vec![
+                                Instruction::Aload_0,
+                                Instruction::Getfield(field_ref),
+                                Instruction::Ireturn,
+                            ],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: bad_name,
+                        descriptor_index: bad_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 2,
+                            code: vec![
+                                Instruction::Aload_0,
+                                Instruction::Iload_1,
+                                Instruction::Putfield(field_ref),
+                                Instruction::Return,
+                            ],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_instance_field_folds_in_init_and_rejects_outside_init() -> crate::Result<()> {
+        use ristretto_classloader::{GcObject, Value};
+        use ristretto_jit::fast::FieldIc;
+        use std::sync::atomic::Ordering;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let class = build_final_instance_folding_class()?;
+        thread.register_class(class.clone()).await?;
+        let class = thread
+            .load_referenced_class(&class, class.java_name())
+            .await?;
+
+        let init_method = class.try_get_method("<init>", "(I)V")?;
+        let read_method = class.try_get_method("read", "()I")?;
+        let bad_method = class.try_get_method("illegalWrite", "(I)V")?;
+
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let init_fn = compiler
+            .compile_fast_eager(&vm, &thread, &class, &init_method)
+            .await
+            .expect("<init> must compile with fast JIT");
+
+        let instance = Value::Object(Some(GcObject::try_new_instance(
+            vm.garbage_collector(),
+            &class,
+        )?));
+        thread
+            .execute(&class, &init_method, &[instance.clone(), Value::Int(42)])
+            .await?;
+
+        // Compile-time folding skips `FieldIc` lookup / `putfield_slow`, so all precounted
+        // field IC slots remain `UNRESOLVED` after `<init>` executes.
+        assert_eq!(init_fn.ic_table().fields.len(), 1);
+        assert_eq!(
+            init_fn
+                .ic_table()
+                .fields
+                .first()
+                .map(|ic| ic.state.load(Ordering::Acquire)),
+            Some(FieldIc::UNRESOLVED)
+        );
+
+        assert_eq!(
+            thread
+                .execute(&class, &read_method, std::slice::from_ref(&instance))
+                .await?,
+            Some(Value::Int(42))
+        );
+
+        // Non-`<init>` writes to a `final` field must NOT fold and must throw `IllegalAccessError`.
+        let err = thread
+            .execute(&class, &bad_method, &[instance, Value::Int(99)])
+            .await
+            .expect_err("non-<init> putfield on final field must throw IllegalAccessError");
+        assert!(
+            err.to_string().contains("IllegalAccessError"),
+            "expected IllegalAccessError, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    fn build_final_static_folding_class() -> crate::Result<Arc<Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags,
+            FieldType, MethodAccessFlags,
+        };
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("FinalStaticFolding")?;
+        let object_class = pool.add_class("java/lang/Object")?;
+        let field_name = pool.add_utf8("ANSWER")?;
+        let field_desc = pool.add_utf8("I")?;
+        let field_ref = pool.add_field_ref(this_class, "ANSWER", "I")?;
+        let code_name = pool.add_utf8("Code")?;
+        let clinit_name = pool.add_utf8("<clinit>")?;
+        let clinit_desc = pool.add_utf8("()V")?;
+        let read_name = pool.add_utf8("read")?;
+        let read_desc = pool.add_utf8("()I")?;
+        let bad_name = pool.add_utf8("illegalWrite")?;
+        let bad_desc = pool.add_utf8("(I)V")?;
+
+        Ok(Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_25,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL,
+                constant_pool: pool,
+                this_class,
+                super_class: object_class,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PUBLIC
+                        | FieldAccessFlags::STATIC
+                        | FieldAccessFlags::FINAL,
+                    name_index: field_name,
+                    descriptor_index: field_desc,
+                    field_type: FieldType::Base(BaseType::Int),
+                    attributes: vec![],
+                }],
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::STATIC,
+                        name_index: clinit_name,
+                        descriptor_index: clinit_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 0,
+                            code: vec![
+                                Instruction::Bipush(77),
+                                Instruction::Putstatic(field_ref),
+                                Instruction::Return,
+                            ],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                        name_index: read_name,
+                        descriptor_index: read_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 0,
+                            code: vec![Instruction::Getstatic(field_ref), Instruction::Ireturn],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                        name_index: bad_name,
+                        descriptor_index: bad_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 1,
+                            code: vec![
+                                Instruction::Iload_0,
+                                Instruction::Putstatic(field_ref),
+                                Instruction::Return,
+                            ],
+                            exception_table: vec![],
+                            attributes: vec![],
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn static_final_field_folds_in_clinit_and_rejects_outside_clinit() -> crate::Result<()> {
+        use ristretto_classloader::Value;
+        use ristretto_jit::fast::StaticIc;
+        use std::sync::atomic::Ordering;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let class = build_final_static_folding_class()?;
+        thread.register_class(class.clone()).await?;
+        let class = thread
+            .load_referenced_class(&class, class.java_name())
+            .await?;
+
+        let clinit_method = class.try_get_method("<clinit>", "()V")?;
+        let read_method = class.try_get_method("read", "()I")?;
+        let bad_method = class.try_get_method("illegalWrite", "(I)V")?;
+
+        thread.initialize_class(&class).await?;
+
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+        let clinit_fn = compiler
+            .compile_fast_eager(&vm, &thread, &class, &clinit_method)
+            .await
+            .expect("<clinit> must compile with fast JIT");
+
+        // `<clinit>` folded its own `static final` primitive `putstatic` at compile time, so the
+        // precounted `StaticIc` slot was never populated via `putstatic_slow`.
+        assert_eq!(clinit_fn.ic_table().statics.len(), 1);
+        assert_eq!(
+            clinit_fn
+                .ic_table()
+                .statics
+                .first()
+                .map(|ic| ic.state.load(Ordering::Acquire)),
+            Some(StaticIc::UNRESOLVED)
+        );
+
+        assert_eq!(
+            thread
+                .execute(&class, &read_method, &[] as &[Value])
+                .await?,
+            Some(Value::Int(77))
+        );
+
+        // Non-`<clinit>` writes to a `static final` field must NOT fold and must throw `IllegalAccessError`.
+        let err = thread
+            .execute(&class, &bad_method, &[Value::Int(88)])
+            .await
+            .expect_err(
+                "non-<clinit> putstatic on static final field must throw IllegalAccessError",
+            );
+        assert!(
+            err.to_string().contains("IllegalAccessError"),
+            "expected IllegalAccessError, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    fn build_gc_detach_compile_class() -> crate::Result<Arc<Class>> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("GcDetachCompileTarget")?;
+        let object_class = pool.add_class("java/lang/Object")?;
+        let code_name = pool.add_utf8("Code")?;
+        let desc_index = pool.add_utf8("(I)I")?;
+
+        let mut methods = Vec::with_capacity(32);
+        for idx in 0..32i16 {
+            let name_index = pool.add_utf8(format!("compute_{idx}"))?;
+            let mut code = vec![
+                Instruction::Iconst_0,
+                Instruction::Istore_1,
+                Instruction::Iload_0,
+            ];
+            for step in 0..40i16 {
+                code.push(Instruction::Sipush(idx + step));
+                code.push(Instruction::Ixor);
+                code.push(Instruction::Iconst_1);
+                code.push(Instruction::Iadd);
+            }
+            code.push(Instruction::Istore_1);
+            code.push(Instruction::Iload_1);
+            code.push(Instruction::Ireturn);
+
+            methods.push(ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index,
+                descriptor_index: desc_index,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 4,
+                    max_locals: 2,
+                    code,
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            });
+        }
+
+        Ok(Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                super_class: object_class,
+                methods,
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gc_handshake_completes_while_attached_thread_compiles_methods() -> crate::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let class = build_gc_detach_compile_class()?;
+        thread.register_class(class.clone()).await?;
+        let class = thread
+            .load_referenced_class(&class, class.java_name())
+            .await?;
+
+        let gc = vm.garbage_collector().clone();
+        let gc_ctx = thread.gc_context().expect("thread has GC context");
+        let compiler = vm.compiler().expect("JIT compiler enabled");
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let collections_during_compile = Arc::new(AtomicUsize::new(0));
+        let max_collect_ms = Arc::new(AtomicUsize::new(0));
+
+        let gc_thread = {
+            let started = Arc::clone(&started);
+            let finished = Arc::clone(&finished);
+            let collections_during_compile = Arc::clone(&collections_during_compile);
+            let max_collect_ms = Arc::clone(&max_collect_ms);
+            std::thread::spawn(move || {
+                while !started.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                while !finished.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    gc.collect();
+                    let elapsed_ms =
+                        usize::try_from(t0.elapsed().as_millis()).unwrap_or(usize::MAX);
+                    max_collect_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
+                    collections_during_compile.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+
+        // Run compilation while this thread is attached (`gc_ctx.scope`), with zero manual
+        // safepoint polls between compilations. `compile_fast_eager` detaches around Cranelift
+        // so concurrent GC handshakes complete promptly without stalling.
+        gc_ctx
+            .scope(async {
+                started.store(true, Ordering::Release);
+                for idx in 0..32 {
+                    let method = class.try_get_method(format!("compute_{idx}"), "(I)I")?;
+                    let function = compiler
+                        .compile_fast_eager(&vm, &thread, &class, &method)
+                        .await;
+                    assert!(function.is_some(), "compute_{idx} must compile");
+                }
+                finished.store(true, Ordering::Release);
+                Ok::<(), crate::Error>(())
+            })
+            .await?;
+
+        gc_thread.join().expect("GC thread panicked");
+        assert!(
+            collections_during_compile.load(Ordering::Relaxed) >= 1,
+            "at least one GC collection should complete during compilation"
+        );
+        assert!(
+            max_collect_ms.load(Ordering::Relaxed) < 2000,
+            "GC handshake stalled during JIT compilation (max={}ms)",
+            max_collect_ms.load(Ordering::Relaxed)
+        );
         Ok(())
     }
 
