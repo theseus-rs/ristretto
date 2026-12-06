@@ -1,0 +1,610 @@
+//! Flat-heap array access and object/array allocation IR emitters.
+
+use super::EmitCtx;
+use super::dispatch::stack_live_refs;
+use crate::Error::InternalError;
+use crate::Result;
+use crate::fast::abi::{AllocIc, FastJitContext};
+use crate::local_variables::LocalVariables;
+use crate::operand_stack::OperandStack;
+use cranelift::codegen::ir::{BlockArg, MemFlagsData};
+use cranelift::prelude::*;
+use ristretto_classfile::attributes::ArrayType;
+
+#[derive(Clone, Copy)]
+pub(super) enum ArrayElemKind {
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    Object,
+}
+
+impl ArrayElemKind {
+    const fn shift(self) -> i64 {
+        match self {
+            Self::Byte => 0,
+            Self::Char | Self::Short => 1,
+            Self::Int | Self::Float => 2,
+            Self::Long | Self::Double | Self::Object => 3,
+        }
+    }
+}
+
+pub(super) fn emit_arraylength(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+) -> Result<()> {
+    let arr = stack.pop_object(builder)?;
+    let refs = stack_live_refs(stack);
+    emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+    let len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        arr,
+        emit.heap.aux_offset as i32,
+    );
+    stack.push_int(builder, len)
+}
+
+pub(super) fn emit_array_load(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    kind: ArrayElemKind,
+) -> Result<()> {
+    let index = stack.pop_int(builder)?;
+    let arr = stack.pop_object(builder)?;
+    let refs = stack_live_refs(stack);
+    emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+
+    let len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        arr,
+        emit.heap.aux_offset as i32,
+    );
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    let ok_block = builder.create_block();
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+
+    builder.switch_to_block(oob_block);
+    emit.shadow.spill(builder, locals, &refs, &[arr], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder.ins().call(
+        emit.helpers.throw_aioobe,
+        &[emit.ctx_ptr, bci_v, index, len],
+    );
+    emit.jump_to_throw(builder, bci);
+
+    builder.switch_to_block(ok_block);
+    let idx64 = builder.ins().uextend(types::I64, index);
+    let byte_off = if kind.shift() == 0 {
+        idx64
+    } else {
+        builder.ins().ishl_imm_s(idx64, kind.shift())
+    };
+    let elem_addr = builder.ins().iadd(arr, byte_off);
+    let hdr_off = emit.heap.header_size as i32;
+    match kind {
+        ArrayElemKind::Byte => {
+            let v = builder
+                .ins()
+                .sload8(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_int(builder, v)
+        }
+        ArrayElemKind::Char => {
+            let v = builder
+                .ins()
+                .uload16(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_int(builder, v)
+        }
+        ArrayElemKind::Short => {
+            let v = builder
+                .ins()
+                .sload16(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_int(builder, v)
+        }
+        ArrayElemKind::Int => {
+            let v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_int(builder, v)
+        }
+        ArrayElemKind::Long => {
+            let v = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_long(builder, v)
+        }
+        ArrayElemKind::Float => {
+            let v = builder
+                .ins()
+                .load(types::F32, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_float(builder, v)
+        }
+        ArrayElemKind::Double => {
+            let v = builder
+                .ins()
+                .load(types::F64, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_double(builder, v)
+        }
+        ArrayElemKind::Object => {
+            let v = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), elem_addr, hdr_off);
+            stack.push_object(builder, v)
+        }
+    }
+}
+
+pub(super) fn emit_prim_array_store(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    kind: ArrayElemKind,
+) -> Result<()> {
+    let val = match kind {
+        ArrayElemKind::Byte | ArrayElemKind::Char | ArrayElemKind::Short | ArrayElemKind::Int => {
+            stack.pop_int(builder)?
+        }
+        ArrayElemKind::Long => stack.pop_long(builder)?,
+        ArrayElemKind::Float => stack.pop_float(builder)?,
+        ArrayElemKind::Double => stack.pop_double(builder)?,
+        ArrayElemKind::Object => {
+            return Err(InternalError(
+                "emit_prim_array_store called for Object array".to_owned(),
+            ));
+        }
+    };
+    let index = stack.pop_int(builder)?;
+    let arr = stack.pop_object(builder)?;
+    let refs = stack_live_refs(stack);
+    emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+
+    let len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        arr,
+        emit.heap.aux_offset as i32,
+    );
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    let ok_block = builder.create_block();
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+
+    builder.switch_to_block(oob_block);
+    emit.shadow.spill(builder, locals, &refs, &[arr], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder.ins().call(
+        emit.helpers.throw_aioobe,
+        &[emit.ctx_ptr, bci_v, index, len],
+    );
+    emit.jump_to_throw(builder, bci);
+
+    builder.switch_to_block(ok_block);
+    let idx64 = builder.ins().uextend(types::I64, index);
+    let byte_off = if kind.shift() == 0 {
+        idx64
+    } else {
+        builder.ins().ishl_imm_s(idx64, kind.shift())
+    };
+    let elem_addr = builder.ins().iadd(arr, byte_off);
+    let hdr_off = emit.heap.header_size as i32;
+    match kind {
+        ArrayElemKind::Byte => {
+            // JVMS §6.5.bastore: mask value & 1 for boolean[], low 8 bits for byte[].
+            let tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                arr,
+                emit.heap.type_id_offset as i32,
+            );
+            let is_bool = builder.ins().icmp_imm_s(
+                IntCC::Equal,
+                tid,
+                i64::from(emit.heap.type_id_boolean_array),
+            );
+            let masked = builder.ins().band_imm_s(val, 1);
+            let stored = builder.ins().select(is_bool, masked, val);
+            builder
+                .ins()
+                .istore8(MemFlagsData::trusted(), stored, elem_addr, hdr_off);
+        }
+        ArrayElemKind::Char | ArrayElemKind::Short => {
+            builder
+                .ins()
+                .istore16(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+        }
+        ArrayElemKind::Int | ArrayElemKind::Long | ArrayElemKind::Float | ArrayElemKind::Double => {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val, elem_addr, hdr_off);
+        }
+        ArrayElemKind::Object => {
+            return Err(InternalError(
+                "emit_prim_array_store called for Object array".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn emit_aastore(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+) -> Result<()> {
+    let val = stack.pop_object(builder)?;
+    let index = stack.pop_int(builder)?;
+    let arr = stack.pop_object(builder)?;
+    let refs = stack_live_refs(stack);
+    emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+
+    let len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        arr,
+        emit.heap.aux_offset as i32,
+    );
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    let bounds_ok = builder.create_block();
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder
+        .ins()
+        .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
+
+    builder.switch_to_block(oob_block);
+    emit.shadow
+        .spill(builder, locals, &refs, &[arr, val], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder.ins().call(
+        emit.helpers.throw_aioobe,
+        &[emit.ctx_ptr, bci_v, index, len],
+    );
+    emit.jump_to_throw(builder, bci);
+
+    builder.switch_to_block(bounds_ok);
+    // Fast store check: `val == null` OR `arr.type_id == Object[]`.
+    let store_fast = builder.create_block();
+    let type_check = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    builder.ins().brif(val, type_check, &[], store_fast, &[]);
+
+    builder.switch_to_block(type_check);
+    let arr_tid = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        arr,
+        emit.heap.type_id_offset as i32,
+    );
+    let obj_arr_tid = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        emit.ctx_ptr,
+        FastJitContext::OBJECT_ARRAY_TYPE_ID_OFFSET,
+    );
+    let is_obj_arr = builder.ins().icmp(IntCC::Equal, arr_tid, obj_arr_tid);
+    builder
+        .ins()
+        .brif(is_obj_arr, store_fast, &[], slow_block, &[]);
+
+    builder.switch_to_block(store_fast);
+    let idx64 = builder.ins().uextend(types::I64, index);
+    let byte_off = builder.ins().ishl_imm_s(idx64, 3);
+    let base = builder
+        .ins()
+        .iadd_imm_s(arr, i64::from(emit.heap.header_size));
+    let slot_addr = builder.ins().iadd(base, byte_off);
+    emit.emit_ref_store_with_barrier(
+        builder,
+        locals,
+        &refs,
+        &[arr, val],
+        arr,
+        slot_addr,
+        val,
+        bci,
+        false,
+        false,
+    )?;
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
+    emit.shadow
+        .spill(builder, locals, &refs, &[arr, val], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder.ins().call(
+        emit.helpers.aastore_slow,
+        &[emit.ctx_ptr, bci_v, arr, index, val],
+    );
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(done_block);
+    Ok(())
+}
+
+pub(super) fn emit_new(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    cp_idx: u16,
+) -> Result<()> {
+    let refs = stack_live_refs(stack);
+    let ic_ptr = emit.next_alloc_ic(builder)?;
+    let state = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let ready = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    builder.append_block_param(done_block, types::I64);
+    builder.ins().brif(ready, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    let type_id = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ic_ptr,
+        AllocIc::TYPE_ID_OFFSET,
+    );
+    let const_size = emit
+        .inliner
+        .resolve_alloc_size(emit.declaring_class_ptr, cp_idx)
+        .map(|sz| sz as usize);
+    let size64 = if let Some(sz) = const_size {
+        builder.ins().iconst(types::I64, sz as i64)
+    } else {
+        let size32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            AllocIc::ALLOC_SIZE_OFFSET,
+        );
+        builder.ins().uextend(types::I64, size32)
+    };
+    let aux_zero = builder.ins().iconst(types::I32, 0);
+    emit.emit_inline_tlab_alloc(
+        builder, size64, const_size, type_id, aux_zero, slow_block, done_block,
+    );
+
+    builder.switch_to_block(slow_block);
+    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let call = builder.ins().call(
+        emit.helpers.alloc_object_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            cp_v,
+            ic_ptr,
+            emit.ic_table_ptr,
+        ],
+    );
+    let obj = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
+
+    builder.switch_to_block(done_block);
+    let result = builder.block_params(done_block)[0];
+    stack.push_object(builder, result)
+}
+
+pub(super) fn emit_newarray(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    atype: &ArrayType,
+) -> Result<()> {
+    let count = stack.pop_int(builder)?;
+    let refs = stack_live_refs(stack);
+    let (type_id_const, shift) = match atype {
+        ArrayType::Boolean => (emit.heap.type_id_boolean_array, 0i64),
+        ArrayType::Byte => (emit.heap.type_id_byte_array, 0i64),
+        ArrayType::Char => (emit.heap.type_id_char_array, 1i64),
+        ArrayType::Short => (emit.heap.type_id_short_array, 1i64),
+        ArrayType::Int => (emit.heap.type_id_int_array, 2i64),
+        ArrayType::Float => (emit.heap.type_id_float_array, 2i64),
+        ArrayType::Long => (emit.heap.type_id_long_array, 3i64),
+        ArrayType::Double => (emit.heap.type_id_double_array, 3i64),
+    };
+    let max_inline_elems =
+        (emit.heap.max_immix_object_size - emit.heap.header_size) >> (shift as u32);
+
+    // Unsigned compare catches BOTH negative counts AND LOS sizes in a single branch!
+    let fast_ok = builder.ins().icmp_imm_s(
+        IntCC::UnsignedLessThanOrEqual,
+        count,
+        i64::from(max_inline_elems),
+    );
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    builder.append_block_param(done_block, types::I64);
+    builder
+        .ins()
+        .brif(fast_ok, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    let cnt64 = builder.ins().uextend(types::I64, count);
+    let payload_bytes = if shift == 0 {
+        cnt64
+    } else {
+        builder.ins().ishl_imm_s(cnt64, shift)
+    };
+    let unaligned = builder
+        .ins()
+        .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
+    let total_size = builder.ins().band_imm_s(unaligned, !15i64);
+    let tid = builder.ins().iconst(types::I32, i64::from(type_id_const));
+    emit.emit_inline_tlab_alloc(
+        builder, total_size, None, tid, count, slow_block, done_block,
+    );
+
+    builder.switch_to_block(slow_block);
+    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let code_v = builder.ins().iconst(types::I32, i64::from(atype.code()));
+    let call = builder.ins().call(
+        emit.helpers.newarray_slow,
+        &[emit.ctx_ptr, bci_v, code_v, count],
+    );
+    let obj = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
+
+    builder.switch_to_block(done_block);
+    let result = builder.block_params(done_block)[0];
+    stack.push_object(builder, result)
+}
+
+pub(super) fn emit_anewarray(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    cp_idx: u16,
+) -> Result<()> {
+    let count = stack.pop_int(builder)?;
+    let refs = stack_live_refs(stack);
+    let ic_ptr = emit.next_alloc_ic(builder)?;
+    let max_inline_elems = (emit.heap.max_immix_object_size - emit.heap.header_size) >> 3;
+
+    let state = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let ready = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));
+    let size_ok = builder.ins().icmp_imm_s(
+        IntCC::UnsignedLessThanOrEqual,
+        count,
+        i64::from(max_inline_elems),
+    );
+    let fast_ok = builder.ins().band(ready, size_ok);
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    builder.append_block_param(done_block, types::I64);
+    builder
+        .ins()
+        .brif(fast_ok, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    let cnt64 = builder.ins().uextend(types::I64, count);
+    let payload_bytes = builder.ins().ishl_imm_s(cnt64, 3);
+    let unaligned = builder
+        .ins()
+        .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
+    let total_size = builder.ins().band_imm_s(unaligned, !15i64);
+    let tid = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ic_ptr,
+        AllocIc::TYPE_ID_OFFSET,
+    );
+    emit.emit_inline_tlab_alloc(
+        builder, total_size, None, tid, count, slow_block, done_block,
+    );
+
+    builder.switch_to_block(slow_block);
+    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let call = builder.ins().call(
+        emit.helpers.anewarray_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            cp_v,
+            count,
+            ic_ptr,
+            emit.ic_table_ptr,
+        ],
+    );
+    let obj = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
+
+    builder.switch_to_block(done_block);
+    let result = builder.block_params(done_block)[0];
+    stack.push_object(builder, result)
+}
+
+pub(super) fn emit_multianewarray(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    cp_idx: u16,
+    dims: u8,
+) -> Result<()> {
+    let slot = emit
+        .call_args_slot
+        .ok_or_else(|| InternalError("missing multianewarray slot".to_owned()))?;
+    let mut popped = Vec::with_capacity(usize::from(dims));
+    for _ in 0..dims {
+        popped.push(stack.pop_int(builder)?);
+    }
+    popped.reverse();
+    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+    for (i, d) in popped.iter().enumerate() {
+        builder
+            .ins()
+            .stack_store(ptr_type, *d, slot, (i * 4) as i32);
+    }
+    let refs = stack_live_refs(stack);
+    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let dims_ptr = builder.ins().stack_addr(ptr_type, slot, 0);
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let dims_len = builder.ins().iconst(types::I32, i64::from(dims));
+    let call = builder.ins().call(
+        emit.helpers.multianewarray_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            cp_v,
+            dims_ptr,
+            dims_len,
+        ],
+    );
+    let obj = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    stack.push_object(builder, obj)
+}

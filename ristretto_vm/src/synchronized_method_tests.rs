@@ -1,9 +1,12 @@
 //! GC ownership at the ordinary synchronized-method dispatch boundary.
 use super::*;
-use crate::ConfigurationBuilder;
-use ristretto_classfile::attributes::Instruction;
+use crate::configuration::VerifyMode;
+use crate::{ConfigurationBuilder, RustValue};
+use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+use ristretto_classloader::Object;
 use ristretto_gc::GarbageCollector;
+use ristretto_intrinsics::get_monitor_id;
 use std::task::{Context, Waker};
 
 // An embedding can transfer its only owner during argument conversion.

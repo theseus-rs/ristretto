@@ -1,6 +1,8 @@
 use super::*;
 use crate::Object;
 use ristretto_classfile::FieldType;
+use ristretto_gc::{GarbageCollector, ReferenceKind};
+use std::borrow::Cow;
 
 fn class(name: &str, parent: Option<&Arc<Class>>, field_name: &str) -> Result<Arc<Class>> {
     class_with_field(name, parent, field_name, "I")

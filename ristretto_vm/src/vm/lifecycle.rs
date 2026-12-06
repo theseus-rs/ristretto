@@ -1,0 +1,418 @@
+use super::VM;
+use crate::Error::InternalError;
+use crate::thread::Thread;
+use crate::{Result, RustValue};
+use ristretto_classfile::ClassAccessFlags;
+use ristretto_classloader::{Class, Value};
+use std::ffi::OsStr;
+use std::fmt::Debug;
+use std::sync::Arc;
+
+impl VM {
+    /// Load a class (e.g. "java.lang.Object").
+    ///
+    /// # Errors
+    ///
+    /// if the class cannot be loaded
+    pub async fn class<S>(&self, class_name: S) -> Result<Arc<Class>>
+    where
+        S: AsRef<str> + Debug + Send,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                thread.class(class_name).await
+            })
+            .await
+    }
+
+    /// Invoke the main method of the main class associated with the VM. Before Java 25, the
+    /// signature must be `public static void main(String[] args)`. Java 25 and later also allow
+    /// non-private static or instance methods, preferring `main(String[])` over `main()`.
+    /// Instance entry points require a non-private no-argument constructor on the main class.
+    ///
+    /// # Errors
+    ///
+    /// - if the main class is not specified
+    /// - if the main class does not specify a main method
+    /// - if the main method cannot be invoked
+    pub async fn invoke_main<S>(&self, parameters: &[S]) -> Result<Option<Value>>
+    where
+        S: AsRef<OsStr> + Debug,
+    {
+        self.local_scheduler
+            .run(async move {
+                self.wait_for_jdwp_start().await?;
+                let Some(main_class_name) = &self.main_class else {
+                    return Err(InternalError("No main class specified".into()));
+                };
+                let main_class = self.class(&main_class_name).await?;
+                let Some(mut target) = main_class.resolve_main_method(self.java_major_version)?
+                else {
+                    return Err(InternalError(
+                        ["No main method found for ", main_class_name].concat(),
+                    ));
+                };
+
+                let thread = self.primordial_thread().await?;
+                let mut arguments = Vec::with_capacity(2);
+                if !target.method.is_static() {
+                    if main_class.is_interface()
+                        || main_class
+                            .class_file()
+                            .access_flags
+                            .contains(ClassAccessFlags::ABSTRACT)
+                    {
+                        return Err(InternalError(
+                            ["Cannot instantiate main class ", main_class_name].concat(),
+                        ));
+                    }
+
+                    let constructor = main_class.object_initializer("()V");
+                    if constructor.is_none_or(|constructor| constructor.is_private()) {
+                        return Err(InternalError(
+                            [
+                                "No non-private no-argument constructor found for ",
+                                main_class_name,
+                            ]
+                            .concat(),
+                        ));
+                    }
+                    arguments.push(thread.object(main_class_name, "", &[] as &[Value]).await?);
+                    // Separately compiled hierarchies can expose an abstract entry point.
+                    target = main_class.select_concrete_method(&target)?;
+                }
+
+                if target.method.descriptor() == "([Ljava/lang/String;)V" {
+                    arguments
+                        .push(ristretto_types::JavaObject::to_object(parameters, &*thread).await?);
+                }
+
+                thread
+                    .execute(&target.declaring_class, &target.method, &arguments)
+                    .await
+            })
+            .await
+    }
+
+    /// Invoke a method.  To invoke a method on an object reference, the object reference must be
+    /// the first parameter in the parameter vector.
+    ///
+    /// # Errors
+    ///
+    /// if the method cannot be invoked
+    pub async fn invoke<C, M>(
+        &self,
+        class: C,
+        method: M,
+        parameters: &[impl RustValue],
+    ) -> Result<Option<Value>>
+    where
+        C: AsRef<str> + Debug + Send + Sync,
+        M: AsRef<str> + Debug + Send + Sync,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                thread.invoke(&class, &method, parameters).await
+            })
+            .await
+    }
+
+    /// Invoke a method.  To invoke a method on an object reference, the object reference must be
+    /// the first parameter in the parameters vector.
+    ///
+    /// # Errors
+    ///
+    /// if the method cannot be invoked
+    pub async fn try_invoke<C, M>(
+        &self,
+        class: C,
+        method: M,
+        parameters: &[impl RustValue],
+    ) -> Result<Value>
+    where
+        C: AsRef<str> + Debug + Send + Sync,
+        M: AsRef<str> + Debug + Send + Sync,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                thread.try_invoke(&class, &method, parameters).await
+            })
+            .await
+    }
+
+    /// Convert a slice of OS strings into a Java `String[]` (`[Ljava/lang/String;`) value.
+    ///
+    /// # Errors
+    ///
+    /// if the primordial thread cannot be found or the Java string array cannot be allocated
+    pub async fn to_string_array<S>(&self, values: &[S]) -> Result<Value>
+    where
+        S: AsRef<OsStr> + Debug,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                ristretto_types::JavaObject::to_object(values, &*thread).await
+            })
+            .await
+    }
+
+    /// Create a new VM Object by invoking the constructor of the specified class.
+    ///
+    /// # Errors
+    ///
+    /// if the object cannot be created
+    pub async fn object<C, M>(
+        &self,
+        class_name: C,
+        descriptor: M,
+        parameters: &[impl RustValue],
+    ) -> Result<Value>
+    where
+        C: AsRef<str> + Debug + Send + Sync,
+        M: AsRef<str> + Debug + Send + Sync,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                thread.object(class_name, descriptor, parameters).await
+            })
+            .await
+    }
+
+    /// Convert a Rust value to a Java object using the VM's primordial thread.
+    ///
+    /// # Errors
+    ///
+    /// if the value cannot be converted to a Java object
+    pub async fn to_object<T>(&self, value: &T) -> Result<Value>
+    where
+        T: ristretto_types::JavaObject<Thread> + ?Sized,
+    {
+        self.local_scheduler
+            .run(async move {
+                let thread = self.primordial_thread().await?;
+                ristretto_types::JavaObject::to_object(value, &*thread).await
+            })
+            .await
+    }
+
+    /// Return the VM's recorded exit status if `Shutdown.halt0` has been invoked.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        let state = ristretto_types::VmExitState::for_vm(self).ok()?;
+        state.exit_code()
+    }
+
+    /// Wait for all non-daemon threads to complete.
+    ///
+    /// This method should be called after the main method returns to ensure all spawned threads
+    /// have completed their execution before the VM shuts down. This is similar to how the JVM
+    /// waits for all non-daemon threads to complete before exiting.
+    ///
+    /// # Errors
+    ///
+    /// if waiting for threads fails
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn wait_for_non_daemon_threads(&self) -> Result<()> {
+        enum NextNonDaemon {
+            Watch(u64, tokio::sync::watch::Receiver<bool>),
+            Join(u64, tokio::task::JoinHandle<()>),
+            Pending,
+            Done,
+        }
+
+        // Poll until all spawned non-daemon threads have completed (or the VM halts)
+        // We check for threads other than the primordial thread (id=1) and skip daemon threads
+        loop {
+            if self.exit_code().is_some() {
+                break;
+            }
+
+            // Observe live non-daemon threads without removing their ThreadHandle or
+            // taking their JoinHandle while they are still running. Keeping both intact
+            // allows LockSupport.unpark(), Thread.interrupt(), stack dumps, and
+            // Shutdown.halt0() to operate cleanly on running threads.
+            let next = {
+                let mut handles = self.thread_handles.write().await;
+                let mut next = NextNonDaemon::Done;
+                let mut target_join_id = None;
+                for (&id, handle) in handles.iter() {
+                    if id != 1 && !handle.daemon {
+                        if let Some(completed) = &handle.completed {
+                            next = NextNonDaemon::Watch(id, completed.clone());
+                            break;
+                        }
+                        if handle.join_handle.is_some() {
+                            target_join_id = Some(id);
+                            break;
+                        }
+                        next = NextNonDaemon::Pending;
+                    }
+                }
+                if let Some(id) = target_join_id
+                    && let Some(mut handle) = handles.remove(&id)
+                    && let Some(join_handle) = handle.join_handle.take()
+                {
+                    next = NextNonDaemon::Join(id, join_handle);
+                }
+                next
+            };
+
+            match next {
+                NextNonDaemon::Watch(id, mut completed) => {
+                    let _ = completed.wait_for(|&done| done).await;
+                    if self.exit_code().is_some() {
+                        break;
+                    }
+                    let join_handle = {
+                        let mut handles = self.thread_handles.write().await;
+                        handles
+                            .remove(&id)
+                            .and_then(|mut handle| handle.join_handle.take())
+                    };
+                    if let Some(join_handle) = join_handle {
+                        let _ = join_handle.await;
+                    }
+                }
+                NextNonDaemon::Join(_id, join_handle) => {
+                    let _ = join_handle.await;
+                }
+                NextNonDaemon::Pending => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                NextNonDaemon::Done => break,
+            }
+        }
+
+        // JVMS §5.7: On normal termination (last non-daemon thread exited without halt),
+        // run registered shutdown hooks via java.lang.Shutdown.shutdown().
+        if self.exit_code().is_none() {
+            let class_loader = self.class_loader.read().await.clone();
+            if class_loader
+                .find_loaded(ristretto_classfile::JavaStr::try_from_str(
+                    "java/lang/Shutdown",
+                )?)
+                .await
+                .is_some()
+            {
+                let thread = self.primordial_thread().await?;
+                match thread
+                    .invoke("java/lang/Shutdown", "shutdown()V", &[] as &[Value])
+                    .await
+                {
+                    Ok(_) | Err(crate::Error::Exit(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        // Emit JVMTI/JDWP VM_DEATH before aborting remaining daemon threads.
+        self.jvmti.fire_vm_death_once();
+        if self.is_debug_active() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Abort all remaining threads (daemon threads, or any threads left after halt)
+        self.abort_remaining_threads(self.exit_code().is_none())
+            .await;
+
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn abort_remaining_threads(&self, daemons_only: bool) {
+        if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
+            exit_state.begin_shutdown();
+        }
+        let mut remaining_handles = Vec::new();
+        {
+            let mut handles = self.thread_handles.write().await;
+            for handle in handles.values_mut() {
+                if !daemons_only || handle.daemon {
+                    handle.abort();
+                    if let Some(join_handle) = handle.join_handle.take() {
+                        remaining_handles.push(join_handle);
+                    }
+                }
+            }
+        }
+        for join_handle in remaining_handles {
+            let _ = join_handle.await;
+        }
+    }
+
+    /// Initiates JVM shutdown (e.g. in response to `SIGINT` or `SIGTERM`), invoking registered
+    /// `Runtime.addShutdownHook` hooks via `java.lang.Shutdown.exit(status)` before halting
+    /// remaining VM threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Error::Exit(code))` when shutdown completes, or an error if invoking
+    /// `java.lang.Shutdown.exit(int)` fails unexpectedly.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn shutdown(&self, status: i32) -> Result<()> {
+        if let Some(code) = self.exit_code() {
+            return Err(crate::Error::Exit(code));
+        }
+
+        let class_loader = self.class_loader.read().await.clone();
+        if class_loader
+            .find_loaded(ristretto_classfile::JavaStr::try_from_str(
+                "java/lang/Shutdown",
+            )?)
+            .await
+            .is_some()
+        {
+            let thread = self.primordial_thread().await?;
+            match thread
+                .invoke("java/lang/Shutdown", "exit(I)V", &[Value::Int(status)])
+                .await
+            {
+                Ok(_) => {}
+                Err(crate::Error::Exit(code)) => return Err(crate::Error::Exit(code)),
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Fallback if java.lang.Shutdown was not loaded or exited without calling halt0.
+        self.jvmti.fire_vm_death_once();
+        self.abort_remaining_threads(false).await;
+        Err(crate::Error::Exit(status))
+    }
+
+    /// Drives cooperative non-daemon tasks to completion, then cancels daemon tasks.
+    /// # Errors
+    /// Reserved for consistency with native task joining.
+    #[cfg(target_family = "wasm")]
+    pub async fn wait_for_non_daemon_threads(&self) -> Result<()> {
+        self.local_scheduler
+            .run(async {
+                loop {
+                    let running = self
+                        .thread_handles
+                        .read()
+                        .await
+                        .values()
+                        .any(|handle| !handle.daemon && handle.abort_handle.is_some());
+                    if !running {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                // Emit JVMTI/JDWP VM_DEATH before aborting remaining daemon threads.
+                self.jvmti.fire_vm_death_once();
+                for handle in self.thread_handles.read().await.values() {
+                    if handle.daemon {
+                        handle.abort();
+                    }
+                }
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+            .await
+    }
+}

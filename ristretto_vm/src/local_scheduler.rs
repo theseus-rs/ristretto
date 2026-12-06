@@ -109,10 +109,7 @@ impl LocalScheduler {
     pub(crate) fn close(self) {
         #[cfg(target_os = "wasi")]
         {
-            let removed = wasi::SETS
-                .try_with(|sets| sets.borrow_mut().remove(&self.id))
-                .ok()
-                .flatten();
+            let removed = wasi::SETS.with(|sets| sets.borrow_mut().remove(&self.id));
             // Dropping the LocalSet cancels its remaining futures and releases GC roots.
             drop(removed);
         }

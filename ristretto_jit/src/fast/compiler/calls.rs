@@ -1,0 +1,632 @@
+//! Method invocation, callee bytecode inlining, and direct JIT-to-JIT call emitters.
+
+use super::dispatch::{
+    emit_bytecode_loop, encode_stack_value_to_u64, field_type_to_stack_type,
+    field_type_to_value_kind, pop_value_by_kind, push_value_by_kind, stack_live_refs,
+};
+use super::{
+    EmitCtx, FastHelpers, IcCursors, InlineProvider, KnownIntrinsic, PendingExceptionDispatch,
+    ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+};
+use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
+use crate::Result;
+use crate::control_flow_graph::{self, StackType};
+use crate::fast::abi::{CallIc, FastIcTable, FastValueKind, FlatHeapAbi, MAX_REG_ARGS};
+use crate::instruction::{CallTarget, call_signature};
+use crate::local_type::LocalType;
+use crate::local_variables::LocalVariables;
+use crate::operand_stack::OperandStack;
+use crate::reference_liveness::ReferenceLiveness;
+use ahash::{AHashMap, AHashSet};
+use cranelift::codegen::ir::{BlockArg, MemFlagsData, SigRef, StackSlot};
+use cranelift::codegen::isa::TargetIsa;
+use cranelift::prelude::*;
+use ristretto_classfile::attributes::Attribute;
+use ristretto_classfile::{ClassFile, FieldType, Method};
+use std::any::Any;
+use std::sync::Arc;
+
+pub(super) fn emit_invoke(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    target: CallTarget,
+) -> Result<()> {
+    // 1. Inline compile-time recognized intrinsics!
+    if let Some(intrinsic) = classify_intrinsic(
+        emit.constant_pool,
+        target,
+        emit.inliner.is_object_init_noop(emit.declaring_class_ptr),
+    ) {
+        match intrinsic {
+            KnownIntrinsic::SystemNanoTime => {
+                let call = builder.ins().call(emit.helpers.nano_time, &[]);
+                let ns = builder.inst_results(call)[0];
+                return stack.push_long(builder, ns);
+            }
+            KnownIntrinsic::LongNumberOfLeadingZeros => {
+                let v = stack.pop_long(builder)?;
+                let lz64 = builder.ins().clz(v);
+                let lz32 = builder.ins().ireduce(types::I32, lz64);
+                return stack.push_int(builder, lz32);
+            }
+            KnownIntrinsic::IntNumberOfLeadingZeros => {
+                let v = stack.pop_int(builder)?;
+                let lz = builder.ins().clz(v);
+                return stack.push_int(builder, lz);
+            }
+            KnownIntrinsic::MathMinInt => {
+                let b = stack.pop_int(builder)?;
+                let a = stack.pop_int(builder)?;
+                let m = builder.ins().smin(a, b);
+                return stack.push_int(builder, m);
+            }
+            KnownIntrinsic::MathMaxInt => {
+                let b = stack.pop_int(builder)?;
+                let a = stack.pop_int(builder)?;
+                let m = builder.ins().smax(a, b);
+                return stack.push_int(builder, m);
+            }
+            KnownIntrinsic::MathMinLong => {
+                let b = stack.pop_long(builder)?;
+                let a = stack.pop_long(builder)?;
+                let m = builder.ins().smin(a, b);
+                return stack.push_long(builder, m);
+            }
+            KnownIntrinsic::MathMaxLong => {
+                let b = stack.pop_long(builder)?;
+                let a = stack.pop_long(builder)?;
+                let m = builder.ins().smax(a, b);
+                return stack.push_long(builder, m);
+            }
+            KnownIntrinsic::ObjectInit => {
+                let recv = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                return Ok(());
+            }
+        }
+    }
+
+    // 2. Inline planned hot callees directly into the caller's Cranelift CFG.
+    let (cp_idx, has_recv, kind_code) = call_target_info(target);
+    let (param_types, ret_type) = call_signature(emit.constant_pool, target)?;
+
+    if let Some(&(child_scope_id, child_inline_frame_id)) =
+        emit.inline_plan.get(&(emit.scope_id, bci))
+    {
+        let mut typed_args: Vec<(StackType, Value)> =
+            Vec::with_capacity(param_types.len() + usize::from(has_recv));
+        for ft in param_types.iter().rev() {
+            let vk = field_type_to_value_kind(ft);
+            let st = field_type_to_stack_type(ft);
+            let val = pop_value_by_kind(builder, stack, vk)?;
+            typed_args.push((st, val));
+        }
+        let recv_val = if has_recv {
+            let r = stack.pop_object(builder)?;
+            typed_args.push((StackType::Reference, r));
+            Some(r)
+        } else {
+            None
+        };
+        typed_args.reverse();
+
+        let remaining_refs = stack_live_refs(stack);
+        if let Some(recv) = recv_val {
+            emit.emit_null_check(builder, locals, &remaining_refs, recv, bci)?;
+        }
+
+        // Capture all live caller roots (strictly dominates every block in the inlined callee).
+        let mut caller_live_roots = emit.shadow.inherited_roots.clone();
+        for local_idx in emit.shadow.liveness.at(bci)? {
+            let v = locals.get_object(builder, local_idx)?;
+            if !caller_live_roots.contains(&v) {
+                caller_live_roots.push(v);
+            }
+        }
+        for &v in &remaining_refs {
+            if !caller_live_roots.contains(&v) {
+                caller_live_roots.push(v);
+            }
+        }
+
+        let inline_done_block = builder.create_block();
+        builder.append_block_param(inline_done_block, types::I64);
+
+        let mut local_lazy_dispatch: Option<Block> = None;
+        let caller_has_handler = matches!(emit.throw_policy, ThrowPolicy::Local) && {
+            let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
+            emit.exception_table
+                .iter()
+                .any(|e| e.range_pc.contains(&pc_u16))
+        };
+
+        let inliner = emit.inliner;
+        let inline_plan = emit.inline_plan;
+        let caller_class_ptr = emit.declaring_class_ptr;
+        let mut emitted_return = false;
+        let mut inline_err: Option<crate::Error> = None;
+        let found = {
+            let mut run_inline =
+                |callee_cf: &ClassFile<'_>,
+                 callee_method: &Method,
+                 callee_class_ptr: usize,
+                 _callee_method_ptr: usize,
+                 _owner: Option<Arc<dyn Any + Send + Sync>>| {
+                    let child_policy = match &mut emit.throw_policy {
+                        ThrowPolicy::LazyDispatch(parent_slot) => {
+                            ThrowPolicy::LazyDispatch(parent_slot)
+                        }
+                        ThrowPolicy::Local if caller_has_handler => {
+                            ThrowPolicy::LazyDispatch(&mut local_lazy_dispatch)
+                        }
+                        ThrowPolicy::Local | ThrowPolicy::DirectEpilogue => {
+                            ThrowPolicy::DirectEpilogue
+                        }
+                    };
+                    match emit_inlined_callee(
+                        emit.isa,
+                        emit.heap,
+                        emit.helpers,
+                        emit.shadow,
+                        emit.ctx_ptr,
+                        emit.ic_table_ptr,
+                        emit.safepoint_flag_ptr,
+                        emit.satb_active_ptr,
+                        emit.card_table_bias,
+                        emit.arena_base,
+                        emit.arena_len,
+                        emit.epilogue_block,
+                        inline_done_block,
+                        emit.call_args_slot,
+                        emit.direct_sigs,
+                        emit.pending_dispatches,
+                        child_policy,
+                        emit.ic_table,
+                        child_scope_id,
+                        child_inline_frame_id,
+                        emit.cursors,
+                        inliner,
+                        inline_plan,
+                        builder,
+                        callee_cf,
+                        callee_method,
+                        callee_class_ptr,
+                        &typed_args,
+                        std::mem::take(&mut caller_live_roots),
+                    ) {
+                        Ok(did_return) => emitted_return = did_return,
+                        Err(err) => inline_err = Some(err),
+                    }
+                };
+            inliner.with_inline_callee(caller_class_ptr, kind_code, cp_idx, &mut run_inline)
+        };
+
+        if let Some(err) = inline_err {
+            return Err(err);
+        }
+        if !found {
+            return Err(InternalError(
+                "planned inline callee unavailable during codegen".to_owned(),
+            ));
+        }
+        if let Some(dispatch_block) = local_lazy_dispatch {
+            emit.pending_dispatches.push(PendingExceptionDispatch {
+                dispatch_block,
+                bci,
+            });
+        }
+        if !emitted_return {
+            return Err(UnsupportedMethod(
+                "inlined callee has no reachable return".to_owned(),
+            ));
+        }
+
+        builder.switch_to_block(inline_done_block);
+        let result_bits = builder.block_params(inline_done_block)[0];
+        if let Some(rt) = ret_type {
+            let vk = field_type_to_value_kind(&rt);
+            push_value_by_kind(builder, stack, vk, result_bits)?;
+        }
+        return Ok(());
+    }
+
+    // 3. General call via per-site CallIc (direct register call_indirect on fast path!).
+    let total_args = param_types.len() + usize::from(has_recv);
+    let mut raw_args = vec![builder.ins().iconst(types::I64, 0); total_args];
+    let mut ref_args = Vec::new();
+    for (pos, ft) in param_types.iter().enumerate().rev() {
+        let vk = field_type_to_value_kind(ft);
+        let val = pop_value_by_kind(builder, stack, vk)?;
+        let encoded = encode_stack_value_to_u64(builder, vk, val);
+        if let Some(slot) = raw_args.get_mut(pos + usize::from(has_recv)) {
+            *slot = encoded;
+        }
+        if vk == FastValueKind::Object {
+            ref_args.push(val);
+        }
+    }
+    let recv_val = if has_recv {
+        let r = stack.pop_object(builder)?;
+        if let Some(slot) = raw_args.first_mut() {
+            *slot = r;
+        }
+        ref_args.push(r);
+        Some(r)
+    } else {
+        None
+    };
+
+    let refs = stack_live_refs(stack);
+    let ic_ptr = emit.next_call_ic(builder)?;
+
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    // Tier 2 inline 128-bit SIMD fast path for hot `jdk/incubator/vector/*Vector` calls,
+    // falling back cleanly to normal `CallIc` dispatch on any guard miss.
+    if crate::fast::simd::supports_simd_128(emit.isa)
+        && let Some(vec_op) = crate::fast::simd::classify_vector_inline_op(
+            emit.constant_pool,
+            target,
+            emit.isa.has_native_fma(),
+        )
+    {
+        let call_ic_fallback = builder.create_block();
+        builder.set_cold_block(call_ic_fallback);
+        crate::fast::simd::emit_vector_inline_fast_path(
+            builder,
+            emit.isa,
+            &emit.heap,
+            emit.ctx_ptr,
+            vec_op,
+            &raw_args,
+            call_ic_fallback,
+            done_block,
+        );
+        builder.switch_to_block(call_ic_fallback);
+    }
+
+    // Spill live refs + call ref arguments ONCE before calling (covers both direct & slow paths!).
+    emit.shadow.spill(builder, locals, &refs, &ref_args, bci)?;
+
+    let state = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+
+    let direct_block = builder.create_block();
+    let mono_block = builder.create_block();
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+
+    if has_recv {
+        // Null-check receiver before direct/monomorphic/noop dispatch (JVMS NPE semantics).
+        let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
+        let is_direct =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+        let check_mono = builder.create_block();
+        builder
+            .ins()
+            .brif(is_direct, direct_block, &[], check_mono, &[]);
+
+        builder.switch_to_block(check_mono);
+        let is_mono =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::MONOMORPHIC_FAST));
+        let check_noop = builder.create_block();
+        builder
+            .ins()
+            .brif(is_mono, mono_block, &[], check_noop, &[]);
+
+        builder.switch_to_block(check_noop);
+        let is_noop = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::NOOP_INIT));
+        let noop_block = builder.create_block();
+        builder
+            .ins()
+            .brif(is_noop, noop_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(noop_block);
+        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(done_block, &[BlockArg::Value(zero)]);
+
+        builder.switch_to_block(mono_block);
+        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+        let actual_tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            recv,
+            emit.heap.type_id_offset as i32,
+        );
+        let expected_tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            CallIc::EXPECTED_TYPE_ID_OFFSET,
+        );
+        let tid_ok = builder.ins().icmp(IntCC::Equal, actual_tid, expected_tid);
+        let mono_call = builder.create_block();
+        builder.ins().brif(tid_ok, mono_call, &[], slow_block, &[]);
+        builder.switch_to_block(mono_call);
+        let fn_ptr = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            CallIc::FN_PTR_OFFSET,
+        );
+        let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+        emit.emit_pending_exception_check(builder, bci);
+        builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+
+        builder.switch_to_block(direct_block);
+        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+    } else {
+        let is_direct =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+        builder
+            .ins()
+            .brif(is_direct, direct_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(direct_block);
+    }
+    let fn_ptr = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ic_ptr,
+        CallIc::FN_PTR_OFFSET,
+    );
+    let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+
+    builder.switch_to_block(slow_block);
+    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+    let args_ptr = if let Some(slot) = emit.call_args_slot {
+        for (i, &arg) in raw_args.iter().enumerate() {
+            builder
+                .ins()
+                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+        }
+        builder.ins().stack_addr(ptr_type, slot, 0)
+    } else {
+        builder.ins().iconst(ptr_type, 0)
+    };
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let nargs_v = builder.ins().iconst(types::I32, total_args as i64);
+    let call = builder.ins().call(
+        emit.helpers.invoke_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            kind_v,
+            cp_v,
+            ic_ptr,
+            emit.ic_table_ptr,
+            args_ptr,
+            nargs_v,
+        ],
+    );
+    let slow_ret = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
+    builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
+
+    builder.switch_to_block(done_block);
+    let result_bits = builder.block_params(done_block)[0];
+    if let Some(rt) = ret_type {
+        let vk = field_type_to_value_kind(&rt);
+        push_value_by_kind(builder, stack, vk, result_bits)?;
+    }
+    Ok(())
+}
+
+fn emit_inlined_callee<'a>(
+    isa: &'a dyn TargetIsa,
+    heap: FlatHeapAbi,
+    helpers: &'a FastHelpers,
+    parent_shadow: &ShadowState,
+    ctx_ptr: Value,
+    ic_table_ptr: Value,
+    safepoint_flag_ptr: Value,
+    satb_active_ptr: Value,
+    card_table_bias: Value,
+    arena_base: Value,
+    arena_len: Value,
+    epilogue_block: Block,
+    inline_done_block: Block,
+    call_args_slot: Option<StackSlot>,
+    direct_sigs: [SigRef; MAX_REG_ARGS + 2],
+    pending_dispatches: &'a mut Vec<PendingExceptionDispatch>,
+    throw_policy: ThrowPolicy<'a>,
+    ic_table: &'a FastIcTable,
+    child_scope_id: usize,
+    child_inline_frame_id: u32,
+    cursors: &'a mut IcCursors,
+    inliner: &'a dyn InlineProvider,
+    inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
+    builder: &mut FunctionBuilder<'_>,
+    callee_cf: &'a ClassFile<'a>,
+    callee_method: &Method,
+    callee_class_ptr: usize,
+    typed_args: &[(StackType, Value)],
+    caller_live_roots: Vec<Value>,
+) -> Result<bool> {
+    let Some((max_stack, instructions, exception_table)) =
+        callee_method.attributes.iter().find_map(|attr| {
+            if let Attribute::Code {
+                max_stack,
+                code,
+                exception_table,
+                ..
+            } = attr
+            {
+                Some((*max_stack, code, exception_table))
+            } else {
+                None
+            }
+        })
+    else {
+        return Err(InternalError(
+            "Inlined callee missing Code attribute".to_owned(),
+        ));
+    };
+
+    let callee_pool = &callee_cf.constant_pool;
+    let (callee_entry, callee_blocks, callee_ref_params) =
+        control_flow_graph::get_blocks(builder, callee_pool, instructions, exception_table)?;
+    let ref_param_set: AHashSet<Value> = callee_ref_params.iter().copied().collect();
+    let callee_block_stack_params: AHashMap<usize, Vec<(Type, bool)>> = callee_blocks
+        .iter()
+        .map(|(&pc, &blk)| {
+            let params = builder
+                .block_params(blk)
+                .iter()
+                .map(|&v| (builder.func.dfg.value_type(v), ref_param_set.contains(&v)))
+                .collect();
+            (pc, params)
+        })
+        .collect();
+
+    builder.ins().jump(callee_entry, &[]);
+    builder.switch_to_block(callee_entry);
+
+    let mut callee_locals = LocalVariables::new();
+    let mut local_idx = 0usize;
+    for &(kind, val) in typed_args {
+        let var = callee_locals.declare(builder, local_idx, kind);
+        builder.def_var(var, val);
+        local_idx += if kind.is_category_two() { 2 } else { 1 };
+    }
+    for ins in instructions {
+        if let Some((index, ft)) = ins.local_type()? {
+            callee_locals.declare(builder, index, field_type_to_stack_type(&ft));
+        }
+    }
+
+    let callee_ref_indices = callee_locals.reference_indices();
+    let callee_liveness =
+        ReferenceLiveness::new(instructions, exception_table, callee_ref_indices)?;
+    let callee_shadow = ShadowState {
+        liveness: callee_liveness,
+        frame_slot: parent_shadow.frame_slot,
+        roots_slot: parent_shadow.roots_slot,
+        capacity: parent_shadow.capacity,
+        inherited_roots: caller_live_roots,
+        inline_frame_id: child_inline_frame_id,
+    };
+
+    let ptr_type = builder.func.dfg.value_type(ctx_ptr);
+    let callee_class_ptr_val = builder.ins().iconst(ptr_type, callee_class_ptr as i64);
+    let callee_method_name = callee_pool
+        .try_get_utf8(callee_method.name_index)?
+        .to_str_lossy();
+    let callee_descriptor = callee_pool.try_get_utf8(callee_method.descriptor_index)?;
+    let (_, callee_ret_type) = FieldType::parse_method_descriptor(callee_descriptor)?;
+    let callee_return_base_type = match callee_ret_type {
+        Some(FieldType::Base(bt)) => Some(bt),
+        _ => None,
+    };
+    let callee_method_kind_flags: i32 = match callee_method_name.as_ref() {
+        "<init>" => 1 << 30,
+        "<clinit>" => 1 << 29,
+        _ => 0,
+    };
+
+    let block_zero = *callee_blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
+    builder.ins().jump(block_zero, &[]);
+    builder.switch_to_block(block_zero);
+
+    let mut callee_stack = OperandStack::with_capacity(max_stack);
+    callee_stack.mark_references(callee_ref_params);
+
+    let mut child_emit = EmitCtx {
+        isa,
+        heap,
+        constant_pool: callee_pool,
+        exception_table,
+        helpers,
+        shadow: &callee_shadow,
+        ctx_ptr,
+        class_ptr: callee_class_ptr_val,
+        declaring_class_ptr: callee_class_ptr,
+        ic_table_ptr,
+        safepoint_flag_ptr,
+        satb_active_ptr,
+        card_table_bias,
+        arena_base,
+        arena_len,
+        epilogue_block,
+        return_block: inline_done_block,
+        return_emitted: false,
+        call_args_slot,
+        direct_sigs,
+        pending_dispatches,
+        throw_policy,
+        ic_table,
+        method_kind_flags: callee_method_kind_flags,
+        return_base_type: callee_return_base_type,
+        scope_id: child_scope_id,
+        cursors,
+        inliner,
+        inline_plan,
+    };
+
+    emit_bytecode_loop(
+        &mut child_emit,
+        builder,
+        &callee_blocks,
+        &callee_block_stack_params,
+        &callee_locals,
+        &mut callee_stack,
+        instructions,
+    )?;
+
+    Ok(child_emit.return_emitted)
+}
+
+fn emit_direct_call_indirect(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    fn_ptr: Value,
+    raw_args: &[Value],
+) -> Result<Value> {
+    if raw_args.len() <= MAX_REG_ARGS {
+        let sig = *emit
+            .direct_sigs
+            .get(raw_args.len())
+            .ok_or_else(|| InternalError("invalid register arity".to_owned()))?;
+        let mut call_args = Vec::with_capacity(raw_args.len() + 1);
+        call_args.push(emit.ctx_ptr);
+        call_args.extend_from_slice(raw_args);
+        let call = builder.ins().call_indirect(sig, fn_ptr, &call_args);
+        Ok(builder.inst_results(call)[0])
+    } else {
+        let slot = emit
+            .call_args_slot
+            .ok_or_else(|| InternalError("missing wide call args slot".to_owned()))?;
+        for (i, &arg) in raw_args.iter().enumerate() {
+            builder
+                .ins()
+                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+        }
+        let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+        let args_ptr = builder.ins().stack_addr(ptr_type, slot, 0);
+        let sig = emit.direct_sigs[MAX_REG_ARGS + 1];
+        let call = builder
+            .ins()
+            .call_indirect(sig, fn_ptr, &[emit.ctx_ptr, args_ptr]);
+        Ok(builder.inst_results(call)[0])
+    }
+}

@@ -1,0 +1,946 @@
+use super::{CLASS_FILE_MAJOR_VERSION_OFFSET, VM};
+use crate::Error::InternalError;
+use crate::call_site_cache::CallSiteCache;
+use crate::field_ref_cache::FieldRefCache;
+use crate::flat_fast::AllocRefCache;
+use crate::intrinsic_methods::MethodRegistry;
+use crate::java_object::JavaObject;
+use crate::jit::Compiler;
+use crate::method_ref_cache::MethodRefCache;
+use crate::module_system::ModuleSystem;
+use crate::monitor::MonitorRegistry;
+use crate::reference_cache::ReferenceCache;
+use crate::string_pool::StringPool;
+use crate::thread::Thread;
+use crate::{Configuration, Result, startup_trace};
+use portable_atomic::AtomicU64;
+use ristretto_classfile::{JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version};
+use ristretto_classloader::manifest::{
+    ADD_EXPORTS, ADD_OPENS, BOOT_CLASS_PATH, CLASS_PATH, LAUNCHER_AGENT_CLASS, MAIN_CLASS,
+};
+use ristretto_classloader::{
+    ClassLoader, ClassLoaderType, ClassPath, ClassPathEntry, Object, Value, runtime,
+};
+use ristretto_gc::GarbageCollector;
+use ristretto_types::handles::{HandleManager, ThreadHandle};
+use ristretto_types::{NativeMemory, ResourceManager, StringFactory};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicI32;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::RwLock;
+use tracing::{debug, warn};
+
+impl VM {
+    /// Create a new VM
+    ///
+    /// # Errors
+    ///
+    /// if the configured class loader already belongs to another hierarchy or the VM cannot be
+    /// created
+    #[expect(
+        clippy::too_many_lines,
+        reason = "VM::new wires bootstrap loaders, module graph, GC, JIT, and subsystem state"
+    )]
+    pub async fn new(mut configuration: Configuration) -> Result<Arc<Self>> {
+        let local_scheduler = crate::local_scheduler::LocalScheduler::new();
+        let result = local_scheduler
+            // Keep the bootstrap state off callers' future stacks on every target.
+            .run(Box::pin(async move {
+                let (java_home, java_version, bootstrap_class_loader) =
+                    Self::create_bootstrap_loader(&configuration).await?;
+                startup_trace!("[vm] bootstrap class loader");
+
+                debug!(
+                    "Java home: {java_home}; version: {java_version}",
+                    java_home = java_home.to_string_lossy()
+                );
+                let java_major_version: u16 =
+                    java_version.split('.').next().unwrap_or("0").parse()?;
+                let java_class_file_version = Self::compute_class_file_version(
+                    java_major_version,
+                    configuration.preview_features(),
+                )?;
+                debug!("Class file version {java_class_file_version}");
+
+                let (class_loader, main_class) =
+                    Self::create_class_loader(&mut configuration, &bootstrap_class_loader).await?;
+                startup_trace!("[vm] system class loader");
+
+                let method_registry = MethodRegistry::new(&java_class_file_version)?;
+                startup_trace!("[vm] method registry");
+
+                let metrics = Arc::new(ristretto_types::VmMetrics::new());
+                let compiler = Self::create_compiler(&configuration, metrics.clone());
+                #[cfg(feature = "execution-profile")]
+                let execution_recorder = compiler.as_ref().map_or_else(
+                    || Arc::new(crate::execution_profile::Recorder::default()),
+                    |compiler| compiler.execution_recorder.clone(),
+                );
+                startup_trace!("[vm] jit compiler");
+
+                let module_system =
+                    ModuleSystem::new(&configuration, &java_home, java_major_version).await?;
+                startup_trace!("[vm] module system");
+
+                let module_config = module_system.resolved_configuration_arc();
+                let mut current_class_loader = Some(class_loader.clone());
+                while let Some(current) = current_class_loader {
+                    current.set_module_configuration(Some(module_config.clone()));
+                    current.set_java_class_file_major(java_class_file_version.major());
+                    current_class_loader = current.parent().await;
+                }
+                startup_trace!("[vm] class loader module config");
+
+                let garbage_collector = configuration
+                    .garbage_collector()
+                    .cloned()
+                    .unwrap_or_else(GarbageCollector::new);
+
+                let vm = Arc::new_cyclic(|vm| Self {
+                    vm: vm.clone(),
+                    local_scheduler,
+                    configuration,
+                    class_loader: Arc::new(RwLock::new(class_loader)),
+                    garbage_collector,
+                    main_class,
+                    java_home,
+                    java_version,
+                    java_major_version,
+                    string_factory: StringFactory::new(&java_class_file_version),
+                    java_class_file_version,
+                    method_registry,
+                    compiler,
+                    #[cfg(feature = "execution-profile")]
+                    execution_recorder,
+                    emergency_oom: OnceLock::new(),
+                    hidden_class_counter: AtomicU64::new(1),
+                    next_thread_id: AtomicU64::new(1),
+                    next_nio_fd: AtomicI32::new(ristretto_types::FIRST_NIO_FD),
+                    native_memory: NativeMemory::new(),
+                    resource_manager: ResourceManager::new(),
+                    metrics,
+                    thread_handles: HandleManager::new(),
+                    file_handles: HandleManager::new(),
+                    #[cfg(not(target_family = "wasm"))]
+                    socket_handles: HandleManager::new(),
+                    member_handles: HandleManager::new(),
+                    string_pool: StringPool::new(),
+                    call_site_cache: CallSiteCache::new(),
+                    resolved_constants: ReferenceCache::new(),
+                    method_ref_cache: MethodRefCache::new(),
+                    field_ref_cache: FieldRefCache::new(),
+                    alloc_ref_cache: AllocRefCache::new(),
+                    object_array_type_id: std::sync::atomic::AtomicU32::new(0),
+                    #[cfg(all(
+                        not(target_family = "wasm"),
+                        target_endian = "little",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    ))]
+                    vector_type_ids: Box::default(),
+                    monitor_registry: MonitorRegistry::new(),
+                    jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
+                    module_system,
+                });
+                startup_trace!("[vm] vm allocation");
+
+                vm.initialize().await?;
+                Ok(vm)
+            }))
+            .await;
+        if result.is_err() {
+            local_scheduler.close();
+        }
+        result
+    }
+
+    /// Creates the bootstrap class loader.
+    async fn create_bootstrap_loader(
+        configuration: &Configuration,
+    ) -> Result<(PathBuf, String, Arc<ClassLoader>)> {
+        let (java_home, java_version, bootstrap_class_loader) =
+            if let Some(java_version) = configuration.java_version() {
+                let (java_home, java_version, bootstrap_class_loader) =
+                    runtime::version_class_loader(java_version).await?;
+                (java_home, java_version, bootstrap_class_loader)
+            } else if let Some(java_home) = configuration.java_home() {
+                let (java_home, java_version, bootstrap_class_loader) =
+                    runtime::home_class_loader(java_home).await?;
+                (java_home, java_version, bootstrap_class_loader)
+            } else {
+                return Err(InternalError(
+                    "Java version or Java home must be specified".to_string(),
+                ));
+            };
+        let bootstrap_class_loader = runtime::prepend_bootstrap_class_path(
+            &bootstrap_class_loader,
+            configuration.bootstrap_class_path(),
+        )
+        .await?;
+        Ok((java_home, java_version, bootstrap_class_loader))
+    }
+
+    /// Computes the class file version.
+    fn compute_class_file_version(
+        java_major_version: u16,
+        preview_features: bool,
+    ) -> Result<Version> {
+        let class_file_minor_version = if preview_features {
+            JAVA_PREVIEW_MINOR_VERSION
+        } else {
+            0
+        };
+        let version = Version::from(
+            java_major_version + CLASS_FILE_MAJOR_VERSION_OFFSET,
+            class_file_minor_version,
+        )?;
+        Ok(version)
+    }
+
+    /// Creates the class loader hierarchy.
+    async fn create_class_loader(
+        configuration: &mut Configuration,
+        bootstrap_class_loader: &Arc<ClassLoader>,
+    ) -> Result<(Arc<ClassLoader>, Option<String>)> {
+        let mut class_path_entries: Vec<ClassPathEntry> =
+            configuration.class_path().iter().cloned().collect();
+        let mut module_cp_paths: Vec<PathBuf> = Vec::new();
+        for module_dir in configuration.module_path() {
+            if module_dir.is_file() || module_dir.join("module-info.class").is_file() {
+                module_cp_paths.push(module_dir.clone());
+            } else if module_dir.is_dir()
+                && let Ok(read_dir) = std::fs::read_dir(module_dir)
+            {
+                let mut child_paths: Vec<PathBuf> = read_dir
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_dir()
+                            || p.extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                    })
+                    .collect();
+                child_paths.sort();
+                module_cp_paths.extend(child_paths);
+            }
+        }
+        if !module_cp_paths.is_empty() {
+            let module_cp = ClassPath::from(&module_cp_paths);
+            class_path_entries.extend(module_cp.iter().cloned());
+        }
+        // Process -javaagent JARs early so their JARs (+ Class-Path) appear on java.class.path
+        // and system_class_loader, and Boot-Class-Path entries appear on bootstrap_class_loader.
+        let agents: Vec<_> = configuration.java_agents().to_vec();
+        for agent in &agents {
+            let jar_path = agent.jar_path();
+            let entry = ClassPathEntry::new(jar_path);
+            configuration.append_class_path_entry(entry.clone());
+            class_path_entries.push(entry.clone());
+            if let ClassPathEntry::Jar(jar) = &entry
+                && let Ok(manifest) = jar.manifest().await
+            {
+                if let Some(boot_cp) = manifest.attribute(BOOT_CLASS_PATH) {
+                    for rel in boot_cp.split_whitespace() {
+                        let resolved = Self::resolve_jar_relative_path(jar_path, rel);
+                        bootstrap_class_loader
+                            .append_class_path_entry(ClassPathEntry::new(&resolved));
+                    }
+                }
+                if let Some(cp_attr) = manifest.attribute(CLASS_PATH) {
+                    for rel in cp_attr.split_whitespace() {
+                        let resolved = Self::resolve_jar_relative_path(jar_path, rel);
+                        let rel_entry = ClassPathEntry::new(&resolved);
+                        configuration.append_class_path_entry(rel_entry.clone());
+                        class_path_entries.push(rel_entry);
+                    }
+                }
+            }
+        }
+
+        let class_path = ClassPath::new(class_path_entries);
+        let system_class_loader = ClassLoader::new_builtin(ClassLoaderType::System, class_path);
+        system_class_loader
+            .set_parent(Some(bootstrap_class_loader.clone()))
+            .await;
+        let mut main_class_name = configuration
+            .main_class()
+            .cloned()
+            .or_else(|| configuration.main_module_class().map(str::to_string));
+
+        let class_loader = if let Some(jar) = configuration.jar() {
+            let jar_class_path = ClassPath::from(&[jar]);
+            let jar_class_loader = ClassLoader::new("jar", jar_class_path);
+            jar_class_loader
+                .set_parent(Some(system_class_loader.clone()))
+                .await;
+
+            // Extract Main-Class, Add-Exports, and Add-Opens from the executable JAR manifest
+            // per the JAR File Specification and JEP 261.
+            let jar_main_class =
+                Self::apply_jar_manifest_attributes(&jar_class_loader, configuration).await?;
+            if main_class_name.is_none() {
+                main_class_name = jar_main_class;
+            }
+
+            jar_class_loader
+        } else {
+            system_class_loader.clone()
+        };
+
+        debug!("classloader: {class_loader}");
+
+        let main_class = main_class_name.map(|name| {
+            debug!("main class: {name}");
+            name
+        });
+
+        Ok((class_loader, main_class))
+    }
+
+    /// Resolves a manifest-relative path (from `Boot-Class-Path` or `Class-Path`) against `jar_path`.
+    fn resolve_jar_relative_path(jar_path: &std::path::Path, relative: &str) -> PathBuf {
+        let rel_path = std::path::Path::new(relative);
+        if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else if let Some(parent) = jar_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent.join(rel_path)
+        } else {
+            rel_path.to_path_buf()
+        }
+    }
+
+    /// Extracts `Main-Class`, `Add-Exports`, and `Add-Opens` from an executable JAR manifest.
+    async fn apply_jar_manifest_attributes(
+        class_loader: &Arc<ClassLoader>,
+        configuration: &mut Configuration,
+    ) -> Result<Option<String>> {
+        let mut main_class = None;
+        for class_path_entry in class_loader.class_path().iter() {
+            if let ClassPathEntry::Jar(jar) = class_path_entry {
+                let manifest = jar.manifest().await?;
+                if main_class.is_none()
+                    && let Some(jar_main_class) = manifest.attribute(MAIN_CLASS)
+                {
+                    main_class = Some(jar_main_class.to_string());
+                }
+                if let Some(exports) = manifest.attribute(ADD_EXPORTS) {
+                    for entry in exports.split_whitespace() {
+                        if let Some((module, package)) = entry.split_once('/')
+                            && !module.is_empty()
+                            && !package.is_empty()
+                        {
+                            configuration.push_add_export(crate::ModuleExport::new(
+                                module,
+                                package,
+                                crate::ALL_UNNAMED,
+                            ));
+                        }
+                    }
+                }
+                if let Some(opens) = manifest.attribute(ADD_OPENS) {
+                    for entry in opens.split_whitespace() {
+                        if let Some((module, package)) = entry.split_once('/')
+                            && !module.is_empty()
+                            && !package.is_empty()
+                        {
+                            configuration.push_add_opens(crate::ModuleOpens::new(
+                                module,
+                                package,
+                                crate::ALL_UNNAMED,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(main_class)
+    }
+
+    /// Creates the JIT compiler.
+    fn create_compiler(
+        configuration: &Configuration,
+        metrics: Arc<ristretto_types::VmMetrics>,
+    ) -> Option<Compiler> {
+        // Cranelift-generated code currently corrupts JVM state on the Windows ARM64 ABI during
+        // sufficiently complex workloads such as javac. Keep this target on the interpreter until
+        // the JIT ABI boundary is reliable there.
+        if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            warn!("JIT is not supported on Windows ARM64; falling back to interpreter");
+            return None;
+        }
+
+        let compiler = Compiler::with_metrics(
+            configuration.batch_compilation(),
+            configuration.interpreted(),
+            metrics,
+        );
+        if compiler.is_some()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            // The JIT relies on `tokio::task::block_in_place` to bridge native helper
+            // callbacks back into async class loading; that requires a multi-thread runtime.
+            // See `ristretto_vm::fast_jit::run_async_gc_safe`.
+            if !matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) {
+                warn!("JIT requires a multi-thread tokio runtime; falling back to interpreter");
+                return None;
+            }
+        }
+        compiler
+    }
+
+    /// Initialize the VM
+    ///
+    /// # Errors
+    ///
+    /// if the VM cannot be initialized
+    async fn initialize(&self) -> Result<()> {
+        self.garbage_collector.start();
+        startup_trace!("[vm] garbage collector started");
+
+        self.initialize_primordial_thread().await?;
+        startup_trace!("[vm] primordial thread");
+
+        let _ = self.class("java.lang.ref.Reference").await?;
+
+        let _ = self.class("java.lang.reflect.AccessibleObject").await?;
+        startup_trace!("[vm] accessible object initialized");
+
+        if self.java_class_file_version >= JAVA_21 {
+            let _ = self.class("java.lang.invoke.MethodHandleNatives").await?;
+            startup_trace!("[vm] method handle natives initialized");
+        }
+
+        if self.java_class_file_version <= JAVA_8 {
+            self.invoke(
+                "java.lang.System",
+                "initializeSystemClass()V",
+                &[] as &[Value],
+            )
+            .await?;
+            startup_trace!("[vm] initialize system class");
+        } else {
+            self.invoke("java.lang.System", "initPhase1()V", &[] as &[Value])
+                .await?;
+            startup_trace!("[vm] init phase 1");
+
+            let phase2_result = self
+                .invoke(
+                    "java.lang.System",
+                    "initPhase2(ZZ)I",
+                    &[Value::Int(1), Value::Int(1)],
+                )
+                .await?;
+            let Some(Value::Int(result)) = phase2_result else {
+                return Err(InternalError(format!(
+                    "System::initPhase2() call failed: {phase2_result:?}"
+                )));
+            };
+            if result != 0 {
+                return Err(InternalError(format!(
+                    "System::initPhase2() call failed: {result}"
+                )));
+            }
+            startup_trace!("[vm] init phase 2");
+
+            self.invoke("java.lang.System", "initPhase3()V", &[] as &[Value])
+                .await?;
+            startup_trace!("[vm] init phase 3");
+
+            if !self.configuration.module_path().is_empty() {
+                self.bind_module_path_modules().await?;
+                startup_trace!("[vm] bind module path modules");
+            }
+
+            if !self.module_system.resolved_configuration().is_empty() {
+                self.register_boot_layer_with_loaders().await;
+                startup_trace!("[vm] boot layer registered with loaders");
+            }
+        }
+
+        let emergency = self
+            .object(
+                "java.lang.OutOfMemoryError",
+                "Ljava/lang/String;",
+                &["Java heap space"],
+            )
+            .await?;
+        let _ = self.emergency_oom.set(emergency);
+
+        self.initialize_java_agents().await?;
+        self.initialize_jvmti_and_jdwp().await?;
+
+        Ok(())
+    }
+
+    /// Initializes configured native JVMTI agents (`-agentpath`/`-agentlib`) and the in-process
+    /// JDWP debugger agent (`-agentlib:jdwp=...` / `-Xrunjdwp:...`) before user code runs.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "JDWP agent startup awaits on non-wasm targets"
+        )
+    )]
+    async fn initialize_jvmti_and_jdwp(&self) -> Result<()> {
+        let has_native = !self.configuration.native_agents().is_empty();
+        let has_jdwp = self.configuration.jdwp().is_some();
+
+        if has_native || has_jdwp {
+            let hooks = ristretto_types::JvmtiHookRegistry::for_vm(self)?;
+            self.jvmti.attach_intrinsic_hooks(&hooks);
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if has_native {
+            let Some(vm_arc) = self.vm.upgrade() else {
+                return Err(InternalError("VM reference unavailable".to_owned()));
+            };
+            self.jvmti.set_phase(crate::jvmti::JvmtiPhase::OnLoad);
+            for spec in self.configuration.native_agents() {
+                let agent =
+                    crate::jvmti::native_abi::LoadedNativeAgent::load(&vm_arc, &self.jvmti, spec)?;
+                self.jvmti.register_native_agent(agent);
+            }
+            startup_trace!("[vm] native JVMTI agents initialized");
+        }
+
+        self.jvmti.set_phase(crate::jvmti::JvmtiPhase::Start);
+        self.jvmti
+            .fire_event(&crate::jvmti::JvmtiEventData::VmStart { thread_id: 1 });
+        self.jvmti.set_phase(crate::jvmti::JvmtiPhase::Live);
+        self.jvmti
+            .fire_event(&crate::jvmti::JvmtiEventData::VmInit { thread_id: 1 });
+
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(jdwp_options) = self.configuration.jdwp() {
+            let Some(vm_arc) = self.vm.upgrade() else {
+                return Err(InternalError("VM reference unavailable".to_owned()));
+            };
+            crate::jdwp::start_agent(vm_arc, jdwp_options.clone()).await?;
+            startup_trace!("[vm] JDWP agent initialized");
+        }
+
+        Ok(())
+    }
+
+    /// Start all configured `-javaagent` agents (`premain`) and any executable JAR
+    /// `Launcher-Agent-Class` (`agentmain`, Java 9+) before `main` runs.
+    async fn initialize_java_agents(&self) -> Result<()> {
+        let agents = self.configuration.java_agents();
+        if !agents.is_empty() {
+            let thread = self.primordial_thread().await?;
+            for agent in agents {
+                let jar_path = agent.jar_path().to_string_lossy();
+                thread.load_agent(&jar_path, agent.options(), false).await?;
+            }
+            startup_trace!("[vm] java agents initialized");
+        }
+
+        if self.java_class_file_version >= JAVA_9
+            && let Some(jar_path) = self.configuration.jar()
+        {
+            let entry = ClassPathEntry::new(jar_path);
+            if let ClassPathEntry::Jar(jar) = &entry
+                && let Ok(manifest) = jar.manifest().await
+                && manifest
+                    .attribute(LAUNCHER_AGENT_CLASS)
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                let thread = self.primordial_thread().await?;
+                let jar_str = jar_path.to_string_lossy();
+                thread.load_agent(&jar_str, None, true).await?;
+                startup_trace!("[vm] launcher agent initialized");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Register the boot layer with class loaders so `ServiceLoader` can discover providers.
+    /// Must be called after `System.initPhase3()` when `ClassLoaders` is fully initialized.
+    async fn register_boot_layer_with_loaders(&self) {
+        let result: Result<()> = async {
+            // Get the boot layer
+            let boot_layer = self
+                .invoke(
+                    "java.lang.ModuleLayer",
+                    "boot()Ljava/lang/ModuleLayer;",
+                    &[] as &[Value],
+                )
+                .await?
+                .unwrap_or(Value::Object(None));
+            if boot_layer.is_null() {
+                warn!("Boot layer is null, skipping registration");
+                return Ok(());
+            }
+
+            // Get boot, platform, and app class loaders
+            let boot_loader = self
+                .invoke(
+                    "jdk.internal.loader.ClassLoaders",
+                    "bootLoader()Ljdk/internal/loader/BuiltinClassLoader;",
+                    &[] as &[Value],
+                )
+                .await?
+                .unwrap_or(Value::Object(None));
+            let platform_loader = self
+                .invoke(
+                    "jdk.internal.loader.ClassLoaders",
+                    "platformClassLoader()Ljava/lang/ClassLoader;",
+                    &[] as &[Value],
+                )
+                .await?
+                .unwrap_or(Value::Object(None));
+            let app_loader = self
+                .invoke(
+                    "jdk.internal.loader.ClassLoaders",
+                    "appClassLoader()Ljava/lang/ClassLoader;",
+                    &[] as &[Value],
+                )
+                .await?
+                .unwrap_or(Value::Object(None));
+
+            debug!(
+                "Registering boot layer with loaders: boot={}, platform={}, app={}",
+                !boot_loader.is_null(),
+                !platform_loader.is_null(),
+                !app_loader.is_null()
+            );
+
+            // Run each sub-operation independently so one failure doesn't prevent the others
+            self.bind_layer_to_loaders(&boot_layer, &boot_loader, &platform_loader, &app_loader)
+                .await;
+            startup_trace!("[vm] boot layer bound to loaders");
+
+            if let Err(e) = self
+                .register_services_catalog(&boot_layer, &boot_loader)
+                .await
+            {
+                warn!("Failed to register services catalog: {e}");
+            }
+            startup_trace!("[vm] boot services catalog registered");
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = result {
+            warn!("Failed to register boot layer with loaders: {e}");
+        }
+    }
+
+    /// Bind the boot layer to each class loader so `ModuleLayer.layers(cl)` includes it.
+    async fn bind_layer_to_loaders(
+        &self,
+        boot_layer: &Value,
+        boot_loader: &Value,
+        platform_loader: &Value,
+        app_loader: &Value,
+    ) {
+        // Note: bindToLoader is package-private in java.lang.ModuleLayer, but
+        // VM.invoke() bypasses Java access checks (intentional for bootstrap).
+        for loader in [boot_loader, platform_loader, app_loader] {
+            if !loader.is_null()
+                && let Err(e) = self
+                    .invoke(
+                        "java.lang.ModuleLayer",
+                        "bindToLoader(Ljava/lang/ClassLoader;)V",
+                        &[boot_layer.clone(), loader.clone()],
+                    )
+                    .await
+            {
+                warn!("Failed to bind boot layer to loader: {e}");
+            }
+        }
+    }
+
+    /// Register modules with the boot loader's `ServicesCatalog` so
+    /// `BootLoader.getServicesCatalog()` returns providers.
+    async fn register_services_catalog(
+        &self,
+        boot_layer: &Value,
+        boot_loader: &Value,
+    ) -> Result<()> {
+        if boot_loader.is_null() {
+            return Ok(());
+        }
+
+        let boot_catalog = self
+            .invoke(
+                "jdk.internal.loader.BootLoader",
+                "getServicesCatalog()Ljdk/internal/module/ServicesCatalog;",
+                &[] as &[Value],
+            )
+            .await?
+            .unwrap_or(Value::Object(None));
+
+        if boot_catalog.is_null() {
+            return Ok(());
+        }
+
+        let resolved_config = self.module_system.resolved_configuration();
+        let modules_with_provides: Vec<String> = resolved_config
+            .modules()
+            .filter(|rm| {
+                !rm.descriptor().provides.is_empty()
+                    && !matches!(
+                        rm.reference().source(),
+                        ristretto_classloader::module::ModuleSource::ModulePath
+                            | ristretto_classloader::module::ModuleSource::Automatic
+                    )
+            })
+            .map(|rm| rm.name().to_string())
+            .collect();
+
+        for module_name in &modules_with_provides {
+            let thread = self.primordial_thread().await?;
+            let name_str: Value = module_name.as_str().to_object(&thread).await?;
+            let module_opt = self
+                .invoke(
+                    "java.lang.ModuleLayer",
+                    "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                    &[boot_layer.clone(), name_str],
+                )
+                .await?
+                .unwrap_or(Value::Object(None));
+
+            if !module_opt.is_null() {
+                let module_val = self
+                    .invoke(
+                        "java.util.Optional",
+                        "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[module_opt, Value::Object(None)],
+                    )
+                    .await?
+                    .unwrap_or(Value::Object(None));
+
+                if !module_val.is_null()
+                    && let Err(error) = self
+                        .invoke(
+                            "jdk.internal.module.ServicesCatalog",
+                            "register(Ljava/lang/Module;)V",
+                            &[boot_catalog.clone(), module_val],
+                        )
+                        .await
+                {
+                    warn!("Failed to register services for module {module_name}: {error}");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Associates resolved `--module-path` modules with the application class loader and registers
+    /// them with `BuiltinClassLoader.loadModule()` so `Class.forName(Module, String)` and
+    /// `ServiceLoader` can load classes from `--module-path` modules.
+    #[expect(clippy::too_many_lines)]
+    async fn bind_module_path_modules(&self) -> Result<()> {
+        let Some(app_loader) = self
+            .invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        if app_loader.is_null() {
+            return Ok(());
+        }
+
+        let resolved = self.module_system.resolved_configuration_arc();
+        let mut module_path_names: Vec<String> = Vec::new();
+        for rm in resolved.modules() {
+            if !matches!(
+                rm.reference().source(),
+                ristretto_classloader::module::ModuleSource::ModulePath
+                    | ristretto_classloader::module::ModuleSource::Automatic
+            ) {
+                continue;
+            }
+            let Some(defined) = self.module_system.get_module(rm.name()) else {
+                continue;
+            };
+            let Some(module_value) = defined.module_object else {
+                continue;
+            };
+            {
+                let mut module_obj = module_value.as_object_mut()?;
+                module_obj.set_value_unchecked("loader", app_loader.clone())?;
+            }
+            module_path_names.push(rm.name().to_string());
+        }
+
+        // Register module references with BuiltinClassLoader so Class.forName(Module, String)
+        // and ServiceLoader can load classes from --module-path modules.
+        if !module_path_names.is_empty() {
+            let thread = self.primordial_thread().await?;
+            let string_array_class = self.class("[Ljava/lang/String;").await?;
+            let empty_strings = Value::try_new_object_async(
+                &self.garbage_collector,
+                ristretto_classloader::Reference::try_from((
+                    string_array_class,
+                    Vec::<Value>::new(),
+                ))?,
+            )
+            .await?;
+            let mut java_paths: Vec<Value> =
+                Vec::with_capacity(self.configuration.module_path().len());
+            for path in self.configuration.module_path() {
+                let path_str = path.to_string_lossy().into_owned();
+                let path_str_val =
+                    ristretto_types::JavaObject::to_object(&path_str, &*thread).await?;
+                if let Some(java_path) = self
+                    .invoke(
+                        "java.nio.file.Paths",
+                        "get(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+                        &[path_str_val, empty_strings.clone()],
+                    )
+                    .await?
+                {
+                    java_paths.push(java_path);
+                }
+            }
+            let path_array_class = self.class("[Ljava/nio/file/Path;").await?;
+            let paths_array = Value::try_new_object_async(
+                &self.garbage_collector,
+                ristretto_classloader::Reference::try_from((path_array_class, java_paths))?,
+            )
+            .await?;
+            if let Some(finder) = self
+                .invoke(
+                    "java.lang.module.ModuleFinder",
+                    "of([Ljava/nio/file/Path;)Ljava/lang/module/ModuleFinder;",
+                    &[paths_array],
+                )
+                .await?
+                && !finder.is_null()
+            {
+                let finder_class_name = finder.as_object_ref()?.class().name().to_string();
+                for name in &module_path_names {
+                    let name_val = ristretto_types::JavaObject::to_object(name, &*thread).await?;
+                    if let Some(opt_ref) = self
+                        .invoke(
+                            &finder_class_name,
+                            "find(Ljava/lang/String;)Ljava/util/Optional;",
+                            &[finder.clone(), name_val],
+                        )
+                        .await?
+                        && let Some(mref) = self
+                            .invoke(
+                                "java.util.Optional",
+                                "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
+                                &[opt_ref, Value::Object(None)],
+                            )
+                            .await?
+                        && !mref.is_null()
+                    {
+                        self.invoke(
+                            "jdk.internal.loader.BuiltinClassLoader",
+                            "loadModule(Ljava/lang/module/ModuleReference;)V",
+                            &[app_loader.clone(), mref],
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Initialize the primordial thread.
+    ///
+    /// # Errors
+    ///
+    /// if the primordial thread cannot be initialized
+    async fn initialize_primordial_thread(&self) -> Result<()> {
+        let thread_id = self.next_thread_id()?;
+        let thread = Thread::new(&self.vm, thread_id);
+        let thread_id = i64::try_from(thread.id())?;
+        // Create the system thread group (no-arg constructor creates system group)
+        let system_group = thread
+            .object("java.lang.ThreadGroup", "", &[] as &[Value])
+            .await?;
+        // Create the main thread group with system as parent, matching JVM behavior
+        let main_name: Value = "main".to_object(&thread).await?;
+        let thread_group = thread
+            .object(
+                "java.lang.ThreadGroup",
+                "Ljava/lang/ThreadGroup;Ljava/lang/String;",
+                &[system_group, main_name],
+            )
+            .await?;
+        let java_version = self.java_class_file_version();
+
+        let thread_class = thread.class("java.lang.Thread").await?;
+        if java_version <= &JAVA_17 {
+            let _ = thread_class.set_static_value("threadSeqNumber", Value::Long(thread_id));
+        }
+        let mut new_thread = Object::new_in_async(&self.garbage_collector, thread_class).await?;
+        new_thread.set_value("eetop", Value::Long(thread_id))?;
+        new_thread.set_value("tid", Value::Long(thread_id))?;
+        let thread_name: Value = "main".to_object(&thread).await?;
+        new_thread.set_value("name", thread_name)?;
+
+        // The internal structure of Thread changed in Java 19
+        if java_version <= &JAVA_17 {
+            new_thread.set_value("daemon", Value::Int(0))?;
+            new_thread.set_value("group", thread_group)?;
+            new_thread.set_value("priority", Value::Int(5))?;
+            new_thread.set_value("stackSize", Value::Long(0))?;
+            new_thread.set_value("threadStatus", Value::Int(4))?; // Runnable
+        } else {
+            let field_holder_class = thread.class("java.lang.Thread$FieldHolder").await?;
+            let mut field_holder =
+                Object::new_in_async(&self.garbage_collector, field_holder_class).await?;
+            field_holder.set_value("daemon", Value::Int(0))?;
+            field_holder.set_value("group", thread_group)?;
+            field_holder.set_value("priority", Value::Int(5))?;
+            field_holder.set_value("stackSize", Value::Long(0))?;
+            field_holder.set_value("threadStatus", Value::Int(4))?; // Runnable
+            let field_holder =
+                Value::try_from_object_async(&self.garbage_collector, field_holder).await?;
+
+            new_thread.set_value("holder", field_holder)?;
+            new_thread.set_value("interrupted", Value::Int(0))?;
+        }
+        // Thread's constructor normally creates the monitor used by NIO's blockedOn().
+        let lock_field = if java_version <= &JAVA_17 {
+            "blockerLock"
+        } else {
+            "interruptLock"
+        };
+        let monitor = Object::new_in_async(
+            &self.garbage_collector,
+            thread.class("java.lang.Object").await?,
+        )
+        .await?;
+        new_thread.set_value(
+            lock_field,
+            Value::try_from_object_async(&self.garbage_collector, monitor).await?,
+        )?;
+
+        thread
+            .set_java_object(
+                Value::try_from_object_async(&self.garbage_collector, new_thread).await?,
+            )
+            .await;
+        self.thread_handles
+            .insert(thread.id(), ThreadHandle::from(thread))
+            .await?;
+
+        Ok(())
+    }
+}

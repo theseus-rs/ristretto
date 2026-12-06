@@ -1,0 +1,605 @@
+//! Lock-free array copy, byte-level CAS, and ordered array element operations on `GcObject`.
+
+use super::wrappers::write_ref_elem_with_foreign;
+use super::{FlatReference, GcObject, primitive_array_element_size};
+use crate::Error::InvalidValueType;
+use crate::{Result, Value};
+use portable_atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+};
+use ristretto_gc::{
+    FlatObjectKind, HEADER_SIZE, HeapRef, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY,
+    TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY,
+    TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
+};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+impl GcObject {
+    /// Performs a lock-free `System.arraycopy` directly on flat Immix array memory.
+    ///
+    /// # Errors
+    /// Returns an error on non-arrays, type mismatch, or out-of-bounds indices.
+    pub fn arraycopy_to(
+        &self,
+        src_pos: usize,
+        dst: &Self,
+        dst_pos: usize,
+        length: usize,
+    ) -> Result<()> {
+        let src_type = self.type_id();
+        let dst_type = dst.type_id();
+        let src_len = self.array_length();
+        let dst_len = dst.array_length();
+        let src_end = src_pos
+            .checked_add(length)
+            .filter(|&e| e <= src_len)
+            .ok_or_else(|| InvalidValueType("source array index out of bounds".to_owned()))?;
+        let dst_end = dst_pos
+            .checked_add(length)
+            .filter(|&e| e <= dst_len)
+            .ok_or_else(|| InvalidValueType("destination array index out of bounds".to_owned()))?;
+        let _ = (src_end, dst_end);
+
+        if let Some(elem_size) = primitive_array_element_size(src_type) {
+            if src_type != dst_type {
+                return Err(InvalidValueType(
+                    "Array types must match for arraycopy".to_owned(),
+                ));
+            }
+            if length == 0 {
+                return Ok(());
+            }
+            let byte_len = length.saturating_mul(elem_size);
+            // SAFETY: bounds verified above; `ptr::copy` handles overlapping same-array copies!
+            unsafe {
+                let src_ptr = ObjectHeader::payload_ptr(self.header).add(src_pos * elem_size);
+                let dst_ptr = ObjectHeader::payload_ptr(dst.header).add(dst_pos * elem_size);
+                std::ptr::copy(src_ptr, dst_ptr, byte_len);
+            }
+            return Ok(());
+        }
+
+        // Reference arrays (`FlatObjectKind::ReferenceArray`).
+        let gc = &dst.collector;
+        let src_desc = self.collector.types().get(src_type);
+        let dst_desc = gc.types().get(dst_type);
+        if !matches!(
+            (src_desc.map(|d| d.kind), dst_desc.map(|d| d.kind)),
+            (
+                Some(FlatObjectKind::ReferenceArray),
+                Some(FlatObjectKind::ReferenceArray)
+            )
+        ) {
+            return Err(InvalidValueType(
+                "source and destination must be arrays".to_owned(),
+            ));
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        let satb = gc.satb_is_active();
+        let src_base = ObjectHeader::payload_ptr(self.header).cast::<AtomicPtr<ObjectHeader>>();
+        let dst_base = ObjectHeader::payload_ptr(dst.header).cast::<AtomicPtr<ObjectHeader>>();
+        let copy_backward = self.header == dst.header && dst_pos > src_pos;
+        if copy_backward {
+            for offset in (0..length).rev() {
+                // SAFETY: bounds checked above.
+                let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
+                // SAFETY: bounds checked above.
+                let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
+                if satb {
+                    let old = dst_slot.swap(val, Ordering::AcqRel);
+                    if !old.is_null() {
+                        gc.write_barrier_ref(HeapRef(dst.header), 0, HeapRef(old));
+                    }
+                } else {
+                    dst_slot.store(val, Ordering::Release);
+                }
+            }
+        } else {
+            for offset in 0..length {
+                // SAFETY: bounds checked above.
+                let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
+                // SAFETY: bounds checked above.
+                let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
+                if satb {
+                    let old = dst_slot.swap(val, Ordering::AcqRel);
+                    if !old.is_null() {
+                        gc.write_barrier_ref(HeapRef(dst.header), 0, HeapRef(old));
+                    }
+                } else {
+                    dst_slot.store(val, Ordering::Release);
+                }
+            }
+        }
+        let start_off = HEADER_SIZE + dst_pos * size_of::<HeapRef>();
+        let end_off = HEADER_SIZE + (dst_pos + length) * size_of::<HeapRef>();
+        // SAFETY: `dst` is rooted and live.
+        unsafe {
+            gc.write_barrier_range(dst.header, start_off, end_off);
+        }
+        Ok(())
+    }
+
+    /// Lock-free hardware atomic CAS of `N` bytes at byte offset `start` in a flat primitive array.
+    ///
+    /// Returns `Ok(None)` if this object is not a primitive array. For naturally aligned 1/2/4/8-byte
+    /// accesses fully within the array, uses hardware `AtomicU{8,16,32,64}::compare_exchange`;
+    /// unaligned or padded tail accesses fall back to a striped lock.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside the primitive array byte bounds.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed-width N branches and masked stripe index 0..64 are statically in-bounds"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles atomic CAS for 1/2/4/8-byte aligned and striped fallback widths inline"
+    )]
+    pub fn compare_exchange_bytes<const N: usize>(
+        &self,
+        start: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Result<Option<[u8; N]>> {
+        static STRIPED: std::sync::OnceLock<[std::sync::Mutex<()>; 64]> =
+            std::sync::OnceLock::new();
+        let Some(elem_size) = primitive_array_element_size(self.type_id()) else {
+            return Ok(None);
+        };
+        let byte_len = self.array_length().saturating_mul(elem_size);
+        if start >= byte_len {
+            return Err(InvalidValueType(
+                "Unsafe atomic access outside array".to_owned(),
+            ));
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        if start.saturating_add(N) <= byte_len && N.is_power_of_two() && start.is_multiple_of(N) {
+            // SAFETY: `start + N <= byte_len` and naturally aligned inside live rooted payload.
+            let ptr = unsafe { base.add(start) };
+            let mut old = [0u8; N];
+            match N {
+                1 => {
+                    // SAFETY: 1-byte aligned inside payload.
+                    let atom = unsafe { &*ptr.cast::<AtomicU8>() };
+                    let exp = expected[0];
+                    let rep = replacement[0];
+                    let prev =
+                        match atom.compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst) {
+                            Ok(v) | Err(v) => v,
+                        };
+                    old[0] = prev;
+                    return Ok(Some(old));
+                }
+                2 => {
+                    // SAFETY: 2-byte aligned inside payload.
+                    let atom = unsafe { &*ptr.cast::<AtomicU16>() };
+                    let exp = u16::from_ne_bytes([expected[0], expected[1]]);
+                    let rep = u16::from_ne_bytes([replacement[0], replacement[1]]);
+                    let prev =
+                        match atom.compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst) {
+                            Ok(v) | Err(v) => v,
+                        };
+                    let bytes = prev.to_ne_bytes();
+                    old[0] = bytes[0];
+                    old[1] = bytes[1];
+                    return Ok(Some(old));
+                }
+                4 => {
+                    // SAFETY: 4-byte aligned inside payload.
+                    let atom = unsafe { &*ptr.cast::<AtomicU32>() };
+                    let exp =
+                        u32::from_ne_bytes([expected[0], expected[1], expected[2], expected[3]]);
+                    let rep = u32::from_ne_bytes([
+                        replacement[0],
+                        replacement[1],
+                        replacement[2],
+                        replacement[3],
+                    ]);
+                    let prev =
+                        match atom.compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst) {
+                            Ok(v) | Err(v) => v,
+                        };
+                    let bytes = prev.to_ne_bytes();
+                    old[..4].copy_from_slice(&bytes);
+                    return Ok(Some(old));
+                }
+                8 => {
+                    // SAFETY: 8-byte aligned inside payload.
+                    let atom = unsafe { &*ptr.cast::<AtomicU64>() };
+                    let exp = u64::from_ne_bytes([
+                        expected[0],
+                        expected[1],
+                        expected[2],
+                        expected[3],
+                        expected[4],
+                        expected[5],
+                        expected[6],
+                        expected[7],
+                    ]);
+                    let rep = u64::from_ne_bytes([
+                        replacement[0],
+                        replacement[1],
+                        replacement[2],
+                        replacement[3],
+                        replacement[4],
+                        replacement[5],
+                        replacement[6],
+                        replacement[7],
+                    ]);
+                    let prev =
+                        match atom.compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst) {
+                            Ok(v) | Err(v) => v,
+                        };
+                    let bytes = prev.to_ne_bytes();
+                    old[..8].copy_from_slice(&bytes);
+                    return Ok(Some(old));
+                }
+                _ => {}
+            }
+        }
+        let locks = STRIPED.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+        let stripe = ((self.header as usize) >> 4) & 63;
+        let _guard = locks[stripe]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = N.min(byte_len - start);
+        let mut old = [0u8; N];
+        // SAFETY: `start + count <= byte_len`, synchronized by stripe lock.
+        unsafe {
+            std::ptr::copy_nonoverlapping(base.add(start), old.as_mut_ptr(), count);
+            if old == expected {
+                std::ptr::copy_nonoverlapping(replacement.as_ptr(), base.add(start), count);
+            }
+        }
+        Ok(Some(old))
+    }
+
+    /// Returns the element count if this object is a primitive or reference array, or `None` for
+    /// non-array object instances.
+    #[inline]
+    #[must_use]
+    pub fn array_len(&self) -> Option<usize> {
+        let type_id = self.type_id();
+        if (TYPE_ID_BOOLEAN_ARRAY..=TYPE_ID_DOUBLE_ARRAY).contains(&type_id) {
+            return Some(self.array_length());
+        }
+        let desc = self.collector.types().get(type_id)?;
+        matches!(desc.kind, FlatObjectKind::ReferenceArray).then(|| self.array_length())
+    }
+
+    /// Hardware atomic element load for any flat primitive or reference array using `ordering`.
+    ///
+    /// # Errors
+    /// Returns an error if this object is not an array or `index` is out of bounds.
+    pub fn array_get_ordered(&self, index: usize, ordering: Ordering) -> Result<Value> {
+        let Some(len) = self.array_len() else {
+            return Err(InvalidValueType("Expected array".to_owned()));
+        };
+        if index >= len {
+            return Err(InvalidValueType(format!(
+                "Array index {index} out of bounds for length {len}"
+            )));
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        match self.type_id() {
+            TYPE_ID_BOOLEAN_ARRAY | TYPE_ID_BYTE_ARRAY => {
+                // SAFETY: 1-byte aligned inside live rooted array payload.
+                let v = unsafe { (&*base.cast::<AtomicI8>().add(index)).load(ordering) };
+                Ok(Value::Int(i32::from(v)))
+            }
+            TYPE_ID_CHAR_ARRAY => {
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                let v = unsafe { (&*base.cast::<AtomicU16>().add(index)).load(ordering) };
+                Ok(Value::Int(i32::from(v)))
+            }
+            TYPE_ID_SHORT_ARRAY => {
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                let v = unsafe { (&*base.cast::<AtomicI16>().add(index)).load(ordering) };
+                Ok(Value::Int(i32::from(v)))
+            }
+            TYPE_ID_INT_ARRAY => {
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                let v = unsafe { (&*base.cast::<AtomicI32>().add(index)).load(ordering) };
+                Ok(Value::Int(v))
+            }
+            TYPE_ID_FLOAT_ARRAY => {
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                let bits = unsafe { (&*base.cast::<AtomicI32>().add(index)).load(ordering) };
+                Ok(Value::Float(f32::from_bits(bits.cast_unsigned())))
+            }
+            TYPE_ID_LONG_ARRAY => {
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                let v = unsafe { (&*base.cast::<AtomicI64>().add(index)).load(ordering) };
+                Ok(Value::Long(v))
+            }
+            TYPE_ID_DOUBLE_ARRAY => {
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                let bits = unsafe { (&*base.cast::<AtomicI64>().add(index)).load(ordering) };
+                Ok(Value::Double(f64::from_bits(bits.cast_unsigned())))
+            }
+            _ => {
+                let ref_ord = if matches!(ordering, Ordering::SeqCst) {
+                    Ordering::SeqCst
+                } else {
+                    Ordering::Acquire
+                };
+                // SAFETY: pointer-aligned inside live rooted reference array payload.
+                let raw =
+                    unsafe { (&*base.cast::<AtomicPtr<ObjectHeader>>().add(index)).load(ref_ord) };
+                if raw.is_null() && self.collector.has_foreign_slots() {
+                    let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
+                    if let Some(any) = self.collector.get_foreign_slot(self.header, byte_offset)
+                        && let Some(obj) = any.downcast_ref::<Self>()
+                    {
+                        return Ok(Value::Object(Some(obj.rooted_clone())));
+                    }
+                }
+                Ok(Value::Object(Self::from_heap_ref_rooted(
+                    &self.collector,
+                    HeapRef::from_header(raw),
+                )))
+            }
+        }
+    }
+
+    /// Hardware atomic element store for any flat primitive or reference array using `ordering`.
+    ///
+    /// # Errors
+    /// Returns an error if this object is not an array, `index` is out of bounds, or `value`
+    /// has an incompatible type.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Java narrowing conversions for boolean/byte/char/short array elements"
+    )]
+    pub fn array_set_ordered(&self, index: usize, value: Value, ordering: Ordering) -> Result<()> {
+        let Some(len) = self.array_len() else {
+            return Err(InvalidValueType("Expected array".to_owned()));
+        };
+        if index >= len {
+            return Err(InvalidValueType(format!(
+                "Array index {index} out of bounds for length {len}"
+            )));
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        match self.type_id() {
+            TYPE_ID_BOOLEAN_ARRAY => {
+                let b = (value.as_i32()? & 1) as i8;
+                // SAFETY: 1-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI8>().add(index)).store(b, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_BYTE_ARRAY => {
+                let b = value.as_i32()? as i8;
+                // SAFETY: 1-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI8>().add(index)).store(b, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_CHAR_ARRAY => {
+                let c = value.as_i32()? as u16;
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicU16>().add(index)).store(c, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_SHORT_ARRAY => {
+                let s = value.as_i32()? as i16;
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI16>().add(index)).store(s, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_INT_ARRAY => {
+                let v = value.as_i32()?;
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI32>().add(index)).store(v, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_FLOAT_ARRAY => {
+                let bits = value.as_f32()?.to_bits().cast_signed();
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI32>().add(index)).store(bits, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_LONG_ARRAY => {
+                let v = value.as_i64()?;
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI64>().add(index)).store(v, ordering);
+                }
+                Ok(())
+            }
+            TYPE_ID_DOUBLE_ARRAY => {
+                let bits = value.as_f64()?.to_bits().cast_signed();
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                unsafe {
+                    (&*base.cast::<AtomicI64>().add(index)).store(bits, ordering);
+                }
+                Ok(())
+            }
+            _ => {
+                let Value::Object(opt) = value else {
+                    return Err(InvalidValueType(
+                        "Reference array element must be an object".to_owned(),
+                    ));
+                };
+                // SAFETY: `index < len` inside live rooted reference array.
+                unsafe {
+                    write_ref_elem_with_foreign(&self.collector, self.header, index, opt.as_ref());
+                }
+                if matches!(ordering, Ordering::SeqCst) {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Lock-free hardware atomic CAS on element `index` of any flat primitive or reference array.
+    ///
+    /// Uses `Ordering::SeqCst` for both success and failure and compares floating-point values
+    /// by raw IEEE-754 bit pattern.
+    ///
+    /// # Errors
+    /// Returns an error if this object is not an array, `index` is out of bounds, or
+    /// `replacement` has an incompatible type.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines,
+        reason = "handles hardware CAS for all 9 JVM flat array element types"
+    )]
+    pub fn array_compare_exchange(
+        &self,
+        index: usize,
+        expected: &Value,
+        replacement: Value,
+    ) -> Result<(Value, bool)> {
+        let Some(len) = self.array_len() else {
+            return Err(InvalidValueType("Expected array".to_owned()));
+        };
+        if index >= len {
+            return Err(InvalidValueType(format!(
+                "Array index {index} out of bounds for length {len}"
+            )));
+        }
+        let base = ObjectHeader::payload_ptr(self.header);
+        match self.type_id() {
+            TYPE_ID_BOOLEAN_ARRAY => {
+                // SAFETY: 1-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI8>().add(index) };
+                let new_val = (replacement.as_i32()? & 1) as i8;
+                let Value::Int(exp_i32) = *expected else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                if exp_i32 != 0 && exp_i32 != 1 {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                }
+                match atom.compare_exchange(
+                    exp_i32 as i8,
+                    new_val,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(old) => Ok((Value::Int(i32::from(old)), true)),
+                    Err(old) => Ok((Value::Int(i32::from(old)), false)),
+                }
+            }
+            TYPE_ID_BYTE_ARRAY => {
+                // SAFETY: 1-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI8>().add(index) };
+                let new_val = replacement.as_i32()? as i8;
+                let Value::Int(exp_i32) = *expected else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                let Ok(exp_val) = i8::try_from(exp_i32) else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                match atom.compare_exchange(exp_val, new_val, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(old) => Ok((Value::Int(i32::from(old)), true)),
+                    Err(old) => Ok((Value::Int(i32::from(old)), false)),
+                }
+            }
+            TYPE_ID_CHAR_ARRAY => {
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicU16>().add(index) };
+                let new_val = replacement.as_i32()? as u16;
+                let Value::Int(exp_i32) = *expected else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                let Ok(exp_val) = u16::try_from(exp_i32) else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                match atom.compare_exchange(exp_val, new_val, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(old) => Ok((Value::Int(i32::from(old)), true)),
+                    Err(old) => Ok((Value::Int(i32::from(old)), false)),
+                }
+            }
+            TYPE_ID_SHORT_ARRAY => {
+                // SAFETY: 2-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI16>().add(index) };
+                let new_val = replacement.as_i32()? as i16;
+                let Value::Int(exp_i32) = *expected else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                let Ok(exp_val) = i16::try_from(exp_i32) else {
+                    return Ok((Value::Int(i32::from(atom.load(Ordering::SeqCst))), false));
+                };
+                match atom.compare_exchange(exp_val, new_val, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(old) => Ok((Value::Int(i32::from(old)), true)),
+                    Err(old) => Ok((Value::Int(i32::from(old)), false)),
+                }
+            }
+            TYPE_ID_INT_ARRAY => {
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI32>().add(index) };
+                let new_val = replacement.as_i32()?;
+                let Value::Int(exp_val) = *expected else {
+                    return Ok((Value::Int(atom.load(Ordering::SeqCst)), false));
+                };
+                match atom.compare_exchange(exp_val, new_val, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(old) => Ok((Value::Int(old), true)),
+                    Err(old) => Ok((Value::Int(old), false)),
+                }
+            }
+            TYPE_ID_FLOAT_ARRAY => {
+                // SAFETY: 4-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI32>().add(index) };
+                let new_bits = replacement.as_f32()?.to_bits().cast_signed();
+                let Value::Float(exp_val) = *expected else {
+                    let cur = f32::from_bits(atom.load(Ordering::SeqCst).cast_unsigned());
+                    return Ok((Value::Float(cur), false));
+                };
+                let exp_bits = exp_val.to_bits().cast_signed();
+                match atom.compare_exchange(exp_bits, new_bits, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(old) => Ok((Value::Float(f32::from_bits(old.cast_unsigned())), true)),
+                    Err(old) => Ok((Value::Float(f32::from_bits(old.cast_unsigned())), false)),
+                }
+            }
+            TYPE_ID_LONG_ARRAY => {
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI64>().add(index) };
+                let new_val = replacement.as_i64()?;
+                let Value::Long(exp_val) = *expected else {
+                    return Ok((Value::Long(atom.load(Ordering::SeqCst)), false));
+                };
+                match atom.compare_exchange(exp_val, new_val, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(old) => Ok((Value::Long(old), true)),
+                    Err(old) => Ok((Value::Long(old), false)),
+                }
+            }
+            TYPE_ID_DOUBLE_ARRAY => {
+                // SAFETY: 8-byte aligned inside live rooted array payload.
+                let atom = unsafe { &*base.cast::<AtomicI64>().add(index) };
+                let new_bits = replacement.as_f64()?.to_bits().cast_signed();
+                let Value::Double(exp_val) = *expected else {
+                    let cur = f64::from_bits(atom.load(Ordering::SeqCst).cast_unsigned());
+                    return Ok((Value::Double(cur), false));
+                };
+                let exp_bits = exp_val.to_bits().cast_signed();
+                match atom.compare_exchange(exp_bits, new_bits, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(old) => Ok((Value::Double(f64::from_bits(old.cast_unsigned())), true)),
+                    Err(old) => Ok((Value::Double(f64::from_bits(old.cast_unsigned())), false)),
+                }
+            }
+            _ => match self.as_reference()? {
+                FlatReference::Array(array) => array.compare_exchange(index, expected, replacement),
+                _ => Err(InvalidValueType("Expected array".to_owned())),
+            },
+        }
+    }
+}

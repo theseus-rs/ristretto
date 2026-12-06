@@ -1,0 +1,241 @@
+use super::REFERENCE_SIZE;
+use crate::java::lang::thread::{ThreadState, set_thread_status};
+use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThanOrEqual};
+use ristretto_classfile::{JAVA_11, JAVA_17};
+use ristretto_classloader::{FlatReferenceMut, Value};
+use ristretto_macros::intrinsic_method;
+use ristretto_types::{Parameters, Result, Thread, VM};
+use std::sync::Arc;
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.addressSize0()I", Equal(JAVA_11))]
+pub fn address_size_0<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    let pointer_size = i32::try_from(REFERENCE_SIZE)?;
+    Ok(Some(Value::Int(pointer_size)))
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.fullFence()V", GreaterThanOrEqual(JAVA_11))]
+pub fn full_fence<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(None)
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.getLoadAverage0([DI)I",
+    GreaterThanOrEqual(JAVA_11)
+)]
+pub fn get_load_average_0<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let nelems = parameters.pop_int()?;
+    let Some(reference) = parameters.pop_reference()? else {
+        return Ok(Some(Value::Int(-1)));
+    };
+
+    #[cfg(not(target_family = "wasm"))]
+    let averages = {
+        let Ok(load_avg) = sysinfo::System::load_average() else {
+            return Ok(Some(Value::Int(-1)));
+        };
+        [load_avg.one, load_avg.five, load_avg.fifteen]
+    };
+    #[cfg(target_family = "wasm")]
+    let averages: [f64; 3] = [0.0, 0.0, 0.0];
+
+    let mut guard = reference.as_reference_mut()?;
+    let FlatReferenceMut::DoubleArray(array) = &mut guard else {
+        return Ok(Some(Value::Int(-1)));
+    };
+
+    if nelems < 0 {
+        return Ok(Some(Value::Int(0)));
+    }
+    let nelems = usize::try_from(nelems)?;
+    let count = std::cmp::min(nelems, std::cmp::min(3, array.len()));
+    for (slot, average) in array.iter_mut().zip(averages.iter()).take(count) {
+        *slot = *average;
+    }
+
+    Ok(Some(Value::Int(i32::try_from(count)?)))
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.isBigEndian0()Z", Equal(JAVA_11))]
+pub fn is_big_endian_0<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    let big_endian = cfg!(target_endian = "big");
+    Ok(Some(Value::from(big_endian)))
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.loadFence()V", Between(JAVA_11, JAVA_17))]
+pub fn load_fence<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    Ok(None)
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.pageSize()I", Equal(JAVA_11))]
+pub fn page_size<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    let page_size;
+
+    #[cfg(target_os = "macos")]
+    {
+        page_size = 16_384;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The page size is typically 4096 bytes on most systems.
+        page_size = 4_096;
+    }
+
+    Ok(Some(Value::Int(page_size)))
+}
+
+struct ParkGuard<'a> {
+    carrier: Value,
+    metrics: &'a ristretto_types::ThreadMetrics,
+    track_time: bool,
+    started_at: Option<std::time::Instant>,
+}
+
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        let _ = set_thread_status(&self.carrier, ThreadState::RUNNABLE);
+        let elapsed_ns = self.started_at.map_or(0, |s| {
+            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        self.metrics.record_waited(elapsed_ns, self.track_time);
+    }
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.park(ZJ)V", GreaterThanOrEqual(JAVA_11))]
+pub async fn park<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let raw_time = parameters.pop_long()?;
+    let is_absolute = parameters.pop_bool()?;
+    if raw_time < 0 {
+        return Ok(None);
+    }
+    let time = u64::try_from(raw_time)?;
+    let carrier_object = thread.carrier_object().await;
+    let track_time = thread.vm().is_ok_and(|vm| {
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let state = if time == 0 {
+        ThreadState::WAITING
+    } else {
+        ThreadState::TIMED_WAITING
+    };
+    let _ = set_thread_status(&carrier_object, state);
+    let _guard = ParkGuard {
+        carrier: carrier_object,
+        metrics: thread.metrics(),
+        track_time,
+        started_at: if track_time {
+            ristretto_types::metrics::monotonic_now()
+        } else {
+            None
+        },
+    };
+    thread.park(is_absolute, time).await?;
+    Ok(None)
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.registerNatives()V",
+    GreaterThanOrEqual(JAVA_11)
+)]
+pub async fn register_natives<T: Thread + 'static>(
+    thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    if vm.java_major_version() >= JAVA_17.java() {
+        let class = thread.class("jdk.internal.misc.UnsafeConstants").await?;
+        let address_size = i32::try_from(REFERENCE_SIZE)?;
+        class.set_static_value("ADDRESS_SIZE0", Value::Int(address_size))?;
+        let big_endian = cfg!(target_endian = "big");
+        class.set_static_value("BIG_ENDIAN", Value::from(big_endian))?;
+        let unaligned = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
+        class.set_static_value("UNALIGNED_ACCESS", Value::from(unaligned))?;
+        class.set_static_value("PAGE_SIZE", Value::Int(4096))?;
+    }
+    Ok(None)
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.storeFence()V", Between(JAVA_11, JAVA_17))]
+pub fn store_fence<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    Ok(None)
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.throwException(Ljava/lang/Throwable;)V",
+    GreaterThanOrEqual(JAVA_11)
+)]
+pub fn throw_exception<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let throwable = parameters.pop()?;
+    Err(ristretto_types::Error::Throwable(throwable))
+}
+
+#[intrinsic_method("jdk/internal/misc/Unsafe.unalignedAccess0()Z", Equal(JAVA_11))]
+pub fn unaligned_access_0<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    Ok(Some(Value::from(false)))
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.unpark(Ljava/lang/Object;)V",
+    GreaterThanOrEqual(JAVA_11)
+)]
+pub async fn unpark<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let target_object = parameters.pop()?;
+    // unpark(null) is a no-op per JVM spec
+    let thread_id = {
+        let Ok(target_object) = target_object.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(eetop) = target_object.value("eetop") else {
+            return Ok(None);
+        };
+        eetop.as_i64().unwrap_or(0)
+    };
+    if thread_id == 0 {
+        return Ok(None);
+    }
+    let thread_id = u64::try_from(thread_id)?;
+    let vm = thread.vm()?;
+    let thread_handles = vm.thread_handles();
+    if let Some(thread_handle) = thread_handles.get(&thread_id).await {
+        thread_handle.thread.unpark();
+    }
+    Ok(None)
+}
