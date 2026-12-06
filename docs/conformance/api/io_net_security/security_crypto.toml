@@ -33,17 +33,17 @@ id = "API.SECURITY.EC_SIGNATURES_AND_ECDH"
 isolated = true
 timeout_secs = 300
 spec = ["sec", "crypto"]
-java = "$jdk11_plus"
+java = "$all"
 evidence = ["Test.java#main"]
-expect = "SunEC KeyPairGenerator (secp256r1), SHA256withECDSA sign/verify/tamper-reject, and ECDH KeyAgreement produce matching shared secrets across Java 11-25."
+expect = "SunEC KeyPairGenerator (secp256r1), SHA256withECDSA sign/verify/tamper-reject, and ECDH KeyAgreement produce matching shared secrets across Java 8-25."
 
 [[case]]
 id = "API.SECURITY.EC_CURVES_P256_P384_P521"
 isolated = true
 spec = ["sec", "crypto"]
-java = ["11"]
+java = ["8", "11"]
 evidence = ["Test.java#main"]
-expect = "Java 11 native SunEC KeyPairGenerator, ECDSA signatures (SHA256/SHA384/SHA512withECDSA), and ECDH key agreement work across secp256r1, secp384r1, and secp521r1."
+expect = "Java 8 and 11 native SunEC KeyPairGenerator, ECDSA signatures (SHA256/SHA384/SHA512withECDSA), and ECDH key agreement work across secp256r1, secp384r1, and secp521r1."
 
 [[case]]
 id = "API.SECURITY.KEYSTORE_AND_PROVIDERS"
