@@ -2,6 +2,7 @@
 //! and exploded module directories.
 
 use crate::error::{Error, Result};
+use ristretto_classfile::{JAVA_9, JAVA_25};
 use ristretto_jmod::{JmodArchive, JmodSection, ModuleDescription};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,7 +12,7 @@ use walkdir::WalkDir;
 use zip::ZipArchive;
 
 /// Target Java feature release supported when inspecting multi-release modular `JAR`s.
-const TARGET_JAVA_RELEASE: u32 = 25;
+const TARGET_JAVA_RELEASE: u16 = JAVA_25.java();
 
 /// Storage format of a discovered JPMS module artifact on the module path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -412,7 +413,7 @@ fn read_modular_jar_entries(
 
     // Map effective relative path -> (version_priority, zip_index) so multi-release overrides
     // cleanly shadow base entries while preserving deterministic order.
-    let mut selected: BTreeMap<String, (u32, usize)> = BTreeMap::new();
+    let mut selected: BTreeMap<String, (u16, usize)> = BTreeMap::new();
     for idx in 0..zip.len() {
         let entry = zip.by_index_raw(idx)?;
         if entry.is_dir() {
@@ -544,11 +545,11 @@ fn manifest_is_multi_release(manifest: &[u8]) -> bool {
     })
 }
 
-fn parse_mr_entry(name: &str) -> Option<(u32, &str)> {
+fn parse_mr_entry(name: &str) -> Option<(u16, &str)> {
     let rest = name.strip_prefix("META-INF/versions/")?;
     let (ver_str, inner) = rest.split_once('/')?;
-    let version = ver_str.parse::<u32>().ok()?;
-    if version < 9 {
+    let version = ver_str.parse::<u16>().ok()?;
+    if version < JAVA_9.java() {
         return None;
     }
     Some((version, inner))
@@ -562,7 +563,7 @@ fn strip_mr_prefix_if_applicable(name: &str, is_multi_release: bool) -> Option<&
 }
 
 fn find_jar_module_info(names: &[String], is_multi_release: bool) -> Option<String> {
-    let mut best: Option<(u32, &str)> = None;
+    let mut best: Option<(u16, &str)> = None;
     for name in names {
         if name == "module-info.class" {
             if best.is_none() {

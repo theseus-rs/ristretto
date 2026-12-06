@@ -12,7 +12,10 @@
 use crate::error::Result;
 use crate::manifest::{MANIFEST_ENTRY_NAME, Manifest};
 use crate::module::{MODULE_INFO_ENTRY_NAME, find_module_attr, parse_module_class_file};
-use ristretto_classfile::{ClassAccessFlags, ClassFile, FieldAccessFlags, MethodAccessFlags};
+use ristretto_classfile::{
+    CLASS_FILE_MAJOR_VERSION_OFFSET, ClassAccessFlags, ClassFile, FieldAccessFlags, JAVA_9,
+    MethodAccessFlags,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -258,7 +261,7 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
     // 5. Validate versioned module-info.class entries.
     for (&ver, mi_bytes) in &versioned_module_infos {
         let full_name = format!("META-INF/versions/{ver}/{MODULE_INFO_ENTRY_NAME}");
-        if ver < 9 {
+        if ver < JAVA_9.java() {
             report.push_error(format!(
                 "{full_name} has invalid target release {ver} (must be >= 9)"
             ));
@@ -266,7 +269,7 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
         }
         match parse_module_class_file(mi_bytes) {
             Ok(cf) => {
-                let max_major = 44u16.saturating_add(ver);
+                let max_major = CLASS_FILE_MAJOR_VERSION_OFFSET.saturating_add(ver);
                 if cf.version.major() > max_major {
                     report.push_error(format!(
                         "{full_name} has class file version {}, but class file version {max_major} or less is required to target release {ver} of the Java Platform",
@@ -307,7 +310,7 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
     if has_versions_dir {
         let is_mr = manifest.as_ref().is_some_and(Manifest::is_multi_release);
         for (&ver, entries) in &versioned_entries {
-            let max_major = 44u16.saturating_add(ver);
+            let max_major = CLASS_FILE_MAJOR_VERSION_OFFSET.saturating_add(ver);
             for (rel_path, cls_bytes) in entries {
                 if !is_class_entry(rel_path) {
                     continue;
@@ -328,7 +331,7 @@ pub fn validate_jar_bytes(bytes: &[u8]) -> Result<ValidationReport> {
                     ));
                     continue;
                 }
-                if ver < 9 {
+                if ver < JAVA_9.java() {
                     report.push_error(format!(
                         "{full_name} has invalid target release {ver} (must be >= 9)"
                     ));

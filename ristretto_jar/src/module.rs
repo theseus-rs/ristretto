@@ -7,7 +7,7 @@ use regex::Regex;
 use ristretto_classfile::attributes::{
     Attribute, ModuleAccessFlags, ModuleAttribute, RequiresFlags,
 };
-use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_9};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -1076,7 +1076,7 @@ fn find_module_info_entry<R: Read + std::io::Seek>(
                 && let Some((ver_str, inner)) = rest.split_once('/')
                 && inner == MODULE_INFO_ENTRY_NAME
                 && let Ok(ver) = ver_str.parse::<u16>()
-                && ver >= 9
+                && ver >= JAVA_9.java()
                 && ver <= target_release
                 && best.as_ref().is_none_or(|(prev, _)| ver > *prev)
             {
@@ -1129,7 +1129,7 @@ pub(crate) fn package_from_entry_name(
         }
         let (ver_str, inner) = rest.split_once('/')?;
         let ver: u16 = ver_str.parse().ok()?;
-        if ver < 9 || release.is_some_and(|max| ver > max) {
+        if ver < JAVA_9.java() || release.is_some_and(|max| ver > max) {
             return None;
         }
         inner

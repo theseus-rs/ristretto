@@ -27,6 +27,7 @@
 //!
 //! - [JVMS §4.10.2 - Verification by Type Inference](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.10.2)
 
+use crate::JAVA_7;
 use crate::attributes::{Attribute, ExceptionTableEntry, Instruction};
 use crate::class_file::ClassFile;
 use crate::method::Method;
@@ -201,7 +202,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
                     | Instruction::Ret_w(_)
             )
         }) {
-            if self.major_version >= 51
+            if self.major_version >= JAVA_7.major()
                 || !self
                     .config
                     .flags

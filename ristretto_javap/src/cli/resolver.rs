@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::options::ClassMetadata;
+use ristretto_classfile::{CLASS_FILE_MAJOR_VERSION_OFFSET, JAVA_1_0_2, JAVA_9, JAVA_25};
 use ristretto_jimage::Image;
 use std::cmp::Reverse;
 use std::env;
@@ -13,7 +14,7 @@ use std::time::SystemTime;
 use zip::ZipArchive;
 
 /// Fallback Java release version when `--multi-release runtime` cannot determine a JDK version.
-const DEFAULT_RUNTIME_RELEASE: u16 = 25;
+const DEFAULT_RUNTIME_RELEASE: u16 = JAVA_25.java();
 
 /// Target multi-release JAR selection configured via `--multi-release`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -66,7 +67,7 @@ impl ClassResolver {
                 .as_deref()
                 .and_then(|home| detect_jdk_major_version(home, jimage.as_ref()))
                 .unwrap_or(DEFAULT_RUNTIME_RELEASE);
-            config.multi_release = if major >= 9 {
+            config.multi_release = if major >= JAVA_9.java() {
                 MultiRelease::Version(major)
             } else {
                 MultiRelease::Base
@@ -414,7 +415,7 @@ impl ClassResolver {
         if let MultiRelease::Version(target_version) = self.config.multi_release
             && is_multi_release_jar(jar_path)
         {
-            for version in (9..=target_version).rev() {
+            for version in (JAVA_9.java()..=target_version).rev() {
                 let versioned = format!("META-INF/versions/{version}/{rel_class_path}");
                 if let Some(found) = read_zip_entry(jar_path, &versioned, None)? {
                     return Ok(Some(found));
@@ -749,8 +750,8 @@ fn detect_jdk_major_version(home: &Path, jimage: Option<&Image>) -> Option<u16> 
             && let (Some(&hi), Some(&lo)) = (data.get(6), data.get(7))
         {
             let class_major = u16::from_be_bytes([hi, lo]);
-            if class_major >= 45 {
-                return Some(class_major - 44);
+            if class_major >= JAVA_1_0_2.major() {
+                return Some(class_major - CLASS_FILE_MAJOR_VERSION_OFFSET);
             }
         }
     }

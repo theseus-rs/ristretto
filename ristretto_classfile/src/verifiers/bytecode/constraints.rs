@@ -7,8 +7,8 @@ use crate::attributes::{Attribute, Instruction};
 use crate::verifiers::context::MemberAccess;
 use crate::verifiers::error::{Result, VerifyError};
 use crate::{
-    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassFile, Constant, FieldType, JAVA_7, JavaStr,
-    JavaString, Method, MethodAccessFlags,
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassFile, Constant, FieldType, JAVA_7, JAVA_8,
+    JavaStr, JavaString, Method, MethodAccessFlags,
 };
 
 fn invalid(message: &str) -> VerifyError {
@@ -118,7 +118,7 @@ pub(crate) fn verify_static(class: &ClassFile<'_>, method: &Method) -> Result<()
             Instruction::Invokevirtual(i) => Some((*i, false, false)),
             Instruction::Invokeinterface(i, _) => Some((*i, true, false)),
             Instruction::Invokestatic(i) | Instruction::Invokespecial(i) => {
-                Some((*i, false, class.version.major() >= 52))
+                Some((*i, false, class.version.major() >= JAVA_8.major()))
             }
             _ => None,
         };

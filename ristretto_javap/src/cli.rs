@@ -5,6 +5,7 @@ mod resolver;
 
 use crate::{Disassembler, Error, Options, Visibility};
 use resolver::{ClassResolver, MultiRelease, ResolverConfig};
+use ristretto_classfile::JAVA_9;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -398,7 +399,7 @@ fn parse_multi_release(value: &str) -> MultiRelease {
     } else if value.eq_ignore_ascii_case("runtime") {
         MultiRelease::Runtime
     } else if let Ok(ver) = value.parse::<u16>() {
-        if ver >= 9 {
+        if ver >= JAVA_9.java() {
             MultiRelease::Version(ver)
         } else {
             MultiRelease::Base

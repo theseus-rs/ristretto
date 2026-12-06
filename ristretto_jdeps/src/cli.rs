@@ -10,6 +10,7 @@ use crate::formatter::{
 };
 use crate::model::{AnalysisMode, AnalysisOptions, FilterScope, Verbosity};
 use loader::{LoaderConfig, MultiReleaseOption, load_environment};
+use ristretto_classfile::{JAVA_9, JAVA_25};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -751,10 +752,10 @@ fn parse_multi_release(value: &str) -> Result<MultiReleaseOption, ParseFailure> 
         return Ok(MultiReleaseOption::Base);
     }
     if value.eq_ignore_ascii_case("runtime") {
-        return Ok(MultiReleaseOption::Version(25));
+        return Ok(MultiReleaseOption::Version(JAVA_25.java()));
     }
     if let Ok(ver) = value.parse::<u16>()
-        && ver >= 9
+        && ver >= JAVA_9.java()
     {
         return Ok(MultiReleaseOption::Version(ver));
     }

@@ -2,7 +2,7 @@ use crate::java::lang::class;
 use crate::jdk::internal::reflect::nativeconstructoraccessorimpl::unbox_primitive;
 use ristretto_classfile::MethodAccessFlags;
 use ristretto_classfile::VersionSpecification::Between;
-use ristretto_classfile::{JAVA_11, JAVA_21};
+use ristretto_classfile::{JAVA_11, JAVA_21, JAVA_24};
 use ristretto_classloader::{Class, POLYMORPHIC_METHODS, ResolvedMethod, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{
@@ -202,7 +202,7 @@ async fn invoke_polymorphic_placeholder<T: Thread + 'static>(
             "java/lang/UnsupportedOperationException",
             format!("MethodHandle.{name} cannot be invoked reflectively"),
         )
-    } else if thread.vm()?.java_major_version() >= 24 {
+    } else if thread.vm()?.java_major_version() >= JAVA_24.java() {
         (
             "java/lang/UnsupportedOperationException",
             "VarHandle access mode methods cannot be invoked reflectively".to_string(),

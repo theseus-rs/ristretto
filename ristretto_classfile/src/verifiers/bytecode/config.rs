@@ -278,7 +278,7 @@ impl VerifierConfig {
     /// Checks if `StackMapTable` is required for the given class file version.
     #[must_use]
     pub const fn requires_stackmap(&self, major_version: u16) -> bool {
-        major_version >= 50
+        major_version >= JAVA_6.major()
     }
 
     /// Returns the legacy inference preference; it cannot override version rules.

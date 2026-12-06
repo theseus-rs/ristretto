@@ -20,7 +20,7 @@ use crate::jvmti::{
 use ahash::AHashSet;
 use parking_lot::RwLock;
 use ristretto_classfile::attributes::Attribute;
-use ristretto_classfile::{BaseType, FieldType, JAVA_9};
+use ristretto_classfile::{BaseType, FieldType, JAVA_8, JAVA_9};
 use ristretto_classloader::{Class, GcObject, Object, Value};
 use ristretto_types::VM as _;
 use std::sync::Arc;
@@ -161,8 +161,12 @@ async fn handle_virtual_machine(
         // 1: Version
         1 => {
             let vm_version = session.vm.java_version();
-            let major = i32::from(session.vm.java_major_version());
-            let (jdwp_major, jdwp_minor) = if major >= 9 { (major, 0) } else { (1, 8) };
+            let major = session.vm.java_major_version();
+            let (jdwp_major, jdwp_minor) = if major >= JAVA_9.java() {
+                (i32::from(major), 0)
+            } else {
+                (1, i32::from(JAVA_8.java()))
+            };
             let description = format!(
                 "Ristretto Debug Wire Protocol (Reference Implementation) version {jdwp_major}.{jdwp_minor}\n\
                  JVM Debug Interface version {jdwp_major}.{jdwp_minor}\n\
