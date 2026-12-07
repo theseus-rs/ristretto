@@ -63,6 +63,10 @@ pub const JAVA_25: Version = Version::Java25 { minor: 0 };
 pub const JAVA_26: Version = Version::Java26 { minor: 0 };
 /// Java 27 class file version.
 pub const JAVA_27: Version = Version::Java27 { minor: 0 };
+/// Java 28 class file version.
+pub const JAVA_28: Version = Version::Java28 { minor: 0 };
+/// Java 29 class file version.
+pub const JAVA_29: Version = Version::Java29 { minor: 0 };
 
 /// The offset between a Java major release version and its `ClassFile` major version.
 ///
@@ -97,6 +101,8 @@ const JAVA_24_MAJOR: u16 = 68;
 const JAVA_25_MAJOR: u16 = 69;
 const JAVA_26_MAJOR: u16 = 70;
 const JAVA_27_MAJOR: u16 = 71;
+const JAVA_28_MAJOR: u16 = 72;
+const JAVA_29_MAJOR: u16 = 73;
 
 /// Minor version number that indicates a Java preview release.
 ///
@@ -174,6 +180,8 @@ pub enum Version {
     Java25 { minor: u16 },
     Java26 { minor: u16 },
     Java27 { minor: u16 },
+    Java28 { minor: u16 },
+    Java29 { minor: u16 },
 }
 
 // Legacy Java 1.0.2 and Java 1.1 variants can represent the same wire version.
@@ -252,6 +260,8 @@ impl Version {
             JAVA_25_MAJOR => Self::Java25 { minor },
             JAVA_26_MAJOR => Self::Java26 { minor },
             JAVA_27_MAJOR => Self::Java27 { minor },
+            JAVA_28_MAJOR => Self::Java28 { minor },
+            JAVA_29_MAJOR => Self::Java29 { minor },
             _ => return Err(InvalidVersion { major, minor }),
         };
 
@@ -302,6 +312,8 @@ impl Version {
             Self::Java25 { .. } => JAVA_25_MAJOR,
             Self::Java26 { .. } => JAVA_26_MAJOR,
             Self::Java27 { .. } => JAVA_27_MAJOR,
+            Self::Java28 { .. } => JAVA_28_MAJOR,
+            Self::Java29 { .. } => JAVA_29_MAJOR,
         }
     }
 
@@ -351,7 +363,9 @@ impl Version {
             | Self::Java24 { minor }
             | Self::Java25 { minor }
             | Self::Java26 { minor }
-            | Self::Java27 { minor } => *minor,
+            | Self::Java27 { minor }
+            | Self::Java28 { minor }
+            | Self::Java29 { minor } => *minor,
         }
     }
 
@@ -581,6 +595,8 @@ impl fmt::Display for Version {
             Self::Java25 { .. } => write!(f, "Java 25"),
             Self::Java26 { .. } => write!(f, "Java 26"),
             Self::Java27 { .. } => write!(f, "Java 27"),
+            Self::Java28 { .. } => write!(f, "Java 28"),
+            Self::Java29 { .. } => write!(f, "Java 29"),
         }
     }
 }
@@ -672,7 +688,7 @@ mod test {
     use super::*;
 
     const MIN_MAJOR: u16 = JAVA_1_0_2.major();
-    const MAX_MAJOR: u16 = JAVA_27.major();
+    const MAX_MAJOR: u16 = JAVA_29.major();
 
     #[test]
     fn all_known_versions() -> Result<()> {
@@ -680,7 +696,7 @@ mod test {
             JAVA_1_0_2, JAVA_1_1, JAVA_1_2, JAVA_1_3, JAVA_1_4, JAVA_5, JAVA_6, JAVA_7, JAVA_8,
             JAVA_9, JAVA_10, JAVA_11, JAVA_12, JAVA_13, JAVA_14, JAVA_15, JAVA_16, JAVA_17,
             JAVA_18, JAVA_19, JAVA_20, JAVA_21, JAVA_22, JAVA_23, JAVA_24, JAVA_25, JAVA_26,
-            JAVA_27,
+            JAVA_27, JAVA_28, JAVA_29,
         ];
 
         for (index, version) in versions.iter().enumerate() {
@@ -724,6 +740,13 @@ mod test {
                 minor: 0
             }),
             Version::from(MIN_MAJOR - 1, 0)
+        );
+        assert_eq!(
+            Err(InvalidVersion {
+                major: MAX_MAJOR + 1,
+                minor: 0
+            }),
+            Version::from(MAX_MAJOR + 1, 0)
         );
         assert_eq!(
             Err(InvalidVersion {
