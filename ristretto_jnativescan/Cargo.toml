@@ -1,0 +1,45 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java compliant jnativescan static native-access scanner library and CLI."
+documentation = "https://theseus-rs.github.io/ristretto/ristretto_jnativescan/"
+edition.workspace = true
+keywords = ["java", "jnativescan", "ffm", "jni", "cli"]
+license.workspace = true
+name = "ristretto_jnativescan"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "9A96E535-FA42-44F1-B950-9AA982898B99"
+path-guid = "A1275670-5587-49FA-BCDC-8D986082D982"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_jnativescan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jnativescan"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_jar = { path = "../ristretto_jar", version = "0.36.0", default-features = false, optional = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0" }
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:ristretto_jar", "dep:zip"]

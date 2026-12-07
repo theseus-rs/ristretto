@@ -3926,6 +3926,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_jnativescan"
+version = "0.36.0"
+dependencies = [
+ "ristretto_classfile",
+ "ristretto_jar",
+ "ristretto_jimage",
+ "ristretto_test_util",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "ristretto_jshell"
 version = "0.36.0"
 dependencies = [

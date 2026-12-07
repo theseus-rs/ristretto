@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto jnativescan"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_jnativescan",
+          "binstall": "cargo binstall ristretto_jnativescan"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}
