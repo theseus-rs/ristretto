@@ -24,7 +24,10 @@ methods execute natively on the host machine without interpreter dispatch overhe
   offset, and inline frame ID) for exact stack traces and `StackWalker` / `@CallerSensitive`
   resolution.
 - **Inline caches & inlining**: Per-site inline caches (`AllocIc`, `FieldIc`, `StaticIc`,
-  `TypeCheckIc`, `CallIc`) and bounded callee inlining.
+  `TypeCheckIc`, 4-way polymorphic `CallIc`, `IndyIc`) and bounded callee inlining.
+- **Language fast paths**: Native `invokedynamic` (lambdas, `StringConcatFactory`, direct
+  `ConstantCallSite` targets, and dynamic `MutableCallSite`/`VolatileCallSite` fallback) and
+  `synchronized` methods / `monitorenter` / `monitorexit` with fast uncontended monitor acquisition.
 - **Structured exceptions**: Native exception dispatch and handler matching across compiled frames.
 
 ## Platform Support
@@ -42,7 +45,5 @@ cleanly on the Ristretto VM interpreter.
 
 Methods containing any of the following remain interpreted:
 
-- `synchronized` methods, `monitorenter`, or `monitorexit`
-- `invokedynamic`
 - Legacy `jsr` / `jsr_w` / `ret` / `ret_w` subroutines
 - `native` or `abstract` methods, or methods exceeding `CALL_ARGUMENT_CAPACITY` (255) parameters

@@ -395,36 +395,13 @@ impl Thread {
     ) -> Result<DispatchResult> {
         #[cfg(not(target_family = "wasm"))]
         crate::native_stack::check_entry()?;
-        let arguments = call.parameters.as_values(caller.as_deref())?;
         let scoped_access = {
+            let arguments = call.parameters.as_values(caller.as_deref())?;
             let vm = self.vm()?;
             Self::begin_scoped_access(&vm, &call.method, &arguments)
         };
-        let monitor_guard = match self
-            .acquire_sync_monitor(&call.class, &call.method, &arguments)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(error) => {
-                drop(arguments);
-                if matches!(error, crate::Error::ContinuationPreempt { .. })
-                    && let Some(caller_state) = caller
-                {
-                    match call.parameters {
-                        CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => {
-                            for value in values {
-                                caller_state.stack.push(value)?;
-                            }
-                        }
-                        CallParameters::Stack(_) => {}
-                    }
-                }
-                return Err(error);
-            }
-        };
-        drop(arguments);
 
-        self.dispatch_ordinary_method(call, caller, monitor_guard, scoped_access)
+        self.dispatch_ordinary_method(call, caller, scoped_access)
             .await
     }
 
@@ -435,8 +412,7 @@ impl Thread {
     async fn dispatch_ordinary_method(
         &self,
         call: MethodCall,
-        caller: Option<&mut FrameState>,
-        mut monitor_guard: MonitorGuard,
+        mut caller: Option<&mut FrameState>,
         scoped_access: Option<Arc<ScopedAccess>>,
     ) -> Result<DispatchResult> {
         let vm = self.vm()?;
@@ -512,27 +488,6 @@ impl Thread {
             );
         }
 
-        if let Some(rust_method) = rust_method {
-            let Some(thread) = self.thread.upgrade() else {
-                return Err(InternalError("Call stack is not available".to_string()));
-            };
-            let parameters = parameters.into_parameters(caller)?;
-            #[cfg(feature = "execution-profile")]
-            vm.execution_recorder.intrinsic(&class, &method);
-            drop(vm);
-            let result = match rust_method {
-                IntrinsicMethod::Sync(function) => function(thread, parameters),
-                IntrinsicMethod::Async(function) => function(thread, parameters).await,
-            };
-            let monitor_result = monitor_guard.release();
-            let result = match monitor_result {
-                Ok(()) => result,
-                Err(error) => Err(error),
-            };
-            Self::debug_result(&class, &method, &result);
-            return result.map(DispatchResult::Completed);
-        }
-
         #[cfg(all(
             not(target_family = "wasm"),
             target_endian = "little",
@@ -553,7 +508,10 @@ impl Thread {
                 let mut stack = self.stack.write();
                 stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
                 let frame = stack.take_frame(&self.thread, &class, &method);
-                stack.push_jit(frame, has_return_type, monitor_guard)?;
+                // Compiled `FastFunction`s acquire and release their own `ACC_SYNCHRONIZED`
+                // monitor in prologue/epilogue so direct JIT-to-JIT and VM-dispatched entries
+                // execute identical single-acquisition locking semantics.
+                stack.push_jit(frame, has_return_type, MonitorGuard::default())?;
             }
             let arguments = parameters.as_values(caller.as_deref())?;
             #[cfg(feature = "execution-profile")]
@@ -572,12 +530,62 @@ impl Thread {
             return result.map(DispatchResult::Completed);
         }
 
+        // Drop `Arc<VM>` before potentially suspending on a contended monitor so blocked daemon
+        // threads never pin the VM and prevent `VM::drop` / runtime teardown.
+        drop(vm);
+        let mut monitor_guard = {
+            let arguments = parameters.as_values(caller.as_deref())?;
+            let acquired = self.acquire_sync_monitor(&class, &method, &arguments).await;
+            drop(arguments);
+            match acquired {
+                Ok(guard) => guard,
+                Err(error) => {
+                    if matches!(error, crate::Error::ContinuationPreempt { .. })
+                        && let Some(caller_state) = caller.as_deref_mut()
+                    {
+                        match parameters {
+                            CallParameters::Owned(values)
+                            | CallParameters::Polymorphic(values, _) => {
+                                for value in values {
+                                    caller_state.stack.push(value)?;
+                                }
+                            }
+                            CallParameters::Stack(_) => {}
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        };
+
+        if let Some(rust_method) = rust_method {
+            let Some(thread) = self.thread.upgrade() else {
+                return Err(InternalError("Call stack is not available".to_string()));
+            };
+            let parameters = parameters.into_parameters(caller)?;
+            #[cfg(feature = "execution-profile")]
+            self.vm()?.execution_recorder.intrinsic(&class, &method);
+            let result = match rust_method {
+                IntrinsicMethod::Sync(function) => function(thread, parameters),
+                IntrinsicMethod::Async(function) => function(thread, parameters).await,
+            };
+            let monitor_result = monitor_guard.release();
+            let result = match monitor_result {
+                Ok(()) => result,
+                Err(error) => Err(error),
+            };
+            Self::debug_result(&class, &method, &result);
+            return result.map(DispatchResult::Completed);
+        }
+
         if method.is_native() {
             return Err(UnsatisfiedLinkError(
                 ["'", class_name, ".", method_name, method_descriptor, "'"].concat(),
             )
             .into());
         }
+
+        let vm = self.vm()?;
 
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let pop_frame_args = if debug_active {

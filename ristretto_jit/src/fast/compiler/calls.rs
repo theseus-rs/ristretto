@@ -11,7 +11,9 @@ use super::{
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
-use crate::fast::abi::{CallIc, FastIcTable, FastValueKind, FlatHeapAbi, MAX_REG_ARGS};
+use crate::fast::abi::{
+    CallIc, FastIcTable, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS, PIC_ENTRIES,
+};
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
 use crate::local_variables::LocalVariables;
@@ -234,7 +236,7 @@ pub(super) fn emit_invoke(
                 |callee_cf: &ClassFile<'_>,
                  callee_method: &Method,
                  callee_class_ptr: usize,
-                 _callee_method_ptr: usize,
+                 callee_method_ptr: usize,
                  _owner: Option<Arc<dyn Any + Send + Sync>>| {
                     let child_policy = match &mut emit.throw_policy {
                         ThrowPolicy::LazyDispatch(parent_slot) => {
@@ -275,6 +277,7 @@ pub(super) fn emit_invoke(
                         callee_cf,
                         callee_method,
                         callee_class_ptr,
+                        callee_method_ptr,
                         &typed_args,
                         std::mem::take(&mut caller_live_roots),
                     ) {
@@ -377,100 +380,384 @@ pub(super) fn emit_invoke(
         .ins()
         .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
 
-    let direct_block = builder.create_block();
-    let mono_block = builder.create_block();
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
 
-    if has_recv {
-        // Null-check receiver before direct/monomorphic/noop dispatch (JVMS NPE semantics).
-        let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
-        let is_direct =
+    match target {
+        CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
+            let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
+            let poly_block = builder.create_block();
+            let is_poly =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::POLYMORPHIC_FAST));
             builder
                 .ins()
-                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
-        let check_mono = builder.create_block();
-        builder
-            .ins()
-            .brif(is_direct, direct_block, &[], check_mono, &[]);
+                .brif(is_poly, poly_block, &[], slow_block, &[]);
 
-        builder.switch_to_block(check_mono);
-        let is_mono =
+            builder.switch_to_block(poly_block);
+            // Null-check receiver before loading `ObjectHeader::type_id` (JVMS NPE semantics).
+            emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+            let epoch_addr = builder
+                .ins()
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::EPOCH_OFFSET));
+            let epoch0 = builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+            let actual_tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                recv,
+                emit.heap.type_id_offset as i32,
+            );
+
+            // Guard against a zero type_id so an unpopulated PIC slot (0) can never match.
+            let probe_entry = builder.create_block();
             builder
                 .ins()
-                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::MONOMORPHIC_FAST));
-        let check_noop = builder.create_block();
-        builder
-            .ins()
-            .brif(is_mono, mono_block, &[], check_noop, &[]);
+                .brif(actual_tid, probe_entry, &[], slow_block, &[]);
 
-        builder.switch_to_block(check_noop);
-        let is_noop = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::NOOP_INIT));
-        let noop_block = builder.create_block();
-        builder
-            .ins()
-            .brif(is_noop, noop_block, &[], slow_block, &[]);
+            let pic_hit_block = builder.create_block();
+            builder.append_block_param(pic_hit_block, types::I64);
 
-        builder.switch_to_block(noop_block);
-        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-        let zero = builder.ins().iconst(types::I64, 0);
-        builder.ins().jump(done_block, &[BlockArg::Value(zero)]);
+            let mut cur_probe = probe_entry;
+            for slot in 0..PIC_ENTRIES {
+                builder.switch_to_block(cur_probe);
+                let tid_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(CallIc::pic_type_id_offset(slot)));
+                let cached_tid =
+                    builder
+                        .ins()
+                        .atomic_load(types::I32, MemFlagsData::trusted(), tid_addr);
+                let tid_match = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                let hit_load_block = builder.create_block();
+                let miss_block = builder.create_block();
+                builder
+                    .ins()
+                    .brif(tid_match, hit_load_block, &[], miss_block, &[]);
 
-        builder.switch_to_block(mono_block);
-        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-        let actual_tid = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            recv,
-            emit.heap.type_id_offset as i32,
-        );
-        let expected_tid = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            ic_ptr,
-            CallIc::EXPECTED_TYPE_ID_OFFSET,
-        );
-        let tid_ok = builder.ins().icmp(IntCC::Equal, actual_tid, expected_tid);
-        let mono_call = builder.create_block();
-        builder.ins().brif(tid_ok, mono_call, &[], slow_block, &[]);
-        builder.switch_to_block(mono_call);
-        let fn_ptr = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ic_ptr,
-            CallIc::FN_PTR_OFFSET,
-        );
-        let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
-        emit.emit_pending_exception_check(builder, bci);
-        builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+                builder.switch_to_block(hit_load_block);
+                let fn_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(CallIc::pic_fn_ptr_offset(slot)));
+                // Acquire load prevents the trailing `epoch1` load from hoisting above `fn_ptr`
+                // on weakly ordered architectures (AArch64/RISC-V).
+                let fn_ptr =
+                    builder
+                        .ins()
+                        .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+                builder
+                    .ins()
+                    .jump(pic_hit_block, &[BlockArg::Value(fn_ptr)]);
 
-        builder.switch_to_block(direct_block);
-        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-    } else {
-        let is_direct =
+                builder.switch_to_block(miss_block);
+                if slot + 1 < PIC_ENTRIES {
+                    // Slots are filled contiguously from 0..pic_count; an empty slot (0)
+                    // guarantees all subsequent slots are empty so bail straight to slow path.
+                    let next_probe = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(cached_tid, next_probe, &[], slow_block, &[]);
+                    cur_probe = next_probe;
+                } else {
+                    builder.ins().jump(slow_block, &[]);
+                }
+            }
+
+            builder.switch_to_block(pic_hit_block);
+            let fn_ptr = builder.block_params(pic_hit_block)[0];
+            let epoch1 = builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+            let epoch_changed = builder.ins().bxor(epoch0, epoch1);
+            let epoch_odd = builder.ins().band_imm_s(epoch0, 1);
+            let epoch_stale = builder.ins().bor(epoch_changed, epoch_odd);
+            let poly_call_block = builder.create_block();
             builder
                 .ins()
-                .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
-        builder
-            .ins()
-            .brif(is_direct, direct_block, &[], slow_block, &[]);
+                .brif(epoch_stale, slow_block, &[], poly_call_block, &[]);
 
-        builder.switch_to_block(direct_block);
+            builder.switch_to_block(poly_call_block);
+            let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+            emit.emit_pending_exception_check(builder, bci);
+            builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+        }
+        CallTarget::Special(_) => {
+            let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
+            let direct_block = builder.create_block();
+            let check_noop = builder.create_block();
+            let is_direct =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+            builder
+                .ins()
+                .brif(is_direct, direct_block, &[], check_noop, &[]);
+
+            builder.switch_to_block(check_noop);
+            let is_noop =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::NOOP_INIT));
+            let noop_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_noop, noop_block, &[], slow_block, &[]);
+
+            builder.switch_to_block(noop_block);
+            emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(done_block, &[BlockArg::Value(zero)]);
+
+            builder.switch_to_block(direct_block);
+            emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+            let fn_addr = builder
+                .ins()
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
+            let fn_ptr = builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+            let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+            emit.emit_pending_exception_check(builder, bci);
+            builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+        }
+        CallTarget::Static(_) => {
+            let direct_block = builder.create_block();
+            let is_direct =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+            builder
+                .ins()
+                .brif(is_direct, direct_block, &[], slow_block, &[]);
+
+            builder.switch_to_block(direct_block);
+            let fn_addr = builder
+                .ins()
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
+            let fn_ptr = builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+            let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
+            emit.emit_pending_exception_check(builder, bci);
+            builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+        }
     }
-    let fn_ptr = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        ic_ptr,
-        CallIc::FN_PTR_OFFSET,
+
+    builder.switch_to_block(slow_block);
+    let slow_ret = emit_slow_invoke(emit, builder, bci, target, ic_ptr, &raw_args);
+    builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
+
+    builder.switch_to_block(done_block);
+    let result_bits = builder.block_params(done_block)[0];
+    if let Some(rt) = ret_type {
+        let vk = field_type_to_value_kind(&rt);
+        push_value_by_kind(builder, stack, vk, result_bits)?;
+    }
+    Ok(())
+}
+
+pub(super) fn emit_invokedynamic(
+    emit: &mut EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    stack: &mut OperandStack,
+    bci: usize,
+    cp_idx: u16,
+) -> Result<()> {
+    let (_, nat_idx) = emit.constant_pool.try_get_invoke_dynamic(cp_idx)?;
+    let (_, desc_idx) = emit.constant_pool.try_get_name_and_type(*nat_idx)?;
+    let desc = emit.constant_pool.try_get_utf8(*desc_idx)?;
+    let (param_types, ret_type) = FieldType::parse_method_descriptor(desc)?;
+
+    let mut raw_args = vec![builder.ins().iconst(types::I64, 0); param_types.len()];
+    let mut ref_args = Vec::new();
+    for (pos, ft) in param_types.iter().enumerate().rev() {
+        let vk = field_type_to_value_kind(ft);
+        let val = pop_value_by_kind(builder, stack, vk)?;
+        let encoded = encode_stack_value_to_u64(builder, vk, val);
+        if let Some(slot) = raw_args.get_mut(pos) {
+            *slot = encoded;
+        }
+        if vk == FastValueKind::Object {
+            ref_args.push(val);
+        }
+    }
+
+    let refs = stack_live_refs(stack);
+    let ic_ptr = emit.next_indy_ic(builder)?;
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    // Spill live refs and indy reference arguments once for both fast and slow paths.
+    emit.shadow.spill(builder, locals, &refs, &ref_args, bci)?;
+
+    let state = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+    let epoch_addr = builder
+        .ins()
+        .iadd_imm_s(ic_ptr, i64::from(IndyIc::EPOCH_OFFSET));
+    let epoch0 = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+
+    let can_constant_value = param_types.is_empty() && ret_type.is_some();
+    let can_receiver_fast = matches!(
+        param_types.first(),
+        Some(FieldType::Object(_) | FieldType::Array(_))
     );
+
+    if can_constant_value {
+        let const_block = builder.create_block();
+        let next_check = builder.create_block();
+        let is_const =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, state, i64::from(IndyIc::CONSTANT_VALUE));
+        builder
+            .ins()
+            .brif(is_const, const_block, &[], next_check, &[]);
+
+        builder.switch_to_block(const_block);
+        let payload_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(IndyIc::PAYLOAD_OFFSET));
+        let payload = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), payload_addr);
+        let epoch1 = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+        let changed = builder.ins().bxor(epoch0, epoch1);
+        let odd = builder.ins().band_imm_s(epoch0, 1);
+        let epoch_invalid = builder.ins().bor(changed, odd);
+        builder.ins().brif(
+            epoch_invalid,
+            slow_block,
+            &[],
+            done_block,
+            &[BlockArg::Value(payload)],
+        );
+
+        builder.switch_to_block(next_check);
+    }
+
+    let direct_static_block = builder.create_block();
+    let after_static_check = if can_receiver_fast {
+        builder.create_block()
+    } else {
+        slow_block
+    };
+    let is_direct_static =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, state, i64::from(IndyIc::DIRECT_STATIC_FAST));
+    builder.ins().brif(
+        is_direct_static,
+        direct_static_block,
+        &[],
+        after_static_check,
+        &[],
+    );
+
+    builder.switch_to_block(direct_static_block);
+    let fn_addr = builder
+        .ins()
+        .iadd_imm_s(ic_ptr, i64::from(IndyIc::FN_PTR_OFFSET));
+    let fn_ptr = builder
+        .ins()
+        .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+    let epoch1 = builder
+        .ins()
+        .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+    let changed = builder.ins().bxor(epoch0, epoch1);
+    let odd = builder.ins().band_imm_s(epoch0, 1);
+    let epoch_invalid = builder.ins().bor(changed, odd);
+    let static_call_block = builder.create_block();
+    builder
+        .ins()
+        .brif(epoch_invalid, slow_block, &[], static_call_block, &[]);
+
+    builder.switch_to_block(static_call_block);
     let ret = emit_direct_call_indirect(emit, builder, fn_ptr, &raw_args)?;
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
 
+    if can_receiver_fast {
+        builder.switch_to_block(after_static_check);
+        let direct_recv_block = builder.create_block();
+        let is_direct_recv =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, state, i64::from(IndyIc::DIRECT_RECEIVER_FAST));
+        builder
+            .ins()
+            .brif(is_direct_recv, direct_recv_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(direct_recv_block);
+        let recv_fn_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(IndyIc::FN_PTR_OFFSET));
+        let recv_fn_ptr =
+            builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), recv_fn_addr);
+        let recv_epoch1 =
+            builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+        let recv_changed = builder.ins().bxor(epoch0, recv_epoch1);
+        let recv_odd = builder.ins().band_imm_s(epoch0, 1);
+        let recv_stale = builder.ins().bor(recv_changed, recv_odd);
+        let recv_call_block = builder.create_block();
+        builder
+            .ins()
+            .brif(recv_stale, slow_block, &[], recv_call_block, &[]);
+
+        builder.switch_to_block(recv_call_block);
+        let recv = raw_args[0];
+        emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+        let ret = emit_direct_call_indirect(emit, builder, recv_fn_ptr, &raw_args)?;
+        emit.emit_pending_exception_check(builder, bci);
+        builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+    }
+
     builder.switch_to_block(slow_block);
-    let slow_ret = emit_slow_invoke(emit, builder, bci, target, ic_ptr, &raw_args);
+    let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+    let args_ptr = if let Some(slot) = emit.call_args_slot {
+        for (i, &arg) in raw_args.iter().enumerate() {
+            builder
+                .ins()
+                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+        }
+        builder.ins().stack_addr(ptr_type, slot, 0)
+    } else {
+        builder.ins().iconst(ptr_type, 0)
+    };
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let nargs_v = builder.ins().iconst(types::I32, raw_args.len() as i64);
+    let call = builder.ins().call(
+        emit.helpers.invokedynamic_slow,
+        &[
+            emit.ctx_ptr,
+            bci_v,
+            emit.class_ptr,
+            emit.method_ptr,
+            cp_v,
+            ic_ptr,
+            emit.ic_table_ptr,
+            args_ptr,
+            nargs_v,
+        ],
+    );
+    let slow_ret = builder.inst_results(call)[0];
+    emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
 
     builder.switch_to_block(done_block);
@@ -510,6 +797,7 @@ fn emit_inlined_callee<'a>(
     callee_cf: &'a ClassFile<'a>,
     callee_method: &Method,
     callee_class_ptr: usize,
+    callee_method_ptr: usize,
     typed_args: &[(StackType, Value)],
     caller_live_roots: Vec<Value>,
 ) -> Result<bool> {
@@ -579,6 +867,7 @@ fn emit_inlined_callee<'a>(
 
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
     let callee_class_ptr_val = builder.ins().iconst(ptr_type, callee_class_ptr as i64);
+    let callee_method_ptr_val = builder.ins().iconst(ptr_type, callee_method_ptr as i64);
     let callee_method_name = callee_pool
         .try_get_utf8(callee_method.name_index)?
         .to_str_lossy();
@@ -610,6 +899,7 @@ fn emit_inlined_callee<'a>(
         shadow: &callee_shadow,
         ctx_ptr,
         class_ptr: callee_class_ptr_val,
+        method_ptr: callee_method_ptr_val,
         declaring_class_ptr: callee_class_ptr,
         ic_table_ptr,
         safepoint_flag_ptr,

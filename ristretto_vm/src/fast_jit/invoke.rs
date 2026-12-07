@@ -226,10 +226,10 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     target_method,
                     recv_tid,
                 }) => {
-                    // Populate CallIc atomically via epoch-checked CAS (`UNRESOLVED -> POPULATING
-                    // -> target`) so concurrent resolvers never publish a torn
-                    // `(expected_type_id, fn_ptr)` pair and a concurrent class redefinition
-                    // (`FastIcTable::reset_calls`) never gets overwritten with a stale target.
+                    // Populate CallIc atomically under its epoch-checked writer lock so concurrent
+                    // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
+                    // concurrent class redefinition (`FastIcTable::reset_calls`) never gets
+                    // overwritten with a stale target.
                     let ic_target = if invoke_kind == InvokeKind::Special
                         && target_class.name() == "java/lang/Object"
                         && target_method.name() == "<init>"
@@ -242,7 +242,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             owner: callee_fn.clone(),
                         })
                     } else if recv_tid != 0 {
-                        Some(CallIcTarget::MonomorphicFast {
+                        Some(CallIcTarget::PolymorphicFast {
                             expected_type_id: recv_tid,
                             fn_ptr: callee_fn.entry_point_addr(),
                             owner: callee_fn.clone(),

@@ -77,6 +77,16 @@ fn precount_method(
                 self_max_call_args = self_max_call_args.max(d);
                 state.max_call_args = state.max_call_args.max(d);
             }
+            Instruction::Invokedynamic(cp_idx) => {
+                state.indy_count += 1;
+                let (_, nat_idx) = constant_pool.try_get_invoke_dynamic(*cp_idx)?;
+                let (_, desc_idx) = constant_pool.try_get_name_and_type(*nat_idx)?;
+                let desc = constant_pool.try_get_utf8(*desc_idx)?;
+                let (ps, _) = FieldType::parse_method_descriptor(desc)?;
+                let nargs = ps.len();
+                self_max_call_args = self_max_call_args.max(nargs);
+                state.max_call_args = state.max_call_args.max(nargs);
+            }
             _ => {
                 if let Some(target) = CallTarget::from_instruction(ins)
                     && classify_intrinsic(
@@ -108,6 +118,9 @@ fn precount_method(
                                            owner: Option<Arc<dyn Any + Send + Sync>>| {
                             let callee_key = method_inline_key(callee_class_ptr, callee_method);
                             if active_methods.contains(&callee_key)
+                                || callee_method
+                                    .access_flags
+                                    .contains(MethodAccessFlags::SYNCHRONIZED)
                                 || !FastCompiler::can_compile(callee_cf, callee_method)
                             {
                                 return;
@@ -130,6 +143,12 @@ fn precount_method(
                             };
                             if !callee_exc_table.is_empty()
                                 || callee_code.len() > MAX_INLINE_INSTRUCTIONS
+                                || callee_code.iter().any(|i| {
+                                    matches!(
+                                        i,
+                                        Instruction::Monitorenter | Instruction::Monitorexit
+                                    )
+                                })
                             {
                                 return;
                             }
@@ -473,6 +492,9 @@ fn compile_to_ir_and_code(
     let descriptor = constant_pool.try_get_utf8(method.descriptor_index)?;
     let (param_types, ret_type) = FieldType::parse_method_descriptor(descriptor)?;
     let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
+    let is_synchronized = method
+        .access_flags
+        .contains(MethodAccessFlags::SYNCHRONIZED);
 
     let mut arg_kinds = Vec::with_capacity(param_types.len() + usize::from(!is_static));
     if !is_static {
@@ -493,7 +515,11 @@ fn compile_to_ir_and_code(
     let mut precount = PrecountState::new();
     let mut active_methods = AHashSet::default();
     active_methods.insert(method_inline_key(declaring_class_ptr, method));
-    let shadow_capacity = precount_method(
+    let incoming_ref_count = arg_kinds
+        .iter()
+        .filter(|&&k| k == FastValueKind::Object)
+        .count();
+    let raw_shadow_capacity = precount_method(
         &mut precount,
         target_isa,
         inliner,
@@ -506,6 +532,12 @@ fn compile_to_ir_and_code(
         method,
         declaring_class_ptr,
     )?;
+    let shadow_capacity = if is_synchronized {
+        let sync_min = incoming_ref_count.max(2);
+        raw_shadow_capacity.saturating_add(1).max(sync_min)
+    } else {
+        raw_shadow_capacity
+    };
     if shadow_capacity > crate::FRAME_ROOT_CAPACITY {
         return Err(UnsupportedMethod(
             "fast JIT shadow frame exceeds capacity".to_owned(),
@@ -518,6 +550,7 @@ fn compile_to_ir_and_code(
         precount.static_count,
         precount.type_check_count,
         precount.call_count,
+        precount.indy_count,
         precount.inline_frames,
     ));
     for owner in precount.retained_owners {
@@ -647,7 +680,7 @@ fn compile_to_ir_and_code(
             3,
         ))
     });
-    let shadow = ShadowState {
+    let mut shadow = ShadowState {
         liveness,
         frame_slot,
         roots_slot,
@@ -701,9 +734,19 @@ fn compile_to_ir_and_code(
         FastJitContext::ARENA_LEN_OFFSET,
     );
 
-    // Shared epilogue block: pops ShadowFrame, decrements call_depth, returns u64.
+    // Shared epilogue block: releases `ACC_SYNCHRONIZED` monitor (if any), pops ShadowFrame,
+    // decrements call_depth, and returns u64. When `is_synchronized`, a separate
+    // `epilogue_no_unlock` handles monitor-acquisition failure in the prologue without
+    // attempting to unlock an unacquired monitor.
     let epilogue_block = builder.create_block();
     builder.append_block_param(epilogue_block, types::I64);
+    let epilogue_no_unlock = if is_synchronized {
+        let blk = builder.create_block();
+        builder.append_block_param(blk, types::I64);
+        blk
+    } else {
+        epilogue_block
+    };
 
     // Call depth guard (prevents native stack overflow on unbounded Java recursion).
     let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
@@ -803,22 +846,79 @@ fn compile_to_ir_and_code(
     };
 
     let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
-    let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
-        && crate::fast::simd::supports_simd_128(target_isa)
-        && crate::fast::simd::emit_vector_support_preamble(
-            &mut builder,
-            target_isa,
-            &heap,
+    let sync_monitor_obj = if is_synchronized {
+        // Root all incoming reference parameters before potentially blocking on a contended
+        // monitor so concurrent GC never collects live arguments during acquisition.
+        if let Some(rs) = shadow.roots_slot {
+            let mut ref_idx = 0usize;
+            for (&raw_arg, &kind) in raw_entry_args.iter().zip(&arg_kinds) {
+                if kind == FastValueKind::Object && ref_idx < shadow.capacity {
+                    builder
+                        .ins()
+                        .stack_store(types::I64, raw_arg, rs, (ref_idx * 8) as i32);
+                    ref_idx += 1;
+                }
+            }
+            let cnt = builder.ins().iconst(types::I64, ref_idx as i64);
+            builder.ins().stack_store(
+                types::I64,
+                cnt,
+                shadow.frame_slot,
+                FastShadowFrame::COUNT_OFFSET,
+            );
+        }
+        let monitor_obj = if is_static {
+            let call = builder
+                .ins()
+                .call(helpers.monitorenter_static, &[ctx_ptr, class_ptr]);
+            builder.inst_results(call)[0]
+        } else {
+            let this_obj = *raw_entry_args
+                .first()
+                .ok_or_else(|| InternalError("missing synchronized receiver".to_owned()))?;
+            let bci_zero_sync = builder.ins().iconst(types::I32, 0);
+            builder
+                .ins()
+                .call(helpers.monitorenter, &[ctx_ptr, bci_zero_sync, this_obj]);
+            this_obj
+        };
+        let pending = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
             ctx_ptr,
-            method_name.as_ref(),
-            descriptor.to_str_lossy().as_ref(),
-            &raw_entry_args,
-            block_zero,
-            epilogue_block,
+            FastJitContext::PENDING_EXCEPTION_OFFSET,
         );
-    if !emitted_simd_preamble {
-        builder.ins().jump(block_zero, &[]);
-    }
+        let zero_ret = builder.ins().iconst(types::I64, 0);
+        builder.ins().brif(
+            pending,
+            epilogue_no_unlock,
+            &[BlockArg::Value(zero_ret)],
+            block_zero,
+            &[],
+        );
+        // Keep the locked monitor object rooted across every GC safepoint/call in the method
+        // even if bytecode overwrites local 0 (`this`).
+        shadow.inherited_roots.push(monitor_obj);
+        Some(monitor_obj)
+    } else {
+        let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
+            && crate::fast::simd::supports_simd_128(target_isa)
+            && crate::fast::simd::emit_vector_support_preamble(
+                &mut builder,
+                target_isa,
+                &heap,
+                ctx_ptr,
+                method_name.as_ref(),
+                descriptor.to_str_lossy().as_ref(),
+                &raw_entry_args,
+                block_zero,
+                epilogue_block,
+            );
+        if !emitted_simd_preamble {
+            builder.ins().jump(block_zero, &[]);
+        }
+        None
+    };
     builder.switch_to_block(block_zero);
 
     let mut stack = OperandStack::with_capacity(max_stack);
@@ -842,6 +942,7 @@ fn compile_to_ir_and_code(
             shadow: &shadow,
             ctx_ptr,
             class_ptr,
+            method_ptr: method_ptr_val,
             declaring_class_ptr,
             ic_table_ptr,
             safepoint_flag_ptr,
@@ -956,6 +1057,48 @@ fn compile_to_ir_and_code(
     // Emit shared epilogue block.
     builder.switch_to_block(epilogue_block);
     let ret_val = builder.block_params(epilogue_block)[0];
+    if let Some(monitor_obj) = sync_monitor_obj {
+        // Root both the locked monitor object and any returned reference while releasing the
+        // monitor (in case an unbalanced unlock triggers `IllegalMonitorStateException`).
+        if let Some(rs) = shadow.roots_slot {
+            builder.ins().stack_store(types::I64, monitor_obj, rs, 0);
+            let root_cnt = if return_kind == FastValueKind::Object {
+                builder.ins().stack_store(types::I64, ret_val, rs, 8);
+                2i64
+            } else {
+                1i64
+            };
+            let cnt = builder.ins().iconst(types::I64, root_cnt);
+            builder.ins().stack_store(
+                types::I64,
+                cnt,
+                shadow.frame_slot,
+                FastShadowFrame::COUNT_OFFSET,
+            );
+        }
+        let zero_u32 = builder.ins().iconst(types::I32, 0);
+        builder.ins().stack_store(
+            ptr_type,
+            zero_u32,
+            shadow.frame_slot,
+            FastShadowFrame::CURRENT_BCI_OFFSET,
+        );
+        builder.ins().stack_store(
+            ptr_type,
+            zero_u32,
+            shadow.frame_slot,
+            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+        );
+        builder
+            .ins()
+            .call(helpers.monitorexit, &[ctx_ptr, zero_u32, monitor_obj]);
+        builder
+            .ins()
+            .jump(epilogue_no_unlock, &[BlockArg::Value(ret_val)]);
+
+        builder.switch_to_block(epilogue_no_unlock);
+    }
+    let final_ret = builder.block_params(epilogue_no_unlock)[0];
     builder.ins().store(
         MemFlagsData::trusted(),
         prev_shadow,
@@ -975,7 +1118,7 @@ fn compile_to_ir_and_code(
         ctx_ptr,
         FastJitContext::CALL_DEPTH_OFFSET,
     );
-    builder.ins().return_(&[ret_val]);
+    builder.ins().return_(&[final_ret]);
 
     builder.seal_all_blocks();
     builder.finalize(target_isa.frontend_config());

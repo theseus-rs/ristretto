@@ -4,7 +4,7 @@ use super::array_alloc::{
     ArrayElemKind, emit_aastore, emit_anewarray, emit_array_load, emit_arraylength,
     emit_multianewarray, emit_new, emit_newarray, emit_prim_array_store,
 };
-use super::calls::emit_invoke;
+use super::calls::{emit_invoke, emit_invokedynamic};
 use super::fields::{
     emit_checkcast, emit_getfield, emit_getstatic, emit_instanceof, emit_ldc, emit_putfield,
     emit_putstatic,
@@ -570,6 +570,33 @@ fn emit_instruction(
             let target = CallTarget::from_instruction(instruction)
                 .ok_or_else(|| UnsupportedInstruction(instruction.clone()))?;
             emit_invoke(emit, builder, locals, stack, bci, target)?;
+        }
+        Instruction::Invokedynamic(cp_idx) => {
+            emit_invokedynamic(emit, builder, locals, stack, bci, *cp_idx)?;
+        }
+
+        // Monitors
+        Instruction::Monitorenter => {
+            let obj = stack.pop_object(builder)?;
+            let refs = stack_live_refs(stack);
+            emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+            emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            builder
+                .ins()
+                .call(emit.helpers.monitorenter, &[emit.ctx_ptr, bci_v, obj]);
+            emit.emit_pending_exception_check(builder, bci);
+        }
+        Instruction::Monitorexit => {
+            let obj = stack.pop_object(builder)?;
+            let refs = stack_live_refs(stack);
+            emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+            emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            builder
+                .ins()
+                .call(emit.helpers.monitorexit, &[emit.ctx_ptr, bci_v, obj]);
+            emit.emit_pending_exception_check(builder, bci);
         }
 
         // Exceptions

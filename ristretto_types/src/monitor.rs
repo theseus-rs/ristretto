@@ -1,7 +1,8 @@
 use crate::{Error, Result};
+use ahash::AHashMap;
 use ristretto_classloader::Value;
 use ristretto_gc::sync::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -97,6 +98,13 @@ impl VirtualThreadUnblockQueue {
     }
 }
 
+/// Owner thread and re-entrant entry count protected by a single monitor state lock.
+#[derive(Debug, Default)]
+struct MonitorState {
+    owner: Option<u64>,
+    entry_count: usize,
+}
+
 /// A monitor is a synchronization mechanism that allows threads to have:
 /// 1. Mutual exclusion (via locks)
 /// 2. Cooperation (via wait/notify)
@@ -104,10 +112,8 @@ impl VirtualThreadUnblockQueue {
 pub struct Monitor {
     /// The semaphore for mutual exclusion. Capacity 1 acts as a mutex.
     lock: Semaphore,
-    /// The thread ID that currently owns the monitor.
-    owner: Mutex<Option<u64>>,
-    /// The number of times the owner has entered the monitor (reentrancy).
-    entry_count: Mutex<usize>,
+    /// Current owner thread ID and re-entrant entry count.
+    state: Mutex<MonitorState>,
     /// The notification mechanism for wait/notify.
     notify: Notify,
     /// Virtual threads blocked waiting to acquire this monitor (JDK 25 JEP 491).
@@ -130,8 +136,7 @@ impl Monitor {
     pub fn new() -> Self {
         Self {
             lock: Semaphore::new(1),
-            owner: Mutex::new(None),
-            entry_count: Mutex::new(0),
+            state: Mutex::new(MonitorState::default()),
             notify: Notify::new(),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
             vt_wait_set: Mutex::new(VecDeque::new()),
@@ -144,8 +149,7 @@ impl Monitor {
     pub fn with_unblock_queue(unblock_queue: Arc<VirtualThreadUnblockQueue>) -> Self {
         Self {
             lock: Semaphore::new(1),
-            owner: Mutex::new(None),
-            entry_count: Mutex::new(0),
+            state: Mutex::new(MonitorState::default()),
             notify: Notify::new(),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
             vt_wait_set: Mutex::new(VecDeque::new()),
@@ -170,10 +174,9 @@ impl Monitor {
         match self.lock.try_acquire() {
             Ok(permit) => {
                 permit.forget();
-                let mut owner = self.owner.lock();
-                *owner = Some(thread_id);
-                let mut count = self.entry_count.lock();
-                *count = count_to_set;
+                let mut state = self.state.lock();
+                state.owner = Some(thread_id);
+                state.entry_count = count_to_set;
                 Ok(true)
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => Ok(false),
@@ -195,18 +198,17 @@ impl Monitor {
     /// Returns `IllegalMonitorStateException` if `thread_id` does not own the monitor.
     pub fn release_for_wait_vt(&self, thread_id: u64, virtual_thread: Value) -> Result<usize> {
         let saved_count = {
-            let mut owner = self.owner.lock();
-            if *owner != Some(thread_id) {
+            let mut state = self.state.lock();
+            if state.owner != Some(thread_id) {
                 return Err(crate::JavaError::IllegalMonitorStateException(
                     "Current thread does not own the monitor".into(),
                 )
                 .into());
             }
-            let mut count = self.entry_count.lock();
-            let saved = *count;
+            let saved = state.entry_count;
             self.vt_wait_set.lock().push_back(virtual_thread);
-            *owner = None;
-            *count = 0;
+            state.owner = None;
+            state.entry_count = 0;
             self.lock.add_permits(1);
             saved
         };
@@ -217,7 +219,7 @@ impl Monitor {
     /// Returns the logical thread ID currently owning this monitor, if any.
     #[must_use]
     pub fn owner_thread_id(&self) -> Option<u64> {
-        *self.owner.lock()
+        self.state.lock().owner
     }
 
     /// Clear any retained virtual thread references during VM shutdown.
@@ -233,10 +235,9 @@ impl Monitor {
     /// if the lock cannot be acquired.
     pub async fn acquire(&self, thread_id: u64) -> Result<()> {
         {
-            let owner = self.owner.lock();
-            if *owner == Some(thread_id) {
-                let mut count = self.entry_count.lock();
-                *count += 1;
+            let mut state = self.state.lock();
+            if state.owner == Some(thread_id) {
+                state.entry_count += 1;
                 return Ok(());
             }
         }
@@ -249,10 +250,9 @@ impl Monitor {
         permit.forget();
 
         {
-            let mut owner = self.owner.lock();
-            *owner = Some(thread_id);
-            let mut count = self.entry_count.lock();
-            *count = 1;
+            let mut state = self.state.lock();
+            state.owner = Some(thread_id);
+            state.entry_count = 1;
         }
 
         Ok(())
@@ -268,10 +268,9 @@ impl Monitor {
     /// Returns an error if the monitor semaphore has been closed.
     pub fn try_acquire(&self, thread_id: u64) -> Result<bool> {
         {
-            let owner = self.owner.lock();
-            if *owner == Some(thread_id) {
-                let mut count = self.entry_count.lock();
-                *count += 1;
+            let mut state = self.state.lock();
+            if state.owner == Some(thread_id) {
+                state.entry_count += 1;
                 return Ok(true);
             }
         }
@@ -279,10 +278,9 @@ impl Monitor {
         match self.lock.try_acquire() {
             Ok(permit) => {
                 permit.forget();
-                let mut owner = self.owner.lock();
-                *owner = Some(thread_id);
-                let mut count = self.entry_count.lock();
-                *count = 1;
+                let mut state = self.state.lock();
+                state.owner = Some(thread_id);
+                state.entry_count = 1;
                 Ok(true)
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => Ok(false),
@@ -298,19 +296,18 @@ impl Monitor {
     /// if the current thread does not own the monitor.
     pub fn release(&self, thread_id: u64) -> Result<bool> {
         let released = {
-            let mut owner = self.owner.lock();
-            if *owner != Some(thread_id) {
+            let mut state = self.state.lock();
+            if state.owner != Some(thread_id) {
                 return Err(crate::JavaError::IllegalMonitorStateException(
                     "Current thread does not own the monitor".into(),
                 )
                 .into());
             }
 
-            let mut count = self.entry_count.lock();
-            *count -= 1;
+            state.entry_count -= 1;
 
-            if *count == 0 {
-                *owner = None;
+            if state.entry_count == 0 {
+                state.owner = None;
                 self.lock.add_permits(1);
                 true
             } else {
@@ -431,23 +428,19 @@ impl Monitor {
     /// Release the monitor for wait, returning the saved entry count.
     fn release_for_wait(&self, thread_id: u64) -> Result<usize> {
         let saved_count = {
-            let owner = self.owner.lock();
-            if *owner != Some(thread_id) {
+            let mut state = self.state.lock();
+            if state.owner != Some(thread_id) {
                 return Err(crate::JavaError::IllegalMonitorStateException(
                     "Current thread does not own the monitor".into(),
                 )
                 .into());
             }
-            *self.entry_count.lock()
-        };
-
-        {
-            let mut owner = self.owner.lock();
-            *owner = None;
-            let mut count = self.entry_count.lock();
-            *count = 0;
+            let saved = state.entry_count;
+            state.owner = None;
+            state.entry_count = 0;
             self.lock.add_permits(1);
-        }
+            saved
+        };
         self.wake_one_vt_entry_waiter();
 
         Ok(saved_count)
@@ -463,10 +456,9 @@ impl Monitor {
         permit.forget();
 
         {
-            let mut owner = self.owner.lock();
-            *owner = Some(thread_id);
-            let mut count = self.entry_count.lock();
-            *count = saved_count;
+            let mut state = self.state.lock();
+            state.owner = Some(thread_id);
+            state.entry_count = saved_count;
         }
 
         Ok(())
@@ -475,8 +467,7 @@ impl Monitor {
     /// Check if the monitor is owned by the given thread.
     #[must_use]
     pub fn is_owned_by(&self, thread_id: u64) -> bool {
-        let owner = self.owner.lock();
-        *owner == Some(thread_id)
+        self.state.lock().owner == Some(thread_id)
     }
 
     /// Transition a notified virtual thread waiter from wait-set to entry-waiter list.
@@ -521,14 +512,15 @@ impl Monitor {
     /// # Errors
     /// if the current thread does not own the monitor.
     pub fn notify(&self, thread_id: u64) -> Result<()> {
-        let owner = self.owner.lock();
-        if *owner != Some(thread_id) {
-            return Err(crate::JavaError::IllegalMonitorStateException(
-                "Current thread does not own the monitor".into(),
-            )
-            .into());
+        {
+            let state = self.state.lock();
+            if state.owner != Some(thread_id) {
+                return Err(crate::JavaError::IllegalMonitorStateException(
+                    "Current thread does not own the monitor".into(),
+                )
+                .into());
+            }
         }
-        drop(owner);
         loop {
             let next_vt = self.vt_wait_set.lock().pop_front();
             let Some(vt) = next_vt else {
@@ -547,14 +539,15 @@ impl Monitor {
     /// # Errors
     /// if the current thread does not own the monitor.
     pub fn notify_all(&self, thread_id: u64) -> Result<()> {
-        let owner = self.owner.lock();
-        if *owner != Some(thread_id) {
-            return Err(crate::JavaError::IllegalMonitorStateException(
-                "Current thread does not own the monitor".into(),
-            )
-            .into());
+        {
+            let state = self.state.lock();
+            if state.owner != Some(thread_id) {
+                return Err(crate::JavaError::IllegalMonitorStateException(
+                    "Current thread does not own the monitor".into(),
+                )
+                .into());
+            }
         }
-        drop(owner);
         self.notify.notify_waiters();
         let waiters: Vec<Value> = self.vt_wait_set.lock().drain(..).collect();
         for vt in waiters {
@@ -564,12 +557,24 @@ impl Monitor {
     }
 }
 
+const MONITOR_SHARDS: usize = 16;
+
 /// Registry to map Object identities to Monitors.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MonitorRegistry {
-    monitors: Mutex<HashMap<i64, Arc<Monitor>>>,
+    shards: [Mutex<AHashMap<i64, Arc<Monitor>>>; MONITOR_SHARDS],
     count: AtomicUsize,
     unblock_queue: Arc<VirtualThreadUnblockQueue>,
+}
+
+impl Default for MonitorRegistry {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(AHashMap::default())),
+            count: AtomicUsize::new(0),
+            unblock_queue: Arc::new(VirtualThreadUnblockQueue::new()),
+        }
+    }
 }
 
 impl MonitorRegistry {
@@ -590,6 +595,19 @@ impl MonitorRegistry {
         self.len() == 0
     }
 
+    #[inline]
+    fn shard(&self, object_id: i64) -> &Mutex<AHashMap<i64, Arc<Monitor>>> {
+        let hash = object_id
+            .cast_unsigned()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let idx = usize::try_from(hash >> 60).unwrap_or(0) & (MONITOR_SHARDS - 1);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "idx is masked to 0..MONITOR_SHARDS"
+        )]
+        &self.shards[idx]
+    }
+
     /// Get the shared virtual thread unblock queue for this VM.
     #[must_use]
     pub fn unblock_queue(&self) -> &Arc<VirtualThreadUnblockQueue> {
@@ -598,13 +616,13 @@ impl MonitorRegistry {
 
     /// Get or create a monitor for the given object identifier.
     pub fn monitor(&self, object_id: i64) -> Arc<Monitor> {
-        let mut monitors = self.monitors.lock();
+        let mut monitors = self.shard(object_id).lock();
         if let Some(existing) = monitors.get(&object_id) {
             return existing.clone();
         }
         let monitor = Arc::new(Monitor::with_unblock_queue(self.unblock_queue.clone()));
         monitors.insert(object_id, monitor.clone());
-        self.count.store(monitors.len(), Ordering::Release);
+        self.count.fetch_add(1, Ordering::Release);
         monitor
     }
 
@@ -614,10 +632,10 @@ impl MonitorRegistry {
             return;
         }
         let removed = {
-            let mut monitors = self.monitors.lock();
+            let mut monitors = self.shard(object_id).lock();
             let entry = monitors.remove(&object_id);
             if entry.is_some() {
-                self.count.store(monitors.len(), Ordering::Release);
+                self.count.fetch_sub(1, Ordering::Release);
             }
             entry
         };
@@ -629,13 +647,18 @@ impl MonitorRegistry {
     /// Clear all retained monitor state and queued virtual threads (called on VM shutdown).
     pub fn clear(&self) {
         self.unblock_queue.clear();
-        let drained: Vec<Arc<Monitor>> = {
-            let mut monitors = self.monitors.lock();
-            self.count.store(0, Ordering::Release);
-            monitors.drain().map(|(_, m)| m).collect()
-        };
-        for monitor in drained {
-            monitor.clear();
+        for shard in &self.shards {
+            let drained: Vec<Arc<Monitor>> = {
+                let mut monitors = shard.lock();
+                let drained: Vec<Arc<Monitor>> = monitors.drain().map(|(_, m)| m).collect();
+                if !drained.is_empty() {
+                    self.count.fetch_sub(drained.len(), Ordering::Release);
+                }
+                drained
+            };
+            for monitor in drained {
+                monitor.clear();
+            }
         }
     }
 }

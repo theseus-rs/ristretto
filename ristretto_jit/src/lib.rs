@@ -26,8 +26,6 @@
 //!
 //! Methods containing any of the following remain interpreted:
 //!
-//! - `synchronized` methods, `monitorenter`, or `monitorexit`
-//! - `invokedynamic`
 //! - Legacy `jsr` / `jsr_w` / `ret` / `ret_w` subroutines
 //! - `native` or `abstract` methods, or methods exceeding [`CALL_ARGUMENT_CAPACITY`] parameters
 
@@ -202,15 +200,6 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
             bytecode: None,
         });
     }
-    if method
-        .access_flags
-        .contains(MethodAccessFlags::SYNCHRONIZED)
-    {
-        return Some(CompilationRejection {
-            reason: "synchronized_method",
-            bytecode: None,
-        });
-    }
     let Some(instructions) = method.attributes.iter().find_map(|attr| {
         if let Attribute::Code { code, .. } = attr {
             Some(code)
@@ -254,13 +243,10 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
     for (bci, ins) in Instruction::with_offsets(instructions) {
         if matches!(
             ins,
-            Instruction::Invokedynamic(_)
-                | Instruction::Jsr(_)
+            Instruction::Jsr(_)
                 | Instruction::Jsr_w(_)
                 | Instruction::Ret(_)
                 | Instruction::Ret_w(_)
-                | Instruction::Monitorenter
-                | Instruction::Monitorexit
         ) {
             return Some(CompilationRejection {
                 reason: "unsupported_instruction",

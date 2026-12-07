@@ -16,7 +16,9 @@
 mod alloc;
 mod exceptions;
 mod fields;
+mod indy;
 mod invoke;
+mod monitor;
 
 use crate::Error::InternalError;
 use crate::{Result, Thread, VM};
@@ -73,6 +75,10 @@ pub(crate) const fn flat_heap_abi(arena_always_contiguous: bool) -> FlatHeapAbi 
 }
 
 /// Returns the symbol table of cold `extern "C"` runtime helpers for `FastCompiler`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "central FFI symbol registration table for FastCompiler runtime helpers"
+)]
 #[must_use]
 pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
@@ -133,6 +139,22 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             symbols::INVOKE_SLOW,
             invoke::jit_fast_invoke_slow as *const u8,
+        ),
+        (
+            symbols::INVOKEDYNAMIC_SLOW,
+            indy::jit_fast_invokedynamic_slow as *const u8,
+        ),
+        (
+            symbols::MONITORENTER,
+            monitor::jit_fast_monitorenter as *const u8,
+        ),
+        (
+            symbols::MONITORENTER_STATIC,
+            monitor::jit_fast_monitorenter_static as *const u8,
+        ),
+        (
+            symbols::MONITOREXIT,
+            monitor::jit_fast_monitorexit as *const u8,
         ),
         (
             symbols::THROW_NPE,
@@ -422,6 +444,8 @@ pub(crate) async fn execute_fast(
         vector_tids,
     };
 
+    let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
+
     // Keep TLAB flushed and restore any enclosing outer `ShadowFrame` chain on exit even if unwinding occurs.
     let raw_ret = {
         struct SyncOutGuard<'a, 'b> {
@@ -461,6 +485,9 @@ pub(crate) async fn execute_fast(
 
     if jit_ctx.pending_exception != 0 {
         if let Some(host_err) = vm_ctx.pending_host_error.take() {
+            // Host errors (`System.exit`, runtime shutdown, caught FFI panics) skip Java `finally`
+            // blocks; release any explicit monitors acquired inside this JIT invocation.
+            thread.cancel_explicit_monitors_since(entry_monitor_checkpoint);
             return Err(host_err);
         }
         if let Some(exc_obj) = vm_ctx.pending_exception_root.take() {

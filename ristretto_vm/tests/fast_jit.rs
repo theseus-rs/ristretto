@@ -127,6 +127,75 @@ fn fast_jit_tlab_shadow_frames_inlining_exceptions_and_barriers() -> Result<()> 
 }
 
 #[test]
+fn fast_jit_pic_invokedynamic_and_synchronized() -> Result<()> {
+    let output = compile_fast_jit_fixture()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(std::slice::from_ref(&output)))
+            .interpreted(false)
+            .build()?;
+        let vm = VM::new(config).await?;
+        assert!(vm.is_jit_enabled(), "fast JIT must be enabled");
+
+        let poly_sum = vm
+            .try_invoke(
+                "Test",
+                "runPolymorphicVirtualAndInterface()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?;
+        // sum_{iter=0..64} (iter + (iter & 3) + 1) = 63*64/2 + 16*(1+2+3+4) = 2016 + 160 = 2176
+        assert_eq!(poly_sum, 2176);
+
+        let indy_out = vm
+            .try_invoke(
+                "Test",
+                "runInvokedynamicLambdasAndConcat()Ljava/lang/String;",
+                &[] as &[Value],
+            )
+            .await?
+            .as_string()?;
+        // sum_{i=0..64} (2*i + 1) = 64^2 = 4096; + staticTriple(10)=30 => 4126
+        assert_eq!(indy_out, "total=4126,fmt=indy:12,ok=true");
+
+        let sync_sum = vm
+            .try_invoke(
+                "Test",
+                "runSynchronizedMethodsAndBlocks()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?;
+        // (64 + 100) + (64 + 100) + 32 = 360
+        assert_eq!(sync_sum, 360);
+
+        let contention_sum = vm
+            .try_invoke(
+                "Test",
+                "runSynchronizedContentionStress()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?;
+        assert_eq!(contention_sum, 6000);
+
+        let wait_notify_sum = vm
+            .try_invoke("Test", "runSynchronizedWaitNotify()I", &[] as &[Value])
+            .await?
+            .as_i32()?;
+        // sum 1..=20 = 210
+        assert_eq!(wait_notify_sum, 210);
+
+        Ok(())
+    })
+}
+
+#[test]
 fn fast_jit_xbatch_compiles_synchronously_on_first_call() -> Result<()> {
     let output = compile_fast_jit_fixture()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
