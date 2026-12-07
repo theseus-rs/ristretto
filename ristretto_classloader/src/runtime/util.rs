@@ -1,10 +1,10 @@
+use crate::runtime::bootstrap::DEFAULT_JAVA_VERSION;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::runtime::http;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::runtime::models::Release;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::{Error, Result};
-use ristretto_classfile::JAVA_21;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use ristretto_classfile::{JAVA_8, JAVA_11};
 use std::env;
@@ -15,7 +15,14 @@ use tracing::debug;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use tracing::warn;
 
-const DEFAULT_MAJOR_VERSION: u16 = JAVA_21.java();
+const DEFAULT_MAJOR_VERSION: u16 = {
+    let major = parse_major_version(DEFAULT_JAVA_VERSION);
+    assert!(
+        major > 0,
+        "DEFAULT_JAVA_VERSION must start with a valid major version"
+    );
+    major
+};
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
@@ -47,6 +54,16 @@ pub(crate) async fn get_runtime_archive(version: &str) -> Result<(String, String
     get_runtime_archive_for(version, os, arch).await
 }
 
+/// Resolve a version requirement string, mapping `*` to the default major version.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn resolve_version_requirement(version: &str) -> String {
+    if version == "*" {
+        DEFAULT_MAJOR_VERSION.to_string()
+    } else {
+        version.to_string()
+    }
+}
+
 /// Get a runtime archive for the given version requirement and explicit OS / architecture. This is
 /// the cross-OS variant of [`get_runtime_archive`].
 ///
@@ -59,11 +76,7 @@ pub(crate) async fn get_runtime_archive_for(
     os: &str,
     arch: &str,
 ) -> Result<(String, String, Vec<u8>)> {
-    let version = if version == "*" {
-        DEFAULT_MAJOR_VERSION.to_string()
-    } else {
-        version.to_string()
-    };
+    let version = resolve_version_requirement(version);
     let version = version.as_str();
 
     let major_version = parse_major_version(version);
@@ -298,16 +311,41 @@ fn available_release_versions(releases: &[Release], os: &str, arch: &str) -> Vec
 
 /// Parse the major version from a version string. Returns 0 if the major version cannot be parsed
 /// as a `u16`.
-pub(crate) fn parse_major_version(version: &str) -> u16 {
-    let major_part = version.split('.').next().unwrap_or("0");
-    major_part.parse::<u16>().unwrap_or(0)
+pub(crate) const fn parse_major_version(version: &str) -> u16 {
+    let mut bytes = version.as_bytes();
+    let mut value: u16 = 0;
+    let mut has_digit = false;
+
+    while let [byte, rest @ ..] = bytes {
+        bytes = rest;
+        if *byte == b'.' {
+            break;
+        }
+        if !byte.is_ascii_digit() {
+            return 0;
+        }
+        has_digit = true;
+        let digit = (*byte - b'0') as u16;
+        let Some(scaled) = value.checked_mul(10) else {
+            return 0;
+        };
+        let Some(next) = scaled.checked_add(digit) else {
+            return 0;
+        };
+        value = next;
+    }
+
+    if has_digit { value } else { 0 }
 }
 
 #[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
 mod tests {
     use super::*;
-    use crate::runtime::bootstrap::{JAVA_8_VERSION, JAVA_11_VERSION, JAVA_21_VERSION};
+    use crate::runtime::bootstrap::{
+        DEFAULT_JAVA_VERSION, JAVA_8_VERSION, JAVA_11_VERSION, JAVA_21_VERSION, JAVA_25_VERSION,
+    };
     use crate::runtime::models::Asset;
+    use ristretto_classfile::JAVA_25;
 
     fn release(version: &str, body: Option<&str>) -> Release {
         Release {
@@ -547,8 +585,11 @@ mod tests {
     #[ignore = "requires network access"]
     async fn test_get_release_versions() -> Result<()> {
         let (os, arch) = host_os_arch();
-        for (major_version, expected_version) in [("11", JAVA_11_VERSION), ("21", JAVA_21_VERSION)]
-        {
+        for (major_version, expected_version) in [
+            ("11", JAVA_11_VERSION),
+            ("21", JAVA_21_VERSION),
+            ("25", JAVA_25_VERSION),
+        ] {
             let release_versions = get_release_versions(major_version, os, arch).await?;
             assert!(
                 release_versions
@@ -560,11 +601,38 @@ mod tests {
     }
 
     #[test]
+    fn test_default_major_version_matches_default_java_version() {
+        assert_eq!(
+            DEFAULT_MAJOR_VERSION,
+            parse_major_version(DEFAULT_JAVA_VERSION)
+        );
+        assert_eq!(DEFAULT_MAJOR_VERSION, JAVA_25.java());
+    }
+
+    #[test]
+    fn test_resolve_version_requirement() {
+        assert_eq!(
+            resolve_version_requirement("*"),
+            DEFAULT_MAJOR_VERSION.to_string()
+        );
+        assert_eq!(resolve_version_requirement("*"), JAVA_25.java().to_string());
+        assert_eq!(resolve_version_requirement("21"), "21");
+        assert_eq!(
+            resolve_version_requirement(JAVA_25_VERSION),
+            JAVA_25_VERSION
+        );
+    }
+
+    #[test]
     fn test_parse_major_version() {
         assert_eq!(11, parse_major_version("11"));
         assert_eq!(8, parse_major_version("8.472.08.1"));
+        assert_eq!(25, parse_major_version(JAVA_25_VERSION));
         assert_eq!(u16::MAX, parse_major_version("65535.0.1"));
         assert_eq!(0, parse_major_version("65536.0.1"));
+        assert_eq!(0, parse_major_version("8u402"));
+        assert_eq!(0, parse_major_version(".1"));
+        assert_eq!(0, parse_major_version("0"));
         assert_eq!(0, parse_major_version(""));
         assert_eq!(0, parse_major_version("a"));
     }
