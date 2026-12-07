@@ -55,7 +55,7 @@ impl Region {
     /// Returns the total UTC offset in seconds (`(gmt_offset_ms + dst_ms) / 1000`).
     #[must_use]
     pub fn total_offset_seconds(&self) -> i32 {
-        let secs = (self.gmt_offset_ms + self.dst_ms) / 1000;
+        let secs = self.gmt_offset_ms.saturating_add(self.dst_ms) / 1000;
         i32::try_from(secs).unwrap_or(0)
     }
 }
@@ -579,7 +579,8 @@ fn parse_class_child(
     let elem_name = pool_str(pool, name_idx);
     let attr_count = usize::try_from(reader.read_u32(compressed)?).unwrap_or(0);
 
-    let mut attrs: IndexMap<String, String> = IndexMap::with_capacity(attr_count);
+    let mut attrs: IndexMap<String, String> =
+        IndexMap::with_capacity(attr_count.min(reader.remaining() / 2).min(4096));
     for _ in 0..attr_count {
         let key_idx = reader.read_u32(compressed)?;
         let val_idx = reader.read_u32(compressed)?;
@@ -660,7 +661,8 @@ fn parse_annotation_child(
     let elem_name = pool_str(pool, name_idx);
     let attr_count = usize::try_from(reader.read_u32(compressed)?).unwrap_or(0);
 
-    let mut attrs: IndexMap<String, String> = IndexMap::with_capacity(attr_count);
+    let mut attrs: IndexMap<String, String> =
+        IndexMap::with_capacity(attr_count.min(reader.remaining() / 2).min(4096));
     for _ in 0..attr_count {
         let key_idx = reader.read_u32(compressed)?;
         let val_idx = reader.read_u32(compressed)?;
@@ -1507,5 +1509,33 @@ mod tests {
                 assert_eq!(event.field("duration").expect("following field").type_id, 6);
             }
         }
+    }
+
+    #[test]
+    fn metadata_rejects_oversized_attr_count_without_oom() {
+        // String pool of 2 entries ("class", "field"), then a <class> with 0 attrs and 1 child
+        // <field> declaring u32::MAX attributes in a truncated buffer.
+        let mut bytes = Vec::new();
+        write_u32(&mut bytes, 2, true);
+        write_string(&mut bytes, Some("class"), true);
+        write_string(&mut bytes, Some("field"), true);
+        write_u32(&mut bytes, 0, true); // "class"
+        write_u32(&mut bytes, 0, true); // attr_count = 0
+        write_u32(&mut bytes, 1, true); // child_count = 1
+        write_u32(&mut bytes, 1, true); // "field"
+        write_u32(&mut bytes, u32::MAX, true); // huge attr_count
+
+        assert!(matches!(
+            Metadata::parse(&bytes, true),
+            Err(Error::UnexpectedEof(_))
+        ));
+
+        // Region offset calculation must not overflow on extreme i64 values.
+        let region = Region {
+            locale: "en_US".to_string(),
+            gmt_offset_ms: i64::MAX,
+            dst_ms: i64::MAX,
+        };
+        assert_eq!(region.total_offset_seconds(), 0);
     }
 }

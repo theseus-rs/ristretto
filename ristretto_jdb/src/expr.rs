@@ -3,6 +3,9 @@
 
 use crate::error::{Error, Result};
 
+/// Maximum AST depth allowed by the expression parser (guards parsing, evaluation, and drop).
+const MAX_EXPR_DEPTH: usize = 256;
+
 /// Literal value in a parsed debugger expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
@@ -182,7 +185,11 @@ pub fn parse_expr(input: &str) -> Result<Expr> {
     if tokens.is_empty() {
         return Err(Error::Evaluation("empty expression".to_string()));
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.parse_or()?;
     if parser.pos < parser.tokens.len() {
         return Err(Error::Evaluation(format!(
@@ -200,7 +207,11 @@ pub fn parse_expr(input: &str) -> Result<Expr> {
 /// parse.
 pub fn parse_assignment(input: &str) -> Result<(Expr, Expr)> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let lhs = parser.parse_postfix()?;
     if !matches!(
         lhs,
@@ -547,9 +558,48 @@ fn read_number(chars: &[char], start: usize) -> Result<(Literal, usize)> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn check_depth(&self, extra: usize) -> Result<()> {
+        if self.depth.saturating_add(extra) >= MAX_EXPR_DEPTH {
+            return Err(Error::Evaluation(
+                "expression nesting exceeds maximum depth".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.check_depth(0)?;
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_binary_left(
+        &mut self,
+        mut parse_operand: impl FnMut(&mut Self) -> Result<Expr>,
+        mut match_op: impl FnMut(&Token) -> Option<BinaryOp>,
+    ) -> Result<Expr> {
+        let mut left = parse_operand(self)?;
+        let mut chain = 0usize;
+        while let Some(op) = self.peek().and_then(&mut match_op) {
+            chain += 1;
+            self.check_depth(chain)?;
+            self.pos += 1;
+            let right = parse_operand(self)?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -563,172 +613,77 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
-        while self.peek() == Some(&Token::PipePipe) {
-            self.pos += 1;
-            let right = self.parse_and()?;
-            left = Expr::Binary {
-                op: BinaryOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_and, |tok| {
+            matches!(tok, Token::PipePipe).then_some(BinaryOp::Or)
+        })
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bit_or()?;
-        while self.peek() == Some(&Token::AmpAmp) {
-            self.pos += 1;
-            let right = self.parse_bit_or()?;
-            left = Expr::Binary {
-                op: BinaryOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_bit_or, |tok| {
+            matches!(tok, Token::AmpAmp).then_some(BinaryOp::And)
+        })
     }
 
     fn parse_bit_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bit_xor()?;
-        while self.peek() == Some(&Token::Pipe) {
-            self.pos += 1;
-            let right = self.parse_bit_xor()?;
-            left = Expr::Binary {
-                op: BinaryOp::BitOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_bit_xor, |tok| {
+            matches!(tok, Token::Pipe).then_some(BinaryOp::BitOr)
+        })
     }
 
     fn parse_bit_xor(&mut self) -> Result<Expr> {
-        let mut left = self.parse_bit_and()?;
-        while self.peek() == Some(&Token::Caret) {
-            self.pos += 1;
-            let right = self.parse_bit_and()?;
-            left = Expr::Binary {
-                op: BinaryOp::BitXor,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_bit_and, |tok| {
+            matches!(tok, Token::Caret).then_some(BinaryOp::BitXor)
+        })
     }
 
     fn parse_bit_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_equality()?;
-        while self.peek() == Some(&Token::Amp) {
-            self.pos += 1;
-            let right = self.parse_equality()?;
-            left = Expr::Binary {
-                op: BinaryOp::BitAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_equality, |tok| {
+            matches!(tok, Token::Amp).then_some(BinaryOp::BitAnd)
+        })
     }
 
     fn parse_equality(&mut self) -> Result<Expr> {
-        let mut left = self.parse_relational()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::EqEq) => BinaryOp::Eq,
-                Some(Token::BangEq) => BinaryOp::Ne,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_relational()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_relational, |tok| match tok {
+            Token::EqEq => Some(BinaryOp::Eq),
+            Token::BangEq => Some(BinaryOp::Ne),
+            _ => None,
+        })
     }
 
     fn parse_relational(&mut self) -> Result<Expr> {
-        let mut left = self.parse_shift()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Lt) => BinaryOp::Lt,
-                Some(Token::Le) => BinaryOp::Le,
-                Some(Token::Gt) => BinaryOp::Gt,
-                Some(Token::Ge) => BinaryOp::Ge,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_shift()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_shift, |tok| match tok {
+            Token::Lt => Some(BinaryOp::Lt),
+            Token::Le => Some(BinaryOp::Le),
+            Token::Gt => Some(BinaryOp::Gt),
+            Token::Ge => Some(BinaryOp::Ge),
+            _ => None,
+        })
     }
 
     fn parse_shift(&mut self) -> Result<Expr> {
-        let mut left = self.parse_additive()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Shl) => BinaryOp::Shl,
-                Some(Token::Shr) => BinaryOp::Shr,
-                Some(Token::UShr) => BinaryOp::UShr,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_additive()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_additive, |tok| match tok {
+            Token::Shl => Some(BinaryOp::Shl),
+            Token::Shr => Some(BinaryOp::Shr),
+            Token::UShr => Some(BinaryOp::UShr),
+            _ => None,
+        })
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Plus) => BinaryOp::Add,
-                Some(Token::Minus) => BinaryOp::Sub,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_multiplicative()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_multiplicative, |tok| match tok {
+            Token::Plus => Some(BinaryOp::Add),
+            Token::Minus => Some(BinaryOp::Sub),
+            _ => None,
+        })
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Star) => BinaryOp::Mul,
-                Some(Token::Slash) => BinaryOp::Div,
-                Some(Token::Percent) => BinaryOp::Rem,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_unary()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_binary_left(Self::parse_unary, |tok| match tok {
+            Token::Star => Some(BinaryOp::Mul),
+            Token::Slash => Some(BinaryOp::Div),
+            Token::Percent => Some(BinaryOp::Rem),
+            _ => None,
+        })
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -741,7 +696,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.pos += 1;
-            let expr = self.parse_unary()?;
+            let expr = self.parse_nested(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op,
                 expr: Box::new(expr),
@@ -752,9 +707,12 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
             match self.peek() {
                 Some(Token::Dot) => {
+                    chain += 1;
+                    self.check_depth(chain)?;
                     self.pos += 1;
                     let name = match self.next_token() {
                         Some(Token::Ident(name)) => name,
@@ -779,8 +737,10 @@ impl Parser {
                     }
                 }
                 Some(Token::LBracket) => {
+                    chain += 1;
+                    self.check_depth(chain)?;
                     self.pos += 1;
-                    let index = self.parse_or()?;
+                    let index = self.parse_nested(Self::parse_or)?;
                     if self.next_token() != Some(Token::RBracket) {
                         return Err(Error::Evaluation(
                             "expected ']' after array index".to_string(),
@@ -840,7 +800,7 @@ impl Parser {
                 Ok(Expr::New { class_name, args })
             }
             Some(Token::LParen) => {
-                let inner = self.parse_or()?;
+                let inner = self.parse_nested(Self::parse_or)?;
                 if self.next_token() != Some(Token::RParen) {
                     return Err(Error::Evaluation(
                         "expected ')' to close parenthesized expression".to_string(),
@@ -866,7 +826,7 @@ impl Parser {
             return Ok(args);
         }
         loop {
-            args.push(self.parse_or()?);
+            args.push(self.parse_nested(Self::parse_or)?);
             match self.peek() {
                 Some(Token::Comma) => {
                     self.pos += 1;
@@ -938,5 +898,30 @@ mod tests {
             }
         ));
         assert!(parse_assignment("1 + 2 = 3").is_err());
+    }
+
+    #[test]
+    fn test_deeply_nested_expressions_do_not_overflow_stack() {
+        let deep_parens = format!("{}1{}", "(".repeat(2_000), ")".repeat(2_000));
+        assert!(parse_expr(&deep_parens).is_err());
+
+        let deep_unary = format!("{}1", "-".repeat(2_000));
+        assert!(parse_expr(&deep_unary).is_err());
+
+        let deep_calls = format!("{}1{}", "f(".repeat(2_000), ")".repeat(2_000));
+        assert!(parse_expr(&deep_calls).is_err());
+
+        // Long binary chain exceeding max AST depth is rejected cleanly without stack overflow.
+        let mut long_chain = String::from("1");
+        for _ in 0..2_000 {
+            long_chain.push_str("+1");
+        }
+        assert!(parse_expr(&long_chain).is_err());
+
+        let mut long_postfix = String::from("a");
+        for _ in 0..2_000 {
+            long_postfix.push_str(".b");
+        }
+        assert!(parse_expr(&long_postfix).is_err());
     }
 }

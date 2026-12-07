@@ -31,6 +31,10 @@ pub(crate) const COMPRESSED_HEADER_SIZE: usize = 29;
 pub(crate) const ZIP_DECOMPRESSOR_NAME: &str = "zip";
 /// Maximum recursion depth for stacked `CompressedResourceHeader` layers.
 const MAX_DECOMPRESS_LAYERS: usize = 16;
+/// Maximum allowed decompressed byte length for a single `JImage` resource layer (64 MiB).
+const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+/// Upper bound on upfront allocation before reading decompressed bytes.
+const MAX_INITIAL_DECOMPRESS_CAPACITY: usize = 64 * 1024;
 
 /// Compression strategy for resources written to a `JImage`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -261,12 +265,18 @@ where
     }
 
     let expected_len = usize::try_from(header.uncompressed_size)?;
+    if expected_len > MAX_DECOMPRESSED_SIZE {
+        return Err(Error::Compression(format!(
+            "declared uncompressed size {expected_len} exceeds maximum allowed size {MAX_DECOMPRESSED_SIZE}"
+        )));
+    }
     let payload = input
         .get(COMPRESSED_HEADER_SIZE..)
         .ok_or_else(|| Error::Compression("truncated compressed resource payload".to_string()))?;
 
-    let mut decoder = ZlibDecoder::new(payload);
-    let mut out = Vec::with_capacity(expected_len);
+    let max_read = u64::try_from(expected_len)?.saturating_add(1);
+    let mut decoder = ZlibDecoder::new(payload).take(max_read);
+    let mut out = Vec::with_capacity(expected_len.min(MAX_INITIAL_DECOMPRESS_CAPACITY));
     decoder
         .read_to_end(&mut out)
         .map_err(|error| Error::Compression(format!("zlib decompression failed: {error}")))?;
@@ -361,6 +371,19 @@ mod tests {
         })
         .expect_err("size mismatch should fail");
         assert!(matches!(wrong_size, Error::Compression(_)));
+
+        let forged_header = CompressedResourceHeader {
+            compressed_size: 4,
+            uncompressed_size: u64::try_from(MAX_DECOMPRESSED_SIZE + 1)?,
+            decompressor_name_offset: 7,
+            is_terminal: true,
+        };
+        let mut forged = forged_header.to_bytes(Endian::Little).to_vec();
+        forged.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00]);
+        let oversized =
+            decompress_resource(Endian::Little, &forged, 0, |_| Ok(Cow::Borrowed("zip")))
+                .expect_err("oversized declared uncompressed length should fail");
+        assert!(matches!(oversized, Error::Compression(_)));
         Ok(())
     }
 }

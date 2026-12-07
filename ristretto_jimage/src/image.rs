@@ -110,7 +110,11 @@ impl Image {
             };
             (endian, header)
         };
-        let byte_source = byte_source.cache_prefix(header.data_offset())?;
+        let data_offset = header.checked_data_offset().ok_or(Error::InvalidIndex(0))?;
+        if data_offset > byte_source.len()? {
+            return Err(Error::InvalidIndex(data_offset));
+        }
+        let byte_source = byte_source.cache_prefix(data_offset)?;
 
         Ok(Self {
             endian,
@@ -385,7 +389,11 @@ impl Image {
             .byte_source
             .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
 
-        let mut entries = Vec::with_capacity(self.header.resources_count());
+        let capacity = self
+            .header
+            .resources_count()
+            .min(self.header.table_length());
+        let mut entries = Vec::with_capacity(capacity);
         for slot_index in 0..self.header.table_length() {
             let offset_index = slot_index
                 .checked_mul(size_of::<u32>())
@@ -441,8 +449,11 @@ impl Image {
         }
         // Offset 0 is empty iff byte 0 of attribute data is ATTRIBUTE_END (0x00).
         let pos = self.header.attribute_data_offset();
+        let Some(end) = pos.checked_add(1) else {
+            return false;
+        };
         self.byte_source
-            .get_bytes(pos..(pos + 1))
+            .get_bytes(pos..end)
             .is_ok_and(|bytes| bytes.first() == Some(&0))
     }
 
@@ -759,6 +770,37 @@ mod tests {
             byte_source,
             header,
         })
+    }
+
+    #[test]
+    fn test_malformed_header_counts_do_not_oom_or_hang() -> Result<()> {
+        // Huge resource_count with empty tables must not pre-allocate gigabytes in list_entries.
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(&[0xCA, 0xFE, 0xDA, 0xDA]);
+        huge_count.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        huge_count.extend_from_slice(&0u32.to_be_bytes());
+        huge_count.extend_from_slice(&u32::MAX.to_be_bytes()); // resource_count
+        huge_count.extend_from_slice(&0u32.to_be_bytes()); // table_length
+        huge_count.extend_from_slice(&0u32.to_be_bytes()); // locations_size
+        huge_count.extend_from_slice(&0u32.to_be_bytes()); // strings_size
+        let image = Image::from_bytes(huge_count)?;
+        assert_eq!(image.list_entries()?, Vec::new());
+        assert_eq!(image.iter().count(), 0);
+
+        // Truncated index whose table_length exceeds the backing buffer must be rejected at load.
+        let mut huge_table = Vec::new();
+        huge_table.extend_from_slice(&[0xCA, 0xFE, 0xDA, 0xDA]);
+        huge_table.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        huge_table.extend_from_slice(&0u32.to_be_bytes());
+        huge_table.extend_from_slice(&0u32.to_be_bytes()); // resource_count
+        huge_table.extend_from_slice(&0x1000_0000u32.to_be_bytes()); // table_length
+        huge_table.extend_from_slice(&0u32.to_be_bytes());
+        huge_table.extend_from_slice(&0u32.to_be_bytes());
+        assert!(matches!(
+            Image::from_bytes(huge_table),
+            Err(Error::InvalidIndex(_))
+        ));
+        Ok(())
     }
 
     fn next_full_name(iterator: &mut ImageIterator<'_>) -> Result<String> {

@@ -2,8 +2,8 @@
 #[macro_use]
 extern crate libfuzzer_sys;
 
-use ristretto_classfile::FieldAccessFlags;
 use ristretto_classfile::byte_reader::ByteReader;
+use ristretto_classfile::FieldAccessFlags;
 
 fuzz_target!(|data: &[u8]| {
     let mut cursor = ByteReader::new(data);

@@ -326,8 +326,13 @@ impl<'a> PacketReader<'a> {
     /// Returns [`Error::Protocol`] on invalid tag, negative length, or EOF.
     pub fn read_array_region(&mut self) -> Result<Vec<TaggedValue>> {
         let element_tag = Tag::from_u8(self.read_u8()?)?;
+        if element_tag == Tag::Void {
+            return Err(Error::Protocol(
+                "void is not a valid JDWP array element tag".to_string(),
+            ));
+        }
         let count = self.read_count()?;
-        let mut values = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count.min(self.remaining()));
         if element_tag.is_reference() {
             for _ in 0..count {
                 values.push(self.read_tagged_value()?);
@@ -347,7 +352,7 @@ impl<'a> PacketReader<'a> {
     pub fn read_composite_event(&mut self) -> Result<CompositeEvent> {
         let suspend_policy = SuspendPolicy::from_u8(self.read_u8()?)?;
         let count = self.read_count()?;
-        let mut events = Vec::with_capacity(count);
+        let mut events = Vec::with_capacity(count.min(self.remaining() / 5));
         for _ in 0..count {
             events.push(self.read_single_event()?);
         }

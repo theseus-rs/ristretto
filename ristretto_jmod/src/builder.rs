@@ -808,7 +808,7 @@ fn add_jar_classes(
             continue;
         }
         let name = entry.name()?.into_owned();
-        let cap = usize::try_from(entry.size()).unwrap_or(0);
+        let cap = usize::try_from(entry.size()).unwrap_or(0).min(64 * 1024);
         let mut data = Vec::with_capacity(cap);
         entry.read_to_end(&mut data)?;
 
