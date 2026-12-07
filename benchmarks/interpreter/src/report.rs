@@ -4,9 +4,9 @@
     reason = "Workload counts are small and descriptive means use floating point"
 )]
 
+use crate::error::{Error, Result};
 use crate::statistics::{RNG_NAME, median, number, string, summarize};
 use crate::workloads::{WORKLOADS, Workload};
-use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::fmt::Write;
 use std::path::Path;
@@ -20,11 +20,12 @@ pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 
 pub fn empty_directory(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
-    ensure!(
-        std::fs::read_dir(path)?.next().is_none(),
-        "Output directory must be empty: {}",
-        path.display()
-    );
+    if std::fs::read_dir(path)?.next().is_some() {
+        return Err(Error::msg(format!(
+            "Output directory must be empty: {}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -57,14 +58,14 @@ pub fn write_report(
             .pointer("/options/forks")
             .unwrap_or(&Value::Null)
             .as_u64()
-            .context("Missing fork count")?,
+            .ok_or_else(|| Error::msg("Missing fork count"))?,
     )?;
     let rows = summarize(records, selected, forks)?;
     write_json(&output.join("summary.json"), &rows)?;
     if let Some(first) = rows.first() {
         let fields = first
             .as_object()
-            .context("Invalid summary")?
+            .ok_or_else(|| Error::msg("Invalid summary"))?
             .keys()
             .collect::<Vec<_>>();
         let mut csv = fields
@@ -237,7 +238,9 @@ pub fn replay(input: &Path, output: &Path) -> Result<()> {
         .copied()
         .filter(|w| records.iter().any(|r| r["benchmark"] == w.name))
         .collect::<Vec<_>>();
-    ensure!(!selected.is_empty(), "No known workloads in input");
+    if selected.is_empty() {
+        return Err(Error::msg("No known workloads in input"));
+    }
     empty_directory(output)?;
     write_report(output, &metadata, &records, &selected)?;
     println!("Report: {}", output.join("report.md").display());

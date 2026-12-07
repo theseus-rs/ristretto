@@ -5,8 +5,8 @@
 )]
 #![expect(clippy::print_stdout, reason = "CLI reports output chart directory")]
 
+use crate::error::{Error, Result};
 use crate::statistics::{number, string};
-use anyhow::{Context, Result, ensure};
 use plotters::coord::Shift;
 use plotters::prelude::*;
 use serde_json::Value;
@@ -145,12 +145,13 @@ pub fn plot(input: &Path, output: &Path) -> Result<()> {
     let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(input.join("summary.json"))?)?;
     let metadata: Value = serde_json::from_slice(&std::fs::read(input.join("metadata.json"))?)?;
     rows.retain(|r| r["benchmark"] != "control" && r["complete"] == true);
-    ensure!(
-        !rows.is_empty(),
-        "No complete non-control workloads to plot"
-    );
+    if rows.is_empty() {
+        return Err(Error::msg("No complete non-control workloads to plot"));
+    }
     for row in &rows {
-        ensure!(number(row, "ratio")? > 0.0, "Ratios must be positive");
+        if number(row, "ratio")? <= 0.0 {
+            return Err(Error::msg("Ratios must be positive"));
+        }
     }
     rows.sort_by(|a, b| {
         a["ratio"]
@@ -161,7 +162,7 @@ pub fn plot(input: &Path, output: &Path) -> Result<()> {
     let height = u32::try_from(rows.len())?
         .checked_mul(40)
         .and_then(|n| n.checked_add(250))
-        .context("Chart too tall")?;
+        .ok_or_else(|| Error::msg("Chart too tall"))?;
     std::fs::create_dir_all(output)?;
     let svg = output.join("ratios.svg");
     let png = output.join("ratios.png");

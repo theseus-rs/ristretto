@@ -5,7 +5,7 @@
 )]
 
 use super::*;
-use anyhow::Context;
+use crate::error::Error;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -127,7 +127,9 @@ async fn run_replay_plot_and_reuse_calibration() -> Result<()> {
         "fixture disassembly"
     );
     let summary = read_json(&first.join("summary.json"))?;
-    let rows = summary.as_array().context("Missing summary rows")?;
+    let rows = summary
+        .as_array()
+        .ok_or_else(|| Error::msg("Missing summary rows"))?;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row["complete"] == true));
     assert!(rows.iter().any(|row| row["benchmark"] == "control"));
@@ -175,10 +177,11 @@ async fn run_replay_plot_and_reuse_calibration() -> Result<()> {
     arguments.extend([OsString::from("--calibration-from"), first.into()]);
     Cli::try_parse_from(arguments)?.execute().await?;
     let reused = read_json(&fixture.path("reused/summary.json"))?;
-    for (before, after) in rows
-        .iter()
-        .zip(reused.as_array().context("Missing reused rows")?)
-    {
+    for (before, after) in rows.iter().zip(
+        reused
+            .as_array()
+            .ok_or_else(|| Error::msg("Missing reused rows"))?,
+    ) {
         assert_eq!(before["units"], after["units"]);
     }
     let report = std::fs::read_to_string(fixture.path("reused/report.md"))?;
@@ -249,7 +252,7 @@ async fn rejects_invalid_run_options() -> Result<()> {
             .execute()
             .await
             .expect_err("Invalid options must be rejected");
-        assert!(error.to_string().contains(expected), "{error:#}");
+        assert!(error.to_string().contains(expected), "{error}");
     }
     let mut arguments = fixture.options("unknown-workload");
     arguments.pop();
@@ -290,7 +293,9 @@ async fn charts_filter_incomplete_results_and_validate_ratios() -> Result<()> {
     assert!(svg.contains("int arithmetic"));
     assert!(!svg.contains("incomplete"));
     assert!(!svg.contains(">control<"));
-    *rows.pointer_mut("/0/ratio").context("Missing ratio")? = json!(0);
+    *rows
+        .pointer_mut("/0/ratio")
+        .ok_or_else(|| Error::msg("Missing ratio"))? = json!(0);
     report::write_json(&input.join("summary.json"), &rows)?;
     assert!(chart::plot(&input, &fixture.path("invalid-chart")).is_err());
     report::write_json(&input.join("summary.json"), &json!([]))?;
@@ -330,13 +335,13 @@ fn reports_distinguish_complete_and_partial_measurements() -> Result<()> {
     let complete = rows
         .iter()
         .find(|row| row["benchmark"] == "int_arithmetic")
-        .context("Missing complete row")?;
+        .ok_or_else(|| Error::msg("Missing complete row"))?;
     assert_eq!(complete["ratio"], 2.0);
     assert!(complete["ratio_ci_low"].is_number());
     let partial = rows
         .iter()
         .find(|row| row["benchmark"] == "long_arithmetic")
-        .context("Missing partial row")?;
+        .ok_or_else(|| Error::msg("Missing partial row"))?;
     assert_eq!(partial["complete"], false);
     assert!(partial["ratio_ci_low"].is_null());
     let text = std::fs::read_to_string(output.join("report.md"))?;
