@@ -445,9 +445,11 @@ pub(crate) async fn execute_fast(
             prev_shadow_frame_top,
         };
         let ctx_ptr: *mut FastJitContext = guard.jit_ctx;
-        // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across the
-        // call, and `guard` flushes TLAB state back into `gc_ctx` on return.
-        unsafe { function.call_raw(ctx_ptr, &raw_args) }
+        with_fast_jit_stack(|| {
+            // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across
+            // the call, and `guard` flushes TLAB state back into `gc_ctx` on return.
+            unsafe { function.call_raw(ctx_ptr, &raw_args) }
+        })
     };
 
     // Wrap any returned HeapRef BEFORE dropping `parameters` or checking further!
@@ -558,6 +560,20 @@ fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
     jit_ctx.local_alloc_objects = 0;
 }
 
+/// Minimum remaining native stack required before entering or re-entering compiled fast-JIT code
+/// or bridging into async slow-path resolution/compilation from an active JIT frame.
+///
+/// Sized above the maximum bounded direct-JIT recursion footprint (`MAX_FAST_CALL_DEPTH = 512`
+/// with frame-weighted depth costs) so Windows' 1 MiB main-thread and 2 MiB worker-thread stacks
+/// transparently grow to a fresh 2 MiB fiber segment rather than hitting `STATUS_STACK_OVERFLOW`.
+const FAST_JIT_RED_ZONE: usize = 1024 * 1024;
+const FAST_JIT_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(FAST_JIT_RED_ZONE, FAST_JIT_STACK_BYTES, f)
+}
+
 /// Runs an async VM slow-path future while detached from the outer `ExecutionContext` scope
 /// so any `.await` (e.g. `Thread.sleep`, class loading, monitor wait) never stalls zero-STW GC,
 /// mirrors all active direct-JIT / inlined [`FastShadowFrame`]s onto `thread`'s Java call
@@ -588,19 +604,21 @@ where
     let gc_ctx = vm_ctx.gc_ctx;
     let out = gc_ctx.detach_while(|| {
         tokio::task::block_in_place(|| {
-            Handle::current().block_on(gc_ctx.scope(async move {
-                if let Some(state) = exit_state {
-                    tokio::select! {
-                        biased;
-                        () = state.notified_shutdown_for(thread_id) => {
-                            Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+            with_fast_jit_stack(|| {
+                Handle::current().block_on(gc_ctx.scope(async move {
+                    if let Some(state) = exit_state {
+                        tokio::select! {
+                            biased;
+                            () = state.notified_shutdown_for(thread_id) => {
+                                Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+                            }
+                            res = future => res,
                         }
-                        res = future => res,
+                    } else {
+                        future.await
                     }
-                } else {
-                    future.await
-                }
-            }))
+                }))
+            })
         })
     });
     tlab_sync_in(jit_ctx, vm_ctx);

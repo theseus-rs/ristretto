@@ -21,21 +21,21 @@ use crate::Result;
 use crate::fast::abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
     FAST_INVOKE_VIRTUAL, FastIcTable, FastJitContext, FastShadowFrame, FieldIc, FlatHeapAbi,
-    InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc, symbols,
+    InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc,
 };
+use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
 use crate::local_variables::LocalVariables;
 use crate::reference_liveness::ReferenceLiveness;
 use ahash::AHashMap;
 use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot};
 use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
-use cranelift::jit::JITModule;
-use cranelift::module::{Linkage, Module};
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::ExceptionTableEntry;
 use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, Method};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 #[cfg(debug_assertions)]
 const ENABLE_VERIFIER: &str = "true";
@@ -43,12 +43,12 @@ const ENABLE_VERIFIER: &str = "true";
 const ENABLE_VERIFIER: &str = "false";
 
 /// Exact IEEE-754 single-precision remainder matching JVMS §6.5.frem.
-extern "C" fn jit_frem(a: f32, b: f32) -> f32 {
+pub(crate) extern "C" fn jit_frem(a: f32, b: f32) -> f32 {
     a % b
 }
 
 /// Exact IEEE-754 double-precision remainder matching JVMS §6.5.drem.
-extern "C" fn jit_drem(a: f64, b: f64) -> f64 {
+pub(crate) extern "C" fn jit_drem(a: f64, b: f64) -> f64 {
     a % b
 }
 
@@ -173,13 +173,49 @@ impl InlineProvider for NoInline {
 #[derive(Clone)]
 pub struct FastCompiler {
     target_isa: OwnedTargetIsa,
+    arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
+    stats: Arc<ArenaStats>,
 }
 
 impl std::fmt::Debug for FastCompiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastCompiler")
             .field("target_isa", &self.target_isa.to_string())
-            .finish()
+            .field("arena_modules", &self.arena_module_count())
+            .field("live_chunks", &self.arena_live_chunk_count())
+            .field("compiled_functions", &self.compiled_function_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FastCompiler {
+    /// Returns the number of currently live OS executable arena chunks allocated by this compiler.
+    #[must_use]
+    pub fn arena_live_chunk_count(&self) -> usize {
+        self.stats.live_chunks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of OS executable arena chunks ever allocated by this compiler.
+    #[must_use]
+    pub fn arena_allocated_chunk_count(&self) -> usize {
+        self.stats.allocated_chunks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of shared `JITModule` arenas created by this compiler.
+    #[must_use]
+    pub fn arena_module_count(&self) -> usize {
+        self.stats.module_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of functions finalized into executable memory by this compiler.
+    #[must_use]
+    pub fn compiled_function_count(&self) -> usize {
+        self.stats.compiled_functions.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_chunks_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.stats.live_chunks)
     }
 }
 
@@ -189,186 +225,33 @@ const _: () = assert!(StaticIc::STATE_OFFSET == 0);
 const _: () = assert!(TypeCheckIc::STATE_OFFSET == 0);
 const _: () = assert!(CallIc::STATE_OFFSET == 0);
 
-struct FastHelpers {
-    safepoint_poll: FuncRef,
-    satb_barrier: FuncRef,
-    card_mark_slow: FuncRef,
-    alloc_object_slow: FuncRef,
-    newarray_slow: FuncRef,
-    anewarray_slow: FuncRef,
-    multianewarray_slow: FuncRef,
-    getfield_slow: FuncRef,
-    putfield_slow: FuncRef,
-    getstatic_slow: FuncRef,
-    putstatic_slow: FuncRef,
-    aastore_slow: FuncRef,
-    checkcast_slow: FuncRef,
-    instanceof_slow: FuncRef,
-    ldc_slow: FuncRef,
-    invoke_slow: FuncRef,
-    throw_npe: FuncRef,
-    throw_aioobe: FuncRef,
-    throw_arith: FuncRef,
-    throw_stack_overflow: FuncRef,
-    athrow: FuncRef,
-    exception_matches: FuncRef,
-    take_exception: FuncRef,
-    nano_time: FuncRef,
-    frem: FuncRef,
-    drem: FuncRef,
-}
-
-impl FastHelpers {
-    fn declare(module: &mut JITModule, builder: &mut FunctionBuilder<'_>) -> Result<Self> {
-        let ptr = module.target_config().pointer_type();
-        let mut decl = |name: &str, params: &[Type], returns: &[Type]| -> Result<FuncRef> {
-            let mut sig = module.make_signature();
-            for &p in params {
-                sig.params.push(AbiParam::new(p));
-            }
-            for &r in returns {
-                sig.returns.push(AbiParam::new(r));
-            }
-            let id = module
-                .declare_function(name, Linkage::Import, &sig)
-                .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))?;
-            Ok(module.declare_func_in_func(id, builder.func))
-        };
-
-        Ok(Self {
-            // (ctx)
-            safepoint_poll: decl(symbols::SAFEPOINT_POLL, &[ptr], &[])?,
-            // (ctx, old_ref: i64)
-            satb_barrier: decl(symbols::SATB_BARRIER, &[ptr, types::I64], &[])?,
-            // (ctx, owner: i64, slot_addr: i64)
-            card_mark_slow: decl(symbols::CARD_MARK_SLOW, &[ptr, types::I64, types::I64], &[])?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            alloc_object_slow: decl(
-                symbols::ALLOC_OBJECT_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, atype_code: i32, count: i32) -> i64
-            newarray_slow: decl(
-                symbols::NEWARRAY_SLOW,
-                &[ptr, types::I32, types::I32, types::I32],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, count: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            anewarray_slow: decl(
-                symbols::ANEWARRAY_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, dims_ptr: ptr, dims_len: i32) -> i64
-            multianewarray_slow: decl(
-                symbols::MULTIANEWARRAY_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, types::I32],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            getfield_slow: decl(
-                symbols::GETFIELD_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, val: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            putfield_slow: decl(
-                symbols::PUTFIELD_SLOW,
-                &[
-                    ptr,
-                    types::I32,
-                    ptr,
-                    types::I32,
-                    types::I64,
-                    types::I64,
-                    ptr,
-                    ptr,
-                ],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            getstatic_slow: decl(
-                symbols::GETSTATIC_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, val: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            putstatic_slow: decl(
-                symbols::PUTSTATIC_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[],
-            )?,
-            // (ctx, bci: i32, arr: i64, idx: i32, val: i64)
-            aastore_slow: decl(
-                symbols::AASTORE_SLOW,
-                &[ptr, types::I32, types::I64, types::I32, types::I64],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            checkcast_slow: decl(
-                symbols::CHECKCAST_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr) -> i32
-            instanceof_slow: decl(
-                symbols::INSTANCEOF_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[types::I32],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32) -> i64
-            ldc_slow: decl(
-                symbols::LDC_SLOW,
-                &[ptr, types::I32, ptr, types::I32],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, kind: i32, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr, args_ptr: ptr, nargs: i32) -> i64
-            invoke_slow: decl(
-                symbols::INVOKE_SLOW,
-                &[
-                    ptr,
-                    types::I32,
-                    ptr,
-                    types::I32,
-                    types::I32,
-                    ptr,
-                    ptr,
-                    ptr,
-                    types::I32,
-                ],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32)
-            throw_npe: decl(symbols::THROW_NPE, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32, idx: i32, len: i32)
-            throw_aioobe: decl(
-                symbols::THROW_AIOOBE,
-                &[ptr, types::I32, types::I32, types::I32],
-                &[],
-            )?,
-            // (ctx, bci: i32)
-            throw_arith: decl(symbols::THROW_ARITH, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32)
-            throw_stack_overflow: decl(symbols::THROW_STACK_OVERFLOW, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32, exc: i64)
-            athrow: decl(symbols::ATHROW, &[ptr, types::I32, types::I64], &[])?,
-            // (ctx, class_ptr: ptr, catch_type_idx: i32) -> i32
-            exception_matches: decl(
-                symbols::EXCEPTION_MATCHES,
-                &[ptr, ptr, types::I32],
-                &[types::I32],
-            )?,
-            // (ctx) -> i64
-            take_exception: decl(symbols::TAKE_EXCEPTION, &[ptr], &[types::I64])?,
-            // () -> i64
-            nano_time: decl(symbols::NANO_TIME, &[], &[types::I64])?,
-            // (a: f32, b: f32) -> f32
-            frem: decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?,
-            // (a: f64, b: f64) -> f64
-            drem: decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?,
-        })
-    }
+pub(crate) struct FastHelpers {
+    pub(crate) safepoint_poll: FuncRef,
+    pub(crate) satb_barrier: FuncRef,
+    pub(crate) card_mark_slow: FuncRef,
+    pub(crate) alloc_object_slow: FuncRef,
+    pub(crate) newarray_slow: FuncRef,
+    pub(crate) anewarray_slow: FuncRef,
+    pub(crate) multianewarray_slow: FuncRef,
+    pub(crate) getfield_slow: FuncRef,
+    pub(crate) putfield_slow: FuncRef,
+    pub(crate) getstatic_slow: FuncRef,
+    pub(crate) putstatic_slow: FuncRef,
+    pub(crate) aastore_slow: FuncRef,
+    pub(crate) checkcast_slow: FuncRef,
+    pub(crate) instanceof_slow: FuncRef,
+    pub(crate) ldc_slow: FuncRef,
+    pub(crate) invoke_slow: FuncRef,
+    pub(crate) throw_npe: FuncRef,
+    pub(crate) throw_aioobe: FuncRef,
+    pub(crate) throw_arith: FuncRef,
+    pub(crate) throw_stack_overflow: FuncRef,
+    pub(crate) athrow: FuncRef,
+    pub(crate) exception_matches: FuncRef,
+    pub(crate) take_exception: FuncRef,
+    pub(crate) nano_time: FuncRef,
+    pub(crate) frem: FuncRef,
+    pub(crate) drem: FuncRef,
 }
 
 /// Compile-time recognized Java intrinsic calls lowered directly to native IR.
@@ -679,8 +562,7 @@ impl EmitCtx<'_> {
             .calls
             .get(self.cursors.call)
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
-        ptr.state
-            .store(initial_state, std::sync::atomic::Ordering::Relaxed);
+        ptr.state.store(initial_state, Ordering::Relaxed);
         self.cursors.call += 1;
         Ok(builder
             .ins()

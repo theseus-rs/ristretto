@@ -21,5 +21,8 @@ thiserror = { workspace = true }
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris"))))'.dependencies]
 cranelift = { workspace = true, features = ["jit", "module", "native"] }
 
+[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris"))))'.dev-dependencies]
+cranelift-codegen = { workspace = true, features = ["x86", "arm64"] }
+
 [dev-dependencies]
 indexmap = { workspace = true }

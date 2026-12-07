@@ -1,7 +1,7 @@
 use super::exceptions::record_error;
 use super::{
     arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value, guard_ffi,
-    refresh_vector_type_ids, run_async_gc_safe,
+    refresh_vector_type_ids, run_async_gc_safe, with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -11,11 +11,10 @@ use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr};
 use ristretto_classloader::{Class, GcObject, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
-    CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL,
-    FastFunction, FastIcTable, FastJitContext,
+    CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
+    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext,
 };
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 #[expect(
     clippy::too_many_lines,
@@ -46,6 +45,10 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
+            // Capture the call-site invalidation epoch BEFORE resolving the target so a
+            // concurrent class redefinition (`FastIcTable::reset_calls`) prevents publishing a
+            // stale pre-redefinition `fn_ptr` or `SLOW_ONLY` state afterwards.
+            let call_epoch = ic_table.call_epoch();
             let raw_args = if nargs > 0 {
                 // SAFETY: `nargs > 0` and JIT passes a valid stack buffer of `nargs` initialized `u64` words.
                 unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) }.to_vec()
@@ -219,44 +222,38 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     target_method,
                     recv_tid,
                 }) => {
-                    // Populate CallIc atomically via CAS (`UNRESOLVED -> POPULATING -> target`)
-                    // so concurrent threads calling the same site with different receiver types
-                    // never publish a torn `(expected_type_id, fn_ptr)` pair.
-                    if ic
-                        .state
-                        .compare_exchange(
-                            CallIc::UNRESOLVED,
-                            CallIc::POPULATING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
+                    // Populate CallIc atomically via epoch-checked CAS (`UNRESOLVED -> POPULATING
+                    // -> target`) so concurrent resolvers never publish a torn
+                    // `(expected_type_id, fn_ptr)` pair and a concurrent class redefinition
+                    // (`FastIcTable::reset_calls`) never gets overwritten with a stale target.
+                    let ic_target = if invoke_kind == InvokeKind::Special
+                        && target_class.name() == "java/lang/Object"
+                        && target_method.name() == "<init>"
+                        && caller_final_non_finalizable
                     {
-                        let next_state = if invoke_kind == InvokeKind::Special
-                            && target_class.name() == "java/lang/Object"
-                            && target_method.name() == "<init>"
-                            && caller_final_non_finalizable
-                        {
-                            CallIc::NOOP_INIT
-                        } else if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
-                            ic_table.retain_owner(callee_fn.clone());
-                            ic.fn_ptr
-                                .store(callee_fn.entry_point_addr(), Ordering::Relaxed);
-                            CallIc::DIRECT_FAST
-                        } else if recv_tid != 0 {
-                            ic_table.retain_owner(callee_fn.clone());
-                            ic.expected_type_id.store(recv_tid, Ordering::Relaxed);
-                            ic.fn_ptr
-                                .store(callee_fn.entry_point_addr(), Ordering::Relaxed);
-                            CallIc::MONOMORPHIC_FAST
-                        } else {
-                            CallIc::UNRESOLVED
-                        };
-                        ic.state.store(next_state, Ordering::Release);
+                        Some(CallIcTarget::NoopInit)
+                    } else if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                        Some(CallIcTarget::DirectFast {
+                            fn_ptr: callee_fn.entry_point_addr(),
+                            owner: callee_fn.clone(),
+                        })
+                    } else if recv_tid != 0 {
+                        Some(CallIcTarget::MonomorphicFast {
+                            expected_type_id: recv_tid,
+                            fn_ptr: callee_fn.entry_point_addr(),
+                            owner: callee_fn.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(target) = ic_target {
+                        let _ = ic_table.try_populate_call(ic, call_epoch, target);
                     }
                     // Immediately invoke the freshly compiled callee directly on this thread!
-                    // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
-                    let ret = unsafe { callee_fn.call_raw(jit_ctx, &raw_args) };
+                    let ret = with_fast_jit_stack(|| {
+                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                        unsafe { callee_fn.call_raw(jit_ctx, &raw_args) }
+                    });
                     ret as i64
                 }
                 Ok(InvokeSlowOutcome::Executed {
@@ -265,12 +262,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     is_static_or_special,
                 }) => {
                     if is_static_or_special {
-                        let _ = ic.state.compare_exchange(
-                            CallIc::UNRESOLVED,
-                            CallIc::SLOW_ONLY,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                        let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
                     }
                     encode_opt_value(result, ret_type.as_ref()) as i64
                 }

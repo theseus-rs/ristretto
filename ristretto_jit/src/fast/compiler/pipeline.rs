@@ -5,18 +5,18 @@ use super::dispatch::{
     field_type_to_value_kind,
 };
 use super::{
-    ENABLE_VERIFIER, EmitCtx, FastCompiler, FastHelpers, IcCursors, InlineProvider,
-    MAX_INLINE_DEPTH, MAX_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch, PrecountState,
-    ShadowState, ThrowPolicy, call_target_info, classify_intrinsic, jit_drem, jit_frem,
-    method_inline_key,
+    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, MAX_INLINE_DEPTH,
+    MAX_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
+    ThrowPolicy, call_target_info, classify_intrinsic, method_inline_key,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, UnsupportedTargetISA};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
     FastFunction, FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FlatHeapAbi,
-    InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, symbols,
+    InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
+use crate::fast::arena::{ArenaStats, HelperDecls, SharedJitArena};
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
 use crate::local_variables::LocalVariables;
@@ -26,13 +26,11 @@ use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKind, UserFuncName};
 use cranelift::codegen::isa::TargetIsa;
 use cranelift::codegen::settings::Flags;
-use cranelift::jit::{JITBuilder, JITModule};
-use cranelift::module::{Linkage, Module, default_libcall_names};
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{ClassFile, FieldType, Method, MethodAccessFlags};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn precount_method(
     state: &mut PrecountState,
@@ -223,39 +221,112 @@ fn precount_method(
     Ok(base_self_roots + self_max_call_args + max_child_shadow)
 }
 
+fn build_isa_flags(is_x86_64: bool) -> Result<Flags> {
+    let mut flag_builder = settings::builder();
+    let settings = [
+        ("opt_level", "speed"),
+        ("enable_verifier", ENABLE_VERIFIER),
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+        // Match `JITBuilder::with_flags`: prevent short-range colocated libcall relocations
+        // (required on AArch64 and under Windows high-entropy ASLR).
+        ("use_colocated_libcalls", "false"),
+        // Match `JITBuilder::with_flags`: enable PIC on x86_64 so external symbol addresses use
+        // GOT-relative loads (relaxed by `CompiledBlob::perform_relocations`) rather than ±2 GiB
+        // RIP-relative relocations that panic under Windows high-entropy ASLR. `cranelift-jit`
+        // only supports `is_pic = true` on x86_64.
+        ("is_pic", if is_x86_64 { "true" } else { "false" }),
+    ];
+    for (name, value) in &settings {
+        if flag_builder.set(name, value).is_err() {
+            return Err(InternalError(
+                ["unable to set jit compiler flag '", name, "'='", value, "'"].concat(),
+            ));
+        }
+    }
+    Ok(Flags::new(flag_builder))
+}
+
+struct CompiledFastIr {
+    signature: Signature,
+    module_ctx: codegen::Context,
+    alignment: u64,
+    code_bytes: usize,
+    arg_kinds: Vec<FastValueKind>,
+    return_kind: FastValueKind,
+    ic_table: Arc<FastIcTable>,
+}
+
+/// Computes the call-depth budget units charged per activation of a compiled method based on its
+/// native stack-slot footprint.
+///
+/// Methods with small stack slots cost 1 unit (preserving the full [`MAX_FAST_CALL_DEPTH`] = 512
+/// recursion depth). Methods with large shadow root buffers or wide call-argument buffers charge
+/// 1 extra unit per 2 KiB of stack slots so unbounded recursion throws `StackOverflowError` well
+/// before exhausting Windows' 1 MiB main-thread / 2 MiB worker-thread native stack.
+#[must_use]
+fn frame_depth_cost(shadow_capacity: usize, max_call_args: usize) -> u32 {
+    let frame_slot_bytes = usize::try_from(FastShadowFrame::SIZE).unwrap_or(0)
+        + shadow_capacity.saturating_mul(8)
+        + max_call_args.saturating_mul(8);
+    u32::try_from(1 + (frame_slot_bytes / 2048))
+        .unwrap_or(MAX_FAST_CALL_DEPTH)
+        .min(MAX_FAST_CALL_DEPTH)
+}
+
 impl FastCompiler {
     /// Creates a new native [`FastCompiler`] for the host ISA.
     ///
-    /// Enables inline stack probing (`enable_probestack = true`, `probestack_strategy = inline`)
-    /// so frames with large stack slots (e.g. shadow root buffers) probe Windows guard pages
-    /// safely without requiring an external `__chkstk` runtime symbol.
+    /// Enables inline stack probing (`enable_probestack = true`, `probestack_strategy = inline`),
+    /// disables colocated libcalls (`use_colocated_libcalls = false`), and enables `is_pic = true`
+    /// on `x86_64` so JIT code probes Windows guard pages safely without requiring `__chkstk` and
+    /// relocates safely across high-entropy ASLR address spaces.
     ///
     /// # Errors
     /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
     pub fn new() -> Result<Self> {
         let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
-        let mut flag_builder = settings::builder();
-        let settings = [
-            ("opt_level", "speed"),
-            ("enable_verifier", ENABLE_VERIFIER),
-            ("enable_probestack", "true"),
-            ("probestack_strategy", "inline"),
-        ];
-        for (name, value) in &settings {
-            if flag_builder.set(name, value).is_err() {
-                return Err(InternalError(
-                    ["unable to set jit compiler flag '", name, "'='", value, "'"].concat(),
-                ));
-            }
-        }
-        let flags = Flags::new(flag_builder);
+        let flags = build_isa_flags(cfg!(target_arch = "x86_64"))?;
         let target_isa = isa_builder.finish(flags)?;
         if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
             return Err(UnsupportedTargetISA(
                 "fast JIT compilation is only supported on x64, aarch64, and riscv64",
             ));
         }
-        Ok(Self { target_isa })
+        Ok(Self {
+            target_isa,
+            arena_slot: Arc::new(Mutex::new(None)),
+            stats: Arc::new(ArenaStats::default()),
+        })
+    }
+
+    fn get_or_init_arena(
+        &self,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<Arc<SharedJitArena>> {
+        let mut slot = self
+            .arena_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() {
+            if existing.matches_symbols(helper_symbols) {
+                return Ok(Arc::clone(existing));
+            }
+            // Fallback for callers that reuse a single `FastCompiler` with different mock helper
+            // symbol pointers (e.g. unit tests); keep the primary shared arena intact.
+            return Ok(Arc::new(SharedJitArena::new(
+                &self.target_isa,
+                helper_symbols,
+                Arc::clone(&self.stats),
+            )?));
+        }
+        let arena = Arc::new(SharedJitArena::new(
+            &self.target_isa,
+            helper_symbols,
+            Arc::clone(&self.stats),
+        )?);
+        *slot = Some(Arc::clone(&arena));
+        Ok(arena)
     }
 
     /// Returns the first reason `method` is ineligible for fast JIT compilation, or `None` if it
@@ -314,6 +385,10 @@ impl FastCompiler {
     /// Compiles `method` into a flat-heap [`FastFunction`], recursively inlining eligible hot
     /// callees supplied by `inliner` up to `MAX_INLINE_DEPTH`.
     ///
+    /// IR lowering, verification, and Cranelift machine-code generation run completely lock-free;
+    /// the shared `SharedJitArena` mutex is acquired only briefly to publish and finalize the
+    /// emitted machine code into executable arena pages.
+    ///
     /// # Errors
     /// Returns an error if the bytecode is unsupported or Cranelift compilation fails.
     pub fn compile_with_inliner(
@@ -326,577 +401,954 @@ impl FastCompiler {
         helper_symbols: &[(&str, *const u8)],
         inliner: &dyn InlineProvider,
     ) -> Result<FastFunction> {
-        if !Self::can_compile(class_file, method) {
-            return Err(UnsupportedMethod(
-                "method not eligible for fast JIT".to_owned(),
-            ));
-        }
-
-        let Some((max_stack, instructions, exception_table)) =
-            method.attributes.iter().find_map(|attr| {
-                if let Attribute::Code {
-                    max_stack,
-                    code,
-                    exception_table,
-                    ..
-                } = attr
-                {
-                    Some((*max_stack, code, exception_table))
-                } else {
-                    None
-                }
-            })
-        else {
-            return Err(InternalError("No Code attribute found".to_owned()));
-        };
-
-        let constant_pool = &class_file.constant_pool;
-        let descriptor = constant_pool.try_get_utf8(method.descriptor_index)?;
-        let (param_types, ret_type) = FieldType::parse_method_descriptor(descriptor)?;
-        let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
-
-        let mut arg_kinds = Vec::with_capacity(param_types.len() + usize::from(!is_static));
-        if !is_static {
-            arg_kinds.push(FastValueKind::Object);
-        }
-        for ft in &param_types {
-            arg_kinds.push(field_type_to_value_kind(ft));
-        }
-        let return_kind = ret_type
-            .as_ref()
-            .map_or(FastValueKind::Void, field_type_to_value_kind);
-        let return_base_type = match ret_type {
-            Some(FieldType::Base(bt)) => Some(bt),
-            _ => None,
-        };
-
-        // Pass 1: recursively plan eligible inline sites and pre-count pinned IC slots + shadow budget.
-        let mut precount = PrecountState::new();
-        let mut active_methods = AHashSet::default();
-        active_methods.insert(method_inline_key(declaring_class_ptr, method));
-        let shadow_capacity = precount_method(
-            &mut precount,
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let compiled = compile_to_ir_and_code(
             self.target_isa.as_ref(),
-            inliner,
-            &mut active_methods,
-            0,
-            0,
-            0,
-            crate::FRAME_ROOT_CAPACITY,
+            arena.helper_decls(),
             class_file,
             method,
             declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
         )?;
-        if shadow_capacity > crate::FRAME_ROOT_CAPACITY {
-            return Err(UnsupportedMethod(
-                "fast JIT shadow frame exceeds capacity".to_owned(),
-            ));
-        }
-
-        let ic_table = Arc::new(FastIcTable::new(
-            precount.alloc_count,
-            precount.field_count,
-            precount.static_count,
-            precount.type_check_count,
-            precount.call_count,
-            precount.inline_frames,
-        ));
-        for owner in precount.retained_owners {
-            ic_table.retain_owner(owner);
-        }
-        let max_call_args = precount.max_call_args;
-        let inline_plan = precount.inline_plan;
-
-        let mut jit_builder =
-            JITBuilder::with_isa(Arc::clone(&self.target_isa), default_libcall_names());
-        jit_builder.symbol(symbols::FREM, jit_frem as *const u8);
-        jit_builder.symbol(symbols::DREM, jit_drem as *const u8);
-        for &(name, ptr) in helper_symbols {
-            jit_builder.symbol(name, ptr);
-        }
-        let mut jit_module = JITModule::new(jit_builder);
-        let ptr_type = jit_module.target_config().pointer_type();
-
-        // Build function signature:
-        // arity <= 4: (ctx: ptr, a0: i64, ..., a_{k-1}: i64) -> i64
-        // arity >= 5: (ctx: ptr, args_ptr: ptr) -> i64
-        let make_fast_sig = |module: &JITModule, arity: usize| -> Signature {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(ptr_type));
-            if arity <= MAX_REG_ARGS {
-                for _ in 0..arity {
-                    sig.params.push(AbiParam::new(types::I64));
-                }
-            } else {
-                sig.params.push(AbiParam::new(ptr_type));
-            }
-            sig.returns.push(AbiParam::new(types::I64));
-            sig
-        };
-
-        let signature = make_fast_sig(&jit_module, arg_kinds.len());
-        let class_name = class_file.class_name()?.to_str_lossy();
-        let method_name = constant_pool
-            .try_get_utf8(method.name_index)?
-            .to_str_lossy();
-        let func_name = format!(
-            "fast_{}__{}",
-            class_name.replace('/', "_"),
-            method_name.trim_matches(|c| c == '<' || c == '>')
-        );
-        let func_id = jit_module.declare_function(&func_name, Linkage::Local, &signature)?;
-        let mut module_ctx = jit_module.make_context();
-        module_ctx.func.signature = signature;
-        module_ctx.func.name = UserFuncName::user(0, func_id.as_u32());
-
-        let mut fb_ctx = FunctionBuilderContext::new();
-        let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
-
-        let helpers = FastHelpers::declare(&mut jit_module, &mut builder)?;
-
-        // Import direct-call indirect signatures for arities 0..=4 and wide (>=5).
-        let direct_sigs = [
-            builder.import_signature(make_fast_sig(&jit_module, 0)),
-            builder.import_signature(make_fast_sig(&jit_module, 1)),
-            builder.import_signature(make_fast_sig(&jit_module, 2)),
-            builder.import_signature(make_fast_sig(&jit_module, 3)),
-            builder.import_signature(make_fast_sig(&jit_module, 4)),
-            builder.import_signature(make_fast_sig(&jit_module, MAX_REG_ARGS + 1)),
-        ];
-
-        let (entry_block, blocks, reference_parameters) = control_flow_graph::get_blocks(
-            &mut builder,
-            constant_pool,
-            instructions,
-            exception_table,
-        )?;
-        let ref_param_set: AHashSet<Value> = reference_parameters.iter().copied().collect();
-        // Snapshot the exact Java operand-stack parameter signature of every bytecode block
-        // BEFORE Cranelift's SSA builder lazily appends local-variable phi parameters via `use_var`.
-        let block_stack_params: AHashMap<usize, Vec<(Type, bool)>> = blocks
-            .iter()
-            .map(|(&pc, &blk)| {
-                let params = builder
-                    .block_params(blk)
-                    .iter()
-                    .map(|&v| (builder.func.dfg.value_type(v), ref_param_set.contains(&v)))
-                    .collect();
-                (pc, params)
-            })
-            .collect();
-
-        builder.switch_to_block(entry_block);
-        builder.append_block_params_for_function_params(entry_block);
-        let entry_params: Vec<Value> = builder.block_params(entry_block).to_vec();
-        let ctx_ptr = *entry_params
-            .first()
-            .ok_or_else(|| InternalError("missing FastJitContext parameter".to_owned()))?;
-
-        // Declare and initialize Java local variables from incoming fast ABI parameters.
-        let mut locals = LocalVariables::new();
-        let mut local_idx = 0usize;
-        let param_stack_types: Vec<StackType> = std::iter::once(StackType::Reference)
-            .take(usize::from(!is_static))
-            .chain(param_types.iter().map(field_type_to_stack_type))
-            .collect();
-        let mut raw_entry_args = Vec::with_capacity(param_stack_types.len());
-        for (arg_i, &kind) in param_stack_types.iter().enumerate() {
-            let raw_u64 = if arg_kinds.len() <= MAX_REG_ARGS {
-                *entry_params
-                    .get(arg_i + 1)
-                    .ok_or_else(|| InternalError("missing register argument".to_owned()))?
-            } else {
-                let args_ptr = *entry_params
-                    .get(1)
-                    .ok_or_else(|| InternalError("missing args_ptr".to_owned()))?;
-                builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    args_ptr,
-                    (arg_i * 8) as i32,
-                )
-            };
-            raw_entry_args.push(raw_u64);
-            let var = locals.declare(&mut builder, local_idx, kind);
-            let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
-            builder.def_var(var, typed);
-            local_idx += if kind.is_category_two() { 2 } else { 1 };
-        }
-        for ins in instructions {
-            if let Some((index, ft)) = ins.local_type()? {
-                locals.declare(&mut builder, index, field_type_to_stack_type(&ft));
-            }
-        }
-
-        // Compute backward reference liveness and allocate ShadowFrame on native stack.
-        // `frame_slot` is always linked so direct JIT calls and inlined callees carry exact
-        // class/method/bci metadata; `roots_slot` is only allocated when `shadow_capacity > 0`.
-        let ref_local_indices = locals.reference_indices();
-        let liveness = ReferenceLiveness::new(instructions, exception_table, ref_local_indices)?;
-        let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            FastShadowFrame::SIZE,
-            3,
-        ));
-        let roots_slot = (shadow_capacity > 0).then(|| {
-            builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (shadow_capacity * 8) as u32,
-                3,
-            ))
-        });
-        let shadow = ShadowState {
-            liveness,
-            frame_slot,
-            roots_slot,
-            capacity: shadow_capacity,
-            inherited_roots: Vec::new(),
-            inline_frame_id: 0,
-        };
-
-        let call_args_slot = (max_call_args > 0).then(|| {
-            builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (max_call_args * 8) as u32,
-                3,
-            ))
-        });
-
-        // Load loop-invariant context fields once in prologue!
-        let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
-        let method_ptr_val = builder.ins().iconst(ptr_type, method_ptr as i64);
-        let ic_table_ptr = builder
-            .ins()
-            .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
-        let safepoint_flag_ptr = builder.ins().load(
-            ptr_type,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::SAFEPOINT_FLAG_OFFSET,
-        );
-        let satb_active_ptr = builder.ins().load(
-            ptr_type,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::SATB_ACTIVE_OFFSET,
-        );
-        let card_table_bias = builder.ins().load(
-            ptr_type,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::CARD_TABLE_BIAS_OFFSET,
-        );
-        let arena_base = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::ARENA_BASE_OFFSET,
-        );
-        let arena_len = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::ARENA_LEN_OFFSET,
-        );
-
-        // Shared epilogue block: pops ShadowFrame, decrements call_depth, returns u64.
-        let epilogue_block = builder.create_block();
-        builder.append_block_param(epilogue_block, types::I64);
-
-        // Call depth guard (prevents native stack overflow on unbounded Java recursion).
-        let depth = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
-        );
-        let overflowed = builder.ins().icmp_imm_s(
-            IntCC::UnsignedGreaterThanOrEqual,
-            depth,
-            i64::from(MAX_FAST_CALL_DEPTH),
-        );
-        let overflow_block = builder.create_block();
-        let prologue_ok = builder.create_block();
-        builder.set_cold_block(overflow_block);
-        builder
-            .ins()
-            .brif(overflowed, overflow_block, &[], prologue_ok, &[]);
-
-        builder.switch_to_block(overflow_block);
-        let bci_zero = builder.ins().iconst(types::I32, 0);
-        builder
-            .ins()
-            .call(helpers.throw_stack_overflow, &[ctx_ptr, bci_zero]);
-        let ret_zero = builder.ins().iconst(types::I64, 0);
-        builder.ins().return_(&[ret_zero]);
-
-        builder.switch_to_block(prologue_ok);
-        let depth_inc = builder.ins().iadd_imm_s(depth, 1);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            depth_inc,
-            ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
-        );
-
-        // Link ShadowFrame onto thread's chain (always linked for exact call-frame metadata).
-        let prev_shadow = {
-            let sf = shadow.frame_slot;
-            let prev = builder.ins().load(
-                ptr_type,
-                MemFlagsData::trusted(),
-                ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
-            );
-            let zero_cnt = builder.ins().iconst(types::I64, 0);
-            let zero_u32 = builder.ins().iconst(types::I32, 0);
-            let slots_addr = if let Some(rs) = shadow.roots_slot {
-                builder.ins().stack_addr(ptr_type, rs, 0)
-            } else {
-                builder.ins().iconst(ptr_type, 0)
-            };
-            let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
-            builder
-                .ins()
-                .stack_store(ptr_type, prev, sf, FastShadowFrame::PREV_OFFSET);
-            builder
-                .ins()
-                .stack_store(types::I64, zero_cnt, sf, FastShadowFrame::COUNT_OFFSET);
-            builder
-                .ins()
-                .stack_store(ptr_type, slots_addr, sf, FastShadowFrame::SLOTS_OFFSET);
-            builder
-                .ins()
-                .stack_store(ptr_type, class_ptr, sf, FastShadowFrame::CLASS_PTR_OFFSET);
-            builder.ins().stack_store(
-                ptr_type,
-                method_ptr_val,
-                sf,
-                FastShadowFrame::METHOD_PTR_OFFSET,
-            );
-            builder.ins().stack_store(
-                ptr_type,
-                ic_table_ptr,
-                sf,
-                FastShadowFrame::IC_TABLE_PTR_OFFSET,
-            );
-            builder
-                .ins()
-                .stack_store(ptr_type, zero_u32, sf, FastShadowFrame::CURRENT_BCI_OFFSET);
-            builder.ins().stack_store(
-                ptr_type,
-                zero_u32,
-                sf,
-                FastShadowFrame::INLINE_FRAME_ID_OFFSET,
-            );
-            builder.ins().store(
-                MemFlagsData::trusted(),
-                sf_addr,
-                ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
-            );
-            prev
-        };
-
-        let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
-        let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
-            && crate::fast::simd::supports_simd_128(self.target_isa.as_ref())
-            && crate::fast::simd::emit_vector_support_preamble(
-                &mut builder,
-                self.target_isa.as_ref(),
-                &heap,
-                ctx_ptr,
-                method_name.as_ref(),
-                descriptor.to_str_lossy().as_ref(),
-                &raw_entry_args,
-                block_zero,
-                epilogue_block,
-            );
-        if !emitted_simd_preamble {
-            builder.ins().jump(block_zero, &[]);
-        }
-        builder.switch_to_block(block_zero);
-
-        let mut stack = OperandStack::with_capacity(max_stack);
-        stack.mark_references(reference_parameters);
-
-        let mut pending_dispatches: Vec<PendingExceptionDispatch> = Vec::new();
-        let mut cursors = IcCursors::default();
-
-        let method_kind_flags: i32 = match method_name.as_ref() {
-            "<init>" => 1 << 30,
-            "<clinit>" => 1 << 29,
-            _ => 0,
-        };
-        {
-            let mut emit = EmitCtx {
-                isa: self.target_isa.as_ref(),
-                heap,
-                constant_pool,
-                exception_table,
-                helpers: &helpers,
-                shadow: &shadow,
-                ctx_ptr,
-                class_ptr,
-                declaring_class_ptr,
-                ic_table_ptr,
-                safepoint_flag_ptr,
-                satb_active_ptr,
-                card_table_bias,
-                arena_base,
-                arena_len,
-                epilogue_block,
-                return_block: epilogue_block,
-                return_emitted: false,
-                call_args_slot,
-                direct_sigs,
-                pending_dispatches: &mut pending_dispatches,
-                throw_policy: ThrowPolicy::Local,
-                ic_table: &ic_table,
-                method_kind_flags,
-                return_base_type,
-                scope_id: 0,
-                cursors: &mut cursors,
-                inliner,
-                inline_plan: &inline_plan,
-            };
-            emit_bytecode_loop(
-                &mut emit,
-                &mut builder,
-                &blocks,
-                &block_stack_params,
-                &locals,
-                &mut stack,
-                instructions,
-            )?;
-        }
-
-        // Emit all exception dispatch blocks for covered throwing instructions.
-        for disp in pending_dispatches {
-            builder.switch_to_block(disp.dispatch_block);
-            builder.set_cold_block(disp.dispatch_block);
-            // Host errors (`Error::Exit`, runtime shutdown, etc.) store `HOST_ERROR_SENTINEL`
-            // rather than a Java Throwable pointer and must unwind past all Java handlers,
-            // including `finally` (`catch_type == 0`).
-            let pending = builder.ins().load(
-                types::I64,
-                MemFlagsData::trusted(),
-                ctx_ptr,
-                FastJitContext::PENDING_EXCEPTION_OFFSET,
-            );
-            let is_host_error = builder.ins().icmp_imm_u(
-                IntCC::Equal,
-                pending,
-                i64::try_from(FastJitContext::HOST_ERROR_SENTINEL).unwrap_or(1),
-            );
-            let host_unwind_block = builder.create_block();
-            let java_dispatch_block = builder.create_block();
-            builder.ins().brif(
-                is_host_error,
-                host_unwind_block,
-                &[],
-                java_dispatch_block,
-                &[],
-            );
-
-            builder.switch_to_block(host_unwind_block);
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
-
-            builder.switch_to_block(java_dispatch_block);
-            let pc_u16 = u16::try_from(disp.bci).unwrap_or(u16::MAX);
-            let mut matched_catch_all = false;
-            for entry in exception_table {
-                if !entry.range_pc.contains(&pc_u16) {
-                    continue;
-                }
-                let handler_pc = usize::from(entry.handler_pc);
-                let handler_block = *blocks
-                    .get(&handler_pc)
-                    .ok_or(InvalidBlockAddress(handler_pc))?;
-                if entry.catch_type == 0 {
-                    shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
-                    let call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
-                    let exc = builder.inst_results(call)[0];
-                    builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
-                    matched_catch_all = true;
-                    break;
-                }
-                shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
-                let catch_idx = builder
-                    .ins()
-                    .iconst(types::I32, i64::from(entry.catch_type));
-                let call = builder
-                    .ins()
-                    .call(helpers.exception_matches, &[ctx_ptr, class_ptr, catch_idx]);
-                let is_match = builder.inst_results(call)[0];
-                let take_block = builder.create_block();
-                let next_entry = builder.create_block();
-                builder
-                    .ins()
-                    .brif(is_match, take_block, &[], next_entry, &[]);
-
-                builder.switch_to_block(take_block);
-                let take_call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
-                let exc = builder.inst_results(take_call)[0];
-                builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
-
-                builder.switch_to_block(next_entry);
-            }
-            if !matched_catch_all {
-                let zero = builder.ins().iconst(types::I64, 0);
-                builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
-            }
-        }
-
-        // Emit shared epilogue block.
-        builder.switch_to_block(epilogue_block);
-        let ret_val = builder.block_params(epilogue_block)[0];
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            prev_shadow,
-            ctx_ptr,
-            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
-        );
-        let cur_depth = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
-        );
-        let dec_depth = builder.ins().iadd_imm_s(cur_depth, -1);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            dec_depth,
-            ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
-        );
-        builder.ins().return_(&[ret_val]);
-
-        builder.seal_all_blocks();
-        builder.finalize(jit_module.target_config());
-
-        if let Err(errors) = codegen::verify_function(&module_ctx.func, &*self.target_isa) {
-            return Err(InternalError(format!(
-                "fast JIT IR verification failed for {method_name}{descriptor}: {errors}"
-            )));
-        }
-
-        jit_module.define_function(func_id, &mut module_ctx)?;
-        let code_bytes = module_ctx
+        let compiled_code = compiled
+            .module_ctx
             .compiled_code()
-            .map_or(0, |code| code.code_buffer().len());
-        jit_module.clear_context(&mut module_ctx);
-        jit_module.finalize_definitions()?;
-        let code = jit_module.get_finalized_function(func_id);
+            .ok_or_else(|| InternalError("missing compiled code buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &compiled.signature,
+            &compiled.module_ctx.func,
+            compiled.alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
 
         Ok(FastFunction::new(
             code,
-            code_bytes,
-            arg_kinds,
-            return_kind,
-            ic_table,
-            jit_module,
+            compiled.code_bytes,
+            compiled.arg_kinds,
+            compiled.return_kind,
+            compiled.ic_table,
+            arena,
         ))
+    }
+}
+
+fn compile_to_ir_and_code(
+    target_isa: &dyn TargetIsa,
+    helper_decls: &HelperDecls,
+    class_file: &ClassFile<'_>,
+    method: &Method,
+    declaring_class_ptr: usize,
+    method_ptr: usize,
+    heap: FlatHeapAbi,
+    inliner: &dyn InlineProvider,
+) -> Result<CompiledFastIr> {
+    if !FastCompiler::can_compile(class_file, method) {
+        return Err(UnsupportedMethod(
+            "method not eligible for fast JIT".to_owned(),
+        ));
+    }
+
+    let Some((max_stack, instructions, exception_table)) =
+        method.attributes.iter().find_map(|attr| {
+            if let Attribute::Code {
+                max_stack,
+                code,
+                exception_table,
+                ..
+            } = attr
+            {
+                Some((*max_stack, code, exception_table))
+            } else {
+                None
+            }
+        })
+    else {
+        return Err(InternalError("No Code attribute found".to_owned()));
+    };
+
+    let constant_pool = &class_file.constant_pool;
+    let descriptor = constant_pool.try_get_utf8(method.descriptor_index)?;
+    let (param_types, ret_type) = FieldType::parse_method_descriptor(descriptor)?;
+    let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
+
+    let mut arg_kinds = Vec::with_capacity(param_types.len() + usize::from(!is_static));
+    if !is_static {
+        arg_kinds.push(FastValueKind::Object);
+    }
+    for ft in &param_types {
+        arg_kinds.push(field_type_to_value_kind(ft));
+    }
+    let return_kind = ret_type
+        .as_ref()
+        .map_or(FastValueKind::Void, field_type_to_value_kind);
+    let return_base_type = match ret_type {
+        Some(FieldType::Base(bt)) => Some(bt),
+        _ => None,
+    };
+
+    // Pass 1: recursively plan eligible inline sites and pre-count pinned IC slots + shadow budget.
+    let mut precount = PrecountState::new();
+    let mut active_methods = AHashSet::default();
+    active_methods.insert(method_inline_key(declaring_class_ptr, method));
+    let shadow_capacity = precount_method(
+        &mut precount,
+        target_isa,
+        inliner,
+        &mut active_methods,
+        0,
+        0,
+        0,
+        crate::FRAME_ROOT_CAPACITY,
+        class_file,
+        method,
+        declaring_class_ptr,
+    )?;
+    if shadow_capacity > crate::FRAME_ROOT_CAPACITY {
+        return Err(UnsupportedMethod(
+            "fast JIT shadow frame exceeds capacity".to_owned(),
+        ));
+    }
+
+    let ic_table = Arc::new(FastIcTable::new(
+        precount.alloc_count,
+        precount.field_count,
+        precount.static_count,
+        precount.type_check_count,
+        precount.call_count,
+        precount.inline_frames,
+    ));
+    for owner in precount.retained_owners {
+        ic_table.retain_owner(owner);
+    }
+    let max_call_args = precount.max_call_args;
+    let inline_plan = precount.inline_plan;
+
+    let ptr_type = target_isa.pointer_type();
+    let call_conv = target_isa.default_call_conv();
+
+    // Build function signature:
+    // arity <= 4: (ctx: ptr, a0: i64, ..., a_{k-1}: i64) -> i64
+    // arity >= 5: (ctx: ptr, args_ptr: ptr) -> i64
+    let make_fast_sig = |arity: usize| -> Signature {
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(ptr_type));
+        if arity <= MAX_REG_ARGS {
+            for _ in 0..arity {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+        } else {
+            sig.params.push(AbiParam::new(ptr_type));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        sig
+    };
+
+    let signature = make_fast_sig(arg_kinds.len());
+    let class_name = class_file.class_name()?.to_str_lossy();
+    let method_name = constant_pool
+        .try_get_utf8(method.name_index)?
+        .to_str_lossy();
+    let mut module_ctx = codegen::Context::new();
+    module_ctx.func.signature = signature.clone();
+    module_ctx.func.name = UserFuncName::default();
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
+
+    let helpers = helper_decls.import_into(builder.func);
+
+    // Import direct-call indirect signatures for arities 0..=4 and wide (>=5).
+    let direct_sigs = [
+        builder.import_signature(make_fast_sig(0)),
+        builder.import_signature(make_fast_sig(1)),
+        builder.import_signature(make_fast_sig(2)),
+        builder.import_signature(make_fast_sig(3)),
+        builder.import_signature(make_fast_sig(4)),
+        builder.import_signature(make_fast_sig(MAX_REG_ARGS + 1)),
+    ];
+
+    let (entry_block, blocks, reference_parameters) =
+        control_flow_graph::get_blocks(&mut builder, constant_pool, instructions, exception_table)?;
+    let ref_param_set: AHashSet<Value> = reference_parameters.iter().copied().collect();
+    // Snapshot the exact Java operand-stack parameter signature of every bytecode block
+    // BEFORE Cranelift's SSA builder lazily appends local-variable phi parameters via `use_var`.
+    let block_stack_params: AHashMap<usize, Vec<(Type, bool)>> = blocks
+        .iter()
+        .map(|(&pc, &blk)| {
+            let params = builder
+                .block_params(blk)
+                .iter()
+                .map(|&v| (builder.func.dfg.value_type(v), ref_param_set.contains(&v)))
+                .collect();
+            (pc, params)
+        })
+        .collect();
+
+    builder.switch_to_block(entry_block);
+    builder.append_block_params_for_function_params(entry_block);
+    let entry_params: Vec<Value> = builder.block_params(entry_block).to_vec();
+    let ctx_ptr = *entry_params
+        .first()
+        .ok_or_else(|| InternalError("missing FastJitContext parameter".to_owned()))?;
+
+    // Declare and initialize Java local variables from incoming fast ABI parameters.
+    let mut locals = LocalVariables::new();
+    let mut local_idx = 0usize;
+    let param_stack_types: Vec<StackType> = std::iter::once(StackType::Reference)
+        .take(usize::from(!is_static))
+        .chain(param_types.iter().map(field_type_to_stack_type))
+        .collect();
+    let mut raw_entry_args = Vec::with_capacity(param_stack_types.len());
+    for (arg_i, &kind) in param_stack_types.iter().enumerate() {
+        let raw_u64 = if arg_kinds.len() <= MAX_REG_ARGS {
+            *entry_params
+                .get(arg_i + 1)
+                .ok_or_else(|| InternalError("missing register argument".to_owned()))?
+        } else {
+            let args_ptr = *entry_params
+                .get(1)
+                .ok_or_else(|| InternalError("missing args_ptr".to_owned()))?;
+            builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                args_ptr,
+                (arg_i * 8) as i32,
+            )
+        };
+        raw_entry_args.push(raw_u64);
+        let var = locals.declare(&mut builder, local_idx, kind);
+        let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
+        builder.def_var(var, typed);
+        local_idx += if kind.is_category_two() { 2 } else { 1 };
+    }
+    for ins in instructions {
+        if let Some((index, ft)) = ins.local_type()? {
+            locals.declare(&mut builder, index, field_type_to_stack_type(&ft));
+        }
+    }
+
+    // Compute backward reference liveness and allocate ShadowFrame on native stack.
+    // `frame_slot` is always linked so direct JIT calls and inlined callees carry exact
+    // class/method/bci metadata; `roots_slot` is only allocated when `shadow_capacity > 0`.
+    let ref_local_indices = locals.reference_indices();
+    let liveness = ReferenceLiveness::new(instructions, exception_table, ref_local_indices)?;
+    let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        FastShadowFrame::SIZE,
+        3,
+    ));
+    let roots_slot = (shadow_capacity > 0).then(|| {
+        builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (shadow_capacity * 8) as u32,
+            3,
+        ))
+    });
+    let shadow = ShadowState {
+        liveness,
+        frame_slot,
+        roots_slot,
+        capacity: shadow_capacity,
+        inherited_roots: Vec::new(),
+        inline_frame_id: 0,
+    };
+
+    let call_args_slot = (max_call_args > 0).then(|| {
+        builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (max_call_args * 8) as u32,
+            3,
+        ))
+    });
+
+    // Load loop-invariant context fields once in prologue!
+    let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
+    let method_ptr_val = builder.ins().iconst(ptr_type, method_ptr as i64);
+    let ic_table_ptr = builder
+        .ins()
+        .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
+    let safepoint_flag_ptr = builder.ins().load(
+        ptr_type,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::SAFEPOINT_FLAG_OFFSET,
+    );
+    let satb_active_ptr = builder.ins().load(
+        ptr_type,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::SATB_ACTIVE_OFFSET,
+    );
+    let card_table_bias = builder.ins().load(
+        ptr_type,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::CARD_TABLE_BIAS_OFFSET,
+    );
+    let arena_base = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::ARENA_BASE_OFFSET,
+    );
+    let arena_len = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::ARENA_LEN_OFFSET,
+    );
+
+    // Shared epilogue block: pops ShadowFrame, decrements call_depth, returns u64.
+    let epilogue_block = builder.create_block();
+    builder.append_block_param(epilogue_block, types::I64);
+
+    // Call depth guard (prevents native stack overflow on unbounded Java recursion).
+    let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
+    let max_allowed_depth = MAX_FAST_CALL_DEPTH.saturating_sub(depth_cost);
+    let depth = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::CALL_DEPTH_OFFSET,
+    );
+    let overflowed = builder.ins().icmp_imm_s(
+        IntCC::UnsignedGreaterThan,
+        depth,
+        i64::from(max_allowed_depth),
+    );
+    let overflow_block = builder.create_block();
+    let prologue_ok = builder.create_block();
+    builder.set_cold_block(overflow_block);
+    builder
+        .ins()
+        .brif(overflowed, overflow_block, &[], prologue_ok, &[]);
+
+    builder.switch_to_block(overflow_block);
+    let bci_zero = builder.ins().iconst(types::I32, 0);
+    builder
+        .ins()
+        .call(helpers.throw_stack_overflow, &[ctx_ptr, bci_zero]);
+    let ret_zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().return_(&[ret_zero]);
+
+    builder.switch_to_block(prologue_ok);
+    let depth_inc = builder.ins().iadd_imm_s(depth, i64::from(depth_cost));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        depth_inc,
+        ctx_ptr,
+        FastJitContext::CALL_DEPTH_OFFSET,
+    );
+
+    // Link ShadowFrame onto thread's chain (always linked for exact call-frame metadata).
+    let prev_shadow = {
+        let sf = shadow.frame_slot;
+        let prev = builder.ins().load(
+            ptr_type,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
+        let zero_cnt = builder.ins().iconst(types::I64, 0);
+        let zero_u32 = builder.ins().iconst(types::I32, 0);
+        let slots_addr = if let Some(rs) = shadow.roots_slot {
+            builder.ins().stack_addr(ptr_type, rs, 0)
+        } else {
+            builder.ins().iconst(ptr_type, 0)
+        };
+        let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
+        builder
+            .ins()
+            .stack_store(ptr_type, prev, sf, FastShadowFrame::PREV_OFFSET);
+        builder
+            .ins()
+            .stack_store(types::I64, zero_cnt, sf, FastShadowFrame::COUNT_OFFSET);
+        builder
+            .ins()
+            .stack_store(ptr_type, slots_addr, sf, FastShadowFrame::SLOTS_OFFSET);
+        builder
+            .ins()
+            .stack_store(ptr_type, class_ptr, sf, FastShadowFrame::CLASS_PTR_OFFSET);
+        builder.ins().stack_store(
+            ptr_type,
+            method_ptr_val,
+            sf,
+            FastShadowFrame::METHOD_PTR_OFFSET,
+        );
+        builder.ins().stack_store(
+            ptr_type,
+            ic_table_ptr,
+            sf,
+            FastShadowFrame::IC_TABLE_PTR_OFFSET,
+        );
+        builder
+            .ins()
+            .stack_store(ptr_type, zero_u32, sf, FastShadowFrame::CURRENT_BCI_OFFSET);
+        builder.ins().stack_store(
+            ptr_type,
+            zero_u32,
+            sf,
+            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            sf_addr,
+            ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
+        prev
+    };
+
+    let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
+    let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
+        && crate::fast::simd::supports_simd_128(target_isa)
+        && crate::fast::simd::emit_vector_support_preamble(
+            &mut builder,
+            target_isa,
+            &heap,
+            ctx_ptr,
+            method_name.as_ref(),
+            descriptor.to_str_lossy().as_ref(),
+            &raw_entry_args,
+            block_zero,
+            epilogue_block,
+        );
+    if !emitted_simd_preamble {
+        builder.ins().jump(block_zero, &[]);
+    }
+    builder.switch_to_block(block_zero);
+
+    let mut stack = OperandStack::with_capacity(max_stack);
+    stack.mark_references(reference_parameters);
+
+    let mut pending_dispatches: Vec<PendingExceptionDispatch> = Vec::new();
+    let mut cursors = IcCursors::default();
+
+    let method_kind_flags: i32 = match method_name.as_ref() {
+        "<init>" => 1 << 30,
+        "<clinit>" => 1 << 29,
+        _ => 0,
+    };
+    {
+        let mut emit = EmitCtx {
+            isa: target_isa,
+            heap,
+            constant_pool,
+            exception_table,
+            helpers: &helpers,
+            shadow: &shadow,
+            ctx_ptr,
+            class_ptr,
+            declaring_class_ptr,
+            ic_table_ptr,
+            safepoint_flag_ptr,
+            satb_active_ptr,
+            card_table_bias,
+            arena_base,
+            arena_len,
+            epilogue_block,
+            return_block: epilogue_block,
+            return_emitted: false,
+            call_args_slot,
+            direct_sigs,
+            pending_dispatches: &mut pending_dispatches,
+            throw_policy: ThrowPolicy::Local,
+            ic_table: &ic_table,
+            method_kind_flags,
+            return_base_type,
+            scope_id: 0,
+            cursors: &mut cursors,
+            inliner,
+            inline_plan: &inline_plan,
+        };
+        emit_bytecode_loop(
+            &mut emit,
+            &mut builder,
+            &blocks,
+            &block_stack_params,
+            &locals,
+            &mut stack,
+            instructions,
+        )?;
+    }
+
+    // Emit all exception dispatch blocks for covered throwing instructions.
+    for disp in pending_dispatches {
+        builder.switch_to_block(disp.dispatch_block);
+        builder.set_cold_block(disp.dispatch_block);
+        // Host errors (`Error::Exit`, runtime shutdown, etc.) store `HOST_ERROR_SENTINEL`
+        // rather than a Java Throwable pointer and must unwind past all Java handlers,
+        // including `finally` (`catch_type == 0`).
+        let pending = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            FastJitContext::PENDING_EXCEPTION_OFFSET,
+        );
+        let is_host_error = builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            pending,
+            i64::try_from(FastJitContext::HOST_ERROR_SENTINEL).unwrap_or(1),
+        );
+        let host_unwind_block = builder.create_block();
+        let java_dispatch_block = builder.create_block();
+        builder.ins().brif(
+            is_host_error,
+            host_unwind_block,
+            &[],
+            java_dispatch_block,
+            &[],
+        );
+
+        builder.switch_to_block(host_unwind_block);
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
+
+        builder.switch_to_block(java_dispatch_block);
+        let pc_u16 = u16::try_from(disp.bci).unwrap_or(u16::MAX);
+        let mut matched_catch_all = false;
+        for entry in exception_table {
+            if !entry.range_pc.contains(&pc_u16) {
+                continue;
+            }
+            let handler_pc = usize::from(entry.handler_pc);
+            let handler_block = *blocks
+                .get(&handler_pc)
+                .ok_or(InvalidBlockAddress(handler_pc))?;
+            if entry.catch_type == 0 {
+                shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
+                let call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
+                let exc = builder.inst_results(call)[0];
+                builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
+                matched_catch_all = true;
+                break;
+            }
+            shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
+            let catch_idx = builder
+                .ins()
+                .iconst(types::I32, i64::from(entry.catch_type));
+            let call = builder
+                .ins()
+                .call(helpers.exception_matches, &[ctx_ptr, class_ptr, catch_idx]);
+            let is_match = builder.inst_results(call)[0];
+            let take_block = builder.create_block();
+            let next_entry = builder.create_block();
+            builder
+                .ins()
+                .brif(is_match, take_block, &[], next_entry, &[]);
+
+            builder.switch_to_block(take_block);
+            let take_call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
+            let exc = builder.inst_results(take_call)[0];
+            builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
+
+            builder.switch_to_block(next_entry);
+        }
+        if !matched_catch_all {
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
+        }
+    }
+
+    // Emit shared epilogue block.
+    builder.switch_to_block(epilogue_block);
+    let ret_val = builder.block_params(epilogue_block)[0];
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        prev_shadow,
+        ctx_ptr,
+        FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+    );
+    let cur_depth = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::CALL_DEPTH_OFFSET,
+    );
+    let dec_depth = builder.ins().iadd_imm_s(cur_depth, -i64::from(depth_cost));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        dec_depth,
+        ctx_ptr,
+        FastJitContext::CALL_DEPTH_OFFSET,
+    );
+    builder.ins().return_(&[ret_val]);
+
+    builder.seal_all_blocks();
+    builder.finalize(target_isa.frontend_config());
+
+    if let Err(errors) = codegen::verify_function(&module_ctx.func, target_isa) {
+        return Err(InternalError(format!(
+            "fast JIT IR verification failed for {method_name}{descriptor}: {errors}"
+        )));
+    }
+
+    let mut ctrl_plane = codegen::control::ControlPlane::default();
+    let (alignment, code_bytes) = {
+        let compiled = module_ctx
+            .compile(target_isa, &mut ctrl_plane)
+            .map_err(|error| {
+                InternalError(format!(
+                    "fast JIT compilation failed for {method_name}{descriptor}: {error:?}"
+                ))
+            })?;
+        (
+            u64::from(compiled.buffer.min_alignment),
+            compiled.code_buffer().len(),
+        )
+    };
+
+    Ok(CompiledFastIr {
+        signature,
+        module_ctx,
+        alignment,
+        code_bytes,
+        arg_kinds,
+        return_kind,
+        ic_table,
+    })
+}
+
+#[cfg(test)]
+mod windows_abi_tests {
+    use super::*;
+    use cranelift::codegen::RelocTarget;
+    use cranelift::codegen::binemit::Reloc;
+    use cranelift::codegen::ir::{ExternalName, LibCall};
+    use cranelift::codegen::isa::CallConv;
+    use cranelift::codegen::settings::ProbestackStrategy;
+    use ristretto_classfile::attributes::{ExceptionTableEntry, MaxLocals, MaxStack};
+    use ristretto_classfile::{ClassAccessFlags, ConstantPool};
+
+    const TEST_HEAP: FlatHeapAbi = FlatHeapAbi {
+        header_size: 16,
+        mark_word_offset: 0,
+        type_id_offset: 8,
+        aux_offset: 12,
+        block_mask: 0x7FFF,
+        obj_start_bitmap_offset: 0,
+        max_immix_object_size: 8192,
+        card_shift: 9,
+        card_dirty: 1,
+        arena_always_contiguous: false,
+        type_id_boolean_array: 1,
+        type_id_byte_array: 2,
+        type_id_char_array: 3,
+        type_id_short_array: 4,
+        type_id_int_array: 5,
+        type_id_long_array: 6,
+        type_id_float_array: 7,
+        type_id_double_array: 8,
+    };
+
+    fn windows_target_isa(triple: &str) -> Result<isa::OwnedTargetIsa> {
+        let is_x86_64 = triple.starts_with("x86_64");
+        let isa_builder = isa::lookup_by_name(triple)
+            .map_err(|e| InternalError(format!("target {triple} unavailable: {e}")))?;
+        let flags = build_isa_flags(is_x86_64)?;
+        Ok(isa_builder.finish(flags)?)
+    }
+
+    fn verify_windows_target_compilation(triple: &str, expect_pic: bool) -> Result<()> {
+        let isa = windows_target_isa(triple)?;
+        assert_eq!(isa.default_call_conv(), CallConv::WindowsFastcall);
+        assert!(isa.flags().enable_probestack());
+        assert_eq!(
+            isa.flags().probestack_strategy(),
+            ProbestackStrategy::Inline
+        );
+        assert!(!isa.flags().use_colocated_libcalls());
+        assert_eq!(isa.flags().is_pic(), expect_pic);
+
+        let helpers = HelperDecls::for_isa_only(isa.as_ref())?;
+
+        // 1. Wide-arity (6 args) method calling `invokestatic` (9-arg `jit_fast_invoke_slow`) and
+        //    `putfield` (8-arg `jit_fast_putfield_slow`) to exercise stack-passed arguments under
+        //    both Win64 (>4 args) and WinARM64 (>8 args) `WindowsFastcall`.
+        {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class("WinAbiWide")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8("wideAndCalls")?;
+            let desc_idx = pool.add_utf8("(Ljava/lang/Object;IIIII)I")?;
+            let field_ref = pool.add_field_ref(this_class, "f", "I")?;
+            let method_ref = pool.add_method_ref(this_class, "callee", "(IIIII)I")?;
+            let instructions = vec![
+                Instruction::Aload_0,
+                Instruction::Iload_1,
+                Instruction::Putfield(field_ref),
+                Instruction::Iload_1,
+                Instruction::Iload_2,
+                Instruction::Iload_3,
+                Instruction::Iload(4),
+                Instruction::Iload(5),
+                Instruction::Invokestatic(method_ref),
+                Instruction::Ireturn,
+            ];
+            let max_stack = instructions.max_stack(&pool)?;
+            let mut method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![],
+            };
+            let max_locals = instructions.max_locals(&pool, &method)?;
+            method.attributes.push(Attribute::Code {
+                name_index: code_idx,
+                max_stack,
+                max_locals,
+                code: instructions,
+                exception_table: vec![],
+                attributes: vec![],
+            });
+            let cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            let compiled = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_compiled_windows_relocs(triple, &compiled);
+        }
+
+        // 2. Floating-point `frem`/`drem` helper calls (XMM / V-register ABI) + large 16 KiB
+        //    shadow root buffer triggering inline stack probing (must NOT emit `__chkstk` libcall).
+        {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class("WinAbiProbeAndFp")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8("fpAndProbe")?;
+            let desc_idx = pool.add_utf8("(FFDD)D")?;
+            let instructions = vec![
+                Instruction::Fload_0,
+                Instruction::Fload_1,
+                Instruction::Frem,
+                Instruction::F2d,
+                Instruction::Dload_2,
+                Instruction::Dload(4),
+                Instruction::Drem,
+                Instruction::Dadd,
+                Instruction::Dreturn,
+            ];
+            let max_stack = instructions.max_stack(&pool)?;
+            let method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack,
+                    max_locals: 2048,
+                    code: instructions,
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            };
+            let cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            let compiled = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_compiled_windows_relocs(triple, &compiled);
+        }
+
+        // 3. Backedge safepoint loop + try/catch exception handler.
+        {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class("WinAbiLoopExc")?;
+            let exc_class = pool.add_class("java/lang/Exception")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8("loopWithCatch")?;
+            let desc_idx = pool.add_utf8("(I)I")?;
+            let instructions = vec![
+                Instruction::Iconst_0,    // 0
+                Instruction::Istore_1,    // 1
+                Instruction::Iload_0,     // 2
+                Instruction::Ifeq(16),    // 3 -> 19
+                Instruction::Iload_1,     // 6
+                Instruction::Iload_0,     // 7
+                Instruction::Idiv,        // 8 (throwing op inside try)
+                Instruction::Istore_1,    // 9
+                Instruction::Iinc(1, 1),  // 10
+                Instruction::Iinc(0, -1), // 13
+                Instruction::Goto(-14),   // 16 -> 2
+                Instruction::Iload_1,     // 19
+                Instruction::Ireturn,     // 20
+                Instruction::Pop,         // 21 (catch handler)
+                Instruction::Iconst_m1,   // 22
+                Instruction::Ireturn,     // 23
+            ];
+            let method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack: 2,
+                    max_locals: 2,
+                    code: instructions,
+                    exception_table: vec![ExceptionTableEntry {
+                        range_pc: 2..19,
+                        handler_pc: 21,
+                        catch_type: exc_class,
+                    }],
+                    attributes: vec![],
+                }],
+            };
+            let cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            let compiled = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_compiled_windows_relocs(triple, &compiled);
+        }
+
+        // 4. 128-bit SIMD `VectorSupport.binaryOp` preamble (SSE/AVX on Win64, NEON on WinARM64).
+        {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class("jdk/internal/vm/vector/VectorSupport")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8("binaryOp")?;
+            let desc_idx = pool.add_utf8(
+                "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$VectorPayload;Ljdk/internal/vm/vector/VectorSupport$VectorPayload;Ljdk/internal/vm/vector/VectorSupport$VectorPayload;Ljdk/internal/vm/vector/VectorSupport$BinaryOperation;)Ljdk/internal/vm/vector/VectorSupport$VectorPayload;",
+            )?;
+            let instructions = vec![Instruction::Aconst_null, Instruction::Areturn];
+            let method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack: 1,
+                    max_locals: 9,
+                    code: instructions,
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            };
+            let cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            let compiled = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_compiled_windows_relocs(triple, &compiled);
+        }
+
+        Ok(())
+    }
+
+    fn assert_compiled_windows_relocs(triple: &str, compiled: &CompiledFastIr) {
+        assert!(compiled.code_bytes > 0, "{triple} emitted empty code");
+        let code = compiled
+            .module_ctx
+            .compiled_code()
+            .expect("compiled code present");
+        for reloc in code.buffer.relocs() {
+            // Inline probestack must never emit an external `__chkstk` libcall relocation.
+            assert!(
+                !matches!(
+                    reloc.target,
+                    RelocTarget::ExternalName(ExternalName::LibCall(LibCall::Probestack))
+                ),
+                "{triple} unexpectedly emitted external Probestack libcall relocation"
+            );
+            if triple.starts_with("x86_64") {
+                // On Windows x64, high-entropy ASLR places JIT pages far beyond ±2 GiB from host
+                // symbols. External references must never use un-veneered `Reloc::X86PCRel4`.
+                if matches!(reloc.target, RelocTarget::ExternalName(_)) {
+                    assert_ne!(
+                        reloc.kind,
+                        Reloc::X86PCRel4,
+                        "x86_64 Windows external symbol must not use Reloc::X86PCRel4: {reloc:?}"
+                    );
+                }
+                assert!(
+                    matches!(
+                        reloc.kind,
+                        Reloc::Abs4
+                            | Reloc::Abs8
+                            | Reloc::X86PCRel4
+                            | Reloc::X86CallPCRel4
+                            | Reloc::X86CallPLTRel4
+                            | Reloc::X86GOTPCRel4
+                    ),
+                    "unsupported x86_64 JIT relocation: {reloc:?}"
+                );
+            } else {
+                assert!(
+                    matches!(reloc.kind, Reloc::Abs4 | Reloc::Abs8 | Reloc::Arm64Call),
+                    "unsupported aarch64 Windows JIT relocation: {reloc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_and_verifies_for_windows_x64_abi() -> Result<()> {
+        verify_windows_target_compilation("x86_64-pc-windows-msvc", true)
+    }
+
+    #[test]
+    fn compiles_and_verifies_for_windows_arm64_abi() -> Result<()> {
+        verify_windows_target_compilation("aarch64-pc-windows-msvc", false)
+    }
+
+    #[test]
+    fn frame_depth_cost_scales_with_shadow_frame_size() {
+        // Small frames cost 1 depth unit, preserving the full 512-call recursion budget.
+        assert_eq!(frame_depth_cost(0, 0), 1);
+        assert_eq!(frame_depth_cost(64, 8), 1);
+        // Large 16 KiB shadow frames charge proportionally so recursion stays well below 1 MiB.
+        assert!(frame_depth_cost(2048, 0) >= 8);
+        assert!(frame_depth_cost(4096, 0) >= 16);
     }
 }

@@ -66,11 +66,6 @@ async fn common_main() -> ExitCode {
     };
 
     let mut configuration = ConfigurationBuilder::new();
-    // JShell compiles every snippet with javac; keep Windows on the interpreter until the
-    // Cranelift ABI boundary handles javac's complex diagnostic paths reliably.
-    if cfg!(target_os = "windows") {
-        configuration = configuration.interpreted(true);
-    }
     if let Ok(java_version) = env::var("JAVA_VERSION") {
         configuration = configuration.java_version(java_version);
     }
