@@ -23,7 +23,7 @@ jobs:
   build:
     name: Validate catalogs and build conformance binary
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
@@ -54,15 +54,28 @@ jobs:
         with:
           key: conformance-build-cov
           shared-key: conformance-build-cov
-          workspaces: ". -> target/llvm-cov-target"
+          workspaces: |
+            . -> target
+            . -> target/llvm-cov-target
 
-      - name: Build instrumented conformance binary once
+      - name: Build instrumented conformance binary and CLI tools once
         shell: bash
         env:
           CARGO_TERM_COLOR: always
         run: |
           set -euo pipefail
           mkdir -p target/conformance-bin
+          cargo build --profile release-tests \
+            -p ristretto_jar -p ristretto_javac -p ristretto_javadoc -p ristretto_javap \
+            -p ristretto_jdb -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage \
+            -p ristretto_jlink -p ristretto_jmod -p ristretto_jshell --bins \
+            --message-format=json > target/tools-build.json
+          for tool in jar javac javadoc javap jdb jdeps jfr jimage jlink jmod jshell; do
+            TOOL_BIN=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' target/tools-build.json | tail -n 1)
+            test -n "$TOOL_BIN"
+            cp "$TOOL_BIN" "target/conformance-bin/$tool"
+            chmod +x "target/conformance-bin/$tool"
+          done
           eval "$(cargo llvm-cov show-env --export-prefix)"
           cargo test --no-run --profile release-tests -p ristretto_vm --test conformance \
             --message-format=json > target/conformance-build.json
@@ -71,11 +84,11 @@ jobs:
           cp "$CONFORMANCE_BIN" target/conformance-bin/conformance
           chmod +x target/conformance-bin/conformance
 
-      - name: Upload conformance test binary
+      - name: Upload conformance test binary and CLI tools
         uses: actions/upload-artifact@v4
         with:
           name: conformance-bin
-          path: target/conformance-bin/conformance
+          path: target/conformance-bin/
           if-no-files-found: error
           retention-days: 1
 
@@ -89,37 +102,47 @@ jobs:
       matrix:
         include:
           - java: '8'
-            shard: '1/3'
-          - java: '8'
-            shard: '2/3'
-          - java: '8'
-            shard: '3/3'
-          - java: '11'
             shard: '1/4'
-          - java: '11'
+          - java: '8'
             shard: '2/4'
-          - java: '11'
+          - java: '8'
             shard: '3/4'
-          - java: '11'
+          - java: '8'
             shard: '4/4'
+          - java: '11'
+            shard: '1/5'
+          - java: '11'
+            shard: '2/5'
+          - java: '11'
+            shard: '3/5'
+          - java: '11'
+            shard: '4/5'
+          - java: '11'
+            shard: '5/5'
           - java: '17'
-            shard: '1/3'
+            shard: '1/4'
           - java: '17'
-            shard: '2/3'
+            shard: '2/4'
           - java: '17'
-            shard: '3/3'
+            shard: '3/4'
+          - java: '17'
+            shard: '4/4'
           - java: '21'
-            shard: '1/3'
+            shard: '1/4'
           - java: '21'
-            shard: '2/3'
+            shard: '2/4'
           - java: '21'
-            shard: '3/3'
+            shard: '3/4'
+          - java: '21'
+            shard: '4/4'
           - java: '25'
-            shard: '1/3'
+            shard: '1/4'
           - java: '25'
-            shard: '2/3'
+            shard: '2/4'
           - java: '25'
-            shard: '3/3'
+            shard: '3/4'
+          - java: '25'
+            shard: '4/4'
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
@@ -139,6 +162,7 @@ jobs:
           CONFORMANCE_JAVA: ${{ matrix.java }}
           CONFORMANCE_SHARD: ${{ matrix.shard }}
           CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TOOLS_DIR: target/conformance-bin
           CONFORMANCE_REPORT: target/conformance/results-java${{ matrix.java }}-shard-${{ strategy.job-index }}.json
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Isolated VM workers start in the Java fixture directory.
@@ -147,9 +171,10 @@ jobs:
           RUST_LOG: info
         run: |
           set -euo pipefail
-          chmod +x target/conformance-bin/conformance
+          chmod +x target/conformance-bin/*
           mkdir -p target/conformance/profraw
-          ./target/conformance-bin/conformance --exact conformance_tests --nocapture
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            ./target/conformance-bin/conformance --exact conformance_tests --nocapture
 
       - name: Upload conformance shard results and coverage
         if: always()
@@ -178,16 +203,27 @@ jobs:
         with:
           shared-key: conformance-native-${{ matrix.os }}
 
-      - name: Build the native conformance test
+      - name: Build the native conformance test and CLI tools
         shell: bash
         run: |
+          set -euo pipefail
           cargo test --no-run --profile release-tests -p ristretto_vm --test conformance \
             --message-format=json > conformance-build.json
           binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "conformance" and .executable != null) | .executable' conformance-build.json | tail -n 1)
           mkdir -p target/native-bin
-          output=target/native-bin/conformance
-          if [[ "$RUNNER_OS" == Windows ]]; then output+=.exe; fi
-          cp "$binary" "$output"
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          cp "$binary" "target/native-bin/conformance${ext}"
+          cargo build --profile release-tests \
+            -p ristretto_jar -p ristretto_javac -p ristretto_javadoc -p ristretto_javap \
+            -p ristretto_jdb -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage \
+            -p ristretto_jlink -p ristretto_jmod -p ristretto_jshell --bins \
+            --message-format=json > tools-build.json
+          for tool in jar javac javadoc javap jdb jdeps jfr jimage jlink jmod jshell; do
+            tool_bin=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' tools-build.json | tail -n 1)
+            test -n "$tool_bin"
+            cp "$tool_bin" "target/native-bin/${tool}${ext}"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -226,6 +262,7 @@ jobs:
           CONFORMANCE_JAVA: ${{ matrix.java }}
           CONFORMANCE_SHARD: ${{ matrix.shard }}
           CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-x64' && '1' || '4' }}
+          CONFORMANCE_TOOLS_DIR: target/native-bin
           CONFORMANCE_REPORT: target/conformance/results-${{ matrix.platform }}-java${{ matrix.java }}-${{ strategy.job-index }}.json
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
@@ -233,7 +270,7 @@ jobs:
         run: |
           binary=target/native-bin/conformance
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
-          chmod +x "$binary"
+          chmod +x target/native-bin/*
           "$binary" --exact conformance_tests --nocapture
 
       - name: Upload multi-OS results

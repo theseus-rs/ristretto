@@ -2698,3 +2698,76 @@ spec = ["s4_10_2"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Legacy v49 nested jsr/ret subroutines preserve return addresses. Typed and catch-all handlers inside a shared subroutine return to the correct jsr_w or jsr caller."
+
+[[case]]
+id = "JVMS.4.7.24.MALFORMED_METHOD_PARAMETERS"
+spec = ["s4_7_24"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A MethodParameters attribute referencing a non-Utf8 constant-pool entry throws MalformedParametersException on Method.getParameters()."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "ClassLoader.defineClass eagerly rejects invalid MethodParameters constant-pool entries with ClassFormatError instead of deferring MalformedParametersException to Method.getParameters()"
+
+[[case]]
+id = "JVMS.4.7.28.MALFORMED_NEST_ATTRIBUTES"
+spec = ["s4_7_28"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Malformed NestHost array descriptors and missing NestMembers entries follow JVMS 4.7.28/5.4.4 error and self-host fallback semantics."
+[[case.xfail]]
+java = "$jdk11_plus"
+engine = ["all"]
+reason = "Malformed NestHost array descriptors fail eagerly with ClassFormatError and missing NestMembers leak ClassNotFoundException"
+
+[[case]]
+id = "JVMS.4.7.30.MALFORMED_RECORD_ATTRIBUTE"
+spec = ["s4_7_30"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Class.isRecord() returns false and getRecordComponents() returns null when a class either lacks java.lang.Record as superclass or lacks a Record attribute."
+[[case.xfail]]
+java = "$jdk17_plus"
+engine = ["all"]
+reason = "Class.isRecord() and getRecordComponents() do not enforce both java.lang.Record superclass and Record attribute presence"
+
+[[case]]
+id = "JVMS.4.7.20.BAD_TYPE_ANNOTATION_CP_INDEX"
+spec = ["s4_7_20"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "An out-of-range constant-pool type_index in RuntimeVisibleTypeAnnotations raises AnnotationFormatError during reflective inspection."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "ClassLoader.defineClass eagerly rejects out-of-range RuntimeVisibleTypeAnnotations type_index with ClassFormatError instead of lazily throwing AnnotationFormatError on reflection"
+
+[[case]]
+id = "JVMS.4.2.1.NON_JAVA_INTERNAL_NAMES"
+spec = ["s4_2_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ClassLoader.defineClass accepts legal JVMS 4.2.1 binary class names containing non-Java-identifier characters such as '-' and '+'."
+
+[[case]]
+id = "JVMS.4.1.ACC_MODULE_IGNORED_IN_V52"
+spec = ["s4_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class files with major version 52.0 ignore reserved access flag bit 0x8000 (ACC_MODULE) and load and execute normally."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Class file parser rejects reserved bit 0x8000 (ACC_MODULE) in major version 52.0 class files with ClassFormatError instead of ignoring it per JVMS 4.1"
+
+[[case]]
+id = "JVMS.4.7.16.LAZY_BAD_ANNOTATION_CP_TAG"
+spec = ["s4_7_16"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "A RuntimeVisibleAnnotations type_index pointing to a mismatched constant pool tag loads cleanly during defineClass and throws AnnotationFormatError lazily on Class.getAnnotations()."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "ClassLoader.defineClass eagerly rejects mismatched RuntimeVisibleAnnotations constant pool index tags with ClassFormatError instead of lazily throwing AnnotationFormatError on reflection"

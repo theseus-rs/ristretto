@@ -135,3 +135,61 @@ spec = ["sound"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "WAVE and AIFF preserve PCM frames and channel order. An available output line accepts complete frames and releases its resources on close."
+
+[[case]]
+id = "API.MODULES.AWT_GEOM_AND_PRINT_MODEL"
+spec = ["awt"]
+java = "$all"
+system_properties = { "java.awt.headless" = "true" }
+evidence = ["Test.java#main"]
+expect = "AffineTransform inverse, Area constructive geometry, Path2D containment, and PageFormat/Paper/Book print geometry work in headless mode."
+
+[[case]]
+id = "API.MODULES.SWING_HEADLESS_MODELS_AND_UNDO"
+spec = ["awt"]
+java = "$all"
+system_properties = { "java.awt.headless" = "true" }
+evidence = ["Test.java#main"]
+expect = "Swing DefaultTableModel, DefaultTreeModel, PlainDocument/DefaultStyledDocument, UndoManager, InputMap, and ActionMap operate cleanly in headless mode."
+
+[[case]]
+id = "API.MODULES.AWT_HEADFUL_FRAME_AND_EVENTS"
+spec = ["awt"]
+java = "$all"
+headful = true
+isolated = true
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "Headful AWT creates top-level Frame and Dialog windows, dispatches EventQueue.invokeAndWait, and disposes cleanly when a graphical display is present."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Headful AWT native toolkit and window peer intrinsics are not implemented and fail with UnsatisfiedLinkError"
+
+[[case]]
+id = "API.MODULES.AWT_HEADFUL_ROBOT_AND_FOCUS"
+spec = ["awt"]
+java = "$all"
+headful = true
+isolated = true
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "Headful AWT Robot screen capture and KeyboardFocusManager operate on a visible Frame when a graphical display is present."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Headful AWT native Robot and toolkit peer intrinsics are not implemented and fail with UnsatisfiedLinkError"
+
+[[case]]
+id = "API.MODULES.SWING_HEADFUL_COMPONENTS_AND_PLAF"
+spec = ["awt"]
+java = "$all"
+headful = true
+isolated = true
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "Headful Swing initializes LookAndFeel, packs and paints JFrame/JButton/JTextField/JComboBox/JTable components, and disposes cleanly."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "Headful Swing requires unimplemented native AWT toolkit and window peer intrinsics and fails with UnsatisfiedLinkError"

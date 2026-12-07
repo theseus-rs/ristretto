@@ -68,3 +68,26 @@ spec = ["net"]
 java = "$all"
 evidence = ["Test.java#check"]
 expect = "Socket and SocketChannel adapters send the low byte as urgent data. The receiver's inline option controls whether it appears in the ordinary stream."
+
+[[case]]
+id = "API.NET.HTTP_SERVER_LOOPBACK"
+spec = ["net"]
+java = "$all"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "com.sun.net.httpserver.HttpServer executes registered Filters, reads POST request bodies/queries, and returns headers and bodies over loopback."
+
+[[case]]
+id = "API.NET.COOKIE_AND_AUTHENTICATOR"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CookieManager, HttpCookie parsing/domain matching, and Authenticator.requestPasswordAuthentication behave per java.net spec."
+
+[[case]]
+id = "API.NET.DATAGRAM_SOCKET_BUFFER_BOUNDS"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DatagramSocket.setReceiveBufferSize and setSendBufferSize reject zero/negative sizes with IllegalArgumentException, accept positive sizes, and throw SocketException when closed."

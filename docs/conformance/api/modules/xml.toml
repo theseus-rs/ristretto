@@ -27,3 +27,10 @@ spec = ["xml"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "TransformerFactory performs identity DOM-to-String serialization and XSLT stylesheet transformation accurately."
+
+[[case]]
+id = "API.MODULES.XML_SCHEMA_VALIDATOR_AND_CATALOG"
+spec = ["xml"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "W3C XML Schema Validator accepts conforming documents and rejects invalid types with SAXException, and XML CatalogManager resolves mapped URIs."

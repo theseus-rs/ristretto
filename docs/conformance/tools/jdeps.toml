@@ -1,0 +1,41 @@
+version = 2
+suite = "tools/jdeps"
+id_prefix = "TOOL.JDEPS."
+
+[spec]
+jdeps = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html"
+
+[[case]]
+id = "TOOL.JDEPS.CLASS_DEPENDENCIES"
+spec = ["jdeps"]
+java = "$all"
+tool = "jdeps"
+oracle = "spec"
+tool_args = ["-v", "{class_dir}"]
+stdout_contains = [
+  "java.lang.Object",
+  "java.util.ArrayList",
+]
+expect = "Reports class-level dependencies on standard JDK types with -v."
+
+[[case]]
+id = "TOOL.JDEPS.SUMMARY_AND_MODULES"
+spec = ["jdeps"]
+java = "$jdk11_plus"
+tool = "jdeps"
+oracle = "spec"
+tool_args = ["-s", "{class_dir}"]
+stdout_contains = [
+  "java.base",
+  "java.logging",
+]
+expect = "Summarizes module-level dependencies including java.base and java.logging with -s."
+
+[[case]]
+id = "TOOL.JDEPS.MISSING_TARGET_ERROR"
+spec = ["jdeps"]
+java = "$all"
+tool = "jdeps"
+oracle = "exit_code"
+tool_args = ["{work_dir}/nonexistent.jar"]
+expect = "Exits with a non-zero status matching reference jdeps when given a missing archive path."

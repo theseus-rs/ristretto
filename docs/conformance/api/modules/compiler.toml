@@ -24,3 +24,11 @@ java = "$jdk11_plus"
 timeout_secs = 600
 evidence = ["Test.java#main"]
 expect = "The JDK tool service locates javac, jar, javap and jdeps and uses them in-process to compile, package, inspect and resolve the module dependencies of the same class."
+
+[[case]]
+id = "API.MODULES.COMPILER_TREES_AND_ELEMENTS"
+spec = ["compiler"]
+java = "$jdk11_plus"
+timeout_secs = 120
+evidence = ["Test.java#main"]
+expect = "JavacTask parse/analyze exposes AST ClassTree and MethodTree nodes via TreeScanner and resolves qualified Elements."

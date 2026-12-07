@@ -140,3 +140,56 @@ java = ["11", "17"]
 jvm_args = ["--add-opens=java.base/java.lang.invoke=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "Legacy JVM method-handle member lookup identifies the declaring superclass or interface for inherited fields and default methods and filters by JVM descriptor."
+
+[[case]]
+id = "API.INVOKE.ARRAY_CTOR_AND_LENGTH"
+spec = ["mhs", "mh"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.arrayConstructor, arrayLength, arrayElementGetter, and arrayElementSetter operate on primitive and reference arrays and reject non-array types with IllegalArgumentException."
+
+[[case]]
+id = "API.INVOKE.FOLD_FILTER_COLLECT_CATCH"
+spec = ["mhs", "mh"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.foldArguments, filterArguments, filterReturnValue, permuteArguments, and catchException compose handles and propagate/recover exceptions accurately."
+
+[[case]]
+id = "API.INVOKE.BIG_ARITY_AND_CONSTANT_IDENTITY"
+spec = ["mhs", "mh"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.constant, identity, zero, empty, dropArguments, insertArguments, and 16-parameter mixed-type MethodHandles invoke accurately."
+
+[[case]]
+id = "API.INVOKE.CALLSITES_AND_SWITCHPOINT"
+spec = ["cs", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ConstantCallSite, MutableCallSite, VolatileCallSite, SwitchPoint invalidation, and MethodHandleProxies.asInterfaceInstance match java.lang.invoke semantics."
+
+[[case]]
+id = "API.INVOKE.LOOKUP_ACCESS_CONTROL"
+spec = ["mhs"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Lookup.dropLookupMode enforces public-only lookup restrictions, privateLookupIn grants same-package private access, and cross-module privateLookupIn throws IllegalAccessException."
+[[case.xfail]]
+java = ["11"]
+engine = ["all"]
+reason = "MethodHandles.privateLookupIn(String.class, ...) rejects unnamed-module access on Java 11 where reference OpenJDK defaults to permissive illegal access"
+
+[[case]]
+id = "API.INVOKE.REVEAL_DIRECT_CRACK"
+spec = ["mh", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.Lookup.revealDirect cracks static, virtual, constructor, and field-getter direct handles into accurate MethodHandleInfo descriptors."
+
+[[case]]
+id = "API.INVOKE.LAMBDA_METAFACTORY_ACCESS"
+spec = ["mh", "mhs", "cs"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "LambdaMetafactory.metafactory constructs an executable functional interface CallSite from a standard Lookup."

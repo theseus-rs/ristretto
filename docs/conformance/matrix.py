@@ -21,7 +21,11 @@ BUILTIN_SETS = {
     "jdk25": ["25"],
 }
 VALID_ORACLES = {"differential", "spec", "exit_code"}
-VALID_ENGINES = {"int", "jit", "all"}
+VALID_ENGINES = {"int", "jit", "cli", "all"}
+VALID_TOOLS = {
+    "javac", "javap", "jar", "javadoc", "jdb", "jdeps",
+    "jfr", "jimage", "jlink", "jmod", "jshell",
+}
 
 
 def require(condition, message):
@@ -67,14 +71,25 @@ def evidence(fixture: Path, location: str) -> str:
     return f"{path.relative_to(TESTS_ROOT).as_posix()}#{symbol}"
 
 
-def parse_xfails(case: dict, sets: dict, versions: list[str], key: str) -> dict[tuple[str, str], str]:
+def parse_xfails(case: dict, sets: dict, versions: list[str], key: str, is_tool: bool) -> dict[tuple[str, str], str]:
     mapping = {}
     for entry in case.get("xfail", []):
         x_javas = values(entry["java"], sets)
         require(set(x_javas) <= set(versions), f"{key}: xfail java {x_javas} not subset of case java {versions}")
         raw_engines = values(entry["engine"], sets)
         require(set(raw_engines) <= VALID_ENGINES, f"{key}: invalid xfail engine {raw_engines}")
-        engines = ["int", "jit"] if "all" in raw_engines else raw_engines
+        if is_tool:
+            require(
+                set(raw_engines) <= {"cli", "all"},
+                f"{key}: tool case xfail engine must be cli or all, got {raw_engines}",
+            )
+            engines = ["cli"]
+        else:
+            require(
+                "cli" not in raw_engines,
+                f"{key}: non-tool case cannot use xfail engine 'cli'",
+            )
+            engines = ["int", "jit"] if "all" in raw_engines else raw_engines
         reason = entry.get("reason", "")
         require(isinstance(reason, str) and reason.strip(), f"{key}: xfail missing reason")
         for j in x_javas:
@@ -129,7 +144,24 @@ def catalog(path: Path, data: dict, ids: set[str]):
         versions = values(case["java"], sets)
         require(all(v in ALL_LTS for v in versions), f"{key}: unsupported java version in {versions}")
 
-        xfails = parse_xfails(case, sets, versions, key)
+        tool = case.get("tool")
+        if tool is not None:
+            require(tool in VALID_TOOLS, f"{key}: unknown tool {tool!r}")
+        is_tool = tool is not None
+
+        headful = case.get("headful", False)
+        require(isinstance(headful, bool), f"{key}: headful must be a boolean")
+
+        skip_compile = case.get("skip_compile", False)
+        require(isinstance(skip_compile, bool), f"{key}: skip_compile must be a boolean")
+
+        native_libs = case.get("native_libs", [])
+        require(
+            isinstance(native_libs, list) and all(isinstance(s, str) and s.endswith(".c") for s in native_libs),
+            f"{key}: native_libs must be a list of .c source filenames",
+        )
+
+        xfails = parse_xfails(case, sets, versions, key, is_tool)
 
         dir_name = case_dir_name(id_prefix, key)
         fixture_rel = f"{suite}/{dir_name}"
@@ -139,7 +171,12 @@ def catalog(path: Path, data: dict, ids: set[str]):
             require("fixture" not in case, f"{key}: v2 derives fixture path deterministically from id")
             fixture = (scope / dir_name).resolve()
             is_module_case = "main_module" in case
-            if is_module_case:
+            if is_tool:
+                require(
+                    fixture.is_relative_to(scope) and fixture.is_dir(),
+                    f"{key}: expected tool fixture directory {fixture}",
+                )
+            elif is_module_case:
                 modules_dir = fixture / "modules"
                 require(
                     fixture.is_relative_to(scope)
@@ -152,13 +189,23 @@ def catalog(path: Path, data: dict, ids: set[str]):
                     fixture.is_relative_to(scope) and (fixture / "Test.java").is_file(),
                     f"{key}: expected 1:1 fixture {fixture / 'Test.java'}",
                 )
+            for lib_src in native_libs:
+                lib_path = (fixture / lib_src).resolve()
+                require(
+                    lib_path.is_relative_to(fixture) and lib_path.is_file(),
+                    f"{key}: missing native_libs source {lib_src} in {fixture}",
+                )
             require(
                 fixture not in indexed_dirs,
                 f"{key}: duplicate 1:1 directory {fixture} (already owned by {indexed_dirs.get(fixture)})",
             )
             indexed_dirs[fixture] = key
-            ev_list = case.get("evidence", [] if is_module_case else ["Test.java#main"])
-            sources = [evidence(fixture, entry) for entry in ev_list]
+            if is_tool:
+                ev_list = case.get("evidence", [])
+                sources = [evidence(fixture, entry) for entry in ev_list] if ev_list else [f"{fixture_rel}#tool:{tool}"]
+            else:
+                ev_list = case.get("evidence", [] if is_module_case else ["Test.java#main"])
+                sources = [evidence(fixture, entry) for entry in ev_list]
             require(sources, f"{key}: missing executable evidence")
         else:
             require("fixture" not in case and "evidence" not in case, f"{key}: planned case must not cite fixture/evidence")
@@ -201,21 +248,25 @@ def catalog(path: Path, data: dict, ids: set[str]):
                 "expected": expected,
                 "evidence": " ".join(sources),
                 "spec": " ".join(refs),
+                "_is_tool": is_tool,
                 "_xfail_int": xfails.get((point["java"], "int"), ""),
                 "_xfail_jit": xfails.get((point["java"], "jit"), ""),
+                "_xfail_cli": xfails.get((point["java"], "cli"), ""),
             }
         require(len(used) == len(rules), f"{key}: unreachable expectation override")
 
     # Enforce strict 1:1 inventory on the suite directory.
     if scope.is_dir():
+        has_tool_cases = any("tool" in c for c in data["case"])
         for child in sorted(scope.iterdir()):
             if child.name == "_support" or child.name.startswith("."):
                 continue
             require(child.is_dir(), f"unexpected file in suite {scope}: {child}")
-            require(
-                (child / "Test.java").is_file() or (child / "modules").is_dir(),
-                f"fixture directory missing Test.java or modules/: {child}",
-            )
+            if not has_tool_cases:
+                require(
+                    (child / "Test.java").is_file() or (child / "modules").is_dir(),
+                    f"fixture directory missing Test.java or modules/: {child}",
+                )
             require(
                 child.resolve() in indexed_dirs,
                 f"unindexed conformance fixture {child} (not mapped to any implemented case in {path})",
@@ -262,21 +313,29 @@ def print_scorecard(catalogs, case_meta, results):
 
         cols = []
         for v in ALL_LTS:
-            suite_cases = [cid for (cid, s, j) in case_meta if s == suite and j == v]
+            suite_cases = [(cid, is_t) for (cid, s, j, is_t) in case_meta if s == suite and j == v]
             if not suite_cases:
                 cols.append("—")
                 continue
             if not results:
                 cols.append(f"{len(suite_cases)} cases")
                 continue
-            counts = Counter(results.get((cid, v, e), "unobserved") for cid in suite_cases for e in ("int", "jit"))
+            pairs = [
+                (cid, e)
+                for (cid, is_t) in suite_cases
+                for e in (("cli",) if is_t else ("int", "jit"))
+            ]
+            counts = Counter(results.get((cid, v, e), "unobserved") for (cid, e) in pairs)
             p = counts["pass"]
             xf = counts["xfail"]
+            sk = counts["skip"]
             f = counts["fail"] + counts["xpass"]
-            tot = len(suite_cases) * 2
+            tot = len(pairs)
             cell = f"{p}/{tot}"
             if xf:
                 cell += f" ({xf} xf)"
+            if sk:
+                cell += f" ({sk} skip)"
             if f:
                 cell += f" **{f} FAIL**"
             cols.append(cell)
@@ -311,7 +370,7 @@ def main():
             dimensions.update(k for k in row if not k.startswith("_"))
             if row["status"] == "implemented":
                 impl_ids.add(row["id"])
-                case_meta.add((row["id"], row["suite"], row["java"]))
+                case_meta.add((row["id"], row["suite"], row["java"], row["_is_tool"]))
             else:
                 planned_ids.add(row["id"])
 
@@ -327,14 +386,14 @@ def main():
         require(args.results, "--failures requires at least one --results JSON file")
         writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
         writer.writerow(["id", "java", "engine", "outcome", "diagnostic"])
-        selected_pairs = {(cid, j) for (cid, _s, j) in case_meta}
+        selected_pairs = {(cid, j) for (cid, _s, j, _t) in case_meta}
         for (cid, java, engine), outcome in sorted(results.items()):
             if (cid, java) in selected_pairs and outcome in ("fail", "xpass"):
                 for msg in diagnostics.get((cid, java, engine), [""]):
                     writer.writerow([cid, java, engine, outcome, msg])
     elif args.tsv:
         first = ["id", "suite", "status", "fixture", "java"]
-        last = ["expected", "evidence", "spec", "fixture_int", "fixture_jit"]
+        last = ["expected", "evidence", "spec", "fixture_int", "fixture_jit", "fixture_cli"]
         fields = first + sorted(dimensions.difference(first, last)) + last
         writer = csv.DictWriter(sys.stdout, fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
@@ -343,10 +402,18 @@ def main():
             for row in catalog(path, data, ids):
                 if args.id and row["id"] != args.id:
                     continue
+                is_t = row.pop("_is_tool", False)
                 row.pop("_xfail_int", None)
                 row.pop("_xfail_jit", None)
-                for engine in ("int", "jit"):
-                    row["fixture_" + engine] = results.get((row["id"], row["java"], engine), "unobserved")
+                row.pop("_xfail_cli", None)
+                if is_t:
+                    row["fixture_int"] = ""
+                    row["fixture_jit"] = ""
+                    row["fixture_cli"] = results.get((row["id"], row["java"], "cli"), "unobserved")
+                else:
+                    row["fixture_int"] = results.get((row["id"], row["java"], "int"), "unobserved")
+                    row["fixture_jit"] = results.get((row["id"], row["java"], "jit"), "unobserved")
+                    row["fixture_cli"] = ""
                 writer.writerow(row)
     else:
         total_reqs = 1 if args.id else len(ids)
@@ -357,8 +424,8 @@ def main():
         if args.results:
             counts = Counter(
                 results.get((cid, j, e), "unobserved")
-                for (cid, _s, j) in case_meta
-                for e in ("int", "jit")
+                for (cid, _s, j, is_t) in case_meta
+                for e in (("cli",) if is_t else ("int", "jit"))
             )
             print(dict(counts))
 

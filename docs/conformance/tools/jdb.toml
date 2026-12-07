@@ -1,0 +1,39 @@
+version = 2
+suite = "tools/jdb"
+id_prefix = "TOOL.JDB."
+
+[spec]
+jdb = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdb.html"
+
+[[case]]
+id = "TOOL.JDB.VERSION_OUTPUT"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+tool_args = ["-version"]
+stdout_contains = ["jdb"]
+expect = "Prints version information for jdb and exits with status 0."
+
+[[case]]
+id = "TOOL.JDB.QUIT_SESSION"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "exit_code"
+tool_args = []
+tool_stdin = "quit\n"
+expect = "Starts a jdb command loop and exits cleanly upon receiving the quit command."
+
+[[case]]
+id = "TOOL.JDB.LIST_CONNECTORS"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+tool_args = ["-listconnectors"]
+stdout_contains = [
+  "SocketAttach",
+  "SocketListen",
+]
+expect = "Lists standard JDI socket transport connectors."

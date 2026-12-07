@@ -1,0 +1,43 @@
+version = 2
+suite = "tools/jshell"
+id_prefix = "TOOL.JSHELL."
+
+[spec]
+jshell = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jshell.html"
+
+[[case]]
+id = "TOOL.JSHELL.EVAL_EXPRESSION_AND_EXIT"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--feedback",
+  "concise",
+]
+tool_stdin = "1 + 2 * 3\nSystem.out.println(\"JSHELL_OK\");\n/exit\n"
+stdout_contains = [
+  "7",
+  "JSHELL_OK",
+]
+expect = "Evaluates arithmetic and statement snippets in JShell and exits cleanly on /exit."
+
+[[case]]
+id = "TOOL.JSHELL.METHODS_AND_VARIABLES"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--feedback",
+  "concise",
+]
+tool_stdin = "int sq(int n) { return n * n; }\nint r = sq(9);\nSystem.out.println(\"SQ=\" + r);\n/exit\n"
+stdout_contains = ["SQ=81"]
+expect = "Defines and invokes methods and typed variables across JShell snippets."

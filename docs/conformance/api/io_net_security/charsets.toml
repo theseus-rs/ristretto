@@ -1,0 +1,29 @@
+# Java SE 8-25 java.nio.charset conformance catalog (api/io_net_security/charsets).
+version = 2
+suite = "api/io_net_security/charsets"
+id_prefix = "API.CHARSET."
+inventory = true
+
+[spec]
+charset = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/charset/package-summary.html"
+
+[[case]]
+id = "API.CHARSET.ENCODER_DECODER_ERRORS"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CharsetEncoder and CharsetDecoder honor CodingErrorAction REPORT, IGNORE, and REPLACE for malformed UTF-8, unmappable ASCII, and lone surrogates."
+
+[[case]]
+id = "API.CHARSET.STREAMING_SURROGATE_BOUNDARIES"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Incremental 1-char encoding and 1-byte decoding across buffer boundaries preserve surrogate pairs and multi-byte UTF-8 sequences."
+
+[[case]]
+id = "API.CHARSET.EXTENDED_CHARSETS"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Standard and extended charsets (UTF-8, UTF-16BE/LE, ISO-8859-1, windows-1252, Shift_JIS, EUC-JP, GBK) round-trip accurately and appear in availableCharsets()."

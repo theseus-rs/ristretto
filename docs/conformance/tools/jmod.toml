@@ -1,0 +1,50 @@
+version = 2
+suite = "tools/jmod"
+id_prefix = "TOOL.JMOD."
+
+[spec]
+jmod = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jmod.html"
+
+[[case]]
+id = "TOOL.JMOD.CREATE_ARCHIVE"
+spec = ["jmod"]
+java = "$jdk11_plus"
+tool = "jmod"
+oracle = "exit_code"
+tool_args = [
+  "create",
+  "--class-path",
+  "{class_dir}/modules/com.example.toolmod",
+  "--module-version",
+  "1.0",
+  "{work_dir}/toolmod.jmod",
+]
+expect_files = ["toolmod.jmod"]
+expect = "Creates a JMOD archive from compiled module classes with --module-version."
+
+[[case]]
+id = "TOOL.JMOD.DESCRIBE_JDK_BASE"
+spec = ["jmod"]
+java = "$jdk11_plus"
+tool = "jmod"
+oracle = "spec"
+tool_args = ["describe", "{java_home}/jmods/java.base.jmod"]
+stdout_contains = [
+  "java.base@",
+  "exports java.lang",
+  "exports java.util",
+]
+expect = "Describes module descriptor exports and version from java.base.jmod."
+
+[[case]]
+id = "TOOL.JMOD.LIST_JDK_LOGGING"
+spec = ["jmod"]
+java = "$jdk11_plus"
+tool = "jmod"
+oracle = "spec"
+tool_args = ["list", "{java_home}/jmods/java.logging.jmod"]
+stdout_contains = [
+  "classes/module-info.class",
+  "java/util/logging/Logger.class",
+]
+expect = "Lists archive contents of java.logging.jmod."

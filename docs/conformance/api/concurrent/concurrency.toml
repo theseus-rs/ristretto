@@ -137,3 +137,12 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "SubmissionPublisher and Flow.Subscriber honor demand-driven backpressure, onNext ordering, and onComplete delivery."
+
+[[case]]
+id = "API.CONCURRENT.FORKJOIN_SUBMISSION_AND_BLOCKER"
+spec = ["juc"]
+java = "$all"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "ForkJoinPool executes RecursiveTask, CountedCompleter trees, external submissions, and ManagedBlocker tasks reliably."

@@ -9,6 +9,7 @@ jls12_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12
 jls12_3 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.3"
 jls12_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4"
 jls12_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.5"
+jls12_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6"
 jls12_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7"
 jls12_8 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8"
 
@@ -74,3 +75,39 @@ isolated = true
 contended = true
 timeout_secs = 30
 expect = "Runtime shutdown hooks reject null/duplicate/started threads, support removal, and execute upon orderly VM exit."
+
+[[case]]
+id = "JLS.12.7.CLASSLOADER_UNLOADING_RECLAMATION"
+spec = ["jls12_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+timeout_secs = 30
+expect = "An unreachable custom ClassLoader and its defined class are reclaimed by garbage collection and their WeakReference clears."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "VM retains strong references to custom ClassLoaders preventing classloader unloading and WeakReference reclamation"
+
+[[case]]
+id = "JLS.12.6.REACHABILITY_FENCE_RETENTION"
+spec = ["jls12_6"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+timeout_secs = 30
+expect = "Reference.reachabilityFence keeps its referent strongly reachable across GC cycles until after the fence executes."
+
+[[case]]
+id = "JLS.12.8.THREAD_STOP_VERSION_SEMANTICS"
+spec = ["jls12_8"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+contended = true
+expect = "Thread.stop throws UnsupportedOperationException on Java 21+."
+
+[[case]]
+id = "JLS.12.8.UNCAUGHT_EXCEPTION_HANDLER"
+spec = ["jls12_8"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+expect = "Uncaught thread exceptions dispatch in order: per-thread handler, custom ThreadGroup handler, then default uncaught exception handler."

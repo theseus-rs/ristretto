@@ -16,6 +16,7 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/jvms/ch5_linking.toml` ↔ `tests/conformance/jvms/ch5_linking/`
 - `docs/conformance/jvms/ch6_instructions.toml` ↔ `tests/conformance/jvms/ch6_instructions/`
 - `docs/conformance/jvms/ch7_opcodes.toml` ↔ `tests/conformance/jvms/ch7_opcodes/`
+- `docs/conformance/jvms/jit_runtime.toml` ↔ `tests/conformance/jvms/jit_runtime/`
 
 **JLS Layer (`jls/`)**
 - `docs/conformance/jls/execution.toml` ↔ `tests/conformance/jls/execution/`
@@ -36,6 +37,8 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/util/streams.toml` ↔ `tests/conformance/api/util/streams/`
 - `docs/conformance/api/util/time.toml` ↔ `tests/conformance/api/util/time/`
 - `docs/conformance/api/util/regex_text.toml` ↔ `tests/conformance/api/util/regex_text/`
+- `docs/conformance/api/util/zip_jar.toml` ↔ `tests/conformance/api/util/zip_jar/`
+- `docs/conformance/api/util/prefs_misc.toml` ↔ `tests/conformance/api/util/prefs_misc/`
 - `docs/conformance/api/concurrent/concurrency.toml` ↔ `tests/conformance/api/concurrent/concurrency/`
 - `docs/conformance/api/invoke/varhandle.toml` ↔ `tests/conformance/api/invoke/varhandle/`
 - `docs/conformance/api/invoke/methodhandle.toml` ↔ `tests/conformance/api/invoke/methodhandle/`
@@ -44,10 +47,13 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/vector/vector.toml` ↔ `tests/conformance/api/vector/vector/`
 - `docs/conformance/api/io_net_security/intrinsics.toml` ↔ `tests/conformance/api/io_net_security/intrinsics/`
 - `docs/conformance/api/io_net_security/io_nio.toml` ↔ `tests/conformance/api/io_net_security/io_nio/`
+- `docs/conformance/api/io_net_security/serialization.toml` ↔ `tests/conformance/api/io_net_security/serialization/`
+- `docs/conformance/api/io_net_security/charsets.toml` ↔ `tests/conformance/api/io_net_security/charsets/`
 - `docs/conformance/api/io_net_security/net.toml` ↔ `tests/conformance/api/io_net_security/net/`
 - `docs/conformance/api/io_net_security/security_crypto.toml` ↔ `tests/conformance/api/io_net_security/security_crypto/`
 
-**Headless Standard Modules & JPMS (`api/modules/`)**
+**Standard Modules, Desktop, Native & JPMS (`api/modules/`)**
+- `docs/conformance/api/modules/beans.toml` ↔ `tests/conformance/api/modules/beans/`
 - `docs/conformance/api/modules/compiler.toml` ↔ `tests/conformance/api/modules/compiler/`
 - `docs/conformance/api/modules/desktop.toml` ↔ `tests/conformance/api/modules/desktop/`
 - `docs/conformance/api/modules/http_client.toml` ↔ `tests/conformance/api/modules/http_client/`
@@ -56,15 +62,34 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/modules/jpms.toml` ↔ `tests/conformance/api/modules/jpms/`
 - `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`
 - `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
+- `docs/conformance/api/modules/naming.toml` ↔ `tests/conformance/api/modules/naming/`
+- `docs/conformance/api/modules/native_jni.toml` ↔ `tests/conformance/api/modules/native_jni/`
+- `docs/conformance/api/modules/rmi.toml` ↔ `tests/conformance/api/modules/rmi/`
+- `docs/conformance/api/modules/scripting.toml` ↔ `tests/conformance/api/modules/scripting/`
+- `docs/conformance/api/modules/sound.toml` ↔ `tests/conformance/api/modules/sound/`
 - `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
 - `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
+
+**JDK CLI Tools Layer (`tools/`)**
+- `docs/conformance/tools/jar.toml` ↔ `tests/conformance/tools/jar/`
+- `docs/conformance/tools/javac.toml` ↔ `tests/conformance/tools/javac/`
+- `docs/conformance/tools/javadoc.toml` ↔ `tests/conformance/tools/javadoc/`
+- `docs/conformance/tools/javap.toml` ↔ `tests/conformance/tools/javap/`
+- `docs/conformance/tools/jdb.toml` ↔ `tests/conformance/tools/jdb/`
+- `docs/conformance/tools/jdeps.toml` ↔ `tests/conformance/tools/jdeps/`
+- `docs/conformance/tools/jfr.toml` ↔ `tests/conformance/tools/jfr/`
+- `docs/conformance/tools/jimage.toml` ↔ `tests/conformance/tools/jimage/`
+- `docs/conformance/tools/jlink.toml` ↔ `tests/conformance/tools/jlink/`
+- `docs/conformance/tools/jmod.toml` ↔ `tests/conformance/tools/jmod/`
+- `docs/conformance/tools/jshell.toml` ↔ `tests/conformance/tools/jshell/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 
 1. **Single source of truth**: Every catalog (`version = 2`) declares its `suite`, `id_prefix`,
    applicable `java` versions (`$all`, `$jdk11_plus`, `$jdk17_plus`, `$jdk21_plus`, `$jdk25`),
    optional compilation/runtime settings (`release`, `javac_args`, `jvm_args`, `main_module`,
-   `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `timeout_secs`),
+   `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `headful`,
+   `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `timeout_secs`),
    and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
    (JEP 421), assertion flags (`-ea`, `-da`, `-esa`, `-dsa`, `-enableassertions`, `-disableassertions`,
    `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, and JPMS flags
@@ -72,9 +97,10 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    per-directory `runtime.properties` files are used.
 2. **Strict 1:1 directory per requirement ID**: Every implemented `[[case]]` maps deterministically
    from its `id` (stripping `id_prefix`, normalizing `.`/`-` to `_`, lowercasing, prefixing `s` if
-   starting with a digit) to `<suite>/<dir>/Test.java` (with optional sibling `.java` files compiled
-   together) or, for JPMS named-module cases declaring `main_module`, to
-   `<suite>/<dir>/modules/*/module-info.java`. Every catalog enforces `inventory = true`.
+   starting with a digit) to `<suite>/<dir>/Test.java` (with optional sibling `.java` and `.c`
+   native library files compiled together), to `<suite>/<dir>/modules/*/module-info.java` for JPMS
+   named-module cases declaring `main_module`, or to `<suite>/<dir>/` for CLI tool cases declaring
+   `tool`. Every catalog enforces `inventory = true`.
 3. **Shared Java 8+ bytecode support**: `tests/conformance/support/` provides zero-dependency
    `support.ClassBuilder`, `support.CodeBuilder`, `support.MemoryLoader`, and `support.Checks`
    compiled once per JDK so bytecode/class-file/linking tests run uniformly on Java 8–25. Optional
@@ -83,9 +109,14 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    compares exit code and stdout against the matching OpenJDK release for both interpreter (`int`)
    and JIT (`jit`). Cases may opt into `oracle = "exit_code"` (matching non-zero exit codes) or
    `oracle = "spec"` (self-checking invariants).
-5. **Scoped `xfail` with automatic `xpass` failure**: Known Ristretto VM/JIT gaps are declared with
-   `[[case.xfail]]` scoped by `java` and `engine` (`int`, `jit`, or `all`) plus a `reason`. When a
-   VM fix resolves an `xfail`, the harness fails with `xpass` so stale entries are removed.
+5. **Scoped `xfail` with automatic `xpass` failure**: Known Ristretto VM/JIT/CLI gaps are declared with
+   `[[case.xfail]]` scoped by `java` and `engine` (`int`, `jit`, `cli`, or `all`) plus a `reason`. When a
+   fix resolves an `xfail`, the harness fails with `xpass` so stale entries are removed.
+6. **Native C libraries, headful desktop, and CLI tools**: Cases with `native_libs = ["...c"]`
+   compile platform shared libraries with JDK JNI headers and expose them via `-Djava.library.path`.
+   Cases with `headful = true` run when a graphical display (or virtual Xvfb framebuffer) is present
+   and record `skip` otherwise. Cases under `docs/conformance/tools/` declare `tool` to test Ristretto
+   CLI binaries differentially against OpenJDK tools.
 
 ## Validate & Run
 

@@ -1,0 +1,29 @@
+# Java SE 8-25 java.beans conformance catalog (api/modules/beans).
+version = 2
+suite = "api/modules/beans"
+id_prefix = "API.BEANS."
+inventory = true
+
+[spec]
+beans = "https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/beans/package-summary.html"
+
+[[case]]
+id = "API.BEANS.INTROSPECTOR_AND_PROPERTIES"
+spec = ["beans"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Introspector, PropertyDescriptor, PropertyChangeSupport, VetoableChangeSupport, and PropertyEditorManager obey JavaBeans conventions."
+
+[[case]]
+id = "API.BEANS.XML_ENCODER_DECODER"
+spec = ["beans"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "XMLEncoder/XMLDecoder round-trip JavaBean graphs, Expression evaluates bean methods, and EventHandler proxies target actions."
+
+[[case]]
+id = "API.BEANS.OVERRIDDEN_GETTER_PROPERTY"
+spec = ["beans"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Introspector.getBeanInfo resolves a covariant overridden getter on a subclass to the subclass method and narrowed property type."

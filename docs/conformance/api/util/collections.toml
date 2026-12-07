@@ -69,3 +69,17 @@ spec = ["util"]
 java = "$jdk21_plus"
 evidence = ["Test.java#main"]
 expect = "SequencedCollection, SequencedSet, and SequencedMap support first/last ops, live reversed() views, and unmodifiable wrappers."
+
+[[case]]
+id = "API.UTIL.IMMUTABLE_ITERATION_AND_GUARDS"
+spec = ["util"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Set.of, Map.of, and List.of enforce immutability, null rejection, duplicate key/element rejection, and complete iteration."
+
+[[case]]
+id = "API.UTIL.CALENDAR_NARROW_NAMES"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Calendar.getDisplayName and getDisplayNames return accurate LONG_FORMAT, SHORT_FORMAT, and NARROW_FORMAT month, weekday, and era names."

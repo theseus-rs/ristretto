@@ -152,3 +152,87 @@ spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Path and directory-relative attribute views preserve supported file times. SecureDirectoryStream providers resolve file operations against open directories, preserve contents across relative moves, and report a missing source after a move."
+
+[[case]]
+id = "API.IONIO.ASYNC_CHANNELS"
+spec = ["nio"]
+java = "$all"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "AsynchronousFileChannel Future I/O and AsynchronousServerSocketChannel/AsynchronousSocketChannel CompletionHandler loopback I/O complete accurately."
+
+[[case]]
+id = "API.IONIO.WATCH_SERVICE_EVENTS"
+spec = ["nio"]
+java = "$all"
+contended = true
+timeout_secs = 20
+evidence = ["Test.java#main"]
+expect = "WatchService reports ENTRY_CREATE and ENTRY_DELETE events for file lifecycle changes in a registered directory."
+
+[[case]]
+id = "API.IONIO.FILE_CHANNEL_TRANSFER_AND_SEEKABLE"
+spec = ["nio", "io"]
+java = "$all"
+contended = true
+evidence = ["Test.java#main"]
+expect = "FileChannel.transferTo, positional writes, truncate, SeekableByteChannel, and cross-thread PipedInputStream/PipedOutputStream operate accurately."
+
+[[case]]
+id = "API.IONIO.SYMLINKS_AND_FILE_ATTRIBUTES"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "BasicFileAttributes, FileTime updates, FileStore metrics, and symbolic link resolution (on Unix) match NIO.2 semantics."
+
+[[case]]
+id = "API.IONIO.STREAM_NEGATIVE_OFFSET_BOUNDS"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileInputStream.read, FileOutputStream.write, and RandomAccessFile.read/write reject negative offsets, negative lengths, and out-of-range slices with IndexOutOfBoundsException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "FileInputStream.read, FileOutputStream.write, and RandomAccessFile.read/write throw InternalError instead of IndexOutOfBoundsException for negative offsets, negative lengths, or out-of-range slices"
+
+[[case]]
+id = "API.IONIO.FILE_INPUT_STREAM_DIRECTORY"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Constructing a FileInputStream on a directory path throws FileNotFoundException."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "FileInputStream constructor succeeds on a directory path instead of throwing FileNotFoundException"
+
+[[case]]
+id = "API.IONIO.FILE_INPUT_STREAM_NEGATIVE_SKIP"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileInputStream.skip(long) on a seekable file accepts negative offsets, rewinds the file position, and returns the negative byte count skipped."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "FileInputStream.skip(long) with a negative offset rewinds the stream position but returns 0 instead of the negative offset skipped"
+
+[[case]]
+id = "API.IONIO.FILE_SET_READ_ONLY_MISSING"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "File.setReadOnly() on a non-existent path returns false without throwing InternalError."
+[[case.xfail]]
+java = "$all"
+engine = ["all"]
+reason = "File.setReadOnly() on a non-existent path throws InternalError instead of returning false"
+
+[[case]]
+id = "API.IONIO.DATAGRAM_CHANNEL_DISCONNECT"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "DatagramChannel.disconnect() clears connected state and remote address and permits sending datagrams to a different peer."

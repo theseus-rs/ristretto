@@ -20,3 +20,10 @@ spec = ["sql"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "DriverManager custom Driver register/getDriver/deregister and SQLException chaining obey spec."
+
+[[case]]
+id = "API.MODULES.SQL_ROWSET_AND_SERIAL_LOBS"
+spec = ["sql"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "SerialBlob, SerialClob, CachedRowSet via RowSetProvider, BatchUpdateException, and chained SQLWarning obey java.sql/javax.sql spec."

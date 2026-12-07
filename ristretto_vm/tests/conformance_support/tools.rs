@@ -1,0 +1,325 @@
+//! CLI tool resolution, placeholder expansion, and output normalization for tool conformance.
+
+use crate::common::{java, process};
+use ristretto_vm::Error::InternalError;
+use ristretto_vm::Result;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// Resolves the Ristretto CLI binary for `tool` (e.g. `javap`, `jar`, `javac`, `jdeps`).
+///
+/// Search order:
+/// 1. `CONFORMANCE_TOOLS_DIR` environment variable
+/// 2. Same directory as the current test binary (CI artifact layout)
+/// 3. Parent directory of the current test binary (`target/<profile>/deps` -> `target/<profile>`)
+/// 4. Workspace `target/release-tests` and `target/debug` directories
+///
+/// # Errors
+/// Returns an error if the tool binary cannot be located in any candidate directory.
+pub fn resolve_ristretto_tool(workspace_dir: &Path, tool: &str) -> Result<PathBuf> {
+    let bin_name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = Vec::new();
+
+    if let Some(dir) = std::env::var_os("CONFORMANCE_TOOLS_DIR") {
+        let dir_path = PathBuf::from(dir);
+        let resolved = if dir_path.is_absolute() {
+            dir_path
+        } else {
+            workspace_dir.join(dir_path)
+        };
+        candidates.push(resolved.join(&bin_name));
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join(&bin_name));
+        if let Some(parent_dir) = exe_dir.parent() {
+            candidates.push(parent_dir.join(&bin_name));
+        }
+    }
+
+    candidates.push(workspace_dir.join("target/release-tests").join(&bin_name));
+    candidates.push(workspace_dir.join("target/release").join(&bin_name));
+    candidates.push(workspace_dir.join("target/debug").join(&bin_name));
+
+    for path in &candidates {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+
+    Err(InternalError(format!(
+        "Ristretto CLI tool binary '{bin_name}' not found (searched {candidates:?}); \
+         build tools with `cargo build --profile release-tests --bins` or set CONFORMANCE_TOOLS_DIR"
+    )))
+}
+
+/// Expands fixture path and version placeholders in tool arguments or stdin.
+#[must_use]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "conformance TOML template placeholder tokens substituted before CLI invocation"
+)]
+pub fn expand_placeholders(
+    template: &str,
+    class_dir: &Path,
+    source_dir: &Path,
+    work_dir: &Path,
+    java_home: &Path,
+    java_version: &str,
+) -> String {
+    let path_sep = if cfg!(windows) { ";" } else { ":" };
+    template
+        .replace("{class_dir}", &class_dir.to_string_lossy())
+        .replace("{source_dir}", &source_dir.to_string_lossy())
+        .replace("{work_dir}", &work_dir.to_string_lossy())
+        .replace("{java_home}", &java_home.to_string_lossy())
+        .replace("{java_version}", java_version)
+        .replace("{path_sep}", path_sep)
+}
+
+/// Normalizes line endings and environment-specific paths in captured CLI output.
+#[must_use]
+pub fn normalize_output(
+    raw: &str,
+    class_dir: &Path,
+    source_dir: &Path,
+    work_dir: &Path,
+    java_home: &Path,
+) -> String {
+    let mut normalized = raw.replace("\r\n", "\n");
+    for (path, token) in [
+        (work_dir, "<WORK_DIR>"),
+        (class_dir, "<CLASS_DIR>"),
+        (source_dir, "<SOURCE_DIR>"),
+        (java_home, "<JAVA_HOME>"),
+    ] {
+        let native = path.to_string_lossy();
+        if !native.is_empty() {
+            normalized = normalized.replace(native.as_ref(), token);
+        }
+        let slash = native.replace('\\', "/");
+        if slash != native && !slash.is_empty() {
+            normalized = normalized.replace(&slash, token);
+        }
+    }
+    normalized
+}
+
+/// Parameters for executing a CLI tool conformance case against `OpenJDK` and Ristretto.
+pub struct ToolExecution<'a> {
+    pub workspace_dir: &'a Path,
+    pub tool: &'a str,
+    pub java_home: &'a Path,
+    pub java_version: &'a str,
+    pub source_dir: &'a Path,
+    pub class_dir: &'a Path,
+    pub tool_args: &'a [String],
+    pub tool_stdin: Option<&'a str>,
+    pub oracle: &'a str,
+    pub expect_exit_code: Option<i32>,
+    pub stdout_contains: &'a [String],
+    pub stderr_contains: &'a [String],
+    pub stdout_excludes: &'a [String],
+    pub expect_files: &'a [String],
+    pub timeout: Duration,
+}
+
+/// Runs a CLI tool conformance case and verifies Ristretto's tool against the chosen oracle.
+///
+/// # Errors
+/// Returns a diagnostic string when execution fails or mismatches the oracle.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end tool invocation and oracle verification routine"
+)]
+pub fn execute_tool_case(exec: &ToolExecution<'_>) -> std::result::Result<(), String> {
+    let ristretto_bin =
+        resolve_ristretto_tool(exec.workspace_dir, exec.tool).map_err(|e| e.to_string())?;
+
+    let ristretto_work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let r_args: Vec<String> = exec
+        .tool_args
+        .iter()
+        .map(|arg| {
+            expand_placeholders(
+                arg,
+                exec.class_dir,
+                exec.source_dir,
+                ristretto_work.path(),
+                exec.java_home,
+                exec.java_version,
+            )
+        })
+        .collect();
+    let r_stdin = exec.tool_stdin.map(|s| {
+        expand_placeholders(
+            s,
+            exec.class_dir,
+            exec.source_dir,
+            ristretto_work.path(),
+            exec.java_home,
+            exec.java_version,
+        )
+    });
+
+    let mut r_cmd = Command::new(&ristretto_bin);
+    r_cmd
+        .args(&r_args)
+        .env("JAVA_VERSION", exec.java_version)
+        .env("JAVA_HOME", exec.java_home)
+        .current_dir(ristretto_work.path());
+    let r_out = process::run_with_stdin(
+        &mut r_cmd,
+        r_stdin.as_deref().map(str::as_bytes),
+        exec.timeout,
+    )
+    .map_err(|e| format!("failed to run Ristretto tool '{}': {e}", exec.tool))?;
+    if r_out.timed_out {
+        return Err(format!(
+            "Ristretto tool '{}' timed out after {}s\nstdout: {}\nstderr: {}",
+            exec.tool,
+            exec.timeout.as_secs(),
+            r_out.stdout,
+            r_out.stderr
+        ));
+    }
+
+    let r_stdout = normalize_output(
+        &r_out.stdout,
+        exec.class_dir,
+        exec.source_dir,
+        ristretto_work.path(),
+        exec.java_home,
+    );
+    let r_stderr = normalize_output(
+        &r_out.stderr,
+        exec.class_dir,
+        exec.source_dir,
+        ristretto_work.path(),
+        exec.java_home,
+    );
+
+    if exec.oracle == "spec" {
+        let expected_code = exec.expect_exit_code.unwrap_or(0);
+        if r_out.exit_code != Some(expected_code) {
+            return Err(format!(
+                "tool '{}' exit mismatch: expected {expected_code}, actual {:?}\nstdout: {r_stdout}\nstderr: {r_stderr}",
+                exec.tool, r_out.exit_code
+            ));
+        }
+        verify_tool_assertions(exec, ristretto_work.path(), &r_stdout, &r_stderr)?;
+        return Ok(());
+    }
+
+    // Differential or exit_code oracle against reference OpenJDK tool binary.
+    let ref_work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let ref_args: Vec<String> = exec
+        .tool_args
+        .iter()
+        .map(|arg| {
+            expand_placeholders(
+                arg,
+                exec.class_dir,
+                exec.source_dir,
+                ref_work.path(),
+                exec.java_home,
+                exec.java_version,
+            )
+        })
+        .collect();
+    let ref_stdin = exec.tool_stdin.map(|s| {
+        expand_placeholders(
+            s,
+            exec.class_dir,
+            exec.source_dir,
+            ref_work.path(),
+            exec.java_home,
+            exec.java_version,
+        )
+    });
+
+    let mut ref_cmd = java::command(exec.java_home, exec.tool);
+    ref_cmd.args(&ref_args).current_dir(ref_work.path());
+    let ref_out = process::run_with_stdin(
+        &mut ref_cmd,
+        ref_stdin.as_deref().map(str::as_bytes),
+        exec.timeout,
+    )
+    .map_err(|e| format!("failed to run reference OpenJDK tool '{}': {e}", exec.tool))?;
+    if ref_out.timed_out {
+        return Err(format!(
+            "reference OpenJDK tool '{}' timed out after {}s",
+            exec.tool,
+            exec.timeout.as_secs()
+        ));
+    }
+
+    let ref_stdout = normalize_output(
+        &ref_out.stdout,
+        exec.class_dir,
+        exec.source_dir,
+        ref_work.path(),
+        exec.java_home,
+    );
+
+    if ref_out.exit_code != r_out.exit_code {
+        return Err(format!(
+            "tool '{}' exit code mismatch: expected {:?}, actual {:?}\nexpected stdout: {ref_stdout}\nactual stdout: {r_stdout}\nactual stderr: {r_stderr}",
+            exec.tool, ref_out.exit_code, r_out.exit_code
+        ));
+    }
+    if exec.oracle == "differential" && ref_stdout != r_stdout {
+        return Err(format!(
+            "tool '{}' stdout mismatch:\nexpected: {ref_stdout:?}\nactual:   {r_stdout:?}",
+            exec.tool
+        ));
+    }
+    verify_tool_assertions(exec, ristretto_work.path(), &r_stdout, &r_stderr)?;
+    Ok(())
+}
+
+fn verify_tool_assertions(
+    exec: &ToolExecution<'_>,
+    work_dir: &Path,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<(), String> {
+    for needle in exec.stdout_contains {
+        if !stdout.contains(needle) {
+            return Err(format!(
+                "tool '{}' stdout missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}",
+                exec.tool
+            ));
+        }
+    }
+    for needle in exec.stderr_contains {
+        if !stderr.contains(needle) {
+            return Err(format!(
+                "tool '{}' stderr missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}",
+                exec.tool
+            ));
+        }
+    }
+    for forbidden in exec.stdout_excludes {
+        if stdout.contains(forbidden) {
+            return Err(format!(
+                "tool '{}' stdout contained forbidden substring {forbidden:?}\nstdout: {stdout}",
+                exec.tool
+            ));
+        }
+    }
+    for rel in exec.expect_files {
+        let path = work_dir.join(rel);
+        if !path.exists() {
+            return Err(format!(
+                "tool '{}' did not create expected output file '{rel}' in {}",
+                exec.tool,
+                work_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}

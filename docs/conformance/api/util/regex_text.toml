@@ -50,3 +50,17 @@ spec = ["util"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "JDK 17+ RandomGeneratorFactory discovers and instantiates L64X128MixRandom, Xoshiro256PlusPlus, and Splittable/Jumpable generators."
+
+[[case]]
+id = "API.TEXT.COMPACT_CHOICE_BIDI_NORMALIZER"
+spec = ["text"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "CompactNumberFormat, ChoiceFormat, MessageFormat, Unicode Normalizer (NFC/NFD/NFKC), Bidi, BreakIterator, and AttributedString match java.text spec."
+
+[[case]]
+id = "API.TEXT.LOCALE_BCP47_CURRENCY"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Locale.Builder BCP 47 Unicode extensions, LanguageRange lookup/filter, and Currency ISO 4217 metadata match spec."

@@ -1,0 +1,45 @@
+# Java SE 8-25 java.util.prefs, Properties, Random, HexFormat, and HashMap conformance catalog (api/util/prefs_misc).
+version = 2
+suite = "api/util/prefs_misc"
+id_prefix = "API.UTIL.MISC."
+inventory = true
+
+[spec]
+util = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/package-summary.html"
+prefs = "https://docs.oracle.com/en/java/javase/25/docs/api/java.prefs/java/util/prefs/package-summary.html"
+random = "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/random/package-summary.html"
+
+[[case]]
+id = "API.UTIL.MISC.PROPERTIES_AND_XML"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Properties parses comments, escaped keys, line continuations, Unicode escapes, default fallback chains, and XML storeToXML/loadFromXML round-trips."
+
+[[case]]
+id = "API.UTIL.MISC.RANDOM_GENERATORS"
+spec = ["random", "util"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Seeded Random, SplittableRandom, and RandomGeneratorFactory algorithms (L64X128MixRandom, Xoshiro256PlusPlus) generate deterministic sequences."
+
+[[case]]
+id = "API.UTIL.MISC.HEX_FORMAT_AND_BASE64"
+spec = ["util"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Base64 basic/URL/MIME codecs and HexFormat formatting/parsing round-trip bytes and reject invalid inputs with IllegalArgumentException."
+
+[[case]]
+id = "API.UTIL.MISC.PREFERENCES_XML_EXPORT"
+spec = ["prefs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "AbstractPreferences hierarchy stores typed values, dispatches PreferenceChangeListener events, and exports XML subtree representations."
+
+[[case]]
+id = "API.UTIL.MISC.HASHMAP_TREEBIN_COLLISIONS"
+spec = ["util"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "HashMap treeifies heavily colliding Comparable keys into red-black tree bins and untreeifies cleanly upon removals without losing entries."

@@ -65,3 +65,11 @@ java = "$jdk11_plus"
 timeout_secs = 180
 evidence = ["Test.java#main"]
 expect = "The Flight Recorder MXBean configures and clones a running recording, streams both recordings in bounded blocks, and preserves custom events on either side of the snapshot."
+
+[[case]]
+id = "API.MODULES.JFR_EVENT_SETTINGS_AND_LISTENER"
+spec = ["jfr"]
+java = "$jdk17_plus"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "Default JFR Configuration loads, FlightRecorderListener observes recording state changes, and EventStream.openFile streams dumped custom events."

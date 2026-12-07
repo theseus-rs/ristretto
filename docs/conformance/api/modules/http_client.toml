@@ -22,3 +22,11 @@ java = "$jdk11_plus"
 contended = true
 evidence = ["Test.java#main"]
 expect = "HttpClient Redirect.NORMAL follows 302 redirects and request timeout raises HttpTimeoutException."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_COOKIES_AND_LINES"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient sends custom headers, reads BodyHandlers.ofLines streams, and propagates CookieManager cookies across subsequent loopback requests."
