@@ -1,6 +1,7 @@
 //! Shared implementation for `jdk.internal.perf.Perf` (JDK 11+) and `sun.misc.Perf` (JDK 8),
 //! including an `hsperfdata` v2.0 binary snapshot serializer.
 
+use crate::java::lang::thread::live_thread_counts;
 use crate::management::state::{GC_MANAGER_NAME, ManagementState, PerfCounterEntry};
 use ristretto_classloader::{Reference, Value};
 use ristretto_types::JavaError::{IllegalArgumentException, IoException, NullPointerException};
@@ -244,10 +245,9 @@ async fn build_perf_snapshot<T: Thread + 'static>(thread: &Arc<T>) -> Result<Val
     let vm = thread.vm()?;
     let metrics = vm.metrics();
     let gc_stats = vm.garbage_collector().statistics()?;
-    let handles = vm.thread_handles().read().await;
-    let live_threads = i64::try_from(handles.len().max(1)).unwrap_or(i64::MAX);
-    let daemon_threads = i64::try_from(handles.values().filter(|h| h.daemon).count()).unwrap_or(0);
-    drop(handles);
+    let (live, daemon) = live_thread_counts(&*vm).await;
+    let live_threads = i64::try_from(live.max(1)).unwrap_or(i64::MAX);
+    let daemon_threads = i64::try_from(daemon).unwrap_or(0);
 
     let now_ticks = ristretto_gc::clock::monotonic_time_ns()
         .unwrap_or(0)

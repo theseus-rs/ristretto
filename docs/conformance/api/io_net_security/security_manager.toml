@@ -1,0 +1,155 @@
+# Java SE 8-25 SecurityManager, AccessController, ProtectionDomain, and Policy conformance catalog (api/io_net_security/security_manager).
+version = 2
+suite = "api/io_net_security/security_manager"
+id_prefix = "API.SM."
+inventory = true
+
+[spec]
+lang = "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/SecurityManager.html"
+sec = "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/security/package-summary.html"
+jep411 = "https://openjdk.org/jeps/411"
+jep486 = "https://openjdk.org/jeps/486"
+jaas = "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/javax/security/auth/Subject.html"
+
+[[case]]
+id = "API.SM.LIFECYCLE_AND_REPLACEMENT"
+spec = ["lang", "sec"]
+java = ["8", "11", "17"]
+isolated = true
+evidence = ["Test.java#main"]
+expect = "System.setSecurityManager installs, enforces RuntimePermission(setSecurityManager) on replacement, allows permitted replacement, and uninstalls cleanly with null on Java 8-17."
+
+[[case]]
+id = "API.SM.STARTUP_DEFAULT_FLAG"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default" }
+evidence = ["Test.java#main"]
+expect = "-Djava.security.manager=default installs SecurityManager at startup on Java 8-21 and enforces default policy grants and denials."
+
+[[case]]
+id = "API.SM.STARTUP_EMPTY_FLAG"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+jvm_args = ["-Djava.security.manager"]
+evidence = ["Test.java#main"]
+expect = "Bare -Djava.security.manager installs the default SecurityManager at startup across Java 8-21."
+
+[[case]]
+id = "API.SM.STARTUP_CUSTOM_CLASS"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "CustomStartupSM" }
+evidence = ["Test.java#main"]
+expect = "-Djava.security.manager=<CustomClass> instantiates and installs the specified SecurityManager subclass at startup across Java 8-21."
+
+[[case]]
+id = "API.SM.JEP411_ALLOW_FLAG"
+spec = ["lang", "jep411"]
+java = ["17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "allow" }
+evidence = ["Test.java#main"]
+expect = "-Djava.security.manager=allow permits dynamic System.setSecurityManager installation and enforcement on Java 17 and Java 21."
+
+[[case]]
+id = "API.SM.JEP411_DISALLOW_AND_JEP486"
+spec = ["lang", "jep411", "jep486"]
+java = ["17", "21", "25"]
+isolated = true
+system_properties = { "java.security.manager" = "disallow" }
+evidence = ["Test.java#main"]
+expect = "-Djava.security.manager=disallow rejects non-null setSecurityManager on Java 17-25, allows setSecurityManager(null) on Java 17-21, and matches JEP 486 permanent disablement on Java 25."
+
+[[case]]
+id = "API.SM.JEP486_JAVA25_DEGRADED_APIS"
+spec = ["lang", "sec", "jep486"]
+java = "$jdk25"
+isolated = true
+evidence = ["Test.java#main"]
+expect = "Java 25 permanently disables SecurityManager per JEP 486: setSecurityManager(null) and non-null both throw UnsupportedOperationException, AccessController executes actions and degrades checkPermission/getContext, and Subject.callAs/current work per OpenJDK 25."
+
+[[case]]
+id = "API.SM.ACCESS_CONTROLLER_STACK_WALK"
+spec = ["sec", "lang"]
+java = ["8", "11", "17", "21"]
+isolated = true
+jvm_args = ["-ea:java.security..."]
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "AccessController enforces multi-domain stack walks, doPrivileged elevation, lambda domain inheritance, PrivilegedActionException wrapping, explicit/forged AccessControlContext checks, limited-privilege scopes, and java.security assertions across interpreter and JIT."
+
+[[case]]
+id = "API.SM.DOMAIN_COMBINER_AND_SUBJECT_DOAS"
+spec = ["sec", "jaas"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "Custom DomainCombiner, AccessController.doPrivilegedWithCombiner, Subject.doAs, Subject.getSubject, and principal-based Policy grants operate per specification."
+
+[[case]]
+id = "API.SM.POLICY_FILE_AND_DYNAMIC_PD"
+spec = ["sec", "lang"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=policy.txt" }
+evidence = ["Test.java#main"]
+expect = "Startup -Djava.security.policy files, dynamic 4-arg ProtectionDomains for classpath classes, Policy.setPolicy, and Policy.refresh dynamically govern permission checks."
+
+[[case]]
+id = "API.SM.SIGNED_JAR_POLICY_AND_TAMPER"
+spec = ["sec", "lang"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "Signed JAR verification populates CodeSource signers and Class.getSigners, matches grant signedBy policy rules, and rejects tampered JAR entries with SecurityException."
+
+[[case]]
+id = "API.SM.THREAD_INHERITED_CONTEXT"
+spec = ["sec", "lang"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "Child threads inherit the creating thread's AccessControlContext (restricting unprivileged work while allowing trusted doPrivileged) and enforce checkAccess on Thread and ThreadGroup."
+
+[[case]]
+id = "API.SM.VIRTUAL_THREAD_ISOLATION"
+spec = ["sec", "lang"]
+java = ["21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "Java 21 virtual threads run with an empty-permission inherited AccessControlContext even when started from a fully privileged thread, while allowing trusted doPrivileged blocks."
+
+[[case]]
+id = "API.SM.PACKAGE_ACCESS_AND_CLASSLOADER"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "SecurityManager enforces checkPackageAccess on VM bytecode resolution, Class.forName, ClassLoader.loadClass, and defineClass supertypes, plus createClassLoader, getClassLoader, and getProtectionDomain permissions."
+
+[[case]]
+id = "API.SM.REFLECTION_METHOD_HANDLES_AND_STACK"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "SecurityManager enforces reflection suppressAccessChecks/accessDeclaredMembers, MethodHandles.Lookup checks, getClassContext stack inspection, and Java 8 legacy stack-depth helpers across doPrivileged."
+
+[[case]]
+id = "API.SM.SUBSYSTEM_PERMISSIONS"
+spec = ["lang", "sec"]
+java = ["8", "11", "17", "21"]
+isolated = true
+system_properties = { "java.security.manager" = "default", "java.security.policy" = "=all.policy" }
+evidence = ["Test.java#main"]
+expect = "SecurityManager enforces FilePermission, PropertyPermission, getenv, setIO, SocketPermission, checkExit, and SecurityPermission across untrusted and selectively-granted ProtectionDomains."

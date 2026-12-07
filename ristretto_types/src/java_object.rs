@@ -1,4 +1,6 @@
+use crate::Assignable;
 use crate::Error::InternalError;
+use crate::PrivilegedFrameGuard;
 use crate::Result;
 use crate::Thread;
 use crate::VM;
@@ -263,13 +265,25 @@ fn to_class_loader_object<'a, T: Thread + 'static>(
     Box::pin(async move {
         // Reuse the JDK's application loader and its boot/platform parent chain.
         // A separate BuiltinClassLoader with a null parent cannot load uncached JDK classes.
-        if class_loader.loader_type() == Some(ClassLoaderType::System) {
+        let is_system_or_jar = class_loader.loader_type() == Some(ClassLoaderType::System)
+            || class_loader.name() == "jar";
+        if is_system_or_jar {
             let vm = thread.vm()?;
             let root = vm.class_loader().read().await.clone();
-            if let Some(loaders) = root
+            if *vm.java_class_file_version() == JAVA_8 {
+                if let Some(cl_class) = root
+                    .find_loaded(JavaStr::try_from_str("java/lang/ClassLoader")?)
+                    .await
+                    && let Ok(object) = cl_class.static_value("scl")
+                    && !object.is_null()
+                {
+                    class_loader.set_object(Some(object.clone())).await;
+                    return Ok(object);
+                }
+            } else if let Some(loaders) = root
                 .find_loaded(JavaStr::try_from_str("jdk/internal/loader/ClassLoaders")?)
                 .await
-                && let Some(object) = loaders.static_value("APP_LOADER").ok()
+                && let Ok(object) = loaders.static_value("APP_LOADER")
                 && !object.is_null()
             {
                 class_loader.set_object(Some(object.clone())).await;
@@ -289,6 +303,7 @@ fn to_class_loader_object<'a, T: Thread + 'static>(
             return Ok(builtin_class_loader);
         }
 
+        let _privileged = PrivilegedFrameGuard::enter(thread, None, None);
         let vm = thread.vm()?;
         let builtin_class_loader = if *vm.java_class_file_version() == JAVA_8 {
             // Application mirrors must carry the real loader so caller-based
@@ -645,30 +660,104 @@ fn create_unnamed_module<'a, T: Thread + 'static>(
     })
 }
 
-/// Build a `ProtectionDomain` Java object from a code source URL string.
-fn build_protection_domain<'a, T: Thread + 'static>(
+/// Resolve (and lazily build/cache) the dynamic `ProtectionDomain` for `class`.
+///
+/// Uses `SecureClassLoader.getProtectionDomain(CodeSource)` when `class`'s defining loader is a
+/// `SecureClassLoader` (granting default `AppClassLoader`/`URLClassLoader` permissions and
+/// sharing cached domains per `CodeSource`), and falls back to the 4-argument dynamic
+/// `ProtectionDomain(CodeSource, PermissionCollection, ClassLoader, Principal[])` constructor so
+/// `Policy` is dynamically consulted.
+///
+/// When `code_signers` is `Some` (from signed JAR verification), it is attached to the
+/// `CodeSource` and replaces any previously unverified domain.
+pub fn build_protection_domain_for_class<'a, T: Thread + 'static>(
     thread: &'a T,
-    url_str: &'a str,
+    class: &'a Arc<Class>,
+    code_signers: Option<Value>,
 ) -> crate::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
+        if code_signers.is_none()
+            && let Some(existing) = class.protection_domain()?
+        {
+            return Ok(existing);
+        }
+        if class.is_primitive() || class.is_array() {
+            return Ok(Value::Object(None));
+        }
+        let class_loader = class.class_loader()?;
+        if let Some(loader) = &class_loader
+            && loader.loader_type() == Some(ClassLoaderType::Bootstrap)
+        {
+            return Ok(Value::Object(None));
+        }
+        let Some(url_str) = class.class_file().code_source_url.as_deref() else {
+            return Ok(Value::Object(None));
+        };
+
+        let _privileged = PrivilegedFrameGuard::enter(thread, None, None);
         let url_string = url_str.to_object(thread).await?;
         let url = thread
             .object("java/net/URL", "Ljava/lang/String;", &[url_string])
             .await?;
-        let code_source = thread
-            .object(
-                "java/security/CodeSource",
-                "Ljava/net/URL;[Ljava/security/cert/Certificate;",
-                &[url, Value::Object(None)],
+        let code_source = match code_signers {
+            Some(signers) if !signers.is_null() => {
+                thread
+                    .object(
+                        "java/security/CodeSource",
+                        "Ljava/net/URL;[Ljava/security/CodeSigner;",
+                        &[url, signers],
+                    )
+                    .await?
+            }
+            _ => {
+                thread
+                    .object(
+                        "java/security/CodeSource",
+                        "Ljava/net/URL;[Ljava/security/cert/Certificate;",
+                        &[url, Value::Object(None)],
+                    )
+                    .await?
+            }
+        };
+
+        let loader_obj = match &class_loader {
+            Some(loader) => to_class_loader_object(thread, loader).await?,
+            None => Value::Object(None),
+        };
+
+        if !loader_obj.is_null()
+            && let Ok(loader_class) = loader_obj.as_object_ref().map(|obj| obj.class().clone())
+            && let Ok(secure_cl_class) = thread.class("java/security/SecureClassLoader").await
+            && secure_cl_class
+                .is_assignable_from(thread, &loader_class)
+                .await
+                .unwrap_or(false)
+            && let Some(method) = secure_cl_class.method(
+                "getProtectionDomain",
+                "(Ljava/security/CodeSource;)Ljava/security/ProtectionDomain;",
             )
-            .await?;
-        thread
+            && let Ok(pd) = thread
+                .try_execute(
+                    &secure_cl_class,
+                    &method,
+                    &[loader_obj.clone(), code_source.clone()],
+                )
+                .await
+            && !pd.is_null()
+        {
+            class.set_protection_domain(Some(pd.clone()))?;
+            return Ok(pd);
+        }
+
+        let pd = thread
             .object(
                 "java/security/ProtectionDomain",
-                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
-                &[code_source, Value::Object(None)],
+                "Ljava/security/CodeSource;Ljava/security/PermissionCollection;Ljava/lang/ClassLoader;[Ljava/security/Principal;",
+                &[code_source, Value::Object(None), loader_obj, Value::Object(None)],
             )
-            .await
+            .await?;
+        class.set_protection_domain(Some(pd.clone()))?;
+        Ok(pd)
     })
 }
 
@@ -696,15 +785,7 @@ fn build_class_constructor_params<'a, T: Thread + 'static>(
             ))
         } else {
             let modifiers = Value::from(class.class_file().access_flags.bits());
-            let protection_domain = if let Some(pd) = class.protection_domain()? {
-                pd
-            } else if let Some(url_str) = class.class_file().code_source_url.as_deref() {
-                let pd = build_protection_domain(thread, url_str).await?;
-                class.set_protection_domain(Some(pd.clone()))?;
-                pd
-            } else {
-                Value::Object(None)
-            };
+            let protection_domain = build_protection_domain_for_class(thread, class, None).await?;
             let primitive = Value::from(class.is_primitive());
             Ok((
                 "Ljava/lang/ClassLoader;Ljava/lang/Class;CLjava/security/ProtectionDomain;Z",

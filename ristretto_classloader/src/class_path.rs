@@ -66,27 +66,56 @@ impl ClassPath {
 
     /// Compute the canonical `file:` code source URL for a class path entry, if applicable.
     #[must_use]
-    pub(crate) fn code_source_url_for_entry(entry: &ClassPathEntry) -> Option<String> {
+    pub fn code_source_url_for_entry(entry: &ClassPathEntry) -> Option<String> {
         let source = entry.name().to_string_lossy();
         match entry {
             ClassPathEntry::Directory(_) | ClassPathEntry::Image(_) | ClassPathEntry::Jar(_) => {
+                if source.starts_with("http://") || source.starts_with("https://") {
+                    return Some(source.into_owned());
+                }
                 let path = std::path::Path::new(source.as_ref())
                     .canonicalize()
                     .unwrap_or_else(|_| std::path::PathBuf::from(source.as_ref()));
-                let path_string = path.to_string_lossy();
                 let is_directory = path.is_dir();
+                let raw = path.to_string_lossy();
+                let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                let normalized = stripped.replace('\\', "/");
                 let mut url = String::with_capacity(
-                    "file:".len() + path_string.len() + usize::from(is_directory),
+                    "file:/".len() + normalized.len() + usize::from(is_directory),
                 );
                 url.push_str("file:");
-                url.push_str(&path_string);
-                if is_directory {
+                if !normalized.starts_with('/') {
+                    url.push('/');
+                }
+                url.push_str(&normalized);
+                if is_directory && !url.ends_with('/') {
                     url.push('/');
                 }
                 Some(url)
             }
             ClassPathEntry::Memory(_) => None,
         }
+    }
+
+    /// Return the local filesystem path of the signed JAR entry matching `code_source_url`, if
+    /// any entry on this classpath is a local JAR containing signature files under `META-INF/`.
+    pub async fn signed_jar_path_for_code_source(
+        &self,
+        code_source_url: &str,
+    ) -> Option<std::path::PathBuf> {
+        if code_source_url.ends_with('/') {
+            return None;
+        }
+        for entry in self.iter() {
+            if let ClassPathEntry::Jar(jar) = entry
+                && Self::code_source_url_for_entry(entry).as_deref() == Some(code_source_url)
+                && let Some(local_path) = jar.local_path().await
+                && jar.has_signature_files().await.unwrap_or(false)
+            {
+                return Some(local_path);
+            }
+        }
+        None
     }
 
     /// Read raw class file bytes and optional code source URL from the class path without mutating
@@ -405,6 +434,62 @@ mod tests {
                 class_names.contains(&"org/springframework/boot/SpringApplication".to_string())
             );
         }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_signed_jar_detection_and_code_source_lookup() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let unsigned_path = dir.path().join("unsigned.jar");
+        {
+            let file = std::fs::File::create(&unsigned_path)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", options)?;
+            zip.write_all(b"Manifest-Version: 1.0\r\n")?;
+            zip.finish()?;
+        }
+
+        let signed_path = dir.path().join("signed.jar");
+        {
+            let file = std::fs::File::create(&signed_path)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/MANIFEST.MF", options)?;
+            zip.write_all(b"Manifest-Version: 1.0\r\n")?;
+            zip.start_file("META-INF/SIGNER.SF", options)?;
+            zip.write_all(b"Signature-Version: 1.0\r\n")?;
+            zip.start_file("META-INF/SIGNER.RSA", options)?;
+            zip.write_all(&[0x30, 0x00])?;
+            zip.finish()?;
+        }
+
+        let unsigned_entry = ClassPathEntry::new(&unsigned_path);
+        let signed_entry = ClassPathEntry::new(&signed_path);
+        let unsigned_url =
+            ClassPath::code_source_url_for_entry(&unsigned_entry).expect("unsigned url");
+        let signed_url = ClassPath::code_source_url_for_entry(&signed_entry).expect("signed url");
+        assert!(unsigned_url.starts_with("file:/"));
+        assert!(signed_url.starts_with("file:/"));
+
+        let class_path = ClassPath::new(vec![unsigned_entry, signed_entry]);
+        assert!(
+            class_path
+                .signed_jar_path_for_code_source(&unsigned_url)
+                .await
+                .is_none()
+        );
+        let found = class_path
+            .signed_jar_path_for_code_source(&signed_url)
+            .await
+            .expect("signed jar path");
+        assert_eq!(
+            std::fs::canonicalize(&found)?,
+            std::fs::canonicalize(&signed_path)?
+        );
         Ok(())
     }
 }

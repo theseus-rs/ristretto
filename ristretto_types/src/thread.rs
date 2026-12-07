@@ -7,6 +7,49 @@ use ristretto_classloader::{Class, Method, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Snapshot of the current thread's call stack for `AccessController.getStackAccessControlContext()`.
+#[derive(Clone, Debug, Default)]
+pub struct AccessControlStack {
+    /// Frame classes from innermost (top) to outermost (bottom), stopping at any privileged
+    /// boundary (inclusive of the privileged caller class for Java <= 11 native `doPrivileged`).
+    pub classes: Vec<Arc<Class>>,
+    /// Whether a privileged frame (`doPrivileged` / `executePrivileged`) terminated the walk.
+    pub is_privileged: bool,
+    /// Optional `AccessControlContext` associated with the terminating privileged frame.
+    pub privileged_context: Option<Value>,
+    /// Optional `java.lang.Class` mirror of the privileged caller (`executePrivileged` local 2 on
+    /// Java 17 and 21).
+    pub privileged_caller_mirror: Option<Value>,
+}
+
+/// RAII guard that pops a pushed privileged frame from the owning thread on drop.
+pub struct PrivilegedFrameGuard<'a, T: Thread + ?Sized> {
+    thread: &'a T,
+    token: usize,
+}
+
+impl<T: Thread + ?Sized> std::fmt::Debug for PrivilegedFrameGuard<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivilegedFrameGuard")
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, T: Thread + ?Sized> PrivilegedFrameGuard<'a, T> {
+    /// Push a privileged frame boundary onto `thread` and return a guard that pops it on drop.
+    pub fn enter(thread: &'a T, caller_class: Option<Arc<Class>>, context: Option<Value>) -> Self {
+        let token = thread.push_privileged_frame(caller_class, context);
+        Self { thread, token }
+    }
+}
+
+impl<T: Thread + ?Sized> Drop for PrivilegedFrameGuard<'_, T> {
+    fn drop(&mut self) {
+        self.thread.pop_privileged_frame(self.token);
+    }
+}
+
 /// Trait representing a VM thread interface.
 pub trait Thread: Send + Sync {
     /// The concrete VM type.
@@ -172,6 +215,35 @@ pub trait Thread: Send + Sync {
     /// Returns an error if the frames cannot be accessed.
     fn frames(&self) -> crate::BoxFuture<'_, Result<Vec<Arc<Self::Frame>>>>;
 
+    /// Capture the current thread's access-control stack snapshot for
+    /// `AccessController.getStackAccessControlContext()`.
+    ///
+    /// # Errors
+    /// Returns an error if the stack cannot be inspected.
+    fn access_control_stack(&self) -> Result<AccessControlStack> {
+        Ok(AccessControlStack::default())
+    }
+
+    /// Push a native privileged frame boundary (Java <= 11 `AccessController.doPrivileged` or
+    /// VM-internal privileged operations) onto this thread's privileged stack, returning a token
+    /// for [`Self::pop_privileged_frame`].
+    fn push_privileged_frame(
+        &self,
+        _caller_class: Option<Arc<Class>>,
+        _context: Option<Value>,
+    ) -> usize {
+        0
+    }
+
+    /// Pop the privileged frame boundary identified by `token`.
+    fn pop_privileged_frame(&self, _token: usize) {}
+
+    /// Return the frame index of the innermost active privileged boundary (`doPrivileged` or
+    /// `executePrivileged`) within the current continuation/thread stack, if any.
+    fn innermost_privileged_frame_depth(&self) -> Option<usize> {
+        None
+    }
+
     /// Interrupt the thread.
     fn interrupt(&self);
 
@@ -249,6 +321,14 @@ pub trait Thread: Send + Sync {
         class: &'a Arc<Class>,
         initialize: bool,
     ) -> crate::BoxFuture<'a, Result<Arc<Class>>>;
+
+    /// Verify a class's bytecode if verification is enabled and it has not yet been verified.
+    ///
+    /// # Errors
+    /// Returns an error (such as `VerifyError`) if bytecode verification fails.
+    fn verify_class<'a>(&'a self, _class: &'a Arc<Class>) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Resolve a symbolic class reference using its referring class's defining loader.
     ///
@@ -533,6 +613,26 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).frames()
     }
 
+    fn access_control_stack(&self) -> Result<AccessControlStack> {
+        (**self).access_control_stack()
+    }
+
+    fn push_privileged_frame(
+        &self,
+        caller_class: Option<Arc<Class>>,
+        context: Option<Value>,
+    ) -> usize {
+        (**self).push_privileged_frame(caller_class, context)
+    }
+
+    fn pop_privileged_frame(&self, token: usize) {
+        (**self).pop_privileged_frame(token);
+    }
+
+    fn innermost_privileged_frame_depth(&self) -> Option<usize> {
+        (**self).innermost_privileged_frame_depth()
+    }
+
     fn interrupt(&self) {
         (**self).interrupt();
     }
@@ -609,6 +709,10 @@ impl<T: Thread> Thread for Arc<T> {
         initialize: bool,
     ) -> crate::BoxFuture<'a, Result<Arc<Class>>> {
         (**self).resolve_class(class, initialize)
+    }
+
+    fn verify_class<'a>(&'a self, class: &'a Arc<Class>) -> crate::BoxFuture<'a, Result<()>> {
+        (**self).verify_class(class)
     }
 
     fn invoke<'a>(
@@ -828,6 +932,11 @@ mod tests {
             Value::Object(None)
         );
         assert!(thread_ref.frames().await?.is_empty());
+        assert_eq!(thread_ref.access_control_stack()?.classes.len(), 0);
+        let priv_token = thread_ref.push_privileged_frame(None, None);
+        assert_eq!(priv_token, 0);
+        thread_ref.pop_privileged_frame(priv_token);
+        assert_eq!(thread_ref.innermost_privileged_frame_depth(), None);
         thread_ref.interrupt();
         assert!(thread_ref.is_interrupted(false));
         assert!(thread_ref.sleep(Duration::from_millis(0)).await);

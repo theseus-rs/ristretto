@@ -63,6 +63,23 @@ impl Jar {
         &self.name
     }
 
+    /// Get the local filesystem path of the jar, if loaded from disk.
+    pub async fn local_path(&self) -> Option<PathBuf> {
+        let archive = self.archive.read().await;
+        archive.path.clone()
+    }
+
+    /// Check whether this JAR archive contains signing-related files under `META-INF/`
+    /// (`.SF`, `.DSA`, `.RSA`, or `.EC`).
+    ///
+    /// # Errors
+    ///
+    /// if the archive cannot be read.
+    pub async fn has_signature_files(&self) -> Result<bool> {
+        let mut archive = self.archive.write().await;
+        archive.has_signature_files().await
+    }
+
     /// Get the manifest of the jar.
     ///
     /// # Errors
@@ -202,6 +219,7 @@ struct Archive {
     bytes: Option<Arc<[u8]>>,
     zip_archive: Option<ZipArchive<io::Cursor<Vec<u8>>>>,
     is_module: Option<bool>,
+    has_signature_files: Option<bool>,
     // The archive's bytes are already retained for its lifetime. Cache only
     // successful definitions from those bytes, never mutable loader state.
     classes: AHashMap<String, Arc<ClassFile<'static>>>,
@@ -218,6 +236,7 @@ impl Archive {
             bytes: None,
             zip_archive: None,
             is_module: None,
+            has_signature_files: None,
             classes: AHashMap::new(),
         }
     }
@@ -231,6 +250,7 @@ impl Archive {
             bytes: None,
             zip_archive: None,
             is_module: None,
+            has_signature_files: None,
             classes: AHashMap::new(),
         }
     }
@@ -247,6 +267,7 @@ impl Archive {
             bytes: Some(Arc::from(bytes)),
             zip_archive: None,
             is_module: None,
+            has_signature_files: None,
             classes: AHashMap::new(),
         }
     }
@@ -345,6 +366,45 @@ impl Archive {
             self.is_module = Some(is_module);
             Ok(is_module)
         }
+    }
+
+    fn is_signing_related_entry(name: &str) -> bool {
+        let Some(rest) = name.get(..9).and_then(|prefix| {
+            prefix
+                .eq_ignore_ascii_case("META-INF/")
+                .then(|| name.get(9..))
+                .flatten()
+        }) else {
+            return false;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            return false;
+        }
+        std::path::Path::new(rest).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("SF")
+                || ext.eq_ignore_ascii_case("DSA")
+                || ext.eq_ignore_ascii_case("RSA")
+                || ext.eq_ignore_ascii_case("EC")
+        })
+    }
+
+    async fn has_signature_files(&mut self) -> Result<bool> {
+        if let Some(has_sig) = self.has_signature_files {
+            return Ok(has_sig);
+        }
+        let zip_archive = self.zip_archive().await?;
+        let mut has_sig = false;
+        for i in 0..zip_archive.len() {
+            if let Ok(file) = zip_archive.by_index(i)
+                && let Ok(name) = file.name()
+                && Self::is_signing_related_entry(&name)
+            {
+                has_sig = true;
+                break;
+            }
+        }
+        self.has_signature_files = Some(has_sig);
+        Ok(has_sig)
     }
 }
 
@@ -609,6 +669,7 @@ mod tests {
             bytes: None,
             zip_archive: None,
             is_module: None,
+            has_signature_files: None,
             classes: AHashMap::new(),
         };
         let result = archive.zip_archive().await;

@@ -200,13 +200,25 @@ impl JavaObject for Value {
 async fn to_class_loader_object(thread: &Thread, class_loader: &Arc<ClassLoader>) -> Result<Value> {
     // Reuse the JDK's application loader and its boot/platform parent chain.
     // A separate BuiltinClassLoader with a null parent cannot load uncached JDK classes.
-    if class_loader.loader_type() == Some(ClassLoaderType::System) {
+    let is_system_or_jar =
+        class_loader.loader_type() == Some(ClassLoaderType::System) || class_loader.name() == "jar";
+    if is_system_or_jar {
         let vm = thread.vm()?;
         let root = vm.class_loader().read().await.clone();
-        if let Some(loaders) = root
+        if *vm.java_class_file_version() == JAVA_8 {
+            if let Some(cl_class) = root
+                .find_loaded(JavaStr::try_from_str("java/lang/ClassLoader")?)
+                .await
+                && let Ok(object) = cl_class.static_value("scl")
+                && !object.is_null()
+            {
+                class_loader.set_object(Some(object.clone())).await;
+                return Ok(object);
+            }
+        } else if let Some(loaders) = root
             .find_loaded(JavaStr::try_from_str("jdk/internal/loader/ClassLoaders")?)
             .await
-            && let Some(object) = loaders.static_value("APP_LOADER").ok()
+            && let Ok(object) = loaders.static_value("APP_LOADER")
             && !object.is_null()
         {
             class_loader.set_object(Some(object.clone())).await;
@@ -226,6 +238,7 @@ async fn to_class_loader_object(thread: &Thread, class_loader: &Arc<ClassLoader>
         return Ok(builtin_class_loader);
     }
 
+    let _privileged = ristretto_types::PrivilegedFrameGuard::enter(thread, None, None);
     let vm = thread.vm()?;
     let builtin_class_loader = if *vm.java_class_file_version() == JAVA_8 {
         // Application mirrors must carry the real loader so caller-based
@@ -701,34 +714,6 @@ async fn create_unnamed_module(thread: &Thread, class_loader_object: &Value) -> 
     Ok(Value::try_from_object_async(vm.garbage_collector(), module_object).await?)
 }
 
-/// Build a `ProtectionDomain` Java object from a code source URL string.
-///
-/// Creates a `ProtectionDomain(CodeSource(URL(url_str), null), null)` object hierarchy.
-///
-/// # Errors
-///
-/// An error will be returned if the Java objects cannot be created.
-async fn build_protection_domain(thread: &Thread, url_str: &str) -> Result<Value> {
-    let url_string = url_str.to_object(thread).await?;
-    let url = thread
-        .object("java/net/URL", "Ljava/lang/String;", &[url_string])
-        .await?;
-    let code_source = thread
-        .object(
-            "java/security/CodeSource",
-            "Ljava/net/URL;[Ljava/security/cert/Certificate;",
-            &[url, Value::Object(None)],
-        )
-        .await?;
-    thread
-        .object(
-            "java/security/ProtectionDomain",
-            "Ljava/security/CodeSource;Ljava/security/PermissionCollection;",
-            &[code_source, Value::Object(None)],
-        )
-        .await
-}
-
 /// Build the constructor descriptor and parameters for creating a Class object based on Java version.
 ///
 /// # Returns
@@ -756,15 +741,8 @@ async fn build_class_constructor_params(
         ))
     } else {
         let modifiers = Value::from(class.class_file().access_flags.bits());
-        let protection_domain = if let Some(pd) = class.protection_domain()? {
-            pd
-        } else if let Some(url_str) = class.class_file().code_source_url.as_deref() {
-            let pd = build_protection_domain(thread, url_str).await?;
-            class.set_protection_domain(Some(pd.clone()))?;
-            pd
-        } else {
-            Value::Object(None)
-        };
+        let protection_domain =
+            ristretto_types::build_protection_domain_for_class(thread, class, None).await?;
         let primitive = Value::from(class.is_primitive());
         Ok((
             "Ljava/lang/ClassLoader;Ljava/lang/Class;CLjava/security/ProtectionDomain;Z",

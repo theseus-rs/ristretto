@@ -141,7 +141,7 @@ impl Drop for ContinuationBoundary<'_> {
 impl Thread {
     /// Returns `true` if this carrier thread currently has any continuation mounted.
     #[inline]
-    pub(super) fn has_mounted_continuation(&self) -> bool {
+    pub(crate) fn has_mounted_continuation(&self) -> bool {
         !self.mounted_continuations.read().is_empty()
     }
 

@@ -98,6 +98,10 @@ expect = "TLS 1.2 and 1.3 sockets authenticate both peers using an ephemeral ide
 
 [[case]]
 id = "API.SECURITY.MODERN_CRYPTO_EDDSA_CHACHA_XDH"
+# Ed25519/X25519 and RSA key generation spend most of this test in interpreted arithmetic.
+# Give its coverage counters a separate process when other instrumented cases run concurrently.
+isolated = true
+timeout_secs = 300
 spec = ["sec", "crypto"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
@@ -124,7 +128,3 @@ java = ["8", "11", "17", "21"]
 isolated = true
 evidence = ["Test.java#main"]
 expect = "Legacy SecurityManager installation enforces custom checkPermission denials on Java 8 through 21 (or throws UnsupportedOperationException where disallowed by default)."
-[[case.xfail]]
-java = ["8", "11", "17"]
-engine = ["all"]
-reason = "System.setSecurityManager throws UnsupportedOperationException on Java 8, 11, and 17 where SecurityManager installation is supported"

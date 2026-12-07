@@ -200,6 +200,8 @@ pub struct Class {
     jfr_instrumented: AtomicBool,
     /// True once this class's estimated metadata bytes have been charged to VM metaspace.
     metaspace_charged: AtomicBool,
+    /// True once eager signed-JAR verification has run for this class.
+    signed_jar_verified: AtomicBool,
 }
 
 impl Class {
@@ -381,6 +383,7 @@ impl Class {
             jfr_excluded: AtomicBool::new(false),
             jfr_instrumented: AtomicBool::new(false),
             metaspace_charged: AtomicBool::new(false),
+            signed_jar_verified: AtomicBool::new(false),
         }))
     }
 

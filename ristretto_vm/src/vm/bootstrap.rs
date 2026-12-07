@@ -290,7 +290,9 @@ impl VM {
             .or_else(|| configuration.main_module_class().map(str::to_string));
 
         let class_loader = if let Some(jar) = configuration.jar() {
-            let jar_class_path = ClassPath::from(&[jar]);
+            let jar_path = jar.clone();
+            configuration.append_class_path_entry(ClassPathEntry::new(&jar_path));
+            let jar_class_path = ClassPath::from(&[&jar_path]);
             let jar_class_loader = ClassLoader::new("jar", jar_class_path);
             jar_class_loader
                 .set_parent(Some(system_class_loader.clone()))
@@ -437,6 +439,17 @@ impl VM {
             )
             .await?;
             startup_trace!("[vm] initialize system class");
+
+            // Initialize the system class loader (`sun.misc.Launcher`) during Java 8 startup,
+            // matching HotSpot's launcher sequence: sets the main thread's context ClassLoader
+            // and processes `-Djava.security.manager` before user code runs.
+            self.invoke(
+                "java.lang.ClassLoader",
+                "getSystemClassLoader()Ljava/lang/ClassLoader;",
+                &[] as &[Value],
+            )
+            .await?;
+            startup_trace!("[vm] init system class loader");
         } else {
             self.invoke("java.lang.System", "initPhase1()V", &[] as &[Value])
                 .await?;

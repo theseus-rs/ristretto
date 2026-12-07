@@ -1,5 +1,5 @@
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
-use ristretto_classfile::{JAVA_8, JAVA_21};
+use ristretto_classfile::{JAVA_8, JAVA_21, JavaStr};
 use ristretto_classloader::{Class, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Frame, JavaObject, Parameters, Result, Thread, VM};
@@ -46,12 +46,53 @@ async fn resolve_class_loader<T: Thread + 'static>(
     Ok(Value::Object(None))
 }
 
+/// Returns `true` if `loader` is `null` (bootstrap), `ClassLoader.getSystemClassLoader()`
+/// (`ClassLoader.scl`), or an ancestor of the system class loader (e.g. `ExtClassLoader`).
+///
+/// Per the Java 8 `SecurityManager.currentClassLoader()` specification and `HotSpot`'s
+/// `JVM_CurrentClassLoader` / `JVM_CurrentLoadedClass` / `JVM_ClassLoaderDepth`, these
+/// built-in loaders are skipped when locating the most recent user-defined class loader frame.
+async fn is_system_or_ancestor_loader<T: Thread + 'static>(
+    thread: &Arc<T>,
+    loader: &Value,
+) -> bool {
+    let Value::Object(Some(candidate)) = loader else {
+        return true;
+    };
+    let Ok(vm) = thread.vm() else {
+        return false;
+    };
+    let root = vm.class_loader().read().await.clone();
+    let Ok(cl_name) = JavaStr::try_from_str("java/lang/ClassLoader") else {
+        return false;
+    };
+    let Some(cl_class) = root.find_loaded(cl_name).await else {
+        return false;
+    };
+    let Ok(mut current) = cl_class.static_value("scl") else {
+        return false;
+    };
+    while let Value::Object(Some(sys_obj)) = &current {
+        if sys_obj.ptr_eq(candidate) {
+            return true;
+        }
+        let next = current
+            .as_object_ref()
+            .ok()
+            .and_then(|obj| obj.value("parent").ok())
+            .unwrap_or(Value::Object(None));
+        current = next;
+    }
+    false
+}
+
 async fn find_current_loaded_frame<T: Thread + 'static>(
     thread: &Arc<T>,
 ) -> Result<Option<(usize, Arc<Class>, Value)>> {
     let frames = thread.frames().await?;
+    let privileged_depth = thread.innermost_privileged_frame_depth();
     let mut depth = 0usize;
-    for frame in frames.iter().rev() {
+    for (idx, frame) in frames.iter().enumerate().rev() {
         let class = frame.class();
         let class_name = class.name();
         let method_name = frame.method().name();
@@ -65,8 +106,15 @@ async fn find_current_loaded_frame<T: Thread + 'static>(
             break;
         }
         let loader = resolve_class_loader(thread, class).await?;
-        if !loader.is_null() {
-            return Ok(Some((depth, class.clone(), loader)));
+        if !is_system_or_ancestor_loader(thread, &loader).await {
+            return Ok(Some((depth + 1, class.clone(), loader)));
+        }
+        // Stop after checking the caller frame of a native `doPrivileged` boundary (which sits
+        // immediately below `privileged_depth`).
+        if let Some(pf_depth) = privileged_depth
+            && idx < pf_depth
+        {
+            break;
         }
         depth += 1;
     }

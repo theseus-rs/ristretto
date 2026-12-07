@@ -1,5 +1,6 @@
 //! Native methods for `sun.management.VMManagementImpl`.
 
+use crate::java::lang::thread::live_thread_counts;
 use ristretto_classfile::JAVA_25;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual};
 use ristretto_classloader::{Reference, Value};
@@ -84,8 +85,7 @@ pub async fn get_daemon_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let handles = vm.thread_handles().read().await;
-    let count = handles.values().filter(|h| h.daemon).count();
+    let (_, count) = live_thread_counts(&*vm).await;
     let count = i32::try_from(count).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(count)))
 }
@@ -107,8 +107,8 @@ pub async fn get_live_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let count = vm.thread_handles().read().await.len().max(1);
-    let count = i32::try_from(count).unwrap_or(i32::MAX);
+    let (live, _) = live_thread_counts(&*vm).await;
+    let count = i32::try_from(live.max(1)).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(count)))
 }
 
@@ -140,12 +140,12 @@ pub async fn get_peak_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let live = vm.thread_handles().read().await.len().max(1);
+    let (live, _) = live_thread_counts(&*vm).await;
     let peak = vm
         .metrics()
         .peak_thread_count
         .load(Ordering::Relaxed)
-        .max(live);
+        .max(live.max(1));
     let count = i32::try_from(peak).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(count)))
 }
@@ -239,12 +239,12 @@ pub async fn get_total_thread_count<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let live = vm.thread_handles().read().await.len().max(1);
+    let (live, _) = live_thread_counts(&*vm).await;
     let total = vm
         .metrics()
         .total_started_threads
         .load(Ordering::Relaxed)
-        .max(u64::try_from(live).unwrap_or(1));
+        .max(u64::try_from(live.max(1)).unwrap_or(1));
     let count = i64::try_from(total).unwrap_or(i64::MAX);
     Ok(Some(Value::Long(count)))
 }

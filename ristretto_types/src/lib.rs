@@ -57,7 +57,7 @@ pub use intrinsic::{
     SyncIntrinsicMethod, intrinsic_version_bit,
 };
 pub use java_error::JavaError;
-pub use java_object::JavaObject;
+pub use java_object::{JavaObject, build_protection_domain_for_class};
 pub use metrics::{ThreadMetrics, VmMetrics, WaitingLockInfo};
 pub use module_access::{
     ALL_UNNAMED, AccessCheckResult, DefinedModule, ModuleAccess, package_from_class_name,
@@ -68,7 +68,7 @@ pub use resource_manager::ResourceManager;
 pub use rust_value::{RustValue, ValueConversion};
 use std::pin::Pin;
 pub use string_factory::StringFactory;
-pub use thread::Thread;
+pub use thread::{AccessControlStack, PrivilegedFrameGuard, Thread};
 pub use vm::{FIRST_NIO_FD, VM};
 
 /// A boxed future type that is `Send` on non-wasm targets and not `Send` on wasm targets.

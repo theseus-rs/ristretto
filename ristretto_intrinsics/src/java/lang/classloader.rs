@@ -371,7 +371,62 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     drop(derivation_guard);
 
     if !protection_domain.is_null() {
-        class.set_protection_domain(Some(protection_domain))?;
+        class.set_protection_domain(Some(protection_domain.clone()))?;
+    }
+
+    // Enforce `ClassLoader.checkPackageAccess(Class, ProtectionDomain)` for cross-loader
+    // supertypes when a SecurityManager is installed (matching HotSpot's
+    // `SystemDictionary::validate_protection_domain`).
+    if !is_hidden
+        && !protection_domain.is_null()
+        && let Some(loader) = &upgraded_loader
+        && loader.loader_type() != Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+        && let Some(loader_obj) = loader.object().await
+        && !loader_obj.is_null()
+    {
+        let root = vm.class_loader().read().await.clone();
+        let has_sm = if let Ok(sys_name) = JavaStr::try_from_str("java/lang/System")
+            && let Some(sys_class) = root.find_loaded(sys_name).await
+        {
+            sys_class
+                .static_value("security")
+                .is_ok_and(|value| !value.is_null())
+        } else {
+            false
+        };
+        if has_sm
+            && let Ok(cl_class) = thread.class("java/lang/ClassLoader").await
+            && let Some(check_method) = cl_class.method(
+                "checkPackageAccess",
+                "(Ljava/lang/Class;Ljava/security/ProtectionDomain;)V",
+            )
+        {
+            let mut supertypes = Vec::new();
+            if let Some(parent) = class.parent()? {
+                supertypes.push(parent);
+            }
+            supertypes.extend(class.interfaces()?);
+            for supertype in supertypes {
+                let same_loader = match supertype.class_loader()? {
+                    Some(super_loader) => Arc::ptr_eq(loader, &super_loader),
+                    None => false,
+                };
+                if same_loader || supertype.name() == "java/lang/Object" {
+                    continue;
+                }
+                if !supertype.name().contains('/') {
+                    continue;
+                }
+                let super_mirror = supertype.to_object(thread).await?;
+                let _ = thread
+                    .execute(
+                        &cl_class,
+                        &check_method,
+                        &[loader_obj.clone(), super_mirror, protection_domain.clone()],
+                    )
+                    .await?;
+            }
+        }
     }
 
     // Register the class with the VM so it can be found later.
@@ -501,9 +556,8 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     let lookup = parameters.pop()?;
     let lookup_class = get_class(&thread, &lookup).await?;
     let effective_protection_domain = if protection_domain.is_null() {
-        lookup_class
-            .protection_domain()?
-            .unwrap_or(Value::Object(None))
+        crate::java::lang::class::resolve_protection_domain_for_class(&thread, &lookup_class)
+            .await?
     } else {
         protection_domain
     };

@@ -41,7 +41,7 @@ WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,400 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,575 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -94,13 +94,14 @@ Ristretto is verified against an executable, specification-anchored differential
 comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases (**Java 8, 11, 17, 21, and
 25**):
 
-| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                                                                |
-|--------------------------------------|-------:|----------:|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **JVMS (Chapters 1–7)**              |      7 | **1,004** | Class file parsing & verification, linking, loading, all opcodes & instructions                                                                                                      |
-| **JLS**                              |      7 |   **106** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                         |
-| **Core SE APIs**                     |     19 |   **240** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, Security/Crypto, Intrinsics |
-| **Headless Standard Modules & JPMS** |     10 |    **50** | JPMS, `java.compiler`, `java.desktop` (headless), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.xml`, `java.sql`, `java.net.http`                           |
-| **Total**                            | **43** | **1,400** | Verified across JDK 8, 11, 17, 21, and 25 (3 scoped `xfail`s)                                                                                                                        |
+| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                                                                                                      |
+|--------------------------------------|-------:|----------:|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **JVMS (Chapters 1–7 & Runtime)**    |      8 | **1,027** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                               |
+| **JLS**                              |      7 |   **110** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                                                               |
+| **Core SE APIs**                     |     24 |   **321** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                      |
+| **Headless Standard Modules & JPMS** |     16 |    **83** | JPMS, `java.compiler`, `java.desktop` (headless, beans, sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`, JNI |
+| **JDK CLI Tools**                    |     11 |    **34** | `jar`, `javac`, `javadoc`, `javap`, `jdb`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jshell`                                                                                                                             |
+| **Total**                            | **66** | **1,575** | Verified across JDK 8, 11, 17, 21, and 25                                                                                                                                                                                  |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -230,6 +231,10 @@ playback.
       `jlink` custom runtime image linker (`ristretto_jlink`).
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
+- Full `SecurityManager`, `AccessController`, dynamic `ProtectionDomain`, `Policy`, and signed JAR
+  verification support matching OpenJDK per-version semantics across Java 8–25 (`-Djava.security.manager`,
+  `-Djava.security.policy`, [JEP 411](https://openjdk.org/jeps/411) `allow`/`disallow` & deprecation
+  warnings on Java 17/21, and [JEP 486](https://openjdk.org/jeps/486) permanent disablement on Java 25).
 - Fully asynchronous, non-blocking execution using Rust async/await for:
     - `java.lang.Process`
     - `java.lang.Thread`
@@ -265,18 +270,6 @@ unsupported native method throws `java.lang.UnsatisfiedLinkError`. The unsupport
 - **WebAssembly (`wasm32-wasip3`) targets:** Host-only capabilities such as dynamic native
   libraries/FFM, child processes, and OS-native security/printing backends are unavailable under
   WASI.
-
-### Security Manager
-
-Security Manager policy enforcement is permanently disabled across all supported Java versions (8–25) with no plans to
-implement it, matching OpenJDK's deprecation ([JEP 411](https://openjdk.org/jeps/411)) and permanent disablement
-([JEP 486](https://openjdk.org/jeps/486)).
-
-`System.getSecurityManager()` always returns `null`, `System.setSecurityManager()` always throws
-`UnsupportedOperationException`, and `AccessController` does not enforce permission checks.
-Compatibility helpers—such as `SecurityManager.getClassContext()` (Java 8–21),
-`AccessController.doPrivileged()`, and `Class.getProtectionDomain()`—remain supported for libraries
-that use them without installing a security policy.
 
 ## License
 
