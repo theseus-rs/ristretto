@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto keytool"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_keytool",
+          "binstall": "cargo binstall ristretto_keytool"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

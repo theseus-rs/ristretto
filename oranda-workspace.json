@@ -63,6 +63,10 @@
         "path": "./ristretto_jshell"
       },
       {
+        "slug": "ristretto_keytool",
+        "path": "./ristretto_keytool"
+      },
+      {
         "slug": "ristretto_serialver",
         "path": "./ristretto_serialver"
       }
