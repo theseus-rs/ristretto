@@ -24,6 +24,8 @@ pub struct Configuration {
     pub incremental_step_size: usize,
     /// Maximum live managed bytes. `usize::MAX` disables the limit.
     pub max_heap_bytes: usize,
+    /// Initial heap size hint in bytes (`-Xms`). `0` disables the soft floor.
+    pub initial_heap_bytes: usize,
     /// Number of young collections an allocation survives before promotion.
     pub promotion_age: usize,
     /// Run a full collection after this many young collections.
@@ -49,6 +51,7 @@ impl Default for Configuration {
             allocation_threshold: DEFAULT_ALLOCATION_THRESHOLD_BYTES,
             incremental_step_size: DEFAULT_INCREMENTAL_STEP_SIZE,
             max_heap_bytes: usize::MAX,
+            initial_heap_bytes: 0,
             promotion_age: 2,
             full_collection_interval: 16,
         }
@@ -84,6 +87,7 @@ pub struct ConfigurationBuilder {
     allocation_threshold: usize,
     incremental_step_size: usize,
     max_heap_bytes: usize,
+    initial_heap_bytes: usize,
     promotion_age: usize,
     full_collection_interval: usize,
 }
@@ -114,6 +118,7 @@ impl ConfigurationBuilder {
             allocation_threshold: defaults.allocation_threshold,
             incremental_step_size: defaults.incremental_step_size,
             max_heap_bytes: defaults.max_heap_bytes,
+            initial_heap_bytes: defaults.initial_heap_bytes,
             promotion_age: defaults.promotion_age,
             full_collection_interval: defaults.full_collection_interval,
         }
@@ -163,6 +168,14 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Sets the initial heap size hint in bytes (`-Xms`) used as a soft allocation threshold
+    /// floor without eagerly pre-touching physical RSS pages.
+    #[must_use]
+    pub fn initial_heap_bytes(mut self, bytes: usize) -> Self {
+        self.initial_heap_bytes = bytes;
+        self
+    }
+
     /// Sets the number of young collections before promotion (at least one).
     #[must_use]
     pub fn promotion_age(mut self, age: usize) -> Self {
@@ -189,6 +202,7 @@ impl ConfigurationBuilder {
             allocation_threshold: self.allocation_threshold,
             incremental_step_size: self.incremental_step_size,
             max_heap_bytes: self.max_heap_bytes,
+            initial_heap_bytes: self.initial_heap_bytes,
             promotion_age: self.promotion_age,
             full_collection_interval: self.full_collection_interval,
         }
@@ -296,6 +310,7 @@ mod tests {
         assert_eq!(config.allocation_threshold, 8 * 1024 * 1024);
         assert_eq!(config.incremental_step_size, 1000);
         assert_eq!(config.max_heap_bytes, usize::MAX);
+        assert_eq!(config.initial_heap_bytes, 0);
         assert_eq!(config.promotion_age, 2);
         assert_eq!(config.full_collection_interval, 16);
     }
@@ -332,6 +347,7 @@ mod tests {
             .allocation_threshold(4 * 1024 * 1024)
             .incremental_step_size(500)
             .max_heap_bytes(64 * 1024 * 1024)
+            .initial_heap_bytes(16 * 1024 * 1024)
             .promotion_age(3)
             .full_collection_interval(8)
             .diagnostics(true)
@@ -342,6 +358,7 @@ mod tests {
         assert_eq!(config.allocation_threshold, 4 * 1024 * 1024);
         assert_eq!(config.incremental_step_size, 500);
         assert_eq!(config.max_heap_bytes, 64 * 1024 * 1024);
+        assert_eq!(config.initial_heap_bytes, 16 * 1024 * 1024);
         assert_eq!(config.promotion_age, 3);
         assert_eq!(config.full_collection_interval, 8);
         assert!(config.diagnostics);

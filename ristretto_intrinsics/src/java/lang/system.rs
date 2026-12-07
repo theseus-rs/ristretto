@@ -3,16 +3,19 @@ use crate::bounds;
 use crate::java::lang::object::hash_code;
 use crate::properties;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
-use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JavaStr};
-use ristretto_classloader::{FlatReference, Value};
+use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17};
+use ristretto_classloader::{Class, FlatReference, GcObject, Value};
 #[cfg(test)]
 use ristretto_gc::Gc;
 #[cfg(test)]
 use ristretto_gc::sync::RwLock;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Assignable;
 use ristretto_types::Error::InternalError;
-use ristretto_types::JavaError::{ArrayStoreException, IllegalArgumentException};
+#[cfg(test)]
+use ristretto_types::JavaError::IllegalArgumentException;
+use ristretto_types::JavaError::{
+    ArrayIndexOutOfBoundsException, ArrayStoreException, NullPointerException,
+};
 use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::VM;
@@ -123,90 +126,281 @@ fn arraycopy_within_helper<T: Clone>(
     Ok(())
 }
 
+fn check_arraycopy_bounds(
+    source_position_i32: i32,
+    src_len: usize,
+    destination_position_i32: i32,
+    dst_len: usize,
+    length_i32: i32,
+) -> Result<(usize, usize, usize)> {
+    let Ok(source_position) = usize::try_from(source_position_i32) else {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: source_position_i32,
+            length: src_len,
+        }
+        .into());
+    };
+    let Ok(destination_position) = usize::try_from(destination_position_i32) else {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: destination_position_i32,
+            length: dst_len,
+        }
+        .into());
+    };
+    let Ok(length) = usize::try_from(length_i32) else {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: length_i32,
+            length: src_len,
+        }
+        .into());
+    };
+    let Some(source_end) = source_position.checked_add(length) else {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: source_position_i32.saturating_add(length_i32),
+            length: src_len,
+        }
+        .into());
+    };
+    if source_end > src_len {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: source_position_i32.saturating_add(length_i32),
+            length: src_len,
+        }
+        .into());
+    }
+    let Some(destination_end) = destination_position.checked_add(length) else {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: destination_position_i32.saturating_add(length_i32),
+            length: dst_len,
+        }
+        .into());
+    };
+    if destination_end > dst_len {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: destination_position_i32.saturating_add(length_i32),
+            length: dst_len,
+        }
+        .into());
+    }
+    Ok((source_position, destination_position, length))
+}
+
+fn is_class_assignable_sync(target: &Arc<Class>, source: &Arc<Class>) -> Result<bool> {
+    if Arc::ptr_eq(target, source) || target.name() == "java/lang/Object" {
+        return Ok(true);
+    }
+    if let Some(parent) = source.parent()?
+        && is_class_assignable_sync(target, &parent)?
+    {
+        return Ok(true);
+    }
+    for interface in source.interfaces()? {
+        if is_class_assignable_sync(target, &interface)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_ref_array_assignable_sync(dst_class: &Arc<Class>, src_class: &Arc<Class>) -> Result<bool> {
+    if Arc::ptr_eq(dst_class, src_class) || dst_class.name() == "[Ljava/lang/Object;" {
+        return Ok(true);
+    }
+    let dst_dims = dst_class.array_dimensions();
+    let src_dims = src_class.array_dimensions();
+    if dst_dims == src_dims {
+        let dst_is_prim = !dst_class.name().ends_with(';');
+        let src_is_prim = !src_class.name().ends_with(';');
+        if dst_is_prim && src_is_prim {
+            return Ok(dst_class.name() == src_class.name());
+        }
+        if dst_is_prim != src_is_prim {
+            return Ok(false);
+        }
+        let (Some(dst_base), Some(src_base)) =
+            (dst_class.array_base_class(), src_class.array_base_class())
+        else {
+            return Ok(false);
+        };
+        if !src_base.is_linked() && !Arc::ptr_eq(dst_base, src_base) {
+            return Ok(false);
+        }
+        return is_class_assignable_sync(dst_base, src_base);
+    }
+    if dst_dims < src_dims {
+        return Ok(matches!(
+            dst_class.array_base_element_type(),
+            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+        ));
+    }
+    Ok(false)
+}
+
+fn is_element_assignable_to_component(dst_class: &Arc<Class>, elem: &GcObject) -> Result<bool> {
+    let dst_dims = dst_class.array_dimensions();
+    let comp_dims = dst_dims.saturating_sub(1);
+    let dst_base_name = dst_class.array_base_element_type();
+    if let Ok(elem_class) = elem.object_class() {
+        if elem_class.is_array() {
+            let elem_dims = elem_class.array_dimensions();
+            if comp_dims == 0 {
+                return Ok(matches!(
+                    dst_base_name,
+                    "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                ));
+            }
+            if comp_dims == elem_dims {
+                let dst_is_prim = !dst_class.name().ends_with(';');
+                let elem_is_prim = !elem_class.name().ends_with(';');
+                if dst_is_prim && elem_is_prim {
+                    return Ok(dst_class.name().strip_prefix('[') == Some(elem_class.name()));
+                }
+                if dst_is_prim != elem_is_prim {
+                    return Ok(false);
+                }
+                let (Some(dst_base), Some(elem_base)) =
+                    (dst_class.array_base_class(), elem_class.array_base_class())
+                else {
+                    return Ok(false);
+                };
+                return is_class_assignable_sync(dst_base, elem_base);
+            }
+            if comp_dims < elem_dims {
+                return Ok(matches!(
+                    dst_base_name,
+                    "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                ));
+            }
+            return Ok(false);
+        }
+        if comp_dims > 0 {
+            return Ok(false);
+        }
+        if dst_base_name == "java/lang/Object" {
+            return Ok(true);
+        }
+        let Some(dst_base) = dst_class.array_base_class() else {
+            return Ok(false);
+        };
+        return is_class_assignable_sync(dst_base, &elem_class);
+    }
+
+    // Primitive array element (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`).
+    if comp_dims == 0 {
+        return Ok(matches!(
+            dst_base_name,
+            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+        ));
+    }
+    if comp_dims == 1 {
+        let elem_name = elem.class_name()?;
+        return Ok(dst_class.name().strip_prefix('[') == Some(elem_name.as_str()));
+    }
+    Ok(false)
+}
+
 #[intrinsic_method(
     "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V",
     Any
 )]
 #[expect(clippy::too_many_lines)]
-pub async fn arraycopy<T: Thread + 'static>(
-    thread: Arc<T>,
+pub fn arraycopy<T: Thread + 'static>(
+    _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = parameters.pop_int()?;
-    let destination_position = parameters.pop_int()?;
-    let Some(destination) = parameters.pop_reference()? else {
-        return Err(InternalError("destination must be an object".to_string()));
+    let length_i32 = parameters.pop_int()?;
+    let destination_position_i32 = parameters.pop_int()?;
+    let destination_opt = parameters.pop_reference()?;
+    let source_position_i32 = parameters.pop_int()?;
+    let source_opt = parameters.pop_reference()?;
+
+    // 1. Null check (per Java SE spec, NullPointerException takes precedence).
+    let Some(source) = source_opt else {
+        return Err(
+            NullPointerException(Some("arraycopy: source array is null".to_string())).into(),
+        );
     };
-    let source_position = parameters.pop_int()?;
-    let Some(source) = parameters.pop_reference()? else {
-        return Err(InternalError("source must be an object".to_string()));
+    let Some(destination) = destination_opt else {
+        return Err(
+            NullPointerException(Some("arraycopy: destination array is null".to_string())).into(),
+        );
     };
 
-    let source_position = usize::try_from(source_position)?;
-    let destination_position = usize::try_from(destination_position)?;
-    let length = usize::try_from(length)?;
+    // 2. Sync zero-overhead primitive array fast path (no TypeTable lookup or FlatReference wrapping).
+    let src_type = source.type_id();
+    let dst_type = destination.type_id();
+    if src_type <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+        && dst_type <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+    {
+        if src_type != dst_type {
+            return Err(ArrayStoreException(
+                "arraycopy: primitive array component types must match".to_string(),
+            )
+            .into());
+        }
+        let (source_position, destination_position, length) = check_arraycopy_bounds(
+            source_position_i32,
+            source.array_length(),
+            destination_position_i32,
+            destination.array_length(),
+            length_i32,
+        )?;
+        if length > 0 {
+            source
+                .arraycopy_to(source_position, &destination, destination_position, length)
+                .map_err(|err| InternalError(err.to_string()))?;
+        }
+        return Ok(None);
+    }
 
-    let ref_copy = {
+    // 3. ArrayStoreException checks for non-arrays or primitive/reference mismatches (before bounds).
+    let (src_len, dst_len, ref_copy) = {
         let src_ref = source.as_reference()?;
         let dst_ref = destination.as_reference()?;
         match (&src_ref, &dst_ref) {
             (FlatReference::Array(src), FlatReference::Array(dst)) => {
-                let source_end = source_position.checked_add(length).ok_or_else(|| {
-                    IllegalArgumentException("source array index out of bounds".to_string())
-                })?;
-                let destination_end =
-                    destination_position.checked_add(length).ok_or_else(|| {
-                        IllegalArgumentException(
-                            "destination array index out of bounds".to_string(),
-                        )
-                    })?;
-                if source_end > src.len() {
-                    return Err(IllegalArgumentException(
-                        "source array index out of bounds".to_string(),
-                    )
-                    .into());
-                }
-                if destination_end > dst.len() {
-                    return Err(IllegalArgumentException(
-                        "destination array index out of bounds".to_string(),
-                    )
-                    .into());
-                }
-                if source.ptr_eq(&destination)
+                let classes = if source.ptr_eq(&destination)
                     || dst.class.name() == "[Ljava/lang/Object;"
                     || Arc::ptr_eq(&src.class, &dst.class)
                 {
                     None
                 } else {
                     Some((src.class.clone(), dst.class.clone()))
-                }
+                };
+                (src.len(), dst.len(), classes)
             }
-            (FlatReference::Object(_) | FlatReference::Array(_), _)
-            | (_, FlatReference::Object(_) | FlatReference::Array(_)) => {
+            (FlatReference::Object(_), _) | (_, FlatReference::Object(_)) => {
                 return Err(ArrayStoreException(
-                    "source and destination must be arrays of compatible types".to_string(),
+                    "arraycopy: source and destination must be arrays".to_string(),
                 )
                 .into());
             }
             _ => {
-                if source.type_id() != destination.type_id() {
-                    return Err(ArrayStoreException(
-                        "source and destination must be arrays of compatible types".to_string(),
-                    )
-                    .into());
-                }
-                None
+                return Err(ArrayStoreException(
+                    "arraycopy: source and destination must be arrays of compatible types"
+                        .to_string(),
+                )
+                .into());
             }
         }
     };
 
+    // 4. Bounds check (ArrayIndexOutOfBoundsException).
+    let (source_position, destination_position, length) = check_arraycopy_bounds(
+        source_position_i32,
+        src_len,
+        destination_position_i32,
+        dst_len,
+        length_i32,
+    )?;
+    if length == 0 {
+        return Ok(None);
+    }
+
+    // 5. Reference array narrowing copy (copies valid prefix before throwing ArrayStoreException).
     if let Some((src_class, dst_class)) = ref_copy
-        && !dst_class.is_assignable_from(&thread, &src_class).await?
+        && !is_ref_array_assignable_sync(&dst_class, &src_class)?
     {
-        let component_name = JavaStr::cow_from_str(dst_class.array_component_type());
-        let dst_component = thread
-            .load_referenced_class(&dst_class, &component_name)
-            .await?;
         let mut valid_count = 0usize;
         let mut store_error: Option<String> = None;
         for i in 0..length {
@@ -214,20 +408,15 @@ pub async fn arraycopy<T: Thread + 'static>(
                 .as_ref_array()?
                 .get(source_position + i)
                 .unwrap_or(Value::Object(None));
-            if let Value::Object(Some(obj_ref)) = elem {
-                let elem_class = if let Ok(class) = obj_ref.object_class() {
-                    class
-                } else {
-                    let name = obj_ref.class_name()?;
-                    thread.class(&name).await?
-                };
-                if !dst_component
-                    .is_assignable_from(&thread, &elem_class)
-                    .await?
-                {
-                    store_error = Some(elem_class.name().replace('/', "."));
-                    break;
-                }
+            if let Value::Object(Some(obj_ref)) = elem
+                && !is_element_assignable_to_component(&dst_class, &obj_ref)?
+            {
+                let elem_name = obj_ref
+                    .class_name()
+                    .unwrap_or_else(|_| "<unknown>".to_string())
+                    .replace('/', ".");
+                store_error = Some(elem_name);
+                break;
             }
             valid_count += 1;
         }
@@ -253,14 +442,7 @@ pub async fn arraycopy<T: Thread + 'static>(
 
     source
         .arraycopy_to(source_position, &destination, destination_position, length)
-        .map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("out of bounds") {
-                IllegalArgumentException(msg).into()
-            } else {
-                InternalError(msg)
-            }
-        })?;
+        .map_err(|err| InternalError(err.to_string()))?;
 
     Ok(None)
 }
@@ -499,13 +681,11 @@ mod tests {
         elements: Vec<Value>,
     ) -> Result<Value> {
         let class = thread.class(name).await?;
-        Ok(Value::Object(Some(
-            ristretto_classloader::GcObject::try_from_reference_values(
-                thread.vm()?.garbage_collector(),
-                &class,
-                &elements,
-            )?,
-        )))
+        Ok(Value::Object(Some(GcObject::try_from_reference_values(
+            thread.vm()?.garbage_collector(),
+            &class,
+            &elements,
+        )?)))
     }
 
     #[tokio::test]
@@ -534,8 +714,7 @@ mod tests {
                 Value::Int(1),
                 Value::Int(2),
             ]),
-        )
-        .await?;
+        )?;
         let (_, elements) = destination.as_class_vec_ref()?;
         assert_eq!(&*elements, &[Value::Object(None), first, second]);
         Ok(())
@@ -546,7 +725,7 @@ mod tests {
         let (vm, thread) = crate::test::thread().await?;
         let string = "copied".to_object(&thread).await?;
         let unchanged = "unchanged".to_object(&thread).await?;
-        let object = Value::Object(Some(ristretto_classloader::GcObject::try_new_instance(
+        let object = Value::Object(Some(GcObject::try_new_instance(
             vm.garbage_collector(),
             &thread.class("java/lang/Object").await?,
         )?));
@@ -567,8 +746,7 @@ mod tests {
                 Value::Int(0),
                 Value::Int(3),
             ]),
-        )
-        .await;
+        );
         assert!(matches!(result, Err(JavaError(ArrayStoreException(_)))));
         let (_, elements) = destination.as_class_vec_ref()?;
         assert_eq!(&*elements, &[Value::Object(None), string, unchanged]);
@@ -579,13 +757,11 @@ mod tests {
     async fn test_arraycopy_nested_and_primitive_array_elements() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
         let nested = reference_array(&thread, "[Ljava/lang/String;", vec![]).await?;
-        let primitive = Value::Object(Some(
-            ristretto_classloader::GcObject::try_from_primitive_slice(
-                vm.garbage_collector(),
-                ristretto_gc::TYPE_ID_INT_ARRAY,
-                &[1i32],
-            )?,
-        ));
+        let primitive = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32],
+        )?));
         let source = reference_array(
             &thread,
             "[Ljava/lang/Object;",
@@ -607,8 +783,7 @@ mod tests {
                 Value::Int(0),
                 Value::Int(2),
             ]),
-        )
-        .await?;
+        )?;
         {
             let (_, elements) = destination.as_class_vec_ref()?;
             assert_eq!(&*elements, &[nested.clone(), primitive]);
@@ -628,8 +803,7 @@ mod tests {
                 Value::Int(0),
                 Value::Int(2),
             ]),
-        )
-        .await;
+        );
         assert!(matches!(result, Err(JavaError(ArrayStoreException(_)))));
         let (_, elements) = destination.as_class_vec_ref()?;
         assert_eq!(&*elements, &[nested, Value::Object(None)]);
@@ -640,20 +814,16 @@ mod tests {
     async fn test_arraycopy_rejects_nonarrays_and_mismatched_primitive_arrays() -> Result<()> {
         let (vm, thread) = crate::test::thread().await?;
         let object = "not an array".to_object(&thread).await?;
-        let ints = Value::Object(Some(
-            ristretto_classloader::GcObject::try_from_primitive_slice(
-                vm.garbage_collector(),
-                ristretto_gc::TYPE_ID_INT_ARRAY,
-                &[1i32],
-            )?,
-        ));
-        let longs = Value::Object(Some(
-            ristretto_classloader::GcObject::try_from_primitive_slice(
-                vm.garbage_collector(),
-                ristretto_gc::TYPE_ID_LONG_ARRAY,
-                &[1i64],
-            )?,
-        ));
+        let ints = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32],
+        )?));
+        let longs = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_LONG_ARRAY,
+            &[1i64],
+        )?));
         for (source, destination) in [(object.clone(), object), (ints, longs)] {
             let result = arraycopy(
                 thread.clone(),
@@ -664,8 +834,7 @@ mod tests {
                     Value::Int(0),
                     Value::Int(1),
                 ]),
-            )
-            .await;
+            );
             assert!(matches!(result, Err(JavaError(ArrayStoreException(_)))));
         }
         Ok(())
@@ -689,15 +858,215 @@ mod tests {
                     Value::Int(destination_position),
                     Value::Int(1),
                 ]),
-            )
-            .await;
+            );
             assert!(matches!(
                 result,
-                Err(JavaError(IllegalArgumentException(_)))
+                Err(JavaError(ArrayIndexOutOfBoundsException { .. }))
             ));
             let (_, elements) = destination.as_class_vec_ref()?;
             assert_eq!(&*elements, std::slice::from_ref(&initial));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_null_throws_npe() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let ints = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32, 2],
+        )?));
+        for (src, dst) in [
+            (Value::Object(None), ints.clone()),
+            (ints, Value::Object(None)),
+            (Value::Object(None), Value::Object(None)),
+        ] {
+            let result = arraycopy(
+                thread.clone(),
+                Parameters::new(vec![src, Value::Int(0), dst, Value::Int(0), Value::Int(0)]),
+            );
+            assert!(
+                matches!(result, Err(JavaError(NullPointerException(_)))),
+                "expected NullPointerException, got {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_array_store_precedes_bounds_and_covers_all_mismatches() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let non_array = "hello".to_object(&thread).await?;
+        let ints = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32],
+        )?));
+        let bytes = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_BYTE_ARRAY,
+            &[1i8],
+        )?));
+        let bools = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_BOOLEAN_ARRAY,
+            &[1i8],
+        )?));
+        let objects =
+            reference_array(&thread, "[Ljava/lang/Object;", vec![Value::Object(None)]).await?;
+
+        for (src, dst) in [
+            (non_array.clone(), ints.clone()),
+            (ints.clone(), non_array.clone()),
+            (bytes, bools),
+            (ints.clone(), objects.clone()),
+            (objects, ints),
+        ] {
+            // Even with negative indices/length, ArrayStoreException takes precedence per Java SE spec.
+            let result = arraycopy(
+                thread.clone(),
+                Parameters::new(vec![
+                    src,
+                    Value::Int(-1),
+                    dst,
+                    Value::Int(-1),
+                    Value::Int(-1),
+                ]),
+            );
+            assert!(
+                matches!(result, Err(JavaError(ArrayStoreException(_)))),
+                "expected ArrayStoreException, got {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_negative_and_overflow_bounds_throw_aioobe() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let src = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32, 2, 3],
+        )?));
+        let dst = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[0i32, 0, 0],
+        )?));
+
+        for (src_pos, dst_pos, len) in [
+            (-1, 0, 1),
+            (0, -1, 1),
+            (0, 0, -1),
+            (2, 0, 2),
+            (0, 2, 2),
+            (i32::MAX, 0, 1),
+            (0, i32::MAX, 1),
+            (1, 0, i32::MAX),
+        ] {
+            let result = arraycopy(
+                thread.clone(),
+                Parameters::new(vec![
+                    src.clone(),
+                    Value::Int(src_pos),
+                    dst.clone(),
+                    Value::Int(dst_pos),
+                    Value::Int(len),
+                ]),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(JavaError(ArrayIndexOutOfBoundsException { .. }))
+                ),
+                "expected ArrayIndexOutOfBoundsException for ({src_pos}, {dst_pos}, {len}), got {result:?}"
+            );
+        }
+
+        // Exact boundary zero-length copy succeeds.
+        arraycopy(
+            thread,
+            Parameters::new(vec![src, Value::Int(3), dst, Value::Int(3), Value::Int(0)]),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arraycopy_overlapping_primitive_and_reference_arrays() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Primitive overlapping copy: shift right (dst_pos > src_pos) and shift left (dst_pos < src_pos).
+        let ints = Value::Object(Some(GcObject::try_from_primitive_slice(
+            vm.garbage_collector(),
+            ristretto_gc::TYPE_ID_INT_ARRAY,
+            &[1i32, 2, 3, 4, 5],
+        )?));
+        arraycopy(
+            thread.clone(),
+            Parameters::new(vec![
+                ints.clone(),
+                Value::Int(0),
+                ints.clone(),
+                Value::Int(2),
+                Value::Int(3),
+            ]),
+        )?;
+        assert_eq!(&*ints.as_int_vec_ref()?, &[1, 2, 1, 2, 3]);
+
+        arraycopy(
+            thread.clone(),
+            Parameters::new(vec![
+                ints.clone(),
+                Value::Int(2),
+                ints.clone(),
+                Value::Int(0),
+                Value::Int(3),
+            ]),
+        )?;
+        assert_eq!(&*ints.as_int_vec_ref()?, &[1, 2, 3, 2, 3]);
+
+        // Reference overlapping copy in both directions.
+        let a = "a".to_object(&thread).await?;
+        let b = "b".to_object(&thread).await?;
+        let c = "c".to_object(&thread).await?;
+        let d = "d".to_object(&thread).await?;
+        let strings = reference_array(
+            &thread,
+            "[Ljava/lang/String;",
+            vec![a.clone(), b.clone(), c.clone(), d.clone()],
+        )
+        .await?;
+        arraycopy(
+            thread.clone(),
+            Parameters::new(vec![
+                strings.clone(),
+                Value::Int(0),
+                strings.clone(),
+                Value::Int(1),
+                Value::Int(3),
+            ]),
+        )?;
+        assert_eq!(
+            &*strings.as_class_vec_ref()?.1,
+            &[a.clone(), a.clone(), b.clone(), c.clone()]
+        );
+
+        arraycopy(
+            thread,
+            Parameters::new(vec![
+                strings.clone(),
+                Value::Int(2),
+                strings.clone(),
+                Value::Int(0),
+                Value::Int(2),
+            ]),
+        )?;
+        assert_eq!(
+            &*strings.as_class_vec_ref()?.1,
+            &[b.clone(), c.clone(), b, c]
+        );
         Ok(())
     }
 

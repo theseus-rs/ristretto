@@ -26,16 +26,14 @@ pub(crate) use los::ExternalLosEntry;
 
 use crate::error::{Error, Result};
 use crate::header::{HEADER_SIZE, ObjectHeader};
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use std::collections::BTreeMap;
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Size of one Immix block (64 KiB).
@@ -162,8 +160,8 @@ impl Drop for ContiguousState {
     }
 }
 
-/// Slab-allocated Immix blocks used on 32-bit targets, Miri, and non-Unix platforms.
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+/// Slab-allocated Immix blocks used on 32-bit targets, Miri, non-Unix platforms, and as an
+/// unbounded overflow fallback when the 64-bit Unix contiguous `mmap` reservation fills up.
 #[expect(clippy::struct_field_names, reason = "explicit block pool roles")]
 struct SlabState {
     all_blocks: Vec<NonNull<BlockHeader>>,
@@ -172,14 +170,11 @@ struct SlabState {
     active_blocks: HashMap<usize, NonNull<BlockHeader>>,
 }
 
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 // SAFETY: heap-owned aligned blocks synchronized by mutex.
 unsafe impl Send for SlabState {}
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 // SAFETY: synchronized by mutex in `Arena`.
 unsafe impl Sync for SlabState {}
 
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
 impl Drop for SlabState {
     fn drop(&mut self) {
         let Ok(layout) = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE) else {
@@ -190,6 +185,81 @@ impl Drop for SlabState {
             unsafe {
                 block.as_ref().free_drop_list();
                 dealloc(block.as_ptr().cast(), layout);
+            }
+        }
+    }
+}
+
+impl SlabState {
+    fn new() -> Self {
+        Self {
+            all_blocks: Vec::new(),
+            free_blocks: Vec::new(),
+            active_blocks: HashMap::new(),
+        }
+    }
+
+    fn acquire_empty_block(&mut self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
+        if let Some(block) = self.free_blocks.pop() {
+            // SAFETY: block owned exclusively by free list.
+            unsafe {
+                block.as_ref().reset_for_reuse(BLOCK_STATE_ALLOCATING, 1);
+                block
+                    .as_ref()
+                    .tams_cycle_id
+                    .store(tams_cycle_id, Ordering::Release);
+            }
+            self.active_blocks.insert(block.as_ptr() as usize, block);
+            return Ok(block.as_ptr());
+        }
+        let layout =
+            Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).map_err(|_| Error::OutOfMemory)?;
+        // SAFETY: non-zero aligned layout.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw.cast::<BlockHeader>()).ok_or(Error::OutOfMemory)?;
+        // SAFETY: freshly allocated zeroed block, exclusively owned here.
+        unsafe {
+            (&mut *ptr.as_ptr()).init(u32::MAX, 1, BLOCK_STATE_ALLOCATING);
+            (&*ptr.as_ptr())
+                .tams_cycle_id
+                .store(tams_cycle_id, Ordering::Release);
+        }
+        self.all_blocks.push(ptr);
+        self.active_blocks.insert(ptr.as_ptr() as usize, ptr);
+        Ok(ptr.as_ptr())
+    }
+
+    fn reclaim_blocks(&mut self, freed: &[*mut BlockHeader], decommit_excess: bool) {
+        const MAX_CACHED_FREE_SLABS: usize = 64;
+        let layout = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).ok();
+        let mut to_dealloc = Vec::new();
+        for &blk in freed {
+            // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
+            unsafe {
+                (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
+            }
+            if let Some(nn) = NonNull::new(blk) {
+                self.active_blocks.remove(&(blk as usize));
+                if decommit_excess && self.free_blocks.len() >= MAX_CACHED_FREE_SLABS {
+                    to_dealloc.push(nn);
+                } else {
+                    self.free_blocks.push(nn);
+                }
+            }
+        }
+        if !to_dealloc.is_empty()
+            && let Some(layout) = layout
+        {
+            for nn in to_dealloc {
+                if let Some(pos) = self.all_blocks.iter().position(|&b| b == nn) {
+                    self.all_blocks.swap_remove(pos);
+                }
+                // SAFETY: `nn` is empty, removed from `active_blocks` and `all_blocks`, and
+                // was allocated with `layout`.
+                unsafe {
+                    nn.as_ref().free_drop_list();
+                    dealloc(nn.as_ptr().cast(), layout);
+                }
             }
         }
     }
@@ -220,6 +290,17 @@ pub struct Arena {
     card_table_len: usize,
     #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     card_table_bias: *mut u8,
+    /// When `true` (unbounded heap or huge `-Xmx` exceeding half the VA reservation),
+    /// `acquire_empty_block` falls back to 64 KiB slab blocks with inline cards once the
+    /// contiguous `mmap` arena is full.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    allow_slab_overflow: bool,
+    /// Set once the first overflow slab block is allocated so hot paths avoid locking `overflow_slabs`.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    has_overflow_slabs: AtomicBool,
+    /// Overflow 64 KiB slab blocks allocated outside the contiguous `mmap` reservation.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    overflow_slabs: Mutex<SlabState>,
     #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
     slabs: Mutex<SlabState>,
     /// Recyclable Immix blocks ready for hole-allocation TLABs.
@@ -325,60 +406,85 @@ impl Arena {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let reserved_bytes = choose_reservation_bytes(max_heap_bytes);
-            let num_blocks = reserved_bytes / BLOCK_SIZE;
-            let base = mmap_aligned_arena(reserved_bytes)?;
-            let card_count = reserved_bytes / CARD_SIZE;
-            let card_table: Box<[AtomicU8]> = std::iter::repeat_with(|| AtomicU8::new(CARD_CLEAN))
-                .take(card_count)
-                .collect();
-            let base_addr = base.as_ptr() as usize;
-            let card_table_ptr = card_table.as_ptr().cast_mut();
-            let card_table_bias = card_table_ptr
-                .cast::<u8>()
-                .wrapping_sub(base_addr >> CARD_SHIFT);
-            let mut free_spans = BTreeMap::new();
-            free_spans.insert(0, num_blocks);
-            let state = ContiguousState {
-                base,
-                reserved_bytes,
-                num_blocks,
-                card_table,
-                card_table_bias,
-                initialized_blocks: 0,
-                free_singles: Vec::new(),
-                free_singles_zeroed: Vec::new(),
-                free_spans,
-                active_blocks: Vec::new(),
-                active_los_spans: Vec::new(),
-            };
+            Self::new_with_reserved_bytes(max_heap_bytes, reserved_bytes)
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+        {
             Ok(Self {
-                contiguous: Mutex::new(state),
-                arena_ptr: base,
-                arena_base: base_addr,
-                arena_end: base_addr + reserved_bytes,
-                initialized_blocks: AtomicUsize::new(0),
-                card_table_ptr,
-                card_table_len: card_count,
-                card_table_bias,
+                slabs: Mutex::new(SlabState::new()),
                 recyclable_blocks: Mutex::new(Vec::new()),
                 external_los: Mutex::new(Vec::new()),
                 max_heap_bytes,
                 committed_blocks: AtomicUsize::new(0),
             })
         }
+    }
+
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    pub(crate) fn new_with_reserved_bytes(
+        max_heap_bytes: usize,
+        reserved_bytes: usize,
+    ) -> Result<Self> {
+        let reserved_bytes = (reserved_bytes.max(BLOCK_SIZE) + BLOCK_MASK) & !BLOCK_MASK;
+        let num_blocks = reserved_bytes / BLOCK_SIZE;
+        let base = mmap_aligned_arena(reserved_bytes)?;
+        let card_count = reserved_bytes / CARD_SIZE;
+        let card_table: Box<[AtomicU8]> = std::iter::repeat_with(|| AtomicU8::new(CARD_CLEAN))
+            .take(card_count)
+            .collect();
+        let base_addr = base.as_ptr() as usize;
+        let card_table_ptr = card_table.as_ptr().cast_mut();
+        let card_table_bias = card_table_ptr
+            .cast::<u8>()
+            .wrapping_sub(base_addr >> CARD_SHIFT);
+        let mut free_spans = BTreeMap::new();
+        free_spans.insert(0, num_blocks);
+        let state = ContiguousState {
+            base,
+            reserved_bytes,
+            num_blocks,
+            card_table,
+            card_table_bias,
+            initialized_blocks: 0,
+            free_singles: Vec::new(),
+            free_singles_zeroed: Vec::new(),
+            free_spans,
+            active_blocks: Vec::new(),
+            active_los_spans: Vec::new(),
+        };
+        let allow_slab_overflow =
+            max_heap_bytes == usize::MAX || max_heap_bytes > reserved_bytes / 2;
+        Ok(Self {
+            contiguous: Mutex::new(state),
+            arena_ptr: base,
+            arena_base: base_addr,
+            arena_end: base_addr + reserved_bytes,
+            initialized_blocks: AtomicUsize::new(0),
+            card_table_ptr,
+            card_table_len: card_count,
+            card_table_bias,
+            allow_slab_overflow,
+            has_overflow_slabs: AtomicBool::new(false),
+            overflow_slabs: Mutex::new(SlabState::new()),
+            recyclable_blocks: Mutex::new(Vec::new()),
+            external_los: Mutex::new(Vec::new()),
+            max_heap_bytes,
+            committed_blocks: AtomicUsize::new(0),
+        })
+    }
+
+    /// Returns `true` if every non-LOS Immix block in this arena is guaranteed to lie inside
+    /// the contiguous `[arena_base, arena_end)` `mmap` region (allowing branchless JIT card marks).
+    #[inline]
+    #[must_use]
+    pub const fn is_always_contiguous(&self) -> bool {
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        {
+            !self.allow_slab_overflow
+        }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
-            Ok(Self {
-                slabs: Mutex::new(SlabState {
-                    all_blocks: Vec::new(),
-                    free_blocks: Vec::new(),
-                    active_blocks: HashMap::new(),
-                }),
-                recyclable_blocks: Mutex::new(Vec::new()),
-                external_los: Mutex::new(Vec::new()),
-                max_heap_bytes,
-                committed_blocks: AtomicUsize::new(0),
-            })
+            false
         }
     }
 
@@ -430,10 +536,6 @@ impl Arena {
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if the arena has no free block available.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "contains both contiguous Unix and slab block acquisition paths"
-    )]
     pub fn acquire_empty_block(&self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
@@ -447,7 +549,18 @@ impl Arena {
                 idx
             } else {
                 let Some((&start, &len)) = state.free_spans.iter().next() else {
-                    return Err(Error::OutOfMemory);
+                    drop(state);
+                    if !self.allow_slab_overflow {
+                        return Err(Error::OutOfMemory);
+                    }
+                    let mut slabs = self
+                        .overflow_slabs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let ptr = slabs.acquire_empty_block(tams_cycle_id)?;
+                    self.has_overflow_slabs.store(true, Ordering::Release);
+                    self.committed_blocks.fetch_add(1, Ordering::Relaxed);
+                    return Ok(ptr);
                 };
                 state.free_spans.remove(&start);
                 if len > 1 {
@@ -530,35 +643,9 @@ impl Arena {
                 .slabs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(block) = state.free_blocks.pop() {
-                // SAFETY: block owned exclusively by free list.
-                unsafe {
-                    block.as_ref().reset_for_reuse(BLOCK_STATE_ALLOCATING, 1);
-                    block
-                        .as_ref()
-                        .tams_cycle_id
-                        .store(tams_cycle_id, Ordering::Release);
-                }
-                state.active_blocks.insert(block.as_ptr() as usize, block);
-                self.committed_blocks.fetch_add(1, Ordering::Relaxed);
-                return Ok(block.as_ptr());
-            }
-            let layout =
-                Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).map_err(|_| Error::OutOfMemory)?;
-            // SAFETY: non-zero aligned layout.
-            let raw = unsafe { alloc_zeroed(layout) };
-            let ptr = NonNull::new(raw.cast::<BlockHeader>()).ok_or(Error::OutOfMemory)?;
-            // SAFETY: freshly allocated zeroed block, exclusively owned here.
-            unsafe {
-                (&mut *ptr.as_ptr()).init(u32::MAX, 1, BLOCK_STATE_ALLOCATING);
-                (&*ptr.as_ptr())
-                    .tams_cycle_id
-                    .store(tams_cycle_id, Ordering::Release);
-            }
-            state.all_blocks.push(ptr);
-            state.active_blocks.insert(ptr.as_ptr() as usize, ptr);
+            let ptr = state.acquire_empty_block(tams_cycle_id)?;
             self.committed_blocks.fetch_add(1, Ordering::Relaxed);
-            Ok(ptr.as_ptr())
+            Ok(ptr)
         }
     }
 
@@ -598,24 +685,34 @@ impl Arena {
     pub fn snapshot_active_blocks(&self) -> Vec<*mut BlockHeader> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
-            let state = self
-                .contiguous
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .active_blocks
-                .iter()
-                .map(|&idx| {
-                    // SAFETY: `idx < state.num_blocks`.
-                    unsafe {
-                        state
-                            .base
-                            .as_ptr()
-                            .add(idx * BLOCK_SIZE)
-                            .cast::<BlockHeader>()
-                    }
-                })
-                .collect()
+            let mut blocks: Vec<*mut BlockHeader> = {
+                let state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state
+                    .active_blocks
+                    .iter()
+                    .map(|&idx| {
+                        // SAFETY: `idx < state.num_blocks`.
+                        unsafe {
+                            state
+                                .base
+                                .as_ptr()
+                                .add(idx * BLOCK_SIZE)
+                                .cast::<BlockHeader>()
+                        }
+                    })
+                    .collect()
+            };
+            if self.has_overflow_slabs.load(Ordering::Acquire) {
+                let slabs = self
+                    .overflow_slabs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                blocks.extend(slabs.active_blocks.values().map(|b| b.as_ptr()));
+            }
+            blocks
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
@@ -655,72 +752,77 @@ impl Arena {
         }
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
-            let mut state = self
-                .contiguous
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut freed_indices = Vec::with_capacity(freed.len());
+            let mut freed_overflow = Vec::new();
             for &blk in freed {
                 // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
-                let idx = unsafe { (&*blk).block_index as usize };
-                // SAFETY: `blk` is empty and exclusively owned.
-                unsafe {
-                    (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
-                }
-                self.clear_span_cards(idx, 1);
-                freed_indices.push(idx);
-            }
-            // Remove reclaimed blocks from active_blocks in O(active + freed).
-            let mut remove_set: Vec<usize> = freed_indices.clone();
-            remove_set.sort_unstable();
-            state
-                .active_blocks
-                .retain(|idx| remove_set.binary_search(idx).is_err());
-
-            // Keep a hot LIFO cache of single blocks for zero-syscall reuse; coalesce excess!
-            let max_cached_singles = self.max_cached_singles();
-            let do_decommit =
-                decommit_excess && self.should_decommit_excess(state.initialized_blocks);
-            for idx in freed_indices {
-                if state.free_singles.len() < max_cached_singles && !do_decommit {
-                    state.free_singles.push(idx);
+                let block_index = unsafe { (&*blk).block_index };
+                if block_index == u32::MAX {
+                    freed_overflow.push(blk);
                 } else {
-                    if do_decommit {
-                        // SAFETY: block is free; advise OS to drop physical pages to lower RSS.
-                        unsafe {
-                            let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                            if BLOCK_SIZE > 4096 {
-                                libc::madvise(
-                                    ptr.add(4096).cast(),
-                                    BLOCK_SIZE - 4096,
-                                    libc::MADV_DONTNEED,
-                                );
+                    // SAFETY: `blk` is empty and exclusively owned.
+                    unsafe {
+                        (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
+                    }
+                    let idx = block_index as usize;
+                    self.clear_span_cards(idx, 1);
+                    freed_indices.push(idx);
+                }
+            }
+            if !freed_indices.is_empty() {
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Remove reclaimed blocks from active_blocks in O(active + freed).
+                let mut remove_set: Vec<usize> = freed_indices.clone();
+                remove_set.sort_unstable();
+                state
+                    .active_blocks
+                    .retain(|idx| remove_set.binary_search(idx).is_err());
+
+                // Keep a hot LIFO cache of single blocks for zero-syscall reuse; coalesce excess!
+                let max_cached_singles = self.max_cached_singles();
+                let do_decommit =
+                    decommit_excess && self.should_decommit_excess(state.initialized_blocks);
+                for idx in freed_indices {
+                    if state.free_singles.len() < max_cached_singles && !do_decommit {
+                        state.free_singles.push(idx);
+                    } else {
+                        if do_decommit {
+                            // SAFETY: block is free; advise OS to drop physical pages to lower RSS.
+                            unsafe {
+                                let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
+                                if BLOCK_SIZE > 4096 {
+                                    libc::madvise(
+                                        ptr.add(4096).cast(),
+                                        BLOCK_SIZE - 4096,
+                                        libc::MADV_DONTNEED,
+                                    );
+                                }
                             }
                         }
+                        coalesce_free_span(&mut state.free_spans, idx, 1);
                     }
-                    coalesce_free_span(&mut state.free_spans, idx, 1);
                 }
+            }
+            if !freed_overflow.is_empty() {
+                let mut slabs = self
+                    .overflow_slabs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slabs.reclaim_blocks(&freed_overflow, decommit_excess);
             }
             self.committed_blocks
                 .fetch_sub(freed.len(), Ordering::Relaxed);
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
-            let _ = decommit_excess;
             let mut state = self
                 .slabs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &blk in freed {
-                // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
-                unsafe {
-                    (&*blk).reset_for_reuse(BLOCK_STATE_FREE, 1);
-                }
-                if let Some(nn) = NonNull::new(blk) {
-                    state.active_blocks.remove(&(blk as usize));
-                    state.free_blocks.push(nn);
-                }
-            }
+            state.reclaim_blocks(freed, decommit_excess);
             self.committed_blocks
                 .fetch_sub(freed.len(), Ordering::Relaxed);
         }
@@ -763,6 +865,20 @@ impl Arena {
                     _ => false,
                 };
             }
+            if self.has_overflow_slabs.load(Ordering::Acquire) {
+                let offset = header_addr & BLOCK_MASK;
+                if offset >= BLOCK_HEADER_SIZE {
+                    let block_base = header_addr & !BLOCK_MASK;
+                    let state = self
+                        .overflow_slabs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(block) = state.active_blocks.get(&block_base) {
+                        // SAFETY: `block` is an active 64 KiB-aligned overflow slab block.
+                        return unsafe { block.as_ref().is_object_start(offset) };
+                    }
+                }
+            }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
@@ -790,6 +906,42 @@ impl Arena {
         los.iter().any(|entry| entry.header == header)
     }
 
+    fn with_validated_slab_header<R, F: FnOnce(ValidatedHeader<'_>) -> Option<R>>(
+        slabs: &Mutex<SlabState>,
+        header_addr: usize,
+        f: F,
+    ) -> std::result::Result<Option<R>, F> {
+        let offset = header_addr & BLOCK_MASK;
+        if offset < BLOCK_HEADER_SIZE {
+            return Err(f);
+        }
+        let block_base = header_addr & !BLOCK_MASK;
+        let state = slabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(block) = state.active_blocks.get(&block_base) else {
+            return Err(f);
+        };
+        // SAFETY: `block` is an active 64 KiB-aligned slab block protected by `state`.
+        let blk = unsafe { block.as_ref() };
+        let valid = matches!(
+            blk.state.load(Ordering::Acquire),
+            BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL
+        ) && blk.is_object_start(offset);
+        if !valid {
+            return Ok(None);
+        }
+        // SAFETY: `offset < BLOCK_SIZE`, 16-byte aligned, verified active start.
+        let ptr = unsafe {
+            block
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<ObjectHeader>()
+        };
+        Ok(f(ValidatedHeader::Slab(ptr)))
+    }
+
     /// Validates that `header_addr` is a 16-byte-aligned live object start in this arena (Immix
     /// block, arena LOS span, or external LOS) and invokes `f(validated)` while holding the slab
     /// or external-LOS lock when applicable so concurrent reclamation or `dealloc_external_los`
@@ -797,7 +949,7 @@ impl Arena {
     pub(crate) fn with_validated_header<R>(
         &self,
         header_addr: usize,
-        f: impl FnOnce(ValidatedHeader<'_>) -> Option<R>,
+        mut f: impl FnOnce(ValidatedHeader<'_>) -> Option<R>,
     ) -> Option<R> {
         if header_addr == 0 || !header_addr.is_multiple_of(align_of::<ObjectHeader>()) {
             return None;
@@ -838,36 +990,18 @@ impl Arena {
                 };
                 return f(ValidatedHeader::Contiguous(ptr));
             }
+            if self.has_overflow_slabs.load(Ordering::Acquire) {
+                match Self::with_validated_slab_header(&self.overflow_slabs, header_addr, f) {
+                    Ok(result) => return result,
+                    Err(cont) => f = cont,
+                }
+            }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
-            let offset = header_addr & BLOCK_MASK;
-            if offset >= BLOCK_HEADER_SIZE {
-                let block_base = header_addr & !BLOCK_MASK;
-                let state = self
-                    .slabs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(block) = state.active_blocks.get(&block_base) {
-                    // SAFETY: `block` is an active 64 KiB-aligned slab block protected by `state`.
-                    let blk = unsafe { block.as_ref() };
-                    let valid = matches!(
-                        blk.state.load(Ordering::Acquire),
-                        BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL
-                    ) && blk.is_object_start(offset);
-                    if valid {
-                        // SAFETY: `offset < BLOCK_SIZE`, 16-byte aligned, verified active start.
-                        let ptr = unsafe {
-                            block
-                                .as_ptr()
-                                .cast::<u8>()
-                                .add(offset)
-                                .cast::<ObjectHeader>()
-                        };
-                        return f(ValidatedHeader::Slab(ptr));
-                    }
-                    return None;
-                }
+            match Self::with_validated_slab_header(&self.slabs, header_addr, f) {
+                Ok(result) => return result,
+                Err(cont) => f = cont,
             }
         }
         let los = self
@@ -925,8 +1059,7 @@ pub(crate) enum ValidatedHeader<'a> {
     /// Lock-free contiguous 64-bit Unix `mmap` arena Immix block or Arena LOS span.
     #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
     Contiguous(*mut ObjectHeader),
-    /// Non-contiguous slab block held under `Arena::slabs`.
-    #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+    /// Non-contiguous slab block held under `Arena::slabs` or `Arena::overflow_slabs`.
     Slab(*mut ObjectHeader),
     /// External LOS allocation held under `Arena::external_los`.
     ExternalLos(&'a ExternalLosEntry),
@@ -938,7 +1071,6 @@ impl ValidatedHeader<'_> {
         match self {
             #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
             Self::Contiguous(ptr) => *ptr,
-            #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
             Self::Slab(ptr) => *ptr,
             Self::ExternalLos(entry) => entry.header,
         }

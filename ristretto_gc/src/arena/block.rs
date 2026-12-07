@@ -182,6 +182,12 @@ impl BlockHeader {
         for card in &self.cards {
             card.store(CARD_CLEAN, Ordering::Relaxed);
         }
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        if self.block_index == u32::MAX {
+            for card in &self.cards {
+                card.store(CARD_CLEAN, Ordering::Relaxed);
+            }
+        }
         for word in &self.obj_start_bitmap {
             if word.load(Ordering::Relaxed) != 0 {
                 word.store(0, Ordering::Relaxed);

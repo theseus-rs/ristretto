@@ -210,6 +210,55 @@ struct IsolatedRequest {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn build_conformance_gc(jvm_args: &[String]) -> Arc<GarbageCollector> {
+    let mut max_heap_bytes = usize::MAX;
+    let mut initial_heap_bytes = 0usize;
+    for arg in jvm_args {
+        if let Some(spec) = arg.strip_prefix("-Xmx")
+            && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+        {
+            max_heap_bytes = if bytes == 0 { usize::MAX } else { bytes };
+        } else if let Some(spec) = arg.strip_prefix("-Xms")
+            && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+        {
+            initial_heap_bytes = bytes;
+        }
+    }
+    let gc_config = ristretto_gc::ConfigurationBuilder::new()
+        .threads(1)
+        .max_heap_bytes(max_heap_bytes)
+        .initial_heap_bytes(initial_heap_bytes)
+        .build();
+    GarbageCollector::with_config(gc_config)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_memory_arg(builder: ConfigurationBuilder, arg: &str) -> ConfigurationBuilder {
+    if let Some(spec) = arg.strip_prefix("-Xmx")
+        && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+    {
+        return builder.max_heap_size(bytes);
+    }
+    if let Some(spec) = arg.strip_prefix("-Xms")
+        && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+    {
+        return builder.initial_heap_size(bytes);
+    }
+    if let Some(spec) = arg.strip_prefix("-Xss")
+        && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+        && bytes > 0
+    {
+        return builder.max_java_stack_size(bytes);
+    }
+    if let Some(spec) = arg.strip_prefix("-XX:MaxMetaspaceSize=")
+        && let Ok(bytes) = ristretto_vm::parse_memory_size(spec)
+    {
+        return builder.max_metaspace_size(bytes);
+    }
+    builder
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn apply_jvm_args(
     mut builder: ConfigurationBuilder,
     jvm_args: &[String],
@@ -295,6 +344,8 @@ fn apply_jvm_args(
                         builder = builder
                             .add_java_agent(JavaAgent::new(PathBuf::from(jar_path), options));
                     }
+                } else {
+                    builder = apply_memory_arg(builder, arg);
                 }
             }
         }
@@ -573,8 +624,7 @@ fn conformance_isolated_worker() {
     let code = runtime.block_on(async move {
         let cp_refs: Vec<&Path> = request.class_paths.iter().map(PathBuf::as_path).collect();
         let class_path = ClassPath::from(&cp_refs);
-        let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
-        let gc = GarbageCollector::with_config(gc_config);
+        let gc = build_conformance_gc(&request.jvm_args);
         let user_dir = strip_verbatim(&request.source_dir);
         let stdout_path = std::env::var_os(ISOLATED_STDOUT_KEY).expect("isolated Java stdout path");
         let stdout = fs::File::create(stdout_path).expect("open isolated Java stdout");
@@ -2021,8 +2071,8 @@ async fn run_vm_invocation(
     let cp_refs: Vec<&Path> = cps.iter().map(PathBuf::as_path).collect();
     let class_path = ClassPath::from(&cp_refs);
 
-    let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
-    let gc = GarbageCollector::with_config(gc_config);
+    let expanded_jvm_args = expand_case_jvm_args(case);
+    let gc = build_conformance_gc(&expanded_jvm_args);
     let user_dir = strip_verbatim(&case.source_dir);
 
     let mut builder = ConfigurationBuilder::new()

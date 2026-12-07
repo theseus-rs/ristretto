@@ -1,6 +1,4 @@
-#[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
-use super::BLOCK_MASK;
-use super::{Arena, BlockHeader, CARD_CLEAN, CARD_DIRTY, CARD_SHIFT, CARDS_PER_BLOCK};
+use super::{Arena, BLOCK_MASK, BlockHeader, CARD_CLEAN, CARD_DIRTY, CARD_SHIFT, CARDS_PER_BLOCK};
 use crate::header::ObjectHeader;
 use std::sync::atomic::Ordering;
 
@@ -50,9 +48,28 @@ impl Arena {
                     return;
                 }
             }
-            let _ = header_ptr;
-            // External LOS fallback card mark.
-            self.mark_external_los_card(header_ptr);
+            if header_ptr.is_null() {
+                return;
+            }
+            // SAFETY: caller passes a valid live `ObjectHeader`.
+            let hdr = unsafe { &*header_ptr };
+            if hdr.is_external_los() {
+                // External LOS fallback card mark.
+                self.mark_external_los_card(header_ptr);
+                return;
+            }
+            // Overflow slab Immix block (64 KiB-aligned with inline per-block cards).
+            // SAFETY: non-external object outside the contiguous mmap arena lives in a 64 KiB slab.
+            let block = unsafe { BlockHeader::from_interior_ptr(header_ptr.cast::<u8>()) };
+            let offset = if slot_addr != 0 {
+                slot_addr & BLOCK_MASK
+            } else {
+                (header_ptr as usize) & BLOCK_MASK
+            };
+            // SAFETY: `block` is a valid 64 KiB-aligned `BlockHeader`.
+            unsafe {
+                (&*block).mark_inline_card(offset);
+            }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
@@ -113,7 +130,23 @@ impl Arena {
                 }
                 return;
             }
-            self.mark_external_los_card(header_ptr);
+            // SAFETY: caller guarantees `header_ptr` is a valid live `ObjectHeader`.
+            let hdr = unsafe { &*header_ptr };
+            if hdr.is_external_los() {
+                self.mark_external_los_card(header_ptr);
+                return;
+            }
+            // Overflow slab Immix block (64 KiB-aligned with inline per-block cards).
+            // SAFETY: non-external object outside the contiguous mmap arena lives in a 64 KiB slab.
+            let block = unsafe { BlockHeader::from_interior_ptr(header_ptr.cast::<u8>()) };
+            let first_card = (start_addr & BLOCK_MASK) >> CARD_SHIFT;
+            let last_card = (last_addr & BLOCK_MASK) >> CARD_SHIFT;
+            for card_idx in first_card..=last_card {
+                // SAFETY: `block` is a valid aligned `BlockHeader`.
+                unsafe {
+                    (&*block).mark_inline_card(card_idx << CARD_SHIFT);
+                }
+            }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
@@ -167,8 +200,15 @@ impl Arena {
         }
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
-            // SAFETY: `block` is a valid block inside the contiguous arena.
-            let start_block = unsafe { (&*block).block_index as usize };
+            // SAFETY: `block` is a valid block belonging to this arena.
+            let hdr = unsafe { &*block };
+            if hdr.block_index == u32::MAX {
+                if let Some(slot) = hdr.cards.get(card_idx) {
+                    slot.store(CARD_DIRTY, Ordering::Release);
+                }
+                return;
+            }
+            let start_block = hdr.block_index as usize;
             let idx = start_block * CARDS_PER_BLOCK + card_idx;
             if idx < self.card_table_len {
                 // SAFETY: `idx < self.card_table_len`.
@@ -240,8 +280,20 @@ impl Arena {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             const CLEAN_WORD: u64 = u64::from_ne_bytes([CARD_CLEAN; 8]);
-            // SAFETY: `block` is a valid block inside the contiguous arena.
-            let start_block = unsafe { (&*block).block_index as usize };
+            // SAFETY: `block` is a valid block belonging to this arena.
+            let hdr = unsafe { &*block };
+            if hdr.block_index == u32::MAX {
+                for (idx, slot) in hdr.cards.iter().enumerate() {
+                    if slot.load(Ordering::Acquire) == CARD_DIRTY {
+                        slot.store(CARD_CLEAN, Ordering::Release);
+                        if visitor(idx) {
+                            slot.store(CARD_DIRTY, Ordering::Release);
+                        }
+                    }
+                }
+                return;
+            }
+            let start_block = hdr.block_index as usize;
             let first_card = start_block * CARDS_PER_BLOCK;
             let count = span_blocks * CARDS_PER_BLOCK;
             let end_card = (first_card + count).min(self.card_table_len);

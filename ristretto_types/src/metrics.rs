@@ -155,6 +155,47 @@ impl VmMetrics {
             .fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 
+    /// Atomically reserves `total_bytes` of class metadata against `max_metaspace_bytes`
+    /// (`None` for unlimited), recording the class load metrics on success and returning `false`
+    /// without mutating counters if the reservation would exceed the limit.
+    #[must_use]
+    pub fn try_reserve_class_loaded(
+        &self,
+        total_bytes: u64,
+        method_bytes: u64,
+        elapsed_ns: u64,
+        max_metaspace_bytes: Option<u64>,
+    ) -> bool {
+        let Some(limit) = max_metaspace_bytes else {
+            self.record_class_loaded(total_bytes, method_bytes, elapsed_ns);
+            return true;
+        };
+        let mut current = self.loaded_class_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(total_bytes) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.loaded_class_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.total_loaded_classes.fetch_add(1, Ordering::Relaxed);
+        self.method_data_bytes
+            .fetch_add(method_bytes, Ordering::Relaxed);
+        self.class_load_time_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        true
+    }
+
     /// Records class bytecode verification duration.
     pub fn record_class_verified(&self, elapsed_ns: u64) {
         self.class_verify_time_ns

@@ -143,6 +143,11 @@ pub trait VM: Send + Sync {
     /// Get the VM-wide telemetry and management metrics.
     fn metrics(&self) -> &VmMetrics;
 
+    /// Returns the configured maximum metaspace size in bytes (`usize::MAX` if unlimited).
+    fn max_metaspace_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     /// Returns `true` if JIT compilation is enabled for this VM.
     fn is_jit_enabled(&self) -> bool {
         false
@@ -314,6 +319,10 @@ impl<V: VM> VM for Arc<V> {
 
     fn metrics(&self) -> &VmMetrics {
         (**self).metrics()
+    }
+
+    fn max_metaspace_bytes(&self) -> usize {
+        (**self).max_metaspace_bytes()
     }
 
     fn is_jit_enabled(&self) -> bool {

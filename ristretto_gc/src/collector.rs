@@ -224,6 +224,9 @@ struct FlatReferencePtr(*mut ObjectHeader);
 // SAFETY: the registry is mutex-protected and entries are removed before reclamation.
 unsafe impl Send for FlatReferencePtr {}
 
+/// Callback invoked during GC sweep when a handle-registered object is reclaimed.
+pub type HandleReclaimHook = Arc<dyn Fn(i64) + Send + Sync>;
+
 /// Send-safe wrapper for the cold `handle_index` map.
 #[derive(Clone, Copy)]
 struct HandlePtr(*mut ObjectHeader);
@@ -258,7 +261,20 @@ struct PacingState {
 impl PacingState {
     fn new(config: &Configuration) -> Self {
         let initial_trigger = if config.max_heap_bytes == usize::MAX {
-            config.allocation_threshold
+            if config.initial_heap_bytes > 0
+                && config.allocation_threshold == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
+            {
+                config.initial_heap_bytes.max(256 * 1024)
+            } else {
+                config.allocation_threshold
+            }
+        } else if config.initial_heap_bytes > 0
+            && config.allocation_threshold == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
+        {
+            config
+                .initial_heap_bytes
+                .min((config.max_heap_bytes / 2).max(256 * 1024))
+                .max(256 * 1024)
         } else {
             config
                 .allocation_threshold
@@ -339,6 +355,10 @@ pub struct GarbageCollector {
     pending_wakers: Mutex<Vec<Waker>>,
     /// Cold `ObjectId -> *mut ObjectHeader` index for `Gc::as_handle_i64` / `from_handle_rooted`.
     handle_index: RwLock<HashMap<ObjectId, HandlePtr>>,
+    /// Fast flag indicating at least one handle-reclamation hook is registered.
+    has_handle_reclaim_hooks: AtomicBool,
+    /// Callbacks invoked during sweep whenever a handle-registered object is reclaimed.
+    handle_reclaim_hooks: RwLock<Vec<HandleReclaimHook>>,
     /// Registered VM heap owners released on shutdown, deduplicated by pointer address.
     heap_owners: Mutex<HashMap<usize, Weak<dyn HeapOwner>>>,
     /// Aggregate statistics updated at cycle boundaries.
@@ -388,6 +408,21 @@ impl GarbageCollector {
     pub fn with_config(configuration: Configuration) -> Arc<Self> {
         let arena =
             Arena::new(configuration.max_heap_bytes).expect("failed to initialize Immix GC arena");
+        Self::with_config_and_arena(configuration, arena)
+    }
+
+    #[cfg(all(test, unix, target_pointer_width = "64", not(miri)))]
+    #[expect(clippy::expect_used, reason = "test helper constructor")]
+    pub(crate) fn with_config_and_reserved_bytes(
+        configuration: Configuration,
+        reserved_bytes: usize,
+    ) -> Arc<Self> {
+        let arena = Arena::new_with_reserved_bytes(configuration.max_heap_bytes, reserved_bytes)
+            .expect("failed to initialize test Immix GC arena");
+        Self::with_config_and_arena(configuration, arena)
+    }
+
+    fn with_config_and_arena(configuration: Configuration, arena: Arena) -> Arc<Self> {
         #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         let pause_recorder = configuration.pause_recorder.clone();
         let pacing = PacingState::new(&configuration);
@@ -425,6 +460,8 @@ impl GarbageCollector {
             pending_refs: Mutex::new(VecDeque::new()),
             pending_wakers: Mutex::new(Vec::new()),
             handle_index: RwLock::new(HashMap::new()),
+            has_handle_reclaim_hooks: AtomicBool::new(false),
+            handle_reclaim_hooks: RwLock::new(Vec::new()),
             heap_owners: Mutex::new(HashMap::new()),
             stats: Mutex::new(Statistics::default()),
             diagnostics: Arc::new(Counters::default()),
@@ -643,6 +680,15 @@ impl GarbageCollector {
             }
         }
         Ok(())
+    }
+
+    /// Registers a callback invoked during sweep whenever a handle-registered object is reclaimed.
+    pub fn register_handle_reclaim_hook(&self, hook: HandleReclaimHook) {
+        self.handle_reclaim_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hook);
+        self.has_handle_reclaim_hooks.store(true, Ordering::Release);
     }
 
     /// Registers a VM metadata owner whose roots will be released during shutdown.
@@ -1123,6 +1169,12 @@ impl GarbageCollector {
     #[must_use]
     pub fn max_heap_bytes(&self) -> usize {
         self.config.max_heap_bytes
+    }
+
+    /// Returns the configured initial heap size hint in bytes (`0` if unspecified).
+    #[must_use]
+    pub fn initial_heap_bytes(&self) -> usize {
+        self.config.initial_heap_bytes
     }
 
     /// Returns the currently committed arena bytes (clamped to at least live bytes, and at most

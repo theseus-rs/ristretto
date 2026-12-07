@@ -1,7 +1,9 @@
 use anstyle::{AnsiColor, Style};
 use clap::builder::Styles;
 use clap::{ArgAction, ArgGroup, CommandFactory, Parser, ValueEnum};
-use ristretto_vm::{AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec};
+use ristretto_vm::{
+    AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec, parse_memory_size,
+};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -211,6 +213,18 @@ pub struct Arguments {
 
     #[arg(skip)]
     pub vm_args: Vec<String>,
+
+    #[arg(skip)]
+    pub max_heap_size: Option<usize>,
+
+    #[arg(skip)]
+    pub initial_heap_size: Option<usize>,
+
+    #[arg(skip)]
+    pub stack_size: Option<usize>,
+
+    #[arg(skip)]
+    pub max_metaspace_size: Option<usize>,
 }
 
 struct PreprocessedArgs {
@@ -221,6 +235,10 @@ struct PreprocessedArgs {
     jdwp: Option<JdwpOptions>,
     native_agents: Vec<JvmtiAgentSpec>,
     vm_args: Vec<String>,
+    max_heap_size: Option<usize>,
+    initial_heap_size: Option<usize>,
+    stack_size: Option<usize>,
+    max_metaspace_size: Option<usize>,
 }
 
 impl Arguments {
@@ -237,12 +255,26 @@ impl Arguments {
     {
         let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
         let preprocessed = Self::preprocess_and_split_args(raw)?;
+        if let (Some(initial), Some(max)) =
+            (preprocessed.initial_heap_size, preprocessed.max_heap_size)
+            && max > 0
+            && initial > max
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                format!("Initial heap size ({initial}) exceeds maximum heap size ({max})\n"),
+            ));
+        }
         let mut cli = Self::try_parse_from(preprocessed.clap_args)?;
         cli.assertions = preprocessed.assertions;
         cli.java_agents = preprocessed.java_agents;
         cli.jdwp = preprocessed.jdwp;
         cli.native_agents = preprocessed.native_agents;
         cli.vm_args = preprocessed.vm_args;
+        cli.max_heap_size = preprocessed.max_heap_size;
+        cli.initial_heap_size = preprocessed.initial_heap_size;
+        cli.stack_size = preprocessed.stack_size;
+        cli.max_metaspace_size = preprocessed.max_metaspace_size;
         if let Some(trailing) = preprocessed.trailing
             && !trailing.is_empty()
         {
@@ -293,6 +325,10 @@ impl Arguments {
         let mut jdwp = None;
         let mut native_agents = Vec::new();
         let mut vm_args = Vec::new();
+        let mut max_heap_size = None;
+        let mut initial_heap_size = None;
+        let mut stack_size = None;
+        let mut max_metaspace_size = None;
         let Some(program) = arguments.first() else {
             return Ok(PreprocessedArgs {
                 clap_args: arguments,
@@ -302,6 +338,10 @@ impl Arguments {
                 jdwp,
                 native_agents,
                 vm_args,
+                max_heap_size,
+                initial_heap_size,
+                stack_size,
+                max_metaspace_size,
             });
         };
 
@@ -410,6 +450,62 @@ impl Arguments {
                 index += 1;
                 continue;
             }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-Xmx")
+            {
+                let bytes = parse_memory_size(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("Invalid maximum heap size '{flag}': {error}\n"),
+                    )
+                })?;
+                max_heap_size = Some(bytes);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-Xms")
+            {
+                let bytes = parse_memory_size(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("Invalid initial heap size '{flag}': {error}\n"),
+                    )
+                })?;
+                initial_heap_size = Some(bytes);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-Xss")
+            {
+                let bytes = parse_memory_size(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("Invalid thread stack size '{flag}': {error}\n"),
+                    )
+                })?;
+                stack_size = Some(bytes);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-XX:MaxMetaspaceSize=")
+            {
+                let bytes = parse_memory_size(spec).map_err(|error| {
+                    clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!("Invalid maximum metaspace size '{flag}': {error}\n"),
+                    )
+                })?;
+                max_metaspace_size = Some(bytes);
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
 
             let raw_text = raw_arg.to_string_lossy().into_owned();
             let mut normalized = raw_arg.clone();
@@ -431,6 +527,10 @@ impl Arguments {
                         jdwp,
                         native_agents,
                         vm_args,
+                        max_heap_size,
+                        initial_heap_size,
+                        stack_size,
+                        max_metaspace_size,
                     });
                 }
                 if option.starts_with("--jar=")
@@ -448,6 +548,10 @@ impl Arguments {
                         jdwp,
                         native_agents,
                         vm_args,
+                        max_heap_size,
+                        initial_heap_size,
+                        stack_size,
+                        max_metaspace_size,
                     });
                 }
                 option_value = Self::option_takes_value(&command, option);
@@ -466,6 +570,10 @@ impl Arguments {
             jdwp,
             native_agents,
             vm_args,
+            max_heap_size,
+            initial_heap_size,
+            stack_size,
+            max_metaspace_size,
         })
     }
 
@@ -533,6 +641,24 @@ pub fn print_x_help(mut output: impl Write + IsTerminal) -> io::Result<()> {
     writeln!(
         output,
         "    {}-Xint{}             interpreted mode execution only",
+        literal_style.render(),
+        literal_style.render_reset()
+    )?;
+    writeln!(
+        output,
+        "    {}-Xms<size>{}        set initial Java heap size",
+        literal_style.render(),
+        literal_style.render_reset()
+    )?;
+    writeln!(
+        output,
+        "    {}-Xmx<size>{}        set maximum Java heap size (0 = unlimited)",
+        literal_style.render(),
+        literal_style.render_reset()
+    )?;
+    writeln!(
+        output,
+        "    {}-Xss<size>{}        set Java thread stack size",
         literal_style.render(),
         literal_style.render_reset()
     )?;
@@ -864,5 +990,58 @@ mod tests {
         assert!(
             Arguments::try_parse_args(["java", "-Xrunjdwp:transport=invalid", "Main"]).is_err()
         );
+    }
+
+    #[test]
+    fn parse_memory_and_stack_flags() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xms8m",
+            "-Xmx32m",
+            "-Xss512k",
+            "-XX:MaxMetaspaceSize=16m",
+            "Main",
+        ])?;
+        assert_eq!(cli.initial_heap_size, Some(8 * 1024 * 1024));
+        assert_eq!(cli.max_heap_size, Some(32 * 1024 * 1024));
+        assert_eq!(cli.stack_size, Some(512 * 1024));
+        assert_eq!(cli.max_metaspace_size, Some(16 * 1024 * 1024));
+        assert_eq!(
+            cli.vm_args,
+            vec!["-Xms8m", "-Xmx32m", "-Xss512k", "-XX:MaxMetaspaceSize=16m"]
+        );
+
+        // Last-wins and zero = unlimited for -Xmx and -XX:MaxMetaspaceSize.
+        let unlimited = Arguments::try_parse_args([
+            "java",
+            "-Xms32m",
+            "-Xmx16m",
+            "-Xmx0",
+            "-XX:MaxMetaspaceSize=16m",
+            "-XX:MaxMetaspaceSize=0",
+            "Main",
+        ])?;
+        assert_eq!(unlimited.initial_heap_size, Some(32 * 1024 * 1024));
+        assert_eq!(unlimited.max_heap_size, Some(0));
+        assert_eq!(unlimited.max_metaspace_size, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_memory_and_stack_flags() {
+        for argv in [
+            vec!["java", "-Xmx", "Main"],
+            vec!["java", "-Xmx-1m", "Main"],
+            vec!["java", "-Xmx16mb", "Main"],
+            vec!["java", "-Xmsabc", "Main"],
+            vec!["java", "-Xss", "Main"],
+            vec!["java", "-XX:MaxMetaspaceSize=bad", "Main"],
+            vec!["java", "-Xms32m", "-Xmx16m", "Main"],
+        ] {
+            assert!(
+                Arguments::try_parse_args(argv.clone()).is_err(),
+                "expected invalid args {argv:?} to fail"
+            );
+        }
     }
 }

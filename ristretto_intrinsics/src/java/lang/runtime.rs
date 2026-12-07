@@ -41,11 +41,35 @@ pub fn available_processors<T: Thread + 'static>(
     }
 }
 
+fn clamp_i64(bytes: usize) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
 #[intrinsic_method("java/lang/Runtime.freeMemory()J", Any)]
 pub fn free_memory<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let max_heap = gc.max_heap_bytes();
+    if max_heap != usize::MAX {
+        let used = gc.managed_bytes().min(max_heap);
+        let total = gc
+            .committed_heap_bytes()
+            .max(gc.initial_heap_bytes())
+            .max(used)
+            .min(max_heap);
+        let free = total.saturating_sub(used);
+        return Ok(Some(Value::Long(clamp_i64(free))));
+    }
+    let initial = gc.initial_heap_bytes();
+    if initial > 0 {
+        let used = gc.managed_bytes();
+        let total = gc.committed_heap_bytes().max(initial).max(used);
+        let free = total.saturating_sub(used);
+        return Ok(Some(Value::Long(clamp_i64(free))));
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         let mut sys = System::new()
@@ -77,9 +101,14 @@ pub async fn gc<T: Thread + 'static>(
 
 #[intrinsic_method("java/lang/Runtime.maxMemory()J", Any)]
 pub fn max_memory<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let max_heap = vm.garbage_collector().max_heap_bytes();
+    if max_heap != usize::MAX {
+        return Ok(Some(Value::Long(clamp_i64(max_heap))));
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         // Bootstrap queries this value; avoid collecting unrelated CPU and process information.
@@ -141,9 +170,27 @@ pub fn trace_method_calls<T: Thread + 'static>(
 
 #[intrinsic_method("java/lang/Runtime.totalMemory()J", Any)]
 pub fn total_memory<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let max_heap = gc.max_heap_bytes();
+    if max_heap != usize::MAX {
+        let used = gc.managed_bytes().min(max_heap);
+        let total = gc
+            .committed_heap_bytes()
+            .max(gc.initial_heap_bytes())
+            .max(used)
+            .min(max_heap);
+        return Ok(Some(Value::Long(clamp_i64(total))));
+    }
+    let initial = gc.initial_heap_bytes();
+    if initial > 0 {
+        let used = gc.managed_bytes();
+        let total = gc.committed_heap_bytes().max(initial).max(used);
+        return Ok(Some(Value::Long(clamp_i64(total))));
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         let mut sys = System::new()
@@ -282,6 +329,36 @@ mod tests {
         assert!(total_memory >= 1);
         #[cfg(target_family = "wasm")]
         assert_eq!(total_memory, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bounded_heap_memory_reporting() -> Result<()> {
+        let max_bytes: usize = 32 * 1024 * 1024;
+        let initial_bytes: usize = 8 * 1024 * 1024;
+        let configuration = ristretto_vm::ConfigurationBuilder::new()
+            .max_heap_size(max_bytes)
+            .initial_heap_size(initial_bytes)
+            .interpreted(true)
+            .build()?;
+        let vm = ristretto_vm::VM::new(configuration).await?;
+        let thread = ristretto_vm::Thread::new(&Arc::downgrade(&vm), 3);
+
+        let max_val = max_memory(thread.clone(), Parameters::default())?
+            .expect("maxMemory")
+            .as_i64()?;
+        let total_val = total_memory(thread.clone(), Parameters::default())?
+            .expect("totalMemory")
+            .as_i64()?;
+        let free_val = free_memory(thread, Parameters::default())?
+            .expect("freeMemory")
+            .as_i64()?;
+
+        assert_eq!(max_val, i64::try_from(max_bytes)?);
+        assert!(total_val >= i64::try_from(initial_bytes)?);
+        assert!(total_val <= max_val);
+        assert!(free_val >= 0);
+        assert!(free_val <= total_val);
         Ok(())
     }
 }

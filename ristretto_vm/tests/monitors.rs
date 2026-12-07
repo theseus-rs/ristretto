@@ -190,3 +190,202 @@ async fn monitor_wait_cancel_release_and_reclaim() -> Result<()> {
     println!("portable monitor cancellation/reclamation passed");
     Ok(())
 }
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "integration test assertions")]
+async fn monitor_registry_reclaims_monitors_after_gc() -> Result<()> {
+    const EPHEMERAL_IMMIX: usize = 150;
+    const EPHEMERAL_LOS: usize = 10;
+
+    let config = ConfigurationBuilder::new().interpreted(true).build()?;
+    let vm = VM::new(config).await?;
+    let gc = vm.garbage_collector().clone();
+    let thread = Thread::new(&Arc::downgrade(&vm), 3);
+
+    // Keep one synchronized object rooted across GC to verify live monitors survive.
+    let live_obj = Value::try_new_object_async(&gc, Reference::IntArray(vec![7])).await?;
+    let Value::Object(Some(reference)) = &live_obj else {
+        return Err(ristretto_vm::Error::InternalError(
+            "expected object reference".to_string(),
+        ));
+    };
+    let live_id = reference.as_handle_i64();
+    let live_monitor = ristretto_types::VM::monitor_registry(&*vm).monitor(live_id);
+    live_monitor.acquire(thread.id()).await?;
+    assert!(live_monitor.release(thread.id())?);
+    drop(live_monitor);
+
+    gc.collect_full_async().await?;
+    let baseline = ristretto_types::VM::monitor_registry(&*vm).len();
+    assert!(baseline >= 1);
+
+    // Synchronize on 150 short-lived Immix objects and 10 short-lived LOS arrays (>16 KiB).
+    {
+        let mut short_lived = Vec::with_capacity(EPHEMERAL_IMMIX + EPHEMERAL_LOS);
+        for i in 0..EPHEMERAL_IMMIX {
+            let obj =
+                Value::try_new_object_async(&gc, Reference::IntArray(vec![i32::try_from(i)?]))
+                    .await?;
+            let lock = monitor(&vm, &obj)?;
+            lock.acquire(thread.id()).await?;
+            assert!(lock.release(thread.id())?);
+            short_lived.push(obj);
+        }
+        for _ in 0..EPHEMERAL_LOS {
+            let los = Value::try_new_object_async(&gc, Reference::ByteArray(vec![0i8; 32 * 1024]))
+                .await?;
+            let lock = monitor(&vm, &los)?;
+            lock.acquire(thread.id()).await?;
+            assert!(lock.release(thread.id())?);
+            short_lived.push(los);
+        }
+        assert_eq!(short_lived.len(), EPHEMERAL_IMMIX + EPHEMERAL_LOS);
+        let peak = ristretto_types::VM::monitor_registry(&*vm).len();
+        assert!(
+            peak >= baseline + EPHEMERAL_IMMIX + EPHEMERAL_LOS,
+            "expected monitor registry to grow from {baseline} to at least {}, got {peak}",
+            baseline + EPHEMERAL_IMMIX + EPHEMERAL_LOS
+        );
+    }
+
+    // Trigger full GC passes so all short-lived objects are swept and their monitors removed.
+    gc.collect_full_async().await?;
+    gc.collect_full_async().await?;
+
+    let after = ristretto_types::VM::monitor_registry(&*vm).len();
+    assert_eq!(
+        after, baseline,
+        "MonitorRegistry leaked entries after GC: baseline={baseline}, after={after}"
+    );
+    drop(live_obj);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+const VT_WAIT_INTERRUPT_SOURCE: &str = r#"
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class VtWaitInterruptTest {
+    private static void waitInsideHelper(Object lock, CountDownLatch entering) throws InterruptedException {
+        synchronized (lock) {
+            entering.countDown();
+            lock.wait();
+        }
+    }
+
+    public static String run() throws Exception {
+        // 1. Caught InterruptedException + stack trace verification
+        Object lock1 = new Object();
+        CountDownLatch entering1 = new CountDownLatch(1);
+        AtomicReference<Throwable> caughtRef = new AtomicReference<>();
+        Thread vt1 = Thread.ofVirtual().start(() -> {
+            try {
+                waitInsideHelper(lock1, entering1);
+            } catch (InterruptedException e) {
+                if (Thread.currentThread().isInterrupted()) {
+                    caughtRef.set(new AssertionError("interrupt status was not cleared"));
+                    return;
+                }
+                caughtRef.set(e);
+            }
+        });
+        entering1.await();
+        Thread.sleep(30);
+        vt1.interrupt();
+        vt1.join(5000);
+        Throwable caught = caughtRef.get();
+        if (!(caught instanceof InterruptedException)) {
+            throw new AssertionError("expected InterruptedException, got: " + caught);
+        }
+        StackTraceElement[] trace = caught.getStackTrace();
+        boolean sawWait = false;
+        boolean sawHelper = false;
+        for (StackTraceElement el : trace) {
+            if ("java.lang.Object".equals(el.getClassName()) && el.getMethodName().startsWith("wait")) {
+                sawWait = true;
+            }
+            if ("VtWaitInterruptTest".equals(el.getClassName()) && "waitInsideHelper".equals(el.getMethodName())) {
+                if (el.getLineNumber() <= 0) {
+                    throw new AssertionError("invalid line number on caller frame: " + el);
+                }
+                sawHelper = true;
+            }
+        }
+        if (!sawWait || !sawHelper) {
+            throw new AssertionError("unexpected stack trace: sawWait=" + sawWait + ", sawHelper=" + sawHelper);
+        }
+
+        // 2. Uncaught exception triggered from interrupted wait reaches UncaughtExceptionHandler
+        Object lock2 = new Object();
+        CountDownLatch entering2 = new CountDownLatch(1);
+        AtomicReference<Throwable> uncaughtRef = new AtomicReference<>();
+        Thread vt2 = Thread.ofVirtual()
+            .uncaughtExceptionHandler((t, e) -> uncaughtRef.set(e))
+            .start(() -> {
+                try {
+                    waitInsideHelper(lock2, entering2);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException("propagated", e);
+                }
+            });
+        entering2.await();
+        Thread.sleep(30);
+        vt2.interrupt();
+        vt2.join(5000);
+        Throwable uncaught = uncaughtRef.get();
+        if (!(uncaught instanceof RuntimeException) || !(uncaught.getCause() instanceof InterruptedException)) {
+            throw new AssertionError("expected RuntimeException(InterruptedException), got: " + uncaught);
+        }
+        return "ok";
+    }
+}
+"#;
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::panic_in_result_fn, reason = "integration test assertions")]
+async fn virtual_thread_wait_interrupt_caught_and_uncaught_stack_trace() -> Result<()> {
+    let temp =
+        tempfile::tempdir().map_err(|e| ristretto_vm::Error::InternalError(e.to_string()))?;
+    let source_path = temp.path().join("VtWaitInterruptTest.java");
+    std::fs::write(&source_path, VT_WAIT_INTERRUPT_SOURCE)
+        .map_err(|e| ristretto_vm::Error::InternalError(e.to_string()))?;
+
+    let probe_config = ConfigurationBuilder::new()
+        .java_version(ristretto_vm::DEFAULT_JAVA_VERSION)
+        .interpreted(true)
+        .build()?;
+    let probe_vm = VM::new(probe_config).await?;
+    let javac = probe_vm.java_home().join("bin").join("javac");
+    drop(probe_vm);
+
+    let output = std::process::Command::new(&javac)
+        .arg("-g")
+        .arg("-d")
+        .arg(temp.path())
+        .arg(&source_path)
+        .output()
+        .map_err(|e| ristretto_vm::Error::InternalError(format!("javac failed: {e}")))?;
+    assert!(
+        output.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let config = ConfigurationBuilder::new()
+        .java_version(ristretto_vm::DEFAULT_JAVA_VERSION)
+        .class_path(ClassPath::from(&[temp.path()]))
+        .interpreted(true)
+        .build()?;
+    let vm = VM::new(config).await?;
+    let result = vm
+        .try_invoke(
+            "VtWaitInterruptTest",
+            "run()Ljava/lang/String;",
+            &[] as &[Value],
+        )
+        .await?;
+    assert_eq!(result.as_string()?, "ok");
+    Ok(())
+}

@@ -526,6 +526,9 @@ struct ParkState {
     permit: AtomicBool,
     interrupted: AtomicBool,
     notify: Notify,
+    /// Dedicated notifier for `Thread.sleep` wakeups (interrupt / async stop) so
+    /// `LockSupport.unpark` never wakes a sleeping thread prematurely.
+    sleep_notify: Notify,
 }
 
 impl ParkState {
@@ -535,6 +538,7 @@ impl ParkState {
             permit: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             notify: Notify::new(),
+            sleep_notify: Notify::new(),
         }
     }
 }
@@ -943,6 +947,7 @@ impl Thread {
             .store(false, Ordering::Release);
         self.thread_control.pending.store(true, Ordering::Release);
         self.thread_control.notify.notify_waiters();
+        self.park_state.sleep_notify.notify_waiters();
         self.unpark();
     }
 
@@ -1024,7 +1029,8 @@ impl Thread {
     /// Set the thread as interrupted.
     pub fn interrupt(&self) {
         self.park_state.interrupted.store(true, Ordering::SeqCst);
-        self.unpark();
+        self.park_state.sleep_notify.notify_waiters();
+        self.park_state.notify.notify_waiters();
     }
 
     /// Check if the thread is interrupted and clear the interrupt if specified.
@@ -1060,22 +1066,38 @@ impl Thread {
             return false;
         }
 
-        // Register for notification before sleeping
-        let notified = self.park_state.notify.notified();
+        let deadline = Instant::now() + duration;
+        loop {
+            // Register waiter before re-checking interrupt/stop flags to avoid lost wakeups.
+            let notified = self.park_state.sleep_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-        tokio::select! {
-            biased;  // Prefer checking sleep completion first
-
-            () = tokio::time::sleep(duration) => {
-                // Sleep completed normally
-                false
+            if self.is_interrupted(true) {
+                return true;
             }
-            () = notified => {
-                // We were notified; check if it was an interrupt (not an async stop)
-                if self.has_pending_stop() {
-                    false
-                } else {
-                    self.is_interrupted(true)
+            if self.has_pending_stop() {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+
+            tokio::select! {
+                biased;  // Prefer checking sleep completion first
+
+                () = tokio::time::sleep_until(deadline) => {
+                    // Sleep completed normally
+                    return false;
+                }
+                () = notified => {
+                    // Woken by interrupt or async stop; ignore any spurious wakeups.
+                    if self.has_pending_stop() {
+                        return false;
+                    }
+                    if self.is_interrupted(true) {
+                        return true;
+                    }
                 }
             }
         }

@@ -572,6 +572,21 @@ impl Frame {
         self.instruction_index.load(Ordering::Relaxed)
     }
 
+    /// Sets the raw decoded instruction index cursor directly to a valid instruction boundary.
+    #[inline]
+    pub(crate) fn set_instruction_index(&self, index: usize) {
+        self.instruction_index.store(index, Ordering::Relaxed);
+    }
+
+    /// Rewinds the decoded instruction index cursor by one instruction boundary if possible.
+    #[inline]
+    pub(crate) fn rewind_one_instruction(&self) {
+        let idx = self.instruction_index.load(Ordering::Relaxed);
+        if idx > 0 && idx != usize::MAX {
+            self.instruction_index.store(idx - 1, Ordering::Relaxed);
+        }
+    }
+
     /// Get the current program counter in this frame.
     ///
     /// The program counter is the JVM byte offset in the code array of the method

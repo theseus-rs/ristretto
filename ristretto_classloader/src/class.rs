@@ -198,6 +198,8 @@ pub struct Class {
     jfr_excluded: AtomicBool,
     /// True once `JVM.retransformClasses` has installed JFR instrumentation bytecode.
     jfr_instrumented: AtomicBool,
+    /// True once this class's estimated metadata bytes have been charged to VM metaspace.
+    metaspace_charged: AtomicBool,
 }
 
 impl Class {
@@ -378,6 +380,7 @@ impl Class {
             jfr_event_class: AtomicBool::new(false),
             jfr_excluded: AtomicBool::new(false),
             jfr_instrumented: AtomicBool::new(false),
+            metaspace_charged: AtomicBool::new(false),
         }))
     }
 
@@ -659,6 +662,24 @@ impl Class {
             _ => self.array_component_type(),
         };
         Some(component_type)
+    }
+
+    /// Returns `true` if this class has already been charged against VM metaspace.
+    #[must_use]
+    pub fn is_metaspace_charged(&self) -> bool {
+        self.metaspace_charged.load(Ordering::Acquire)
+    }
+
+    /// Atomically claims the one-time metaspace charge for this class.
+    /// Returns `true` if this call won the `false -> true` transition.
+    #[must_use]
+    pub fn try_claim_metaspace_charge(&self) -> bool {
+        !self.metaspace_charged.swap(true, Ordering::AcqRel)
+    }
+
+    /// Reverts a claimed metaspace charge if reservation failed (for example on `OutOfMemoryError`).
+    pub fn clear_metaspace_charge(&self) {
+        self.metaspace_charged.store(false, Ordering::Release);
     }
 
     /// Get the resolved base element definition of an object array.

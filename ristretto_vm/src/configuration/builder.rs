@@ -58,6 +58,9 @@ pub struct ConfigurationBuilder {
     allow_native_memory_access: bool,
     verify_mode: VerifyMode,
     max_java_stack_size: usize,
+    max_heap_size: usize,
+    initial_heap_size: usize,
+    max_metaspace_size: usize,
     // Garbage collector
     garbage_collector: Option<Arc<GarbageCollector>>,
     // JPMS module configuration fields
@@ -117,6 +120,9 @@ impl ConfigurationBuilder {
             allow_native_memory_access: false,
             verify_mode: VerifyMode::default(),
             max_java_stack_size: DEFAULT_MAX_JAVA_STACK_SIZE,
+            max_heap_size: usize::MAX,
+            initial_heap_size: 0,
+            max_metaspace_size: usize::MAX,
             garbage_collector: None,
             module_path: Vec::new(),
             upgrade_module_path: Vec::new(),
@@ -315,6 +321,37 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Set the maximum managed heap size in bytes (`-Xmx`). Passing `0` or `usize::MAX`
+    /// configures an unlimited heap.
+    #[must_use]
+    pub fn max_heap_size(mut self, max_heap_size: usize) -> Self {
+        self.max_heap_size = if max_heap_size == 0 {
+            usize::MAX
+        } else {
+            max_heap_size
+        };
+        self
+    }
+
+    /// Set the initial heap size hint in bytes (`-Xms`). Passing `0` leaves it unspecified.
+    #[must_use]
+    pub fn initial_heap_size(mut self, initial_heap_size: usize) -> Self {
+        self.initial_heap_size = initial_heap_size;
+        self
+    }
+
+    /// Set the maximum metaspace size in bytes (`-XX:MaxMetaspaceSize`). Passing `0` or
+    /// `usize::MAX` configures unlimited metaspace.
+    #[must_use]
+    pub fn max_metaspace_size(mut self, max_metaspace_size: usize) -> Self {
+        self.max_metaspace_size = if max_metaspace_size == 0 {
+            usize::MAX
+        } else {
+            max_metaspace_size
+        };
+        self
+    }
+
     /// Set the garbage collector
     ///
     /// If not set, the VM will create a default garbage collector.
@@ -481,6 +518,12 @@ impl ConfigurationBuilder {
                 "Maximum Java stack size must be at least {JAVA_STACK_SLOT_SIZE} bytes"
             )));
         }
+        if self.max_heap_size != usize::MAX && self.initial_heap_size > self.max_heap_size {
+            return Err(InternalError(format!(
+                "Initial heap size ({}) exceeds maximum heap size ({})",
+                self.initial_heap_size, self.max_heap_size
+            )));
+        }
         let class_path = self.class_path.unwrap_or_else(|| ClassPath::from(&["."]));
 
         let java_home = self.java_home;
@@ -532,6 +575,9 @@ impl ConfigurationBuilder {
             allow_native_memory_access: self.allow_native_memory_access,
             verify_mode: self.verify_mode,
             max_java_stack_size,
+            max_heap_size: self.max_heap_size,
+            initial_heap_size: self.initial_heap_size,
+            max_metaspace_size: self.max_metaspace_size,
             garbage_collector: self.garbage_collector,
             module_path: self.module_path,
             upgrade_module_path: self.upgrade_module_path,
@@ -578,6 +624,9 @@ impl Debug for ConfigurationBuilder {
             )
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
+            .field("max_heap_size", &self.max_heap_size)
+            .field("initial_heap_size", &self.initial_heap_size)
+            .field("max_metaspace_size", &self.max_metaspace_size)
             .field("module_path", &self.module_path)
             .field("upgrade_module_path", &self.upgrade_module_path)
             .field("main_module", &self.main_module)
@@ -1011,5 +1060,41 @@ mod tests {
         assert_eq!(1, config.add_exports().len());
         assert_eq!(1, config.add_opens().len());
         assert_eq!(1, config.patch_modules().len());
+    }
+
+    #[test]
+    fn test_heap_and_metaspace_limits_and_validation() {
+        let default_cfg = ConfigurationBuilder::new().build().unwrap();
+        assert_eq!(default_cfg.max_heap_size(), usize::MAX);
+        assert_eq!(default_cfg.initial_heap_size(), 0);
+        assert_eq!(default_cfg.max_metaspace_size(), usize::MAX);
+
+        let bounded = ConfigurationBuilder::new()
+            .initial_heap_size(8 * 1024 * 1024)
+            .max_heap_size(32 * 1024 * 1024)
+            .max_metaspace_size(16 * 1024 * 1024)
+            .build()
+            .unwrap();
+        assert_eq!(bounded.initial_heap_size(), 8 * 1024 * 1024);
+        assert_eq!(bounded.max_heap_size(), 32 * 1024 * 1024);
+        assert_eq!(bounded.max_metaspace_size(), 16 * 1024 * 1024);
+
+        // Zero means unlimited for max_heap_size and max_metaspace_size.
+        let unlimited = ConfigurationBuilder::new()
+            .initial_heap_size(32 * 1024 * 1024)
+            .max_heap_size(0)
+            .max_metaspace_size(0)
+            .build()
+            .unwrap();
+        assert_eq!(unlimited.max_heap_size(), usize::MAX);
+        assert_eq!(unlimited.max_metaspace_size(), usize::MAX);
+        assert_eq!(unlimited.initial_heap_size(), 32 * 1024 * 1024);
+
+        // Xms > Xmx when Xmx is bounded must fail.
+        let invalid = ConfigurationBuilder::new()
+            .initial_heap_size(64 * 1024 * 1024)
+            .max_heap_size(16 * 1024 * 1024)
+            .build();
+        assert!(invalid.is_err());
     }
 }

@@ -388,3 +388,167 @@ fn ref_process_prunes_foreign_slots_and_flat_refs_after_closing_mark_barriers() 
     }
     gc.clear_foreign_slot(owner_hdr, 16);
 }
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn handle_reclaim_hook_invoked_on_sweep() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let reclaimed = Arc::new(Mutex::new(Vec::new()));
+    let reclaimed_clone = reclaimed.clone();
+    gc.register_handle_reclaim_hook(Arc::new(move |id| {
+        lock(&reclaimed_clone).push(id);
+    }));
+
+    let first = Gc::new(&gc, 123u64).into_rooted();
+    let second = Gc::new(&gc, 456u64).into_rooted();
+    let first_id = first.as_handle_i64();
+    let second_id = second.as_handle_i64();
+    drop(first);
+
+    gc.collect_full()?;
+    {
+        let ids = lock(&reclaimed);
+        assert!(ids.contains(&first_id), "swept handle must trigger hook");
+        assert!(
+            !ids.contains(&second_id),
+            "live handle must not trigger hook"
+        );
+    }
+
+    drop(second);
+    gc.collect_full()?;
+    assert!(lock(&reclaimed).contains(&second_id));
+    Ok(())
+}
+
+#[test]
+fn initial_heap_bytes_config_and_pacing_floor() {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .max_heap_bytes(64 * 1024 * 1024)
+            .initial_heap_bytes(16 * 1024 * 1024)
+            .build(),
+    );
+    assert_eq!(gc.max_heap_bytes(), 64 * 1024 * 1024);
+    assert_eq!(gc.initial_heap_bytes(), 16 * 1024 * 1024);
+    // Initial heap hint must not eagerly commit physical blocks at startup.
+    assert!(gc.arena().committed_blocks() <= 2);
+}
+
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn unbounded_heap_slab_overflow_cards_promotion_and_sweep() -> Result<()> {
+    use crate::arena::BLOCK_SIZE;
+    use crate::sync::RwLock;
+
+    struct InlineSlabPayload {
+        _pad: [u8; 8 * 1024],
+        child: Option<Gc<u64>>,
+    }
+
+    // SAFETY: `InlineSlabPayload` traces, unroots, and re-roots its only GC-managed field (`child`).
+    unsafe impl Trace for InlineSlabPayload {
+        fn trace(&self, collector: &GarbageCollector) {
+            self.child.trace(collector);
+        }
+
+        unsafe fn unroot(&mut self, owner: crate::TraceOwner<'_>) {
+            // SAFETY: forwarded to `child` under the same live traced parent `owner`.
+            unsafe {
+                self.child.unroot(owner);
+            }
+        }
+
+        fn root(&mut self) {
+            self.child.root();
+        }
+    }
+
+    // Bounded heap up to 4 GiB keeps the branchless contiguous JIT card-mark contract.
+    let bounded = GarbageCollector::with_config(
+        Configuration::builder()
+            .max_heap_bytes(16 * 1024 * 1024)
+            .build(),
+    );
+    assert!(bounded.arena().is_always_contiguous());
+
+    // Unbounded heap uses a tiny 2-block (128 KiB) contiguous reservation in this test so we
+    // overflow into 64 KiB slab blocks with inline cards without allocating 2 GiB of RAM.
+    let gc = GarbageCollector::with_config_and_reserved_bytes(
+        Configuration::builder()
+            .max_heap_bytes(usize::MAX)
+            .allocation_threshold(usize::MAX)
+            .promotion_age(1)
+            .build(),
+        2 * BLOCK_SIZE,
+    );
+    assert!(!gc.arena().is_always_contiguous());
+
+    // Fill the 2 contiguous blocks and spill into multiple overflow slab blocks (~8 KiB inline each).
+    let mut holders = Vec::new();
+    let mut overflow_holder = None;
+    for _ in 0..48 {
+        let cell = Gc::new(
+            &gc,
+            RwLock::new(InlineSlabPayload {
+                _pad: [0u8; 8 * 1024],
+                child: None,
+            }),
+        )
+        .into_rooted();
+        let addr = cell.header_ptr() as usize;
+        if !gc.arena().contains_contiguous(addr) && overflow_holder.is_none() {
+            overflow_holder = Some(cell.rooted_clone());
+        }
+        holders.push(cell);
+    }
+    let overflow_holder =
+        overflow_holder.expect("unbounded heap must allocate overflow slab blocks past VA cap");
+    assert!(gc.arena().is_active_header(overflow_holder.header_ptr()));
+    assert_eq!(
+        gc.arena().header_from_payload_addr(
+            ObjectHeader::payload_ptr(overflow_holder.header_ptr()) as usize
+        ),
+        Some(overflow_holder.header_ptr())
+    );
+
+    // Promote the overflow slab block to GEN_OLD via a young collection.
+    gc.retire_idle_and_self_tlabs();
+    gc.run_collection_to_completion(CollectionKind::Young)?;
+    gc.run_collection_to_completion(CollectionKind::Young)?;
+
+    // Store a brand-new GEN_YOUNG child into the GEN_OLD overflow slab holder (inline card barrier!).
+    let young_child = Gc::new(&gc, 0xCAFE_BABEu64).into_rooted();
+    let young_weak = crate::GcWeak::new(&young_child, ReferenceKind::Weak, 0);
+    {
+        let mut guard = overflow_holder.write();
+        guard.child = Some(Gc::clone(&young_child));
+    }
+    drop(young_child);
+
+    // Young GC must scan the overflow slab's inline dirty card and keep `young_child` alive!
+    gc.run_collection_to_completion(CollectionKind::Young)?;
+    assert!(
+        young_weak.upgrade().is_some(),
+        "young object referenced from OLD overflow slab block must survive minor GC"
+    );
+    assert_eq!(
+        overflow_holder.read().child.as_ref().map(|child| **child),
+        Some(0xCAFE_BABE)
+    );
+
+    // Drop all roots and run Full GC; overflow slabs must be cleanly swept and reclaimed.
+    let blocks_before = gc.arena().committed_blocks();
+    drop(overflow_holder);
+    drop(holders);
+    gc.collect_full()?;
+    assert!(young_weak.is_cleared());
+    assert_eq!(gc.statistics()?.live_objects, 0);
+    assert!(gc.arena().committed_blocks() < blocks_before);
+    Ok(())
+}

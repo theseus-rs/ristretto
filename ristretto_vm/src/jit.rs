@@ -403,7 +403,13 @@ impl Compiler {
         inliner: &VmInlineProvider<'_>,
     ) -> ristretto_jit::Result<ristretto_jit::fast::FastFunction> {
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap = crate::fast_jit::flat_heap_abi();
+        let heap = crate::fast_jit::flat_heap_abi(
+            inliner
+                .vm
+                .garbage_collector()
+                .arena()
+                .is_always_contiguous(),
+        );
         // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
         // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
         // only reads immutable class/method metadata and never accesses GC heap objects.
@@ -1073,6 +1079,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let method = &target.method;
         if method.is_native()
             || method.is_abstract()
+            || (!declaring.is_verified() && Thread::should_verify_class(self.vm, declaring))
             || is_stack_sensitive_method(declaring, method)
             || method
                 .access_flags()

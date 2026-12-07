@@ -110,8 +110,6 @@ pub struct Monitor {
     entry_count: Mutex<usize>,
     /// The notification mechanism for wait/notify.
     notify: Notify,
-    /// Count of waiting platform threads to optimize notify.
-    wait_count: AtomicUsize,
     /// Virtual threads blocked waiting to acquire this monitor (JDK 25 JEP 491).
     vt_entry_waiters: Mutex<VecDeque<Value>>,
     /// Virtual threads waiting in `Object.wait` on this monitor (JDK 25 JEP 491).
@@ -135,7 +133,6 @@ impl Monitor {
             owner: Mutex::new(None),
             entry_count: Mutex::new(0),
             notify: Notify::new(),
-            wait_count: AtomicUsize::new(0),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
             vt_wait_set: Mutex::new(VecDeque::new()),
             unblock_queue: None,
@@ -150,7 +147,6 @@ impl Monitor {
             owner: Mutex::new(None),
             entry_count: Mutex::new(0),
             notify: Notify::new(),
-            wait_count: AtomicUsize::new(0),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
             vt_wait_set: Mutex::new(VecDeque::new()),
             unblock_queue: Some(unblock_queue),
@@ -332,14 +328,12 @@ impl Monitor {
     /// # Errors
     /// if the current thread does not own the monitor.
     pub async fn wait(&self, thread_id: u64) -> Result<()> {
-        self.wait_count.fetch_add(1, Ordering::SeqCst);
         // Register for notification before releasing the monitor to prevent lost notifications
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let saved_count = self.release_for_wait(thread_id)?;
         notified.await;
-        self.wait_count.fetch_sub(1, Ordering::SeqCst);
         self.reacquire_after_wait(thread_id, saved_count).await
     }
 
@@ -348,13 +342,11 @@ impl Monitor {
     /// # Errors
     /// if the current thread does not own the monitor.
     pub async fn wait_timeout(&self, thread_id: u64, duration: Duration) -> Result<bool> {
-        self.wait_count.fetch_add(1, Ordering::SeqCst);
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let saved_count = self.release_for_wait(thread_id)?;
         let result = tokio::time::timeout(duration, notified).await;
-        self.wait_count.fetch_sub(1, Ordering::SeqCst);
         self.reacquire_after_wait(thread_id, saved_count).await?;
 
         match result {
@@ -372,7 +364,6 @@ impl Monitor {
     where
         F: Fn() -> bool,
     {
-        self.wait_count.fetch_add(1, Ordering::SeqCst);
         // Register for notification before releasing the monitor to prevent lost notifications
         let notified = self.notify.notified();
         tokio::pin!(notified);
@@ -393,7 +384,6 @@ impl Monitor {
             }
         }
 
-        self.wait_count.fetch_sub(1, Ordering::SeqCst);
         self.reacquire_after_wait(thread_id, saved_count).await?;
         Ok(interrupted)
     }
@@ -412,7 +402,6 @@ impl Monitor {
     where
         F: Fn() -> bool,
     {
-        self.wait_count.fetch_add(1, Ordering::SeqCst);
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -435,7 +424,6 @@ impl Monitor {
             }
         }
 
-        self.wait_count.fetch_sub(1, Ordering::SeqCst);
         self.reacquire_after_wait(thread_id, saved_count).await?;
         Ok(interrupted)
     }
@@ -580,6 +568,7 @@ impl Monitor {
 #[derive(Debug, Default)]
 pub struct MonitorRegistry {
     monitors: Mutex<HashMap<i64, Arc<Monitor>>>,
+    count: AtomicUsize,
     unblock_queue: Arc<VirtualThreadUnblockQueue>,
 }
 
@@ -587,6 +576,18 @@ impl MonitorRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the number of live object monitors currently tracked by this registry.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if no object monitors are currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Get the shared virtual thread unblock queue for this VM.
@@ -598,16 +599,29 @@ impl MonitorRegistry {
     /// Get or create a monitor for the given object identifier.
     pub fn monitor(&self, object_id: i64) -> Arc<Monitor> {
         let mut monitors = self.monitors.lock();
-        monitors
-            .entry(object_id)
-            .or_insert_with(|| Arc::new(Monitor::with_unblock_queue(self.unblock_queue.clone())))
-            .clone()
+        if let Some(existing) = monitors.get(&object_id) {
+            return existing.clone();
+        }
+        let monitor = Arc::new(Monitor::with_unblock_queue(self.unblock_queue.clone()));
+        monitors.insert(object_id, monitor.clone());
+        self.count.store(monitors.len(), Ordering::Release);
+        monitor
     }
 
     /// Cleanup a monitor.
     pub fn remove(&self, object_id: i64) {
-        let mut monitors = self.monitors.lock();
-        if let Some(monitor) = monitors.remove(&object_id) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let removed = {
+            let mut monitors = self.monitors.lock();
+            let entry = monitors.remove(&object_id);
+            if entry.is_some() {
+                self.count.store(monitors.len(), Ordering::Release);
+            }
+            entry
+        };
+        if let Some(monitor) = removed {
             monitor.clear();
         }
     }
@@ -615,11 +629,14 @@ impl MonitorRegistry {
     /// Clear all retained monitor state and queued virtual threads (called on VM shutdown).
     pub fn clear(&self) {
         self.unblock_queue.clear();
-        let mut monitors = self.monitors.lock();
-        for monitor in monitors.values() {
+        let drained: Vec<Arc<Monitor>> = {
+            let mut monitors = self.monitors.lock();
+            self.count.store(0, Ordering::Release);
+            monitors.drain().map(|(_, m)| m).collect()
+        };
+        for monitor in drained {
             monitor.clear();
         }
-        monitors.clear();
     }
 }
 

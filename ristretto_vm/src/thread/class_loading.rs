@@ -239,7 +239,6 @@ impl Thread {
         }
 
         if class.is_linked() {
-            self.verify_class_if_needed(&vm, &class).await?;
             return Ok(class);
         }
         let link_start = ristretto_types::metrics::monotonic_now();
@@ -317,25 +316,11 @@ impl Thread {
 
         class.validate_hierarchy()?;
         drop(derivation_guard);
-        self.verify_class_if_needed(&vm, &class).await?;
         class.finalize_field_layout()?;
-        let method_bytes: u64 = class
-            .methods()
-            .iter()
-            .map(|m| m.code().len() as u64 + 64)
-            .sum();
-        let total_bytes = 256u64
-            .saturating_add((class.class_file().constant_pool.len() as u64).saturating_mul(24))
-            .saturating_add((class.class_file().fields.len() as u64).saturating_mul(48))
-            .saturating_add(method_bytes);
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
-        ristretto_types::VM::metrics(&*vm).record_class_loaded(
-            total_bytes,
-            method_bytes,
-            elapsed_ns,
-        );
+        vm.charge_metaspace_for_class(&class, elapsed_ns)?;
         if !self.debug_exempt
             && vm.jvmti_manager().has_class_events()
             && !class.is_array()
@@ -536,7 +521,13 @@ impl Thread {
     /// if the class initialization fails
     #[async_method]
     pub(crate) async fn initialize_class(&self, class: &Arc<Class>) -> Result<()> {
-        self.vm()?.garbage_collector().register_heap_owner(class);
+        {
+            let vm = self.vm()?;
+            vm.garbage_collector().register_heap_owner(class);
+            // JVMS §5.4 / §5.5: verify bytecode before initialization rather than eagerly during
+            // passive class loading (e.g. reflection signature resolution or `Class.forName(..., false)`).
+            self.verify_class_if_needed(&vm, class).await?;
+        }
         if !self.claim_class_initialization(class).await? {
             return Ok(());
         }
@@ -795,11 +786,12 @@ impl Thread {
     /// if the class cannot be registered
     pub(crate) async fn register_class(&self, class: Arc<Class>) -> Result<()> {
         debug!("register class: {class}");
+        let vm = self.vm()?;
+        vm.charge_metaspace_for_class(&class, 0)?;
         if let Some(loader) = class.class_loader()? {
             loader.register(class).await?;
             return Ok(());
         }
-        let vm = self.vm()?;
         let class_loader_lock = vm.class_loader();
         let class_loader = class_loader_lock.read().await;
         class_loader.register(class).await?;

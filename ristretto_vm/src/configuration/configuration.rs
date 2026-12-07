@@ -46,6 +46,9 @@ pub struct Configuration {
     pub(super) allow_native_memory_access: bool,
     pub(super) verify_mode: VerifyMode,
     pub(super) max_java_stack_size: usize,
+    pub(super) max_heap_size: usize,
+    pub(super) initial_heap_size: usize,
+    pub(super) max_metaspace_size: usize,
     // Garbage collector
     pub(super) garbage_collector: Option<Arc<GarbageCollector>>,
     // JPMS module configuration fields
@@ -258,6 +261,24 @@ impl Configuration {
         self.max_java_stack_size
     }
 
+    /// Returns the configured maximum managed heap size in bytes (`usize::MAX` if unlimited).
+    #[must_use]
+    pub fn max_heap_size(&self) -> usize {
+        self.max_heap_size
+    }
+
+    /// Returns the configured initial heap size hint in bytes (`0` if unspecified).
+    #[must_use]
+    pub fn initial_heap_size(&self) -> usize {
+        self.initial_heap_size
+    }
+
+    /// Returns the configured maximum metaspace size in bytes (`usize::MAX` if unlimited).
+    #[must_use]
+    pub fn max_metaspace_size(&self) -> usize {
+        self.max_metaspace_size
+    }
+
     /// Returns the garbage collector, if one was configured.
     ///
     /// Returns `None` if no garbage collector was explicitly configured,
@@ -430,6 +451,9 @@ impl Debug for Configuration {
             )
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
+            .field("max_heap_size", &self.max_heap_size)
+            .field("initial_heap_size", &self.initial_heap_size)
+            .field("max_metaspace_size", &self.max_metaspace_size)
             .field("module_path", &self.module_path)
             .field("upgrade_module_path", &self.upgrade_module_path)
             .field("main_module", &self.main_module)

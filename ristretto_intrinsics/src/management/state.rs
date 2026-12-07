@@ -117,7 +117,16 @@ pub(crate) struct ManagementState {
 
 impl ManagementState {
     /// Creates a new `ManagementState` seeded with default HotSpot-compatible VM options.
-    pub(crate) fn new(max_heap_bytes: usize, verbose_gc: bool) -> Self {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "seeds default HotSpot-compatible VM flags"
+    )]
+    pub(crate) fn new(
+        max_heap_bytes: usize,
+        initial_heap_bytes: usize,
+        max_metaspace_bytes: usize,
+        verbose_gc: bool,
+    ) -> Self {
         let mut flags = BTreeMap::new();
         let max_heap_val = if max_heap_bytes == usize::MAX {
             // Report a sensible finite fallback if unbounded
@@ -149,9 +158,27 @@ impl ManagementState {
         );
         insert(
             "InitialHeapSize",
-            VmFlagValue::Long(0),
+            VmFlagValue::Long(i64::try_from(initial_heap_bytes).unwrap_or(i64::MAX)),
             false,
-            VmFlagOrigin::Default,
+            if initial_heap_bytes == 0 {
+                VmFlagOrigin::Default
+            } else {
+                VmFlagOrigin::VmCreation
+            },
+        );
+        insert(
+            "MaxMetaspaceSize",
+            VmFlagValue::Long(if max_metaspace_bytes == usize::MAX {
+                i64::MAX
+            } else {
+                i64::try_from(max_metaspace_bytes).unwrap_or(i64::MAX)
+            }),
+            false,
+            if max_metaspace_bytes == usize::MAX {
+                VmFlagOrigin::Default
+            } else {
+                VmFlagOrigin::VmCreation
+            },
         );
         insert(
             "HeapDumpOnOutOfMemoryError",
@@ -217,9 +244,11 @@ impl ManagementState {
     pub(crate) fn for_vm<V: VM + ?Sized>(vm: &V) -> Result<Arc<Self>> {
         let gc = vm.garbage_collector();
         let max_heap = gc.max_heap_bytes();
+        let initial_heap = gc.initial_heap_bytes();
+        let max_metaspace = vm.max_metaspace_bytes();
         let verbose_gc = gc.verbose();
         vm.resource_manager()
-            .get_or_init(|| Self::new(max_heap, verbose_gc))
+            .get_or_init(|| Self::new(max_heap, initial_heap, max_metaspace, verbose_gc))
     }
 
     /// Synchronizes the `PrintGC` VM flag whenever `MemoryMXBean.setVerbose` is called.
