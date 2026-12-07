@@ -2,7 +2,7 @@
 
 use crate::{JavaError, Result};
 use ristretto_classfile::BaseType;
-use ristretto_classloader::gc_object::flat_array_alloc_size;
+use ristretto_classloader::gc_object::{MAX_ARRAY_LENGTH, flat_array_alloc_size};
 use ristretto_classloader::{Class, GcObject, Reference};
 use std::sync::Arc;
 
@@ -30,11 +30,37 @@ impl ArrayNodeBudget {
     }
 }
 
-/// Maximum array length matching `HotSpot`'s `MAX_ARRAY_LENGTH` (`Integer.MAX_VALUE - 2`).
+/// Validates multidimensional array lengths left-to-right.
 ///
-/// Requests above this limit fail immediately with `OutOfMemoryError` without attempting a
-/// multi-gigabyte host allocation.
-const MAX_ARRAY_LENGTH: usize = (i32::MAX - 2) as usize;
+/// Matches `HotSpot`'s `ObjArrayKlass::multi_allocate` order: negative counts throw
+/// `NegativeArraySizeException`, and counts above [`MAX_ARRAY_LENGTH`] throw
+/// `OutOfMemoryError("Requested array size exceeds VM limit")` unless an outer dimension is zero
+/// (in which case inner dimensions are not allocated, though negative inner dimensions are still
+/// rejected).
+///
+/// # Errors
+/// Returns `NegativeArraySizeException` or `OutOfMemoryError` if any dimension is invalid.
+pub fn validate_multianewarray_dimensions(dimensions: &[i32]) -> Result<Vec<usize>> {
+    let mut sizes = Vec::with_capacity(dimensions.len());
+    let mut seen_zero = false;
+    for &dimension in dimensions {
+        if dimension < 0 {
+            return Err(JavaError::NegativeArraySizeException(dimension.to_string()).into());
+        }
+        let size = usize::try_from(dimension)?;
+        if !seen_zero && size > MAX_ARRAY_LENGTH {
+            return Err(JavaError::OutOfMemoryError(
+                "Requested array size exceeds VM limit".to_string(),
+            )
+            .into());
+        }
+        if size == 0 {
+            seen_zero = true;
+        }
+        sizes.push(size);
+    }
+    Ok(sizes)
+}
 
 /// Allocates and initializes Java array elements without aborting on allocation failure.
 ///
@@ -326,5 +352,51 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_validate_multianewarray_dimensions() -> Result<()> {
+        assert_eq!(validate_multianewarray_dimensions(&[2, 3])?, vec![2, 3]);
+        assert_eq!(
+            validate_multianewarray_dimensions(&[0, i32::MAX])?,
+            vec![0, usize::try_from(i32::MAX)?]
+        );
+        assert_eq!(
+            validate_multianewarray_dimensions(&[1, 0, i32::MAX])?,
+            vec![1, 0, usize::try_from(i32::MAX)?]
+        );
+        assert!(matches!(
+            validate_multianewarray_dimensions(&[-1, 1]),
+            Err(Error::JavaError(JavaError::NegativeArraySizeException(_)))
+        ));
+        assert!(matches!(
+            validate_multianewarray_dimensions(&[0, -1]),
+            Err(Error::JavaError(JavaError::NegativeArraySizeException(_)))
+        ));
+        assert!(matches!(
+            validate_multianewarray_dimensions(&[i32::MAX, -1]),
+            Err(Error::JavaError(JavaError::OutOfMemoryError(message)))
+                if message == "Requested array size exceeds VM limit"
+        ));
+        assert!(matches!(
+            validate_multianewarray_dimensions(&[1, i32::MAX]),
+            Err(Error::JavaError(JavaError::OutOfMemoryError(message)))
+                if message == "Requested array size exceeds VM limit"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_flat_array_vm_limit_conversion() {
+        let result = check_array_allocation(
+            &ristretto_gc::GarbageCollector::new(),
+            MAX_ARRAY_LENGTH + 1,
+            1,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::JavaError(JavaError::OutOfMemoryError(message)))
+                if message == "Requested array size exceeds VM limit"
+        ));
     }
 }

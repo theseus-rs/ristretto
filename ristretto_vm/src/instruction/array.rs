@@ -11,6 +11,7 @@ use ristretto_classfile::attributes::ArrayType;
 use ristretto_classloader::{Class, GcObject, Value};
 use ristretto_types::array::{
     ArrayNodeBudget, allocate_null_reference_array_in_async, allocate_primitive_array_in_async,
+    validate_multianewarray_dimensions,
 };
 use std::sync::Arc;
 
@@ -115,17 +116,13 @@ pub(crate) async fn multianewarray(
     let class_name = constant_pool.try_get_class(index)?;
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
 
-    // Pop dimension sizes from stack (in reverse order)
-    let mut dimension_sizes = Vec::new();
+    // Pop dimension sizes from stack (in reverse order), then validate outer-to-inner.
+    let mut raw_dimensions = Vec::with_capacity(usize::from(dimensions));
     for _ in 0..dimensions {
-        let count = stack.pop_int()?;
-        if count < 0 {
-            return Err(NegativeArraySizeException(count.to_string()).into());
-        }
-        let count = usize::try_from(count)?;
-        dimension_sizes.push(count);
+        raw_dimensions.push(stack.pop_int()?);
     }
-    dimension_sizes.reverse();
+    raw_dimensions.reverse();
+    let dimension_sizes = validate_multianewarray_dimensions(&raw_dimensions)?;
 
     let array = create_multidimensional_array(&thread, class, &dimension_sizes, 0).await?;
 

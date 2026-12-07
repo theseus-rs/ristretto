@@ -117,6 +117,9 @@ impl From<ristretto_classloader::Error> for Error {
     fn from(error: ristretto_classloader::Error) -> Self {
         match error {
             ristretto_classloader::Error::GcError(error) => error.into(),
+            ristretto_classloader::Error::ArrayLengthExceedsVmLimit => {
+                JavaError::OutOfMemoryError("Requested array size exceeds VM limit".into()).into()
+            }
             error @ ristretto_classloader::Error::LoadingConstraint(_) => {
                 JavaError::LinkageError(error.to_string()).into()
             }

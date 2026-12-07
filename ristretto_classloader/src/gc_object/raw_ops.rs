@@ -60,12 +60,21 @@ pub const fn primitive_array_element_size(type_id: u32) -> Option<usize> {
     }
 }
 
+/// Maximum array length matching `HotSpot`'s `MAX_ARRAY_LENGTH` (`Integer.MAX_VALUE - 2`).
+///
+/// Requests above this limit fail immediately with `ArrayLengthExceedsVmLimit` without attempting
+/// a multi-gigabyte host allocation.
+pub const MAX_ARRAY_LENGTH: usize = (i32::MAX - 2) as usize;
+
 /// Computes the aligned flat allocation size for an array of `len` elements of `elem_size` bytes.
 ///
 /// # Errors
-/// Returns an out-of-memory error on length/size overflow.
+/// Returns an array-length limit or out-of-memory error on length/size overflow.
 #[inline]
 pub fn flat_array_alloc_size(len: usize, elem_size: usize) -> Result<(usize, u32)> {
+    if len > MAX_ARRAY_LENGTH {
+        return Err(crate::Error::ArrayLengthExceedsVmLimit);
+    }
     let aux = u32::try_from(len).map_err(|_| ristretto_gc::Error::OutOfMemory)?;
     let payload = len
         .checked_mul(elem_size)

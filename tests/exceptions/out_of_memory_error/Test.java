@@ -61,9 +61,39 @@ public class Test {
 
     private static native boolean restoreAddressSpace();
 
+    private static final String[] COMPATIBILITY_CASES = {
+        "limit-boolean",
+        "limit-byte",
+        "limit-char",
+        "limit-short",
+        "limit-int",
+        "limit-long",
+        "limit-float",
+        "limit-double",
+        "limit-reference",
+        "multi-outer-limit",
+        "multi-inner-limit",
+        "multi-reference-limit",
+        "multi-limit-before-negative",
+        "reflect-array",
+        "reflect-multi",
+        "initialization",
+        "native-allocate",
+        "native-reallocate",
+    };
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 0) {
+            for (String name : COMPATIBILITY_CASES) {
+                runCase(name);
+            }
+            return;
+        }
         if (args.length != 1) throw new IllegalArgumentException("Use cargo test -p ristretto_vm --test resource_errors");
-        String name = args[0];
+        runCase(args[0]);
+    }
+
+    private static void runCase(String name) throws Exception {
         // Allocate reporting space before applying pressure. Do not allocate in the catch path.
         reserve = new byte[1024 * 1024];
         Operation operation = operation(name);

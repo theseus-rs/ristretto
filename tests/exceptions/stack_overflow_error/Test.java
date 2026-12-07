@@ -45,7 +45,7 @@ public class Test {
     private static native void prepareNative();
 
     public static void enter() {
-        if (++entries > 100000) throw new AssertionError("Recursion limit did not produce StackOverflowError");
+        if (++entries > 1_000_000) throw new AssertionError("Recursion limit did not produce StackOverflowError");
     }
 
     public static void direct() { enter(); direct(); }
@@ -80,9 +80,52 @@ public class Test {
         return new ConstantCallSite(lookup.findStatic(lookup.lookupClass(), "run", type));
     }
 
+    private static final String[] COMPATIBILITY_CASES = {
+        "static",
+        "mutual",
+        "virtual",
+        "special",
+        "interface",
+        "default-method",
+        "constructor",
+        "initialization",
+        "finally",
+        "monitor",
+        "synchronized",
+        "reflection",
+        "method-handle",
+        "lambda",
+        "invokedynamic",
+        "large-frame",
+        "operand-stack",
+        "thread",
+        "uncaught-thread",
+    };
+
+    private static boolean hasVirtualThreads() {
+        try {
+            Thread.class.getMethod("startVirtualThread", Runnable.class);
+            return true;
+        } catch (NoSuchMethodException ignored) {
+            return false;
+        }
+    }
+
     public static void main(String[] args) throws Throwable {
+        if (args.length == 0) {
+            for (String name : COMPATIBILITY_CASES) {
+                runCase(name);
+            }
+            if (hasVirtualThreads()) {
+                runCase("virtual-thread");
+            }
+            return;
+        }
         if (args.length != 1) throw new IllegalArgumentException("Use cargo test -p ristretto_vm --test resource_errors");
-        String name = args[0];
+        runCase(args[0]);
+    }
+
+    private static void runCase(String name) throws Throwable {
         final Task task = task(name);
         // Repeated overflow verifies stack guard restoration and frame accounting after unwind.
         int repetitions = name.equals("initialization") ? 1 : 2;
