@@ -58,6 +58,8 @@ interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for class file disassembly CLI installation and Rust library usage.
 - **Ristretto `jdb` debugger:** See [ristretto_jdb](https://theseus-rs.github.io/ristretto/ristretto_jdb/)
   for Java compliant JDWP debugging CLI installation and Rust library usage.
+- **Ristretto `jdeprscan` deprecation scanner:** See [ristretto_jdeprscan](https://theseus-rs.github.io/ristretto/ristretto_jdeprscan/)
+  for scanning Java bytecode for deprecated API usages via CLI or Rust library.
 - **Ristretto `jdeps` dependency analyzer:** See [ristretto_jdeps](https://theseus-rs.github.io/ristretto/ristretto_jdeps/)
   for CLI installation and static bytecode dependency analysis APIs.
 - **Ristretto `jfr` recording tool:** See [ristretto_jfr](https://theseus-rs.github.io/ristretto/ristretto_jfr/)
