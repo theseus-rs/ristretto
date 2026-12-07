@@ -356,21 +356,19 @@ impl Tlab {
 
         // 1. If we currently hold a recyclable block, try advancing to its next free-line hole!
         if self.recycling && !self.block.is_null() {
-            while let Some((start_line, end_line)) =
-                // SAFETY: `self.block` is exclusively owned by this TLAB.
-                unsafe { (&*self.block).next_free_hole(self.next_hole_line) }
-            {
+            // SAFETY: `self.block` is exclusively owned by this TLAB.
+            let hole =
+                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, min_bytes) };
+            if let Some((start_line, end_line)) = hole {
                 self.next_hole_line = end_line;
-                let hole_bytes = (end_line - start_line) * LINE_SIZE;
-                if hole_bytes >= min_bytes {
-                    let base = self.block.cast::<u8>();
-                    // SAFETY: lines lie inside `[FIRST_USABLE_LINE..LINES_PER_BLOCK)`.
-                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
-                    // SAFETY: `end_line <= LINES_PER_BLOCK`.
-                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
-                    return Ok(());
-                }
+                let base = self.block.cast::<u8>();
+                // SAFETY: lines lie inside `[FIRST_USABLE_LINE..LINES_PER_BLOCK)`.
+                self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                // SAFETY: `end_line <= LINES_PER_BLOCK`.
+                self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                return Ok(());
             }
+            self.next_hole_line = LINES_PER_BLOCK;
         }
 
         // 2. Retire current block and ensure heap headroom (pacing + bounded assist + budget).
@@ -378,38 +376,88 @@ impl Tlab {
         collector.prepare_tlab_refill(min_bytes, check_budget)?;
         self.alloc_mark_word = collector.current_alloc_mark_word();
 
-        // 3. Prefer a recyclable block first (Immix space reuse), else claim a fresh empty block.
-        while let Some(blk) = collector.arena().acquire_recyclable_block() {
-            // SAFETY: exclusively claimed recyclable block.
-            let hole = unsafe { (&*blk).next_free_hole(FIRST_USABLE_LINE) };
-            if let Some((start_line, end_line)) = hole {
-                let hole_bytes = (end_line - start_line) * LINE_SIZE;
-                if hole_bytes >= min_bytes {
-                    self.block = blk;
-                    self.recycling = true;
-                    self.next_hole_line = end_line;
-                    let base = blk.cast::<u8>();
-                    // SAFETY: valid line bounds inside the 64 KiB block.
-                    self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
-                    // SAFETY: valid line bounds inside the 64 KiB block.
-                    self.limit = unsafe { base.add(end_line * LINE_SIZE) };
-                    slot.active_tlab_block.store(blk, Ordering::Release);
-                    return Ok(());
-                }
-            }
-            // No hole big enough right now; mark full so next sweep can reconsider it.
-            // SAFETY: exclusively claimed block.
-            unsafe {
-                (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release);
-            }
+        // 3. Prefer a recyclable young or sparse old block first (Immix space reuse), else
+        //    claim a fresh empty block.
+        if let Some((blk, start_line, end_line)) = collector
+            .arena()
+            .acquire_recyclable_block_for_size(min_bytes, collector.current_tams_cycle_id())
+        {
+            self.block = blk;
+            self.recycling = true;
+            self.next_hole_line = end_line;
+            let base = blk.cast::<u8>();
+            // SAFETY: valid line bounds inside the 64 KiB block.
+            self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+            // SAFETY: valid line bounds inside the 64 KiB block.
+            self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+            slot.active_tlab_block.store(blk, Ordering::Release);
+            return Ok(());
         }
 
-        // 4. Acquire a fresh empty 64 KiB Immix block (64,512 bytes straight bump span!).
+        // 4. Acquire a fresh empty 64 KiB Immix block (64,000 bytes straight bump span!).
         let blk = collector.acquire_empty_block_with_recovery()?;
         self.block = blk;
         self.recycling = false;
         self.next_hole_line = LINES_PER_BLOCK;
         // Invariant: `blk` is a valid 64 KiB Immix block.
+        self.cursor = BlockHeader::payload_start(blk);
+        self.limit = BlockHeader::payload_end(blk);
+        slot.active_tlab_block.store(blk, Ordering::Release);
+        Ok(())
+    }
+
+    /// Non-blocking refill path used when `allow_recovery == false` (`try_new_once`, async paths):
+    /// reuses remaining holes or recyclable young/old blocks before claiming a fresh empty block,
+    /// without invoking synchronous collection recovery or pacing assists.
+    pub(crate) fn refill_no_recovery(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+        min_bytes: usize,
+    ) -> Result<()> {
+        self.local_refills = self.local_refills.saturating_add(1);
+        self.flush_counters(collector, slot);
+        self.alloc_mark_word = collector.current_alloc_mark_word();
+
+        if self.recycling && !self.block.is_null() {
+            // SAFETY: `self.block` is exclusively owned by this TLAB.
+            let hole =
+                unsafe { (&*self.block).find_free_hole_at_least(self.next_hole_line, min_bytes) };
+            if let Some((start_line, end_line)) = hole {
+                self.next_hole_line = end_line;
+                let base = self.block.cast::<u8>();
+                // SAFETY: lines lie inside `[FIRST_USABLE_LINE..LINES_PER_BLOCK)`.
+                self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                // SAFETY: `end_line <= LINES_PER_BLOCK`.
+                self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                return Ok(());
+            }
+            self.next_hole_line = LINES_PER_BLOCK;
+        }
+
+        self.retire_block(collector, slot);
+        if let Some((blk, start_line, end_line)) = collector
+            .arena()
+            .acquire_recyclable_block_for_size(min_bytes, collector.current_tams_cycle_id())
+        {
+            self.block = blk;
+            self.recycling = true;
+            self.next_hole_line = end_line;
+            let base = blk.cast::<u8>();
+            // SAFETY: valid line bounds inside the 64 KiB block.
+            self.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+            // SAFETY: valid line bounds inside the 64 KiB block.
+            self.limit = unsafe { base.add(end_line * LINE_SIZE) };
+            slot.active_tlab_block.store(blk, Ordering::Release);
+            return Ok(());
+        }
+
+        let blk = collector
+            .arena()
+            .acquire_empty_block(collector.current_tams_cycle_id())?;
+        self.block = blk;
+        self.recycling = false;
+        self.next_hole_line = LINES_PER_BLOCK;
         self.cursor = BlockHeader::payload_start(blk);
         self.limit = BlockHeader::payload_end(blk);
         slot.active_tlab_block.store(blk, Ordering::Release);

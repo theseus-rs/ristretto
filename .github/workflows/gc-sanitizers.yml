@@ -1,0 +1,128 @@
+name: GC sanitizers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ristretto_gc/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/gc-sanitizers.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ristretto_gc/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/gc-sanitizers.yml'
+  schedule:
+    # Weekly sanitizer sweep (Monday 03:00 UTC) to catch toolchain/runtime regressions.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    name: Miri (strict provenance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with Miri
+        run: rustup toolchain install nightly --component miri --component rust-src --no-self-update
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: gc-miri
+          shared-key: gc-miri
+
+      - name: Run Miri strict-provenance unit and integration tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test -p ristretto_gc --lib -- \
+            --skip type_table_registers_past_legacy_65k_cap
+          cargo +nightly miri test -p ristretto_gc \
+            --test old_gen_recycling \
+            --test weak_references \
+            --test immix_core \
+            --test clone_ownership \
+            --test drop_mechanism \
+            --test cycles
+
+      - name: Run Miri exposed-provenance compatibility tests
+        env:
+          MIRIFLAGS: "-Zmiri-permissive-provenance -Zmiri-disable-isolation"
+        run: cargo +nightly miri test -p ristretto_gc --test edge_identity
+
+  loom:
+    name: Loom (concurrency model checking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: gc-loom
+          shared-key: gc-loom
+
+      - name: Run exhaustive Loom concurrency model tests
+        env:
+          RUSTFLAGS: "--cfg loom -D warnings"
+        run: cargo test --release -p ristretto_gc --test loom_concurrency
+
+  tsan:
+    name: TSan (Unix mmap arena)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: gc-tsan
+          shared-key: gc-tsan
+
+      - name: Run TSan on multi-threaded Unix mmap arena stress tests
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1"
+        run: |
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_gc \
+            --test concurrent \
+            --test immix_core \
+            --test old_gen_recycling \
+            --test generational \
+            --test memory_leak_regression

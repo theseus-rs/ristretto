@@ -140,6 +140,7 @@ Immix is non-moving, so no relocation forwarding or pinning bits are required. O
 |  - state, generation, age, stats   |  - 16 B granule-aligned objects          |
 |  - prev_line_bitmap [4 x u64]      |  - bump allocated into contiguous holes  |
 |  - curr_line_bitmap [4 x u64]      |  - zero relocation required              |
+|  - old_line_bitmap  [4 x u64]      |  - sparse GEN_OLD holes recycled in-place|
 |  - cards [128 x u8] (Wasm/Win)     |                                          |
 |  - obj_start_bitmap [64 x u64]     |                                          |
 |  - mark_bitmap      [64 x u64]     |                                          |
@@ -149,9 +150,10 @@ Immix is non-moving, so no relocation forwarding or pinning bits are required. O
 
 ### Key Per-Block Bitmaps
 
-1. **Double-buffered line bitmaps (`prev_line_bitmap`, `curr_line_bitmap`, 32 B each)**:
+1. **Triple line bitmaps (`prev_line_bitmap`, `curr_line_bitmap`, `old_line_bitmap`, 32 B each)**:
    - `prev_line_bitmap` is read exclusively by TLABs scanning for free line holes; bits `0..6` are permanently set to protect the block header.
-   - `curr_line_bitmap` is populated atomically during marking. At sweep time, `publish_swept_lines()` copies `curr_line_bitmap` into `prev_line_bitmap`, eliminating any race between concurrent TLAB hole scanning and concurrent marking.
+   - `curr_line_bitmap` is populated atomically during marking. At sweep time, `publish_swept_lines()` copies `curr_line_bitmap` (or `old_line_bitmap | curr_line_bitmap` for mixed old blocks) into `prev_line_bitmap`, eliminating any race between concurrent TLAB hole scanning and concurrent marking.
+   - `old_line_bitmap` tracks lines occupied by promoted `GEN_OLD` objects so sparse `GEN_OLD` blocks (`live_lines <= RECYCLE_LINE_LIMIT`) can be recycled in place for new young allocations (`has_young_allocs = true`) without moving objects, partitioning `obj_start_bitmap` words into exact old vs. young granule masks during minor sweeps.
 2. **`mark_bitmap` (512 B = 4,096 bits, 1 bit per 16 B granule)**:
    - Cleared on sweepable blocks at cycle start and set atomically via `fetch_or` (`try_mark_granule`) during marking. Because marks live outside `ObjectHeader`, concurrent marking never dirties object cache lines and 2-bit color wraparound bugs are structurally impossible.
 3. **`obj_start_bitmap` (512 B = 4,096 bits, 1 bit per 16 B granule)**:
@@ -175,7 +177,7 @@ Immix is non-moving, so no relocation forwarding or pinning bits are required. O
 Each registered `ExecutionContext` owns a `Tlab` holding `(cursor, limit, block, alloc_mark_word, card_table_bias, satb_active_ptr, safepoint_flag_ptr, shadow_frame_top)` plus local statistics:
 
 1. **Fast bump-pointer path**: Verifies `aligned_size <= limit - cursor`, advances `cursor`, zeroes the payload, writes the 16-byte `ObjectHeader`, and sets the granule bit in `obj_start_bitmap`.
-2. **Hole & block refill**: When the current hole is exhausted, the TLAB scans `prev_line_bitmap` for the next contiguous free-line hole in the same recyclable block; if none remains, it retires the block (`BLOCK_STATE_FULL`), checks pacing/assist thresholds (`prepare_tlab_refill`), and acquires either a recycled block from `arena.recyclable_blocks` or a fresh 64,000-byte empty block.
+2. **Hole & block refill**: When the current hole is exhausted, the TLAB scans `prev_line_bitmap` for the next contiguous free-line hole in the same recyclable block; if none remains, it retires the block (`BLOCK_STATE_FULL`), checks pacing/assist thresholds (`prepare_tlab_refill`), and acquires either a recycled young/mixed block from `arena.recyclable_blocks`, a sparse old block from `arena.recyclable_old_blocks`, or a fresh 64,000-byte empty block.
 
 ### Precise Root Discovery
 
@@ -233,7 +235,7 @@ stateDiagram-v2
     Finishing --> Idle: Reclaim empty blocks & LOS, update stats, schedule follow-up if needed
 ```
 
-1. **`Idle -> RootScan`**: Retires fallback and detached TLABs, increments `active_cycle_id`, snapshots non-`ALLOCATING` blocks into `sweep_blocks` (Young GC skips `GEN_OLD` blocks entirely), clears per-block `mark_bitmap` and `curr_line_bitmap` on sweepable blocks, and enables the SATB barrier (`satb_active = 1`).
+1. **`Idle -> RootScan`**: Retires fallback and detached TLABs, increments `active_cycle_id`, snapshots non-`ALLOCATING` blocks into `sweep_blocks` (Young GC skips pure `GEN_OLD` blocks with `!has_young_allocs`, while sweeping `GEN_YOUNG` and mixed recycled `GEN_OLD` blocks), clears per-block `mark_bitmap` and `curr_line_bitmap` on sweepable blocks, and enables the SATB barrier (`satb_active = 1`).
 2. **`RootScan`**: Executes handshake round 1, scans all 16 `GlobalRoots` shards, and — for Young cycles — scans dirty cards in `GEN_OLD` Immix blocks and `GEN_OLD` LOS objects to find old-to-young references.
 3. **`Marking`**: Traces reachable objects from `mark_queue` (instance `ref_offsets` skipping `referent_offset`, reference arrays, and Rust `Trace` callbacks), setting bits in per-block `mark_bitmap` and `curr_line_bitmap`.
 4. **`Remark`**: Executes handshake round 2 to drain remaining thread-local SATB buffers and stack roots, re-scans `GlobalRoots`, and drains transitive closure.

@@ -245,15 +245,7 @@ impl GarbageCollector {
                     if allow_recovery {
                         tlab.refill(self, slot, aligned, false)?;
                     } else {
-                        tlab.retire_block(self, slot);
-                        let blk = self
-                            .arena
-                            .acquire_empty_block(self.current_tams_cycle_id())?;
-                        tlab.block = blk;
-                        tlab.recycling = false;
-                        tlab.cursor = BlockHeader::payload_start(blk);
-                        tlab.limit = BlockHeader::payload_end(blk);
-                        slot.active_tlab_block.store(blk, Ordering::Release);
+                        tlab.refill_no_recovery(self, slot, aligned)?;
                     }
                 }
                 let _publish_attach = attach_for_publish.then(|| {
@@ -471,15 +463,7 @@ impl GarbageCollector {
                     if allow_recovery {
                         tlab.refill(self, slot, total_size, false)?;
                     } else {
-                        tlab.retire_block(self, slot);
-                        let blk = self
-                            .arena
-                            .acquire_empty_block(self.current_tams_cycle_id())?;
-                        tlab.block = blk;
-                        tlab.recycling = false;
-                        tlab.cursor = BlockHeader::payload_start(blk);
-                        tlab.limit = BlockHeader::payload_end(blk);
-                        slot.active_tlab_block.store(blk, Ordering::Release);
+                        tlab.refill_no_recovery(self, slot, total_size)?;
                     }
                 }
                 let _publish_attach = attach_for_publish.then(|| {

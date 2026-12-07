@@ -1,7 +1,7 @@
 use super::{CollectionKind, CycleStage, GarbageCollector, lock};
 use crate::arena::{
     Arena, BLOCK_HEADER_SIZE, BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BLOCK_STATE_FULL,
-    BlockHeader, DropEntry, GEN_OLD, GEN_YOUNG, RECYCLE_LINE_LIMIT,
+    BlockHeader, DropEntry, GEN_OLD, GEN_YOUNG, LINE_SHIFT, RECYCLE_LINE_LIMIT,
 };
 use crate::header::{ObjectHeader, rust_type_descriptor};
 use crate::identity::ObjectId;
@@ -26,13 +26,14 @@ impl GarbageCollector {
                 continue;
             }
             let generation = hdr.generation.load(Ordering::Acquire);
-            if kind == CollectionKind::Young && generation == GEN_OLD {
+            let has_young_allocs = hdr.has_young_allocs.load(Ordering::Acquire);
+            if kind == CollectionKind::Young && generation == GEN_OLD && !has_young_allocs {
                 continue;
             }
 
             // 1. Drop/finalize any dead `DropEntry` objects in this block (outside locks!).
             if hdr.has_drop_objects.load(Ordering::Acquire) {
-                let dead = Self::extract_dead_drop_entries(hdr);
+                let dead = Self::extract_dead_drop_entries(hdr, kind, generation);
                 for entry in dead {
                     self.destroy_dead_header(entry.header);
                 }
@@ -41,54 +42,25 @@ impl GarbageCollector {
             // 2. O(1) exact accounting diff between pre-sweep allocation and marked survivors!
             let prev_objs = hdr.object_count.load(Ordering::Relaxed) as usize;
             let prev_bytes = hdr.charged_bytes.load(Ordering::Relaxed);
-            let live_objs = hdr.cycle_live_objects.load(Ordering::Relaxed) as usize;
-            let live_bytes = hdr.cycle_live_bytes.load(Ordering::Relaxed);
 
-            let dead_objs = prev_objs.saturating_sub(live_objs);
-            let dead_bytes = prev_bytes.saturating_sub(live_bytes);
+            let (dead_objs, dead_bytes, batch_promoted, is_empty) =
+                if kind == CollectionKind::Young && generation == GEN_OLD {
+                    self.sweep_mixed_old_block_young_cycle(blk, prev_objs, prev_bytes)
+                } else {
+                    self.sweep_block_full_or_young(
+                        blk,
+                        generation,
+                        has_young_allocs,
+                        prev_objs,
+                        prev_bytes,
+                    )
+                };
+
             swept_objects = swept_objects.saturating_add(dead_objs);
             swept_bytes = swept_bytes.saturating_add(dead_bytes);
-
-            hdr.object_count.store(
-                u32::try_from(live_objs).unwrap_or(u32::MAX),
-                Ordering::Relaxed,
-            );
-            hdr.charged_bytes.store(live_bytes, Ordering::Relaxed);
-            hdr.sweep_cycle_id.store(0, Ordering::Release);
-
-            if live_objs == 0 {
+            promoted_objects = promoted_objects.saturating_add(batch_promoted);
+            if is_empty {
                 local_empty.push(blk);
-            } else {
-                // Only promote young blocks to GEN_OLD when they are dense (>= 50% live lines)
-                // OR 100% survived (`dead_objs == 0`, e.g. boot/static blocks). Sparse young
-                // blocks with dead objects keep recycling their empty lines in GEN_YOUNG instead
-                // of bloating OLD and forcing Full GCs!
-                let live_lines = hdr.count_live_lines();
-                let mut current_gen = generation;
-                let mut promoted = false;
-                if generation == GEN_YOUNG {
-                    let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                    let eligible_to_promote = dead_objs == 0 || live_lines >= 128;
-                    if usize::from(next_age) >= self.config.promotion_age && eligible_to_promote {
-                        current_gen = GEN_OLD;
-                        promoted = true;
-                        promoted_objects = promoted_objects.saturating_add(live_objs);
-                    } else if !eligible_to_promote {
-                        hdr.age.store(0, Ordering::Relaxed);
-                    }
-                }
-                if promoted || dead_objs > 0 {
-                    self.sweep_and_optionally_promote_block_objects(blk, promoted);
-                }
-                if promoted {
-                    hdr.generation.store(GEN_OLD, Ordering::Release);
-                }
-                hdr.publish_swept_lines();
-                if current_gen == GEN_YOUNG && live_lines <= RECYCLE_LINE_LIMIT {
-                    self.arena.push_recyclable_block(blk);
-                } else {
-                    hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
-                }
             }
         }
 
@@ -133,7 +105,187 @@ impl GarbageCollector {
         }
     }
 
-    fn extract_dead_drop_entries(blk: &BlockHeader) -> Vec<DropEntry> {
+    /// Sweeps young hole allocations inside a recycled `GEN_OLD` block during a minor cycle,
+    /// leaving promoted `GEN_OLD` objects in `old_line_bitmap` completely untouched.
+    fn sweep_mixed_old_block_young_cycle(
+        &self,
+        blk: *mut BlockHeader,
+        prev_objs: usize,
+        prev_bytes: usize,
+    ) -> (usize, usize, usize, bool) {
+        // SAFETY: `blk` is a valid Immix block exclusively owned by sweep.
+        let hdr = unsafe { &*blk };
+        let old_objs = hdr.old_object_count.load(Ordering::Relaxed) as usize;
+        let old_bytes = hdr.old_charged_bytes.load(Ordering::Relaxed);
+        let young_live_objs = hdr.cycle_live_objects.load(Ordering::Relaxed) as usize;
+        let young_live_bytes = hdr.cycle_live_bytes.load(Ordering::Relaxed);
+
+        let live_objs = old_objs.saturating_add(young_live_objs);
+        let live_bytes = old_bytes.saturating_add(young_live_bytes);
+        let dead_objs = prev_objs.saturating_sub(live_objs);
+        let dead_bytes = prev_bytes.saturating_sub(live_bytes);
+
+        hdr.object_count.store(
+            u32::try_from(live_objs).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        hdr.charged_bytes.store(live_bytes, Ordering::Relaxed);
+        hdr.sweep_cycle_id.store(0, Ordering::Release);
+
+        if live_objs == 0 {
+            return (dead_objs, dead_bytes, 0, true);
+        }
+
+        if young_live_objs == 0 {
+            if dead_objs > 0 {
+                let _ = self.sweep_mixed_old_block_objects(blk, false);
+            }
+            hdr.has_young_allocs.store(false, Ordering::Release);
+            hdr.age.store(0, Ordering::Relaxed);
+            let old_lines = hdr.load_old_lines();
+            hdr.publish_lines_as_prev(old_lines);
+            hdr.clear_mark_bitmap();
+            let live_lines = BlockHeader::count_usable_lines(old_lines);
+            if live_lines <= RECYCLE_LINE_LIMIT {
+                self.arena.push_recyclable_old_block(blk);
+            } else {
+                hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+            }
+            return (dead_objs, dead_bytes, 0, false);
+        }
+
+        let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let promote_young = usize::from(next_age) >= self.config.promotion_age;
+        let promoted = if dead_objs > 0 || promote_young {
+            self.sweep_mixed_old_block_objects(blk, promote_young)
+        } else {
+            0
+        };
+        let combined_lines = hdr.combine_old_and_curr_lines();
+        let live_lines = BlockHeader::count_usable_lines(combined_lines);
+        hdr.publish_lines_as_prev(combined_lines);
+        if promote_young {
+            hdr.old_object_count.store(
+                u32::try_from(live_objs).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
+            hdr.old_charged_bytes.store(live_bytes, Ordering::Relaxed);
+            hdr.store_old_lines(combined_lines);
+            hdr.has_young_allocs.store(false, Ordering::Release);
+            hdr.age.store(0, Ordering::Relaxed);
+            hdr.clear_mark_bitmap();
+            if live_lines <= RECYCLE_LINE_LIMIT {
+                self.arena.push_recyclable_old_block(blk);
+            } else {
+                hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+            }
+        } else if live_lines <= RECYCLE_LINE_LIMIT {
+            self.arena.push_recyclable_block(blk);
+        } else {
+            hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+        }
+        (dead_objs, dead_bytes, promoted, false)
+    }
+
+    /// Sweeps a `GEN_YOUNG` block (on any cycle) or a `GEN_OLD` block (on a Full cycle),
+    /// recycling sparse blocks in both generations (`live_lines <= RECYCLE_LINE_LIMIT`).
+    fn sweep_block_full_or_young(
+        &self,
+        blk: *mut BlockHeader,
+        generation: u8,
+        has_young_allocs: bool,
+        prev_objs: usize,
+        prev_bytes: usize,
+    ) -> (usize, usize, usize, bool) {
+        // SAFETY: `blk` is a valid Immix block exclusively owned by sweep.
+        let hdr = unsafe { &*blk };
+        let live_objs = hdr.cycle_live_objects.load(Ordering::Relaxed) as usize;
+        let live_bytes = hdr.cycle_live_bytes.load(Ordering::Relaxed);
+        let dead_objs = prev_objs.saturating_sub(live_objs);
+        let dead_bytes = prev_bytes.saturating_sub(live_bytes);
+
+        hdr.object_count.store(
+            u32::try_from(live_objs).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        hdr.charged_bytes.store(live_bytes, Ordering::Relaxed);
+        hdr.sweep_cycle_id.store(0, Ordering::Release);
+
+        if live_objs == 0 {
+            return (dead_objs, dead_bytes, 0, true);
+        }
+
+        let live_lines = hdr.count_live_lines();
+        if generation == GEN_YOUNG {
+            // Only promote young blocks to GEN_OLD when they are dense (>= 50% live lines)
+            // OR 100% survived (`dead_objs == 0`, e.g. boot/static blocks). Sparse young
+            // blocks with dead objects keep recycling their empty lines in GEN_YOUNG instead
+            // of bloating OLD and forcing Full GCs!
+            let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let eligible_to_promote = dead_objs == 0 || live_lines >= 128;
+            let promote = usize::from(next_age) >= self.config.promotion_age && eligible_to_promote;
+            if !eligible_to_promote {
+                hdr.age.store(0, Ordering::Relaxed);
+            }
+            let promoted = if promote || dead_objs > 0 {
+                self.sweep_and_optionally_promote_block_objects(blk, promote)
+            } else {
+                0
+            };
+            hdr.publish_swept_lines();
+            if promote {
+                hdr.old_object_count.store(
+                    u32::try_from(live_objs).unwrap_or(u32::MAX),
+                    Ordering::Relaxed,
+                );
+                hdr.old_charged_bytes.store(live_bytes, Ordering::Relaxed);
+                hdr.copy_curr_to_old_lines();
+                hdr.has_young_allocs.store(false, Ordering::Release);
+                hdr.age.store(0, Ordering::Relaxed);
+                hdr.generation.store(GEN_OLD, Ordering::Release);
+                hdr.clear_mark_bitmap();
+                if live_lines <= RECYCLE_LINE_LIMIT {
+                    self.arena.push_recyclable_old_block(blk);
+                } else {
+                    hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+                }
+            } else if live_lines <= RECYCLE_LINE_LIMIT {
+                self.arena.push_recyclable_block(blk);
+            } else {
+                hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+            }
+            return (dead_objs, dead_bytes, promoted, false);
+        }
+
+        // Full GC sweep of a `GEN_OLD` block (either pure old or mixed with young holes).
+        let promoted = if dead_objs > 0 || has_young_allocs {
+            self.sweep_and_optionally_promote_block_objects(blk, has_young_allocs)
+        } else {
+            0
+        };
+        hdr.old_object_count.store(
+            u32::try_from(live_objs).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        hdr.old_charged_bytes.store(live_bytes, Ordering::Relaxed);
+        hdr.copy_curr_to_old_lines();
+        hdr.has_young_allocs.store(false, Ordering::Release);
+        hdr.age.store(0, Ordering::Relaxed);
+        hdr.publish_swept_lines();
+        hdr.clear_mark_bitmap();
+        if live_lines <= RECYCLE_LINE_LIMIT {
+            self.arena.push_recyclable_old_block(blk);
+        } else {
+            hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
+        }
+        (dead_objs, dead_bytes, promoted, false)
+    }
+
+    fn extract_dead_drop_entries(
+        blk: &BlockHeader,
+        kind: CollectionKind,
+        generation: u8,
+    ) -> Vec<DropEntry> {
         let ptr = blk.drop_list.load(Ordering::Acquire);
         if ptr.is_null() {
             return Vec::new();
@@ -143,12 +295,14 @@ impl GarbageCollector {
         let mut entries = lock(&list.entries);
         let mut dead = Vec::new();
         let mut idx = 0;
+        let preserve_old_lines = kind == CollectionKind::Young && generation == GEN_OLD;
         while idx < entries.len() {
             let Some(&entry) = entries.get(idx) else {
                 break;
             };
             let offset = (entry.header as usize) & BLOCK_MASK;
-            if blk.is_granule_marked(offset) {
+            let keep_old = preserve_old_lines && blk.is_old_line(offset >> LINE_SHIFT);
+            if keep_old || blk.is_granule_marked(offset) {
                 idx += 1;
             } else {
                 let removed = entries.swap_remove(idx);
@@ -163,11 +317,17 @@ impl GarbageCollector {
     }
 
     /// O(1) word-wise bitmap sweep: clears all dead bits in `obj_start_bitmap` in 64 plain stores
-    /// (`starts & marks`, zero per-object atomic RMWs!), optionally promoting marked survivors.
-    fn sweep_and_optionally_promote_block_objects(&self, blk: *mut BlockHeader, promote: bool) {
+    /// (`starts & marks`, zero per-object atomic RMWs!), optionally promoting unmarked-old survivors.
+    /// Returns the number of objects newly transitioned from young to old.
+    fn sweep_and_optionally_promote_block_objects(
+        &self,
+        blk: *mut BlockHeader,
+        promote: bool,
+    ) -> usize {
         // SAFETY: `blk` is a valid Immix block exclusively owned by sweep.
         let hdr = unsafe { &*blk };
         let base = blk.cast::<u8>();
+        let mut newly_promoted = 0usize;
         for (word_idx, (start_word, mark_word)) in hdr
             .obj_start_bitmap
             .iter()
@@ -193,13 +353,66 @@ impl GarbageCollector {
                         // SAFETY: `offset` came from `obj_start_bitmap` inside `blk`.
                         unsafe {
                             let obj_hdr = base.add(offset).cast::<ObjectHeader>();
-                            (&*obj_hdr).set_old();
-                            self.arena.mark_card_for_addr(obj_hdr, 0);
+                            if !(&*obj_hdr).is_old() {
+                                (&*obj_hdr).set_old();
+                                self.arena.mark_card_for_addr(obj_hdr, 0);
+                                newly_promoted += 1;
+                            }
                         }
                     }
                 }
             }
         }
+        newly_promoted
+    }
+
+    /// Word-wise mixed-generation bitmap sweep for a recycled `GEN_OLD` block during a minor cycle:
+    /// preserves all `obj_start_bitmap` bits in `old_line_bitmap`, sweeps dead bits in young hole
+    /// lines (`!old_mask`), and optionally promotes surviving young objects in place.
+    fn sweep_mixed_old_block_objects(&self, blk: *mut BlockHeader, promote_young: bool) -> usize {
+        // SAFETY: `blk` is a valid Immix block exclusively owned by sweep.
+        let hdr = unsafe { &*blk };
+        let base = blk.cast::<u8>();
+        let mut newly_promoted = 0usize;
+        for (word_idx, (start_word, mark_word)) in hdr
+            .obj_start_bitmap
+            .iter()
+            .zip(hdr.mark_bitmap.iter())
+            .enumerate()
+        {
+            let starts = start_word.load(Ordering::Acquire);
+            if starts == 0 {
+                continue;
+            }
+            let old_mask = hdr.old_granule_mask(word_idx);
+            let marks = mark_word.load(Ordering::Acquire);
+            let live_old = starts & old_mask;
+            let live_young = (starts & !old_mask) & marks;
+            let live = live_old | live_young;
+            if live != starts {
+                start_word.store(live, Ordering::Release);
+            }
+            if promote_young {
+                let mut mask = live_young;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let offset = (word_idx * 64 + bit) << crate::header::GRANULE_SHIFT;
+                    if (BLOCK_HEADER_SIZE..BLOCK_SIZE).contains(&offset) {
+                        // SAFETY: `offset` came from `obj_start_bitmap` inside `blk`.
+                        unsafe {
+                            let obj_hdr = base.add(offset).cast::<ObjectHeader>();
+                            if !(&*obj_hdr).is_old() {
+                                (&*obj_hdr).set_old();
+                                self.arena.mark_card_for_addr(obj_hdr, 0);
+                                newly_promoted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        newly_promoted
     }
 
     #[expect(
