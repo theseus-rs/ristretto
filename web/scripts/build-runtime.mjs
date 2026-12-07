@@ -17,6 +17,7 @@ import { zipSync } from 'fflate';
 import { licenses } from './licenses.mjs';
 import jdks from '../jdks.json' with { type: 'json' };
 import { buildLanguages } from './build-languages.mjs';
+import { validateManifestAssets } from './manifest-assets.mjs';
 import { optimizeRunner } from './optimize-runner.mjs';
 import { wasiReleaseDirectory } from './wasi-release.mjs';
 
@@ -205,15 +206,7 @@ writeFileSync(
   licenses(root, playground) + notices.join('\n\n') + '\n',
 );
 writeFileSync(join(generated, 'runtime-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-const allAssets = [
-  ...Object.values(manifest.files),
-  ...Object.values(manifest.jdks),
-  ...Object.values(manifest.languages),
-];
-for (const item of allAssets) {
-  if (item.size >= 100 * 1024 * 1024)
-    throw new Error(`Asset exceeds GitHub's file limit: ${item.file}`);
-}
+const allAssets = validateManifestAssets(manifest);
 console.log(
   `Runtime assets: ${(allAssets.reduce((sum, item) => sum + item.size, 0) / 1024 / 1024).toFixed(1)} MiB`,
 );

@@ -82,17 +82,14 @@ if (!process.argv.includes('--child')) {
     },
   });
   const { createEngine } = await import('../shared/engine.ts');
+  const { resolveRuntimeAssets } = await import('../shared/manifest.ts');
   const { examples } = await import('../playground/examples.ts');
   const { default: manifest } = await import('../generated/runtime-manifest.json', {
     with: { type: 'json' },
   });
   const target = process.argv[2];
-  const entries = {
-    ...manifest.files,
-    'jdk.zip': manifest.jdks[25],
-    'language.zip': manifest.languages[target],
-  };
-  const assets = Object.entries(entries).map(([name, entry]) => [
+  const javaVersion = manifest.languages[target].javaVersion;
+  const assets = resolveRuntimeAssets(manifest, javaVersion, target).map(([name, entry]) => [
     name,
     new Uint8Array(readFileSync(new URL(`../public/runtime/${entry.file}`, import.meta.url))),
   ]);
@@ -109,7 +106,7 @@ if (!process.argv.includes('--child')) {
     action,
     language: target.startsWith('scala') ? 'scala' : target,
     scalaVersion: target === 'scala2' ? '2.13' : '3',
-    javaVersion: 25,
+    javaVersion,
     className: 'Main',
     source: examples[target].hello.source,
   });

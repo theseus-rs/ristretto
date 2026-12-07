@@ -67,10 +67,13 @@ Additional checks:
 
 ## Runtime and limits
 
-- The first action downloads the selected JDK and a shared WebAssembly engine. Assets are verified
-  with SHA-256 and cached in memory, including for offline use. Browser storage retains assets
-  across visits when available. Reloading the site still requires a connection.
-- Files exist only in memory under `/jdk`, `/languages`, `/workspace`, and `/tmp`. Programs cannot access host
+- The first action downloads the selected JDK, any language archives (for example, Kotlin's
+  compiler archive and shared `jdk-25-api.zip`), and a shared WebAssembly engine. Each archive is
+  verified with SHA-256 and cached independently in memory and browser storage when available, so
+  shared archives survive compiler upgrades and offline reuse. Reloading the site still requires a
+  connection.
+- Files exist only in memory under `/jdk`, `/languages` (merging all archives configured for the
+  selected language), `/workspace`, and `/tmp`. Programs cannot access host
   files or environment variables. Java allocations are reclaimed cooperatively during browser and
   WASI runs by Ristretto's Generational Immix GC (driven via `gc.step()` without requiring
   background threads or shared WebAssembly memory).
