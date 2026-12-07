@@ -50,7 +50,7 @@ gc.start();
 - `incremental_step_size`: Default `1_000` work units per incremental step.
 - `diagnostics(true)`: Enables allocation-free timing and contention counters via `gc.diagnostics()` (disabled by default).
 - `predictive_collection(true)`: Opts in to sampled full-cycle headroom prediction on bounded heaps (disabled by default).
-- `Configuration::pause_recorder`: Optional `Arc<PauseRecorder>` field available on Linux when the `pause-recorder` feature is enabled.
+- `Configuration::pause_recorder`: Optional `Arc<PauseRecorder>` field available when the `pause-recorder` feature is enabled (cross-platform via `clock::monotonic_time_ns`).
 
 ## Embedding & Root Discipline
 
@@ -65,7 +65,7 @@ gc.start();
 
 | Feature | Description | Default |
 |---|---|---|
-| `pause-recorder` | Linux-only preallocated `CLOCK_MONOTONIC` pause & collection-boundary recorder (`PauseRecorder`) | No |
+| `pause-recorder` | Cross-platform preallocated mutator stall & collection-boundary recorder (`PauseRecorder`) | No |
 
 ## License
 

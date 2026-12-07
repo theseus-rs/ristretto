@@ -97,11 +97,7 @@ struct Record {
 #[derive(Default)]
 pub(crate) struct Recorder {
     records: Mutex<AHashMap<usize, Record>>,
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     pub(crate) measurement: crate::execution_measurement::State,
 }
 
@@ -218,11 +214,7 @@ impl Recorder {
 
     fn update(&self, class: &Class, method: &Arc<Method>, update: impl FnOnce(&mut Record)) {
         let mut records = self.records.lock();
-        #[cfg(all(
-            feature = "execution-measurement",
-            target_os = "linux",
-            target_has_atomic = "64"
-        ))]
+        #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
         if !self.measurement.admit_method(
             records.len(),
             records.contains_key(&(Arc::as_ptr(method) as usize)),
@@ -348,11 +340,7 @@ impl Recorder {
                 Ok(code_bytes) => {
                     r.data.compilation_successes += 1;
                     r.data.compilation_state = "compiled";
-                    #[cfg(all(
-                        feature = "execution-measurement",
-                        target_os = "linux",
-                        target_has_atomic = "64"
-                    ))]
+                    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
                     if !self
                         .measurement
                         .admit_function(r.compiled_code_sizes.len(), code_bytes)
@@ -364,11 +352,7 @@ impl Recorder {
                 Err(error) => {
                     r.data.compilation_failures += 1;
                     r.data.compilation_state = "failed";
-                    #[cfg(all(
-                        feature = "execution-measurement",
-                        target_os = "linux",
-                        target_has_atomic = "64"
-                    ))]
+                    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
                     if !self.measurement.admit_error(error.len()) {
                         return;
                     }
@@ -378,11 +362,7 @@ impl Recorder {
         });
     }
 
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     pub(crate) fn arm_measurement(
         &self,
         limits: crate::execution_measurement::Limits,
@@ -503,11 +483,7 @@ mod tests {
         )?)
     }
 
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     mod measurement_tests {
         use super::*;
         use crate::execution_measurement::Limits;

@@ -72,9 +72,18 @@ and `Generational Shenandoah`).
 | `allocation` peak RSS (saturation)        |                        101.7 MiB |       **82.9 MiB** |            108.5 MiB | **6.2%** lower than ZGC, 1.23× G1                          |
 | `roots` peak RSS (saturation)             |                        134.6 MiB |       **83.3 MiB** |            108.8 MiB | 1.24× ZGC, 1.62× G1                                        |
 | `mixed` peak RSS (saturation)             |                        138.4 MiB |       **95.1 MiB** |            108.6 MiB | 1.27× ZGC, 1.46× G1                                        |
-| `reference-array` peak RSS (saturation)   |                        149.4 MiB |       **81.8 MiB** |            108.5 MiB | 1.38× ZGC, 1.83× G1                                        |
-| Global STW pause audit                    |                 **0 STW events** |                  — |                    — | 0 global STW pauses across **57,841** audited GCs          |
-| WASM/WASI (`wasm32-wasip2`, 0 GC threads) | **22.0 µs** (`allocation` p99.9) |                  — |                    — | **30/30** passed, sub-300 µs p99.9, **63.4–100.1 MiB** RSS |
+| `reference-array` peak RSS (saturation)    |                           149.4 MiB |          **81.8 MiB** |               108.5 MiB | 1.38× ZGC, 1.83× G1 (`2×` arena commit headroom)                                        |
+| Max mutator stall vs. HotSpot GC STW*      | **0.28–5.06 ms** (`service_max_us`) |  2.78–8.33 ms (STW)   |    0.01–0.03 ms (STW)   | No global STW rendezvous by design; **5.69 ms** max sched response on `reference-array` |
+| WASM/WASI (`wasm32-wasip3`, 0 GC threads)  |    **140–541 µs** (scheduled p99.9) |                     — |                       — | **30/30** passed, 0 unfinished, **99.0–145.8 MiB** RSS (Wasmtime 48.0.11, M3 Max)       |
+
+*\* Methodology note: HotSpot rows report `-Xlog:gc*` GC-phase global STW pauses (omitting safepoint
+rendezvous), whereas Ristretto has no global STW rendezvous and instead incurs per-mutator stalls
+(`handshake_self_scan`, `allocation_assist`, `make_room_recovery`, measured via
+`--features pause-recorder`). The four core allocating workloads run a single mutator with `<7%`
+retained live set (`reference-array` writes 2 of 4,097 slots, favoring selective card-tracked
+re-zeroing) and trade `~1.2–1.8×` G1 peak RSS (`2×` arena commit headroom) for low nursery tail
+latency; `GcBench.java` also includes `multi-thread` and `fragmentation` (~32% live set, dense
+arrays) stress workloads.*
 
 See [benchmarks/gc/PERFORMANCE.md](benchmarks/gc/PERFORMANCE.md) for the complete dataset, all six
 OpenJDK 25 collectors, WASI/Wasmtime benchmarks, peak RSS, and full reproduction instructions.

@@ -75,7 +75,7 @@ flowchart TB
 | `gc.rs`, `root_guard.rs` | Rust `Gc<T>` smart pointer (`Owner::Root` via `triomphe::Arc` vs `Owner::Edge` with SATB deletion barrier) and RAII `GcRootGuard<T>`. |
 | `cell.rs` | Managed `cell::RwLock<T>` guards with thread-local `GUARD_DEPTH` tracking and automatic mutation barrier publication on write-guard drop. |
 | `weak.rs`, `finalizer.rs` | `ReferenceKind` (`Soft`, `Weak`, `Final`, `Phantom`, `PhantomRetained`), `GcWeak<T>`, `FlatWeak`, and `Finalize` trait. |
-| `config.rs`, `diagnostics.rs`, `clock.rs`, `pause_recorder.rs` | `Configuration` / `ConfigurationBuilder`, `Statistics`, allocation-free `Diagnostics`, monotonic clock abstraction, and feature-gated Linux `PauseRecorder`. |
+| `config.rs`, `diagnostics.rs`, `clock.rs`, `pause_recorder.rs` | `Configuration` / `ConfigurationBuilder`, `Statistics`, allocation-free `Diagnostics`, monotonic clock abstraction, and feature-gated cross-platform `PauseRecorder`. |
 | `identity.rs`, `sync.rs`, `trace_owner.rs`, `trace_impls.rs` | Monotonic non-reused 64-bit `ObjectId` (TLS batch of 64), cross-target locks, `TraceOwner`, and standard `Trace` implementations. |
 
 ---

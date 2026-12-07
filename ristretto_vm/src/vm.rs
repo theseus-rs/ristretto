@@ -315,11 +315,7 @@ impl VM {
     /// method-entry overhead remains present and is not performance-qualified.
     /// # Errors
     /// Rejects rearming, invalid limits, or an existing profile beyond the limits.
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     pub fn arm_execution_measurement(
         &self,
         limits: crate::execution_measurement::Limits,
@@ -328,11 +324,7 @@ impl VM {
     }
 
     /// Takes the terminal or incomplete measurement packet once, without invoking Java.
-    #[cfg(all(
-        feature = "execution-measurement",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
     #[must_use]
     pub fn take_execution_measurement(&self) -> crate::execution_measurement::Capture {
         self.execution_recorder.measurement.take()

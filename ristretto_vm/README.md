@@ -61,7 +61,7 @@ The following features are available:
 | `audio`                  | Enables `javax.sound` support                                                      | Yes      |
 | `execution-measurement`  | Combines `execution-profile` and `pause-recorder` for bounded measurement windows  | No       |
 | `execution-profile`      | Enables opt-in JIT/interpreter method execution profiling                          | No       |
-| `pause-recorder`         | Enables Linux-only bounded pause telemetry recorder for zero-STW audits            | No       |
+| `pause-recorder`         | Enables cross-platform bounded mutator stall telemetry recorder                    | No       |
 | `startup-trace`          | Enables startup tracing                                                            | No       |
 | `tls-native-tls`         | Enables Native TLS support                                                         | No       |
 | `tls-rustls-aws-lc-rs`   | Enables Rustls with the AWS-LC crypto provider                                     | No       |

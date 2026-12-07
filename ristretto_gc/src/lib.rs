@@ -31,11 +31,7 @@ pub mod handshake;
 #[doc(hidden)]
 pub mod header;
 mod identity;
-#[cfg(all(
-    feature = "pause-recorder",
-    target_os = "linux",
-    target_has_atomic = "64"
-))]
+#[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
 pub mod pause_recorder;
 mod root_guard;
 #[doc(hidden)]

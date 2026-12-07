@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 # Stable display order, human labels, and colorblind-safe palette (Okabe-Ito + slate).
 RUNTIME_META = {
     "ristretto-candidate-jit": ("Ristretto Immix JIT", "#0072b2", True),
-    "wasm-candidate": ("Ristretto WASI (wasm32)", "#0072b2", True),
+    "wasm-candidate": ("Ristretto WASI (wasm32-wasip3)", "#0072b2", True),
     "ristretto-candidate": ("Ristretto Native (Interp)", "#0284c7", True),
     "g1": ("OpenJDK G1", "#e69f00", False),
     "g1-int": ("OpenJDK G1 (-Xint)", "#e69f00", False),
@@ -39,6 +39,8 @@ WORKLOAD_LABELS = {
     "roots": "Roots (16-node linked list)",
     "mixed": "Mixed (32 B–4 KiB + 1 MiB LOS)",
     "reference-array": "Reference Array (4097 Object[])",
+    "multi-thread": "Multi-Thread (4 mutators, shared graph)",
+    "fragmentation": "Fragmentation (~32% live set + dense arrays)",
 }
 
 WORKLOAD_SHORT = {
@@ -47,6 +49,8 @@ WORKLOAD_SHORT = {
     "roots": "roots",
     "mixed": "mixed",
     "reference-array": "ref-array",
+    "multi-thread": "multi-thread",
+    "fragmentation": "fragmentation",
 }
 
 FONT_FAMILY = "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
@@ -160,8 +164,13 @@ def footer_text(env):
     secs = env.get("seconds", "?")
     reps = env.get("repeats", "?")
     cpus = env.get("cpus", [])
+    affinity_note = (
+        f"Pinned CPUs {cpus}"
+        if env.get("cpu_affinity_enforced", True)
+        else f"Unpinned ({len(cpus)} ActiveProcessorCount)"
+    )
     return (
-        f"Host: {cpu} • Pinned CPUs {cpus} • {heap} MiB heap • "
+        f"Host: {cpu} • {affinity_note} • {heap} MiB heap • "
         f"{secs}s measured / {env.get('warmup', '?')}s warmup • {reps}-run median (min–max whiskers)"
     )
 

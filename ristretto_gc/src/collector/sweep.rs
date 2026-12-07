@@ -356,11 +356,7 @@ impl GarbageCollector {
         let (cycle_started_at, used_before, committed_before, duration) = duration;
         let ended_at = crate::diagnostics::now();
 
-        #[cfg(all(
-            feature = "pause-recorder",
-            target_os = "linux",
-            target_has_atomic = "64"
-        ))]
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         if let Some(recorder) = &self.pause_recorder {
             recorder.collection_completed();
         }

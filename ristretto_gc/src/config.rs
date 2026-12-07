@@ -7,12 +7,8 @@ const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 1_000;
 /// Configuration for the garbage collector.
 #[derive(Debug, Clone)]
 pub struct Configuration {
-    /// Linux pause telemetry recorder, preallocated before collector construction.
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    /// Cross-platform mutator stall telemetry recorder, preallocated before collector construction.
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     pub pause_recorder: Option<std::sync::Arc<crate::pause_recorder::PauseRecorder>>,
     /// Enable detailed timing and diagnostic counters. Disabled to avoid diagnostic overhead.
     pub diagnostics: bool,
@@ -45,11 +41,7 @@ impl Default for Configuration {
     /// - `full_collection_interval` to 16 young cycles
     fn default() -> Self {
         Self {
-            #[cfg(all(
-                feature = "pause-recorder",
-                target_os = "linux",
-                target_has_atomic = "64"
-            ))]
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder: None,
             diagnostics: false,
             predictive_collection: false,
@@ -189,11 +181,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn build(self) -> Configuration {
         Configuration {
-            #[cfg(all(
-                feature = "pause-recorder",
-                target_os = "linux",
-                target_has_atomic = "64"
-            ))]
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder: None,
             diagnostics: self.diagnostics,
             predictive_collection: self.predictive_collection,

@@ -25,7 +25,7 @@ exclude = [
 workspace = true
 
 [features]
-# Linux-only bounded pause telemetry recorder for zero-STW verification.
+# Cross-platform bounded mutator stall telemetry recorder (`clock::monotonic_time_ns`).
 pause-recorder = []
 
 [dependencies]

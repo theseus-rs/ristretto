@@ -340,12 +340,8 @@ pub struct GarbageCollector {
     /// Native background collector worker join handles.
     #[cfg(not(target_family = "wasm"))]
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
-    /// Optional Linux pause recorder (feature-gated).
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    /// Optional cross-platform mutator stall recorder (feature-gated).
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     pause_recorder: Option<Arc<crate::pause_recorder::PauseRecorder>>,
 }
 
@@ -380,11 +376,7 @@ impl GarbageCollector {
     pub fn with_config(configuration: Configuration) -> Arc<Self> {
         let arena =
             Arena::new(configuration.max_heap_bytes).expect("failed to initialize Immix GC arena");
-        #[cfg(all(
-            feature = "pause-recorder",
-            target_os = "linux",
-            target_has_atomic = "64"
-        ))]
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         let pause_recorder = configuration.pause_recorder.clone();
         let pacing = PacingState::new(&configuration);
         let gc = Arc::new(Self {
@@ -428,11 +420,7 @@ impl GarbageCollector {
             shutdown: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             workers: Mutex::new(Vec::new()),
-            #[cfg(all(
-                feature = "pause-recorder",
-                target_os = "linux",
-                target_has_atomic = "64"
-            ))]
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder,
         });
         *gc.self_weak
@@ -517,12 +505,8 @@ impl GarbageCollector {
         self.tams_cycle_id.load(Ordering::Acquire)
     }
 
-    /// Returns the optional Linux pause recorder when the feature is enabled.
-    #[cfg(all(
-        feature = "pause-recorder",
-        target_os = "linux",
-        target_has_atomic = "64"
-    ))]
+    /// Returns the optional cross-platform mutator stall recorder when the feature is enabled.
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     #[must_use]
     pub fn pause_recorder(&self) -> Option<&crate::pause_recorder::PauseRecorder> {
         self.pause_recorder.as_deref()
@@ -791,6 +775,11 @@ impl GarbageCollector {
             && slot.safepoint_flag.load(Ordering::Acquire) != 0
         {
             let target_epoch = self.handshake.current_epoch();
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            slot.acknowledge_self_recorded(target_epoch, self.pause_recorder(), |hdr| {
+                self.enqueue_mark_root(hdr);
+            });
+            #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
             slot.acknowledge_self(target_epoch, |hdr| {
                 self.enqueue_mark_root(hdr);
             });
