@@ -15,6 +15,7 @@ changelog_include = [
     "ristretto_gc",
     "ristretto_intrinsics",
     "ristretto_jar",
+    "ristretto_jarsigner",
     "ristretto_jimage",
     "ristretto_javac",
     "ristretto_javadoc",
