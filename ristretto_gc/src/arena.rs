@@ -727,13 +727,17 @@ impl Arena {
     }
 
     /// Validates without dereferencing `header` that `header` currently points to an active,
-    /// non-reclaimed object start inside this arena's Immix blocks, arena LOS spans, or external LOS.
+    /// 16-byte-aligned, non-reclaimed object start inside this arena's Immix blocks, arena LOS
+    /// spans, or external LOS.
     #[must_use]
     pub fn is_active_header(&self, header: *mut ObjectHeader) -> bool {
         if header.is_null() {
             return false;
         }
         let header_addr = header as usize;
+        if !header_addr.is_multiple_of(align_of::<ObjectHeader>()) {
+            return false;
+        }
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if header_addr >= self.arena_base && header_addr < self.arena_end {
@@ -771,7 +775,11 @@ impl Arena {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(block) = state.active_blocks.get(&block_base) {
                     // SAFETY: `block` is an active 64 KiB-aligned slab block.
-                    return unsafe { block.as_ref().is_object_start(offset) };
+                    let blk = unsafe { block.as_ref() };
+                    return matches!(
+                        blk.state.load(Ordering::Acquire),
+                        BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL
+                    ) && blk.is_object_start(offset);
                 }
             }
         }
@@ -782,21 +790,53 @@ impl Arena {
         los.iter().any(|entry| entry.header == header)
     }
 
-    /// Recovers a valid `*mut ObjectHeader` with original allocation provenance from a
-    /// payload address (`usize`), searching active Immix blocks, arena LOS spans, and external LOS.
-    ///
-    /// Used on cold compatibility boundaries (`GcWeak::new(..., owner_addr)` and
-    /// `Gc::from_raw_rooted`) so even Miri `-Zmiri-strict-provenance` passes cleanly.
-    #[must_use]
-    pub fn header_from_payload_addr(&self, payload_addr: usize) -> Option<*mut ObjectHeader> {
-        let header_addr = payload_addr.checked_sub(HEADER_SIZE)?;
+    /// Validates that `header_addr` is a 16-byte-aligned live object start in this arena (Immix
+    /// block, arena LOS span, or external LOS) and invokes `f(validated)` while holding the slab
+    /// or external-LOS lock when applicable so concurrent reclamation or `dealloc_external_los`
+    /// cannot free `header` during `f`.
+    pub(crate) fn with_validated_header<R>(
+        &self,
+        header_addr: usize,
+        f: impl FnOnce(ValidatedHeader<'_>) -> Option<R>,
+    ) -> Option<R> {
+        if header_addr == 0 || !header_addr.is_multiple_of(align_of::<ObjectHeader>()) {
+            return None;
+        }
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if header_addr >= self.arena_base && header_addr < self.arena_end {
-                let offset = header_addr - self.arena_base;
-                // SAFETY: `offset < reserved_bytes` within our immutable contiguous `mmap` arena.
-                let ptr = unsafe { self.arena_ptr.as_ptr().add(offset).cast::<ObjectHeader>() };
-                return Some(ptr);
+                let offset_in_arena = header_addr - self.arena_base;
+                let block_idx = offset_in_arena >> BLOCK_SHIFT;
+                let offset_in_block = offset_in_arena & BLOCK_MASK;
+                if block_idx >= self.initialized_blocks.load(Ordering::Acquire) {
+                    return None;
+                }
+                // SAFETY: `block_idx < initialized_blocks` within our immutable `mmap` arena.
+                let blk = unsafe {
+                    &*self
+                        .arena_ptr
+                        .as_ptr()
+                        .add(block_idx * BLOCK_SIZE)
+                        .cast::<BlockHeader>()
+                };
+                let valid = match blk.state.load(Ordering::Acquire) {
+                    BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL => {
+                        blk.is_object_start(offset_in_block)
+                    }
+                    BLOCK_STATE_LARGE => offset_in_block == BLOCK_HEADER_SIZE,
+                    _ => false,
+                };
+                if !valid {
+                    return None;
+                }
+                // SAFETY: `offset_in_arena < reserved_bytes`, 16-byte aligned, verified active start.
+                let ptr = unsafe {
+                    self.arena_ptr
+                        .as_ptr()
+                        .add(offset_in_arena)
+                        .cast::<ObjectHeader>()
+                };
+                return f(ValidatedHeader::Contiguous(ptr));
             }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
@@ -809,15 +849,24 @@ impl Arena {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(block) = state.active_blocks.get(&block_base) {
-                    // SAFETY: `offset < BLOCK_SIZE` within this exact slab allocation.
-                    let ptr = unsafe {
-                        block
-                            .as_ptr()
-                            .cast::<u8>()
-                            .add(offset)
-                            .cast::<ObjectHeader>()
-                    };
-                    return Some(ptr);
+                    // SAFETY: `block` is an active 64 KiB-aligned slab block protected by `state`.
+                    let blk = unsafe { block.as_ref() };
+                    let valid = matches!(
+                        blk.state.load(Ordering::Acquire),
+                        BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL
+                    ) && blk.is_object_start(offset);
+                    if valid {
+                        // SAFETY: `offset < BLOCK_SIZE`, 16-byte aligned, verified active start.
+                        let ptr = unsafe {
+                            block
+                                .as_ptr()
+                                .cast::<u8>()
+                                .add(offset)
+                                .cast::<ObjectHeader>()
+                        };
+                        return f(ValidatedHeader::Slab(ptr));
+                    }
+                    return None;
                 }
             }
         }
@@ -827,10 +876,22 @@ impl Arena {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in los.iter() {
             if entry.header as usize == header_addr {
-                return Some(entry.header);
+                return f(ValidatedHeader::ExternalLos(entry));
             }
         }
         None
+    }
+
+    /// Recovers a validated `*mut ObjectHeader` with original allocation provenance from a
+    /// payload address (`usize`), verifying 16-byte alignment, initialized block watermark,
+    /// active block state, and `obj_start_bitmap` / LOS ownership before returning.
+    ///
+    /// Used on cold compatibility boundaries (`GcWeak::new(..., owner_addr)` and
+    /// `Gc::from_raw_rooted`) so even Miri `-Zmiri-strict-provenance` passes cleanly.
+    #[must_use]
+    pub fn header_from_payload_addr(&self, payload_addr: usize) -> Option<*mut ObjectHeader> {
+        let header_addr = payload_addr.checked_sub(HEADER_SIZE)?;
+        self.with_validated_header(header_addr, |validated| Some(validated.header()))
     }
 
     /// Clears the recyclable blocks queue (called before rebuilding it during sweep).
@@ -855,6 +916,31 @@ impl Drop for Arena {
             unsafe {
                 Self::dealloc_external_los(entry);
             }
+        }
+    }
+}
+
+/// Result of validating a header address against [`Arena`] storage.
+pub(crate) enum ValidatedHeader<'a> {
+    /// Lock-free contiguous 64-bit Unix `mmap` arena Immix block or Arena LOS span.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    Contiguous(*mut ObjectHeader),
+    /// Non-contiguous slab block held under `Arena::slabs`.
+    #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+    Slab(*mut ObjectHeader),
+    /// External LOS allocation held under `Arena::external_los`.
+    ExternalLos(&'a ExternalLosEntry),
+}
+
+impl ValidatedHeader<'_> {
+    #[inline]
+    pub(crate) const fn header(&self) -> *mut ObjectHeader {
+        match self {
+            #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+            Self::Contiguous(ptr) => *ptr,
+            #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+            Self::Slab(ptr) => *ptr,
+            Self::ExternalLos(entry) => entry.header,
         }
     }
 }

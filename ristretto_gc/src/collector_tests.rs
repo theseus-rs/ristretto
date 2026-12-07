@@ -149,3 +149,242 @@ fn scheduling_headroom_tracks_managed_bytes_across_a_full_collection() {
     assert_eq!(retired.live_bytes, 0);
     assert_eq!(retired.headroom_bytes, initial.headroom_bytes);
 }
+
+fn addr_to_i64(addr: usize) -> i64 {
+    i64::try_from(addr).expect("arena address fits in i64")
+}
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn from_raw_rooted_and_is_young_allocation_reject_crafted_addresses() -> Result<()> {
+    type WideInline = ((u64, u64, u64), (u64, u64, u64));
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .full_collection_interval(usize::MAX)
+            .promotion_age(2)
+            .build(),
+    );
+    let expected: WideInline = (
+        (0xDEAD_BEEFu64, 0xCAFE_BABEu64, 0x1111_2222u64),
+        (0x3333_4444u64, 0x5555_6666u64, 0x7777_8888u64),
+    );
+    let live = Gc::new(&gc, expected).into_rooted();
+    let payload_addr = live.as_ptr() as usize;
+    let payload_i64 = live.as_ptr_i64();
+
+    // Valid address succeeds and starts young.
+    assert!(gc.is_young_allocation(payload_addr));
+    let recovered = Gc::<WideInline>::from_raw_rooted(&gc, payload_i64)?;
+    assert_eq!(*recovered, expected);
+    drop(recovered);
+
+    // Unaligned addresses inside the same active block MUST be rejected.
+    for delta in [1usize, 2, 4, 8, 12, 15] {
+        let delta_i64 = addr_to_i64(delta);
+        assert!(Gc::<WideInline>::from_raw_rooted(&gc, payload_i64 + delta_i64).is_err());
+        assert!(!gc.is_young_allocation(payload_addr + delta));
+    }
+
+    // 16-byte aligned interior non-object-start addresses (middle of inline payload) MUST be rejected.
+    assert!(Gc::<WideInline>::from_raw_rooted(&gc, payload_i64 + 16).is_err());
+    assert!(Gc::<WideInline>::from_raw_rooted(&gc, payload_i64 + 32).is_err());
+    assert!(!gc.is_young_allocation(payload_addr + 16));
+
+    // BlockHeader metadata region (`block_base + 16`) MUST be rejected.
+    let block_base = payload_addr & !crate::arena::BLOCK_MASK;
+    let header_region_addr = addr_to_i64(block_base + crate::header::HEADER_SIZE);
+    assert!(Gc::<WideInline>::from_raw_rooted(&gc, header_region_addr).is_err());
+    assert!(!gc.is_young_allocation(block_base + crate::header::HEADER_SIZE));
+
+    // Uninitialized arena block beyond `initialized_blocks` watermark MUST be rejected.
+    let (arena_base, arena_end) = gc.arena_address_range();
+    if arena_end > arena_base + BLOCK_SIZE * 16 {
+        let uninit_addr =
+            arena_end - BLOCK_SIZE + crate::arena::BLOCK_HEADER_SIZE + crate::header::HEADER_SIZE;
+        let uninit_i64 = addr_to_i64(uninit_addr);
+        assert!(Gc::<WideInline>::from_raw_rooted(&gc, uninit_i64).is_err());
+        assert!(!gc.is_young_allocation(uninit_addr));
+    }
+
+    // Promote `live` and confirm `is_young_allocation` flips to `false`.
+    for _ in 0..2 {
+        gc.collect_young();
+        while !gc.step() {}
+    }
+    assert!(!gc.is_young_allocation(payload_addr));
+
+    // Drop and sweep: reclaimed object and reclaimed free block MUST be rejected.
+    drop(live);
+    gc.collect_full()?;
+    assert!(Gc::<WideInline>::from_raw_rooted(&gc, payload_i64).is_err());
+    assert!(!gc.is_young_allocation(payload_addr));
+    Ok(())
+}
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn doomed_objects_cannot_be_recovered_during_sweeping_stage() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let survivor = Gc::new(&gc, 111u64).into_rooted();
+    let survivor_handle = survivor.as_handle_i64();
+    let survivor_raw = survivor.as_ptr_i64();
+
+    let doomed = Gc::new(&gc, 222u64).into_rooted();
+    let doomed_handle = doomed.as_handle_i64();
+    let doomed_raw = doomed.as_ptr_i64();
+    let mut doomed_edge = doomed.clone();
+    // SAFETY: test inspects edge recovery failure while object is doomed during Sweeping.
+    unsafe {
+        doomed_edge.unroot();
+    }
+    drop(doomed);
+
+    gc.retire_idle_and_self_tlabs();
+    let cycle_id = {
+        let mut cycle = lock(&gc.cycle);
+        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        cycle.stage = CycleStage::RefProcess;
+        cycle.cycle_id
+    };
+    // Mark ONLY `survivor`, leave `doomed` unmarked, then close mark barriers into Sweeping!
+    gc.enqueue_mark_root(survivor.header_ptr());
+    assert!(gc.close_mark_barriers(CollectionKind::Full, cycle_id));
+
+    // `doomed` is still in `handle_index` and `obj_start_bitmap` before sweep runs,
+    // yet all recovery paths MUST reject it!
+    assert!(Gc::<u64>::from_handle_rooted(&gc, doomed_handle).is_err());
+    assert!(Gc::<u64>::from_raw_rooted(&gc, doomed_raw).is_err());
+    assert!(doomed_edge.try_rooted_clone().is_err());
+
+    // `survivor` WAS marked, so recovery succeeds even during Sweeping.
+    assert_eq!(*Gc::<u64>::from_handle_rooted(&gc, survivor_handle)?, 111);
+    assert_eq!(*Gc::<u64>::from_raw_rooted(&gc, survivor_raw)?, 111);
+
+    // Finish sweeping cleanly.
+    lock(&gc.cycle).stage = CycleStage::Sweeping;
+    while lock(&gc.cycle).stage != CycleStage::Idle {
+        gc.step();
+    }
+    assert_eq!(*survivor, 111);
+    assert!(Gc::<u64>::from_handle_rooted(&gc, doomed_handle).is_err());
+    Ok(())
+}
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn ref_process_drains_upgraded_weak_referent_transitive_children_before_clearing() -> Result<()> {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let leaf = Gc::new(&gc, 9876u64).into_rooted();
+    let weak_leaf = crate::GcWeak::new(&leaf, ReferenceKind::Weak, 0);
+    let child = Gc::new(&gc, vec![leaf]).into_rooted();
+    let parent = Gc::new(&gc, vec![child]).into_rooted();
+    let weak_parent = crate::GcWeak::new(&parent, ReferenceKind::Weak, 0);
+    drop(parent);
+
+    gc.retire_idle_and_self_tlabs();
+    let cycle_id = {
+        let mut cycle = lock(&gc.cycle);
+        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        cycle.stage = CycleStage::RefProcess;
+        cycle.cycle_id
+    };
+
+    // Simulate `weak_parent.upgrade()` firing right before `execute_ref_process`:
+    // `parent` is shaded and pushed to `mark_queue`, while `child` and `leaf` are NOT yet marked.
+    let upgraded_parent = weak_parent.upgrade().expect("parent upgrade before clear");
+
+    // `execute_ref_process` MUST drain `mark_queue` (tracing `child` and `leaf`) under
+    // `reference_lock` BEFORE clearing Soft/Weak references, so `weak_leaf` is NOT cleared!
+    gc.execute_ref_process(CollectionKind::Full, cycle_id);
+
+    assert!(
+        !weak_leaf.is_cleared(),
+        "transitive child of upgraded weak referent must not be cleared"
+    );
+    let upgraded_leaf = weak_leaf.upgrade().expect("leaf remains upgradeable");
+    assert_eq!(*upgraded_leaf, 9876);
+
+    while lock(&gc.cycle).stage != CycleStage::Idle {
+        gc.step();
+    }
+    assert_eq!(
+        **upgraded_parent
+            .first()
+            .expect("child")
+            .first()
+            .expect("leaf"),
+        9876
+    );
+    drop((upgraded_leaf, upgraded_parent));
+    gc.collect_full()?;
+    assert!(weak_parent.is_cleared());
+    assert!(weak_leaf.is_cleared());
+    Ok(())
+}
+
+#[test]
+#[cfg(all(not(target_family = "wasm"), not(miri)))]
+fn ref_process_prunes_foreign_slots_and_flat_refs_after_closing_mark_barriers() {
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .build(),
+    );
+    let owner = Gc::new(&gc, 55u64).into_rooted();
+    let owner_hdr = owner.header_ptr();
+    let foreign_payload: Arc<dyn std::any::Any + Send + Sync> = Arc::new(0xCAFE_BABEu64);
+    gc.set_foreign_slot(owner_hdr, 16, Arc::clone(&foreign_payload));
+    gc.register_flat_reference(owner_hdr);
+
+    gc.retire_idle_and_self_tlabs();
+    let cycle_id = {
+        let mut cycle = lock(&gc.cycle);
+        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        cycle.stage = CycleStage::RefProcess;
+        cycle.cycle_id
+    };
+    // Hold an open mark barrier across `execute_ref_process`, then shade `owner` late
+    // right before releasing the barrier.
+    let barrier = gc.begin_mark_barrier().expect("mark barriers open");
+    thread::scope(|scope| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let collector = &gc;
+        scope.spawn(move || {
+            collector.execute_ref_process(CollectionKind::Full, cycle_id);
+            done_tx.send(()).expect("receiver live");
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "execute_ref_process must wait for close_mark_barriers"
+        );
+        gc.enqueue_mark_root(owner_hdr);
+        drop(barrier);
+        done_rx.recv().expect("ref process finishes");
+    });
+
+    // Because Step 5 runs AFTER `close_mark_barriers`, neither `foreign_slots` nor `flat_refs`
+    // pruned the late-shaded surviving owner!
+    assert!(
+        gc.get_foreign_slot(owner_hdr, 16).is_some(),
+        "late-shaded surviving object must not be pruned from foreign_slots"
+    );
+    assert!(
+        lock(&gc.flat_refs).iter().any(|entry| entry.0 == owner_hdr),
+        "late-shaded surviving object must not be pruned from flat_refs"
+    );
+
+    while lock(&gc.cycle).stage != CycleStage::Idle {
+        gc.step();
+    }
+    gc.clear_foreign_slot(owner_hdr, 16);
+}

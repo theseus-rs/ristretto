@@ -199,6 +199,10 @@ fn apply_enable_native_access<T: Thread + 'static>(
         idx += 1;
     }
 
+    if !targets.is_empty() {
+        vm.native_memory().set_allow_foreign_host_access(true);
+    }
+
     for target in targets {
         if target == "ALL-UNNAMED" {
             if let Ok(all_unnamed) = module_class.static_value("ALL_UNNAMED_MODULE")

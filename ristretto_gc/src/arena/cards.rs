@@ -37,6 +37,11 @@ impl Arena {
             if addr >= self.arena_base && addr < self.arena_end {
                 let idx = (addr - self.arena_base) >> CARD_SHIFT;
                 if idx < self.card_table_len {
+                    // Full SeqCst fence closes the Dekker store-load race against concurrent
+                    // `scan_and_clear_dirty_cards` (`swap(CARD_CLEAN, AcqRel)` + `fence(SeqCst)` +
+                    // field `load(Acquire)`), ensuring the preceding reference store is globally
+                    // visible before we observe or dirty the card byte.
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     // SAFETY: `idx < self.card_table_len` within owned `card_table`.
                     let card = unsafe { &*self.card_table_ptr.add(idx) };
                     if card.load(Ordering::Relaxed) != CARD_DIRTY {
@@ -90,6 +95,9 @@ impl Arena {
         }
         let start_addr = (header_ptr as usize).saturating_add(start_offset);
         let last_addr = (header_ptr as usize).saturating_add(end_offset - 1);
+        // Single upfront SeqCst fence orders all preceding reference stores in the range
+        // before checking/dirtying cards against concurrent `scan_and_clear_dirty_cards`.
+        std::sync::atomic::fence(Ordering::SeqCst);
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             if start_addr >= self.arena_base && last_addr < self.arena_end {
@@ -122,20 +130,21 @@ impl Arena {
             for card_idx in first_card..=last_card {
                 // SAFETY: `block` is a valid aligned `BlockHeader`.
                 unsafe {
-                    (&*block).mark_inline_card(card_idx << CARD_SHIFT);
+                    (&*block).mark_inline_card_unfenced(card_idx << CARD_SHIFT);
                 }
             }
         }
     }
 
     pub(crate) fn mark_external_los_card(&self, header_ptr: *mut ObjectHeader) {
+        std::sync::atomic::fence(Ordering::SeqCst);
         let guard = self
             .external_los
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in guard.iter() {
             if entry.header == header_ptr {
-                entry.dirty_card.store(true, Ordering::Release);
+                entry.dirty_card.store(true, Ordering::SeqCst);
                 return;
             }
         }
@@ -239,8 +248,8 @@ impl Arena {
             let mut c = first_card;
             while c + 8 <= end_card {
                 // SAFETY: `c + 8 <= end_card <= self.card_table_len`.
-                let word = unsafe {
-                    u64::from_ne_bytes([
+                let bytes = unsafe {
+                    [
                         (&*self.card_table_ptr.add(c)).load(Ordering::Relaxed),
                         (&*self.card_table_ptr.add(c + 1)).load(Ordering::Relaxed),
                         (&*self.card_table_ptr.add(c + 2)).load(Ordering::Relaxed),
@@ -249,15 +258,19 @@ impl Arena {
                         (&*self.card_table_ptr.add(c + 5)).load(Ordering::Relaxed),
                         (&*self.card_table_ptr.add(c + 6)).load(Ordering::Relaxed),
                         (&*self.card_table_ptr.add(c + 7)).load(Ordering::Relaxed),
-                    ])
+                    ]
                 };
-                if word != CLEAN_WORD {
-                    std::sync::atomic::fence(Ordering::Acquire);
-                    for off in 0..8 {
+                if u64::from_ne_bytes(bytes) != CLEAN_WORD {
+                    for (off, &byte) in bytes.iter().enumerate() {
+                        if byte != CARD_DIRTY {
+                            continue;
+                        }
                         // SAFETY: `c + off < end_card <= self.card_table_len`.
                         let slot = unsafe { &*self.card_table_ptr.add(c + off) };
-                        if slot.load(Ordering::Relaxed) == CARD_DIRTY {
-                            slot.store(CARD_CLEAN, Ordering::Release);
+                        if slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY {
+                            // SeqCst fence pairs with mutator write barrier fence to prevent
+                            // Store-Load reordering of `CARD_CLEAN` past field loads in `visitor`.
+                            std::sync::atomic::fence(Ordering::SeqCst);
                             if visitor((c + off) - first_card) {
                                 slot.store(CARD_DIRTY, Ordering::Release);
                             }
@@ -269,8 +282,10 @@ impl Arena {
             while c < end_card {
                 // SAFETY: `c < self.card_table_len`.
                 let slot = unsafe { &*self.card_table_ptr.add(c) };
-                if slot.load(Ordering::Acquire) == CARD_DIRTY {
-                    slot.store(CARD_CLEAN, Ordering::Release);
+                if slot.load(Ordering::Relaxed) == CARD_DIRTY
+                    && slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY
+                {
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     if visitor(c - first_card) {
                         slot.store(CARD_DIRTY, Ordering::Release);
                     }
@@ -284,8 +299,10 @@ impl Arena {
             // SAFETY: `block` is a valid slab block.
             let hdr = unsafe { &*block };
             for (idx, slot) in hdr.cards.iter().enumerate() {
-                if slot.load(Ordering::Acquire) == CARD_DIRTY {
-                    slot.store(CARD_CLEAN, Ordering::Release);
+                if slot.load(Ordering::Relaxed) == CARD_DIRTY
+                    && slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY
+                {
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     if visitor(idx) {
                         slot.store(CARD_DIRTY, Ordering::Release);
                     }

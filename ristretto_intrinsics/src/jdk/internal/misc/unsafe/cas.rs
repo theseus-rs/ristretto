@@ -22,12 +22,12 @@ fn exchange_bytes<T: Thread + 'static, const N: usize>(
     replacement: [u8; N],
 ) -> Result<Option<[u8; N]>> {
     if base.is_null() {
-        return Ok(foreign_memory::compare_exchange(
+        return foreign_memory::compare_exchange(
             thread.vm()?.native_memory(),
             offset,
             expected,
             replacement,
-        ));
+        );
     }
     if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         return Ok(None);

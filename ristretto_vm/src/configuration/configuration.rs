@@ -43,6 +43,7 @@ pub struct Configuration {
     pub(super) batch_compilation: bool,
     pub(super) preview_features: bool,
     pub(super) finalization_enabled: bool,
+    pub(super) allow_native_memory_access: bool,
     pub(super) verify_mode: VerifyMode,
     pub(super) max_java_stack_size: usize,
     // Garbage collector
@@ -197,6 +198,49 @@ impl Configuration {
     #[must_use]
     pub fn finalization_enabled(&self) -> bool {
         self.finalization_enabled
+    }
+
+    /// Returns whether arbitrary raw host native memory access outside VM-managed allocations
+    /// was explicitly enabled via [`ConfigurationBuilder::allow_native_memory_access`](super::ConfigurationBuilder::allow_native_memory_access).
+    ///
+    /// Defaults to `false`. Foreign host pointer access is also automatically enabled when
+    /// `--enable-native-access` or `jdk.module.enable.native.access.*` is passed.
+    #[must_use]
+    pub fn allow_native_memory_access(&self) -> bool {
+        self.allow_native_memory_access
+    }
+
+    /// Returns whether foreign host native memory access should be enabled on this VM,
+    /// combining the explicit configuration toggle with `--enable-native-access` runtime
+    /// arguments and `jdk.module.enable.native.access.*` system properties.
+    #[must_use]
+    pub(crate) fn allows_foreign_host_memory(&self) -> bool {
+        if self.allow_native_memory_access {
+            return true;
+        }
+        if self.system_properties.iter().any(|(key, value)| {
+            key.starts_with("jdk.module.enable.native.access.")
+                && value.split(',').any(|target| !target.is_empty())
+        }) {
+            return true;
+        }
+        let mut idx = 0;
+        while let Some(arg) = self.runtime_arguments.get(idx) {
+            if let Some(spec) = arg.strip_prefix("--enable-native-access=") {
+                if spec.split(',').any(|target| !target.is_empty()) {
+                    return true;
+                }
+            } else if arg == "--enable-native-access"
+                && let Some(spec) = self.runtime_arguments.get(idx + 1)
+            {
+                if spec.split(',').any(|target| !target.is_empty()) {
+                    return true;
+                }
+                idx += 1;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Returns the verification mode for class files.
@@ -380,6 +424,10 @@ impl Debug for Configuration {
             .field("batch_compilation", &self.batch_compilation)
             .field("preview_features", &self.preview_features)
             .field("finalization_enabled", &self.finalization_enabled)
+            .field(
+                "allow_native_memory_access",
+                &self.allow_native_memory_access,
+            )
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("module_path", &self.module_path)
@@ -596,6 +644,43 @@ mod tests {
             .add_patch(ModulePatch::new("java.base", "/patch"))
             .build()?;
         assert_eq!(1, config.patch_modules().len());
+        Ok(())
+    }
+
+    #[test]
+    fn test_allow_native_memory_access_defaults_and_opt_ins() -> Result<()> {
+        let default_config = ConfigurationBuilder::new().build()?;
+        assert!(!default_config.allow_native_memory_access());
+        assert!(!default_config.allows_foreign_host_memory());
+
+        let explicit = ConfigurationBuilder::new()
+            .allow_native_memory_access(true)
+            .build()?;
+        assert!(explicit.allow_native_memory_access());
+        assert!(explicit.allows_foreign_host_memory());
+
+        let equals_arg = ConfigurationBuilder::new()
+            .add_runtime_argument("--enable-native-access=ALL-UNNAMED")
+            .build()?;
+        assert!(!equals_arg.allow_native_memory_access());
+        assert!(equals_arg.allows_foreign_host_memory());
+
+        let split_arg = ConfigurationBuilder::new()
+            .add_runtime_argument("--enable-native-access")
+            .add_runtime_argument("ALL-UNNAMED")
+            .build()?;
+        assert!(split_arg.allows_foreign_host_memory());
+
+        let empty_arg = ConfigurationBuilder::new()
+            .add_runtime_argument("--enable-native-access=")
+            .build()?;
+        assert!(!empty_arg.allows_foreign_host_memory());
+
+        let property = ConfigurationBuilder::new()
+            .add_system_property("jdk.module.enable.native.access.0", "ALL-UNNAMED")
+            .build()?;
+        assert!(property.allows_foreign_host_memory());
+
         Ok(())
     }
 

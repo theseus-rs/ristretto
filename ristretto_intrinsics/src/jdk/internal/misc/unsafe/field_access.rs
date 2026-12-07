@@ -35,20 +35,20 @@ async fn get_reference_type<T: Thread + 'static>(
         let native_mem = vm.native_memory();
         let value = match base_type {
             BaseType::Boolean | BaseType::Byte => {
-                foreign_memory::read_i8(native_mem, offset_long).map(|v| Value::Int(i32::from(v)))
+                foreign_memory::read_i8(native_mem, offset_long)?.map(|v| Value::Int(i32::from(v)))
             }
-            BaseType::Char => foreign_memory::read_i16(native_mem, offset_long).map(|v| {
+            BaseType::Char => foreign_memory::read_i16(native_mem, offset_long)?.map(|v| {
                 #[expect(clippy::cast_sign_loss)]
                 Value::Int(i32::from(v as u16))
             }),
             BaseType::Short => {
-                foreign_memory::read_i16(native_mem, offset_long).map(|v| Value::Int(i32::from(v)))
+                foreign_memory::read_i16(native_mem, offset_long)?.map(|v| Value::Int(i32::from(v)))
             }
-            BaseType::Int => foreign_memory::read_i32(native_mem, offset_long).map(Value::Int),
-            BaseType::Long => foreign_memory::read_i64(native_mem, offset_long).map(Value::Long),
-            BaseType::Float => foreign_memory::read_f32(native_mem, offset_long).map(Value::Float),
+            BaseType::Int => foreign_memory::read_i32(native_mem, offset_long)?.map(Value::Int),
+            BaseType::Long => foreign_memory::read_i64(native_mem, offset_long)?.map(Value::Long),
+            BaseType::Float => foreign_memory::read_f32(native_mem, offset_long)?.map(Value::Float),
             BaseType::Double => {
-                foreign_memory::read_f64(native_mem, offset_long).map(Value::Double)
+                foreign_memory::read_f64(native_mem, offset_long)?.map(Value::Double)
             }
         };
         if let Some(value) = value {
@@ -213,22 +213,22 @@ async fn put_reference_type<T: Thread + 'static>(
         #[expect(clippy::cast_possible_truncation)]
         match (base_type, &value) {
             (Some(BaseType::Byte | BaseType::Boolean), Value::Int(v)) => {
-                foreign_memory::write_i8(native_mem, offset_long, *v as i8);
+                foreign_memory::write_i8(native_mem, offset_long, *v as i8)?;
             }
             (Some(BaseType::Short | BaseType::Char), Value::Int(v)) => {
-                foreign_memory::write_i16(native_mem, offset_long, *v as i16);
+                foreign_memory::write_i16(native_mem, offset_long, *v as i16)?;
             }
             (Some(BaseType::Int), Value::Int(v)) => {
-                foreign_memory::write_i32(native_mem, offset_long, *v);
+                foreign_memory::write_i32(native_mem, offset_long, *v)?;
             }
             (Some(BaseType::Long), Value::Long(v)) => {
-                foreign_memory::write_i64(native_mem, offset_long, *v);
+                foreign_memory::write_i64(native_mem, offset_long, *v)?;
             }
             (Some(BaseType::Float), Value::Float(v)) => {
-                foreign_memory::write_f32(native_mem, offset_long, *v);
+                foreign_memory::write_f32(native_mem, offset_long, *v)?;
             }
             (Some(BaseType::Double), Value::Double(v)) => {
-                foreign_memory::write_f64(native_mem, offset_long, *v);
+                foreign_memory::write_f64(native_mem, offset_long, *v)?;
             }
             _ => {}
         }

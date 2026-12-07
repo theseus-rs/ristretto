@@ -131,6 +131,12 @@ pub trait VM: Send + Sync {
     /// Get the native memory manager.
     fn native_memory(&self) -> &NativeMemory;
 
+    /// Returns `true` if arbitrary raw host native memory access (outside VM-managed allocations)
+    /// is enabled for this VM.
+    fn allow_native_memory_access(&self) -> bool {
+        self.native_memory().allows_foreign_host_access()
+    }
+
     /// Get the resource manager for type-erased per-VM resource storage.
     fn resource_manager(&self) -> &ResourceManager;
 
@@ -296,6 +302,10 @@ impl<V: VM> VM for Arc<V> {
 
     fn native_memory(&self) -> &NativeMemory {
         (**self).native_memory()
+    }
+
+    fn allow_native_memory_access(&self) -> bool {
+        (**self).allow_native_memory_access()
     }
 
     fn resource_manager(&self) -> &ResourceManager {

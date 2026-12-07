@@ -530,30 +530,31 @@ pub(crate) fn write_captured_call_state(
     mask: i32,
     dst_addr: i64,
     captured: (i32, i32, i32),
-) {
+) -> Result<()> {
     if mask == 0 || dst_addr == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
         let (last_error, wsa_error, errno) = captured;
         if mask & capture_mask::GET_LAST_ERROR != 0 {
-            foreign_memory::write_i32(native_mem, dst_addr, last_error);
+            foreign_memory::write_i32(native_mem, dst_addr, last_error)?;
         }
         if mask & capture_mask::WSA_GET_LAST_ERROR != 0 {
-            foreign_memory::write_i32(native_mem, dst_addr + 4, wsa_error);
+            foreign_memory::write_i32(native_mem, dst_addr + 4, wsa_error)?;
         }
         if mask & capture_mask::ERRNO != 0 {
-            foreign_memory::write_i32(native_mem, dst_addr + 8, errno);
+            foreign_memory::write_i32(native_mem, dst_addr + 8, errno)?;
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let (_last_error, _wsa_error, errno) = captured;
         if mask & capture_mask::ERRNO != 0 {
-            foreign_memory::write_i32(native_mem, dst_addr, errno);
+            foreign_memory::write_i32(native_mem, dst_addr, errno)?;
         }
     }
+    Ok(())
 }
 
 /// Invokes a prepared [`DowncallFrame`] through the native assembly trampoline, handling GC
@@ -618,7 +619,7 @@ pub(crate) fn invoke_raw_downcall<T: Thread + 'static>(
                 captured_state_mask,
                 captured_state_addr,
                 captured,
-            );
+            )?;
         }
         Ok(())
     }
@@ -1053,7 +1054,7 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
                     native_mem,
                     return_buffer_addr + buf_offset,
                     &word.to_ne_bytes(),
-                );
+                )?;
                 buf_offset += 8;
             } else if storage.storage_type == vec_type {
                 let idx = usize::try_from(storage.index_or_offset).map_err(|_| {
@@ -1067,7 +1068,7 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
                         "return vector register index out of range: {idx}"
                     )));
                 };
-                foreign_memory::write_bytes(native_mem, return_buffer_addr + buf_offset, vec_slot);
+                foreign_memory::write_bytes(native_mem, return_buffer_addr + buf_offset, vec_slot)?;
                 buf_offset += 16;
             } else {
                 return Err(InternalError(format!(

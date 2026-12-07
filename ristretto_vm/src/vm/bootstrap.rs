@@ -96,6 +96,7 @@ impl VM {
                     .cloned()
                     .unwrap_or_else(GarbageCollector::new);
 
+                let allow_foreign_host_access = configuration.allows_foreign_host_memory();
                 let vm = Arc::new_cyclic(|vm| Self {
                     vm: vm.clone(),
                     local_scheduler,
@@ -116,7 +117,9 @@ impl VM {
                     hidden_class_counter: AtomicU64::new(1),
                     next_thread_id: AtomicU64::new(1),
                     next_nio_fd: AtomicI32::new(ristretto_types::FIRST_NIO_FD),
-                    native_memory: NativeMemory::new(),
+                    native_memory: NativeMemory::with_foreign_host_access(
+                        allow_foreign_host_access,
+                    ),
                     resource_manager: ResourceManager::new(),
                     metrics,
                     thread_handles: HandleManager::new(),

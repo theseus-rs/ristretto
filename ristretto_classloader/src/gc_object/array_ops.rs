@@ -14,6 +14,128 @@ use ristretto_gc::{
 };
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+/// Copies `byte_len` bytes between shared Immix primitive array payloads using `Ordering::Relaxed`
+/// hardware atomics (`AtomicU64`/`AtomicU32`/`AtomicU16`/`AtomicU8`), eliminating Rust data-race
+/// UB while preserving JMM element atomicity (`elem_size` in `{1, 2, 4, 8}`), overlapping copy
+/// semantics (`copy_backward`), and bulk word-aligned copy throughput.
+///
+/// # Safety
+/// - `src` and `dst` must point to valid shared heap memory of at least `byte_len` bytes.
+/// - `src`, `dst`, and `byte_len` must all be multiples of `elem_size` (`1`, `2`, `4`, or `8`).
+/// - If `src` and `dst` overlap with `dst > src`, `copy_backward` must be `true`.
+unsafe fn atomic_copy_prim_bytes_relaxed(
+    src: *const u8,
+    dst: *mut u8,
+    byte_len: usize,
+    elem_size: usize,
+    copy_backward: bool,
+) {
+    #[inline]
+    unsafe fn copy_unit(src: *const u8, dst: *mut u8, width: usize) {
+        match width {
+            8 => {
+                // SAFETY: caller guarantees 8-byte alignment and in-bounds pointers.
+                let v = unsafe { (&*src.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+                // SAFETY: caller guarantees 8-byte alignment and in-bounds pointers.
+                unsafe {
+                    (&*dst.cast::<AtomicU64>()).store(v, Ordering::Relaxed);
+                }
+            }
+            4 => {
+                // SAFETY: caller guarantees 4-byte alignment and in-bounds pointers.
+                let v = unsafe { (&*src.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+                // SAFETY: caller guarantees 4-byte alignment and in-bounds pointers.
+                unsafe {
+                    (&*dst.cast::<AtomicU32>()).store(v, Ordering::Relaxed);
+                }
+            }
+            2 => {
+                // SAFETY: caller guarantees 2-byte alignment and in-bounds pointers.
+                let v = unsafe { (&*src.cast::<AtomicU16>()).load(Ordering::Relaxed) };
+                // SAFETY: caller guarantees 2-byte alignment and in-bounds pointers.
+                unsafe {
+                    (&*dst.cast::<AtomicU16>()).store(v, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                // SAFETY: caller guarantees in-bounds byte pointers.
+                let v = unsafe { (&*src.cast::<AtomicU8>()).load(Ordering::Relaxed) };
+                // SAFETY: caller guarantees in-bounds byte pointers.
+                unsafe {
+                    (&*dst.cast::<AtomicU8>()).store(v, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    if byte_len == 0 {
+        return;
+    }
+
+    let src_addr = src as usize;
+    let dst_addr = dst as usize;
+    let bulk_width = if byte_len >= 8 && (src_addr & 7) == (dst_addr & 7) {
+        8
+    } else if byte_len >= 4 && elem_size <= 4 && (src_addr & 3) == (dst_addr & 3) {
+        4
+    } else if byte_len >= 2 && elem_size <= 2 && (src_addr & 1) == (dst_addr & 1) {
+        2
+    } else {
+        elem_size
+    };
+    let bulk_mask = bulk_width - 1;
+
+    if copy_backward {
+        let mut rem = byte_len;
+        while rem > 0 && ((src_addr.wrapping_add(rem)) & bulk_mask) != 0 {
+            rem -= elem_size;
+            // SAFETY: `rem + elem_size <= byte_len`, `elem_size`-aligned.
+            unsafe {
+                copy_unit(src.add(rem), dst.add(rem), elem_size);
+            }
+        }
+        while rem >= bulk_width {
+            rem -= bulk_width;
+            // SAFETY: `rem + bulk_width <= byte_len`, both `src + rem` and `dst + rem` are
+            // `bulk_width`-aligned because `(src_addr & bulk_mask) == (dst_addr & bulk_mask)`.
+            unsafe {
+                copy_unit(src.add(rem), dst.add(rem), bulk_width);
+            }
+        }
+        while rem > 0 {
+            rem -= elem_size;
+            // SAFETY: `rem + elem_size <= byte_len`, `elem_size`-aligned.
+            unsafe {
+                copy_unit(src.add(rem), dst.add(rem), elem_size);
+            }
+        }
+    } else {
+        let mut pos = 0;
+        while pos < byte_len && ((src_addr.wrapping_add(pos)) & bulk_mask) != 0 {
+            // SAFETY: `pos + elem_size <= byte_len`, `elem_size`-aligned.
+            unsafe {
+                copy_unit(src.add(pos), dst.add(pos), elem_size);
+            }
+            pos += elem_size;
+        }
+        while pos + bulk_width <= byte_len {
+            // SAFETY: `pos + bulk_width <= byte_len`, both `src + pos` and `dst + pos` are
+            // `bulk_width`-aligned because `(src_addr & bulk_mask) == (dst_addr & bulk_mask)`.
+            unsafe {
+                copy_unit(src.add(pos), dst.add(pos), bulk_width);
+            }
+            pos += bulk_width;
+        }
+        while pos < byte_len {
+            // SAFETY: `pos + elem_size <= byte_len`, `elem_size`-aligned.
+            unsafe {
+                copy_unit(src.add(pos), dst.add(pos), elem_size);
+            }
+            pos += elem_size;
+        }
+    }
+}
+
 impl GcObject {
     /// Performs a lock-free `System.arraycopy` directly on flat Immix array memory.
     ///
@@ -46,15 +168,23 @@ impl GcObject {
                     "Array types must match for arraycopy".to_owned(),
                 ));
             }
-            if length == 0 {
+            if length == 0 || (self.header == dst.header && src_pos == dst_pos) {
                 return Ok(());
             }
             let byte_len = length.saturating_mul(elem_size);
-            // SAFETY: bounds verified above; `ptr::copy` handles overlapping same-array copies!
+            let copy_backward = self.header == dst.header && dst_pos > src_pos;
+            // SAFETY: bounds verified above; `atomic_copy_prim_bytes_relaxed` handles overlapping
+            // same-array copies via `copy_backward` using `Relaxed` hardware atomics.
             unsafe {
                 let src_ptr = ObjectHeader::payload_ptr(self.header).add(src_pos * elem_size);
                 let dst_ptr = ObjectHeader::payload_ptr(dst.header).add(dst_pos * elem_size);
-                std::ptr::copy(src_ptr, dst_ptr, byte_len);
+                atomic_copy_prim_bytes_relaxed(
+                    src_ptr,
+                    dst_ptr,
+                    byte_len,
+                    elem_size,
+                    copy_backward,
+                );
             }
             return Ok(());
         }
@@ -246,11 +376,17 @@ impl GcObject {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = N.min(byte_len - start);
         let mut old = [0u8; N];
-        // SAFETY: `start + count <= byte_len`, synchronized by stripe lock.
-        unsafe {
-            std::ptr::copy_nonoverlapping(base.add(start), old.as_mut_ptr(), count);
-            if old == expected {
-                std::ptr::copy_nonoverlapping(replacement.as_ptr(), base.add(start), count);
+        for (i, slot) in old.iter_mut().enumerate().take(count) {
+            // SAFETY: `start + i < byte_len` inside live rooted primitive array payload; atomic
+            // byte load avoids data-race UB with concurrent primitive array reads/writes.
+            *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(Ordering::Acquire) };
+        }
+        if old == expected {
+            for (i, &byte) in replacement.iter().enumerate().take(count) {
+                // SAFETY: `start + i < byte_len` inside live rooted primitive array payload.
+                unsafe {
+                    (&*base.add(start + i).cast::<AtomicU8>()).store(byte, Ordering::Release);
+                }
             }
         }
         Ok(Some(old))

@@ -1,26 +1,64 @@
 #[cfg(target_family = "wasm")]
 use portable_atomic::AtomicI64;
+#[cfg(not(target_family = "wasm"))]
+use portable_atomic::AtomicU64;
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
-#[cfg(target_family = "wasm")]
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 
 use ristretto_gc::sync::{Mutex, RwLock};
 
 const MAX_NATIVE_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum number of freed range tombstones retained to detect use-after-free accesses.
+const MAX_FREED_TOMBSTONES: usize = 16_384;
+/// Maximum total bytes of freed backing pages retained in quarantine on native targets.
+///
+/// Holding ownership of freed backing buffers while their tombstones exist guarantees that the
+/// host allocator cannot recycle a tombstoned address for unrelated Rust/C allocations (such as
+/// FFM upcall marshalling buffers or libc `malloc`), preventing false-positive use-after-free
+/// errors. When a tombstone is evicted, its range is removed before the buffer is dropped.
+#[cfg(not(target_family = "wasm"))]
+const MAX_FREED_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const PAGE_SIZE: usize = 4096;
+#[cfg(not(target_family = "wasm"))]
+const WORDS_PER_PAGE: usize = PAGE_SIZE / 8;
 
-/// A single page-aligned block of host memory.
+/// Outcome of attempting a memory access against [`NativeMemory`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeAccessResult<T> {
+    /// The complete requested range fell within one live managed allocation.
+    Managed(T),
+    /// The requested range overlapped a live managed allocation (including trailing page slack)
+    /// without being fully contained in its logical bounds.
+    OutOfBounds,
+    /// The requested range overlapped a previously freed managed allocation (use-after-free).
+    Freed,
+    /// The requested range did not overlap any live or tracked freed managed allocation.
+    Unmanaged,
+}
+
+/// A single page-aligned block of host memory backed by hardware-atomic 64-bit words.
 ///
 /// Storing allocations as `Box<[PageBlock]>` provides pinned, 4096-byte aligned real host virtual
-/// addresses suitable for passing directly to native FFI code without requiring `unsafe` code.
+/// addresses suitable for passing directly to native FFI code and performing lock-free hardware
+/// atomic compare-and-exchange without requiring `unsafe` code.
 #[cfg(not(target_family = "wasm"))]
 #[repr(align(4096))]
-#[derive(Clone, Copy)]
-struct PageBlock([u8; PAGE_SIZE]);
+struct PageBlock([AtomicU64; WORDS_PER_PAGE]);
+
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(size_of::<PageBlock>() == PAGE_SIZE);
+
+#[cfg(not(target_family = "wasm"))]
+impl PageBlock {
+    fn zeroed() -> Self {
+        Self([const { AtomicU64::new(0) }; WORDS_PER_PAGE])
+    }
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for PageBlock {
@@ -43,7 +81,7 @@ impl ManagedBuffer {
         let page_count = len.div_ceil(PAGE_SIZE).max(1);
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(page_count).ok()?;
-        blocks.resize(page_count, PageBlock([0u8; PAGE_SIZE]));
+        blocks.resize_with(page_count, PageBlock::zeroed);
         let blocks = blocks.into_boxed_slice();
         let address = i64::try_from(blocks.as_ptr().expose_provenance()).ok()?;
         Some((address, Self { blocks, len }))
@@ -51,6 +89,10 @@ impl ManagedBuffer {
 
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn backing_len(&self) -> usize {
+        self.blocks.len().saturating_mul(PAGE_SIZE)
     }
 
     fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
@@ -63,9 +105,17 @@ impl ManagedBuffer {
         while written < dst.len() {
             let page = pos / PAGE_SIZE;
             let page_off = pos % PAGE_SIZE;
-            let chunk = (PAGE_SIZE - page_off).min(dst.len() - written);
-            let block = self.blocks.get(page)?;
-            let src_slice = block.0.get(page_off..page_off + chunk)?;
+            let word_idx = page_off / 8;
+            let lane = page_off % 8;
+            let chunk = (8 - lane).min(dst.len() - written);
+            let word = self
+                .blocks
+                .get(page)?
+                .0
+                .get(word_idx)?
+                .load(Ordering::Relaxed);
+            let word_bytes = word.to_ne_bytes();
+            let src_slice = word_bytes.get(lane..lane + chunk)?;
             let dst_slice = dst.get_mut(written..written + chunk)?;
             dst_slice.copy_from_slice(src_slice);
             pos += chunk;
@@ -74,7 +124,7 @@ impl ManagedBuffer {
         Some(())
     }
 
-    fn copy_from(&mut self, offset: usize, src: &[u8]) -> Option<()> {
+    fn copy_from(&self, offset: usize, src: &[u8]) -> Option<()> {
         let end = offset.checked_add(src.len())?;
         if end > self.len {
             return None;
@@ -84,13 +134,76 @@ impl ManagedBuffer {
         while read < src.len() {
             let page = pos / PAGE_SIZE;
             let page_off = pos % PAGE_SIZE;
-            let chunk = (PAGE_SIZE - page_off).min(src.len() - read);
-            let block = self.blocks.get_mut(page)?;
-            let dst_slice = block.0.get_mut(page_off..page_off + chunk)?;
+            let word_idx = page_off / 8;
+            let lane = page_off % 8;
+            let chunk = (8 - lane).min(src.len() - read);
+            let atom = self.blocks.get(page)?.0.get(word_idx)?;
             let src_slice = src.get(read..read + chunk)?;
-            dst_slice.copy_from_slice(src_slice);
+            if lane == 0 && chunk == 8 {
+                let word = <[u8; 8]>::try_from(src_slice).ok()?;
+                atom.store(u64::from_ne_bytes(word), Ordering::Relaxed);
+            } else {
+                // Use a CAS loop for partial-word updates so concurrent hardware atomic CAS
+                // on adjacent lanes in the same 64-bit word cannot be clobbered.
+                let mut cur = atom.load(Ordering::Relaxed);
+                loop {
+                    let mut bytes = cur.to_ne_bytes();
+                    let dst_slice = bytes.get_mut(lane..lane + chunk)?;
+                    dst_slice.copy_from_slice(src_slice);
+                    let next = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => cur = observed,
+                    }
+                }
+            }
             pos += chunk;
             read += chunk;
+        }
+        Some(())
+    }
+
+    fn fill(&self, offset: usize, len: usize, value: u8) -> Option<()> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        let fill_word = u64::from_ne_bytes([value; 8]);
+        let mut pos = offset;
+        let mut remaining = len;
+        while remaining > 0 {
+            let page = pos / PAGE_SIZE;
+            let page_off = pos % PAGE_SIZE;
+            let word_idx = page_off / 8;
+            let lane = page_off % 8;
+            let chunk = (8 - lane).min(remaining);
+            let atom = self.blocks.get(page)?.0.get(word_idx)?;
+            if lane == 0 && chunk == 8 {
+                atom.store(fill_word, Ordering::Relaxed);
+            } else {
+                let mut cur = atom.load(Ordering::Relaxed);
+                loop {
+                    let mut bytes = cur.to_ne_bytes();
+                    bytes.get_mut(lane..lane + chunk)?.fill(value);
+                    let next = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => cur = observed,
+                    }
+                }
+            }
+            pos += chunk;
+            remaining -= chunk;
         }
         Some(())
     }
@@ -106,17 +219,6 @@ impl ManagedBuffer {
         if len == 0 {
             return Some(f(&[]));
         }
-        let start_page = offset / PAGE_SIZE;
-        let end_page = (end - 1) / PAGE_SIZE;
-        if start_page == end_page {
-            let page_off = offset % PAGE_SIZE;
-            let slice = self
-                .blocks
-                .get(start_page)?
-                .0
-                .get(page_off..page_off + len)?;
-            return Some(f(slice));
-        }
         if len <= 16 {
             let mut stack_buf = [0u8; 16];
             let slice = stack_buf.get_mut(..len)?;
@@ -130,8 +232,54 @@ impl ManagedBuffer {
         Some(f(&buf))
     }
 
-    fn compare_exchange<const N: usize>(
-        &mut self,
+    /// Lock-free hardware atomic compare-and-exchange for naturally aligned 1/2/4/8-byte values
+    /// inside a single `PageBlock` word, linearizable with concurrent C/FFI hardware atomics.
+    fn compare_exchange_atomic<const N: usize>(
+        &self,
+        offset: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Option<[u8; N]> {
+        let end = offset.checked_add(N)?;
+        if end > self.len || !matches!(N, 1 | 2 | 4 | 8) || !offset.is_multiple_of(N) {
+            return None;
+        }
+        let page = offset / PAGE_SIZE;
+        let page_off = offset % PAGE_SIZE;
+        let word_idx = page_off / 8;
+        let lane = page_off % 8;
+        let atom = self.blocks.get(page)?.0.get(word_idx)?;
+        if N == 8 {
+            let exp_bytes = <[u8; 8]>::try_from(expected.as_slice()).ok()?;
+            let rep_bytes = <[u8; 8]>::try_from(replacement.as_slice()).ok()?;
+            let exp = u64::from_ne_bytes(exp_bytes);
+            let rep = u64::from_ne_bytes(rep_bytes);
+            let prev = atom
+                .compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst)
+                .unwrap_or_else(|observed| observed);
+            let mut out = [0u8; N];
+            out.copy_from_slice(&prev.to_ne_bytes());
+            return Some(out);
+        }
+        let mut cur = atom.load(Ordering::SeqCst);
+        loop {
+            let mut bytes = cur.to_ne_bytes();
+            let mut old = [0u8; N];
+            old.copy_from_slice(bytes.get(lane..lane + N)?);
+            if old != expected {
+                return Some(old);
+            }
+            bytes.get_mut(lane..lane + N)?.copy_from_slice(&replacement);
+            let next = u64::from_ne_bytes(bytes);
+            match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(old),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn compare_exchange_unaligned<const N: usize>(
+        &self,
         offset: usize,
         expected: [u8; N],
         replacement: [u8; N],
@@ -153,13 +301,18 @@ impl ManagedBuffer {
         while pos < self.len {
             let page = pos / PAGE_SIZE;
             let page_off = pos % PAGE_SIZE;
+            let word_idx = page_off / 8;
+            let lane = page_off % 8;
             let remaining = self.len - pos;
-            let chunk_len = (PAGE_SIZE - page_off).min(remaining);
-            let slice = self
+            let chunk_len = (8 - lane).min(remaining);
+            let word = self
                 .blocks
                 .get(page)?
                 .0
-                .get(page_off..page_off + chunk_len)?;
+                .get(word_idx)?
+                .load(Ordering::Relaxed);
+            let word_bytes = word.to_ne_bytes();
+            let slice = word_bytes.get(lane..lane + chunk_len)?;
             if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
                 let tail = slice.get(..nul_pos)?;
                 result.try_reserve_exact(tail.len()).ok()?;
@@ -185,6 +338,10 @@ impl ManagedBuffer {
         self.0.len()
     }
 
+    fn backing_len(&self) -> usize {
+        self.0.len()
+    }
+
     fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
         let end = offset.checked_add(dst.len())?;
         let source = self.0.get(offset..end)?;
@@ -196,6 +353,13 @@ impl ManagedBuffer {
         let end = offset.checked_add(src.len())?;
         let destination = self.0.get_mut(offset..end)?;
         destination.copy_from_slice(src);
+        Some(())
+    }
+
+    fn fill(&mut self, offset: usize, len: usize, value: u8) -> Option<()> {
+        let end = offset.checked_add(len)?;
+        let destination = self.0.get_mut(offset..end)?;
+        destination.fill(value);
         Some(())
     }
 
@@ -232,6 +396,146 @@ impl ManagedBuffer {
     }
 }
 
+/// Bounded map of recently freed managed address ranges `[base, base + len)` used to reject
+/// use-after-free accesses before any foreign host pointer fallback can be attempted.
+///
+/// On native targets, each tracked range keeps its freed [`ManagedBuffer`] pinned in a bounded
+/// quarantine so the host allocator cannot hand out that virtual address to unrelated allocations
+/// while the tombstone is active.
+#[derive(Debug, Default)]
+struct FreedRanges {
+    ranges: BTreeMap<i64, usize>,
+    order: VecDeque<i64>,
+    #[cfg(not(target_family = "wasm"))]
+    quarantined: BTreeMap<i64, RwLock<ManagedBuffer>>,
+    #[cfg(not(target_family = "wasm"))]
+    quarantined_bytes: usize,
+}
+
+impl FreedRanges {
+    #[cfg(any(target_family = "wasm", test))]
+    fn insert(&mut self, base: i64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.remove_overlap(base, len);
+        while self.ranges.len() >= MAX_FREED_TOMBSTONES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ranges.remove(&oldest);
+        }
+        self.ranges.insert(base, len);
+        self.order.push_back(base);
+    }
+
+    /// Records a freed native allocation and retains its backing buffer in quarantine until
+    /// eviction, returning any evicted buffers so the caller can drop them after releasing locks
+    /// and after their tombstones have already been removed.
+    #[cfg(not(target_family = "wasm"))]
+    fn insert_quarantined(
+        &mut self,
+        base: i64,
+        len: usize,
+        buffer: RwLock<ManagedBuffer>,
+    ) -> Vec<RwLock<ManagedBuffer>> {
+        if len == 0 || len > MAX_FREED_QUARANTINE_BYTES {
+            return vec![buffer];
+        }
+        let mut evicted = Vec::new();
+        while self.ranges.len() >= MAX_FREED_TOMBSTONES
+            || self.quarantined_bytes.saturating_add(len) > MAX_FREED_QUARANTINE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_len) = self.ranges.remove(&oldest) {
+                self.quarantined_bytes = self.quarantined_bytes.saturating_sub(old_len);
+                if let Some(old_buf) = self.quarantined.remove(&oldest) {
+                    evicted.push(old_buf);
+                }
+            }
+        }
+        self.ranges.insert(base, len);
+        self.quarantined.insert(base, buffer);
+        self.quarantined_bytes = self.quarantined_bytes.saturating_add(len);
+        self.order.push_back(base);
+        evicted
+    }
+
+    /// Removes or trims any tombstones overlapping `[start, start + len)` when the allocator
+    /// hands out a previously freed virtual address range for a fresh managed allocation.
+    #[cfg(any(target_family = "wasm", test))]
+    fn remove_overlap(&mut self, start: i64, len: usize) {
+        if len == 0 || self.ranges.is_empty() {
+            return;
+        }
+        let req_start = i128::from(start);
+        let req_end = req_start + i128::try_from(len).unwrap_or(i128::MAX);
+        let mut overlapping = Vec::new();
+
+        if let Some((&prev_base, &prev_len)) = self.ranges.range(..=start).next_back() {
+            let prev_end = i128::from(prev_base) + i128::try_from(prev_len).unwrap_or(0);
+            if prev_end > req_start {
+                overlapping.push((prev_base, prev_len));
+            }
+        }
+        for (&base, &range_len) in self
+            .ranges
+            .range((Bound::Excluded(start), Bound::Unbounded))
+        {
+            if i128::from(base) >= req_end {
+                break;
+            }
+            overlapping.push((base, range_len));
+        }
+
+        for (t_base, t_len) in overlapping {
+            self.ranges.remove(&t_base);
+            let t_start = i128::from(t_base);
+            let t_end = t_start + i128::try_from(t_len).unwrap_or(0);
+            if t_start < req_start
+                && let Ok(left_len) = usize::try_from(req_start - t_start)
+                && left_len > 0
+            {
+                self.ranges.insert(t_base, left_len);
+                self.order.push_back(t_base);
+            }
+            if t_end > req_end
+                && let Ok(right_base) = i64::try_from(req_end)
+                && let Ok(right_len) = usize::try_from(t_end - req_end)
+                && right_len > 0
+            {
+                self.ranges.insert(right_base, right_len);
+                self.order.push_back(right_base);
+            }
+        }
+    }
+
+    fn overlaps(&self, address: i64, len: usize) -> bool {
+        if len == 0 || self.ranges.is_empty() {
+            return false;
+        }
+        let req_start = i128::from(address);
+        let req_end = req_start + i128::try_from(len).unwrap_or(i128::MAX);
+        if let Some((&base, &range_len)) = self.ranges.range(..=address).next_back() {
+            let end = i128::from(base) + i128::try_from(range_len).unwrap_or(0);
+            if end > req_start {
+                return true;
+            }
+        }
+        if let Some((&next_base, _)) = self
+            .ranges
+            .range((Bound::Excluded(address), Bound::Unbounded))
+            .next()
+            && i128::from(next_base) < req_end
+        {
+            return true;
+        }
+        false
+    }
+}
+
 /// Held by a Java frame from before its session checks through its final memory operation.
 #[derive(Debug)]
 pub struct ScopedAccess {
@@ -245,6 +549,8 @@ pub struct NativeMemory {
     #[cfg(target_family = "wasm")]
     next_address: AtomicI64,
     memory: RwLock<BTreeMap<i64, RwLock<ManagedBuffer>>>,
+    freed: RwLock<FreedRanges>,
+    allow_foreign_host_access: AtomicBool,
     scoped_accesses: Mutex<Vec<Weak<ScopedAccess>>>,
 }
 
@@ -258,15 +564,35 @@ impl NativeMemory {
     /// Byte alignment of virtual memory mappings.
     pub const PAGE_ALIGNMENT: i64 = 4096;
 
-    /// Creates a new `NativeMemory` instance.
+    /// Creates a new `NativeMemory` instance with arbitrary foreign host pointer access disabled.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_foreign_host_access(false)
+    }
+
+    /// Creates a new `NativeMemory` instance with explicit control over foreign host pointer access.
+    #[must_use]
+    pub fn with_foreign_host_access(allow_foreign_host_access: bool) -> Self {
         Self {
             #[cfg(target_family = "wasm")]
             next_address: AtomicI64::new(0x1000_0000),
             memory: RwLock::new(BTreeMap::new()),
+            freed: RwLock::new(FreedRanges::default()),
+            allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
             scoped_accesses: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Returns `true` when dereferencing raw host pointers outside VM-managed allocations is allowed.
+    #[must_use]
+    pub fn allows_foreign_host_access(&self) -> bool {
+        self.allow_foreign_host_access.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables dereferencing raw host pointers outside VM-managed allocations.
+    pub fn set_allow_foreign_host_access(&self, allow: bool) {
+        self.allow_foreign_host_access
+            .store(allow, Ordering::Release);
     }
 
     /// Register each non-null session used by a scoped Java access, including both ends of a copy.
@@ -316,7 +642,8 @@ impl NativeMemory {
         #[cfg(not(target_family = "wasm"))]
         {
             let (address, buffer) = ManagedBuffer::allocate(size)?;
-            self.memory.write().insert(address, RwLock::new(buffer));
+            let mut memory = self.memory.write();
+            memory.insert(address, RwLock::new(buffer));
             Some(address)
         }
 
@@ -345,9 +672,11 @@ impl NativeMemory {
                     break aligned;
                 }
             };
-            self.memory
-                .write()
-                .insert(address, RwLock::new(ManagedBuffer(bytes)));
+            let buffer = ManagedBuffer(bytes);
+            let backing_len = buffer.backing_len();
+            let mut memory = self.memory.write();
+            self.freed.write().remove_overlap(address, backing_len);
+            memory.insert(address, RwLock::new(buffer));
             Some(address)
         }
     }
@@ -382,9 +711,223 @@ impl NativeMemory {
         Some(new_address)
     }
 
-    /// Frees the memory at the given address.
+    /// Frees the memory at the given address and records a tombstone range so subsequent accesses
+    /// fail instead of falling through to raw host memory.
+    ///
+    /// On native targets, the freed backing pages are held in a bounded quarantine while their
+    /// tombstone exists so the host allocator cannot hand out those addresses to unrelated
+    /// allocations. Evicted buffers are dropped only after their tombstones are removed and locks
+    /// are released.
     pub fn free(&self, address: i64) {
-        self.memory.write().remove(&address);
+        #[cfg(not(target_family = "wasm"))]
+        let evicted = {
+            let mut memory = self.memory.write();
+            if let Some(buf_lock) = memory.remove(&address) {
+                let backing_len = buf_lock.read().backing_len();
+                self.freed
+                    .write()
+                    .insert_quarantined(address, backing_len, buf_lock)
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(not(target_family = "wasm"))]
+        drop(evicted);
+
+        #[cfg(target_family = "wasm")]
+        {
+            let removed = {
+                let mut memory = self.memory.write();
+                let removed = memory.remove(&address);
+                if let Some(buf_lock) = &removed {
+                    let backing_len = buf_lock.read().backing_len();
+                    self.freed.write().insert(address, backing_len);
+                }
+                removed
+            };
+            drop(removed);
+        }
+    }
+
+    fn classify_miss_locked(
+        &self,
+        memory: &BTreeMap<i64, RwLock<ManagedBuffer>>,
+        address: i64,
+        len: usize,
+    ) -> NativeAccessResult<()> {
+        if len == 0 {
+            return NativeAccessResult::Unmanaged;
+        }
+        let req_start = i128::from(address);
+        let req_end = req_start + i128::try_from(len).unwrap_or(i128::MAX);
+        if let Some((&base, buf_lock)) = memory.range(..=address).next_back() {
+            let backing_len = buf_lock.read().backing_len();
+            let end = i128::from(base) + i128::try_from(backing_len).unwrap_or(0);
+            if end > req_start {
+                return NativeAccessResult::OutOfBounds;
+            }
+        }
+        if let Some((&next_base, _)) = memory
+            .range((Bound::Excluded(address), Bound::Unbounded))
+            .next()
+            && i128::from(next_base) < req_end
+        {
+            return NativeAccessResult::OutOfBounds;
+        }
+        if self.freed.read().overlaps(address, len) {
+            return NativeAccessResult::Freed;
+        }
+        NativeAccessResult::Unmanaged
+    }
+
+    /// Reads `len` bytes through closure `f`, atomically distinguishing live managed hits,
+    /// partially out-of-bounds accesses, freed managed ranges, and truly unmanaged addresses.
+    pub fn read_with_status<F, R>(&self, address: i64, len: usize, f: F) -> NativeAccessResult<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        if len == 0 {
+            return NativeAccessResult::Managed(f(&[]));
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            let buf = buf_lock.read();
+            if let Some(value) = buf.read_with(offset, len, f) {
+                return NativeAccessResult::Managed(value);
+            }
+        }
+        match self.classify_miss_locked(&guard, address, len) {
+            NativeAccessResult::OutOfBounds => NativeAccessResult::OutOfBounds,
+            NativeAccessResult::Freed => NativeAccessResult::Freed,
+            NativeAccessResult::Unmanaged | NativeAccessResult::Managed(()) => {
+                NativeAccessResult::Unmanaged
+            }
+        }
+    }
+
+    /// Reads `len` bytes into a `Vec<u8>`, atomically classifying active, OOB, freed, and unmanaged
+    /// address ranges.
+    pub fn read_bytes_with_status(&self, address: i64, len: usize) -> NativeAccessResult<Vec<u8>> {
+        if len == 0 {
+            return NativeAccessResult::Managed(Vec::new());
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            let buf = buf_lock.read();
+            if let Some(end) = offset.checked_add(len)
+                && end <= buf.len()
+            {
+                let mut bytes = Vec::new();
+                if bytes.try_reserve_exact(len).is_ok() {
+                    bytes.resize(len, 0);
+                    if buf.copy_to(offset, &mut bytes).is_some() {
+                        return NativeAccessResult::Managed(bytes);
+                    }
+                }
+                return NativeAccessResult::OutOfBounds;
+            }
+        }
+        match self.classify_miss_locked(&guard, address, len) {
+            NativeAccessResult::OutOfBounds => NativeAccessResult::OutOfBounds,
+            NativeAccessResult::Freed => NativeAccessResult::Freed,
+            NativeAccessResult::Unmanaged | NativeAccessResult::Managed(()) => {
+                NativeAccessResult::Unmanaged
+            }
+        }
+    }
+
+    /// Writes `data` starting at `address`, atomically classifying active, OOB, freed, and
+    /// unmanaged address ranges.
+    pub fn write_bytes_with_status(&self, address: i64, data: &[u8]) -> NativeAccessResult<()> {
+        if data.is_empty() {
+            return NativeAccessResult::Managed(());
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            #[cfg(not(target_family = "wasm"))]
+            let buf = buf_lock.write();
+            #[cfg(target_family = "wasm")]
+            let mut buf = buf_lock.write();
+            if buf.copy_from(offset, data).is_some() {
+                return NativeAccessResult::Managed(());
+            }
+        }
+        self.classify_miss_locked(&guard, address, data.len())
+    }
+
+    /// Fills `len` bytes starting at `address` with `value`, atomically classifying active, OOB,
+    /// freed, and unmanaged address ranges.
+    pub fn set_bytes_with_status(
+        &self,
+        address: i64,
+        len: usize,
+        value: u8,
+    ) -> NativeAccessResult<()> {
+        if len == 0 {
+            return NativeAccessResult::Managed(());
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            #[cfg(not(target_family = "wasm"))]
+            let buf = buf_lock.write();
+            #[cfg(target_family = "wasm")]
+            let mut buf = buf_lock.write();
+            if buf.fill(offset, len, value).is_some() {
+                return NativeAccessResult::Managed(());
+            }
+        }
+        self.classify_miss_locked(&guard, address, len)
+    }
+
+    /// Performs a compare-and-exchange of `N` bytes starting at `address`, atomically classifying
+    /// active, OOB, freed, and unmanaged address ranges.
+    ///
+    /// On native targets, naturally aligned 1/2/4/8-byte exchanges execute lock-free hardware
+    /// atomic CAS directly on the backing `PageBlock` words so they are atomic with concurrent
+    /// C/FFI code.
+    pub fn compare_exchange_with_status<const N: usize>(
+        &self,
+        address: i64,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> NativeAccessResult<[u8; N]> {
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let start = offset_from_base(address, base);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if matches!(N, 1 | 2 | 4 | 8) && start.is_multiple_of(N) {
+                    let buf = buf_lock.read();
+                    if let Some(prev) = buf.compare_exchange_atomic(start, expected, replacement) {
+                        return NativeAccessResult::Managed(prev);
+                    }
+                } else {
+                    let buf = buf_lock.write();
+                    if let Some(prev) = buf.compare_exchange_unaligned(start, expected, replacement)
+                    {
+                        return NativeAccessResult::Managed(prev);
+                    }
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let mut buf = buf_lock.write();
+                if let Some(prev) = buf.compare_exchange(start, expected, replacement) {
+                    return NativeAccessResult::Managed(prev);
+                }
+            }
+        }
+        match self.classify_miss_locked(&guard, address, N) {
+            NativeAccessResult::OutOfBounds => NativeAccessResult::OutOfBounds,
+            NativeAccessResult::Freed => NativeAccessResult::Freed,
+            NativeAccessResult::Unmanaged | NativeAccessResult::Managed(()) => {
+                NativeAccessResult::Unmanaged
+            }
+        }
     }
 
     /// Reads `len` bytes starting at `address`.
@@ -448,18 +991,23 @@ impl NativeMemory {
         buf.read_with(offset, len, f)
     }
 
-    /// Compare and exchange a native word while holding the allocation's write lock.
+    /// Compare and exchange a native word.
+    ///
+    /// On native targets, naturally aligned 1/2/4/8-byte accesses use lock-free hardware atomics
+    /// directly on the pinned `PageBlock` backing so exchanges are atomic with concurrent C/FFI
+    /// code. Unaligned or cross-word accesses synchronize under the allocation's write lock.
     pub fn compare_exchange<const N: usize>(
         &self,
         address: i64,
         expected: [u8; N],
         replacement: [u8; N],
     ) -> Option<[u8; N]> {
-        let memory = self.memory.read();
-        let (&base, block) = memory.range(..=address).next_back()?;
-        let start = offset_from_base(address, base);
-        let mut block = block.write();
-        block.compare_exchange(start, expected, replacement)
+        match self.compare_exchange_with_status(address, expected, replacement) {
+            NativeAccessResult::Managed(previous) => Some(previous),
+            NativeAccessResult::OutOfBounds
+            | NativeAccessResult::Freed
+            | NativeAccessResult::Unmanaged => None,
+        }
     }
 
     /// Reads a single `i8` from `address`.
@@ -525,6 +1073,9 @@ impl NativeMemory {
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
+            #[cfg(not(target_family = "wasm"))]
+            let buf = buf_lock.write();
+            #[cfg(target_family = "wasm")]
             let mut buf = buf_lock.write();
             return buf.copy_from(offset, data).is_some();
         }
@@ -1004,5 +1555,227 @@ mod tests {
         // Reallocate to 0 frees
         assert_eq!(mem.reallocate(shrunk, 0), Some(0));
         assert!(!mem.contains(shrunk));
+    }
+
+    #[test]
+    fn test_access_status_distinguishes_managed_oob_freed_and_unmanaged() {
+        let mem = NativeMemory::new();
+        assert!(!mem.allows_foreign_host_access());
+        let addr = allocate(&mem, 8);
+        assert_eq!(
+            mem.write_bytes_with_status(addr, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            NativeAccessResult::Managed(())
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(addr, 8),
+            NativeAccessResult::Managed(vec![1, 2, 3, 4, 5, 6, 7, 8])
+        );
+        // Partially OOB past logical end.
+        assert_eq!(
+            mem.read_bytes_with_status(addr + 4, 8),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.write_bytes_with_status(addr + 4, &[9; 8]),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(addr + 4, 8, 0xAA),
+            NativeAccessResult::OutOfBounds
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status(addr + 4, [0; 8], [1; 8]),
+            NativeAccessResult::OutOfBounds
+        );
+        // Starting before the allocation and spilling into it.
+        assert_eq!(
+            mem.read_bytes_with_status(addr - 4, 8),
+            NativeAccessResult::OutOfBounds
+        );
+        // Trailing page slack on native targets.
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(
+            mem.read_bytes_with_status(addr + 16, 4),
+            NativeAccessResult::OutOfBounds
+        );
+        // Freed range is tombstoned and never classified as Unmanaged.
+        mem.free(addr);
+        assert_eq!(
+            mem.read_bytes_with_status(addr, 4),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(
+            mem.write_bytes_with_status(addr, &[0; 4]),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(
+            mem.set_bytes_with_status(addr, 4, 0xFF),
+            NativeAccessResult::Freed
+        );
+        assert_eq!(
+            mem.compare_exchange_with_status(addr, [0; 4], [1; 4]),
+            NativeAccessResult::Freed
+        );
+        // Completely unrelated address is Unmanaged.
+        assert_eq!(
+            mem.read_bytes_with_status(42, 4),
+            NativeAccessResult::Unmanaged
+        );
+    }
+
+    #[test]
+    fn test_freed_tombstone_trim_and_split_on_reuse() {
+        let mut freed = FreedRanges::default();
+        freed.insert(0x10_0000, 8192);
+        assert!(freed.overlaps(0x10_0000, 4));
+        assert!(freed.overlaps(0x10_1000, 4));
+        // Middle range reused -> leaves left and right tombstones intact.
+        freed.remove_overlap(0x10_0800, 4096);
+        assert!(freed.overlaps(0x10_0000, 4));
+        assert!(!freed.overlaps(0x10_0800, 4096));
+        assert!(freed.overlaps(0x10_1800, 4));
+        // Full range reused -> clears both remainders.
+        freed.remove_overlap(0x10_0000, 8192);
+        assert!(!freed.overlaps(0x10_0000, 8192));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_concurrent_hardware_atomic_compare_exchange() {
+        const THREADS: usize = 8;
+        const ITERS: u32 = 2_000;
+        let mem = Arc::new(NativeMemory::new());
+        let addr = allocate(&mem, 64);
+
+        let handles: Vec<_> = std::iter::repeat_with(|| {
+            let mem = Arc::clone(&mem);
+            std::thread::spawn(move || {
+                for _ in 0..ITERS {
+                    // Aligned 32-bit CAS increment at offset 4.
+                    let mut cur32 = mem.read_i32(addr + 4).expect("read i32").cast_unsigned();
+                    loop {
+                        let next = cur32.wrapping_add(1);
+                        let prev = mem
+                            .compare_exchange(addr + 4, cur32.to_ne_bytes(), next.to_ne_bytes())
+                            .expect("cas32");
+                        let obs = u32::from_ne_bytes(prev);
+                        if obs == cur32 {
+                            break;
+                        }
+                        cur32 = obs;
+                    }
+                    // Aligned 64-bit CAS increment at offset 8.
+                    let mut cur64 = mem.read_i64(addr + 8).expect("read i64").cast_unsigned();
+                    loop {
+                        let next = cur64.wrapping_add(1);
+                        let prev = mem
+                            .compare_exchange(addr + 8, cur64.to_ne_bytes(), next.to_ne_bytes())
+                            .expect("cas64");
+                        let obs = u64::from_ne_bytes(prev);
+                        if obs == cur64 {
+                            break;
+                        }
+                        cur64 = obs;
+                    }
+                }
+            })
+        })
+        .take(THREADS)
+        .collect();
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+        let expected32 = u32::try_from(THREADS).expect("threads") * ITERS;
+        let expected64 = u64::from(expected32);
+        assert_eq!(
+            mem.read_i32(addr + 4).map(i32::cast_unsigned),
+            Some(expected32)
+        );
+        assert_eq!(
+            mem.read_i64(addr + 8).map(i64::cast_unsigned),
+            Some(expected64)
+        );
+        // Guard bytes around the CAS targets remained untouched.
+        assert_eq!(mem.read_i32(addr), Some(0));
+        assert_eq!(mem.read_i64(addr + 16), Some(0));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_quarantined_freed_pages_never_collide_with_host_allocations() {
+        let mem = NativeMemory::with_foreign_host_access(true);
+        let mut freed_addrs = Vec::new();
+        let mut host_allocs: Vec<Vec<u8>> = Vec::new();
+
+        for _ in 0..64 {
+            let addr = allocate(&mem, 64);
+            mem.free(addr);
+            freed_addrs.push(addr);
+
+            // Allocate host buffers of varying sizes (matching FFM upcall scratch buffers and
+            // libc heap chunks) and verify none can collide with active freed tombstones.
+            for size in [8usize, 16, 32, 64, 256, 4096] {
+                let buf = vec![0xABu8; size];
+                let host_addr = i64::try_from(buf.as_ptr().addr()).expect("host ptr fits i64");
+                assert_eq!(
+                    mem.read_bytes_with_status(host_addr, 8),
+                    NativeAccessResult::Unmanaged,
+                    "live host allocation at {host_addr:#x} falsely collided with freed tombstone"
+                );
+                host_allocs.push(buf);
+            }
+        }
+
+        // Every freed managed allocation remains quarantined and detected as Freed.
+        for addr in freed_addrs {
+            assert_eq!(
+                mem.read_bytes_with_status(addr, 8),
+                NativeAccessResult::Freed
+            );
+        }
+        drop(host_allocs);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_quarantine_eviction_clears_tombstone_before_releasing_pages() {
+        let mem = NativeMemory::new();
+        let chunk_size = 2 * 1024 * 1024;
+        let first = allocate(&mem, chunk_size);
+        // Allocate all eviction chunks while `first` is live so their virtual addresses are
+        // guaranteed disjoint from `first` even after `first` is evicted and unmapped.
+        let others: Vec<i64> = std::iter::repeat_with(|| allocate(&mem, chunk_size))
+            .take(9)
+            .collect();
+        mem.free(first);
+        assert_eq!(
+            mem.read_bytes_with_status(first, 8),
+            NativeAccessResult::Freed
+        );
+
+        // Exceed MAX_FREED_QUARANTINE_BYTES so `first` is evicted and its tombstone cleared.
+        let mut last = first;
+        for addr in others {
+            mem.free(addr);
+            last = addr;
+        }
+        assert_eq!(
+            mem.read_bytes_with_status(first, 8),
+            NativeAccessResult::Unmanaged
+        );
+        assert_eq!(
+            mem.read_bytes_with_status(last, 8),
+            NativeAccessResult::Freed
+        );
+        assert!(mem.freed.read().quarantined_bytes <= MAX_FREED_QUARANTINE_BYTES);
+
+        // Single allocation larger than the quarantine budget is released without a dangling
+        // tombstone so host allocator reuse cannot cause false-positive UAFs.
+        let huge = allocate(&mem, MAX_FREED_QUARANTINE_BYTES + PAGE_SIZE);
+        mem.free(huge);
+        assert_eq!(
+            mem.read_bytes_with_status(huge, 8),
+            NativeAccessResult::Unmanaged
+        );
     }
 }

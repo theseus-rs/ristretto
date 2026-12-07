@@ -165,14 +165,14 @@ fn write_downcall_outputs(
                     if let Some(slot) = map_out_gpr_slot(storage.index)
                         && let Some(&gpr) = frame.gpr_out.get(slot)
                     {
-                        foreign_memory::write_i64(native_mem, cell_addr, gpr.cast_signed());
+                        foreign_memory::write_i64(native_mem, cell_addr, gpr.cast_signed())?;
                     }
                 }
                 1 => {
                     if let Ok(idx) = usize::try_from(storage.index)
                         && let Some(vec_slot) = frame.vec_out.get(idx)
                     {
-                        foreign_memory::write_bytes(native_mem, cell_addr, vec_slot);
+                        foreign_memory::write_bytes(native_mem, cell_addr, vec_slot)?;
                     }
                 }
                 _ => {}
@@ -206,13 +206,14 @@ pub fn invoke_native<T: Thread + 'static>(
         })?;
     let native_mem = vm.native_memory();
 
-    let target = foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.arguments_next_pc)
-        .unwrap_or(0);
+    let target =
+        foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.arguments_next_pc)?
+            .unwrap_or(0);
     let stack_args_bytes_raw =
-        foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.stack_args_bytes)
+        foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.stack_args_bytes)?
             .unwrap_or(0);
     let stack_args_ptr_raw =
-        foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.stack_args).unwrap_or(0);
+        foreign_memory::read_i64(native_mem, buff_addr + adapter.layout.stack_args)?.unwrap_or(0);
 
     let mut frame = DowncallFrame {
         target: target.cast_unsigned(),
@@ -233,7 +234,7 @@ pub fn invoke_native<T: Thread + 'static>(
                     if let Some(slot) = map_in_gpr_slot(storage.index)
                         && let Some(gpr) = frame.gpr_in.get_mut(slot)
                     {
-                        *gpr = foreign_memory::read_i64(native_mem, cell_addr)
+                        *gpr = foreign_memory::read_i64(native_mem, cell_addr)?
                             .unwrap_or(0)
                             .cast_unsigned();
                     }
@@ -242,7 +243,7 @@ pub fn invoke_native<T: Thread + 'static>(
                     if let Ok(idx) = usize::try_from(storage.index)
                         && let Some(vec_slot) = frame.vec_in.get_mut(idx)
                     {
-                        let bytes = foreign_memory::read_bytes(native_mem, cell_addr, 16);
+                        let bytes = foreign_memory::read_bytes(native_mem, cell_addr, 16)?;
                         if let Some(src) = bytes.get(..16) {
                             vec_slot.copy_from_slice(src);
                         }
@@ -261,7 +262,7 @@ pub fn invoke_native<T: Thread + 'static>(
     let total_stack = (shadow + stack_len).div_ceil(16) * 16;
     let mut stack_buf = vec![0u8; total_stack];
     if stack_len > 0 && stack_args_ptr_raw != 0 {
-        let src_bytes = foreign_memory::read_bytes(native_mem, stack_args_ptr_raw, stack_len);
+        let src_bytes = foreign_memory::read_bytes(native_mem, stack_args_ptr_raw, stack_len)?;
         if let Some(dst) = stack_buf.get_mut(shadow..shadow + src_bytes.len()) {
             dst.copy_from_slice(&src_bytes);
         }

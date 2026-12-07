@@ -4,7 +4,9 @@ use super::GcObject;
 use crate::Error::InvalidValueType;
 use crate::class::FlatFieldKind;
 use crate::{Class, Result, Value};
-use portable_atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU16};
+use portable_atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+};
 use ristretto_classfile::BaseType;
 use ristretto_gc::{
     FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY,
@@ -362,6 +364,8 @@ pub unsafe fn flat_write_field_ordered(
             };
             if !old.is_null() || !new_ref.is_null() {
                 let slot_addr = (header as usize).saturating_add(byte_offset as usize);
+                // `write_barrier_ref` issues a `SeqCst` fence before checking/dirtying the card,
+                // closing the Dekker store-load race against concurrent card clearing.
                 gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
             }
             Ok(())
@@ -441,6 +445,8 @@ pub unsafe fn flat_write_ref_elem(
     if !old.is_null() || !new_ref.is_null() {
         let slot_addr =
             (header as usize).saturating_add(HEADER_SIZE + index * size_of::<HeapRef>());
+        // `write_barrier_ref` issues a `SeqCst` fence before checking/dirtying the card,
+        // closing the Dekker store-load race against concurrent card clearing.
         gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
     }
 }
@@ -484,13 +490,174 @@ pub unsafe fn flat_array_length_raw(gc: &GarbageCollector, href: HeapRef) -> Opt
     matches!(desc.kind, FlatObjectKind::ReferenceArray).then_some(hdr.aux as usize)
 }
 
-/// Lock-free direct primitive array element read on an unrooted [`HeapRef`].
+/// JVM primitive array element types supporting `Ordering::Relaxed` atomic loads and stores on
+/// shared Immix heap memory (eliminating Rust data-race UB across concurrent JVM threads).
+pub trait AtomicPrimitiveElement: Copy {
+    /// Atomically loads one naturally aligned element from `ptr` with `Ordering::Relaxed`.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null, naturally aligned for `Self`, and point to valid initialized
+    /// shared heap storage.
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self;
+
+    /// Atomically stores `value` to `ptr` with `Ordering::Relaxed`.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null, naturally aligned for `Self`, and point to valid shared heap
+    /// storage.
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self);
+}
+
+impl AtomicPrimitiveElement for i8 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 1-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI8>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 1-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI8>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for u8 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 1-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 1-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU8>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for i16 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 2-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI16>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 2-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI16>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for u16 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 2-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU16>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 2-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU16>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for i32 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI32>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI32>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for u32 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU32>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for i64 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI64>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicI64>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for u64 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU64>()).store(value, Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for f32 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        let bits = unsafe { (&*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed) };
+        Self::from_bits(bits)
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 4-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU32>()).store(value.to_bits(), Ordering::Relaxed) }
+    }
+}
+
+impl AtomicPrimitiveElement for f64 {
+    #[inline]
+    unsafe fn atomic_load_relaxed(ptr: *const Self) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        let bits = unsafe { (&*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        Self::from_bits(bits)
+    }
+
+    #[inline]
+    unsafe fn atomic_store_relaxed(ptr: *mut Self, value: Self) {
+        // SAFETY: caller guarantees `ptr` is valid and 8-byte aligned inside live heap memory.
+        unsafe { (&*ptr.cast::<AtomicU64>()).store(value.to_bits(), Ordering::Relaxed) }
+    }
+}
+
+/// Lock-free direct primitive array element read on an unrooted [`HeapRef`] using `Relaxed`
+/// hardware atomics.
 ///
 /// # Safety
 /// `href` must be non-null and point to a live flat JVM object.
 #[inline]
 #[must_use]
-pub unsafe fn flat_read_prim_elem_raw<T: Copy>(
+pub unsafe fn flat_read_prim_elem_raw<T: AtomicPrimitiveElement>(
     href: HeapRef,
     expected_type_id: u32,
     index: i32,
@@ -507,18 +674,20 @@ pub unsafe fn flat_read_prim_elem_raw<T: Copy>(
     if idx >= length {
         return FastArrayAccess::OutOfBounds { index, length };
     }
-    // SAFETY: `idx < length` inside live primitive array of `T`.
-    let val = unsafe { *ObjectHeader::payload_ptr(href.0).cast::<T>().add(idx) };
+    // SAFETY: `idx < length` inside live primitive array of naturally aligned `T`.
+    let val =
+        unsafe { T::atomic_load_relaxed(ObjectHeader::payload_ptr(href.0).cast::<T>().add(idx)) };
     FastArrayAccess::Ok(val)
 }
 
-/// Lock-free direct primitive array element write on an unrooted [`HeapRef`].
+/// Lock-free direct primitive array element write on an unrooted [`HeapRef`] using `Relaxed`
+/// hardware atomics.
 ///
 /// # Safety
 /// `href` must be non-null and point to a live flat JVM object.
 #[inline]
 #[must_use]
-pub unsafe fn flat_write_prim_elem_raw<T: Copy>(
+pub unsafe fn flat_write_prim_elem_raw<T: AtomicPrimitiveElement>(
     href: HeapRef,
     expected_type_id: u32,
     index: i32,
@@ -536,17 +705,18 @@ pub unsafe fn flat_write_prim_elem_raw<T: Copy>(
     if idx >= length {
         return FastArrayAccess::OutOfBounds { index, length };
     }
-    // SAFETY: `idx < length` inside live primitive array of `T`.
+    // SAFETY: `idx < length` inside live primitive array of naturally aligned `T`.
     unsafe {
-        ObjectHeader::payload_ptr(href.0)
-            .cast::<T>()
-            .add(idx)
-            .write(value);
+        T::atomic_store_relaxed(
+            ObjectHeader::payload_ptr(href.0).cast::<T>().add(idx),
+            value,
+        );
     }
     FastArrayAccess::Ok(())
 }
 
-/// Lock-free direct `baload` on a flat `byte[]` or `boolean[]` [`HeapRef`].
+/// Lock-free direct `baload` on a flat `byte[]` or `boolean[]` [`HeapRef`] using `Relaxed`
+/// hardware atomics.
 ///
 /// # Safety
 /// `href` must be non-null and point to a live flat JVM object.
@@ -566,11 +736,17 @@ pub unsafe fn flat_read_byte_elem_raw(href: HeapRef, index: i32) -> FastArrayAcc
         return FastArrayAccess::OutOfBounds { index, length };
     }
     // SAFETY: `idx < length` inside live byte/boolean array.
-    let val = unsafe { *ObjectHeader::payload_ptr(href.0).cast::<i8>().add(idx) };
+    let val = unsafe {
+        (&*ObjectHeader::payload_ptr(href.0)
+            .cast::<AtomicI8>()
+            .add(idx))
+            .load(Ordering::Relaxed)
+    };
     FastArrayAccess::Ok(val)
 }
 
-/// Lock-free direct `bastore` on a flat `byte[]` or `boolean[]` [`HeapRef`].
+/// Lock-free direct `bastore` on a flat `byte[]` or `boolean[]` [`HeapRef`] using `Relaxed`
+/// hardware atomics.
 ///
 /// # Safety
 /// `href` must be non-null and point to a live flat JVM object.
@@ -601,10 +777,10 @@ pub unsafe fn flat_write_byte_elem_raw(
     }
     // SAFETY: `idx < length` inside live byte/boolean array.
     unsafe {
-        ObjectHeader::payload_ptr(href.0)
-            .cast::<i8>()
-            .add(idx)
-            .write(masked);
+        (&*ObjectHeader::payload_ptr(href.0)
+            .cast::<AtomicI8>()
+            .add(idx))
+            .store(masked, Ordering::Relaxed);
     }
     FastArrayAccess::Ok(())
 }
