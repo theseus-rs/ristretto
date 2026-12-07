@@ -87,6 +87,31 @@ struct DirtyCardSnapshot {
     external_los: Vec<*mut ObjectHeader>,
 }
 
+fn enqueue_dirty_card_snapshot(snapshot: DirtyCardSnapshot, chunks: &mut Vec<ChunkWork>) {
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    let extra = snapshot.immix_cards.len() + snapshot.los_cards.len() + snapshot.external_los.len();
+    #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+    let extra = snapshot.immix_cards.len() + snapshot.external_los.len();
+    chunks.reserve(extra);
+    for (block, card_idx) in snapshot.immix_cards {
+        chunks.push(ChunkWork::DirtyImmixCard {
+            block,
+            card_idx: u16::try_from(card_idx).unwrap_or(u16::MAX),
+        });
+    }
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    for (header, block, card_idx) in snapshot.los_cards {
+        chunks.push(ChunkWork::DirtyLosCard {
+            header,
+            block,
+            card_idx: u32::try_from(card_idx).unwrap_or(u32::MAX),
+        });
+    }
+    for header in snapshot.external_los {
+        chunks.push(ChunkWork::DirtyExtLos(header));
+    }
+}
+
 impl GarbageCollector {
     pub(super) fn execute_root_scan(&self, kind: CollectionKind, cycle_id: u64) {
         {
@@ -155,9 +180,31 @@ impl GarbageCollector {
             );
         }
 
-        // 4. For Young collections, scan the pre-handshake dirty card snapshot!
+        // 4. Enqueue pre-TAMS allocating blocks (implicitly live for reference processing, so
+        //    their transitive children in `sweep_blocks` must be retained) onto Lane 2 for
+        //    parallel/bounded scanning during `Marking`.
+        for blk in self.arena.snapshot_active_blocks() {
+            // SAFETY: `blk` is a live arena block (cannot be freed before Sweep).
+            let hdr = unsafe { &*blk };
+            if hdr.sweep_cycle_id.load(Ordering::Acquire) == cycle_id {
+                continue;
+            }
+            if hdr.tams_cycle_id.load(Ordering::Acquire) >= cycle_id {
+                continue;
+            }
+            if kind == CollectionKind::Young && hdr.generation.load(Ordering::Acquire) == GEN_OLD {
+                continue;
+            }
+            chunks.push(ChunkWork::AllocatingBlock {
+                block: blk,
+                word_idx: 0,
+            });
+        }
+
+        // 5. For Young collections, push the pre-handshake dirty card snapshot onto Lane 2 so
+        //    all workers scan dirty cards in parallel and Wasm `step()` bounds card scan latency!
         if let Some(snapshot) = dirty_cards {
-            self.scan_dirty_card_snapshot(snapshot, cycle_id);
+            enqueue_dirty_card_snapshot(snapshot, &mut chunks);
         }
 
         if local_marked > 0 {
@@ -195,6 +242,11 @@ impl GarbageCollector {
             if generation != GEN_OLD && generation != GEN_MIXED {
                 continue;
             }
+            // O(1) fast skip: pure leaf `GEN_OLD` blocks contain zero pointer-bearing objects
+            // and can never hold an old-to-young reference!
+            if generation == GEN_OLD && !hdr.has_ref_objects.load(Ordering::Acquire) {
+                continue;
+            }
             // SAFETY: `blk` is a live OLD/MIXED Immix block belonging to this arena.
             unsafe {
                 self.arena
@@ -212,7 +264,10 @@ impl GarbageCollector {
                 // SAFETY: `obj_hdr` sits at `BLOCK_HEADER_SIZE` inside `span.start_block`.
                 let blk = unsafe { BlockHeader::from_interior_ptr(obj_hdr.cast::<u8>()) };
                 // SAFETY: `blk` is the head block of `span`.
-                if unsafe { (&*blk).generation.load(Ordering::Acquire) } != GEN_OLD {
+                let blk_ref = unsafe { &*blk };
+                if blk_ref.generation.load(Ordering::Acquire) != GEN_OLD
+                    || !blk_ref.has_ref_objects.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 // SAFETY: `blk` is the live head block of `span`.
@@ -243,190 +298,195 @@ impl GarbageCollector {
         }
     }
 
-    fn scan_dirty_card_snapshot(&self, snapshot: DirtyCardSnapshot, cycle_id: u64) {
-        let mut deferred_old_work: Vec<ChunkWork> = Vec::new();
-
-        for (blk, card_idx) in snapshot.immix_cards {
-            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-            // SAFETY: `blk` was snapshotted before the handshake and cannot be freed before Sweep.
+    fn scan_dirty_immix_card_into(
+        &self,
+        blk: *mut BlockHeader,
+        card_idx: usize,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) -> usize {
+        let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+        let mut scanned_objects = 0usize;
+        // SAFETY: `blk` was snapshotted before the handshake and cannot be freed before Sweep.
+        unsafe {
+            BlockHeader::visit_objects_in_card(blk, card_idx, |obj_hdr| {
+                // SAFETY: `obj_hdr` came from `obj_start_bitmap` inside live OLD/MIXED `blk`.
+                let obj = &*obj_hdr;
+                // In `GEN_MIXED` blocks, a 512 B card (2 lines) may hold both a pinned old
+                // line and a recycled young line; only old objects act as remembered-set roots.
+                if !obj.is_old() {
+                    return;
+                }
+                scanned_objects += 1;
+                if obj.is_rust_gc() {
+                    if rust_type_descriptor(obj.type_id).is_some_and(|desc| desc.may_contain_refs) {
+                        local_chunks.push(ChunkWork::Rust(MarkWork {
+                            header: obj_hdr,
+                            offset: 0,
+                            old_source: OldCardSource::ImmixCard {
+                                block: blk,
+                                card_idx,
+                            },
+                            saw_young: false,
+                        }));
+                    }
+                } else if self
+                    .types
+                    .get(obj.type_id)
+                    .is_some_and(|desc| matches!(desc.kind, FlatObjectKind::ReferenceArray))
+                {
+                    let len = obj.aux as usize;
+                    let obj_off = (obj_hdr as usize) & BLOCK_MASK;
+                    let payload_start_off = obj_off + HEADER_SIZE;
+                    let card_start_off = card_idx * CARD_SIZE;
+                    let card_end_off = card_start_off + CARD_SIZE;
+                    let elem_bytes = size_of::<HeapRef>();
+                    let start_elem = card_start_off.saturating_sub(payload_start_off) / elem_bytes;
+                    let end_elem = card_end_off
+                        .saturating_sub(payload_start_off)
+                        .div_ceil(elem_bytes)
+                        .min(len);
+                    self.trace_ref_array_range(
+                        obj_hdr,
+                        start_elem,
+                        end_elem,
+                        CollectionKind::Young,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                    );
+                } else {
+                    self.trace_flat_object_into_inner(
+                        obj_hdr,
+                        CollectionKind::Young,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                        false,
+                    );
+                }
+            });
+        }
+        if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
+            // SAFETY: `blk` is a live OLD/MIXED Immix block.
             unsafe {
-                BlockHeader::visit_objects_in_card(blk, card_idx, |obj_hdr| {
-                    // SAFETY: `obj_hdr` came from `obj_start_bitmap` inside live OLD/MIXED `blk`.
-                    let obj = &*obj_hdr;
-                    // In `GEN_MIXED` blocks, a 512 B card (2 lines) may hold both a pinned old
-                    // line and a recycled young line; only old objects act as remembered-set roots.
-                    if !obj.is_old() {
-                        return;
-                    }
-                    if obj.is_rust_gc() {
-                        if rust_type_descriptor(obj.type_id)
-                            .is_some_and(|desc| desc.may_contain_refs)
-                        {
-                            deferred_old_work.push(ChunkWork::Rust(MarkWork {
-                                header: obj_hdr,
-                                offset: 0,
-                                old_source: OldCardSource::ImmixCard {
-                                    block: blk,
-                                    card_idx,
-                                },
-                                saw_young: false,
-                            }));
-                        }
-                    } else {
-                        self.trace_flat_object_in_card_for_young(obj_hdr, Some(card_idx), cycle_id);
-                    }
-                });
-            }
-            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
-                // SAFETY: `blk` is a live OLD Immix block.
-                unsafe {
-                    self.arena.mark_card_index_dirty(blk, card_idx);
-                }
+                self.arena.mark_card_index_dirty(blk, card_idx);
             }
         }
-
-        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-        for (obj_hdr, blk, card_idx) in snapshot.los_cards {
-            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-            self.trace_los_card_for_young(obj_hdr, card_idx, cycle_id);
-            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
-                // SAFETY: `blk` is the live head block of an OLD Arena LOS span.
-                unsafe {
-                    self.arena.mark_card_index_dirty(blk, card_idx);
-                }
-            }
-        }
-
-        for obj_hdr in snapshot.external_los {
-            // SAFETY: `obj_hdr` is a live OLD external LOS header (cannot be freed before Sweep).
-            let obj = unsafe { &*obj_hdr };
-            if obj.is_rust_gc() {
-                if rust_type_descriptor(obj.type_id).is_some_and(|desc| desc.may_contain_refs) {
-                    deferred_old_work.push(ChunkWork::Rust(MarkWork {
-                        header: obj_hdr,
-                        offset: 0,
-                        old_source: OldCardSource::ExternalLos(obj_hdr),
-                        saw_young: false,
-                    }));
-                }
-            } else {
-                let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-                self.trace_flat_object_in_card_for_young(obj_hdr, None, cycle_id);
-                if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
-                    self.arena.mark_external_los_card(obj_hdr);
-                }
-            }
-        }
-
-        self.work_pool.push_global_chunks(deferred_old_work);
+        scanned_objects
     }
 
-    /// Scans a flat JVM old-generation object during a minor dirty-card scan synchronously so
-    /// `CARD_SCAN_SAW_YOUNG` reflects every reference in the card (never deferring elements of
-    /// `ReferenceArray`s with `len > REF_ARRAY_CHUNK_THRESHOLD` to Lane 2 before checking card
-    /// retention!). For Immix cards (`Some(card_idx)`), scans only the exact element slice
-    /// overlapping the 512-byte card.
-    fn trace_flat_object_in_card_for_young(
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot Lane 2 dirty LOS card scanner with SIMD ref scanning into Green Tea rings"
+    )]
+    fn scan_dirty_los_card_into(
         &self,
         obj_hdr: *mut ObjectHeader,
-        card_idx: Option<usize>,
+        blk: *mut BlockHeader,
+        card_idx: usize,
         cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
     ) {
-        if obj_hdr.is_null() {
-            return;
-        }
-        // SAFETY: `obj_hdr` is a live old-generation flat JVM object during RootScan/Remark.
+        let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+        // SAFETY: `obj_hdr` is a valid live LOS object header.
         let hdr = unsafe { &*obj_hdr };
-        if let Some(desc) = self.types.get(hdr.type_id)
-            && matches!(desc.kind, FlatObjectKind::ReferenceArray)
-        {
-            let len = hdr.aux as usize;
-            let (start_elem, end_elem) = if let Some(card_idx) = card_idx {
-                let obj_off = (obj_hdr as usize) & BLOCK_MASK;
-                let payload_start_off = obj_off + HEADER_SIZE;
+        if !hdr.is_rust_gc() {
+            if let Some(desc) = self.types.get(hdr.type_id)
+                && matches!(desc.kind, FlatObjectKind::ReferenceArray)
+            {
+                // Fast lock-free SIMD slice-only card scan for huge flat reference arrays.
+                let len = hdr.aux as usize;
                 let card_start_off = card_idx * CARD_SIZE;
                 let card_end_off = card_start_off + CARD_SIZE;
+                let payload_start_off = BLOCK_HEADER_SIZE + HEADER_SIZE;
                 let elem_bytes = size_of::<HeapRef>();
-                let start = card_start_off.saturating_sub(payload_start_off) / elem_bytes;
-                let end = card_end_off
+                let start_elem = card_start_off.saturating_sub(payload_start_off) / elem_bytes;
+                let end_elem = card_end_off
                     .saturating_sub(payload_start_off)
                     .div_ceil(elem_bytes)
                     .min(len);
-                (start, end)
-            } else {
-                (0, len)
-            };
-            if start_elem < end_elem {
-                let active_slot = ACTIVE_WORKER_SLOT.try_with(Cell::get).ok().flatten();
-                let mut local_chunks = Vec::new();
-                let mut local_marked = 0usize;
                 self.trace_ref_array_range(
                     obj_hdr,
                     start_elem,
                     end_elem,
                     CollectionKind::Young,
                     cycle_id,
-                    active_slot,
-                    &mut local_chunks,
-                    &mut local_marked,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
                 );
-                if local_marked > 0 {
-                    self.objects_marked_total
-                        .fetch_add(local_marked, Ordering::Relaxed);
-                }
-                self.work_pool.push_global_chunks(local_chunks);
+            } else {
+                self.trace_flat_object_into_inner(
+                    obj_hdr,
+                    CollectionKind::Young,
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                    false,
+                );
             }
-            return;
+        } else if rust_type_descriptor(hdr.type_id).is_some_and(|desc| desc.may_contain_refs) {
+            local_chunks.push(ChunkWork::Rust(MarkWork {
+                header: obj_hdr,
+                offset: 0,
+                old_source: OldCardSource::ImmixCard {
+                    block: blk,
+                    card_idx,
+                },
+                saw_young: false,
+            }));
         }
-        self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
+        if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
+            // SAFETY: `blk` is the live head block of an OLD Arena LOS span.
+            unsafe {
+                self.arena.mark_card_index_dirty(blk, card_idx);
+            }
+        }
     }
 
-    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-    fn trace_los_card_for_young(&self, obj_hdr: *mut ObjectHeader, card_idx: usize, cycle_id: u64) {
-        // SAFETY: `obj_hdr` is a valid live LOS object header.
-        let hdr = unsafe { &*obj_hdr };
-        if !hdr.is_rust_gc()
-            && let Some(desc) = self.types.get(hdr.type_id)
-            && matches!(desc.kind, FlatObjectKind::ReferenceArray)
-        {
-            // Fast lock-free slice-only card scan for huge flat reference arrays (e.g., Object[4097]!).
-            let len = hdr.aux as usize;
-            let card_start_off = card_idx * CARD_SIZE;
-            let card_end_off = card_start_off + CARD_SIZE;
-            let payload_start_off = BLOCK_HEADER_SIZE + HEADER_SIZE;
-            let elem_bytes = size_of::<HeapRef>();
-            let start_elem = card_start_off.saturating_sub(payload_start_off) / elem_bytes;
-            let end_elem = card_end_off
-                .saturating_sub(payload_start_off)
-                .div_ceil(elem_bytes)
-                .min(len);
-            let payload = ObjectHeader::payload_ptr(obj_hdr).cast::<AtomicPtr<ObjectHeader>>();
-            let mut pages = Vec::new();
-            let mut chunks = Vec::new();
-            let mut local_marked = 0usize;
-            for idx in start_elem..end_elem {
-                // SAFETY: `idx < len` within the live reference array.
-                let child = unsafe { (&*payload.add(idx)).load(Ordering::Acquire) };
-                if !child.is_null() {
-                    self.mark_header_collect(
-                        child,
-                        CollectionKind::Young,
-                        cycle_id,
-                        &mut pages,
-                        &mut chunks,
-                        &mut local_marked,
-                    );
-                }
+    fn scan_dirty_ext_los_into(
+        &self,
+        obj_hdr: *mut ObjectHeader,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) {
+        // SAFETY: `obj_hdr` is a live OLD external LOS header (cannot be freed before Sweep).
+        let obj = unsafe { &*obj_hdr };
+        if obj.is_rust_gc() {
+            if rust_type_descriptor(obj.type_id).is_some_and(|desc| desc.may_contain_refs) {
+                local_chunks.push(ChunkWork::Rust(MarkWork {
+                    header: obj_hdr,
+                    offset: 0,
+                    old_source: OldCardSource::ExternalLos(obj_hdr),
+                    saw_young: false,
+                }));
             }
-            if local_marked > 0 {
-                self.objects_marked_total
-                    .fetch_add(local_marked, Ordering::Relaxed);
+        } else {
+            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+            self.trace_flat_object_into_inner(
+                obj_hdr,
+                CollectionKind::Young,
+                cycle_id,
+                worker_slot,
+                local_chunks,
+                local_marked,
+                false,
+            );
+            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
+                self.arena.mark_external_los_card(obj_hdr);
             }
-            self.work_pool.push_global_pages(&pages);
-            self.work_pool.push_global_chunks(chunks);
-            return;
         }
-        self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
     }
 
     fn retain_old_card_if_needed(&self, work: &MarkWork) {
@@ -712,6 +772,85 @@ impl GarbageCollector {
                     }
                 }
             }
+            ChunkWork::DirtyImmixCard { block, card_idx } => {
+                let scanned = self.scan_dirty_immix_card_into(
+                    block,
+                    usize::from(card_idx),
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                );
+                *remaining = remaining.saturating_sub(scanned.max(4));
+                true
+            }
+            #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+            ChunkWork::DirtyLosCard {
+                header,
+                block,
+                card_idx,
+            } => {
+                self.scan_dirty_los_card_into(
+                    header,
+                    block,
+                    card_idx as usize,
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                );
+                *remaining = remaining.saturating_sub(8);
+                true
+            }
+            ChunkWork::DirtyExtLos(header) => {
+                self.scan_dirty_ext_los_into(
+                    header,
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                );
+                *remaining = remaining.saturating_sub(8);
+                true
+            }
+            ChunkWork::AllocatingBlock { block, word_idx } => {
+                // SAFETY: `block` is a live pre-TAMS allocating arena block (cannot be swept).
+                let hdr = unsafe { &*block };
+                let start_word = usize::from(word_idx);
+                let end_word = (start_word + MARK_WORDS_PER_PAGE).min(hdr.obj_start_bitmap.len());
+                let mut found = 0usize;
+                for w in start_word..end_word {
+                    let Some(word) = hdr.obj_start_bitmap.get(w) else {
+                        break;
+                    };
+                    let mut starts = word.load(Ordering::Acquire);
+                    while starts != 0 {
+                        let bit = starts.trailing_zeros() as usize;
+                        starts &= starts - 1;
+                        let offset = (w * 64 + bit) << crate::header::GRANULE_SHIFT;
+                        // SAFETY: published object-start bits identify initialized headers.
+                        let obj_hdr =
+                            unsafe { block.cast::<u8>().add(offset).cast::<ObjectHeader>() };
+                        self.mark_header_for_worker(
+                            obj_hdr,
+                            kind,
+                            cycle_id,
+                            worker_slot,
+                            local_chunks,
+                            local_marked,
+                        );
+                        found += 1;
+                    }
+                }
+                if end_word < hdr.obj_start_bitmap.len() {
+                    local_chunks.push(ChunkWork::AllocatingBlock {
+                        block,
+                        word_idx: u8::try_from(end_word).unwrap_or(u8::MAX),
+                    });
+                }
+                *remaining = remaining.saturating_sub(found.max(2));
+                true
+            }
         }
     }
 
@@ -772,6 +911,12 @@ impl GarbageCollector {
                     &mut remaining,
                     false,
                 );
+                // Publish excess chunk work so peer workers immediately steal sliced arrays & cards.
+                if local_chunks.len() > 16 {
+                    let split = local_chunks.len() / 2;
+                    self.work_pool
+                        .push_global_chunks(local_chunks.drain(..split));
+                }
                 continue;
             }
             break;
@@ -865,18 +1010,17 @@ impl GarbageCollector {
                 &mut local_marked,
             );
         }
+        // For Young collections, push pre-handshake dirty cards onto Lane 2 before draining.
+        if let Some(snapshot) = dirty_cards {
+            enqueue_dirty_card_snapshot(snapshot, &mut chunks);
+        }
         if local_marked > 0 {
             self.objects_marked_total
                 .fetch_add(local_marked, Ordering::Relaxed);
         }
         self.work_pool.push_global_pages(&pages);
         self.work_pool.push_global_chunks(chunks);
-
-        // For Young collections, scan the pre-handshake dirty card snapshot!
-        if let Some(snapshot) = dirty_cards {
-            self.scan_dirty_card_snapshot(snapshot, cycle_id);
-        }
-        // Drain transitive closure from remark roots without deadlocking on busy locks.
+        // Drain transitive closure from remark roots & dirty cards without deadlocking on busy locks.
         if !self.drain_mark_queue(kind, cycle_id, false) {
             return;
         }
@@ -1259,6 +1403,9 @@ impl GarbageCollector {
                 blk_ref.mark_granule_scanned(offset);
                 return MarkOutcome::Leaf;
             }
+            if !blk_ref.has_ref_objects.load(Ordering::Relaxed) {
+                blk_ref.has_ref_objects.store(true, Ordering::Relaxed);
+            }
             let page_idx = offset >> MARK_PAGE_SHIFT;
             if blk_ref.try_enqueue_page(page_idx) {
                 return MarkOutcome::Page(PageRef::new(blk, page_idx));
@@ -1268,6 +1415,14 @@ impl GarbageCollector {
 
         if !may_have_refs {
             return MarkOutcome::Leaf;
+        }
+        if !hdr.is_external_los() {
+            // Mark Arena LOS head block as pointer-bearing so Young GC scans its dirty cards.
+            // SAFETY: Arena LOS header sits at `BLOCK_HEADER_SIZE` inside its head block.
+            let blk_ref = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+            if !blk_ref.has_ref_objects.load(Ordering::Relaxed) {
+                blk_ref.has_ref_objects.store(true, Ordering::Relaxed);
+            }
         }
         if is_rust {
             MarkOutcome::Chunk(ChunkWork::rust_plain(header))
@@ -1327,6 +1482,32 @@ impl GarbageCollector {
         local_chunks: &mut Vec<ChunkWork>,
         local_marked: &mut usize,
     ) {
+        self.trace_flat_object_into_inner(
+            header,
+            kind,
+            cycle_id,
+            worker_slot,
+            local_chunks,
+            local_marked,
+            true,
+        );
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot flat object scanner shared between Green Tea marking and dirty-card scanning"
+    )]
+    fn trace_flat_object_into_inner(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+        allow_slice: bool,
+    ) {
         // SAFETY: `header` is a live non-Rust flat JVM object during marking.
         let hdr = unsafe { &*header };
         let Some(entry) = self.types.get_compiled(hdr.type_id) else {
@@ -1385,7 +1566,7 @@ impl GarbageCollector {
             }
             FlatObjectKind::ReferenceArray => {
                 let len = hdr.aux as usize;
-                if len <= REF_ARRAY_CHUNK_THRESHOLD {
+                if !allow_slice || len <= REF_ARRAY_CHUNK_THRESHOLD {
                     self.trace_ref_array_range(
                         header,
                         0,

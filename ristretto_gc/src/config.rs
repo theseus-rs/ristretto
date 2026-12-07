@@ -3,10 +3,16 @@
 pub(crate) const AUTO_THREADS: usize = 0;
 pub(crate) const DEFAULT_ALLOCATION_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_TARGET_GC_CPU_PERCENT: u8 = 8;
+pub(crate) const DEFAULT_PROMOTION_AGE: usize = 2;
+pub(crate) const DEFAULT_FULL_COLLECTION_INTERVAL: usize = 16;
 const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 1_000;
 
 /// Configuration for the garbage collector.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Configuration exposes independent boolean feature flags"
+)]
 pub struct Configuration {
     /// Cross-platform mutator stall telemetry recorder, preallocated before collector construction.
     #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
@@ -37,6 +43,10 @@ pub struct Configuration {
     pub target_gc_cpu_percent: u8,
     /// Number of young collections an allocation survives before promotion.
     pub promotion_age: usize,
+    /// Dynamically adjust effective promotion age (`1..=6`) from young survival and old-gen
+    /// mortality feedback (G1/V8 adaptive tenuring). Enabled by default; disabled automatically
+    /// when `ConfigurationBuilder::promotion_age` is explicitly set.
+    pub adaptive_tenuring: bool,
     /// Run a full collection after this many young collections.
     pub full_collection_interval: usize,
 }
@@ -64,8 +74,9 @@ impl Default for Configuration {
             initial_heap_bytes: 0,
             soft_max_heap_bytes: usize::MAX,
             target_gc_cpu_percent: DEFAULT_TARGET_GC_CPU_PERCENT,
-            promotion_age: 2,
-            full_collection_interval: 16,
+            promotion_age: DEFAULT_PROMOTION_AGE,
+            adaptive_tenuring: true,
+            full_collection_interval: DEFAULT_FULL_COLLECTION_INTERVAL,
         }
     }
 }
@@ -92,6 +103,10 @@ impl Configuration {
 ///     .build();
 /// ```
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "ConfigurationBuilder mirrors Configuration's independent boolean flags"
+)]
 pub struct ConfigurationBuilder {
     diagnostics: bool,
     verify_heap: bool,
@@ -104,6 +119,7 @@ pub struct ConfigurationBuilder {
     soft_max_heap_bytes: usize,
     target_gc_cpu_percent: u8,
     promotion_age: usize,
+    adaptive_tenuring: bool,
     full_collection_interval: usize,
 }
 
@@ -138,6 +154,7 @@ impl ConfigurationBuilder {
             soft_max_heap_bytes: defaults.soft_max_heap_bytes,
             target_gc_cpu_percent: defaults.target_gc_cpu_percent,
             promotion_age: defaults.promotion_age,
+            adaptive_tenuring: defaults.adaptive_tenuring,
             full_collection_interval: defaults.full_collection_interval,
         }
     }
@@ -220,10 +237,20 @@ impl ConfigurationBuilder {
         self
     }
 
-    /// Sets the number of young collections before promotion (at least one).
+    /// Sets the number of young collections before promotion (at least one) and pins tenuring
+    /// to that fixed age (disabling `adaptive_tenuring` unless re-enabled explicitly).
     #[must_use]
     pub fn promotion_age(mut self, age: usize) -> Self {
         self.promotion_age = age.max(1);
+        self.adaptive_tenuring = false;
+        self
+    }
+
+    /// Enables or disables dynamic tenuring-age adaptation (`1..=6`) based on young survival
+    /// and old-generation mortality feedback.
+    #[must_use]
+    pub fn adaptive_tenuring(mut self, enabled: bool) -> Self {
+        self.adaptive_tenuring = enabled;
         self
     }
 
@@ -251,6 +278,7 @@ impl ConfigurationBuilder {
             soft_max_heap_bytes: self.soft_max_heap_bytes,
             target_gc_cpu_percent: self.target_gc_cpu_percent,
             promotion_age: self.promotion_age,
+            adaptive_tenuring: self.adaptive_tenuring,
             full_collection_interval: self.full_collection_interval,
         }
     }

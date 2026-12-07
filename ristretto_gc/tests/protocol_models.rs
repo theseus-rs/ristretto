@@ -949,3 +949,198 @@ fn model_green_tea_seen_scanned_page_queued_no_missed_or_duplicate_scans() {
 
     assert!(terminal_states > 0);
 }
+
+// ===========================================================================
+// Model 6: Weak-Memory Out-of-Order Store-Store (AArch64 Plain Card Mark) vs
+//          Asymmetric Pre-Handshake Card Clear + SeqCst Mutator Handshake
+// ===========================================================================
+
+/// Models a mutator on a weakly-ordered architecture (e.g. `AArch64`) where the JIT emits:
+/// 1. Plain 64-bit store `old_obj.field = YOUNG_REF` (no release barrier)
+/// 2. Plain 1-byte store `card_table[card] = CARD_DIRTY` (no release/SeqCst barrier)
+/// 3. Drop local stack root to `YOUNG_REF`
+///
+/// Unlike Model 2 (TSO FIFO store buffer), Model 6 allows the two plain stores to drain to
+/// coherent global memory in **EITHER order** (`card` may become visible BEFORE `field`!),
+/// while preserving the invariant that there is **NO safepoint** between `WriteField` and
+/// `WriteCard`, and every handshake flushes the mutator's entire store buffer before the
+/// collector proceeds past the handshake.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum WeakCardMutPc {
+    WriteField,
+    WriteCard,
+    DropStackRoot,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct WeakCardState {
+    mem_field_is_young: bool,
+    mem_card_dirty: bool,
+    buf_field_pending: bool,
+    buf_card_pending: bool,
+    mut_holds_root: bool,
+    snap_card_dirty: bool,
+    young_marked: bool,
+    m_pc: WeakCardMutPc,
+    g_pc: CardGcPc,
+}
+
+fn flush_weak_store_buffer(st: &mut WeakCardState) {
+    if st.buf_field_pending {
+        st.mem_field_is_young = true;
+        st.buf_field_pending = false;
+    }
+    if st.buf_card_pending {
+        st.mem_card_dirty = true;
+        st.buf_card_pending = false;
+    }
+}
+
+#[test]
+fn model_relaxed_plain_card_mark_under_store_store_reordering_is_sound() {
+    for initial_dirty in [false, true] {
+        let init = WeakCardState {
+            mem_field_is_young: false,
+            mem_card_dirty: initial_dirty,
+            buf_field_pending: false,
+            buf_card_pending: false,
+            mut_holds_root: true,
+            snap_card_dirty: false,
+            young_marked: false,
+            m_pc: WeakCardMutPc::WriteField,
+            g_pc: CardGcPc::RootSnapshotClear,
+        };
+        let mut visited = HashSet::new();
+        let mut stack = vec![init];
+        let mut verified = 0usize;
+
+        while let Some(st) = stack.pop() {
+            if !visited.insert(st) {
+                continue;
+            }
+            if st.g_pc == CardGcPc::Verify
+                && st.m_pc == WeakCardMutPc::Done
+                && !st.buf_field_pending
+                && !st.buf_card_pending
+            {
+                assert!(
+                    st.young_marked,
+                    "USE-AFTER-FREE under Store-Store reordering: young ref lost (initial_dirty={initial_dirty}, state={st:?})"
+                );
+                assert!(
+                    st.mem_card_dirty,
+                    "NEXT-CYCLE UAF under Store-Store reordering: OLD->YOUNG left on clean card (initial_dirty={initial_dirty}, state={st:?})"
+                );
+                verified += 1;
+                continue;
+            }
+
+            // Weak-memory store buffer drains: EITHER pending store may become visible first!
+            if st.buf_field_pending {
+                stack.push(WeakCardState {
+                    mem_field_is_young: true,
+                    buf_field_pending: false,
+                    ..st
+                });
+            }
+            if st.buf_card_pending {
+                stack.push(WeakCardState {
+                    mem_card_dirty: true,
+                    buf_card_pending: false,
+                    ..st
+                });
+            }
+
+            // Mutator transitions (no safepoint between WriteField and WriteCard):
+            match st.m_pc {
+                WeakCardMutPc::WriteField => {
+                    stack.push(WeakCardState {
+                        buf_field_pending: true,
+                        m_pc: WeakCardMutPc::WriteCard,
+                        ..st
+                    });
+                }
+                WeakCardMutPc::WriteCard => {
+                    stack.push(WeakCardState {
+                        buf_card_pending: true,
+                        m_pc: WeakCardMutPc::DropStackRoot,
+                        ..st
+                    });
+                }
+                WeakCardMutPc::DropStackRoot => {
+                    stack.push(WeakCardState {
+                        mut_holds_root: false,
+                        m_pc: WeakCardMutPc::Done,
+                        ..st
+                    });
+                }
+                WeakCardMutPc::Done => {}
+            }
+
+            // Collector transitions:
+            match st.g_pc {
+                CardGcPc::RootSnapshotClear => {
+                    stack.push(WeakCardState {
+                        snap_card_dirty: st.mem_card_dirty,
+                        mem_card_dirty: false,
+                        g_pc: CardGcPc::Handshake1,
+                        ..st
+                    });
+                }
+                // Handshake can only complete at a safepoint (NEVER between WriteField and WriteCard).
+                CardGcPc::Handshake1 if st.m_pc != WeakCardMutPc::WriteCard => {
+                    let mut next = st;
+                    flush_weak_store_buffer(&mut next);
+                    if next.mut_holds_root {
+                        next.young_marked = true;
+                    }
+                    next.g_pc = CardGcPc::RootScanCard;
+                    stack.push(next);
+                }
+                CardGcPc::RootScanCard => {
+                    let mut next = st;
+                    if next.snap_card_dirty && next.mem_field_is_young {
+                        next.young_marked = true;
+                        next.mem_card_dirty = true;
+                    }
+                    next.snap_card_dirty = false;
+                    next.g_pc = CardGcPc::RemarkSnapshotClear;
+                    stack.push(next);
+                }
+                CardGcPc::RemarkSnapshotClear => {
+                    stack.push(WeakCardState {
+                        snap_card_dirty: st.mem_card_dirty,
+                        mem_card_dirty: false,
+                        g_pc: CardGcPc::Handshake2,
+                        ..st
+                    });
+                }
+                CardGcPc::Handshake2 if st.m_pc != WeakCardMutPc::WriteCard => {
+                    let mut next = st;
+                    flush_weak_store_buffer(&mut next);
+                    if next.mut_holds_root {
+                        next.young_marked = true;
+                    }
+                    next.g_pc = CardGcPc::RemarkScanCard;
+                    stack.push(next);
+                }
+                CardGcPc::RemarkScanCard => {
+                    let mut next = st;
+                    if next.snap_card_dirty && next.mem_field_is_young {
+                        next.young_marked = true;
+                        next.mem_card_dirty = true;
+                    }
+                    next.snap_card_dirty = false;
+                    next.g_pc = CardGcPc::Verify;
+                    stack.push(next);
+                }
+                CardGcPc::Handshake1 | CardGcPc::Handshake2 | CardGcPc::Verify => {}
+            }
+        }
+        assert!(
+            verified > 0,
+            "model must explore terminal states for initial_dirty={initial_dirty}"
+        );
+    }
+}

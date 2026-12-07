@@ -76,7 +76,8 @@ impl PageRef {
 }
 
 /// Non-page mark work routed through Lane 2 (LOS objects, chunked large reference arrays,
-/// TAMS newborn child scans, and resumable/busy Rust `Gc<T>` objects).
+/// TAMS newborn child scans, resumable/busy Rust `Gc<T>` objects, parallel/bounded dirty
+/// old-generation card scans, and incremental allocating-block root scans).
 #[derive(Clone, Copy)]
 pub(crate) enum ChunkWork {
     /// A single Arena or External LOS object, or a TAMS newborn parent whose children must be traced.
@@ -90,6 +91,25 @@ pub(crate) enum ChunkWork {
     /// A resumable Rust `Gc<T>` object (supporting `Trace::trace_step` continuation & `Busy` retry,
     /// plus old-card young-reference retention).
     Rust(MarkWork),
+    /// A snapshotted dirty 512 B card inside a live `GEN_OLD` / `GEN_MIXED` Immix block.
+    DirtyImmixCard {
+        block: *mut BlockHeader,
+        card_idx: u16,
+    },
+    /// A snapshotted dirty 512 B card inside a live `GEN_OLD` Arena LOS span.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    DirtyLosCard {
+        header: *mut ObjectHeader,
+        block: *mut BlockHeader,
+        card_idx: u32,
+    },
+    /// A snapshotted dirty `GEN_OLD` External LOS object.
+    DirtyExtLos(*mut ObjectHeader),
+    /// An incremental 8-word (8 KiB) slice of a pre-TAMS allocating block's `obj_start_bitmap`.
+    AllocatingBlock {
+        block: *mut BlockHeader,
+        word_idx: u8,
+    },
 }
 
 // SAFETY: heap pointers live across the mark phase and are synchronized via atomic mark bitmaps.

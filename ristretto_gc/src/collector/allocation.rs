@@ -1,5 +1,8 @@
 use super::{CollectionKind, GarbageCollector, Trace, lock};
-use crate::arena::{BLOCK_MASK, BLOCK_SIZE, BlockHeader, DropEntry, MAX_IMMIX_OBJECT_SIZE};
+use crate::arena::{
+    BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_FULL, BlockHeader, DropEntry, FIRST_USABLE_LINE, GEN_OLD,
+    GEN_YOUNG, LINE_SIZE, MAX_IMMIX_OBJECT_SIZE,
+};
 use crate::error::{Error, Result};
 use crate::finalizer::FinalizerFn;
 use crate::gc::Gc;
@@ -7,7 +10,7 @@ use crate::handles::GlobalRootSlot;
 use crate::handshake::MutatorSlot;
 use crate::header::{
     EXTERNAL_LOS_BIT, FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT,
-    IS_REFERENCE_BIT, LOS_BIT, ObjectHeader, RUST_KIND_BIT, align_granule, rust_type_id,
+    IS_REFERENCE_BIT, LOS_BIT, OLD_BIT, ObjectHeader, RUST_KIND_BIT, align_granule, rust_type_id,
 };
 use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
@@ -236,7 +239,23 @@ impl GarbageCollector {
                 (header, root_slot)
             };
 
+        let pretenure_leaf =
+            (extra_flags & IS_REFERENCE_BIT) == 0 && self.types.is_leaf_pretenured(type_id);
+
         if aligned <= MAX_IMMIX_OBJECT_SIZE {
+            // V8-style leaf pretenuring: route high-survival reference-free leaf objects directly
+            // into `old_recyclable_blocks` (`OLD_BIT` set) when an old recyclable block has a fit!
+            if pretenure_leaf
+                && let Some(pair) = self.try_alloc_pretenured_immix(
+                    aligned,
+                    type_id,
+                    aux,
+                    extra_flags,
+                    register_root,
+                )
+            {
+                return Ok(pair);
+            }
             let run_tlab = |tlab: &mut Tlab,
                             slot: &MutatorSlot,
                             attach_for_publish: bool|
@@ -294,12 +313,14 @@ impl GarbageCollector {
             let _detach_guard = DetachFallback(fallback_attach);
             let born_cycle = self.current_cycle_id();
             let tams_cycle = self.current_tams_cycle_id();
-            let (header, is_ext, already_zeroed) = match self.arena.allocate_large(
+            let initial_gen = if pretenure_leaf { GEN_OLD } else { GEN_YOUNG };
+            let (header, is_ext, already_zeroed) = match self.arena.allocate_large_in_generation(
                 aligned,
                 HEADER_SIZE,
                 aligned,
                 born_cycle,
                 tams_cycle,
+                initial_gen,
             ) {
                 Ok(triple) => triple,
                 Err(err) => {
@@ -307,8 +328,131 @@ impl GarbageCollector {
                     return Err(err);
                 }
             };
+            if pretenure_leaf {
+                // Pretenure long-lived leaf LOS arrays (both Arena LOS on Unix and External LOS
+                // on Windows/Wasm/Miri/huge fallback) directly into `GEN_OLD` so they skip young
+                // promotion cycles and never require dirty-card scans (`has_ref_objects = false`).
+                let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
+                // SAFETY: `header` is a freshly allocated `aligned`-byte LOS object.
+                unsafe {
+                    if !already_zeroed && aligned > HEADER_SIZE {
+                        std::ptr::write_bytes(
+                            header.cast::<u8>().add(HEADER_SIZE),
+                            0,
+                            aligned - HEADER_SIZE,
+                        );
+                    }
+                    (*header).init(
+                        self.current_alloc_mark_word() | extra_flags | ext_flag | LOS_BIT | OLD_BIT,
+                        type_id,
+                        aux,
+                    );
+                }
+                let root_slot = if register_root {
+                    self.insert_global_root(header)
+                } else {
+                    GlobalRootSlot::from_usize(0)
+                };
+                self.live_objects.fetch_add(1, Ordering::Relaxed);
+                self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
+                return Ok((header, root_slot));
+            }
             Ok(publish_flat(header, true, is_ext, already_zeroed))
         }
+    }
+
+    /// Attempts lock-avoiding (`try_lock`) direct old-generation allocation for a pretenured
+    /// reference-free leaf object into `arena.acquire_old_recyclable_block()` (`OLD_BIT` set).
+    /// Returns `None` without stalling if `old_tlab` is contended or no old recyclable block fits.
+    fn try_alloc_pretenured_immix(
+        &self,
+        aligned: usize,
+        type_id: u32,
+        aux: u32,
+        extra_flags: u64,
+        register_root: bool,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        let Ok(mut old) = self.old_tlab.try_lock() else {
+            return None;
+        };
+        let remaining = if old.cursor.is_null() {
+            0
+        } else {
+            (old.limit as usize).saturating_sub(old.cursor as usize)
+        };
+        if remaining < aligned {
+            let mut found_hole = false;
+            if !old.block.is_null() {
+                while let Some((start_line, end_line)) =
+                    // SAFETY: `old.block` is exclusively held by `old_tlab`.
+                    unsafe { (&*old.block).next_free_hole(old.next_hole_line) }
+                {
+                    old.next_hole_line = end_line;
+                    if (end_line - start_line) * LINE_SIZE >= aligned {
+                        let base = old.block.cast::<u8>();
+                        // SAFETY: lines lie inside `[FIRST_USABLE_LINE..LINES_PER_BLOCK)`.
+                        old.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                        // SAFETY: `end_line <= LINES_PER_BLOCK`.
+                        old.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                        found_hole = true;
+                        break;
+                    }
+                }
+            }
+            if !found_hole {
+                old.retire();
+                while let Some(blk) = self.arena.acquire_old_recyclable_block() {
+                    // SAFETY: exclusively claimed `GEN_OLD` recyclable block.
+                    let hole = unsafe { (&*blk).next_free_hole(FIRST_USABLE_LINE) };
+                    if let Some((start_line, end_line)) = hole
+                        && (end_line - start_line) * LINE_SIZE >= aligned
+                    {
+                        old.block = blk;
+                        old.next_hole_line = end_line;
+                        let base = blk.cast::<u8>();
+                        // SAFETY: valid line bounds inside the 64 KiB block.
+                        old.cursor = unsafe { base.add(start_line * LINE_SIZE) };
+                        // SAFETY: valid line bounds inside the 64 KiB block.
+                        old.limit = unsafe { base.add(end_line * LINE_SIZE) };
+                        found_hole = true;
+                        break;
+                    }
+                    // No hole large enough; mark full so next Full GC can reconsider.
+                    // SAFETY: exclusively claimed block.
+                    unsafe {
+                        (&*blk).state.store(BLOCK_STATE_FULL, Ordering::Release);
+                    }
+                }
+            }
+            if !found_hole {
+                return None;
+            }
+        }
+        let raw = old.cursor;
+        // SAFETY: checked `limit - cursor >= aligned` inside `old.block`.
+        old.cursor = unsafe { raw.add(aligned) };
+        let header = raw.cast::<ObjectHeader>();
+        let mark_word = self.current_alloc_mark_word() | extra_flags | OLD_BIT;
+        // SAFETY: `raw` is a fresh 16-byte-aligned slice inside `old.block` (`GEN_OLD`).
+        unsafe {
+            if aligned > HEADER_SIZE {
+                std::ptr::write_bytes(raw.add(HEADER_SIZE), 0, aligned - HEADER_SIZE);
+            }
+            (*header).init(mark_word, type_id, aux);
+            let blk = &*old.block;
+            let offset = (raw as usize) & BLOCK_MASK;
+            blk.set_object_start(offset);
+            blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
+            blk.object_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let root_slot = if register_root {
+            self.insert_global_root(header)
+        } else {
+            GlobalRootSlot::from_usize(0)
+        };
+        self.live_objects.fetch_add(1, Ordering::Relaxed);
+        self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
+        Some((header, root_slot))
     }
 
     pub(crate) fn allocate_rust_guard<T: Trace + 'static>(

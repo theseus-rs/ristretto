@@ -51,6 +51,18 @@ pub(crate) struct ArenaLosSpan {
     pub born_cycle_id: u64,
 }
 
+/// Summary returned by [`Arena::sweep_arena_los_spans`].
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+pub(crate) struct ArenaLosSweepResult {
+    pub swept_objects: usize,
+    pub swept_bytes: usize,
+    pub promoted_objects: usize,
+    pub promoted_bytes: usize,
+    pub old_prev_bytes: usize,
+    pub old_dead_bytes: usize,
+    pub deferred_destroy: Vec<(ArenaLosSpan, *mut ObjectHeader)>,
+}
+
 impl Arena {
     /// Allocates a Large Object (`total_size > MAX_IMMIX_OBJECT_SIZE` or over-aligned).
     ///
@@ -70,6 +82,33 @@ impl Arena {
         born_cycle_id: u64,
         tams_cycle_id: u64,
     ) -> Result<(*mut ObjectHeader, bool, bool)> {
+        self.allocate_large_in_generation(
+            total_size,
+            align,
+            charged_bytes,
+            born_cycle_id,
+            tams_cycle_id,
+            GEN_YOUNG,
+        )
+    }
+
+    /// Allocates a Large Object directly in the specified `generation` (`GEN_YOUNG` or `GEN_OLD`).
+    ///
+    /// Used by leaf pretenuring so both contiguous Arena LOS spans (64-bit Unix) and external
+    /// `std::alloc` LOS entries (Windows, Wasm32, Miri, and huge fallback) are published with
+    /// their target generation atomically before becoming visible to GC sweep/verification.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] on allocation failure.
+    pub(crate) fn allocate_large_in_generation(
+        &self,
+        total_size: usize,
+        align: usize,
+        charged_bytes: usize,
+        born_cycle_id: u64,
+        tams_cycle_id: u64,
+        generation: u8,
+    ) -> Result<(*mut ObjectHeader, bool, bool)> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         if align <= HEADER_SIZE {
             let aligned_obj = align_granule(total_size);
@@ -83,11 +122,12 @@ impl Arena {
                 charged_bytes,
                 born_cycle_id,
                 tams_cycle_id,
+                generation,
             ) {
                 return Ok((header, false, already_zeroed));
             }
         }
-        // External LOS path (Wasm32, Miri, over-aligned Rust types, or huge fallback).
+        // External LOS path (Wasm32, Miri, Windows, over-aligned Rust types, or huge fallback).
         let eff_align = align.max(HEADER_SIZE);
         // Place ObjectHeader immediately preceding the aligned payload.
         let payload_offset = HEADER_SIZE.max(eff_align);
@@ -110,7 +150,7 @@ impl Arena {
             layout,
             charged_bytes,
             payload_offset,
-            generation: GEN_YOUNG,
+            generation,
             age: 0,
             born_cycle_id,
             tams_cycle_id,
@@ -136,6 +176,7 @@ impl Arena {
         charged_bytes: usize,
         born_cycle_id: u64,
         tams_cycle_id: u64,
+        generation: u8,
     ) -> Option<(*mut ObjectHeader, bool)> {
         let mut state = self
             .contiguous
@@ -235,6 +276,9 @@ impl Arena {
         unsafe {
             (&mut *head_ptr).span_blocks = u32::try_from(span_blocks).unwrap_or(u32::MAX);
             (&*head_ptr).reset_for_los_reuse(BLOCK_STATE_LARGE);
+            if generation == GEN_OLD {
+                (&*head_ptr).generation.store(GEN_OLD, Ordering::Release);
+            }
             // Store `born_cycle_id` in `sweep_cycle_id` (unused by LOS) for O(1) liveness queries,
             // and post-RootScan `tams_cycle_id` for sound G1-TAMS mark/SATB skipping.
             (&*head_ptr)
@@ -475,7 +519,7 @@ impl Arena {
         cur_cycle: u64,
         promotion_age: usize,
         types: &crate::header::TypeTable,
-    ) -> (usize, usize, usize, Vec<(ArenaLosSpan, *mut ObjectHeader)>) {
+    ) -> ArenaLosSweepResult {
         let mut state = self
             .contiguous
             .lock()
@@ -486,6 +530,9 @@ impl Arena {
         let mut swept_objs = 0usize;
         let mut swept_bytes = 0usize;
         let mut promoted = 0usize;
+        let mut promoted_bytes = 0usize;
+        let mut old_prev_bytes = 0usize;
+        let mut old_dead_bytes = 0usize;
         let mut reclaimed_blocks = 0usize;
         let mut deferred_destroy: Vec<(ArenaLosSpan, *mut ObjectHeader)> = Vec::new();
         let mut to_prezero: Vec<(usize, *mut BlockHeader, usize, bool)> = Vec::new();
@@ -514,6 +561,9 @@ impl Arena {
                 idx += 1;
                 continue;
             }
+            if is_full && generation == GEN_OLD {
+                old_prev_bytes = old_prev_bytes.saturating_add(span.charged_bytes);
+            }
             let marked = blk_ref.los_marked_cycle_id.load(Ordering::Acquire) == cur_cycle;
             if marked {
                 // Clear stale birth/TAMS cycle stamps once the span has survived past birth.
@@ -535,11 +585,20 @@ impl Arena {
                         let obj_hdr = BlockHeader::payload_start(blk).cast::<ObjectHeader>();
                         // SAFETY: `obj_hdr` is live.
                         unsafe {
-                            (&*obj_hdr).set_old();
-                            self.mark_span_cards_dirty(blk, span.span_blocks);
+                            let h = &*obj_hdr;
+                            h.set_old();
+                            if !h.is_rust_gc()
+                                && let Some(entry) = types.get_compiled(h.type_id)
+                            {
+                                entry.record_promotion();
+                            }
+                            if blk_ref.has_ref_objects.load(Ordering::Acquire) {
+                                self.mark_span_cards_dirty(blk, span.span_blocks);
+                            }
                         }
                         blk_ref.generation.store(GEN_OLD, Ordering::Release);
                         promoted += 1;
+                        promoted_bytes = promoted_bytes.saturating_add(span.charged_bytes);
                     }
                 }
                 idx += 1;
@@ -548,6 +607,9 @@ impl Arena {
                 let obj_hdr = BlockHeader::payload_start(blk).cast::<ObjectHeader>();
                 swept_objs += 1;
                 swept_bytes = swept_bytes.saturating_add(removed.charged_bytes);
+                if is_full && generation == GEN_OLD {
+                    old_dead_bytes = old_dead_bytes.saturating_add(removed.charged_bytes);
+                }
                 // SAFETY: `obj_hdr` is unreachable and exclusively owned by sweep.
                 let (needs_destroy, is_ref_array) = unsafe {
                     let h = &*obj_hdr;
@@ -619,7 +681,15 @@ impl Arena {
                     .fetch_sub(chunk.len(), Ordering::Relaxed);
             }
         }
-        (swept_objs, swept_bytes, promoted, deferred_destroy)
+        ArenaLosSweepResult {
+            swept_objects: swept_objs,
+            swept_bytes,
+            promoted_objects: promoted,
+            promoted_bytes,
+            old_prev_bytes,
+            old_dead_bytes,
+            deferred_destroy,
+        }
     }
 
     /// Reclaims deferred dead arena LOS spans after their headers were destroyed outside the lock.

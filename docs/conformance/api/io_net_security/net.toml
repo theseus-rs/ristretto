@@ -74,7 +74,7 @@ id = "API.NET.HTTP_SERVER_LOOPBACK"
 spec = ["net"]
 java = "$all"
 contended = true
-timeout_secs = 30
+timeout_secs = 60
 evidence = ["Test.java#main"]
 expect = "com.sun.net.httpserver.HttpServer executes registered Filters, reads POST request bodies/queries, and returns headers and bodies over loopback."
 

@@ -44,6 +44,7 @@ pub(super) fn emit_arraylength(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+    emit.barrier_elision.record_non_null(arr);
     let len = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -65,6 +66,7 @@ pub(super) fn emit_array_load(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+    emit.barrier_elision.record_non_null(arr);
 
     let len = builder.ins().load(
         types::I32,
@@ -173,6 +175,7 @@ pub(super) fn emit_prim_array_store(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+    emit.barrier_elision.record_non_null(arr);
 
     let len = builder.ins().load(
         types::I32,
@@ -255,6 +258,7 @@ pub(super) fn emit_aastore(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+    emit.barrier_elision.record_non_null(arr);
 
     let len = builder.ins().load(
         types::I32,
@@ -321,6 +325,7 @@ pub(super) fn emit_aastore(
         &[arr, val],
         arr,
         slot_addr,
+        None,
         val,
         bci,
         false,
@@ -340,6 +345,7 @@ pub(super) fn emit_aastore(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     Ok(())
 }
 
@@ -414,6 +420,8 @@ pub(super) fn emit_new(
 
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_fresh_young(result);
     stack.push_object(builder, result)
 }
 
@@ -485,6 +493,8 @@ pub(super) fn emit_newarray(
 
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_non_null(result);
     stack.push_object(builder, result)
 }
 
@@ -561,6 +571,8 @@ pub(super) fn emit_anewarray(
 
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_non_null(result);
     stack.push_object(builder, result)
 }
 
@@ -606,5 +618,7 @@ pub(super) fn emit_multianewarray(
     );
     let obj = builder.inst_results(call)[0];
     emit.emit_pending_exception_check(builder, bci);
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_non_null(obj);
     stack.push_object(builder, obj)
 }

@@ -964,6 +964,7 @@ fn compile_to_ir_and_code(
             cursors: &mut cursors,
             inliner,
             inline_plan: &inline_plan,
+            barrier_elision: super::BarrierElisionState::default(),
         };
         emit_bytecode_loop(
             &mut emit,

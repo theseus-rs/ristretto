@@ -27,7 +27,7 @@ use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
 use crate::local_variables::LocalVariables;
 use crate::reference_liveness::ReferenceLiveness;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot};
 use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift::prelude::*;
@@ -479,6 +479,145 @@ enum ThrowPolicy<'a> {
     LazyDispatch(&'a mut Option<Block>),
 }
 
+/// Per-basic-block intra-procedural state for V8-style write-barrier and null-check elision.
+///
+/// Tracks Cranelift SSA `Value` facts that remain provably valid along straight-line execution
+/// without intervening safepoints, calls, or bytecode CFG merges:
+/// - `fresh_young`: SSA references freshly allocated by `new` (never a `ReferenceArray` and
+///   never pretenured, because leaf pretenuring applies strictly to reference-free types).
+///   Guaranteed young (`!is_old()`) until the next safepoint or call, allowing card marks on
+///   stores into these objects to be elided.
+/// - `unescaped_fresh`: subset of `fresh_young` not yet stored into any heap object or array.
+///   Allocation zero-initializes the entire payload and no other thread can observe the object,
+///   so the first store to a statically resolved constant field offset overwrites a provably
+///   `null` slot and can elide the SATB pre-write check as well.
+/// - `fresh_written_fields`: `(owner_obj, byte_offset)` pairs already written on an unescaped
+///   fresh object; any subsequent write to the same field re-enables the SATB check.
+/// - `dirty_slots`: `(owner_obj, byte_offset)` pairs whose exact slot address already received
+///   a card mark since the last safepoint, call, or block boundary. Keying on exact byte offset
+///   is required because 16-byte-aligned objects can straddle a 512-byte card boundary.
+/// - `known_non_null`: SSA references proven non-null in the current straight-line basic block
+///   (fresh allocations or values that already passed `emit_null_check`). Survives calls within
+///   the same block because SSA values are immutable and the heap is non-moving.
+/// - `known_nulls`: SSA values directly produced by `aconst_null` (`iconst 0`), allowing card
+///   marks on `null` stores to be skipped cleanly.
+#[derive(Default)]
+pub(super) struct BarrierElisionState {
+    fresh_young: AHashSet<Value>,
+    unescaped_fresh: AHashSet<Value>,
+    fresh_written_fields: AHashSet<(Value, u32)>,
+    dirty_slots: AHashSet<(Value, u32)>,
+    known_non_null: AHashSet<Value>,
+    known_nulls: AHashSet<Value>,
+}
+
+impl BarrierElisionState {
+    pub(super) fn on_block_boundary(&mut self) {
+        self.fresh_young.clear();
+        self.unescaped_fresh.clear();
+        self.fresh_written_fields.clear();
+        self.dirty_slots.clear();
+        self.known_non_null.clear();
+    }
+
+    pub(super) fn on_safepoint_or_call(&mut self) {
+        self.fresh_young.clear();
+        self.unescaped_fresh.clear();
+        self.fresh_written_fields.clear();
+        self.dirty_slots.clear();
+    }
+
+    pub(super) fn record_fresh_young(&mut self, obj: Value) {
+        self.fresh_young.insert(obj);
+        self.unescaped_fresh.insert(obj);
+        self.known_non_null.insert(obj);
+    }
+
+    pub(super) fn record_non_null(&mut self, obj: Value) {
+        self.known_non_null.insert(obj);
+    }
+
+    pub(super) fn record_known_null(&mut self, val: Value) {
+        self.known_nulls.insert(val);
+    }
+
+    pub(super) fn is_known_non_null(&self, obj: Value) -> bool {
+        self.known_non_null.contains(&obj)
+    }
+
+    fn can_elide_satb_and_record_write(
+        &mut self,
+        owner_obj: Value,
+        const_offset: Option<u32>,
+        new_val: Value,
+    ) -> bool {
+        let elide = if let Some(off) = const_offset {
+            self.unescaped_fresh.contains(&owner_obj)
+                && self.fresh_written_fields.insert((owner_obj, off))
+        } else {
+            // A dynamic-offset store may write any field of `owner_obj`; stop assuming
+            // remaining fields of `owner_obj` are untouched `null`.
+            self.unescaped_fresh.remove(&owner_obj);
+            false
+        };
+        // Once `new_val` is stored into any heap slot, treat it as escaped for subsequent stores.
+        self.unescaped_fresh.remove(&new_val);
+        elide
+    }
+
+    fn can_elide_card_mark_and_record(
+        &mut self,
+        owner_obj: Value,
+        const_offset: Option<u32>,
+        new_val: Value,
+    ) -> bool {
+        if self.fresh_young.contains(&owner_obj) || self.known_nulls.contains(&new_val) {
+            return true;
+        }
+        if let Some(off) = const_offset
+            && !self.dirty_slots.insert((owner_obj, off))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn seed_for_inline(
+        &self,
+        typed_args: &[(crate::control_flow_graph::StackType, Value)],
+    ) -> Self {
+        let mut child = Self::default();
+        for &(kind, val) in typed_args {
+            if !matches!(kind, crate::control_flow_graph::StackType::Reference) {
+                continue;
+            }
+            if self.fresh_young.contains(&val) {
+                child.fresh_young.insert(val);
+            }
+            if self.unescaped_fresh.contains(&val) {
+                child.unescaped_fresh.insert(val);
+                for &(obj, off) in &self.fresh_written_fields {
+                    if obj == val {
+                        child.fresh_written_fields.insert((obj, off));
+                    }
+                }
+            }
+            if self.known_non_null.contains(&val) {
+                child.known_non_null.insert(val);
+            }
+            if self.known_nulls.contains(&val) {
+                child.known_nulls.insert(val);
+            }
+            for &(obj, off) in &self.dirty_slots {
+                if obj == val {
+                    child.dirty_slots.insert((obj, off));
+                }
+            }
+        }
+        child
+    }
+}
+
 struct EmitCtx<'a> {
     isa: &'a dyn TargetIsa,
     heap: FlatHeapAbi,
@@ -510,6 +649,7 @@ struct EmitCtx<'a> {
     cursors: &'a mut IcCursors,
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
+    barrier_elision: BarrierElisionState,
 }
 
 impl EmitCtx<'_> {
@@ -645,7 +785,7 @@ impl EmitCtx<'_> {
     }
 
     /// Emits a cold null check on `obj`; on null, spills shadow roots, calls `throw_npe`, and
-    /// dispatches to exception handler / epilogue.
+    /// dispatches to exception handler / epilogue. Elided when `obj` is provably non-null.
     fn emit_null_check(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -654,6 +794,9 @@ impl EmitCtx<'_> {
         obj: Value,
         bci: usize,
     ) -> Result<()> {
+        if self.barrier_elision.is_known_non_null(obj) {
+            return Ok(());
+        }
         let ok_block = builder.create_block();
         let null_block = builder.create_block();
         builder.set_cold_block(null_block);
@@ -669,51 +812,62 @@ impl EmitCtx<'_> {
         Ok(())
     }
 
-    /// Emits an inline reference write barrier (SATB pre-write check + flat card mark with
-    /// non-arena / External LOS fallback) surrounding `store_val` into `slot_addr` of `owner_obj`.
+    /// Emits an inline reference write barrier (SATB pre-write check + relaxed flat card mark
+    /// with non-arena / External LOS fallback) surrounding `new_val` into `slot_addr` of
+    /// `owner_obj`, applying fresh-young, known-null, and same-slot card-coalescing elision.
     fn emit_ref_store_with_barrier(
-        &self,
+        &mut self,
         builder: &mut FunctionBuilder<'_>,
         locals: &LocalVariables,
         stack_refs: &[Value],
         extra_refs: &[Value],
         owner_obj: Value,
         slot_addr: Value,
+        const_offset: Option<u32>,
         new_val: Value,
         bci: usize,
         volatile: bool,
         slot_in_arena: bool,
     ) -> Result<()> {
+        let elide_satb =
+            self.barrier_elision
+                .can_elide_satb_and_record_write(owner_obj, const_offset, new_val);
+        let elide_card =
+            self.barrier_elision
+                .can_elide_card_mark_and_record(owner_obj, const_offset, new_val);
+
         // 1. SATB pre-write check (1-byte Acquire load, predicted-not-taken when marking is inactive).
-        let satb_flag =
+        if !elide_satb {
+            let satb_flag =
+                builder
+                    .ins()
+                    .atomic_load(types::I8, MemFlagsData::trusted(), self.satb_active_ptr);
+            let satb_cold = builder.create_block();
+            let after_satb = builder.create_block();
+            builder.set_cold_block(satb_cold);
             builder
                 .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), self.satb_active_ptr);
-        let satb_cold = builder.create_block();
-        let after_satb = builder.create_block();
-        builder.set_cold_block(satb_cold);
-        builder
-            .ins()
-            .brif(satb_flag, satb_cold, &[], after_satb, &[]);
+                .brif(satb_flag, satb_cold, &[], after_satb, &[]);
 
-        builder.switch_to_block(satb_cold);
-        let old_val = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
-        let satb_call_block = builder.create_block();
-        builder.set_cold_block(satb_call_block);
-        builder
-            .ins()
-            .brif(old_val, satb_call_block, &[], after_satb, &[]);
-        builder.switch_to_block(satb_call_block);
-        self.shadow
-            .spill(builder, locals, stack_refs, extra_refs, bci)?;
-        builder
-            .ins()
-            .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val]);
-        builder.ins().jump(after_satb, &[]);
+            builder.switch_to_block(satb_cold);
+            let old_val = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
+            let satb_call_block = builder.create_block();
+            builder.set_cold_block(satb_call_block);
+            builder
+                .ins()
+                .brif(old_val, satb_call_block, &[], after_satb, &[]);
+            builder.switch_to_block(satb_call_block);
+            self.shadow
+                .spill(builder, locals, stack_refs, extra_refs, bci)?;
+            builder
+                .ins()
+                .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val]);
+            builder.ins().jump(after_satb, &[]);
 
-        builder.switch_to_block(after_satb);
+            builder.switch_to_block(after_satb);
+        }
 
         // 2. Actual store (sequentially-consistent `atomic_store` lowers to 1-insn `xchg` on x86-64 / `stlr` on AArch64).
         if volatile {
@@ -727,9 +881,12 @@ impl EmitCtx<'_> {
         }
 
         // 3. Flat card mark.
-        //    When `slot_addr` is guaranteed to lie inside the contiguous Unix `mmap` arena
-        //    (e.g. a final non-LOS class), emit an unconditional branchless atomic card mark
-        //    (dirtying a card on a null write is a harmless conservative false positive).
+        //    Plain 1-byte store (`mov byte [card_addr], 0` on x86-64, `strb` on AArch64): the
+        //    collector clears dirty cards *before* initiating the SeqCst mutator handshake and
+        //    scans them *after* the handshake, and no safepoint exists between (2) and (3).
+        if elide_card {
+            return Ok(());
+        }
         if slot_in_arena && self.heap.arena_always_contiguous {
             let shifted = builder
                 .ins()
@@ -738,12 +895,9 @@ impl EmitCtx<'_> {
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));
-            // Full SeqCst fence + atomic card store closes the Dekker store-load race against
-            // concurrent `scan_and_clear_dirty_cards` on x86-64, AArch64, and RISC-V.
-            builder.ins().fence();
             builder
                 .ins()
-                .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
+                .store(MemFlagsData::trusted(), dirty, card_addr, 0);
         } else {
             let card_check = builder.create_block();
             let after_card = builder.create_block();
@@ -771,12 +925,9 @@ impl EmitCtx<'_> {
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));
-            // Full SeqCst fence + atomic card store closes the Dekker store-load race against
-            // concurrent `scan_and_clear_dirty_cards` on x86-64, AArch64, and RISC-V.
-            builder.ins().fence();
             builder
                 .ins()
-                .atomic_store(MemFlagsData::trusted(), dirty, card_addr);
+                .store(MemFlagsData::trusted(), dirty, card_addr, 0);
             builder.ins().jump(after_card, &[]);
 
             builder.switch_to_block(card_slow_block);
@@ -965,13 +1116,131 @@ impl EmitCtx<'_> {
         let bit_idx = builder.ins().ushr_imm_s(cur, 4);
         let one = builder.ins().iconst(types::I64, 1);
         let bit_mask = builder.ins().ishl(one, bit_idx);
-        builder.ins().atomic_rmw(
-            types::I64,
-            MemFlagsData::trusted(),
-            AtomicRmwOp::Or,
-            word_addr,
-            bit_mask,
-        );
+        if self.isa.name() == "x64" {
+            // x86-64 TSO single-writer Release store:
+            // Every TLAB block has `state == BLOCK_STATE_ALLOCATING` and `sweep_cycle_id == 0`,
+            // so the owning mutator is the sole writer to `obj_start_bitmap[word]` for the
+            // lifetime of the TLAB (sweep skips allocating blocks and drains recyclable blocks
+            // before Preparing; concurrent marking only sets `obj_start_bitmap` on blocks with
+            // `sweep_cycle_id == cycle_id`). Naturally 8-byte-aligned stores are architecturally
+            // atomic on x86-64, and TSO preserves Store-Store order, ordering the preceding
+            // payload zeroing and `ObjectHeader` stores before the bitmap bit becomes visible
+            // to concurrent `Acquire` card/root scanners without paying a `LOCK OR` fence.
+            let prev = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), word_addr, 0);
+            let updated = builder.ins().bor(prev, bit_mask);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), updated, word_addr, 0);
+        } else {
+            builder.ins().atomic_rmw(
+                types::I64,
+                MemFlagsData::trusted(),
+                AtomicRmwOp::Or,
+                word_addr,
+                bit_mask,
+            );
+        }
         builder.ins().jump(done_block, &[BlockArg::Value(cur)]);
+    }
+}
+
+#[cfg(test)]
+mod barrier_elision_tests {
+    use super::BarrierElisionState;
+    use crate::control_flow_graph::StackType;
+    use cranelift::prelude::Value;
+
+    #[test]
+    fn fresh_young_elides_first_satb_and_all_card_marks_until_safepoint() {
+        let mut state = BarrierElisionState::default();
+        let obj = Value::from_u32(1);
+        let child = Value::from_u32(2);
+        state.record_fresh_young(obj);
+
+        assert!(state.is_known_non_null(obj));
+        // First write to field +16 on unescaped fresh object: elides both SATB and card mark.
+        assert!(state.can_elide_satb_and_record_write(obj, Some(16), child));
+        assert!(state.can_elide_card_mark_and_record(obj, Some(16), child));
+        // First write to distinct field +24: still elides both SATB and card mark.
+        assert!(state.can_elide_satb_and_record_write(obj, Some(24), child));
+        assert!(state.can_elide_card_mark_and_record(obj, Some(24), child));
+        // Second write to field +16: SATB is re-enabled (previous value non-null), card still elided.
+        assert!(!state.can_elide_satb_and_record_write(obj, Some(16), child));
+        assert!(state.can_elide_card_mark_and_record(obj, Some(16), child));
+
+        // After a safepoint/call, `fresh_young` is cleared (object may have promoted) while
+        // `known_non_null` survives within the same basic block.
+        state.on_safepoint_or_call();
+        assert!(state.is_known_non_null(obj));
+        assert!(!state.can_elide_satb_and_record_write(obj, Some(32), child));
+        assert!(!state.can_elide_card_mark_and_record(obj, Some(32), child));
+    }
+
+    #[test]
+    fn escaping_fresh_object_reenables_satb_but_preserves_card_elision() {
+        let mut state = BarrierElisionState::default();
+        let fresh = Value::from_u32(1);
+        let holder = Value::from_u32(2);
+        let other = Value::from_u32(3);
+        state.record_fresh_young(fresh);
+
+        // Storing `fresh` into `holder` escapes `fresh` to other threads.
+        assert!(!state.can_elide_satb_and_record_write(holder, Some(16), fresh));
+        assert!(!state.can_elide_card_mark_and_record(holder, Some(16), fresh));
+
+        // Subsequent write to an unwritten field of `fresh` cannot elide SATB (another thread
+        // could have mutated it), but card mark is still elided until a safepoint.
+        assert!(!state.can_elide_satb_and_record_write(fresh, Some(24), other));
+        assert!(state.can_elide_card_mark_and_record(fresh, Some(24), other));
+    }
+
+    #[test]
+    fn known_null_and_same_slot_coalescing_respect_card_boundaries() {
+        let mut state = BarrierElisionState::default();
+        let old = Value::from_u32(1);
+        let val = Value::from_u32(2);
+        let null_v = Value::from_u32(3);
+        state.record_known_null(null_v);
+
+        // Null store skips card mark even after a safepoint/block boundary, but keeps SATB.
+        assert!(!state.can_elide_satb_and_record_write(old, Some(16), null_v));
+        assert!(state.can_elide_card_mark_and_record(old, Some(16), null_v));
+
+        // Non-null store to +16 dirties card once; second store to +16 coalesces.
+        assert!(!state.can_elide_card_mark_and_record(old, Some(16), val));
+        assert!(state.can_elide_card_mark_and_record(old, Some(16), val));
+        // Store to distinct offset +24 does NOT coalesce (may straddle a 512 B card boundary).
+        assert!(!state.can_elide_card_mark_and_record(old, Some(24), val));
+
+        // Block boundary clears coalescing and non-null facts, keeping immutable `known_nulls`.
+        state.on_block_boundary();
+        assert!(!state.can_elide_card_mark_and_record(old, Some(16), val));
+        assert!(state.can_elide_card_mark_and_record(old, Some(16), null_v));
+    }
+
+    #[test]
+    fn seed_for_inline_propagates_fresh_young_and_written_fields() {
+        let mut parent = BarrierElisionState::default();
+        let fresh = Value::from_u32(10);
+        let arg = Value::from_u32(11);
+        let null_v = Value::from_u32(12);
+        parent.record_fresh_young(fresh);
+        parent.record_known_null(null_v);
+        assert!(parent.can_elide_satb_and_record_write(fresh, Some(16), arg));
+
+        let mut child = parent.seed_for_inline(&[
+            (StackType::Reference, fresh),
+            (StackType::Reference, null_v),
+        ]);
+        assert!(child.is_known_non_null(fresh));
+        // Field +16 was already written in caller -> SATB not elided.
+        assert!(!child.can_elide_satb_and_record_write(fresh, Some(16), arg));
+        // Field +24 was not yet written -> both SATB and card mark elided in inlined callee!
+        assert!(child.can_elide_satb_and_record_write(fresh, Some(24), arg));
+        assert!(child.can_elide_card_mark_and_record(fresh, Some(24), arg));
+        // Known null passed into callee skips card mark.
+        assert!(child.can_elide_card_mark_and_record(arg, Some(16), null_v));
     }
 }
