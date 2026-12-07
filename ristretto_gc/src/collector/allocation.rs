@@ -174,8 +174,8 @@ impl GarbageCollector {
                     .mark_card_range_for_addr(dst, HEADER_SIZE, total_size);
             }
         }
-        if has_refs && self.satb_active.load(Ordering::Acquire) != 0 {
-            self.enqueue_mark_root(dst);
+        if has_refs {
+            self.enqueue_trace_children_if_active(dst);
         }
         Ok((dst, slot))
     }
@@ -438,11 +438,10 @@ impl GarbageCollector {
                 GlobalRootSlot::from_usize(0)
             };
             // Objects allocated during active marking live in G1-TAMS-protected blocks/LOS;
-            // if they carry Rust GC children, enqueue them so children in sweep_blocks are traced!
-            if T::may_contain_gc_references()
-                && let Some(_barrier) = self.begin_mark_barrier()
-            {
-                self.enqueue_mark_root(header);
+            // enqueue them to trace their children directly (bypassing the TAMS skip on `header`
+            // itself) so any child in sweepable blocks is guaranteed to be marked!
+            if T::may_contain_gc_references() {
+                self.enqueue_trace_children_if_active(header);
             }
             self.live_objects.fetch_add(1, Ordering::Relaxed);
             (header, root_slot)
@@ -566,8 +565,29 @@ impl GarbageCollector {
             .allocation_debt
             .fetch_add(bytes, Ordering::Relaxed)
             .saturating_add(bytes);
-        self.cumulative_allocated
-            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let total = self
+            .cumulative_allocated
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            .saturating_add(bytes as u64);
+        // Sample allocation rate & recompute lock-free pacing thresholds once per stride (~256 KiB).
+        let next_sample = self.pacing_next_sample_bytes.load(Ordering::Relaxed);
+        if total >= next_sample
+            && self
+                .pacing_next_sample_bytes
+                .compare_exchange(
+                    next_sample,
+                    total.saturating_add(crate::pacing::ALLOC_SAMPLE_STRIDE_BYTES),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            && let Ok(mut pacing) = self.pacing.try_lock()
+        {
+            let live = self.managed_bytes.load(Ordering::Relaxed);
+            let thresholds =
+                pacing.sample_allocation(&self.config, total, live, crate::diagnostics::now());
+            self.publish_pacing_thresholds(thresholds);
+        }
         self.check_pacing_trigger(debt);
     }
 
@@ -623,37 +643,77 @@ impl GarbageCollector {
             });
     }
 
-    /// Prepares headroom before a TLAB refill, triggering concurrent GC, performing
-    /// bounded mutator assist, or recovering headroom when heap occupancy approaches `max_heap_bytes`.
+    /// Prepares headroom before a TLAB refill, triggering concurrent GC proactively via
+    /// ZGC/Go adaptive pacing, performing smooth Go-style proportional mutator assist while a
+    /// cycle is active, or recovering headroom when approaching hard `max_heap_bytes`.
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if `min_bytes` exceeds `max_heap_bytes` even after collection.
     pub(crate) fn prepare_tlab_refill(&self, min_bytes: usize, check_budget: bool) -> Result<()> {
         let limit = self.config.max_heap_bytes;
-        if limit == usize::MAX {
-            return Ok(());
-        }
         let has_cell_guards = crate::cell::has_guards();
         let live = self.managed_bytes.load(Ordering::Relaxed);
-        if check_budget && !has_cell_guards && live.saturating_add(min_bytes) > limit {
+        if limit != usize::MAX
+            && check_budget
+            && !has_cell_guards
+            && live.saturating_add(min_bytes) > limit
+        {
             self.make_room(min_bytes)?;
             return Ok(());
         }
-        // Trigger background cycle proactively at 55% occupancy (only locking if idle).
-        let trigger = (limit * 55) / 100;
-        if live.saturating_add(min_bytes) > trigger {
-            if !self.cycle_active.load(Ordering::Relaxed) {
-                self.request_collection(CollectionKind::Young);
-            }
-            // If headroom is critically low (< 10%), perform a bounded assist step right here
-            // instead of risking OOM under a burst of allocations, unless a managed cell guard
-            // is held on this thread (to preserve lock ordering with `RwLock::trace`).
-            if !has_cell_guards && live.saturating_add(min_bytes) > (limit * 9) / 10 {
-                #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-                let _stall = self.pause_recorder().map(|recorder| {
-                    recorder.record_stall(crate::pause_recorder::StallKind::AllocationAssist)
-                });
-                let _ = self.step();
+        if self.config.allocation_threshold == usize::MAX {
+            return Ok(());
+        }
+
+        let occupancy_trigger = self.pacing_occupancy_trigger.load(Ordering::Relaxed);
+        let soft_target = self.pacing_soft_heap_target.load(Ordering::Relaxed);
+        let projected = live.saturating_add(min_bytes);
+
+        let cycle_requested =
+            if projected >= occupancy_trigger && !self.cycle_active.load(Ordering::Relaxed) {
+                if let Ok(mut pacing) = self.pacing.try_lock() {
+                    pacing.record_request();
+                }
+                self.request_collection_with_reason(
+                    CollectionKind::Young,
+                    crate::diagnostics::CycleTriggerReason::HeapOccupancy,
+                );
+                true
+            } else {
+                false
+            };
+
+        // Smooth proportional mutator assist while a concurrent cycle is active (or newly
+        // requested in cooperative mode with no background workers to wake up and start it),
+        // never while holding a managed cell guard to preserve lock ordering with `RwLock::trace`.
+        let has_workers = self.registered_workers() > 0;
+        let assist_needed =
+            self.cycle_active.load(Ordering::Acquire) || (!has_workers && cycle_requested);
+        if !has_cell_guards && assist_needed {
+            let steps = crate::pacing::PacingController::assist_steps_for_refill(
+                &self.config,
+                live,
+                min_bytes,
+                occupancy_trigger,
+                soft_target,
+                has_workers,
+            );
+            for step_idx in 0..steps {
+                if step_idx > 0 && !self.cycle_active.load(Ordering::Acquire) {
+                    break;
+                }
+                let assist_start = self.diagnostics_timestamp();
+                let idle = {
+                    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+                    let _stall = self.pause_recorder().map(|recorder| {
+                        recorder.record_stall(crate::pause_recorder::StallKind::AllocationAssist)
+                    });
+                    self.step()
+                };
+                self.record_mutator_assist_latency(assist_start);
+                if idle {
+                    break;
+                }
             }
         }
         Ok(())
@@ -681,48 +741,42 @@ impl GarbageCollector {
         if self.config.allocation_threshold == usize::MAX {
             return;
         }
-        let limit = self.config.max_heap_bytes;
-        let threshold = if limit == usize::MAX {
-            if self.config.initial_heap_bytes > 0
-                && self.config.allocation_threshold
-                    == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
-            {
-                self.config.initial_heap_bytes.max(256 * 1024)
-            } else {
-                self.config.allocation_threshold
-            }
-        } else if self.config.allocation_threshold
-            == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
-        {
-            if self.config.initial_heap_bytes > 0 {
-                self.config
-                    .initial_heap_bytes
-                    .min((limit / 2).max(256 * 1024))
-                    .max(256 * 1024)
-            } else {
-                // Scale default young pacing trigger to ~45% of bounded heap (up to 32 MiB) so
-                // 64 MiB+ heaps avoid 1,000+ GCs/sec churn while leaving >50% concurrent headroom.
-                ((limit * 45) / 100).clamp(256 * 1024, 32 * 1024 * 1024)
-            }
-        } else {
-            self.config
-                .allocation_threshold
-                .min((limit / 2).max(256 * 1024))
-        };
-        if debt >= threshold {
+        let debt_trigger = self.pacing_debt_trigger.load(Ordering::Relaxed);
+        if debt >= debt_trigger {
             self.allocation_debt.store(0, Ordering::Relaxed);
             if !self.cycle_active.load(Ordering::Relaxed) {
-                self.request_collection(CollectionKind::Young);
+                if let Ok(mut pacing) = self.pacing.try_lock() {
+                    pacing.record_request();
+                }
+                self.request_collection_with_reason(
+                    CollectionKind::Young,
+                    crate::diagnostics::CycleTriggerReason::AllocationDebt,
+                );
             }
-        } else if limit != usize::MAX
-            && !self.cycle_active.load(Ordering::Relaxed)
-            && (self.managed_bytes.load(Ordering::Relaxed) >= (limit * 55) / 100
-                || (limit >= BLOCK_SIZE * 4
-                    && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
-                        >= (limit * 45) / 100))
-        {
+            return;
+        }
+        if self.cycle_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let occupancy_trigger = self.pacing_occupancy_trigger.load(Ordering::Relaxed);
+        let live = self.managed_bytes.load(Ordering::Relaxed);
+        let effective_cap = self
+            .config
+            .soft_max_heap_bytes
+            .min(self.config.max_heap_bytes);
+        let committed_trigger = effective_cap != usize::MAX
+            && effective_cap >= BLOCK_SIZE * 4
+            && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
+                >= (effective_cap * 50) / 100;
+        if live >= occupancy_trigger || committed_trigger {
             self.allocation_debt.store(0, Ordering::Relaxed);
-            self.request_collection(CollectionKind::Young);
+            if let Ok(mut pacing) = self.pacing.try_lock() {
+                pacing.record_request();
+            }
+            self.request_collection_with_reason(
+                CollectionKind::Young,
+                crate::diagnostics::CycleTriggerReason::HeapOccupancy,
+            );
         }
     }
 
@@ -754,6 +808,13 @@ impl GarbageCollector {
         let _stall = self.pause_recorder().map(|recorder| {
             recorder.record_stall(crate::pause_recorder::StallKind::MakeRoomRecovery)
         });
+        let stall_start = self.diagnostics_timestamp();
+        let res = self.make_room_recovery(size, limit);
+        self.record_allocation_stall_latency(stall_start);
+        res
+    }
+
+    fn make_room_recovery(&self, size: usize, limit: usize) -> Result<()> {
         // Try young collection first if we haven't already; then full collection.
         self.run_collection_to_completion(CollectionKind::Young)?;
         if self
@@ -813,6 +874,13 @@ impl GarbageCollector {
         let _stall = self.pause_recorder().map(|recorder| {
             recorder.record_stall(crate::pause_recorder::StallKind::MakeRoomRecovery)
         });
+        let stall_start = self.diagnostics_timestamp();
+        let res = self.make_room_async_recovery(size, limit).await;
+        self.record_allocation_stall_latency(stall_start);
+        res
+    }
+
+    async fn make_room_async_recovery(&self, size: usize, limit: usize) -> Result<()> {
         self.collect_full_async().await?;
         if self
             .managed_bytes

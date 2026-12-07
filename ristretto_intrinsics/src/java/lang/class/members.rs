@@ -69,6 +69,7 @@ pub async fn get_declared_constructors_0<T: Thread + 'static>(
     let public_only = parameters.pop_bool()?;
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    thread.verify_class(&class).await?;
     let class_object = class.to_object(&thread).await?;
 
     let class_array = thread.class("[Ljava/lang/Class;").await?;
@@ -187,6 +188,7 @@ pub async fn get_declared_fields_0<T: Thread + 'static>(
     let object = parameters.pop()?;
     let vm = thread.vm()?;
     let class = get_class_no_init(&thread, &object).await?;
+    thread.verify_class(&class).await?;
     let class_object = class.to_object(&thread).await?;
 
     let mut fields = Vec::new();
@@ -295,6 +297,7 @@ pub async fn get_declared_methods_0<T: Thread + 'static>(
     let public_only = parameters.pop_bool()?;
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    thread.verify_class(&class).await?;
     let class_object = class.to_object(&thread).await?;
 
     let class_array = thread.class("[Ljava/lang/Class;").await?;

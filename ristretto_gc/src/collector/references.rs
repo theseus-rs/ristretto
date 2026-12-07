@@ -128,7 +128,7 @@ impl GarbageCollector {
     fn acquire_ref_lock_with_drained_marks(
         &self,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
     ) -> Option<MutexGuard<'_, ()>> {
         loop {
             if !self.drain_mark_queue(kind, cycle_id, true) {
@@ -149,7 +149,8 @@ impl GarbageCollector {
 
     /// Exact 5-step Java Reference Processor (`Soft -> Weak -> Final -> Tentative Enqueue -> Phantom`).
     #[expect(clippy::too_many_lines, reason = "five ordered Java reference phases")]
-    pub(super) fn execute_ref_process(&self, kind: CollectionKind, cycle_id: u32) {
+    pub(super) fn execute_ref_process(&self, kind: CollectionKind, cycle_id: u64) {
+        let phase_start = crate::diagnostics::now();
         let mut examined = 0usize;
         let mut woke_waiters = false;
 
@@ -465,6 +466,9 @@ impl GarbageCollector {
             drop(dropped_foreign);
         }
 
+        if self.config.verify_heap {
+            self.verify_heap_post_mark(kind, cycle_id);
+        }
         if examined > 0 {
             let mut stats = lock(&self.stats);
             stats.references_examined = stats.references_examined.saturating_add(examined);
@@ -476,7 +480,17 @@ impl GarbageCollector {
         }
 
         let mut cycle = lock(&self.cycle);
+        if let Some(started) = phase_start {
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            cycle.ref_process_ns = cycle.ref_process_ns.saturating_add(ns);
+            if self.config.diagnostics {
+                self.diagnostics.phase_ref_process.record_ns(ns);
+            }
+        } else if self.config.diagnostics {
+            self.diagnostics.phase_ref_process.record_duration(None);
+        }
         if cycle.stage == CycleStage::RefProcess {
+            cycle.sweeping_started_at = crate::diagnostics::now();
             cycle.stage = CycleStage::Sweeping;
             self.cycle_cv.notify_all();
         }

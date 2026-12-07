@@ -13,6 +13,7 @@ use crate::collector::GarbageCollector;
 use crate::diagnostics::Timing;
 use crate::handles::{HandleStorage, ShadowFrame};
 use crate::header::ObjectHeader;
+use crate::histogram::{LatencyHistogram, LatencyHistogramSnapshot};
 use crate::tlab::Tlab;
 use portable_atomic::AtomicU64;
 use std::cell::Cell;
@@ -361,9 +362,73 @@ impl MutatorSlot {
             unsafe {
                 self.scan_roots_and_satb(&mut root_sink);
             }
+            // Clear the flag before publishing `acked_epoch` so a subsequent handshake
+            // starting immediately after `acked_epoch` is observed cannot have its flag cleared.
+            self.safepoint_flag.store(0, Ordering::SeqCst);
             self.acked_epoch.store(target_epoch, Ordering::Release);
+        } else {
+            self.safepoint_flag.store(0, Ordering::SeqCst);
         }
-        self.safepoint_flag.store(0, Ordering::Release);
+    }
+
+    /// Dekker-ordered safepoint acknowledgment against `epoch_source`.
+    ///
+    /// Guarantees a mutator can never clear `safepoint_flag` after a subsequent handshake
+    /// increments `epoch_source` and sets `safepoint_flag = 1`, preventing lost-wakeup stalls.
+    pub fn acknowledge_self_with_epoch(
+        &self,
+        epoch_source: &AtomicU64,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        self.acknowledge_self_with_epoch_inner(
+            epoch_source,
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            None,
+            root_sink,
+        );
+    }
+
+    /// Dekker-ordered safepoint acknowledgment against `epoch_source`, recording a
+    /// `HandshakeSelfScan` stall when `pause_recorder` is present.
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+    pub fn acknowledge_self_with_epoch_recorded(
+        &self,
+        epoch_source: &AtomicU64,
+        pause_recorder: Option<&crate::pause_recorder::PauseRecorder>,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        self.acknowledge_self_with_epoch_inner(epoch_source, pause_recorder, root_sink);
+    }
+
+    fn acknowledge_self_with_epoch_inner(
+        &self,
+        epoch_source: &AtomicU64,
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))] pause_recorder: Option<
+            &crate::pause_recorder::PauseRecorder,
+        >,
+        mut root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        loop {
+            let target_epoch = epoch_source.load(Ordering::SeqCst);
+            if self.acked_epoch.load(Ordering::Acquire) < target_epoch {
+                #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+                let _stall = pause_recorder.map(|recorder| {
+                    recorder.record_stall(crate::pause_recorder::StallKind::HandshakeSelfScan)
+                });
+                // SAFETY: called by the owning mutator at its own safepoint poll.
+                unsafe {
+                    self.scan_roots_and_satb(&mut root_sink);
+                }
+                self.safepoint_flag.store(0, Ordering::SeqCst);
+                self.acked_epoch.store(target_epoch, Ordering::Release);
+            } else {
+                self.safepoint_flag.store(0, Ordering::SeqCst);
+            }
+            let latest_epoch = epoch_source.load(Ordering::SeqCst);
+            if self.acked_epoch.load(Ordering::Acquire) >= latest_epoch {
+                break;
+            }
+        }
     }
 }
 
@@ -374,6 +439,14 @@ pub struct HandshakeCoordinator {
     mutators: Mutex<Vec<Arc<MutatorSlot>>>,
     /// Records individual handshake round durations for latency telemetry.
     pub(crate) handshake_timing: Timing,
+    /// Log-linear histogram of full handshake round durations (ns).
+    pub(crate) round_histogram: LatencyHistogram,
+    /// Log-linear histogram of per-mutator time-to-safepoint (TTSP) durations (ns).
+    pub(crate) ttsp_histogram: LatencyHistogram,
+    /// Monotonic start timestamp (ns) of the currently active handshake (`0` if untracked).
+    handshake_start_ns: AtomicU64,
+    /// Peak per-mutator TTSP (ns) observed during the current GC cycle.
+    cycle_max_ttsp_ns: AtomicU64,
     /// Total completed safepoint handshakes.
     safepoint_count: AtomicU64,
     /// Cumulative time spent waiting for mutators to synchronize (ns).
@@ -396,9 +469,42 @@ impl HandshakeCoordinator {
             epoch: AtomicU64::new(0),
             mutators: Mutex::new(Vec::new()),
             handshake_timing: Timing::default(),
+            round_histogram: LatencyHistogram::new(),
+            ttsp_histogram: LatencyHistogram::new(),
+            handshake_start_ns: AtomicU64::new(0),
+            cycle_max_ttsp_ns: AtomicU64::new(0),
             safepoint_count: AtomicU64::new(0),
             safepoint_sync_time_ns: AtomicU64::new(0),
             total_safepoint_time_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `(round_histogram, ttsp_histogram)` snapshots for [`crate::Diagnostics`].
+    #[must_use]
+    pub(crate) fn histogram_snapshots(
+        &self,
+    ) -> (LatencyHistogramSnapshot, LatencyHistogramSnapshot) {
+        (
+            self.round_histogram.snapshot(),
+            self.ttsp_histogram.snapshot(),
+        )
+    }
+
+    /// Resets and returns the maximum per-mutator TTSP (ns) observed during the current cycle.
+    pub(crate) fn take_cycle_max_ttsp_ns(&self) -> u64 {
+        self.cycle_max_ttsp_ns.swap(0, Ordering::Relaxed)
+    }
+
+    /// Records a single mutator's time-to-safepoint sample when handshake timing is armed.
+    #[inline]
+    pub(crate) fn record_mutator_ttsp(&self) {
+        let start = self.handshake_start_ns.load(Ordering::Relaxed);
+        if start != 0
+            && let Some(now) = crate::clock::monotonic_time_ns()
+        {
+            let ttsp = now.saturating_sub(start);
+            self.ttsp_histogram.record_ns(ttsp);
+            self.cycle_max_ttsp_ns.fetch_max(ttsp, Ordering::Relaxed);
         }
     }
 
@@ -417,6 +523,13 @@ impl HandshakeCoordinator {
     #[must_use]
     pub fn current_epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Reference to the atomic handshake epoch counter for Dekker-ordered self-acknowledgment.
+    #[inline]
+    #[must_use]
+    pub const fn epoch_atomic(&self) -> &AtomicU64 {
+        &self.epoch
     }
 
     /// Registers a new mutator slot and returns its handle.
@@ -438,6 +551,20 @@ impl HandshakeCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|slot| !slot.retired.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// Number of registered mutators currently attached (`state != MUTATOR_DETACHED`).
+    #[must_use]
+    pub fn attached_mutators(&self) -> usize {
+        self.mutators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|slot| {
+                !slot.retired.load(Ordering::Relaxed)
+                    && slot.state.load(Ordering::Acquire) != MUTATOR_DETACHED
+            })
             .count()
     }
 
@@ -544,7 +671,11 @@ impl HandshakeCoordinator {
     ) -> u64 {
         let _measure = self.handshake_timing.measure(diagnostics_enabled);
         let started_at = crate::diagnostics::now();
-        let target_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if diagnostics_enabled {
+            let start_ns = crate::clock::monotonic_time_ns().unwrap_or(0);
+            self.handshake_start_ns.store(start_ns, Ordering::Release);
+        }
+        let target_epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Snapshot registered slots and prune retired ones.
         let slots: Vec<Arc<MutatorSlot>> = {
@@ -556,10 +687,11 @@ impl HandshakeCoordinator {
             list.clone()
         };
 
-        // First, request safepoint on all slots.
+        // First, request safepoint on all slots. SeqCst pairs with `acknowledge_self_with_epoch`
+        // so mutator flag clearing can never erase a newly published handshake request.
         for slot in &slots {
             if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
-                slot.safepoint_flag.store(1, Ordering::Release);
+                slot.safepoint_flag.store(1, Ordering::SeqCst);
             }
         }
 
@@ -571,9 +703,16 @@ impl HandshakeCoordinator {
                 tlab.alloc_mark_word = alloc_mark_word;
             }
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-            current.acknowledge_self_recorded(target_epoch, pause_recorder, &mut root_sink);
+            current.acknowledge_self_with_epoch_recorded(
+                &self.epoch,
+                pause_recorder,
+                &mut root_sink,
+            );
             #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
-            current.acknowledge_self(target_epoch, &mut root_sink);
+            current.acknowledge_self_with_epoch(&self.epoch, &mut root_sink);
+            if diagnostics_enabled {
+                self.record_mutator_ttsp();
+            }
         }
 
         // Complete detached slots directly and wait briefly only for actively attached slots
@@ -608,10 +747,15 @@ impl HandshakeCoordinator {
                         unsafe {
                             slot.scan_roots_and_satb(&mut root_sink);
                         }
+                        slot.safepoint_flag.store(0, Ordering::SeqCst);
                         slot.acked_epoch.store(target_epoch, Ordering::Release);
+                    } else {
+                        slot.safepoint_flag.store(0, Ordering::SeqCst);
                     }
-                    slot.safepoint_flag.store(0, Ordering::Release);
                     slot.state.store(MUTATOR_DETACHED, Ordering::Release);
+                    if diagnostics_enabled {
+                        self.record_mutator_ttsp();
+                    }
                 } else {
                     pending = true;
                 }
@@ -642,8 +786,8 @@ impl HandshakeCoordinator {
                             unsafe {
                                 slot.scan_roots_and_satb(&mut root_sink);
                             }
+                            slot.safepoint_flag.store(0, Ordering::SeqCst);
                             slot.acked_epoch.store(target_epoch, Ordering::Release);
-                            slot.safepoint_flag.store(0, Ordering::Release);
                         }
                     }
                     break;
@@ -651,13 +795,22 @@ impl HandshakeCoordinator {
             }
         }
 
+        if diagnostics_enabled {
+            self.handshake_start_ns.store(0, Ordering::Release);
+        }
         self.safepoint_count.fetch_add(1, Ordering::Relaxed);
         if let Some(start) = started_at {
-            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let elapsed = start.elapsed();
+            let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
             self.safepoint_sync_time_ns
                 .fetch_add(elapsed_ns, Ordering::Relaxed);
             self.total_safepoint_time_ns
                 .fetch_add(elapsed_ns, Ordering::Relaxed);
+            if diagnostics_enabled {
+                self.round_histogram.record_ns(elapsed_ns);
+            }
+        } else if diagnostics_enabled {
+            self.round_histogram.record_duration(None);
         }
 
         target_epoch

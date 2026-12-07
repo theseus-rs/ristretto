@@ -1,14 +1,29 @@
+//! Green Tea 8 KiB page-oriented concurrent marking and dual-lane work stealing.
+//!
+//! Marking separates object discovery (`mark_bitmap` / `seen`) from object scanning
+//! (`scanned_bitmap` / `scanned`) across 8 KiB sub-block pages (8 pages per 64 KiB Immix block,
+//! each spanning one 64-byte cache line of `mark_bitmap` and one cache line of `scanned_bitmap`):
+//! - Discovered Immix leaf objects mark both `mark_bitmap` and `scanned_bitmap` inline and
+//!   never enqueue a page.
+//! - Discovered Immix pointer-bearing objects mark `mark_bitmap` and atomically claim the
+//!   per-page `page_queued` bit; only the `0 -> 1` winner enqueues an 8-byte `PageRef` onto
+//!   its lock-free per-worker FIFO ring, coalescing sibling hits on the same 8 KiB page.
+//! - Popped pages scan `seen & !scanned` strictly in ascending address order for L1/L2
+//!   spatial locality and hardware prefetching, routing LOS objects, large `ReferenceArray`
+//!   chunks (`> 512` elements), and resumable/busy Rust `Gc<T>` objects through Lane 2.
+
+use super::worklist::{ChunkWork, PageRef, REF_ARRAY_CHUNK_LEN, REF_ARRAY_CHUNK_THRESHOLD};
 use super::{
     BarrierState, CollectionKind, CycleStage, GarbageCollector, MARK_BARRIERS_COUNT_MASK,
     MARK_BARRIERS_OPEN, MARK_BARRIERS_SWEEPING, MarkBarrier, MarkWork, OldCardSource,
     TraceProgress, lock,
 };
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-use crate::arena::{BLOCK_HEADER_SIZE, CARD_SIZE};
-use crate::arena::{BLOCK_MASK, BlockHeader, GEN_OLD};
-#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-use crate::header::HeapRef;
-use crate::header::{FlatObjectKind, HEADER_SIZE, ObjectHeader, rust_type_descriptor};
+use crate::arena::BLOCK_HEADER_SIZE;
+use crate::arena::{
+    BLOCK_MASK, BlockHeader, CARD_SIZE, GEN_MIXED, GEN_OLD, MARK_PAGE_SHIFT, MARK_WORDS_PER_PAGE,
+};
+use crate::header::{FlatObjectKind, HEADER_SIZE, HeapRef, ObjectHeader, rust_type_descriptor};
 use crate::tlab::current_thread_slot;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -20,16 +35,73 @@ thread_local! {
     /// reference to a still-young object during a minor collection so the card remains
     /// dirty until all referenced young targets are promoted or overwritten.
     static CARD_SCAN_SAW_YOUNG: Cell<bool> = const { Cell::new(false) };
+
+    /// Active worker ring slot index on this thread during parallel Green Tea marking,
+    /// allowing Rust `Trace::trace` callbacks to push newly queued 8 KiB pages straight
+    /// into the worker's lock-free local FIFO ring.
+    static ACTIVE_WORKER_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// RAII guard binding `ACTIVE_WORKER_SLOT` for the duration of a worker mark step.
+struct ActiveSlotBinding(Option<usize>);
+
+impl ActiveSlotBinding {
+    fn enter(slot: Option<usize>) -> Self {
+        let prev = ACTIVE_WORKER_SLOT
+            .try_with(|c| {
+                let old = c.get();
+                c.set(slot);
+                old
+            })
+            .unwrap_or(None);
+        Self(prev)
+    }
+}
+
+impl Drop for ActiveSlotBinding {
+    fn drop(&mut self) {
+        let _ = ACTIVE_WORKER_SLOT.try_with(|c| c.set(self.0));
+    }
+}
+
+/// Outcome of discovering a single object reference during Green Tea marking.
+enum MarkOutcome {
+    /// Null, old-in-young, G1-TAMS newborn, or already marked in `mark_bitmap`.
+    Skipped,
+    /// Newly marked leaf object (primitive array or reference-free instance); already marked scanned.
+    Leaf,
+    /// Newly marked non-leaf Immix object whose 8 KiB page was ALREADY queued (coalesced!).
+    Accumulated,
+    /// Newly marked non-leaf Immix object that won `page_queued: 0 -> 1` and must enqueue `PageRef`.
+    Page(PageRef),
+    /// Newly marked non-leaf LOS object routed to Lane 2.
+    Chunk(ChunkWork),
+}
+
+/// Dirty old-generation cards snapshotted and cleared *before* a mutator handshake,
+/// then scanned *after* the handshake completes (asymmetric zero-fence card protocol).
+struct DirtyCardSnapshot {
+    immix_cards: Vec<(*mut BlockHeader, usize)>,
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    los_cards: Vec<(*mut ObjectHeader, *mut BlockHeader, usize)>,
+    external_los: Vec<*mut ObjectHeader>,
 }
 
 impl GarbageCollector {
-    pub(super) fn execute_root_scan(&self, kind: CollectionKind, cycle_id: u32) {
+    pub(super) fn execute_root_scan(&self, kind: CollectionKind, cycle_id: u64) {
         {
             let cycle = lock(&self.cycle);
             if cycle.stage != CycleStage::RootScan {
                 return;
             }
         }
+        let phase_start = crate::diagnostics::now();
+
+        // For Young collections, snapshot and clear dirty OLD cards *before* the handshake so
+        // any concurrent mutator write racing the clear is guaranteed to be visible after the
+        // handshake synchronizes every mutator (zero StoreLoad fence required on write barriers).
+        let dirty_cards =
+            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards());
 
         // 1. Asynchronous thread-local handshake across all registered mutators (zero global STW!).
         let self_slot = crate::handshake::current_attached_slot()
@@ -68,83 +140,73 @@ impl GarbageCollector {
             discovered_roots.push(hdr);
         });
 
-        // 3. Mark all discovered roots into a local mark buffer and flush once.
-        let mut local_stack = Vec::with_capacity(256);
+        // 3. Mark all discovered roots, coalescing Immix roots into 8 KiB Green Tea pages.
+        let mut pages = Vec::with_capacity(64);
+        let mut chunks = Vec::new();
         let mut local_marked = 0usize;
         for hdr in discovered_roots {
-            self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
+            self.mark_header_collect(
+                hdr,
+                kind,
+                cycle_id,
+                &mut pages,
+                &mut chunks,
+                &mut local_marked,
+            );
         }
 
-        // 4. For Young collections, scan dirty cards in OLD blocks and OLD external LOS!
-        if kind == CollectionKind::Young {
-            self.scan_old_dirty_cards(cycle_id);
+        // 4. For Young collections, scan the pre-handshake dirty card snapshot!
+        if let Some(snapshot) = dirty_cards {
+            self.scan_dirty_card_snapshot(snapshot, cycle_id);
         }
 
         if local_marked > 0 {
             self.objects_marked_total
                 .fetch_add(local_marked, Ordering::Relaxed);
         }
-        if !local_stack.is_empty() {
-            let mut queue = lock(&self.mark_queue);
-            queue.extend(local_stack.into_iter().map(MarkWork::plain));
-        }
+        self.work_pool.push_global_pages(&pages);
+        self.work_pool.push_global_chunks(chunks);
 
         let mut cycle = lock(&self.cycle);
         if cycle.stage == CycleStage::RootScan {
+            cycle.cycle_handshakes = cycle.cycle_handshakes.saturating_add(1);
+            if let Some(started) = phase_start {
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                cycle.root_scan_ns = cycle.root_scan_ns.saturating_add(ns);
+                if self.config.diagnostics {
+                    self.diagnostics.phase_root_scan.record_ns(ns);
+                }
+            } else if self.config.diagnostics {
+                self.diagnostics.phase_root_scan.record_duration(None);
+            }
+            cycle.marking_started_at = crate::diagnostics::now();
             cycle.stage = CycleStage::Marking;
             self.cycle_cv.notify_all();
         }
     }
 
-    fn scan_old_dirty_cards(&self, cycle_id: u32) {
-        let mut deferred_old_work: Vec<MarkWork> = Vec::new();
-
-        // Scan Immix OLD blocks' dirty cards.
+    fn snapshot_and_clear_old_dirty_cards(&self) -> DirtyCardSnapshot {
+        let mut immix_cards = Vec::new();
         let blocks = self.arena.snapshot_active_blocks();
         for blk in blocks {
-            // SAFETY: `blk` is a live block in the arena.
+            // SAFETY: `blk` is a live block in the arena (blocks are never freed before Sweep).
             let hdr = unsafe { &*blk };
-            if hdr.generation.load(Ordering::Acquire) != GEN_OLD {
+            let generation = hdr.generation.load(Ordering::Acquire);
+            if generation != GEN_OLD && generation != GEN_MIXED {
                 continue;
             }
-            // SAFETY: `blk` is a live OLD Immix block belonging to this arena.
+            // SAFETY: `blk` is a live OLD/MIXED Immix block belonging to this arena.
             unsafe {
-                self.arena.scan_and_clear_dirty_cards(blk, 1, |card_idx| {
-                    let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-                    BlockHeader::visit_objects_in_card(blk, card_idx, |obj_hdr| {
-                        // SAFETY: `obj_hdr` came from `obj_start_bitmap` inside live OLD `blk`.
-                        let obj = &*obj_hdr;
-                        // Skip young objects allocated into recycled holes of a `GEN_OLD` block:
-                        // remembered-set scanning only traces old-to-young edges from old objects.
-                        if !obj.is_old() {
-                            return;
-                        }
-                        if obj.is_rust_gc() {
-                            if rust_type_descriptor(obj.type_id)
-                                .is_some_and(|desc| desc.may_contain_refs)
-                            {
-                                deferred_old_work.push(MarkWork {
-                                    header: obj_hdr,
-                                    offset: 0,
-                                    old_source: OldCardSource::ImmixCard {
-                                        block: blk,
-                                        card_idx,
-                                    },
-                                    saw_young: false,
-                                });
-                            }
-                        } else {
-                            self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
-                        }
+                self.arena
+                    .snapshot_and_clear_dirty_cards(blk, 1, |card_idx| {
+                        immix_cards.push((blk, card_idx));
                     });
-                    CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true)
-                });
             }
         }
 
-        // Scan OLD Arena LOS spans' dirty cards (Native Unix).
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-        {
+        let los_cards = {
+            let mut cards = Vec::new();
             let spans = self.arena.snapshot_arena_los_spans();
             for (span, obj_hdr) in spans {
                 // SAFETY: `obj_hdr` sits at `BLOCK_HEADER_SIZE` inside `span.start_block`.
@@ -156,17 +218,15 @@ impl GarbageCollector {
                 // SAFETY: `blk` is the live head block of `span`.
                 unsafe {
                     self.arena
-                        .scan_and_clear_dirty_cards(blk, span.span_blocks, |card_idx| {
-                            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-                            self.trace_los_card_for_young(obj_hdr, card_idx, cycle_id);
-                            CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true)
+                        .snapshot_and_clear_dirty_cards(blk, span.span_blocks, |card_idx| {
+                            cards.push((obj_hdr, blk, card_idx));
                         });
                 }
             }
-        }
+            cards
+        };
 
-        // Scan OLD External LOS entries with dirty cards.
-        let dirty_external: Vec<*mut ObjectHeader> = {
+        let external_los: Vec<*mut ObjectHeader> = {
             let los = lock(&self.arena.external_los);
             los.iter()
                 .filter_map(|entry| {
@@ -175,39 +235,154 @@ impl GarbageCollector {
                 })
                 .collect()
         };
-        if !dirty_external.is_empty() {
-            // Pair with `mark_external_los_card`'s SeqCst fence to prevent Store-Load reordering
-            // between clearing `dirty_card` and scanning fields of `dirty_external`.
-            std::sync::atomic::fence(Ordering::SeqCst);
+        DirtyCardSnapshot {
+            immix_cards,
+            #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+            los_cards,
+            external_los,
         }
-        for obj_hdr in dirty_external {
-            // SAFETY: `obj_hdr` is a live OLD external LOS header.
+    }
+
+    fn scan_dirty_card_snapshot(&self, snapshot: DirtyCardSnapshot, cycle_id: u64) {
+        let mut deferred_old_work: Vec<ChunkWork> = Vec::new();
+
+        for (blk, card_idx) in snapshot.immix_cards {
+            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+            // SAFETY: `blk` was snapshotted before the handshake and cannot be freed before Sweep.
+            unsafe {
+                BlockHeader::visit_objects_in_card(blk, card_idx, |obj_hdr| {
+                    // SAFETY: `obj_hdr` came from `obj_start_bitmap` inside live OLD/MIXED `blk`.
+                    let obj = &*obj_hdr;
+                    // In `GEN_MIXED` blocks, a 512 B card (2 lines) may hold both a pinned old
+                    // line and a recycled young line; only old objects act as remembered-set roots.
+                    if !obj.is_old() {
+                        return;
+                    }
+                    if obj.is_rust_gc() {
+                        if rust_type_descriptor(obj.type_id)
+                            .is_some_and(|desc| desc.may_contain_refs)
+                        {
+                            deferred_old_work.push(ChunkWork::Rust(MarkWork {
+                                header: obj_hdr,
+                                offset: 0,
+                                old_source: OldCardSource::ImmixCard {
+                                    block: blk,
+                                    card_idx,
+                                },
+                                saw_young: false,
+                            }));
+                        }
+                    } else {
+                        self.trace_flat_object_in_card_for_young(obj_hdr, Some(card_idx), cycle_id);
+                    }
+                });
+            }
+            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
+                // SAFETY: `blk` is a live OLD Immix block.
+                unsafe {
+                    self.arena.mark_card_index_dirty(blk, card_idx);
+                }
+            }
+        }
+
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        for (obj_hdr, blk, card_idx) in snapshot.los_cards {
+            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+            self.trace_los_card_for_young(obj_hdr, card_idx, cycle_id);
+            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
+                // SAFETY: `blk` is the live head block of an OLD Arena LOS span.
+                unsafe {
+                    self.arena.mark_card_index_dirty(blk, card_idx);
+                }
+            }
+        }
+
+        for obj_hdr in snapshot.external_los {
+            // SAFETY: `obj_hdr` is a live OLD external LOS header (cannot be freed before Sweep).
             let obj = unsafe { &*obj_hdr };
             if obj.is_rust_gc() {
                 if rust_type_descriptor(obj.type_id).is_some_and(|desc| desc.may_contain_refs) {
-                    deferred_old_work.push(MarkWork {
+                    deferred_old_work.push(ChunkWork::Rust(MarkWork {
                         header: obj_hdr,
                         offset: 0,
                         old_source: OldCardSource::ExternalLos(obj_hdr),
                         saw_young: false,
-                    });
+                    }));
                 }
             } else {
                 let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-                self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
+                self.trace_flat_object_in_card_for_young(obj_hdr, None, cycle_id);
                 if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
                     self.arena.mark_external_los_card(obj_hdr);
                 }
             }
         }
 
-        if !deferred_old_work.is_empty() {
-            lock(&self.mark_queue).extend(deferred_old_work);
+        self.work_pool.push_global_chunks(deferred_old_work);
+    }
+
+    /// Scans a flat JVM old-generation object during a minor dirty-card scan synchronously so
+    /// `CARD_SCAN_SAW_YOUNG` reflects every reference in the card (never deferring elements of
+    /// `ReferenceArray`s with `len > REF_ARRAY_CHUNK_THRESHOLD` to Lane 2 before checking card
+    /// retention!). For Immix cards (`Some(card_idx)`), scans only the exact element slice
+    /// overlapping the 512-byte card.
+    fn trace_flat_object_in_card_for_young(
+        &self,
+        obj_hdr: *mut ObjectHeader,
+        card_idx: Option<usize>,
+        cycle_id: u64,
+    ) {
+        if obj_hdr.is_null() {
+            return;
         }
+        // SAFETY: `obj_hdr` is a live old-generation flat JVM object during RootScan/Remark.
+        let hdr = unsafe { &*obj_hdr };
+        if let Some(desc) = self.types.get(hdr.type_id)
+            && matches!(desc.kind, FlatObjectKind::ReferenceArray)
+        {
+            let len = hdr.aux as usize;
+            let (start_elem, end_elem) = if let Some(card_idx) = card_idx {
+                let obj_off = (obj_hdr as usize) & BLOCK_MASK;
+                let payload_start_off = obj_off + HEADER_SIZE;
+                let card_start_off = card_idx * CARD_SIZE;
+                let card_end_off = card_start_off + CARD_SIZE;
+                let elem_bytes = size_of::<HeapRef>();
+                let start = card_start_off.saturating_sub(payload_start_off) / elem_bytes;
+                let end = card_end_off
+                    .saturating_sub(payload_start_off)
+                    .div_ceil(elem_bytes)
+                    .min(len);
+                (start, end)
+            } else {
+                (0, len)
+            };
+            if start_elem < end_elem {
+                let active_slot = ACTIVE_WORKER_SLOT.try_with(Cell::get).ok().flatten();
+                let mut local_chunks = Vec::new();
+                let mut local_marked = 0usize;
+                self.trace_ref_array_range(
+                    obj_hdr,
+                    start_elem,
+                    end_elem,
+                    CollectionKind::Young,
+                    cycle_id,
+                    active_slot,
+                    &mut local_chunks,
+                    &mut local_marked,
+                );
+                if local_marked > 0 {
+                    self.objects_marked_total
+                        .fetch_add(local_marked, Ordering::Relaxed);
+                }
+                self.work_pool.push_global_chunks(local_chunks);
+            }
+            return;
+        }
+        self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
     }
 
     #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-    fn trace_los_card_for_young(&self, obj_hdr: *mut ObjectHeader, card_idx: usize, cycle_id: u32) {
+    fn trace_los_card_for_young(&self, obj_hdr: *mut ObjectHeader, card_idx: usize, cycle_id: u64) {
         // SAFETY: `obj_hdr` is a valid live LOS object header.
         let hdr = unsafe { &*obj_hdr };
         if !hdr.is_rust_gc()
@@ -226,13 +401,29 @@ impl GarbageCollector {
                 .div_ceil(elem_bytes)
                 .min(len);
             let payload = ObjectHeader::payload_ptr(obj_hdr).cast::<AtomicPtr<ObjectHeader>>();
+            let mut pages = Vec::new();
+            let mut chunks = Vec::new();
+            let mut local_marked = 0usize;
             for idx in start_elem..end_elem {
                 // SAFETY: `idx < len` within the live reference array.
                 let child = unsafe { (&*payload.add(idx)).load(Ordering::Acquire) };
                 if !child.is_null() {
-                    self.mark_header(child, CollectionKind::Young, cycle_id);
+                    self.mark_header_collect(
+                        child,
+                        CollectionKind::Young,
+                        cycle_id,
+                        &mut pages,
+                        &mut chunks,
+                        &mut local_marked,
+                    );
                 }
             }
+            if local_marked > 0 {
+                self.objects_marked_total
+                    .fetch_add(local_marked, Ordering::Relaxed);
+            }
+            self.work_pool.push_global_pages(&pages);
+            self.work_pool.push_global_chunks(chunks);
             return;
         }
         self.trace_object_for_cycle(obj_hdr, CollectionKind::Young, cycle_id);
@@ -256,12 +447,12 @@ impl GarbageCollector {
         }
     }
 
-    fn trace_work_step(
+    fn trace_rust_work_step(
         &self,
         work: &mut MarkWork,
         budget: usize,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
     ) -> TraceProgress {
         if work.header.is_null() {
             return TraceProgress::Complete;
@@ -289,73 +480,346 @@ impl GarbageCollector {
         progress
     }
 
-    pub(super) fn execute_mark_batch_parallel(
+    /// Scans one Green Tea 8 KiB page (`seen & !scanned`) strictly in ascending address order.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot Green Tea page scanning loop avoids heap-allocating parameter structs"
+    )]
+    fn scan_page(
         &self,
-        mut local_stack: Vec<MarkWork>,
+        page_ref: PageRef,
         kind: CollectionKind,
-        cycle_id: u32,
-    ) {
-        let mut remaining = self.config.incremental_step_size.max(8);
-        let mut deferred = Vec::new();
-        let mut children = Vec::new();
-        let mut local_marked = 0usize;
-        while remaining > 0 {
-            let Some(mut item) = local_stack.pop() else {
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        deferred: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+        remaining: &mut usize,
+        force_complete: bool,
+    ) -> bool {
+        let blk_ptr = page_ref.block();
+        let page_idx = page_ref.page();
+        // SAFETY: `blk_ptr` is a live 64 KiB Immix block (cannot be freed before Sweep).
+        let blk = unsafe { &*blk_ptr };
+        // Clear `page_queued` BEFORE reading `mark_bitmap` (Dekker pair with `try_mark_granule`
+        // + `try_enqueue_page`), so any concurrent hit is either scanned here or re-enqueues.
+        blk.clear_page_queued(page_idx);
+
+        let base_u8 = blk_ptr.cast::<u8>();
+        let mut progressed = false;
+
+        let (diff_words, has_any) = blk.snapshot_page_unscanned(page_idx);
+        if !has_any {
+            return false;
+        }
+
+        for (word_in_page, &word_diff) in diff_words.iter().enumerate() {
+            if word_diff == 0 {
+                continue;
+            }
+            if !force_complete && *remaining == 0 {
+                // Re-enqueue the page because later words in this 8 KiB page still have unscanned hits.
+                if blk.try_enqueue_page(page_idx) {
+                    self.push_page_for_worker(worker_slot, page_ref);
+                }
                 break;
-            };
-            let prev_offset = item.offset;
-            // SAFETY: mark work retains a live header until the cycle finishes.
-            let progress = if unsafe { (&*item.header).is_rust_gc() } {
-                self.trace_work_step(&mut item, remaining, kind, cycle_id)
-            } else {
-                self.trace_object_for_cycle_into(
-                    item.header,
-                    kind,
-                    cycle_id,
-                    &mut children,
-                    &mut local_marked,
-                );
-                local_stack.extend(children.drain(..).map(MarkWork::plain));
-                TraceProgress::Complete
-            };
-            match progress {
-                TraceProgress::Complete => {
-                    self.retain_old_card_if_needed(&item);
-                    remaining = remaining.saturating_sub(1);
-                }
-                TraceProgress::Continue(offset) => {
-                    let consumed = offset.saturating_sub(prev_offset).max(1);
-                    item.offset = offset;
-                    local_stack.push(item);
-                    remaining = remaining.saturating_sub(consumed);
-                }
-                TraceProgress::Busy => {
-                    deferred.push(item);
-                    remaining = remaining.saturating_sub(1);
+            }
+            let mut mask = blk.claim_unscanned_word_from_diff(page_idx, word_in_page, word_diff);
+            if mask == 0 {
+                continue;
+            }
+            let word_granule_base = (page_idx * MARK_WORDS_PER_PAGE + word_in_page) * 64;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let offset = (word_granule_base + bit) << crate::header::GRANULE_SHIFT;
+                // SAFETY: `offset` came from `mark_bitmap` inside live Immix block `blk_ptr`.
+                let header = unsafe { base_u8.add(offset).cast::<ObjectHeader>() };
+                // SAFETY: `header` is live during marking.
+                if unsafe { (&*header).is_rust_gc() } {
+                    let mut work = MarkWork::plain(header);
+                    let budget = if force_complete {
+                        self.config.incremental_step_size.max(64)
+                    } else {
+                        (*remaining).max(1)
+                    };
+                    match self.trace_rust_work_step(&mut work, budget, kind, cycle_id) {
+                        TraceProgress::Complete => {
+                            progressed = true;
+                            *remaining = remaining.saturating_sub(1);
+                        }
+                        TraceProgress::Continue(next_off) => {
+                            let consumed = next_off.max(1);
+                            work.offset = next_off;
+                            local_chunks.push(ChunkWork::Rust(work));
+                            progressed = true;
+                            *remaining = remaining.saturating_sub(consumed);
+                        }
+                        TraceProgress::Busy => {
+                            if force_complete && !crate::cell::has_guards() {
+                                self.trace_object_for_cycle(header, kind, cycle_id);
+                                progressed = true;
+                            } else {
+                                deferred.push(ChunkWork::Rust(work));
+                            }
+                            *remaining = remaining.saturating_sub(1);
+                        }
+                    }
+                } else {
+                    self.trace_flat_object_into(
+                        header,
+                        kind,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                    );
+                    progressed = true;
+                    *remaining = remaining.saturating_sub(1);
                 }
             }
         }
+        progressed
+    }
+
+    #[inline]
+    fn push_page_for_worker(&self, worker_slot: Option<usize>, page: PageRef) {
+        if let Some(slot) = worker_slot {
+            self.work_pool.push_worker_page(slot, page);
+        } else {
+            self.work_pool.push_global_page(page);
+        }
+    }
+
+    /// Processes a single Lane 2 chunk item (LOS object, `ReferenceArray` slice, or resumable Rust `Gc<T>`).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "hot Lane 2 mark dispatch loop across LOS, sliced ReferenceArrays, and resumable Rust objects"
+    )]
+    fn process_chunk_work(
+        &self,
+        item: ChunkWork,
+        kind: CollectionKind,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        deferred: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+        remaining: &mut usize,
+        force_complete: bool,
+    ) -> bool {
+        match item {
+            ChunkWork::Object(header) => {
+                if header.is_null() {
+                    return false;
+                }
+                // SAFETY: `header` is live during marking.
+                if unsafe { (&*header).is_rust_gc() } {
+                    let mut work = MarkWork::plain(header);
+                    let budget = if force_complete {
+                        self.config.incremental_step_size.max(64)
+                    } else {
+                        (*remaining).max(1)
+                    };
+                    match self.trace_rust_work_step(&mut work, budget, kind, cycle_id) {
+                        TraceProgress::Complete => {
+                            *remaining = remaining.saturating_sub(1);
+                            true
+                        }
+                        TraceProgress::Continue(next_off) => {
+                            let consumed = next_off.max(1);
+                            work.offset = next_off;
+                            local_chunks.push(ChunkWork::Rust(work));
+                            *remaining = remaining.saturating_sub(consumed);
+                            true
+                        }
+                        TraceProgress::Busy => {
+                            if force_complete && !crate::cell::has_guards() {
+                                self.trace_object_for_cycle(header, kind, cycle_id);
+                                *remaining = remaining.saturating_sub(1);
+                                true
+                            } else {
+                                deferred.push(ChunkWork::Rust(work));
+                                *remaining = remaining.saturating_sub(1);
+                                false
+                            }
+                        }
+                    }
+                } else {
+                    self.trace_flat_object_into(
+                        header,
+                        kind,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                    );
+                    *remaining = remaining.saturating_sub(1);
+                    true
+                }
+            }
+            ChunkWork::RefArraySlice { header, start, end } => {
+                self.trace_ref_array_range(
+                    header,
+                    start as usize,
+                    end as usize,
+                    kind,
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                );
+                let count = (end.saturating_sub(start) as usize).max(1);
+                *remaining = remaining.saturating_sub(count.min(64));
+                true
+            }
+            ChunkWork::Rust(mut work) => {
+                let prev_offset = work.offset;
+                let budget = if force_complete {
+                    self.config.incremental_step_size.max(64)
+                } else {
+                    (*remaining).max(1)
+                };
+                match self.trace_rust_work_step(&mut work, budget, kind, cycle_id) {
+                    TraceProgress::Complete => {
+                        self.retain_old_card_if_needed(&work);
+                        *remaining = remaining.saturating_sub(1);
+                        true
+                    }
+                    TraceProgress::Continue(next_off) => {
+                        let consumed = next_off.saturating_sub(prev_offset).max(1);
+                        work.offset = next_off;
+                        local_chunks.push(ChunkWork::Rust(work));
+                        *remaining = remaining.saturating_sub(consumed);
+                        true
+                    }
+                    TraceProgress::Busy => {
+                        if force_complete && !crate::cell::has_guards() {
+                            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
+                            self.trace_object_for_cycle(work.header, kind, cycle_id);
+                            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(false) {
+                                work.saw_young = true;
+                            }
+                            self.retain_old_card_if_needed(&work);
+                            *remaining = remaining.saturating_sub(1);
+                            true
+                        } else {
+                            deferred.push(ChunkWork::Rust(work));
+                            *remaining = remaining.saturating_sub(1);
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Executes one bounded parallel Green Tea marking step using a claimed per-worker FIFO ring
+    /// and Lane 2 object/chunk queue, transitioning to `Remark` once all workers & lanes drain.
+    pub(super) fn execute_mark_step_parallel(&self, kind: CollectionKind, cycle_id: u64) {
+        let slot_guard = self.work_pool.claim_worker_slot();
+        let worker_slot = slot_guard
+            .as_ref()
+            .map(super::worklist::WorkerSlotGuard::index);
+        let binding = ActiveSlotBinding::enter(worker_slot);
+
+        let mut remaining = self.config.incremental_step_size.max(8);
+        let mut local_chunks: Vec<ChunkWork> = Vec::new();
+        let mut deferred: Vec<ChunkWork> = Vec::new();
+        let mut local_marked = 0usize;
+        let mut local_pages_scanned = 0usize;
+
+        while remaining > 0 {
+            let next_page = if let Some(slot) = worker_slot {
+                self.work_pool.pop_worker_page(slot)
+            } else {
+                self.work_pool.pop_any_page()
+            };
+            if let Some(page_ref) = next_page {
+                local_pages_scanned += 1;
+                let _ = self.scan_page(
+                    page_ref,
+                    kind,
+                    cycle_id,
+                    worker_slot,
+                    &mut local_chunks,
+                    &mut deferred,
+                    &mut local_marked,
+                    &mut remaining,
+                    false,
+                );
+                // Publish excess chunk work so peer workers can steal large array slices immediately.
+                if local_chunks.len() > 16 {
+                    let split = local_chunks.len() / 2;
+                    self.work_pool
+                        .push_global_chunks(local_chunks.drain(..split));
+                }
+                continue;
+            }
+            if local_chunks.is_empty() {
+                let _ = self.work_pool.pop_global_chunks(&mut local_chunks, 16);
+            }
+            if let Some(chunk) = local_chunks.pop() {
+                let _ = self.process_chunk_work(
+                    chunk,
+                    kind,
+                    cycle_id,
+                    worker_slot,
+                    &mut local_chunks,
+                    &mut deferred,
+                    &mut local_marked,
+                    &mut remaining,
+                    false,
+                );
+                continue;
+            }
+            break;
+        }
+
         if local_marked > 0 {
             self.objects_marked_total
                 .fetch_add(local_marked, Ordering::Relaxed);
         }
-        if !local_stack.is_empty() || !deferred.is_empty() {
-            let mut queue = lock(&self.mark_queue);
-            queue.splice(0..0, deferred);
-            queue.extend(local_stack);
+        if !deferred.is_empty() {
+            self.work_pool.prepend_global_chunks(deferred);
         }
+        if !local_chunks.is_empty() {
+            self.work_pool.push_global_chunks(local_chunks);
+        }
+        drop(binding);
+        drop(slot_guard);
+
         let mut cycle = lock(&self.cycle);
+        cycle.cycle_pages_scanned = cycle
+            .cycle_pages_scanned
+            .saturating_add(local_pages_scanned);
         cycle.active_markers = cycle.active_markers.saturating_sub(1);
         if cycle.stage == CycleStage::Marking
             && cycle.active_markers == 0
-            && lock(&self.mark_queue).is_empty()
+            && self.work_pool.is_all_empty()
         {
+            if let Some(started) = cycle.marking_started_at.take() {
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                cycle.marking_ns = cycle.marking_ns.saturating_add(ns);
+                if self.config.diagnostics {
+                    self.diagnostics.phase_marking.record_ns(ns);
+                }
+            } else if self.config.diagnostics {
+                self.diagnostics.phase_marking.record_duration(None);
+            }
             cycle.stage = CycleStage::Remark;
             self.cycle_cv.notify_all();
         }
     }
 
-    pub(super) fn execute_remark(&self, kind: CollectionKind, cycle_id: u32) {
+    pub(super) fn execute_remark(&self, kind: CollectionKind, cycle_id: u64) {
+        let phase_start = crate::diagnostics::now();
+        // For Young collections, snapshot and clear newly dirtied OLD cards BEFORE Handshake #2
+        // so any concurrent old->young store racing the clear is visible after the handshake.
+        let dirty_cards =
+            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards());
+
         // Second asynchronous handshake drains any remaining mutator SATB buffers and
         // updates any newly registered roots before closing marking!
         let self_slot = crate::handshake::current_attached_slot()
@@ -388,21 +852,29 @@ impl GarbageCollector {
         self.global_roots.visit_all(|hdr| {
             satb_roots.push(hdr);
         });
-        let mut local_stack = Vec::with_capacity(satb_roots.len().max(64));
+        let mut pages = Vec::new();
+        let mut chunks = Vec::new();
         let mut local_marked = 0usize;
         for hdr in satb_roots {
-            self.mark_header_into(hdr, kind, cycle_id, &mut local_stack, &mut local_marked);
+            self.mark_header_collect(
+                hdr,
+                kind,
+                cycle_id,
+                &mut pages,
+                &mut chunks,
+                &mut local_marked,
+            );
         }
         if local_marked > 0 {
             self.objects_marked_total
                 .fetch_add(local_marked, Ordering::Relaxed);
         }
-        if !local_stack.is_empty() {
-            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
-        }
-        // For Young collections, re-scan any old cards dirtied concurrently during marking.
-        if kind == CollectionKind::Young {
-            self.scan_old_dirty_cards(cycle_id);
+        self.work_pool.push_global_pages(&pages);
+        self.work_pool.push_global_chunks(chunks);
+
+        // For Young collections, scan the pre-handshake dirty card snapshot!
+        if let Some(snapshot) = dirty_cards {
+            self.scan_dirty_card_snapshot(snapshot, cycle_id);
         }
         // Drain transitive closure from remark roots without deadlocking on busy locks.
         if !self.drain_mark_queue(kind, cycle_id, false) {
@@ -410,6 +882,16 @@ impl GarbageCollector {
         }
 
         let mut cycle = lock(&self.cycle);
+        cycle.cycle_handshakes = cycle.cycle_handshakes.saturating_add(1);
+        if let Some(started) = phase_start {
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            cycle.remark_ns = cycle.remark_ns.saturating_add(ns);
+            if self.config.diagnostics {
+                self.diagnostics.phase_remark.record_ns(ns);
+            }
+        } else if self.config.diagnostics {
+            self.diagnostics.phase_remark.record_duration(None);
+        }
         if cycle.stage == CycleStage::Remark {
             cycle.stage = CycleStage::RefProcess;
         }
@@ -418,54 +900,95 @@ impl GarbageCollector {
     pub(super) fn drain_mark_queue(
         &self,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
         force_complete: bool,
     ) -> bool {
-        let step_budget = self.config.incremental_step_size.max(64);
+        let mut local_chunks: Vec<ChunkWork> = Vec::new();
+        let mut local_marked = 0usize;
+        let mut local_pages_scanned = 0usize;
+        let mut result = true;
+
         loop {
-            let batch: Vec<MarkWork> = {
-                let mut queue = lock(&self.mark_queue);
-                if queue.is_empty() {
-                    return true;
-                }
-                std::mem::take(&mut *queue)
-            };
-            let mut deferred: Vec<MarkWork> = Vec::new();
+            let mut deferred: Vec<ChunkWork> = Vec::new();
             let mut progressed = false;
-            for mut item in batch {
-                match self.trace_work_step(&mut item, step_budget, kind, cycle_id) {
-                    TraceProgress::Complete => {
-                        self.retain_old_card_if_needed(&item);
+
+            while let Some(page_ref) = self.work_pool.pop_any_page() {
+                local_pages_scanned += 1;
+                let mut budget = usize::MAX;
+                if self.scan_page(
+                    page_ref,
+                    kind,
+                    cycle_id,
+                    None,
+                    &mut local_chunks,
+                    &mut deferred,
+                    &mut local_marked,
+                    &mut budget,
+                    force_complete,
+                ) {
+                    progressed = true;
+                }
+            }
+
+            let _ = self.work_pool.pop_global_chunks(&mut local_chunks, 256);
+            while let Some(chunk) = local_chunks.pop() {
+                let mut budget = self.config.incremental_step_size.max(64);
+                if self.process_chunk_work(
+                    chunk,
+                    kind,
+                    cycle_id,
+                    None,
+                    &mut local_chunks,
+                    &mut deferred,
+                    &mut local_marked,
+                    &mut budget,
+                    force_complete,
+                ) {
+                    progressed = true;
+                }
+                // Drain any newly discovered 8 KiB pages promptly for cache locality.
+                while let Some(page_ref) = self.work_pool.pop_any_page() {
+                    local_pages_scanned += 1;
+                    let mut p_budget = usize::MAX;
+                    if self.scan_page(
+                        page_ref,
+                        kind,
+                        cycle_id,
+                        None,
+                        &mut local_chunks,
+                        &mut deferred,
+                        &mut local_marked,
+                        &mut p_budget,
+                        force_complete,
+                    ) {
                         progressed = true;
-                    }
-                    TraceProgress::Continue(next_offset) => {
-                        item.offset = next_offset;
-                        deferred.push(item);
-                        progressed = true;
-                    }
-                    TraceProgress::Busy => {
-                        if force_complete && !crate::cell::has_guards() {
-                            let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(false));
-                            self.trace_object_for_cycle(item.header, kind, cycle_id);
-                            if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(false) {
-                                item.saw_young = true;
-                            }
-                            self.retain_old_card_if_needed(&item);
-                            progressed = true;
-                        } else {
-                            deferred.push(item);
-                        }
                     }
                 }
             }
+
             if !deferred.is_empty() {
-                let mut queue = lock(&self.mark_queue);
-                queue.splice(0..0, deferred);
+                self.work_pool.prepend_global_chunks(deferred);
                 if !progressed {
-                    return false;
+                    result = false;
+                    break;
                 }
+            } else if self.work_pool.is_all_empty() {
+                break;
             }
         }
+
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        if local_pages_scanned > 0
+            && let Ok(mut cycle) = self.cycle.try_lock()
+        {
+            cycle.cycle_pages_scanned = cycle
+                .cycle_pages_scanned
+                .saturating_add(local_pages_scanned);
+        }
+        result
     }
 
     /// Returns true if a non-external-LOS `hdr` is live for `cycle_id` (marked, old during Young,
@@ -473,7 +996,7 @@ impl GarbageCollector {
     pub(super) fn is_live_for_cycle_non_external(
         hdr: *mut ObjectHeader,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
     ) -> bool {
         if hdr.is_null() {
             return false;
@@ -503,7 +1026,7 @@ impl GarbageCollector {
         &self,
         hdr: *mut ObjectHeader,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
     ) -> bool {
         if hdr.is_null() {
             return false;
@@ -554,42 +1077,106 @@ impl GarbageCollector {
         self.enqueue_mark_root(header);
     }
 
+    /// Enqueues a newly allocated object (which may live in a G1-TAMS-protected block/LOS span)
+    /// directly onto Lane 2 when concurrent marking is active, guaranteeing its outgoing
+    /// references into sweepable blocks are traced without being filtered by TAMS.
+    #[inline]
+    pub(super) fn enqueue_trace_children_if_active(&self, header: *mut ObjectHeader) {
+        if header.is_null() {
+            return;
+        }
+        let Some(_barrier) = self.begin_mark_barrier() else {
+            return;
+        };
+        if self.active_cycle_id.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // SAFETY: `header` is freshly allocated and live.
+        let work = if unsafe { (&*header).is_rust_gc() } {
+            ChunkWork::rust_plain(header)
+        } else {
+            ChunkWork::Object(header)
+        };
+        self.work_pool.push_global_chunk(work);
+    }
+
     pub(super) fn mark_header(
         &self,
         header: *mut ObjectHeader,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
     ) {
-        let mut local_stack = Vec::new();
         let mut local_marked = 0usize;
-        self.mark_header_into(header, kind, cycle_id, &mut local_stack, &mut local_marked);
+        let outcome = self.mark_header_one(header, kind, cycle_id, &mut local_marked);
         if local_marked > 0 {
             self.objects_marked_total
                 .fetch_add(local_marked, Ordering::Relaxed);
         }
-        if !local_stack.is_empty() {
-            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
+        match outcome {
+            MarkOutcome::Skipped | MarkOutcome::Leaf | MarkOutcome::Accumulated => {}
+            MarkOutcome::Page(page_ref) => {
+                let active_slot = ACTIVE_WORKER_SLOT.try_with(Cell::get).ok().flatten();
+                self.push_page_for_worker(active_slot, page_ref);
+            }
+            MarkOutcome::Chunk(chunk) => {
+                self.work_pool.push_global_chunk(chunk);
+            }
         }
     }
 
-    /// Marks a single header for `cycle_id`, returning `true` iff it was newly marked and may
-    /// contain outgoing references that must be traced.
+    #[inline]
+    fn mark_header_collect(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u64,
+        pages: &mut Vec<PageRef>,
+        chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) {
+        match self.mark_header_one(header, kind, cycle_id, local_marked) {
+            MarkOutcome::Skipped | MarkOutcome::Leaf | MarkOutcome::Accumulated => {}
+            MarkOutcome::Page(page_ref) => pages.push(page_ref),
+            MarkOutcome::Chunk(chunk) => chunks.push(chunk),
+        }
+    }
+
+    #[inline]
+    fn mark_header_for_worker(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) {
+        match self.mark_header_one(header, kind, cycle_id, local_marked) {
+            MarkOutcome::Skipped | MarkOutcome::Leaf | MarkOutcome::Accumulated => {}
+            MarkOutcome::Page(page_ref) => self.push_page_for_worker(worker_slot, page_ref),
+            MarkOutcome::Chunk(chunk) => local_chunks.push(chunk),
+        }
+    }
+
+    /// Marks a single header in Green Tea `mark_bitmap` (`seen`) for `cycle_id`,
+    /// coalescing non-leaf Immix objects onto their 8 KiB marking page and marking leaf objects
+    /// immediately scanned so page scans skip them without touching their headers.
     #[inline]
     fn mark_header_one(
         &self,
         header: *mut ObjectHeader,
         kind: CollectionKind,
-        cycle_id: u32,
+        cycle_id: u64,
         local_marked: &mut usize,
-    ) -> bool {
+    ) -> MarkOutcome {
         if header.is_null() {
-            return false;
+            return MarkOutcome::Skipped;
         }
         // SAFETY: `header` is a reachable managed object pointer.
         let hdr = unsafe { &*header };
         if kind == CollectionKind::Young {
             if hdr.is_old() {
-                return false;
+                return MarkOutcome::Skipped;
             }
             let _ = CARD_SCAN_SAW_YOUNG.try_with(|saw| saw.set(true));
         }
@@ -603,16 +1190,16 @@ impl GarbageCollector {
             // G1-TAMS: blocks acquired strictly after RootScan completed for `cycle_id` are
             // implicitly live (black) and cannot hold the sole reference to an unmarked object.
             if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id {
-                return false;
+                return MarkOutcome::Skipped;
             }
             let offset = (header as usize) & BLOCK_MASK;
             if !blk_ref.try_mark_granule(offset) {
-                return false;
+                return MarkOutcome::Skipped;
             }
             Some((blk, offset))
         } else if hdr.is_external_los() {
             if !self.arena.try_mark_external_los(header, cycle_id) {
-                return false;
+                return MarkOutcome::Skipped;
             }
             None
         } else {
@@ -624,10 +1211,10 @@ impl GarbageCollector {
             // G1-TAMS: LOS objects born after RootScan completed for `cycle_id` are implicitly
             // live (black) and need neither marking nor tracing.
             if blk_ref.tams_cycle_id.load(Ordering::Acquire) >= cycle_id {
-                return false;
+                return MarkOutcome::Skipped;
             }
             if blk_ref.los_marked_cycle_id.swap(cycle_id, Ordering::AcqRel) == cycle_id {
-                return false;
+                return MarkOutcome::Skipped;
             }
             None
         };
@@ -635,7 +1222,8 @@ impl GarbageCollector {
         *local_marked += 1;
 
         // Compute object size & charged bytes + whether it may have outgoing edges (100% lock-free!).
-        let (total_size, charged_bytes, may_have_refs) = if hdr.is_rust_gc() {
+        let is_rust = hdr.is_rust_gc();
+        let (total_size, charged_bytes, may_have_refs) = if is_rust {
             if let Some(desc) = rust_type_descriptor(hdr.type_id) {
                 let charged = if hdr.aux != 0 || desc.payload_size == 0 {
                     hdr.aux as usize
@@ -646,10 +1234,10 @@ impl GarbageCollector {
             } else {
                 (HEADER_SIZE, HEADER_SIZE, false)
             }
-        } else if let Some(desc) = self.types.get(hdr.type_id) {
-            let sz = desc.total_alloc_size(hdr.aux);
-            let refs = match desc.kind {
-                FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
+        } else if let Some(entry) = self.types.get_compiled(hdr.type_id) {
+            let sz = entry.descriptor.total_alloc_size(hdr.aux);
+            let refs = match entry.descriptor.kind {
+                FlatObjectKind::Instance => !entry.is_leaf,
                 FlatObjectKind::ReferenceArray => hdr.aux > 0,
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
@@ -658,8 +1246,6 @@ impl GarbageCollector {
             (HEADER_SIZE, HEADER_SIZE, false)
         };
 
-        // Update Immix block line marks, `obj_start_bitmap`, and exact cycle live tallies ONLY
-        // for blocks participating in `cycle_id`'s sweep (not currently-ALLOCATING blocks!).
         if let Some((blk, offset)) = immix_blk_and_off {
             // SAFETY: `blk` is valid while `header` is reachable.
             let blk_ref = unsafe { &*blk };
@@ -668,22 +1254,25 @@ impl GarbageCollector {
                 blk_ref.set_object_start(offset);
                 blk_ref.record_marked_object(charged_bytes);
             }
+            if !may_have_refs {
+                // Leaf fast path: mark granule scanned immediately so its 8 KiB page is never queued!
+                blk_ref.mark_granule_scanned(offset);
+                return MarkOutcome::Leaf;
+            }
+            let page_idx = offset >> MARK_PAGE_SHIFT;
+            if blk_ref.try_enqueue_page(page_idx) {
+                return MarkOutcome::Page(PageRef::new(blk, page_idx));
+            }
+            return MarkOutcome::Accumulated;
         }
 
-        may_have_refs
-    }
-
-    #[inline]
-    fn mark_header_into(
-        &self,
-        header: *mut ObjectHeader,
-        kind: CollectionKind,
-        cycle_id: u32,
-        local_stack: &mut Vec<*mut ObjectHeader>,
-        local_marked: &mut usize,
-    ) {
-        if self.mark_header_one(header, kind, cycle_id, local_marked) {
-            local_stack.push(header);
+        if !may_have_refs {
+            return MarkOutcome::Leaf;
+        }
+        if is_rust {
+            MarkOutcome::Chunk(ChunkWork::rust_plain(header))
+        } else {
+            MarkOutcome::Chunk(ChunkWork::Object(header))
         }
     }
 
@@ -691,34 +1280,7 @@ impl GarbageCollector {
         &self,
         header: *mut ObjectHeader,
         kind: CollectionKind,
-        cycle_id: u32,
-    ) {
-        let mut local_stack = Vec::new();
-        let mut local_marked = 0;
-        self.trace_object_for_cycle_into(
-            header,
-            kind,
-            cycle_id,
-            &mut local_stack,
-            &mut local_marked,
-        );
-        if local_marked > 0 {
-            self.objects_marked_total
-                .fetch_add(local_marked, Ordering::Relaxed);
-        }
-        if !local_stack.is_empty() {
-            lock(&self.mark_queue).extend(local_stack.into_iter().map(MarkWork::plain));
-        }
-    }
-
-    #[inline]
-    fn trace_object_for_cycle_into(
-        &self,
-        header: *mut ObjectHeader,
-        kind: CollectionKind,
-        cycle_id: u32,
-        local_stack: &mut Vec<*mut ObjectHeader>,
-        local_marked: &mut usize,
+        cycle_id: u64,
     ) {
         if header.is_null() {
             return;
@@ -737,13 +1299,68 @@ impl GarbageCollector {
             }
             return;
         }
+        let active_slot = ACTIVE_WORKER_SLOT.try_with(Cell::get).ok().flatten();
+        let mut local_chunks = Vec::new();
+        let mut local_marked = 0usize;
+        self.trace_flat_object_into(
+            header,
+            kind,
+            cycle_id,
+            active_slot,
+            &mut local_chunks,
+            &mut local_marked,
+        );
+        if local_marked > 0 {
+            self.objects_marked_total
+                .fetch_add(local_marked, Ordering::Relaxed);
+        }
+        self.work_pool.push_global_chunks(local_chunks);
+    }
 
-        // Lock-free, zero-allocation flat JVM instance/array tracing (zero enum dispatch!).
-        let Some(desc) = self.types.get(hdr.type_id) else {
+    #[inline]
+    fn trace_flat_object_into(
+        &self,
+        header: *mut ObjectHeader,
+        kind: CollectionKind,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) {
+        // SAFETY: `header` is a live non-Rust flat JVM object during marking.
+        let hdr = unsafe { &*header };
+        let Some(entry) = self.types.get_compiled(hdr.type_id) else {
             return;
         };
+        let desc = &entry.descriptor;
         match desc.kind {
             FlatObjectKind::Instance => {
+                if entry.is_leaf {
+                    return;
+                }
+                if !entry.has_overflow_refs {
+                    // Fast Green Tea inline 64-word pointer-bitmap kernel (zero ref_offsets indirection!).
+                    let payload_words =
+                        ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();
+                    // SAFETY: `entry.ref_word_bitmap` bits identify validated `HeapRef`-aligned ref fields.
+                    unsafe {
+                        crate::simd::scan_instance_ref_bitmap(
+                            payload_words,
+                            entry.ref_word_bitmap,
+                            |child| {
+                                self.mark_header_for_worker(
+                                    child,
+                                    kind,
+                                    cycle_id,
+                                    worker_slot,
+                                    local_chunks,
+                                    local_marked,
+                                );
+                            },
+                        );
+                    }
+                    return;
+                }
                 let skip_referent = desc.reference_kind.is_some();
                 let base = header.cast::<u8>();
                 for &off in &desc.ref_offsets {
@@ -755,50 +1372,96 @@ impl GarbageCollector {
                         unsafe { &*base.add(off as usize).cast::<AtomicPtr<ObjectHeader>>() };
                     let child = slot.load(Ordering::Acquire);
                     if !child.is_null() {
-                        self.mark_header_into(child, kind, cycle_id, local_stack, local_marked);
+                        self.mark_header_for_worker(
+                            child,
+                            kind,
+                            cycle_id,
+                            worker_slot,
+                            local_chunks,
+                            local_marked,
+                        );
                     }
                 }
             }
             FlatObjectKind::ReferenceArray => {
                 let len = hdr.aux as usize;
-                let base = ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();
-                let mut idx = 0usize;
-                while idx + 4 <= len {
-                    // SAFETY: `idx + 4 <= len` within the inline reference array.
-                    let (c0, c1, c2, c3) = unsafe {
-                        (
-                            (&*base.add(idx)).load(Ordering::Relaxed),
-                            (&*base.add(idx + 1)).load(Ordering::Relaxed),
-                            (&*base.add(idx + 2)).load(Ordering::Relaxed),
-                            (&*base.add(idx + 3)).load(Ordering::Relaxed),
-                        )
-                    };
-                    if ((c0 as usize) | (c1 as usize) | (c2 as usize) | (c3 as usize)) != 0 {
-                        std::sync::atomic::fence(Ordering::Acquire);
-                        for child in [c0, c1, c2, c3] {
-                            if !child.is_null() {
-                                self.mark_header_into(
-                                    child,
-                                    kind,
-                                    cycle_id,
-                                    local_stack,
-                                    local_marked,
-                                );
-                            }
-                        }
+                if len <= REF_ARRAY_CHUNK_THRESHOLD {
+                    self.trace_ref_array_range(
+                        header,
+                        0,
+                        len,
+                        kind,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                    );
+                } else {
+                    // Scan the first chunk inline and slice remaining ranges onto Lane 2 for
+                    // parallel work stealing and bounded incremental Wasm steps.
+                    self.trace_ref_array_range(
+                        header,
+                        0,
+                        REF_ARRAY_CHUNK_LEN,
+                        kind,
+                        cycle_id,
+                        worker_slot,
+                        local_chunks,
+                        local_marked,
+                    );
+                    let mut start = REF_ARRAY_CHUNK_LEN;
+                    while start < len {
+                        let end = (start + REF_ARRAY_CHUNK_LEN).min(len);
+                        local_chunks.push(ChunkWork::RefArraySlice {
+                            header,
+                            start: u32::try_from(start).unwrap_or(u32::MAX),
+                            end: u32::try_from(end).unwrap_or(u32::MAX),
+                        });
+                        start = end;
                     }
-                    idx += 4;
-                }
-                while idx < len {
-                    // SAFETY: `idx < len` within the inline reference array.
-                    let child = unsafe { (&*base.add(idx)).load(Ordering::Acquire) };
-                    if !child.is_null() {
-                        self.mark_header_into(child, kind, cycle_id, local_stack, local_marked);
-                    }
-                    idx += 1;
                 }
             }
             FlatObjectKind::PrimitiveArray { .. } => {}
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot flat ReferenceArray range scanner"
+    )]
+    fn trace_ref_array_range(
+        &self,
+        header: *mut ObjectHeader,
+        start: usize,
+        end: usize,
+        kind: CollectionKind,
+        cycle_id: u64,
+        worker_slot: Option<usize>,
+        local_chunks: &mut Vec<ChunkWork>,
+        local_marked: &mut usize,
+    ) {
+        let count = end.saturating_sub(start);
+        if count == 0 {
+            return;
+        }
+        // SAFETY: `start..end` lies within the live inline reference array payload.
+        let base = unsafe {
+            ObjectHeader::payload_ptr(header)
+                .cast::<AtomicPtr<ObjectHeader>>()
+                .add(start)
+        };
+        // SAFETY: `base..base+count` are aligned `AtomicPtr<ObjectHeader>` slots.
+        unsafe {
+            crate::simd::scan_ref_slots(base, count, |child| {
+                self.mark_header_for_worker(
+                    child,
+                    kind,
+                    cycle_id,
+                    worker_slot,
+                    local_chunks,
+                    local_marked,
+                );
+            });
         }
     }
 
@@ -825,7 +1488,13 @@ impl GarbageCollector {
         loop {
             if state & MARK_BARRIERS_OPEN != 0 {
                 if (state & MARK_BARRIERS_COUNT_MASK) == MARK_BARRIERS_COUNT_MASK {
-                    return BarrierState::Sweeping;
+                    let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
+                    let kind = if self.active_kind.load(Ordering::Acquire) != 0 {
+                        CollectionKind::Full
+                    } else {
+                        CollectionKind::Young
+                    };
+                    return BarrierState::Sweeping { cycle_id, kind };
                 }
                 match self.active_mark_barriers.compare_exchange_weak(
                     state,
@@ -837,36 +1506,43 @@ impl GarbageCollector {
                     Err(observed) => state = observed,
                 }
             } else if state & MARK_BARRIERS_SWEEPING != 0 {
-                return BarrierState::Sweeping;
+                let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
+                let kind = if self.active_kind.load(Ordering::Acquire) != 0 {
+                    CollectionKind::Full
+                } else {
+                    CollectionKind::Young
+                };
+                // Confirm `MARK_BARRIERS_SWEEPING` still belongs to `cycle_id` so we never
+                // pair a stale sweep flag from cycle N with `active_cycle_id = N + 1`.
+                let after = self.active_mark_barriers.load(Ordering::Acquire);
+                if (after & MARK_BARRIERS_SWEEPING) != 0
+                    && self.active_cycle_id.load(Ordering::Acquire) == cycle_id
+                {
+                    return BarrierState::Sweeping { cycle_id, kind };
+                }
+                state = after;
             } else {
                 return BarrierState::Idle;
             }
         }
     }
 
-    pub(super) fn close_mark_barriers(&self, kind: CollectionKind, cycle_id: u32) -> bool {
+    pub(super) fn close_mark_barriers(&self, kind: CollectionKind, cycle_id: u64) -> bool {
         loop {
             if !self.drain_mark_queue(kind, cycle_id, true) {
                 return false;
             }
-            let queue = lock(&self.mark_queue);
-            // Atomically close mark-barrier admission and enter sweeping in a single CAS
-            // on the same word so recovery callers observe zero gap between marking and sweeping.
-            if queue.is_empty()
-                && self
-                    .active_mark_barriers
-                    .compare_exchange(
-                        MARK_BARRIERS_OPEN,
-                        MARK_BARRIERS_SWEEPING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
+            // Atomically verify both lanes & all worker rings are empty while closing
+            // mark-barrier admission and entering sweeping in a single CAS so recovery callers
+            // observe zero gap between marking and sweeping.
+            if self.work_pool.try_close_when_empty(
+                &self.active_mark_barriers,
+                MARK_BARRIERS_OPEN,
+                MARK_BARRIERS_SWEEPING,
+            ) {
                 self.satb_active.store(0, Ordering::Release);
                 return true;
             }
-            drop(queue);
             #[cfg(not(target_family = "wasm"))]
             thread::yield_now();
         }

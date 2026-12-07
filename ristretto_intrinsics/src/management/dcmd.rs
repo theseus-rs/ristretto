@@ -1,6 +1,7 @@
 //! Shared implementation for `sun.management.DiagnosticCommandImpl` (JDK 8) and
 //! `com.sun.management.internal.DiagnosticCommandImpl` (JDK 11–25).
 
+use crate::java::lang::thread::is_java_thread_alive;
 use crate::management::state::{ManagementState, VmFlagValue};
 use ristretto_classfile::JAVA_25;
 use ristretto_classloader::{Reference, Value};
@@ -432,6 +433,10 @@ pub(crate) async fn execute_command_string<T: Thread + 'static>(
             let threads: Vec<_> = handles.values().map(|h| h.thread.clone()).collect();
             drop(handles);
             for t in threads {
+                let java_thread = t.carrier_object().await;
+                if !java_thread.is_null() && !is_java_thread_alive(&java_thread) {
+                    continue;
+                }
                 let name = t.name().await;
                 let _ = writeln!(out, "\"{name}\" #{}", t.id());
                 if let Ok(frames) = t.frames().await {

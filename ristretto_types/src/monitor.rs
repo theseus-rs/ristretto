@@ -595,6 +595,15 @@ impl MonitorRegistry {
         self.len() == 0
     }
 
+    /// Returns `true` if a monitor is currently registered for `object_id`.
+    #[must_use]
+    pub fn contains(&self, object_id: i64) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.shard(object_id).lock().contains_key(&object_id)
+    }
+
     #[inline]
     fn shard(&self, object_id: i64) -> &Mutex<AHashMap<i64, Arc<Monitor>>> {
         let hash = object_id

@@ -1,4 +1,6 @@
-use crate::java::lang::thread::build_thread_stack_trace;
+use crate::java::lang::thread::{
+    build_thread_stack_trace, is_java_thread_alive, live_thread_counts,
+};
 use crate::management::os;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::{FlatReference, FlatReferenceMut, Reference, Value};
@@ -111,20 +113,21 @@ async fn collect_live_threads<T: Thread + 'static>(
 ) -> Result<Vec<LiveThreadEntry<T>>> {
     let vm = thread.vm()?;
     let mut entries = Vec::new();
-    {
+    let handle_threads: Vec<Arc<<T::Vm as VM>::ThreadType>> = {
         let handles = vm.thread_handles().read().await;
-        for handle in handles.values() {
-            let java_thread = handle.thread.carrier_object().await;
-            if !java_thread.is_null() {
-                let tid = read_java_tid(&java_thread, handle.thread.id());
-                let logical_id = handle.thread.logical_thread_id();
-                entries.push(LiveThreadEntry {
-                    tid,
-                    logical_id,
-                    thread: LiveThread::Handle(handle.thread.clone()),
-                    java_thread,
-                });
-            }
+        handles.values().map(|h| h.thread.clone()).collect()
+    };
+    for vm_thread in handle_threads {
+        let java_thread = vm_thread.carrier_object().await;
+        if is_java_thread_alive(&java_thread) {
+            let tid = read_java_tid(&java_thread, vm_thread.id());
+            let logical_id = vm_thread.logical_thread_id();
+            entries.push(LiveThreadEntry {
+                tid,
+                logical_id,
+                thread: LiveThread::Handle(vm_thread),
+                java_thread,
+            });
         }
     }
     let self_obj = thread.carrier_object().await;
@@ -745,13 +748,14 @@ pub async fn get_threads<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let mut threads: Vec<Value> = Vec::new();
-    {
+    let handle_threads: Vec<Arc<<T::Vm as VM>::ThreadType>> = {
         let handles = vm.thread_handles().read().await;
-        for handle in handles.values() {
-            let java_thread = handle.thread.carrier_object().await;
-            if !java_thread.is_null() {
-                threads.push(java_thread);
-            }
+        handles.values().map(|h| h.thread.clone()).collect()
+    };
+    for vm_thread in handle_threads {
+        let java_thread = vm_thread.carrier_object().await;
+        if is_java_thread_alive(&java_thread) {
+            threads.push(java_thread);
         }
     }
     if threads.is_empty() {
@@ -800,8 +804,8 @@ pub async fn reset_peak_thread_count_0<T: Thread + 'static>(
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
-    let live = vm.thread_handles().read().await.len().max(1);
-    vm.metrics().reset_peak_thread_count(live);
+    let (live, _) = live_thread_counts(&*vm).await;
+    vm.metrics().reset_peak_thread_count(live.max(1));
     Ok(None)
 }
 
@@ -1009,6 +1013,76 @@ mod tests {
         let guard = threads.as_reference()?;
         let (class, _elements) = guard.as_class_vec_ref()?;
         assert_eq!("[Ljava/lang/Thread;", class.name());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_terminated_thread_excluded_before_handle_removal() -> Result<()> {
+        use crate::java::lang::thread::{ThreadState, set_thread_status};
+        use ristretto_classloader::Object;
+        use ristretto_types::handles::ThreadHandle;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let internal_id = vm.next_thread_id()?;
+        let java_tid = i64::try_from(internal_id)?;
+        let dead_thread = vm.create_thread(internal_id)?;
+        let thread_class = thread.class("java/lang/Thread").await?;
+        let mut java_thread = Object::new(thread_class)?;
+        let _ = java_thread.set_value("tid", Value::Long(java_tid));
+        let _ = java_thread.set_value("eetop", Value::Long(0));
+        let java_thread_val = Value::from_object(vm.garbage_collector(), java_thread);
+        let _ = set_thread_status(&java_thread_val, ThreadState::TERMINATED);
+        dead_thread.set_java_object(java_thread_val).await;
+
+        vm.thread_handles()
+            .insert(internal_id, ThreadHandle::from(dead_thread))
+            .await?;
+
+        let ids = Value::new_object(vm.garbage_collector(), Reference::from(vec![java_tid]));
+        let info_class = thread.class("[Ljava/lang/management/ThreadInfo;").await?;
+        let out = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((info_class, vec![Value::Object(None)]))?,
+        );
+        get_thread_info_1(
+            thread.clone(),
+            Parameters::new(vec![ids, Value::Int(0), out.clone()]),
+        )
+        .await?;
+        {
+            let guard = out.as_reference()?;
+            let (_, elems) = guard.as_class_vec_ref()?;
+            assert!(
+                elems.first().is_some_and(Value::is_null),
+                "terminated thread must yield null ThreadInfo"
+            );
+        }
+
+        let user_time = get_thread_user_cpu_time_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(java_tid)]),
+        )
+        .await?
+        .expect("long")
+        .as_i64()?;
+        assert_eq!(-1, user_time);
+
+        let threads = get_threads(thread, Parameters::default())
+            .await?
+            .expect("threads array");
+        {
+            let guard = threads.as_reference()?;
+            let (_, elems) = guard.as_class_vec_ref()?;
+            for elem in elems {
+                let tid = read_java_tid(&elem, 0);
+                assert_ne!(
+                    java_tid, tid,
+                    "terminated thread must not appear in getThreads"
+                );
+            }
+        }
+
+        let _ = vm.thread_handles().remove(&internal_id).await;
         Ok(())
     }
 }

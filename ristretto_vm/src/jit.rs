@@ -312,6 +312,54 @@ impl Compiler {
         self.batch_compilation_enabled
     }
 
+    /// Returns the cached compiled fast-JIT function for `method`, if it has already been compiled.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn lookup_fast_compiled(
+        &self,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        let key = cache_key(method);
+        let entry = self.fast_cache.get(&key)?;
+        entry.clone()
+    }
+
+    /// Returns `true` if `method` is permanently ineligible for fast JIT compilation (interpreted
+    /// mode, native/abstract, daemon-blocking, or already cached as rejected).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn is_fast_rejected(&self, class: &Class, method: &Arc<Method>) -> bool {
+        if self.interpreted
+            || method.is_native()
+            || method.is_abstract()
+            || is_daemon_blocking_method(class, method)
+        {
+            return true;
+        }
+        let key = cache_key(method);
+        self.fast_cache
+            .get(&key)
+            .is_some_and(|entry| entry.is_none())
+    }
+
     /// Tiered lookup / compilation for the production flat-heap fast JIT tier.
     ///
     /// When tiered batch compilation is enabled, compiles immediately for entry points
@@ -368,6 +416,7 @@ impl Compiler {
         // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
             || (!is_jdk
+                && method_name != "<clinit>"
                 && (!self.batch_compilation_enabled
                     || matches!(method_name, "main" | "run")
                     || ristretto_jit::fast::FastCompiler::has_loop(method.definition())));
@@ -610,9 +659,14 @@ fn log_fast_jit_outcome(class: &Class, method: &Method, error: Option<&dyn std::
 ))]
 fn is_jdk_class_name(name: &str) -> bool {
     name.starts_with("java/")
+        || name.starts_with("javax/")
         || name.starts_with("jdk/")
         || name.starts_with("sun/")
         || name.starts_with("com/sun/")
+        || name.starts_with("org/w3c/")
+        || name.starts_with("org/xml/")
+        || name.starts_with("org/ietf/")
+        || name.starts_with("org/jcp/")
 }
 
 /// Returns `true` if `method` is a thread entrypoint, JDK daemon loop, or blocking wait/park

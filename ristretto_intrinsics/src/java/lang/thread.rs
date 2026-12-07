@@ -63,6 +63,56 @@ pub fn set_thread_status(thread_object: &Value, status: ThreadState) -> Result<(
     Ok(())
 }
 
+/// Returns `true` when `thread_object` represents a live (started and not yet terminated)
+/// Java platform thread (`eetop != 0` and `threadStatus != TERMINATED`).
+pub(crate) fn is_java_thread_alive(thread_object: &Value) -> bool {
+    let Ok(obj) = thread_object.as_object_ref() else {
+        return false;
+    };
+    let eetop = obj.value("eetop").and_then(|v| v.as_i64()).unwrap_or(0);
+    if eetop == 0 {
+        return false;
+    }
+    let status = if let Ok(holder) = obj.value("holder")
+        && let Ok(holder_obj) = holder.as_object_ref()
+    {
+        holder_obj
+            .value("threadStatus")
+            .and_then(|v| v.as_i32())
+            .unwrap_or(0)
+    } else {
+        obj.value("threadStatus")
+            .and_then(|v| v.as_i32())
+            .unwrap_or(0)
+    };
+    status != ThreadState::TERMINATED.bits()
+}
+
+/// Counts `(live_threads, daemon_threads)` registered with `vm`, excluding threads that have
+/// already marked themselves terminated (`eetop == 0` or `threadStatus == TERMINATED`) while
+/// their handle removal is still completing.
+pub(crate) async fn live_thread_counts<V: VM + 'static>(vm: &V) -> (usize, usize) {
+    let snapshot: Vec<(Arc<V::ThreadType>, bool)> = {
+        let handles = vm.thread_handles().read().await;
+        handles
+            .values()
+            .map(|h| (h.thread.clone(), h.daemon))
+            .collect()
+    };
+    let mut live = 0usize;
+    let mut daemon = 0usize;
+    for (vm_thread, is_daemon) in snapshot {
+        let java_thread = vm_thread.carrier_object().await;
+        if is_java_thread_alive(&java_thread) {
+            live = live.saturating_add(1);
+            if is_daemon {
+                daemon = daemon.saturating_add(1);
+            }
+        }
+    }
+    (live, daemon)
+}
+
 /// Get the thread from the thread ID in the `eetop` field of the thread object.
 /// Returns an error if the thread is not found (which can happen if the thread has terminated).
 async fn get_thread<T: Thread + 'static>(
@@ -410,13 +460,7 @@ pub async fn get_threads<T: Thread + 'static>(
     for vm_thread_handle in thread_handles.values() {
         let vm_thread = &vm_thread_handle.thread;
         let thread_object = vm_thread.carrier_object().await;
-        let is_alive = thread_object
-            .as_object_ref()
-            .ok()
-            .and_then(|obj| obj.value("eetop").ok())
-            .and_then(|v| v.as_i64().ok())
-            .is_some_and(|eetop| eetop != 0);
-        if is_alive {
+        if is_java_thread_alive(&thread_object) {
             threads.push(thread_object);
         }
     }

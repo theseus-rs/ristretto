@@ -62,22 +62,44 @@ pub const CARD_DIRTY: u8 = 0;
 /// Card table byte value for a clean card.
 pub const CARD_CLEAN: u8 = 1;
 
-/// Bytes reserved at the start of every 64 KiB block for [`BlockHeader`] (6 lines = 1536 B,
-/// card-aligned to 3 × 512 B).
-pub const BLOCK_HEADER_SIZE: usize = 1536;
-/// First line index usable for object payloads (`1536 / 256 == 6`).
+/// Size of one Green Tea marking page (8 KiB, 8 pages per 64 KiB Immix block).
+///
+/// Each page covers 512 × 16 B granules = 512 bits = exactly one 64-byte CPU cache line
+/// in both `mark_bitmap` (`seen`) and `scanned_bitmap` (`scanned`).
+pub const MARK_PAGE_SIZE: usize = 8_192;
+/// `1 << 13 == 8_192`.
+pub const MARK_PAGE_SHIFT: usize = 13;
+/// Number of 8 KiB Green Tea marking pages per 64 KiB Immix block.
+pub const MARK_PAGES_PER_BLOCK: usize = BLOCK_SIZE / MARK_PAGE_SIZE;
+/// Number of `u64` bitmap words per 8 KiB marking page (`8 × 64 = 512` granules = 64 B).
+pub const MARK_WORDS_PER_PAGE: usize = 64 / MARK_PAGES_PER_BLOCK;
+
+/// Bytes reserved at the start of every 64 KiB block for [`BlockHeader`] (8 lines = 2048 B,
+/// card-aligned to 4 × 512 B, accommodating Green Tea `scanned_bitmap` and `GEN_MIXED` `old_line_bitmap`).
+pub const BLOCK_HEADER_SIZE: usize = 2_048;
+/// First line index usable for object payloads (`2048 / 256 == 8`).
 pub const FIRST_USABLE_LINE: usize = BLOCK_HEADER_SIZE / LINE_SIZE;
-/// Usable payload bytes per 64 KiB block (`64_000` bytes, 97.66% utilization).
+/// Usable payload bytes per 64 KiB block (`63_488` bytes, 96.88% utilization).
 pub const USABLE_BLOCK_BYTES: usize = BLOCK_SIZE - BLOCK_HEADER_SIZE;
 
 const _: () = assert!(BLOCK_HEADER_SIZE.is_multiple_of(CARD_SIZE));
+const _: () = assert!(BLOCK_HEADER_SIZE.is_multiple_of(LINE_SIZE));
+const _: () = assert!(MARK_PAGES_PER_BLOCK == 8);
+const _: () = assert!(MARK_WORDS_PER_PAGE == 8);
 
 /// Maximum aligned object size (including 16-byte header) allocated inside Immix TLAB blocks.
 /// Larger objects allocate in Large Object Space (block spans or external LOS).
 pub const MAX_IMMIX_OBJECT_SIZE: usize = 16_384;
 
-/// Blocks with at most this many marked lines (out of 250 usable) are recycled for hole allocation.
-pub const RECYCLE_LINE_LIMIT: usize = 234;
+/// Blocks with at most this many marked lines (out of 248 usable) are recycled for hole allocation.
+pub const RECYCLE_LINE_LIMIT: usize = 232;
+
+/// Post-Full-GC old blocks with at most this many live lines (out of 248 usable)
+/// transition to `GEN_MIXED` so their free lines are recycled by young TLABs.
+///
+/// Denser old blocks (`201..=RECYCLE_LINE_LIMIT`) enter `old_recyclable_blocks` for
+/// pretenured old-space allocation while staying invisible to Young GC sweeps.
+pub const OLD_RECYCLE_LINE_LIMIT: usize = 200;
 
 /// Block lifecycle states.
 pub const BLOCK_STATE_FREE: u8 = 0;
@@ -91,6 +113,9 @@ pub const BLOCK_STATE_LARGE_CONT: u8 = 5;
 pub const GEN_YOUNG: u8 = 0;
 /// Old generation marker on a block.
 pub const GEN_OLD: u8 = 1;
+/// Mixed generation marker on a recycled old block whose pinned old lines live in `old_line_bitmap`
+/// while free lines serve normal young TLAB allocations (never mixing young & old on the same line).
+pub const GEN_MIXED: u8 = 2;
 
 /// State of the contiguous virtual-memory arena on 64-bit Unix (non-Miri).
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
@@ -199,7 +224,7 @@ impl SlabState {
         }
     }
 
-    fn acquire_empty_block(&mut self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
+    fn acquire_empty_block(&mut self, tams_cycle_id: u64) -> Result<*mut BlockHeader> {
         if let Some(block) = self.free_blocks.pop() {
             // SAFETY: block owned exclusively by free list.
             unsafe {
@@ -303,11 +328,11 @@ pub struct Arena {
     overflow_slabs: Mutex<SlabState>,
     #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
     slabs: Mutex<SlabState>,
-    /// Recyclable young (and mixed old-with-young-holes) Immix blocks swept on every cycle.
+    /// Recyclable Immix blocks ready for hole-allocation TLABs (`GEN_YOUNG` and sparse `GEN_MIXED`).
     recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
-    /// Recyclable sparse pure `GEN_OLD` Immix blocks (free 256 B line holes, clean `mark_bitmap`).
-    /// Preserved across minor collections and rebuilt on full collections.
-    recyclable_old_blocks: Mutex<Vec<*mut BlockHeader>>,
+    /// Moderately sparse `GEN_OLD` blocks (`OLD_RECYCLE_LINE_LIMIT < live_lines <= RECYCLE_LINE_LIMIT`)
+    /// retained for pretenured old-space allocation without incurring Young GC sweep overhead.
+    old_recyclable_blocks: Mutex<Vec<*mut BlockHeader>>,
     /// External LOS allocations (Wasm32, Miri, over-aligned Rust types, or huge overflows).
     pub(crate) external_los: Mutex<Vec<ExternalLosEntry>>,
     /// Configured logical heap ceiling in bytes.
@@ -416,7 +441,7 @@ impl Arena {
             Ok(Self {
                 slabs: Mutex::new(SlabState::new()),
                 recyclable_blocks: Mutex::new(Vec::new()),
-                recyclable_old_blocks: Mutex::new(Vec::new()),
+                old_recyclable_blocks: Mutex::new(Vec::new()),
                 external_los: Mutex::new(Vec::new()),
                 max_heap_bytes,
                 committed_blocks: AtomicUsize::new(0),
@@ -471,7 +496,7 @@ impl Arena {
             has_overflow_slabs: AtomicBool::new(false),
             overflow_slabs: Mutex::new(SlabState::new()),
             recyclable_blocks: Mutex::new(Vec::new()),
-            recyclable_old_blocks: Mutex::new(Vec::new()),
+            old_recyclable_blocks: Mutex::new(Vec::new()),
             external_los: Mutex::new(Vec::new()),
             max_heap_bytes,
             committed_blocks: AtomicUsize::new(0),
@@ -541,7 +566,7 @@ impl Arena {
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] if the arena has no free block available.
-    pub fn acquire_empty_block(&self, tams_cycle_id: u32) -> Result<*mut BlockHeader> {
+    pub fn acquire_empty_block(&self, tams_cycle_id: u64) -> Result<*mut BlockHeader> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             let mut state = self
@@ -664,14 +689,28 @@ impl Arena {
             .len()
     }
 
-    /// Returns the number of currently queued recyclable sparse `GEN_OLD` Immix blocks.
+    /// Returns the number of currently queued recyclable old/mixed Immix blocks
+    /// (sparse `GEN_MIXED` blocks in `recyclable_blocks` plus moderately sparse `GEN_OLD`
+    /// blocks in `old_recyclable_blocks`).
     #[inline]
     #[must_use]
     pub fn recyclable_old_blocks(&self) -> usize {
-        self.recyclable_old_blocks
+        let mixed = self
+            .recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+            .iter()
+            .filter(|&&blk| {
+                // SAFETY: blocks in `recyclable_blocks` are live arena blocks.
+                unsafe { (&*blk).generation.load(Ordering::Acquire) != GEN_YOUNG }
+            })
+            .count();
+        let pure_old = self
+            .old_recyclable_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        mixed + pure_old
     }
 
     /// Acquires a recyclable Immix block (with free-line holes), if one is available.
@@ -681,35 +720,22 @@ impl Arena {
             .map(|(blk, _, _)| blk)
     }
 
-    /// Acquires a recyclable young or sparse `GEN_OLD` Immix block containing at least one
+    /// Acquires a recyclable `GEN_YOUNG` or sparse `GEN_MIXED` Immix block containing at least one
     /// contiguous free-line hole of at least `min_bytes`, returning `(block, start_line, end_line)`.
-    ///
-    /// Checks `recyclable_blocks` (young & already-mixed old blocks) first, then falls back to
-    /// `recyclable_old_blocks` (sparse pure `GEN_OLD` blocks) so free lines in old blocks are
-    /// reclaimed before committing new 64 KiB blocks.
     #[must_use]
     pub fn acquire_recyclable_block_for_size(
         &self,
         min_bytes: usize,
-        tams_cycle_id: u32,
+        tams_cycle_id: u64,
     ) -> Option<(*mut BlockHeader, usize, usize)> {
-        if let Some((blk, start_line, end_line)) = {
-            let mut list = self
-                .recyclable_blocks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pop_recyclable_matching(&mut list, min_bytes, false, tams_cycle_id)
-        } {
-            return Some((blk, start_line, end_line));
-        }
-        let mut old_list = self
-            .recyclable_old_blocks
+        let mut list = self
+            .recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pop_recyclable_matching(&mut old_list, min_bytes, true, tams_cycle_id)
+        pop_recyclable_matching(&mut list, min_bytes, tams_cycle_id)
     }
 
-    /// Pushes a recyclable young or mixed-old block onto the young recyclable pool during sweep.
+    /// Pushes a recyclable young or `GEN_MIXED` block onto the recyclable pool during sweep.
     pub(crate) fn push_recyclable_block(&self, block: *mut BlockHeader) {
         // SAFETY: block owned by collector during sweep.
         unsafe {
@@ -718,21 +744,6 @@ impl Arena {
                 .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
         }
         self.recyclable_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(block);
-    }
-
-    /// Pushes a sparse pure `GEN_OLD` block (`has_young_allocs == false`, clean `mark_bitmap`)
-    /// onto the old-gen recyclable pool during sweep.
-    pub(crate) fn push_recyclable_old_block(&self, block: *mut BlockHeader) {
-        // SAFETY: block owned by collector during sweep.
-        unsafe {
-            (&*block)
-                .state
-                .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
-        }
-        self.recyclable_old_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(block);
@@ -1086,7 +1097,88 @@ impl Arena {
         self.with_validated_header(header_addr, |validated| Some(validated.header()))
     }
 
-    /// Clears the young/mixed recyclable blocks queue (called before minor sweep).
+    /// Acquires a recyclable `GEN_OLD` block with free-line holes for pretenured old-space
+    /// allocation (P2 pretenuring hook), if one is available.
+    #[must_use]
+    pub fn acquire_old_recyclable_block(&self) -> Option<*mut BlockHeader> {
+        let mut list = self
+            .old_recyclable_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let blk = list.pop()?;
+        // SAFETY: block was exclusively stored in the old-recyclable pool.
+        unsafe {
+            (&*blk)
+                .state
+                .store(BLOCK_STATE_ALLOCATING, Ordering::Release);
+        }
+        Some(blk)
+    }
+
+    /// Pushes a moderately sparse `GEN_OLD` block onto the old-recyclable pool during Full sweep.
+    pub(crate) fn push_old_recyclable_block(&self, block: *mut BlockHeader) {
+        // SAFETY: block owned by collector during sweep.
+        unsafe {
+            (&*block)
+                .state
+                .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
+        }
+        self.old_recyclable_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(block);
+    }
+
+    /// Trims excess idle cached single blocks above `target_keep_bytes`, advising the OS via
+    /// `madvise(MADV_DONTNEED)` to release physical payload pages while keeping `BlockHeader`
+    /// resident and coalescing freed blocks back into `free_spans` (DATAS RSS shrink).
+    ///
+    /// Returns the number of 64 KiB blocks trimmed (always `0` on Wasm/Miri/non-Unix).
+    #[cfg_attr(
+        not(all(unix, target_pointer_width = "64", not(miri))),
+        expect(
+            clippy::unused_self,
+            reason = "contiguous Unix arenas trim idle mmap singles while slab targets are a no-op"
+        )
+    )]
+    pub(crate) fn trim_idle_blocks_to_target(&self, target_keep_bytes: usize) -> usize {
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        {
+            let mut state = self
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_cached = self.max_cached_singles();
+            let keep_singles = (target_keep_bytes / BLOCK_SIZE / 4).clamp(8, max_cached);
+            let mut trimmed = 0usize;
+            while state.free_singles.len() + state.free_singles_zeroed.len() > keep_singles {
+                let idx = if let Some(i) = state.free_singles.pop() {
+                    i
+                } else if let Some(i) = state.free_singles_zeroed.pop() {
+                    i
+                } else {
+                    break;
+                };
+                // SAFETY: `idx` is an exclusively owned free block; keep page 0 (`BlockHeader`) resident.
+                unsafe {
+                    let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
+                    if BLOCK_SIZE > 4096 {
+                        libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
+                    }
+                }
+                coalesce_free_span(&mut state.free_spans, idx, 1);
+                trimmed += 1;
+            }
+            trimmed
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+        {
+            let _ = target_keep_bytes;
+            0
+        }
+    }
+
+    /// Clears the young/`GEN_MIXED` recyclable block queue (called before minor sweep).
     pub(crate) fn clear_recyclable_pool(&self) {
         self.recyclable_blocks
             .lock()
@@ -1100,7 +1192,7 @@ impl Arena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.recyclable_old_blocks
+        self.old_recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1109,16 +1201,10 @@ impl Arena {
 
 /// Bounded LIFO scan over a recyclable block pool for a block containing a free-line hole
 /// of at least `min_bytes`.
-///
-/// When `mark_mixed_old` is `true` (popping from `recyclable_old_blocks`), stores
-/// `state = BLOCK_STATE_ALLOCATING` BEFORE `has_young_allocs = true` (paired with
-/// `begin_cycle_locked` loading `has_young_allocs` before `state`) so a concurrent Young GC
-/// can never place a newly claimed `GEN_OLD` block into `sweep_blocks`.
 fn pop_recyclable_matching(
     list: &mut Vec<*mut BlockHeader>,
     min_bytes: usize,
-    mark_mixed_old: bool,
-    tams_cycle_id: u32,
+    tams_cycle_id: u64,
 ) -> Option<(*mut BlockHeader, usize, usize)> {
     const MAX_PROBE: usize = 32;
     let mut probed = 0usize;
@@ -1137,9 +1223,6 @@ fn pop_recyclable_matching(
             list.swap_remove(idx);
             hdr.tams_cycle_id.store(tams_cycle_id, Ordering::Relaxed);
             hdr.state.store(BLOCK_STATE_ALLOCATING, Ordering::Release);
-            if mark_mixed_old {
-                hdr.has_young_allocs.store(true, Ordering::Release);
-            }
             return Some((blk, start_line, end_line));
         }
         // Discard blocks that have zero remaining free lines so future probes stay fast.

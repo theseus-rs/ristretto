@@ -1,12 +1,12 @@
 {
   "generator": "plot_openjdk_comparison.py",
   "python": "3.14.4",
-  "input_sha256": "2a93c3ac33142a54b00c7b225ce1ade1f4a96301bc563b4d84c5756edca84f36",
+  "input_sha256": "cdd427e86f01d51887c0e55e9d4b9fae4bc3e29c99d35b2f06304ae5676f2a1e",
   "graphs_sha256": {
-    "throughput_saturation.svg": "70db1d5449122e8e58c6b763684e0f48b5172b2d4c0321c1c1ad5d286a7a19ce",
-    "latency_p999_scheduled.svg": "162e7bbd5461d514fe935420b9ad51bc718b52dd4dcbef71cb74ec4a70b76cf1",
-    "latency_p9999_scheduled.svg": "efcd5e83b24779e4648c379b845613e8782c31ce4779c62e5a1af5080709505e",
-    "memory_peak_rss.svg": "97d6eb60dd988081924821f1080d2a6bf044bd5b41604ce9823c11f046a7da5d",
-    "throughput_vs_latency_tradeoff.svg": "1610ac5dd72acce591972b0a7b21460aae6322c727a946b0f06a8aafc886a2ed"
+    "throughput_saturation.svg": "43d0edae3d9ef5cf2918275633bcb761abf7df895ce858354669cf6463ada917",
+    "latency_p999_scheduled.svg": "763e5bc0d41781d104a8b6da4ec020e77951b70aa87e943d235aedb01ca181d3",
+    "latency_p9999_scheduled.svg": "178ccea6bb9e2d3e57ca37557782d2dbc57cb54ca163b4017f1321b69f33f581",
+    "memory_peak_rss.svg": "916f5ed9968f78bec855f2b73f031c5204f5959737baf9fb9233cf333f335f92",
+    "throughput_vs_latency_tradeoff.svg": "ff980ec1eef9c1bd537bfe03d309792d7f933c776046ef180c5c3993f2242584"
   }
 }

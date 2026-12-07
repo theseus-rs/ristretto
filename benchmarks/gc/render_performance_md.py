@@ -85,6 +85,27 @@ def fmt_affinity(env):
     return f"Unpinned (`-XX:ActiveProcessorCount={len(cpus)}`)"
 
 
+def fmt_ops_compact(v):
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f}M ops/s"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}k ops/s"
+    return f"{v:,.0f} ops/s"
+
+
+def fmt_speedup(other, rist):
+    if not rist:
+        return "n/a"
+    return f"{other / rist:.2f}×"
+
+
+def fmt_factor(a, b):
+    if not b:
+        return "n/a"
+    ratio = a / b
+    return f"{ratio:.1f}×" if ratio >= 10 else f"{ratio:.2f}×"
+
+
 def build_markdown(native, wasi, pause_audit):
     n_env = native["environment"]
     w_env = wasi["environment"]
@@ -112,7 +133,7 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "Measured end-to-end GC performance comparing **Ristretto's unified Generational Immix GC** (Native Fast-Path JIT, Native Interpreted, and WebAssembly `wasm32-wasip3` / Wasmtime) against **all six reclaiming OpenJDK 25 HotSpot GC implementations** (`Serial`, `Parallel`, `G1`, `Generational ZGC`, `Shenandoah`, and `Generational Shenandoah`).",
         "",
-        "Ristretto's collector has **no global stop-the-world (STW) rendezvous by design** (mutator threads never wait for all other mutators to stop simultaneously), but individual mutators still experience bounded per-thread stalls from thread-local handshake self-scans, `>90%` occupancy allocation assists, and `100%` occupancy `make_room` recovery. All tables below report Ristretto's actual observed mutator stalls (`service_max_us` and `pause-recorder` telemetry) alongside HotSpot GC pauses.",
+        "Ristretto's collector has **no global stop-the-world (STW) rendezvous by design** (mutator threads never wait for all other mutators to stop simultaneously), but individual mutators still experience bounded per-thread stalls from thread-local handshake self-scans, proportional allocation assists, and `100%` occupancy `make_room` recovery. All tables below report Ristretto's actual observed mutator stalls (`service_max_us` and `pause-recorder` telemetry) alongside HotSpot GC pauses.",
         "",
         "All charts below are vector SVGs generated directly from the recorded JSON datasets using the zero-dependency Python script [`plot_openjdk_comparison.py`](plot_openjdk_comparison.py).",
         "",
@@ -193,12 +214,18 @@ def build_markdown(native, wasi, pause_audit):
             f"| `{wl}` | **{fmt_int(vals[0])}** | {fmt_int(vals[1])} | {fmt_int(vals[2])} | {fmt_int(vals[3])} | {fmt_int(vals[4])} | {fmt_int(vals[5])} | {fmt_int(vals[6])} | **{fmt_ratio(r_tp, g1_tp)}** | **{fmt_ratio(r_tp, zgc_tp)}** |"
         )
 
+    def sat_tp(wl, rt):
+        return n_idx[("saturation", wl, rt)]["metrics"]["throughput_ops_s"]["median"]
+
+    alloc_r = sat_tp("allocation", "ristretto-candidate-jit")
+    mixed_r = sat_tp("mixed", "ristretto-candidate-jit")
+    refarr_r = sat_tp("reference-array", "ristretto-candidate-jit")
     lines += [
         "",
         "**Key saturation takeaways:**",
-        "- On `allocation`, Ristretto reaches **29.33M ops/s** (**98.6% of G1**, **4.86× Shenandoah**, **5.30× Gen Shenandoah**).",
-        "- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **14.33M ops/s** — **125.3% of G1**, **105.2% of ZGC**, **97.9% of Parallel**, and **>9.3× Shenandoah / Gen Shenandoah**.",
-        "- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **1.84M ops/s** — **128.7% of G1**, **228.3% of ZGC**, **103.7% of Parallel**, and **14.9–17.2× Shenandoah** (see caveat above regarding sparse 2-slot writes).",
+        f"- On `allocation`, Ristretto reaches **{fmt_ops_compact(alloc_r)}** (**{fmt_ratio(alloc_r, sat_tp('allocation', 'g1'))} of G1**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah'))} Shenandoah**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah-gen'))} Gen Shenandoah**).",
+        f"- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **{fmt_ops_compact(mixed_r)}** — **{fmt_ratio(mixed_r, sat_tp('mixed', 'g1'))} of G1**, **{fmt_ratio(mixed_r, sat_tp('mixed', 'zgc'))} of ZGC**, **{fmt_ratio(mixed_r, sat_tp('mixed', 'parallel'))} of Parallel**, and **{fmt_factor(mixed_r, sat_tp('mixed', 'shenandoah'))}–{fmt_factor(mixed_r, sat_tp('mixed', 'shenandoah-gen'))} Shenandoah / Gen Shenandoah**.",
+        f"- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **{fmt_ops_compact(refarr_r)}** — **{fmt_ratio(refarr_r, sat_tp('reference-array', 'g1'))} of G1**, **{fmt_ratio(refarr_r, sat_tp('reference-array', 'zgc'))} of ZGC**, and **{fmt_factor(refarr_r, sat_tp('reference-array', 'shenandoah'))}–{fmt_factor(refarr_r, sat_tp('reference-array', 'shenandoah-gen'))} Shenandoah** (see caveat above regarding sparse 2-slot writes).",
         "",
         "### Scheduled-Arrival Tail Latency (`rate > 0`, µs — lower is better)",
         "",
@@ -232,13 +259,45 @@ def build_markdown(native, wasi, pause_audit):
     r_mixed_sat_max = n_idx[("saturation", "mixed", "ristretto-candidate-jit")]["metrics"]["service_max_us"]["median"] / 1000.0
     r_ref_sat_max = n_idx[("saturation", "reference-array", "ristretto-candidate-jit")]["metrics"]["service_max_us"]["median"] / 1000.0
 
+    def sched_m(wl, rt):
+        g = n_idx[("scheduled", wl, rt)]
+        return (
+            g["metrics"]["response_p999_us"]["median"],
+            g["metrics"]["response_p9999_us"]["median"],
+            g["metrics"]["unfinished"]["median"],
+        )
+
+    lines += ["", "**Key tail-latency takeaways:**"]
+    for wl in ["control", "allocation", "roots", "mixed", "reference-array"]:
+        rate = native["scheduled_rates"][wl]
+        r999, r9999, r_unfin = sched_m(wl, "ristretto-candidate-jit")
+        g1_999, _, _ = sched_m(wl, "g1")
+        zgc_999, _, zgc_unfin = sched_m(wl, "zgc")
+        ser_999, _, _ = sched_m(wl, "serial")
+        par_999, _, _ = sched_m(wl, "parallel")
+        if r_unfin >= 100:
+            r_sat = sat_tp(wl, "ristretto-candidate-jit")
+            lines.append(
+                f"- **`{wl}` @ {rate:,}/s**: Ristretto saturates at **{fmt_ops_compact(r_sat)}** (`{r_unfin:,.0f}` unfinished), reflecting barrier overhead on this pointer-write-dense loop (targeted for write-barrier elision in the follow-up JIT pass)."
+            )
+            continue
+        comps = []
+        if g1_999 > r999:
+            comps.append(f"**{fmt_factor(g1_999, r999)} lower p99.9 than G1** ({fmt_us(g1_999)} µs)")
+        else:
+            comps.append(f"G1 {fmt_us(g1_999)} µs")
+        if zgc_999 > r999:
+            zgc_note = f"{fmt_us(zgc_999)} µs" + (f" with {zgc_unfin:,.0f} unfinished" if zgc_unfin >= 100 else "")
+            comps.append(f"**{fmt_factor(zgc_999, r999)} lower than ZGC** ({zgc_note})")
+        else:
+            comps.append(f"ZGC {fmt_us(zgc_999)} µs")
+        if ser_999 > r999 and par_999 > r999:
+            comps.append(f"**{fmt_factor(ser_999, r999)} lower than Serial** and **{fmt_factor(par_999, r999)} lower than Parallel**")
+        lines.append(
+            f"- **`{wl}` @ {rate:,}/s**: Ristretto completes 100% of offered arrivals at **{fmt_us(r999)} µs p99.9 / {fmt_us(r9999)} µs p99.99** — {', '.join(comps)}."
+        )
+
     lines += [
-        "",
-        "**Key tail-latency takeaways:**",
-        "- **`allocation` @ 10M/s**: Ristretto achieves **24.0 µs p99.9 / 213.0 µs p99.99** — **7.0× lower p99.9 than ZGC** (169 µs), **21.8× lower than G1** (523 µs), **77.3× lower than Serial** (1,856 µs), and **109× lower than Parallel** (2,624 µs), while both Shenandoah modes saturate below 5.5M/s.",
-        "- **`roots` @ 5M/s**: Ristretto achieves **111.0 µs p99.9 / 355.0 µs p99.99** — **8.2× lower p99.9 than ZGC** (911 µs), **8.6× lower than G1** (960 µs), **11.8× lower than Parallel**, and **17.3× lower than Serial**.",
-        "- **`mixed` @ 5M/s**: Ristretto achieves the **lowest p99.9 of all 7 collectors** (**915.0 µs** vs ZGC 1,152 µs, Parallel 3,104 µs, G1 3,232 µs, Serial 3,648 µs), though ZGC has lower p99.99 (`1,984 µs` vs `2,784 µs`).",
-        f"- **`reference-array` @ 350k/s**: Ristretto completes 100% of offered arrivals (0 unfinished) with **3,296 µs p99.9 / 5,312 µs p99.99** (**{r_ref_sched_resp_max:.2f} ms** max response latency) — 13.4× lower p99.9 than ZGC (which drops 15,377 ops), while Serial (`762 µs`), Parallel (`2,144 µs`), and G1 (`2,752 µs`) achieve lower p99.9 on this workload.",
         "",
         "### Throughput vs. Tail-Latency Frontier",
         "",
@@ -267,7 +326,7 @@ def build_markdown(native, wasi, pause_audit):
 
     lines += [
         "",
-        f"*\\* Ristretto has **no global STW rendezvous by design**; this column reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us` median across forks)**: **{r_roots_sat_max:.2f} ms** on `roots`, **{r_mixed_sat_max:.2f} ms** on `mixed`, and **{r_ref_sat_max:.2f} ms** on `reference-array` saturation (and **{r_ref_sched_resp_max:.2f} ms** max scheduled-arrival response on `reference-array` @ 350k/s). This includes per-mutator handshake self-scans, `>90%` occupancy allocation assists, `100%` occupancy `make_room` recovery, and OS scheduling jitter.*",
+        f"*\\* Ristretto has **no global STW rendezvous by design**; this column reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us` median across forks)**: **{r_roots_sat_max:.2f} ms** on `roots`, **{r_mixed_sat_max:.2f} ms** on `mixed`, and **{r_ref_sat_max:.2f} ms** on `reference-array` saturation (and **{r_ref_sched_resp_max:.2f} ms** max scheduled-arrival response on `reference-array` @ 350k/s). This includes per-mutator handshake self-scans, proportional allocation assists, `100%` occupancy `make_room` recovery, and OS scheduling jitter.*",
         "",
         "*† HotSpot columns report `-Xlog:gc*` **GC-phase STW pause maxima** (global stop-the-world pauses halting all mutator threads, excluding time-to-safepoint rendezvous).*",
     ]
@@ -290,7 +349,6 @@ def build_markdown(native, wasi, pause_audit):
         f"runtime `{audit_env.get('runtime', 'ristretto-candidate-jit')}`, "
         f"`{audit_env.get('warmup_seconds', 2)}s` warmup + `{audit_env.get('measured_seconds', 5)}s` measured window, saturation"
     )
-
     lines += [
         "",
         "---",
@@ -352,6 +410,11 @@ def build_markdown(native, wasi, pause_audit):
                 cells.append("n/a")
         lines.append(f"| `{wl}` | " + " | ".join(cells) + " |")
 
+    wasi_max_unfin = max(
+        (g["metrics"]["unfinished"]["median"] for g in wasi["groups"] if g["regime"] == "scheduled"),
+        default=0,
+    )
+    unfin_note = " (`0` unfinished across all 8 runtimes and all 5 workloads)" if wasi_max_unfin == 0 else ""
     lines += [
         "",
         "### Scheduled-Arrival Tail Latency (`rate > 0`, µs — lower is better)",
@@ -360,7 +423,7 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "![WASI and Interpreter Scheduled Arrival p99.99 Latency](results/graphs/wasi_latency_p9999_scheduled.svg)",
         "",
-        f"Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across {w_env['repeats']} independent forks (unfinished operations shown in parentheses if non-zero):",
+        f"Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across {w_env['repeats']} independent forks{unfin_note} (unfinished operations shown in parentheses if non-zero):",
         "",
         "| Workload @ Rate | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -386,7 +449,7 @@ def build_markdown(native, wasi, pause_audit):
 
     # Dynamically compute accurate WASI summary takeaways from wasi_results.json!
     w_sat_rss = [w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["process_peak_rss_mib"]["median"] for wl in wasi["workloads"]]
-    w_sat_gcs = [w_idx[("saturation", wl, "wasm-candidate")]["gc_stats"].get("collections_median", 0) for wl in wasi["workloads"]]
+    w_sat_gcs = [w_idx[("saturation", wl, "wasm-candidate")]["gc_stats"].get("collections_median", 0) for wl in wasi["workloads"] if wl != "control"]
     w_sat_stalls = [w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["service_max_us"]["median"] / 1000.0 for wl in wasi["workloads"]]
     w_ratios = [
         100.0 * w_idx[("saturation", wl, "wasm-candidate")]["metrics"]["throughput_ops_s"]["median"]
@@ -408,7 +471,7 @@ def build_markdown(native, wasi, pause_audit):
     lines += [
         "",
         "**Key WASM/WASI (`wasm32-wasip3`) takeaways:**",
-        f"- **Complete `wasm32-wasip3` execution ({wasi_runs_ok}/{wasi_runs_expected} WASI runs passed)** with `{w_unfin_total:,.0f}` unfinished scheduled operations and cooperative GC active across workloads (`{min(w_sat_gcs):,.0f}`–`{max(w_sat_gcs):,.0f}` collections/run in saturation).",
+        f"- **Complete `wasm32-wasip3` execution ({wasi_runs_ok}/{wasi_runs_expected} WASI runs passed)** with `{w_unfin_total:,.0f}` unfinished scheduled operations and cooperative GC active across allocating workloads (`{min(w_sat_gcs):,.0f}`–`{max(w_sat_gcs):,.0f}` collections/run in saturation).",
         "- **Cooperative single-threaded tail latency (`workers = 0`)**:",
         f"  - `allocation` @ {wasi['scheduled_rates']['allocation']:,}/s: **{fmt_us(w_alloc_p999)} µs p99.9 / {fmt_us(w_alloc_p9999)} µs p99.99**.",
         f"  - `mixed` @ {wasi['scheduled_rates']['mixed']:,}/s: **{fmt_us(w_mixed_p999)} µs p99.9 / {fmt_us(w_mixed_p9999)} µs p99.99**.",

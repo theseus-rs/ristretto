@@ -215,17 +215,26 @@ async fn monitor_registry_reclaims_monitors_after_gc() -> Result<()> {
     assert!(live_monitor.release(thread.id())?);
     drop(live_monitor);
 
+    let registry = ristretto_types::VM::monitor_registry(&*vm);
     gc.collect_full_async().await?;
-    let baseline = ristretto_types::VM::monitor_registry(&*vm).len();
+    let baseline = registry.len();
     assert!(baseline >= 1);
+    assert!(registry.contains(live_id));
 
     // Synchronize on 150 short-lived Immix objects and 10 short-lived LOS arrays (>16 KiB).
+    let mut short_lived_ids = Vec::with_capacity(EPHEMERAL_IMMIX + EPHEMERAL_LOS);
     {
         let mut short_lived = Vec::with_capacity(EPHEMERAL_IMMIX + EPHEMERAL_LOS);
         for i in 0..EPHEMERAL_IMMIX {
             let obj =
                 Value::try_new_object_async(&gc, Reference::IntArray(vec![i32::try_from(i)?]))
                     .await?;
+            let Value::Object(Some(obj_ref)) = &obj else {
+                return Err(ristretto_vm::Error::InternalError(
+                    "expected object reference".to_string(),
+                ));
+            };
+            short_lived_ids.push(obj_ref.as_handle_i64());
             let lock = monitor(&vm, &obj)?;
             lock.acquire(thread.id()).await?;
             assert!(lock.release(thread.id())?);
@@ -234,28 +243,44 @@ async fn monitor_registry_reclaims_monitors_after_gc() -> Result<()> {
         for _ in 0..EPHEMERAL_LOS {
             let los = Value::try_new_object_async(&gc, Reference::ByteArray(vec![0i8; 32 * 1024]))
                 .await?;
+            let Value::Object(Some(los_ref)) = &los else {
+                return Err(ristretto_vm::Error::InternalError(
+                    "expected object reference".to_string(),
+                ));
+            };
+            short_lived_ids.push(los_ref.as_handle_i64());
             let lock = monitor(&vm, &los)?;
             lock.acquire(thread.id()).await?;
             assert!(lock.release(thread.id())?);
             short_lived.push(los);
         }
         assert_eq!(short_lived.len(), EPHEMERAL_IMMIX + EPHEMERAL_LOS);
-        let peak = ristretto_types::VM::monitor_registry(&*vm).len();
+        let peak = registry.len();
         assert!(
             peak >= baseline + EPHEMERAL_IMMIX + EPHEMERAL_LOS,
             "expected monitor registry to grow from {baseline} to at least {}, got {peak}",
             baseline + EPHEMERAL_IMMIX + EPHEMERAL_LOS
         );
+        for &id in &short_lived_ids {
+            assert!(registry.contains(id));
+        }
     }
 
     // Trigger full GC passes so all short-lived objects are swept and their monitors removed.
     gc.collect_full_async().await?;
     gc.collect_full_async().await?;
 
-    let after = ristretto_types::VM::monitor_registry(&*vm).len();
+    assert!(
+        registry.contains(live_id),
+        "live object monitor was unexpectedly reclaimed by GC"
+    );
+    let leaked = short_lived_ids
+        .iter()
+        .filter(|&&id| registry.contains(id))
+        .count();
     assert_eq!(
-        after, baseline,
-        "MonitorRegistry leaked entries after GC: baseline={baseline}, after={after}"
+        leaked, 0,
+        "MonitorRegistry leaked {leaked} short-lived monitor(s) after GC"
     );
     drop(live_obj);
     Ok(())

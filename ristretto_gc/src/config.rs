@@ -2,6 +2,7 @@
 
 pub(crate) const AUTO_THREADS: usize = 0;
 pub(crate) const DEFAULT_ALLOCATION_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_TARGET_GC_CPU_PERCENT: u8 = 8;
 const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 1_000;
 
 /// Configuration for the garbage collector.
@@ -12,6 +13,9 @@ pub struct Configuration {
     pub pause_recorder: Option<std::sync::Arc<crate::pause_recorder::PauseRecorder>>,
     /// Enable detailed timing and diagnostic counters. Disabled to avoid diagnostic overhead.
     pub diagnostics: bool,
+    /// Enable runtime heap-invariant verification at cycle boundaries (post-mark and post-sweep).
+    /// Disabled by default for zero production overhead.
+    pub verify_heap: bool,
     /// Opt in to sampled full-cycle headroom prediction.
     /// Ignored for an unbounded or zero-size managed heap.
     pub predictive_collection: bool,
@@ -26,6 +30,11 @@ pub struct Configuration {
     pub max_heap_bytes: usize,
     /// Initial heap size hint in bytes (`-Xms`). `0` disables the soft floor.
     pub initial_heap_bytes: usize,
+    /// Optional soft heap ceiling below `max_heap_bytes` (ZGC `-XX:SoftMaxHeapSize` style).
+    /// Adaptive pacing keeps heap occupancy below this target when possible without causing OOM.
+    pub soft_max_heap_bytes: usize,
+    /// Target percentage of CPU time budget for GC (`.NET DATAS` style, `1..=50`, default `8`).
+    pub target_gc_cpu_percent: u8,
     /// Number of young collections an allocation survives before promotion.
     pub promotion_age: usize,
     /// Run a full collection after this many young collections.
@@ -46,12 +55,15 @@ impl Default for Configuration {
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder: None,
             diagnostics: false,
+            verify_heap: false,
             predictive_collection: false,
             threads: AUTO_THREADS,
             allocation_threshold: DEFAULT_ALLOCATION_THRESHOLD_BYTES,
             incremental_step_size: DEFAULT_INCREMENTAL_STEP_SIZE,
             max_heap_bytes: usize::MAX,
             initial_heap_bytes: 0,
+            soft_max_heap_bytes: usize::MAX,
+            target_gc_cpu_percent: DEFAULT_TARGET_GC_CPU_PERCENT,
             promotion_age: 2,
             full_collection_interval: 16,
         }
@@ -82,12 +94,15 @@ impl Configuration {
 #[derive(Debug, Clone)]
 pub struct ConfigurationBuilder {
     diagnostics: bool,
+    verify_heap: bool,
     predictive_collection: bool,
     threads: usize,
     allocation_threshold: usize,
     incremental_step_size: usize,
     max_heap_bytes: usize,
     initial_heap_bytes: usize,
+    soft_max_heap_bytes: usize,
+    target_gc_cpu_percent: u8,
     promotion_age: usize,
     full_collection_interval: usize,
 }
@@ -113,12 +128,15 @@ impl ConfigurationBuilder {
         let defaults = Configuration::default();
         Self {
             diagnostics: defaults.diagnostics,
+            verify_heap: defaults.verify_heap,
             predictive_collection: defaults.predictive_collection,
             threads: defaults.threads,
             allocation_threshold: defaults.allocation_threshold,
             incremental_step_size: defaults.incremental_step_size,
             max_heap_bytes: defaults.max_heap_bytes,
             initial_heap_bytes: defaults.initial_heap_bytes,
+            soft_max_heap_bytes: defaults.soft_max_heap_bytes,
+            target_gc_cpu_percent: defaults.target_gc_cpu_percent,
             promotion_age: defaults.promotion_age,
             full_collection_interval: defaults.full_collection_interval,
         }
@@ -128,6 +146,14 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
+        self
+    }
+
+    /// Enables opt-in runtime heap-invariant verification at GC cycle boundaries
+    /// (bitmap containment, referential integrity, generational card invariants, and accounting).
+    #[must_use]
+    pub fn verify_heap(mut self, enabled: bool) -> Self {
+        self.verify_heap = enabled;
         self
     }
 
@@ -176,6 +202,24 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Sets an optional soft maximum heap target below `max_heap_bytes` (ZGC `-XX:SoftMaxHeapSize`).
+    ///
+    /// Adaptive pacing and DATAS heap sizing steer live occupancy and RSS below this target
+    /// while still permitting spikes up to `max_heap_bytes` without throwing `OutOfMemory`.
+    #[must_use]
+    pub fn soft_max_heap_bytes(mut self, bytes: usize) -> Self {
+        self.soft_max_heap_bytes = bytes;
+        self
+    }
+
+    /// Sets the target GC CPU overhead percentage (`1..=50`, default `8`) used by DATAS
+    /// adaptive heap headroom and worker sizing.
+    #[must_use]
+    pub fn target_gc_cpu_percent(mut self, percent: u8) -> Self {
+        self.target_gc_cpu_percent = percent.clamp(1, 50);
+        self
+    }
+
     /// Sets the number of young collections before promotion (at least one).
     #[must_use]
     pub fn promotion_age(mut self, age: usize) -> Self {
@@ -197,12 +241,15 @@ impl ConfigurationBuilder {
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder: None,
             diagnostics: self.diagnostics,
+            verify_heap: self.verify_heap,
             predictive_collection: self.predictive_collection,
             threads: self.threads,
             allocation_threshold: self.allocation_threshold,
             incremental_step_size: self.incremental_step_size,
             max_heap_bytes: self.max_heap_bytes,
             initial_heap_bytes: self.initial_heap_bytes,
+            soft_max_heap_bytes: self.soft_max_heap_bytes,
+            target_gc_cpu_percent: self.target_gc_cpu_percent,
             promotion_age: self.promotion_age,
             full_collection_interval: self.full_collection_interval,
         }

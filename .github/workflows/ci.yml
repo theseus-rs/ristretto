@@ -118,7 +118,7 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 120 || 90 }}
+    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 180 || (matrix.platform == 'windows-x64' && 120 || 90) }}
     strategy:
       fail-fast: false
       matrix:

@@ -23,17 +23,22 @@ mod sweep;
 #[path = "trace_impls.rs"]
 mod trace_impls;
 mod types;
+mod verify;
+mod worklist;
 
 #[cfg(test)]
 #[path = "collector_tests.rs"]
 mod tests;
 
 pub use types::{CollectionKind, HeapOwner, SchedulingStatistics, Trace, TraceProgress};
+pub use verify::HeapVerificationReport;
+use worklist::{ChunkWork, MarkWorkPool};
 
-use crate::arena::{Arena, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BlockHeader, DropEntry, GEN_YOUNG};
+use crate::arena::{Arena, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BlockHeader, DropEntry, GEN_OLD};
 use crate::config::{Configuration, Statistics};
-use crate::diagnostics::{Counters, Diagnostics};
-#[cfg(not(target_family = "wasm"))]
+use crate::diagnostics::{
+    Counters, CycleSummary, CycleSummaryRing, CycleTriggerReason, Diagnostics,
+};
 use crate::error::Error;
 use crate::error::Result;
 #[cfg(test)]
@@ -42,6 +47,10 @@ use crate::handles::{GlobalRootSlot, GlobalRoots, RootStatistics};
 use crate::handshake::{HandshakeCoordinator, MutatorSlot};
 use crate::header::{ObjectHeader, TypeDescriptor, TypeTable};
 use crate::identity::ObjectId;
+use crate::pacing::{
+    ALLOC_SAMPLE_STRIDE_BYTES, MAX_WORKERS_CAP, PacingController, PacingThresholds,
+    auto_max_worker_count,
+};
 use crate::tlab::{ExecutionContext, Tlab, current_thread_slot};
 #[cfg(test)]
 use crate::weak::ReferenceKind;
@@ -50,7 +59,7 @@ use portable_atomic::AtomicU64;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(target_family = "wasm"))]
@@ -85,7 +94,7 @@ enum CycleStage {
 struct CycleState {
     stage: CycleStage,
     kind: CollectionKind,
-    cycle_id: u32,
+    cycle_id: u64,
     started_at: Option<Instant>,
     /// Blocks participating in sweep for this cycle.
     sweep_blocks: Vec<*mut BlockHeader>,
@@ -98,14 +107,33 @@ struct CycleState {
     /// Pending requests when a cycle is already running.
     pending_young: bool,
     pending_full: bool,
+    /// Trigger reason recorded for the next pending or currently executing cycle.
+    pending_trigger: CycleTriggerReason,
+    trigger: CycleTriggerReason,
     /// Young cycles completed since last full cycle.
     young_since_full: usize,
     /// Monotonic completed full-cycle counter (for callers awaiting a specific full GC).
     full_generation: u64,
     /// Monotonic completed cycle counter.
     total_generation: u64,
-    /// Reclaimed bytes in current cycle (for adaptive pacing telemetry).
+    /// Reclaimed bytes and objects in current cycle (for adaptive pacing & cycle telemetry).
     cycle_freed_bytes: usize,
+    cycle_swept_objects: usize,
+    cycle_marked_objects_start: usize,
+    cycle_handshakes: u32,
+    cycle_pages_scanned: usize,
+    cycle_assist_steps: u64,
+    cycle_alloc_bytes_start: u64,
+    cycle_steps: u64,
+    /// Per-phase durations (ns) accumulated for the current cycle's [`CycleSummary`].
+    begin_cycle_ns: u64,
+    root_scan_ns: u64,
+    marking_ns: u64,
+    remark_ns: u64,
+    ref_process_ns: u64,
+    sweeping_ns: u64,
+    marking_started_at: Option<Instant>,
+    sweeping_started_at: Option<Instant>,
     /// Heap live bytes snapshotted at cycle start.
     used_before: usize,
     /// Heap committed bytes snapshotted at cycle start.
@@ -140,10 +168,27 @@ impl Default for CycleState {
             active_sweepers: 0,
             pending_young: false,
             pending_full: false,
+            pending_trigger: CycleTriggerReason::AllocationDebt,
+            trigger: CycleTriggerReason::AllocationDebt,
             young_since_full: 0,
             full_generation: 0,
             total_generation: 0,
             cycle_freed_bytes: 0,
+            cycle_swept_objects: 0,
+            cycle_marked_objects_start: 0,
+            cycle_handshakes: 0,
+            cycle_pages_scanned: 0,
+            cycle_assist_steps: 0,
+            cycle_alloc_bytes_start: 0,
+            cycle_steps: 0,
+            begin_cycle_ns: 0,
+            root_scan_ns: 0,
+            marking_ns: 0,
+            remark_ns: 0,
+            ref_process_ns: 0,
+            sweeping_ns: 0,
+            marking_started_at: None,
+            sweeping_started_at: None,
             used_before: 0,
             committed_before: 0,
         }
@@ -213,8 +258,8 @@ enum BarrierState<'a> {
     Idle,
     /// Marking or reference processing is active; holding the guard prevents sweep from starting.
     Marking(MarkBarrier<'a>),
-    /// Mark barriers have closed and sweeping/finishing is in progress for the active cycle.
-    Sweeping,
+    /// Mark barriers have closed and sweeping/finishing is in progress for `cycle_id`.
+    Sweeping { cycle_id: u64, kind: CollectionKind },
 }
 
 /// Header retained in the flat-reference registry until sweeping removes it.
@@ -245,54 +290,6 @@ struct FallbackAlloc {
 // SAFETY: guarded by `Mutex`.
 unsafe impl Send for FallbackAlloc {}
 
-/// Adaptive EWMA collection trigger and pacing state.
-#[derive(Debug)]
-struct PacingState {
-    origin: Option<Instant>,
-    last_time_ns: u64,
-    last_alloc_total: u64,
-    alloc_rate_bps: f64,
-    reclaim_latency_ns: u64,
-    samples: u64,
-    requests: u64,
-    trigger_bytes: usize,
-}
-
-impl PacingState {
-    fn new(config: &Configuration) -> Self {
-        let initial_trigger = if config.max_heap_bytes == usize::MAX {
-            if config.initial_heap_bytes > 0
-                && config.allocation_threshold == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
-            {
-                config.initial_heap_bytes.max(256 * 1024)
-            } else {
-                config.allocation_threshold
-            }
-        } else if config.initial_heap_bytes > 0
-            && config.allocation_threshold == crate::config::DEFAULT_ALLOCATION_THRESHOLD_BYTES
-        {
-            config
-                .initial_heap_bytes
-                .min((config.max_heap_bytes / 2).max(256 * 1024))
-                .max(256 * 1024)
-        } else {
-            config
-                .allocation_threshold
-                .min((config.max_heap_bytes / 2).max(256 * 1024))
-        };
-        Self {
-            origin: crate::diagnostics::now(),
-            last_time_ns: 0,
-            last_alloc_total: 0,
-            alloc_rate_bps: 0.0,
-            reclaim_latency_ns: 0,
-            samples: 0,
-            requests: 0,
-            trigger_bytes: initial_trigger,
-        }
-    }
-}
-
 /// Generational Immix concurrent mark-region garbage collector.
 pub struct GarbageCollector {
     self_weak: RwLock<Weak<Self>>,
@@ -312,10 +309,10 @@ pub struct GarbageCollector {
     /// `true` while a collection cycle is currently in progress (lock-free pacing check).
     cycle_active: AtomicBool,
     /// Monotonic GC cycle ID (`0` initially, incremented at start of each cycle for per-block/LOS marking & G1-TAMS).
-    active_cycle_id: AtomicU32,
+    active_cycle_id: AtomicU64,
     /// Post-`RootScan` G1-TAMS cycle ID (`0` during `Idle`/`RootScan`; set to `cycle_id` immediately
     /// after `RootScan` handshake completes so blocks/LOS allocated thereafter are implicitly black).
-    tams_cycle_id: AtomicU32,
+    tams_cycle_id: AtomicU64,
     /// Cumulative marked objects count (diagnostics/statistics).
     objects_marked_total: AtomicUsize,
     /// Current live managed byte charge (exact across allocation and sweep).
@@ -336,8 +333,8 @@ pub struct GarbageCollector {
     cycle: Mutex<CycleState>,
     /// Condition variable notifying workers and callers of cycle start/completion.
     cycle_cv: Condvar,
-    /// Concurrent mark worklist (shared across workers and SATB/root handshakes).
-    mark_queue: Mutex<Vec<MarkWork>>,
+    /// Green Tea dual-lane mark work pool (per-worker 8 KiB page FIFO rings + Lane 2 object/chunk queue).
+    work_pool: MarkWorkPool,
     /// Fallback TLAB for unscoped allocations outside an `ExecutionContext`.
     fallback: Mutex<Option<FallbackAlloc>>,
     /// Weak/Soft/Final/Phantom reference registry and lock synchronizing `upgrade()` vs clearing.
@@ -363,12 +360,32 @@ pub struct GarbageCollector {
     heap_owners: Mutex<HashMap<usize, Weak<dyn HeapOwner>>>,
     /// Aggregate statistics updated at cycle boundaries.
     stats: Mutex<Statistics>,
-    /// Optional diagnostic counters.
+    /// Optional diagnostic counters and end-to-end latency histograms.
     pub(crate) diagnostics: Arc<Counters>,
-    /// Adaptive EWMA pacing state.
-    pacing: Mutex<PacingState>,
+    /// Fixed-capacity ring buffer of recent completed GC cycle summaries (JFR / telemetry).
+    pub(crate) recent_cycles: Mutex<CycleSummaryRing>,
+    /// Adaptive ZGC/Go pacing and DATAS heap/worker sizing controller.
+    pacing: Mutex<PacingController>,
+    /// Lock-free cached allocation-debt trigger (bytes) published by `PacingController`.
+    pacing_debt_trigger: AtomicUsize,
+    /// Lock-free cached heap-occupancy trigger (bytes) published by `PacingController`.
+    pacing_occupancy_trigger: AtomicUsize,
+    /// Lock-free cached DATAS soft heap target (bytes) published by `PacingController`.
+    pacing_soft_heap_target: AtomicUsize,
+    /// Next cumulative allocation byte mark at which to sample allocation rate.
+    pacing_next_sample_bytes: AtomicU64,
+    /// DATAS dynamic active worker target (`1..=max_workers`). Workers with `worker_id >= target`
+    /// stay parked on `cycle_cv` at zero CPU cost until heap load justifies scaling up.
+    active_worker_target: AtomicUsize,
+    /// Automatic maximum worker pool size (`clamp(available_parallelism / 2, 1, 8)`).
+    max_auto_workers: usize,
+    /// True after `start()` has enabled background worker spawning (cleared by `stop()`).
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    workers_started: AtomicBool,
     /// Worker shutdown flag.
     shutdown: AtomicBool,
+    /// Set if any background worker unwinds due to a panic so callers never spin forever.
+    worker_panicked: AtomicBool,
     /// Native background collector worker join handles.
     #[cfg(not(target_family = "wasm"))]
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -425,7 +442,10 @@ impl GarbageCollector {
     fn with_config_and_arena(configuration: Configuration, arena: Arena) -> Arc<Self> {
         #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         let pause_recorder = configuration.pause_recorder.clone();
-        let pacing = PacingState::new(&configuration);
+        let max_auto_workers = auto_max_worker_count();
+        let pacing = PacingController::new(&configuration, max_auto_workers);
+        let initial_thresholds = pacing.initial_thresholds();
+        let initial_worker_target = pacing.active_worker_target();
         let gc = Arc::new(Self {
             self_weak: RwLock::new(Weak::new()),
             config: configuration,
@@ -438,8 +458,8 @@ impl GarbageCollector {
             alloc_mark_word: AtomicU64::new(0),
             active_kind: AtomicU8::new(0),
             cycle_active: AtomicBool::new(false),
-            active_cycle_id: AtomicU32::new(0),
-            tams_cycle_id: AtomicU32::new(0),
+            active_cycle_id: AtomicU64::new(0),
+            tams_cycle_id: AtomicU64::new(0),
             objects_marked_total: AtomicUsize::new(0),
             managed_bytes: AtomicUsize::new(0),
             allocation_debt: AtomicUsize::new(0),
@@ -450,7 +470,7 @@ impl GarbageCollector {
             step_lock: Mutex::new(()),
             cycle: Mutex::new(CycleState::default()),
             cycle_cv: Condvar::new(),
-            mark_queue: Mutex::new(Vec::with_capacity(1024)),
+            work_pool: MarkWorkPool::new(),
             fallback: Mutex::new(None),
             reference_lock: Mutex::new(()),
             weak_slots: Mutex::new(Vec::new()),
@@ -465,8 +485,18 @@ impl GarbageCollector {
             heap_owners: Mutex::new(HashMap::new()),
             stats: Mutex::new(Statistics::default()),
             diagnostics: Arc::new(Counters::default()),
+            recent_cycles: Mutex::new(CycleSummaryRing::new()),
             pacing: Mutex::new(pacing),
+            pacing_debt_trigger: AtomicUsize::new(initial_thresholds.debt_trigger),
+            pacing_occupancy_trigger: AtomicUsize::new(initial_thresholds.occupancy_trigger),
+            pacing_soft_heap_target: AtomicUsize::new(initial_thresholds.soft_heap_target),
+            pacing_next_sample_bytes: AtomicU64::new(ALLOC_SAMPLE_STRIDE_BYTES),
+            active_worker_target: AtomicUsize::new(initial_worker_target),
+            max_auto_workers,
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
+            workers_started: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            worker_panicked: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             workers: Mutex::new(Vec::new()),
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
@@ -542,7 +572,7 @@ impl GarbageCollector {
     /// Current monotonic GC cycle ID for G1-TAMS birth stamping & LOS marking.
     #[inline]
     #[must_use]
-    pub fn current_cycle_id(&self) -> u32 {
+    pub fn current_cycle_id(&self) -> u64 {
         self.active_cycle_id.load(Ordering::Acquire)
     }
 
@@ -550,7 +580,7 @@ impl GarbageCollector {
     /// handshake has completed).
     #[inline]
     #[must_use]
-    pub fn current_tams_cycle_id(&self) -> u32 {
+    pub fn current_tams_cycle_id(&self) -> u64 {
         self.tams_cycle_id.load(Ordering::Acquire)
     }
 
@@ -561,13 +591,74 @@ impl GarbageCollector {
         self.pause_recorder.as_deref()
     }
 
-    /// Returns a point-in-time diagnostics snapshot.
+    /// Returns a point-in-time diagnostics and latency histogram snapshot.
     #[must_use]
     pub fn diagnostics(&self) -> Diagnostics {
         let mut snap = self.diagnostics.snapshot(self.config.diagnostics);
         snap.execution_contexts = self.handshake.active_mutators();
         snap.root_registrations = self.global_roots.total_registrations();
+        let (round_hist, ttsp_hist) = self.handshake.histogram_snapshots();
+        snap.handshake_round = round_hist;
+        snap.handshake_ttsp = ttsp_hist;
         snap
+    }
+
+    /// Returns a snapshot of the most recent completed GC cycle summaries (oldest to newest,
+    /// capped at [`crate::CYCLE_SUMMARY_RING_CAPACITY`]).
+    #[must_use]
+    pub fn recent_cycles(&self) -> Vec<CycleSummary> {
+        lock(&self.recent_cycles).snapshot()
+    }
+
+    /// Drains all newly completed [`CycleSummary`] records since the previous drain call
+    /// (intended for streaming JFR `jdk.GarbageCollection` / `jdk.GCPhaseConcurrent` emitters).
+    #[must_use]
+    pub fn drain_completed_cycles(&self) -> Vec<CycleSummary> {
+        lock(&self.recent_cycles).drain_new()
+    }
+
+    /// Returns a monotonic timestamp only when `config.diagnostics` is enabled (zero cost when off).
+    #[inline]
+    pub(crate) fn diagnostics_timestamp(&self) -> Option<Instant> {
+        self.config
+            .diagnostics
+            .then(crate::diagnostics::now)
+            .flatten()
+    }
+
+    /// Records a completed TLAB slow-path refill latency sample when diagnostics are enabled.
+    #[inline]
+    pub(crate) fn record_tlab_refill_latency(&self, started: Option<Instant>) {
+        if self.config.diagnostics {
+            self.diagnostics
+                .tlab_refill
+                .record_duration(started.map(|t| t.elapsed()));
+        }
+    }
+
+    /// Records a bounded mutator assist duration sample when diagnostics are enabled.
+    #[inline]
+    pub(crate) fn record_mutator_assist_latency(&self, started: Option<Instant>) {
+        if self.config.diagnostics {
+            self.diagnostics
+                .mutator_assist
+                .record_duration(started.map(|t| t.elapsed()));
+        }
+        if self.cycle_active.load(Ordering::Relaxed)
+            && let Ok(mut cycle) = self.cycle.try_lock()
+        {
+            cycle.cycle_assist_steps = cycle.cycle_assist_steps.saturating_add(1);
+        }
+    }
+
+    /// Records an allocation-stall recovery duration into the end-to-end histogram.
+    #[inline]
+    pub(crate) fn record_allocation_stall_latency(&self, started: Option<Instant>) {
+        if self.config.diagnostics {
+            self.diagnostics
+                .allocation_stall
+                .record_duration(started.map(|t| t.elapsed()));
+        }
     }
 
     /// Returns true if execution contexts are supported (always true on Immix).
@@ -611,6 +702,79 @@ impl GarbageCollector {
         }
     }
 
+    /// Current DATAS active worker target governing how many background workers participate
+    /// in concurrent marking and sweeping (`1..=max_workers`).
+    #[must_use]
+    pub fn active_worker_target(&self) -> usize {
+        self.active_worker_target.load(Ordering::Acquire)
+    }
+
+    /// Current DATAS dynamic soft heap target in bytes.
+    #[must_use]
+    pub fn soft_heap_target_bytes(&self) -> usize {
+        self.pacing_soft_heap_target.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn publish_pacing_thresholds(&self, thresholds: PacingThresholds) {
+        self.pacing_debt_trigger
+            .store(thresholds.debt_trigger, Ordering::Relaxed);
+        self.pacing_occupancy_trigger
+            .store(thresholds.occupancy_trigger, Ordering::Relaxed);
+        self.pacing_soft_heap_target
+            .store(thresholds.soft_heap_target, Ordering::Relaxed);
+    }
+
+    /// Lazily spawns additional background workers up to `target` when `start()` is active and
+    /// `config.threads == 0` (DATAS dynamic pool scaling without wasting threads on small heaps).
+    #[cfg_attr(
+        any(target_family = "wasm", miri),
+        expect(
+            clippy::unused_self,
+            reason = "native targets spawn background GC workers while Wasm/Miri run cooperatively"
+        )
+    )]
+    pub(super) fn ensure_workers_for_target(&self, target: usize) {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            if !self.workers_started.load(Ordering::Acquire)
+                || self.shutdown.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let cap = if self.config.threads == 0 {
+                self.max_auto_workers
+            } else {
+                self.config.threads.clamp(1, MAX_WORKERS_CAP)
+            };
+            let desired = target.clamp(1, cap);
+            let mut workers = lock(&self.workers);
+            if !self.workers_started.load(Ordering::Acquire)
+                || self.shutdown.load(Ordering::Acquire)
+                || workers.len() >= desired
+            {
+                return;
+            }
+            let Some(gc) = self.weak_self().upgrade() else {
+                return;
+            };
+            while workers.len() < desired {
+                let idx = workers.len();
+                let worker_gc = Arc::downgrade(&gc);
+                let builder = thread::Builder::new().name(format!("ristretto-gc-{idx}"));
+                if let Ok(handle) = builder.spawn(move || worker_loop(&worker_gc, idx)) {
+                    workers.push(handle);
+                } else {
+                    break;
+                }
+            }
+        }
+        #[cfg(any(target_family = "wasm", miri))]
+        {
+            let _ = target;
+        }
+    }
+
     /// Starts native background collector worker thread(s). No-op on Wasm or Miri.
     pub fn start(&self) {
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
@@ -622,15 +786,18 @@ impl GarbageCollector {
             let Some(gc) = self.weak_self().upgrade() else {
                 return;
             };
+            self.workers_started.store(true, Ordering::Release);
             let count = if self.config.threads == 0 {
-                1
+                self.active_worker_target
+                    .load(Ordering::Acquire)
+                    .clamp(1, self.max_auto_workers)
             } else {
-                self.config.threads.min(8)
+                self.config.threads.min(MAX_WORKERS_CAP)
             };
             for idx in 0..count {
                 let worker_gc = Arc::downgrade(&gc);
                 let builder = thread::Builder::new().name(format!("ristretto-gc-{idx}"));
-                if let Ok(handle) = builder.spawn(move || worker_loop(&worker_gc)) {
+                if let Ok(handle) = builder.spawn(move || worker_loop(&worker_gc, idx)) {
                     workers.push(handle);
                 }
             }
@@ -642,6 +809,8 @@ impl GarbageCollector {
     /// # Errors
     /// Returns [`crate::Error::SyncError`] if a worker thread panicked.
     pub fn stop(&self) -> Result<()> {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        self.workers_started.store(false, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
         {
             let _guard = lock(&self.cycle);
@@ -660,8 +829,14 @@ impl GarbageCollector {
                     .map_err(|_| Error::SyncError("GC worker thread panicked".to_owned()))?;
             }
         }
-        // Reset shutdown flag and run a final full collection to finalize/sweep unreachable objects
-        // (running an extra pass if we interrupted an active SATB mark cycle with floating garbage).
+        // Reset shutdown flag and dynamic worker target before final teardown collection.
+        let reset_target = if self.config.threads == 0 {
+            1
+        } else {
+            self.config.threads.clamp(1, MAX_WORKERS_CAP)
+        };
+        self.active_worker_target
+            .store(reset_target, Ordering::Release);
         self.shutdown.store(false, Ordering::Release);
         let was_mid_cycle = lock(&self.cycle).stage != CycleStage::Idle;
         if was_mid_cycle {
@@ -725,25 +900,34 @@ impl GarbageCollector {
 
     /// Requests a background concurrent collection cycle (non-blocking).
     pub fn collect(&self) {
-        self.request_collection(CollectionKind::Full);
+        self.request_collection_with_reason(CollectionKind::Full, CycleTriggerReason::Explicit);
     }
 
     /// Requests a minor/young collection cycle (non-blocking).
     pub fn collect_young(&self) {
-        self.request_collection(CollectionKind::Young);
+        self.request_collection_with_reason(CollectionKind::Young, CycleTriggerReason::Explicit);
     }
 
     /// Requests an old/full collection cycle (non-blocking).
     pub fn collect_old(&self) {
-        self.request_collection(CollectionKind::Full);
+        self.request_collection_with_reason(CollectionKind::Full, CycleTriggerReason::Explicit);
     }
 
-    fn request_collection(&self, kind: CollectionKind) {
+    pub(super) fn request_collection(&self, kind: CollectionKind) {
+        self.request_collection_with_reason(kind, CycleTriggerReason::AllocationDebt);
+    }
+
+    pub(super) fn request_collection_with_reason(
+        &self,
+        kind: CollectionKind,
+        reason: CycleTriggerReason,
+    ) {
         let mut cycle = lock(&self.cycle);
         match kind {
             CollectionKind::Young => cycle.pending_young = true,
             CollectionKind::Full => cycle.pending_full = true,
         }
+        cycle.pending_trigger = reason;
         self.cycle_cv.notify_all();
     }
 
@@ -774,6 +958,9 @@ impl GarbageCollector {
         };
         YieldOnce::default().await;
         loop {
+            if self.worker_panicked.load(Ordering::Acquire) {
+                return Err(Error::SyncError("GC worker thread panicked".to_owned()));
+            }
             let done = lock(&self.cycle).full_generation >= target_gen;
             if done {
                 return Ok(());
@@ -805,6 +992,9 @@ impl GarbageCollector {
         };
         self.cycle_cv.notify_all();
         loop {
+            if self.worker_panicked.load(Ordering::Acquire) {
+                return Err(Error::SyncError("GC worker thread panicked".to_owned()));
+            }
             {
                 let cycle = lock(&self.cycle);
                 let satisfied = match target_full {
@@ -832,15 +1022,19 @@ impl GarbageCollector {
         if let Some(slot) = self_slot
             && slot.safepoint_flag.load(Ordering::Acquire) != 0
         {
-            let target_epoch = self.handshake.current_epoch();
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-            slot.acknowledge_self_recorded(target_epoch, self.pause_recorder(), |hdr| {
-                self.enqueue_mark_root(hdr);
-            });
+            slot.acknowledge_self_with_epoch_recorded(
+                self.handshake.epoch_atomic(),
+                self.pause_recorder(),
+                |hdr| {
+                    self.enqueue_mark_root(hdr);
+                },
+            );
             #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
-            slot.acknowledge_self(target_epoch, |hdr| {
+            slot.acknowledge_self_with_epoch(self.handshake.epoch_atomic(), |hdr| {
                 self.enqueue_mark_root(hdr);
             });
+            self.handshake.record_mutator_ttsp();
         }
     }
 
@@ -878,11 +1072,15 @@ impl GarbageCollector {
     )]
     pub fn step(&self) -> bool {
         enum ParallelWork {
-            Mark(CollectionKind, u32, Vec<MarkWork>),
-            Sweep(CollectionKind, u32, Vec<*mut BlockHeader>),
-            FinishSweep(CollectionKind, u32),
+            Mark(CollectionKind, u64),
+            Sweep(CollectionKind, u64, Vec<*mut BlockHeader>),
+            FinishSweep(CollectionKind, u64),
             WaitPeers,
             Serialized,
+        }
+
+        if self.worker_panicked.load(Ordering::Acquire) {
+            return true;
         }
 
         let _measure = self
@@ -904,19 +1102,26 @@ impl GarbageCollector {
             let mut cycle = lock(&self.cycle);
             match cycle.stage {
                 CycleStage::Marking => {
-                    let mut queue = lock(&self.mark_queue);
-                    if !queue.is_empty() {
-                        let take = queue.len().min(256);
-                        let split = queue.len() - take;
-                        let batch: Vec<MarkWork> = queue.drain(split..).collect();
-                        drop(queue);
+                    if self.work_pool.has_work() {
                         cycle.active_markers += 1;
-                        ParallelWork::Mark(cycle.kind, cycle.cycle_id, batch)
-                    } else if cycle.active_markers == 0 {
-                        drop(queue);
+                        ParallelWork::Mark(cycle.kind, cycle.cycle_id)
+                    } else if cycle.active_markers == 0 && self.work_pool.is_all_empty() {
+                        if let Some(started) = cycle.marking_started_at.take() {
+                            let elapsed = started.elapsed();
+                            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                            cycle.marking_ns = cycle.marking_ns.saturating_add(ns);
+                            if self.config.diagnostics {
+                                self.diagnostics.phase_marking.record_ns(ns);
+                            }
+                        } else if self.config.diagnostics {
+                            self.diagnostics.phase_marking.record_duration(None);
+                        }
                         cycle.stage = CycleStage::Remark;
                         self.cycle_cv.notify_all();
                         ParallelWork::Serialized
+                    } else if cycle.active_markers == 0 {
+                        cycle.active_markers += 1;
+                        ParallelWork::Mark(cycle.kind, cycle.cycle_id)
                     } else {
                         ParallelWork::WaitPeers
                     }
@@ -934,6 +1139,16 @@ impl GarbageCollector {
                             .map_or_else(Vec::new, <[_]>::to_vec);
                         ParallelWork::Sweep(cycle.kind, cycle.cycle_id, batch)
                     } else if cycle.active_sweepers == 0 {
+                        if let Some(started) = cycle.sweeping_started_at.take() {
+                            let elapsed = started.elapsed();
+                            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                            cycle.sweeping_ns = cycle.sweeping_ns.saturating_add(ns);
+                            if self.config.diagnostics {
+                                self.diagnostics.phase_sweeping.record_ns(ns);
+                            }
+                        } else if self.config.diagnostics {
+                            self.diagnostics.phase_sweeping.record_duration(None);
+                        }
                         cycle.stage = CycleStage::Finishing;
                         ParallelWork::FinishSweep(cycle.kind, cycle.cycle_id)
                     } else {
@@ -949,8 +1164,8 @@ impl GarbageCollector {
         };
 
         match work {
-            ParallelWork::Mark(kind, cycle_id, batch) => {
-                self.execute_mark_batch_parallel(batch, kind, cycle_id);
+            ParallelWork::Mark(kind, cycle_id) => {
+                self.execute_mark_step_parallel(kind, cycle_id);
             }
             ParallelWork::Sweep(kind, cycle_id, batch) => {
                 self.execute_sweep_batch_parallel(batch, kind, cycle_id);
@@ -970,22 +1185,22 @@ impl GarbageCollector {
                     let mut cycle = lock(&self.cycle);
                     match cycle.stage {
                         CycleStage::Idle => {
-                            let next_kind = if cycle.pending_full {
+                            let (next_kind, trigger) = if cycle.pending_full {
                                 cycle.pending_full = false;
                                 cycle.pending_young = false;
-                                Some(CollectionKind::Full)
+                                (Some(CollectionKind::Full), cycle.pending_trigger)
                             } else if cycle.pending_young {
                                 cycle.pending_young = false;
                                 if self.config.full_collection_interval > 0
                                     && cycle.young_since_full
                                         >= self.config.full_collection_interval
                                 {
-                                    Some(CollectionKind::Full)
+                                    (Some(CollectionKind::Full), CycleTriggerReason::FullInterval)
                                 } else {
-                                    Some(CollectionKind::Young)
+                                    (Some(CollectionKind::Young), cycle.pending_trigger)
                                 }
                             } else {
-                                None
+                                (None, cycle.pending_trigger)
                             };
                             let Some(kind) = next_kind else {
                                 return true;
@@ -996,7 +1211,7 @@ impl GarbageCollector {
                             if cycle.stage != CycleStage::Idle {
                                 return false;
                             }
-                            self.begin_cycle_locked(&mut cycle, kind);
+                            self.begin_cycle_locked(&mut cycle, kind, trigger);
                             StepAction::RootScan(kind, cycle.cycle_id)
                         }
                         CycleStage::RootScan => StepAction::RootScan(cycle.kind, cycle.cycle_id),
@@ -1033,7 +1248,10 @@ impl GarbageCollector {
             }
         }
 
-        let cycle = lock(&self.cycle);
+        let mut cycle = lock(&self.cycle);
+        if cycle.stage != CycleStage::Idle {
+            cycle.cycle_steps = cycle.cycle_steps.saturating_add(1);
+        }
         cycle.stage == CycleStage::Idle && !cycle.pending_full && !cycle.pending_young
     }
 
@@ -1053,10 +1271,17 @@ impl GarbageCollector {
         self.handshake.retire_detached_tlabs(self, self_slot);
     }
 
-    fn begin_cycle_locked(&self, cycle: &mut CycleState, kind: CollectionKind) {
+    fn begin_cycle_locked(
+        &self,
+        cycle: &mut CycleState,
+        kind: CollectionKind,
+        trigger: CycleTriggerReason,
+    ) {
+        let phase_start = crate::diagnostics::now();
         cycle.kind = kind;
+        cycle.trigger = trigger;
         cycle.cycle_id = cycle.cycle_id.wrapping_add(1).max(1);
-        cycle.started_at = crate::diagnostics::now();
+        cycle.started_at = phase_start;
         cycle.used_before = self.managed_bytes.load(Ordering::Relaxed);
         cycle.committed_before = self.committed_heap_bytes();
         cycle.sweep_blocks.clear();
@@ -1065,16 +1290,31 @@ impl GarbageCollector {
         cycle.active_markers = 0;
         cycle.active_sweepers = 0;
         cycle.cycle_freed_bytes = 0;
+        cycle.cycle_swept_objects = 0;
+        cycle.cycle_marked_objects_start = self.objects_marked_total.load(Ordering::Relaxed);
+        cycle.cycle_handshakes = 0;
+        cycle.cycle_pages_scanned = 0;
+        cycle.cycle_assist_steps = 0;
+        cycle.cycle_alloc_bytes_start = self.cumulative_allocated.load(Ordering::Relaxed);
+        cycle.cycle_steps = 0;
+        cycle.begin_cycle_ns = 0;
+        cycle.root_scan_ns = 0;
+        cycle.marking_ns = 0;
+        cycle.remark_ns = 0;
+        cycle.ref_process_ns = 0;
+        cycle.sweeping_ns = 0;
+        cycle.marking_started_at = None;
+        cycle.sweeping_started_at = None;
+        let _ = self.handshake.take_cycle_max_ttsp_ns();
         cycle.stage = CycleStage::RootScan;
 
         self.cycle_active.store(true, Ordering::Release);
         self.active_kind
             .store(u8::from(kind == CollectionKind::Full), Ordering::Release);
-        self.active_cycle_id
-            .store(cycle.cycle_id, Ordering::Release);
+        self.active_cycle_id.store(cycle.cycle_id, Ordering::SeqCst);
         // Keep post-RootScan TAMS disabled until RootScan handshake finishes.
         self.tams_cycle_id.store(0, Ordering::Release);
-        lock(&self.mark_queue).clear();
+        self.work_pool.clear();
         self.allocation_debt.store(0, Ordering::Relaxed);
 
         // Drain recyclable pools participating in this cycle before snapshotting sweepable
@@ -1095,25 +1335,19 @@ impl GarbageCollector {
         for blk in blocks {
             // SAFETY: `blk` is a live block in the arena.
             let hdr = unsafe { &*blk };
-            // Load `has_young_allocs` BEFORE `state`: `pop_recyclable_matching` writes
-            // `state = BLOCK_STATE_ALLOCATING` before `has_young_allocs = true`, so observing
-            // `has_young == true` guarantees observing `BLOCK_STATE_ALLOCATING` unless the
-            // mutator has already retired the block to `BLOCK_STATE_FULL`.
-            let has_young = hdr.has_young_allocs.load(Ordering::Acquire);
             if hdr.state.load(Ordering::Acquire) == BLOCK_STATE_ALLOCATING {
                 hdr.clear_mark_bitmap();
                 hdr.sweep_cycle_id.store(0, Ordering::Release);
                 allocating.push(blk);
                 continue;
             }
-            if kind == CollectionKind::Full
-                || hdr.generation.load(Ordering::Acquire) == GEN_YOUNG
-                || has_young
-            {
+            if kind == CollectionKind::Full || hdr.generation.load(Ordering::Acquire) != GEN_OLD {
+                // Sweep both `GEN_YOUNG` and `GEN_MIXED` blocks during Young GC (preserving
+                // `old_line_bitmap` on `GEN_MIXED` blocks); sweep all non-allocating blocks on Full.
                 hdr.prepare_for_cycle(cycle.cycle_id);
                 sweepable.push(blk);
             } else {
-                // Pure GEN_OLD blocks are never marked during Young GC; skip 64-word bitmap clear!
+                // Pure `GEN_OLD` blocks are never marked during Young GC; skip 64-word bitmap clear!
                 hdr.sweep_cycle_id.store(0, Ordering::Release);
             }
         }
@@ -1130,7 +1364,7 @@ impl GarbageCollector {
         for blk in allocating {
             // SAFETY: these blocks were active at the cycle snapshot and cannot be swept.
             let hdr = unsafe { &*blk };
-            for (word_idx, word) in hdr.obj_start_bitmap.iter().enumerate() {
+            for (word_idx, word) in hdr.obj_start_bitmap.0.iter().enumerate() {
                 let mut starts = word.load(Ordering::Acquire);
                 while starts != 0 {
                     let bit = starts.trailing_zeros() as usize;
@@ -1141,6 +1375,17 @@ impl GarbageCollector {
                     self.mark_header(header, kind, cycle.cycle_id);
                 }
             }
+        }
+
+        if let Some(started) = phase_start {
+            let elapsed = started.elapsed();
+            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            cycle.begin_cycle_ns = ns;
+            if self.config.diagnostics {
+                self.diagnostics.phase_begin_cycle.record_ns(ns);
+            }
+        } else if self.config.diagnostics {
+            self.diagnostics.phase_begin_cycle.record_duration(None);
         }
 
         let mut stats = lock(&self.stats);
@@ -1266,29 +1511,7 @@ impl GarbageCollector {
     pub fn scheduling_statistics(&self) -> SchedulingStatistics {
         let pacing = lock(&self.pacing);
         let live = self.managed_bytes.load(Ordering::Relaxed);
-        let limit = self.config.max_heap_bytes;
-        let enabled = self.config.predictive_collection && limit > 0 && limit < usize::MAX;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "alloc_rate_bps is strictly positive when converted"
-        )]
-        let allocation_bytes_per_second =
-            (pacing.alloc_rate_bps > 0.0).then_some(pacing.alloc_rate_bps as u64);
-        SchedulingStatistics {
-            enabled,
-            clock_available: pacing.origin.is_some(),
-            samples: pacing.samples,
-            requests: pacing.requests,
-            allocation_bytes_per_second,
-            reclamation_latency_ns: (pacing.reclaim_latency_ns > 0)
-                .then_some(pacing.reclaim_latency_ns),
-            headroom_bytes: limit.saturating_sub(live),
-            trigger_bytes: pacing.trigger_bytes,
-            survival_ppm: 0,
-            live_bytes: live,
-            fragmented_free_bytes: 0,
-        }
+        pacing.scheduling_statistics(&self.config, live, 0)
     }
 
     /// Raw context pointer for JIT/FFI helper bridges.
@@ -1369,19 +1592,48 @@ impl Drop for GarbageCollector {
 
 #[derive(Clone, Copy)]
 enum StepAction {
-    RootScan(CollectionKind, u32),
-    Remark(CollectionKind, u32),
-    RefProcess(CollectionKind, u32),
+    RootScan(CollectionKind, u64),
+    Remark(CollectionKind, u64),
+    RefProcess(CollectionKind, u64),
 }
 
 #[cfg(all(not(target_family = "wasm"), not(miri)))]
-fn worker_loop(weak_gc: &Weak<GarbageCollector>) {
+struct WorkerPanicGuard<'a>(&'a Weak<GarbageCollector>);
+
+#[cfg(all(not(target_family = "wasm"), not(miri)))]
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(gc) = self.0.upgrade()
+        {
+            gc.worker_panicked.store(true, Ordering::Release);
+            let _guard = lock(&gc.cycle);
+            gc.cycle_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), not(miri)))]
+fn worker_loop(weak_gc: &Weak<GarbageCollector>, worker_id: usize) {
+    let _panic_guard = WorkerPanicGuard(weak_gc);
     loop {
         let Some(gc) = weak_gc.upgrade() else {
             return;
         };
-        if gc.shutdown.load(Ordering::Acquire) {
+        if gc.shutdown.load(Ordering::Acquire) || gc.worker_panicked.load(Ordering::Acquire) {
             return;
+        }
+        // DATAS dynamic worker gating: extra workers stay parked at zero CPU cost while
+        // `worker_id >= active_worker_target` (until live heap / pacing pressure scales up).
+        if worker_id >= gc.active_worker_target.load(Ordering::Acquire) {
+            let guard = lock(&gc.cycle);
+            if gc.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if worker_id >= gc.active_worker_target.load(Ordering::Acquire) {
+                let _ = gc.cycle_cv.wait_timeout(guard, Duration::from_millis(100));
+            }
+            continue;
         }
         let idle = gc.step();
         if idle {
