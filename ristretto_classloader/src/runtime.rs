@@ -1,4 +1,6 @@
 mod bootstrap;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+mod checksums;
 mod http;
 mod models;
 mod util;

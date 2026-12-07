@@ -1,5 +1,7 @@
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use crate::Error;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use crate::runtime::http::DownloadedArchive;
 use crate::runtime::util;
 use crate::{Class, ClassLoader, ClassLoaderType, ClassPath, Result};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -20,19 +22,19 @@ use tracing::{debug, warn};
 pub const DEFAULT_JAVA_VERSION: &str = JAVA_25_VERSION;
 
 /// Java 8 LTS version
-pub const JAVA_8_VERSION: &str = "8.512.09.1";
+pub const JAVA_8_VERSION: &str = "8.514.01.1";
 
 /// Java 11 LTS version
-pub const JAVA_11_VERSION: &str = "11.0.33.0.10";
+pub const JAVA_11_VERSION: &str = "11.0.33.1.1";
 
 /// Java 17 LTS version
-pub const JAVA_17_VERSION: &str = "17.0.21.0.11";
+pub const JAVA_17_VERSION: &str = "17.0.21.1.2";
 
 /// Java 21 LTS version
-pub const JAVA_21_VERSION: &str = "21.0.13.0.11";
+pub const JAVA_21_VERSION: &str = "21.0.13.1.2";
 
 /// Java 25 LTS version (also the default)
-pub const JAVA_25_VERSION: &str = "25.0.5.0.10";
+pub const JAVA_25_VERSION: &str = "25.0.5.1.2";
 
 /// Array of all supported Java LTS versions for iteration in tests
 pub const ALL_LTS_VERSIONS: &[&str] = &[
@@ -81,7 +83,7 @@ pub async fn default_class_loader() -> Result<(PathBuf, String, Arc<ClassLoader>
 /// 1. `RISTRETTO_JDK_<MAJOR>_HOME` — points directly at the JDK home for the requested major
 ///    version (e.g. `RISTRETTO_JDK_25_HOME=/jdks/25`).
 /// 2. `RISTRETTO_JDKS_DIR` — points at a directory containing one entry per full version string
-///    (e.g. `<dir>/25.0.5.0.10`).
+///    (e.g. `<dir>/25.0.5.1.2`).
 /// 3. `RISTRETTO_JDK_HOME` — generic fallback pointing at any JDK.
 ///
 /// # Errors
@@ -243,9 +245,13 @@ pub async fn version_class_loader_for_os(
     let mut installation_dir = base_path.join(&version);
     if !is_complete_installation(&version, os, &installation_dir)? {
         remove_incomplete_installation(&installation_dir).await?;
+        #[cfg(target_family = "wasm")]
+        std::fs::create_dir_all(&base_path)?;
+        #[cfg(not(target_family = "wasm"))]
+        tokio::fs::create_dir_all(&base_path).await?;
         let (extracted_version, file_name, archive) =
-            util::get_runtime_archive_for(&version, os, arch).await?;
-        installation_dir = extract_archive(&version, &file_name, &archive, &base_path).await?;
+            util::get_runtime_archive_for_in(&version, os, arch, Some(&base_path)).await?;
+        installation_dir = extract_archive(&version, &file_name, archive, &base_path).await?;
         version = extracted_version;
     }
 
@@ -424,119 +430,102 @@ fn get_class_path(version: &str, installation_dir: &Path) -> Result<ClassPath> {
     Ok(ClassPath::from(&class_path))
 }
 
-/// Extract the archive to the installation directory.
+/// Buffer size used when streaming archive decompression and extraction from disk.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+const ARCHIVE_IO_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Extract the downloaded runtime archive to the installation directory.
+///
+/// On native targets extraction runs on a blocking worker thread via `tokio::task::spawn_blocking`
+/// while streaming directly from the temporary archive file on disk.
 ///
 /// # Errors
 ///
 /// An error will be returned if the archive cannot be extracted.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[cfg_attr(target_family = "wasm", expect(clippy::unused_async))]
-#[expect(clippy::too_many_lines)]
 async fn extract_archive(
     version: &str,
     file_name: &str,
-    archive: &Vec<u8>,
-    out_dir: &PathBuf,
+    archive: DownloadedArchive,
+    out_dir: &Path,
 ) -> Result<PathBuf> {
     #[cfg(target_family = "wasm")]
-    std::fs::create_dir_all(out_dir)?;
+    {
+        extract_archive_sync(version, file_name, archive, out_dir)
+    }
     #[cfg(not(target_family = "wasm"))]
-    tokio::fs::create_dir_all(out_dir).await?;
+    {
+        let version = version.to_string();
+        let file_name = file_name.to_string();
+        let out_dir = out_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            extract_archive_sync(&version, &file_name, archive, &out_dir)
+        })
+        .await
+        .map_err(|error| Error::ArchiveError(error.to_string()))?
+    }
+}
 
-    let Some(extension) = file_name.split('.').next_back() else {
+/// Synchronously extract a downloaded runtime archive from disk into a temporary sibling directory
+/// and atomically rename the extracted root into `out_dir/<version>`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn extract_archive_sync(
+    version: &str,
+    file_name: &str,
+    mut archive: DownloadedArchive,
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(out_dir)?;
+
+    let Some(extension) = Path::new(file_name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
         return Err(Error::ArchiveError(
             "No extension found in file name".to_string(),
         ));
     };
 
-    let archive = io::Cursor::new(archive);
-    let extract_dir = tempfile::tempdir_in(out_dir)?.keep();
+    let extract_dir = tempfile::tempdir_in(out_dir)?;
     debug!(
         "Extracting {file_name} to {}",
-        extract_dir.to_string_lossy()
+        extract_dir.path().to_string_lossy()
     );
 
+    let reader = io::BufReader::with_capacity(ARCHIVE_IO_BUFFER_BYTES, archive.file_mut());
     if extension == "zip" {
-        let mut zip = zip::ZipArchive::new(archive)?;
-        zip.extract(&extract_dir)?;
+        let mut zip = zip::ZipArchive::new(reader)?;
+        zip.extract(extract_dir.path())?;
     } else {
-        let decoder = GzDecoder::new(archive);
+        let decoder = GzDecoder::new(reader);
         let mut tar = Archive::new(decoder);
-        #[cfg(windows)]
-        {
-            // Iterate entries manually so symlinks (which require admin / Developer
-            // Mode privilege on Windows) can be skipped without aborting extraction.
-            for entry in tar.entries()? {
-                let mut entry = entry?;
-                let header_kind = entry.header().entry_type();
-                if header_kind.is_symlink() || header_kind.is_hard_link() {
-                    continue;
-                }
-                if let Err(error) = entry.unpack_in(&extract_dir)
-                    && error.raw_os_error() != Some(1314)
-                {
-                    return Err(error.into());
-                }
-            }
-        }
-        #[cfg(all(not(windows), not(target_family = "wasm")))]
-        {
-            tar.unpack(extract_dir.clone())?;
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            use std::io::Read;
-            for entry in tar.entries()? {
-                let mut entry = entry?;
-                let path = extract_dir.join(entry.path()?);
-                let kind = entry.header().entry_type();
-                if kind.is_dir() {
-                    std::fs::create_dir_all(&path)?;
-                } else if kind.is_file() {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut buf = Vec::new();
-                    entry.read_to_end(&mut buf)?;
-                    std::fs::write(&path, buf)?;
-                }
-            }
-        }
+        unpack_tar(&mut tar, extract_dir.path())?;
     }
 
-    #[cfg(target_family = "wasm")]
-    let runtime_dir = {
-        let mut entries = std::fs::read_dir(&extract_dir)?;
-        let Some(runtime_dir) = entries.next() else {
-            return Err(Error::ArchiveError(
-                "No directory found in archive".to_string(),
-            ));
-        };
-        runtime_dir?
-    };
-    #[cfg(not(target_family = "wasm"))]
-    let runtime_dir = {
-        let mut entries = tokio::fs::read_dir(&extract_dir).await?;
-        let Some(runtime_dir) = entries.next_entry().await? else {
-            return Err(Error::ArchiveError(
-                "No directory found in archive".to_string(),
-            ));
-        };
-        runtime_dir
+    // Release and unlink the temporary archive file before moving the extracted tree into place.
+    drop(archive);
+
+    let mut runtime_dir = None;
+    for entry in std::fs::read_dir(extract_dir.path())? {
+        let path = entry?.path();
+        if path.is_dir() {
+            runtime_dir = Some(path);
+            break;
+        }
+    }
+    let Some(runtime_dir) = runtime_dir else {
+        return Err(Error::ArchiveError(
+            "No directory found in archive".to_string(),
+        ));
     };
 
-    let runtime_dir = runtime_dir.path();
     let installation_dir = out_dir.join(version);
 
     // Rename the runtime directory to the installation directory. Another process may have
     // already installed the runtime, so we need to check if the installation directory exists.
     // If it does, we can ignore the error.
-    #[cfg(target_family = "wasm")]
-    let rename_result = std::fs::rename(runtime_dir.clone(), installation_dir.clone());
-    #[cfg(not(target_family = "wasm"))]
-    let rename_result = tokio::fs::rename(runtime_dir.clone(), installation_dir.clone()).await;
-
-    if let Err(error) = rename_result {
+    if let Err(error) = std::fs::rename(&runtime_dir, &installation_dir) {
         warn!(
             "Failed to rename {} to {}",
             runtime_dir.to_string_lossy(),
@@ -547,10 +536,7 @@ async fn extract_archive(
         }
     }
 
-    #[cfg(target_family = "wasm")]
-    std::fs::remove_dir_all(&extract_dir)?;
-    #[cfg(not(target_family = "wasm"))]
-    tokio::fs::remove_dir_all(&extract_dir).await?;
+    extract_dir.close()?;
 
     debug!(
         "Installed {version} to: {}",
@@ -558,6 +544,49 @@ async fn extract_archive(
     );
 
     Ok(installation_dir)
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn unpack_tar<R: io::Read>(tar: &mut Archive<R>, extract_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Iterate entries manually so symlinks (which require admin / Developer
+        // Mode privilege on Windows) can be skipped without aborting extraction.
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let header_kind = entry.header().entry_type();
+            if header_kind.is_symlink() || header_kind.is_hard_link() {
+                continue;
+            }
+            if let Err(error) = entry.unpack_in(extract_dir)
+                && error.raw_os_error() != Some(1314)
+            {
+                return Err(error.into());
+            }
+        }
+    }
+    #[cfg(all(not(windows), not(target_family = "wasm")))]
+    {
+        tar.unpack(extract_dir)?;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let path = extract_dir.join(entry.path()?);
+            let kind = entry.header().entry_type();
+            if kind.is_dir() {
+                std::fs::create_dir_all(&path)?;
+            } else if kind.is_file() {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut output = std::fs::File::create(&path)?;
+                io::copy(&mut entry, &mut output)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
@@ -784,6 +813,268 @@ mod tests {
         std::fs::write(installation_dir.join("partial"), [])?;
         remove_incomplete_installation(&installation_dir).await?;
         assert!(!installation_dir.exists());
+        Ok(())
+    }
+
+    fn build_tar_gz_fixture() -> Result<Vec<u8>> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+
+        let version_bytes = b"25.0.5.1.2\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(version_bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(
+            &mut header,
+            "amazon-corretto-25.0.5.1.2/version.txt",
+            version_bytes.as_slice(),
+        )?;
+
+        let modules_bytes = b"jimage-placeholder";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(modules_bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(
+            &mut header,
+            "amazon-corretto-25.0.5.1.2/lib/modules",
+            modules_bytes.as_slice(),
+        )?;
+
+        let encoder = tar.into_inner()?;
+        Ok(encoder.finish()?)
+    }
+
+    fn build_zip_fixture() -> Result<Vec<u8>> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let cursor = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default();
+
+        zip.start_file("jdk25.0.5_1/version.txt", options)?;
+        zip.write_all(b"25.0.5.1.2\n")?;
+        zip.start_file("jdk25.0.5_1/lib/modules", options)?;
+        zip.write_all(b"jimage-placeholder")?;
+
+        let cursor = zip.finish()?;
+        Ok(cursor.into_inner())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn serve_single_payload(
+        listener: &tokio::net::TcpListener,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.get_mut().write_all(header.as_bytes()).await?;
+        stream.get_mut().write_all(payload).await?;
+        stream.get_mut().shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stream_verify_and_extract_tar_gz() -> Result<()> {
+        use crate::runtime::checksums;
+        use sha2::{Digest, Sha256};
+
+        let payload = build_tar_gz_fixture()?;
+        let expected_sha256 = checksums::format_sha256(&Sha256::digest(&payload));
+
+        let out_dir = TempDir::new()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!(
+            "http://{}/amazon-corretto-25.0.5.1.2-linux-x64.tar.gz",
+            listener.local_addr()?
+        );
+
+        let (archive_result, server_result) = tokio::join!(
+            util::download_verified_archive(
+                &url,
+                "amazon-corretto-25.0.5.1.2-linux-x64.tar.gz",
+                &expected_sha256,
+                Some(out_dir.path()),
+            ),
+            serve_single_payload(&listener, &payload)
+        );
+        server_result?;
+        let archive = archive_result?;
+
+        let installation_dir = extract_archive(
+            "25.0.5.1.2",
+            "amazon-corretto-25.0.5.1.2-linux-x64.tar.gz",
+            archive,
+            out_dir.path(),
+        )
+        .await?;
+
+        assert_eq!(installation_dir, out_dir.path().join("25.0.5.1.2"));
+        assert_eq!(
+            std::fs::read_to_string(installation_dir.join("version.txt"))?,
+            "25.0.5.1.2\n"
+        );
+        assert!(is_complete_installation(
+            "25.0.5.1.2",
+            "linux",
+            &installation_dir
+        )?);
+        // Only the final installation directory should remain; no leaked temp files or dirs.
+        assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stream_verify_and_extract_zip() -> Result<()> {
+        use crate::runtime::checksums;
+        use sha2::{Digest, Sha256};
+
+        let payload = build_zip_fixture()?;
+        let expected_sha256 = checksums::format_sha256(&Sha256::digest(&payload));
+
+        let out_dir = TempDir::new()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!(
+            "http://{}/amazon-corretto-25.0.5.1.2-windows-x64-jdk.zip",
+            listener.local_addr()?
+        );
+
+        let (archive_result, server_result) = tokio::join!(
+            util::download_verified_archive(
+                &url,
+                "amazon-corretto-25.0.5.1.2-windows-x64-jdk.zip",
+                &expected_sha256,
+                Some(out_dir.path()),
+            ),
+            serve_single_payload(&listener, &payload)
+        );
+        server_result?;
+        let archive = archive_result?;
+
+        let installation_dir = extract_archive(
+            "25.0.5.1.2",
+            "amazon-corretto-25.0.5.1.2-windows-x64-jdk.zip",
+            archive,
+            out_dir.path(),
+        )
+        .await?;
+
+        assert_eq!(installation_dir, out_dir.path().join("25.0.5.1.2"));
+        assert_eq!(
+            std::fs::read_to_string(installation_dir.join("version.txt"))?,
+            "25.0.5.1.2\n"
+        );
+        assert!(is_complete_installation(
+            "25.0.5.1.2",
+            "windows",
+            &installation_dir
+        )?);
+        assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_corrupted_archive_fails_closed_before_installation() -> Result<()> {
+        use crate::runtime::checksums;
+        use sha2::{Digest, Sha256};
+
+        let original_payload = build_tar_gz_fixture()?;
+        let expected_sha256 = checksums::format_sha256(&Sha256::digest(&original_payload));
+
+        let mut corrupted_payload = original_payload;
+        corrupted_payload[0] ^= 0xff;
+        let actual_sha256 = checksums::format_sha256(&Sha256::digest(&corrupted_payload));
+
+        let out_dir = TempDir::new()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let file_name = "amazon-corretto-25.0.5.1.2-linux-x64.tar.gz";
+        let url = format!("http://{}/{file_name}", listener.local_addr()?);
+
+        let (archive_result, server_result) = tokio::join!(
+            util::download_verified_archive(
+                &url,
+                file_name,
+                &expected_sha256,
+                Some(out_dir.path()),
+            ),
+            serve_single_payload(&listener, &corrupted_payload)
+        );
+        server_result?;
+
+        assert!(matches!(
+            &archive_result,
+            Err(Error::ChecksumMismatch {
+                file_name: name,
+                expected,
+                actual,
+            }) if name == file_name && expected == &expected_sha256 && actual == &actual_sha256
+        ));
+        assert!(!out_dir.path().join("25.0.5.1.2").exists());
+        assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_extract_archive_from_temp_file_tar_gz_and_zip() -> Result<()> {
+        use std::io::Write;
+
+        for (file_name, payload) in [
+            ("jdk.tar.gz", build_tar_gz_fixture()?),
+            ("jdk.zip", build_zip_fixture()?),
+        ] {
+            let out_dir = TempDir::new()?;
+            let mut temp_file = tempfile::NamedTempFile::new_in(out_dir.path())?;
+            temp_file.write_all(&payload)?;
+            temp_file.flush()?;
+            let (file, temp_path) = temp_file.into_parts();
+            let archive = DownloadedArchive::from_parts(file, temp_path)?;
+
+            let installation_dir =
+                extract_archive("25.0.5.1.2", file_name, archive, out_dir.path()).await?;
+            assert_eq!(
+                std::fs::read_to_string(installation_dir.join("version.txt"))?,
+                "25.0.5.1.2\n"
+            );
+            assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_extract_archive_cleans_up_temp_dir_on_invalid_archive() -> Result<()> {
+        use std::io::Write;
+
+        let out_dir = TempDir::new()?;
+        let mut temp_file = tempfile::NamedTempFile::new_in(out_dir.path())?;
+        temp_file.write_all(b"not a valid archive")?;
+        temp_file.flush()?;
+        let (file, temp_path) = temp_file.into_parts();
+        let archive = DownloadedArchive::from_parts(file, temp_path)?;
+
+        let result = extract_archive("25.0.5.1.2", "corrupt.tar.gz", archive, out_dir.path()).await;
+        assert!(result.is_err());
+        assert!(!out_dir.path().join("25.0.5.1.2").exists());
+        assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 0);
         Ok(())
     }
 }

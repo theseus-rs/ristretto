@@ -35,11 +35,12 @@ zip = { workspace = true, features = ["deflate"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reqwest = { workspace = true, default-features = false, features = ["http2", "json", "query"] }
 rustls = { workspace = true, features = ["ring"], optional = true }
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-util"] }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 dirs = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 walkdir = { workspace = true }

@@ -25,6 +25,16 @@ pub enum Error {
     /// Requested array length exceeds the VM limit (`Integer.MAX_VALUE - 2`)
     #[error("Requested array size exceeds VM limit")]
     ArrayLengthExceedsVmLimit,
+    /// A downloaded runtime archive failed SHA-256 verification
+    #[error("Checksum mismatch for {file_name}: expected {expected}, actual {actual}")]
+    ChecksumMismatch {
+        /// Archive file name.
+        file_name: String,
+        /// Expected lowercase hex SHA-256 digest.
+        expected: String,
+        /// Computed lowercase hex SHA-256 digest.
+        actual: String,
+    },
     /// An error occurred while loading a class
     #[error(transparent)]
     ClassFileError(#[from] ristretto_classfile::Error),
