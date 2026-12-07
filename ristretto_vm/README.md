@@ -15,7 +15,9 @@ through the Ristretto classloader.
 - Standard runtime classes backed by LTS versions of [AWS Corretto](https://github.com/corretto).
 - Flexible class loading from directories, JARs, JMODs, JImage files, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode.
-- Interpreter support for all Java byte codes including invokedynamic.
+- Interpreter support for all Java byte codes including invokedynamic, Foreign Function & Memory
+  (FFM), and full Java Native Interface (JNI) across Java 8–25 (Invocation API, `-Xcheck:jni`,
+  unified JNI+JVMTI `JavaVM*`, JEP 178 static libraries, and JEP 472 native access controls).
 - Fully asynchronous, non-blocking execution using Rust async/await for:
     - java.lang.Thread
     - java.io & java.nio
@@ -61,6 +63,7 @@ The following features are available:
 | `audio`                  | Enables `javax.sound` support                                                      | Yes      |
 | `execution-measurement`  | Combines `execution-profile` and `pause-recorder` for bounded measurement windows  | No       |
 | `execution-profile`      | Enables opt-in JIT/interpreter method execution profiling                          | No       |
+| `jni-c-api`              | Exports standard C-ABI `JNI_CreateJavaVM`, `JNI_GetCreatedJavaVMs`, and `JNI_GetDefaultJavaVMInitArgs` symbols | No       |
 | `pause-recorder`         | Enables cross-platform bounded mutator stall telemetry recorder                    | No       |
 | `startup-trace`          | Enables startup tracing                                                            | No       |
 | `tls-native-tls`         | Enables Native TLS support                                                         | No       |

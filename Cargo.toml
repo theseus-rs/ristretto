@@ -101,6 +101,7 @@ hashbrown = { version = "0.17.2", features = ["equivalent"] }
 indoc = "2.0.8"
 indexmap = "2.14.2"
 jiff = "1.1.0"
+jni = "0.22.4"
 libc = "0.2.191"
 libjpeg-turbo-rs = "0.10.1"
 libloading = "0.9.1"

@@ -551,6 +551,9 @@ pub struct NativeMemory {
     memory: RwLock<BTreeMap<i64, RwLock<ManagedBuffer>>>,
     freed: RwLock<FreedRanges>,
     allow_foreign_host_access: AtomicBool,
+    /// Host pointer ranges explicitly authorized by trusted native bridges (such as JNI
+    /// `NewDirectByteBuffer`), stored as `[start, end)` intervals.
+    foreign_ranges: RwLock<Vec<(usize, usize)>>,
     scoped_accesses: Mutex<Vec<Weak<ScopedAccess>>>,
 }
 
@@ -579,6 +582,7 @@ impl NativeMemory {
             memory: RwLock::new(BTreeMap::new()),
             freed: RwLock::new(FreedRanges::default()),
             allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
+            foreign_ranges: RwLock::new(Vec::new()),
             scoped_accesses: Mutex::new(Vec::new()),
         }
     }
@@ -593,6 +597,33 @@ impl NativeMemory {
     pub fn set_allow_foreign_host_access(&self, allow: bool) {
         self.allow_foreign_host_access
             .store(allow, Ordering::Release);
+    }
+
+    /// Authorizes a specific external host memory range `[address, address + len)` (for example,
+    /// a buffer wrapped by JNI `NewDirectByteBuffer`).
+    pub fn register_foreign_range(&self, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = address.checked_add(len) else {
+            return;
+        };
+        let mut ranges = self.foreign_ranges.write();
+        if ranges.iter().any(|&(s, e)| address >= s && end <= e) {
+            return;
+        }
+        ranges.push((address, end));
+    }
+
+    /// Returns `true` if `[address, address + len)` is contained within an explicitly authorized
+    /// foreign memory range.
+    #[must_use]
+    pub fn is_registered_foreign_range(&self, address: usize, len: usize) -> bool {
+        let Some(end) = address.checked_add(len) else {
+            return false;
+        };
+        let ranges = self.foreign_ranges.read();
+        ranges.iter().any(|&(s, e)| address >= s && end <= e)
     }
 
     /// Register each non-null session used by a scoped Java access, including both ends of a copy.

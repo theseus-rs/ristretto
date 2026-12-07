@@ -1,0 +1,16 @@
+[package]
+description = "Native cdylib library written in Rust with jni-rs, loaded by Java running inside Ristretto."
+edition.workspace = true
+license.workspace = true
+name = "jni_native"
+publish = false
+version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+jni = { workspace = true }

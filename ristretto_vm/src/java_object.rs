@@ -386,6 +386,24 @@ async fn to_class_object(thread: &Thread, class: &Arc<Class>) -> Result<Value> {
     Ok(result)
 }
 
+/// Determines whether `class` is a primitive (or primitive array) belonging to `java.base`,
+/// together with the package name used to resolve its defining module.
+fn module_package_for_class(class: &Class) -> (bool, &str) {
+    let raw_name = class.name();
+    let element_name = raw_name.trim_start_matches('[');
+    let is_primitive_or_prim_array =
+        class.is_primitive() || (class.is_array() && !element_name.starts_with('L'));
+    let package = if class.is_array() {
+        element_name
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .map_or("", ClassLoader::package_from_class_name)
+    } else {
+        ClassLoader::package_from_class_name(raw_name)
+    };
+    (is_primitive_or_prim_array, package)
+}
+
 /// Update the module field on a cached Class object for Java 9+.
 /// This handles the case where the Class object was created before the module system was
 /// fully initialized.
@@ -449,12 +467,13 @@ async fn update_cached_class_module(
         // Fall through to check if a named module is now available
     }
 
-    // Try to upgrade to a named module first (bootstrap classes loaded from system modules)
-    let package = ClassLoader::package_from_class_name(class.name());
+    // Try to upgrade to a named module first (bootstrap classes loaded from system modules).
+    // Array classes inherit the module of their element type (primitive arrays belong to java.base).
+    let (is_primitive_or_prim_array, package) = module_package_for_class(class);
 
-    // Primitive types (int, boolean, etc.) have no package but belong to java.base
+    // Primitive types (int, boolean, etc.) and primitive arrays ([I, [B, etc.) belong to java.base
     if package.is_empty()
-        && class.is_primitive()
+        && is_primitive_or_prim_array
         && let Some(module) = vm.module_system().get_module_for_package("java/lang")
     {
         let mut object_mut = object.as_object_mut()?;

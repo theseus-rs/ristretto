@@ -104,3 +104,12 @@ javac_args = ["--add-modules", "jdk.incubator.foreign"]
 jvm_args = ["--add-modules", "jdk.incubator.foreign", "--enable-native-access=ALL-UNNAMED", "-Djdk.internal.foreign.ProgrammableUpcallHandler.USE_INTRINSICS=false", "-Djdk.internal.foreign.ProgrammableInvoker.USE_INTRINSICS=false"]
 evidence = ["Test.java#main"]
 expect = "JDK 17 CLinker callbacks preserve mixed integer and floating-point values, including arguments passed on the stack, through the buffered downcall and upcall adapters."
+
+[[case]]
+id = "API.FOREIGN.FFM_CUSTOM_SHARED_LIB"
+spec = ["foreign"]
+java = "$jdk25"
+native_libs = ["ffm_helper.c"]
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "FFM SymbolLookup.libraryLookup loads a freshly compiled platform C shared library and executes primitive, struct, string, and upcall callback invocations."

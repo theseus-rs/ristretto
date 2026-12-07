@@ -64,12 +64,18 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/modules/logging.toml` ↔ `tests/conformance/api/modules/logging/`
 - `docs/conformance/api/modules/management.toml` ↔ `tests/conformance/api/modules/management/`
 - `docs/conformance/api/modules/naming.toml` ↔ `tests/conformance/api/modules/naming/`
-- `docs/conformance/api/modules/native_jni.toml` ↔ `tests/conformance/api/modules/native_jni/`
 - `docs/conformance/api/modules/rmi.toml` ↔ `tests/conformance/api/modules/rmi/`
 - `docs/conformance/api/modules/scripting.toml` ↔ `tests/conformance/api/modules/scripting/`
 - `docs/conformance/api/modules/sound.toml` ↔ `tests/conformance/api/modules/sound/`
 - `docs/conformance/api/modules/sql.toml` ↔ `tests/conformance/api/modules/sql/`
 - `docs/conformance/api/modules/xml.toml` ↔ `tests/conformance/api/modules/xml/`
+
+**JNI Layer (`jni/`)**
+- `docs/conformance/jni/lifecycle_and_linking.toml` ↔ `tests/conformance/jni/lifecycle_and_linking/`
+- `docs/conformance/jni/classes_and_objects.toml` ↔ `tests/conformance/jni/classes_and_objects/`
+- `docs/conformance/jni/fields_and_methods.toml` ↔ `tests/conformance/jni/fields_and_methods/`
+- `docs/conformance/jni/strings_and_arrays.toml` ↔ `tests/conformance/jni/strings_and_arrays/`
+- `docs/conformance/jni/references_exceptions_monitors.toml` ↔ `tests/conformance/jni/references_exceptions_monitors/`
 
 **JDK CLI Tools Layer (`tools/`)**
 - `docs/conformance/tools/jar.toml` ↔ `tests/conformance/tools/jar/`

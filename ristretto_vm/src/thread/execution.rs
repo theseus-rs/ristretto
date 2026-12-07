@@ -4,6 +4,9 @@ use super::{
     NativeReentryGuard, RestoredActiveFrameGuard, StackEntry, Thread,
 };
 use crate::Error::InternalError;
+#[cfg(not(target_family = "wasm"))]
+use crate::JavaError::StackOverflowError;
+#[cfg(target_family = "wasm")]
 use crate::JavaError::{StackOverflowError, UnsatisfiedLinkError};
 use crate::frame::{
     BatchExit, CallParameters, ExecutionResult, FrameState, INSTRUCTION_BATCH_SIZE, MethodCall,
@@ -637,10 +640,51 @@ impl Thread {
         }
 
         if method.is_native() {
-            return Err(UnsatisfiedLinkError(
-                ["'", class_name, ".", method_name, method_descriptor, "'"].concat(),
-            )
-            .into());
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let Some(thread) = self.thread.upgrade() else {
+                    return Err(InternalError("Call stack is not available".to_string()));
+                };
+                let arguments = parameters
+                    .as_values(caller.as_ref().map(CallerFrame::state))?
+                    .into_owned();
+                if let CallParameters::Stack(count) = parameters {
+                    let caller = caller.as_mut().ok_or_else(|| {
+                        InternalError("Missing caller for stack arguments".to_owned())
+                    })?;
+                    drop(caller.state_mut().stack.drain_values(count)?);
+                }
+                {
+                    let mut stack = self.stack.write();
+                    stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
+                    let frame = stack.take_frame(&self.thread, &class, &method);
+                    stack.push_native(frame, has_return_type, monitor_guard)?;
+                }
+                let vm = self.vm()?;
+                let result = {
+                    let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                    crate::jni::dispatch::invoke_jni_native_method(
+                        &vm, &thread, &class, &method, &arguments,
+                    )
+                    .await
+                };
+                drop(arguments);
+                let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+                let result = match monitor_result {
+                    Ok(()) => result,
+                    Err(error) => Err(error),
+                };
+                Self::debug_result(&class, &method, &result);
+                return result.map(DispatchResult::Completed);
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = monitor_guard.release();
+                return Err(UnsatisfiedLinkError(
+                    ["'", class_name, ".", method_name, method_descriptor, "'"].concat(),
+                )
+                .into());
+            }
         }
 
         let vm = self.vm()?;

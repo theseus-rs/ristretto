@@ -27,6 +27,8 @@ resolution, an end-to-end Spring Boot + PostgreSQL showcase, and `javax.sound` a
 | [`embedded_jvm`](embedded_jvm/README.md) | Embed a JVM in Rust and execute `HelloWorld.main` | `cargo run -p embedded_jvm` |
 | [`compiler`](compiler/README.md) | Compile `HelloWorld.java` with `javac` flags and execute it in a VM | `cargo run --release -p compiler` |
 | [`in_memory_compiler`](in_memory_compiler/README.md) | Compile a Java source string and execute it entirely in memory | `cargo run --release -p in_memory_compiler` |
+| [`jni_rs`](jni_rs/README.md) (+ [`jni_native`](jni_native/README.md)) | Bidirectional JNI interop with `jni-rs`: embed Ristretto via `JavaVM::from_raw` and load a Rust `cdylib` via `System.load` | `cargo run --release -p jni_rs` |
+| [`sqlite_jdbc`](sqlite_jdbc/README.md) | Resolve `org.xerial:sqlite-jdbc` via `ristretto_resolver` and run in-memory SQLite CRUD via JDBC + JNI | `cargo run --release -p sqlite_jdbc` |
 | [`spring_boot`](spring_boot/README.md) | Run a Spring Boot 4.2.0 REST CRUD API + Java `HttpClient` in two isolated Ristretto VMs backed by embedded PostgreSQL 19.0.0 | `cargo run --release -p spring_boot` |
 
 ### Audio & MIDI (`ristretto_vm` + `java.desktop`)
@@ -70,16 +72,17 @@ cargo test --profile release-tests \
   -p compiler \
   -p embedded_jvm \
   -p in_memory_compiler \
+  -p jni_rs \
   -p read_class \
   -p spring_boot \
   -p write_class
 ```
 
-Run the network-dependent tests (`runtime_class_loader`, `resolver`, and `spring_boot`), which are marked
+Run the network-dependent tests (`runtime_class_loader`, `resolver`, `sqlite_jdbc`, and `spring_boot`), which are marked
 `#[ignore = "requires network access"]`:
 
 ```shell
-cargo test --profile release-tests -p runtime_class_loader -p resolver -p spring_boot -- --ignored
+cargo test --profile release-tests -p runtime_class_loader -p resolver -p sqlite_jdbc -p spring_boot -- --ignored
 ```
 
 ## Runtime Caching and Pre-Installed JDKs
@@ -103,5 +106,5 @@ environment variables (checked in order):
 All example crates compile under workspace checks for both native targets and WebAssembly
 (`wasm32-unknown-unknown` and `wasm32-wasip3`). The `ristretto_vm` examples automatically switch to
 a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
-[`resolver`](resolver/README.md) and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because `ristretto_resolver`
+[`resolver`](resolver/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
 expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` targets native hosts).

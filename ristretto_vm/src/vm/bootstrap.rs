@@ -112,6 +112,8 @@ impl VM {
                 }));
 
                 let allow_foreign_host_access = configuration.allows_foreign_host_memory();
+                #[cfg(not(target_family = "wasm"))]
+                let check_jni = configuration.check_jni();
                 let vm = Arc::new_cyclic(|vm| Self {
                     vm: vm.clone(),
                     local_scheduler,
@@ -163,9 +165,17 @@ impl VM {
                     vector_type_ids: Box::default(),
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
+                    #[cfg(not(target_family = "wasm"))]
+                    jni: crate::jni::JniRuntime::new(vm.clone(), check_jni),
                     module_system,
                 });
                 startup_trace!("[vm] vm allocation");
+
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let libs = ristretto_intrinsics::native_library::libraries(&*vm)?;
+                    libs.set_jni_hook(vm.jni_runtime().library_hook(&libs));
+                }
 
                 vm.initialize().await?;
                 Ok(vm)

@@ -121,6 +121,9 @@ pub struct VM {
     monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
     jvmti: Arc<crate::jvmti::JvmtiManager>,
+    /// Per-VM JNI runtime, `JavaVM*`, reference tables, and native method bindings.
+    #[cfg(not(target_family = "wasm"))]
+    jni: Arc<crate::jni::JniRuntime>,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
     /// when the default drop order applies. The explicit `Drop` impl below also calls `stop()`
     /// before any fields are dropped, making this ordering defense-in-depth rather than the
@@ -134,6 +137,16 @@ impl Drop for VM {
         if let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self) {
             hooks.set_notifier(None);
         }
+        // Unload dynamic JNI libraries (invoking `JNI_OnUnload`) and release JNI GC roots
+        // before stopping threads and the garbage collector.
+        if let Some(libs) = self
+            .resource_manager
+            .get::<ristretto_intrinsics::native_library::NativeLibraries>()
+        {
+            libs.unload_all();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.jni.shutdown();
         // Wake threads parked inside synchronous Fast-JIT slow paths before aborting tasks.
         if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
             exit_state.begin_shutdown();
@@ -577,6 +590,145 @@ impl VM {
                 handle.thread.unpark();
             }
         }
+    }
+
+    /// Returns the raw C-ABI `JavaVM*` pointer for this VM.
+    ///
+    /// This pointer remains valid for the entire lifetime of the [`VM`] and can be passed
+    /// directly to C JNI code or wrapped in Rust via `jni::JavaVM::from_raw(vm.java_vm_ptr().cast())`.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn java_vm_ptr(&self) -> *mut crate::jni::JavaVM {
+        self.jni.java_vm_ptr()
+    }
+
+    /// Returns the per-VM JNI runtime coordinator.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn jni_runtime(&self) -> &Arc<crate::jni::JniRuntime> {
+        &self.jni
+    }
+
+    /// Best-effort synchronous lookup of the primordial thread (used during shutdown / `JNI_OnUnload`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn try_primordial_thread_sync(&self) -> Option<Arc<Thread>> {
+        let handles = self.thread_handles.try_read_sync()?;
+        handles.get(&1).map(|h| h.thread.clone())
+    }
+
+    /// Best-effort synchronous lookup of a thread by ID (used by JVMTI native callbacks).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn try_thread_sync(&self, thread_id: u64) -> Option<Arc<Thread>> {
+        let handles = self.thread_handles.try_read_sync()?;
+        handles.get(&thread_id).map(|h| h.thread.clone())
+    }
+
+    /// Attaches a foreign native OS thread (e.g. from `JavaVM::AttachCurrentThread`) as a live
+    /// Java `Thread` registered in this VM.
+    ///
+    /// # Errors
+    /// Returns an error if the Java `Thread` object cannot be constructed or registered.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn attach_native_thread(
+        &self,
+        name: Option<String>,
+        group: Option<Value>,
+        daemon: bool,
+    ) -> Result<Arc<Thread>> {
+        use ristretto_classfile::JAVA_17;
+        use ristretto_classloader::Object;
+        use ristretto_types::JavaObject as _;
+
+        let thread_id = self.next_thread_id()?;
+        let thread = Thread::new(&self.vm, thread_id);
+        let thread_id_i64 = i64::try_from(thread_id)?;
+        let thread_name = name.unwrap_or_else(|| format!("Thread-{thread_id}"));
+        thread.set_name(&thread_name).await;
+
+        let java_version = self.java_class_file_version();
+        let thread_group = match group {
+            Some(group) if !group.is_null() => group,
+            _ => {
+                // Default to the primordial thread's main ThreadGroup when available.
+                let mut found_group = None;
+                if let Ok(primordial) = self.primordial_thread().await {
+                    let primordial_obj = primordial.java_object().await;
+                    if let Ok(obj) = primordial_obj.as_object_ref() {
+                        if java_version <= &JAVA_17 {
+                            found_group = obj.value("group").ok();
+                        } else if let Ok(holder) = obj.value("holder")
+                            && let Ok(holder_obj) = holder.as_object_ref()
+                        {
+                            found_group = holder_obj.value("group").ok();
+                        }
+                    }
+                }
+                match found_group {
+                    Some(g) if !g.is_null() => g,
+                    _ => {
+                        thread
+                            .object("java.lang.ThreadGroup", "", &[] as &[Value])
+                            .await?
+                    }
+                }
+            }
+        };
+
+        let thread_class = thread.class("java.lang.Thread").await?;
+        let mut new_thread = Object::new_in_async(&self.garbage_collector, thread_class).await?;
+        new_thread.set_value("eetop", Value::Long(thread_id_i64))?;
+        new_thread.set_value("tid", Value::Long(thread_id_i64))?;
+        let name_val: Value = thread_name.to_object(&*thread).await?;
+        new_thread.set_value("name", name_val)?;
+
+        if java_version <= &JAVA_17 {
+            new_thread.set_value("daemon", Value::Int(i32::from(daemon)))?;
+            new_thread.set_value("group", thread_group)?;
+            new_thread.set_value("priority", Value::Int(5))?;
+            new_thread.set_value("stackSize", Value::Long(0))?;
+            new_thread.set_value("threadStatus", Value::Int(4))?; // Runnable
+        } else {
+            let field_holder_class = thread.class("java.lang.Thread$FieldHolder").await?;
+            let mut field_holder =
+                Object::new_in_async(&self.garbage_collector, field_holder_class).await?;
+            field_holder.set_value("daemon", Value::Int(i32::from(daemon)))?;
+            field_holder.set_value("group", thread_group)?;
+            field_holder.set_value("priority", Value::Int(5))?;
+            field_holder.set_value("stackSize", Value::Long(0))?;
+            field_holder.set_value("threadStatus", Value::Int(4))?; // Runnable
+            let field_holder =
+                Value::try_from_object_async(&self.garbage_collector, field_holder).await?;
+            new_thread.set_value("holder", field_holder)?;
+            new_thread.set_value("interrupted", Value::Int(0))?;
+        }
+
+        let lock_field = if java_version <= &JAVA_17 {
+            "blockerLock"
+        } else {
+            "interruptLock"
+        };
+        let monitor = Object::new_in_async(
+            &self.garbage_collector,
+            thread.class("java.lang.Object").await?,
+        )
+        .await?;
+        new_thread.set_value(
+            lock_field,
+            Value::try_from_object_async(&self.garbage_collector, monitor).await?,
+        )?;
+
+        let java_thread_obj =
+            Value::try_from_object_async(&self.garbage_collector, new_thread).await?;
+        thread.set_java_object(java_thread_obj).await;
+        let mut handle = ThreadHandle::from(thread.clone());
+        handle.daemon = daemon;
+        self.thread_handles.insert(thread_id, handle).await?;
+        Ok(thread)
+    }
+
+    /// Detaches a foreign native OS thread previously attached by [`Self::attach_native_thread`].
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn detach_native_thread(&self, thread_id: u64) {
+        let _ = self.thread_handles.remove(&thread_id).await;
     }
 
     /// Get the primordial thread

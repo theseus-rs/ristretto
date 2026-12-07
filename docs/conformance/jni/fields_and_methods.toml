@@ -1,0 +1,38 @@
+# Java SE 8-25 JNI field access, method invocation forms, and native ABI marshalling (jni/fields_and_methods).
+version = 2
+suite = "jni/fields_and_methods"
+id_prefix = "JNI.CALL."
+inventory = true
+
+[spec]
+jni_functions = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/functions.html"
+
+[[case]]
+id = "JNI.CALL.INSTANCE_AND_STATIC_FIELDS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_fields.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetFieldID, GetStaticFieldID, and all 9 instance and static Get/Set<Type>Field accessors read and write primitive/reference fields, inherited fields, shadowed superclass fields, and throw NoSuchFieldError."
+
+[[case]]
+id = "JNI.CALL.METHOD_INVOCATION_FORMS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_methods.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetMethodID, GetStaticMethodID, Call*Method{,V,A}, CallNonvirtual*Method{,V,A}, and CallStatic*Method{,V,A} work across all 10 return types and dispatch virtual vs non-virtual targets accurately."
+
+[[case]]
+id = "JNI.CALL.ABI_MANY_ARGUMENTS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_abi.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Native methods and JNI upcalls with 14+ mixed integer, floating-point, and object parameters preserve all register and stack-spilled argument values accurately."

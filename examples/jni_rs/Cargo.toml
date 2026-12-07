@@ -1,0 +1,18 @@
+[package]
+description = "Example demonstrating bidirectional JNI interop between Rust (jni-rs) and an embedded Ristretto JVM."
+edition.workspace = true
+license.workspace = true
+name = "jni_rs"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+jni = { workspace = true }
+jni_native = { path = "../jni_native" }
+ristretto_javac = { path = "../../ristretto_javac" }
+ristretto_vm = { path = "../../ristretto_vm" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

@@ -117,15 +117,107 @@ pub(crate) fn merged_system_properties<V: VM>(vm: &V) -> Result<AHashMap<String,
     merged
         .entry("sun.boot.library.path".to_string())
         .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
+    let default_illegal_native_access = illegal_native_access_mode(vm);
     merged
         .entry("jdk.module.illegal.native.access".to_string())
-        .or_insert_with(|| "allow".to_string());
+        .or_insert(default_illegal_native_access);
 
     for (key, value) in vm.system_properties() {
         merged.insert(key.clone(), value.clone());
     }
 
     Ok(merged)
+}
+
+/// Resolves the effective JEP 472 `--illegal-native-access` mode (`allow`, `warn`, `deny`)
+/// from explicit VM runtime arguments or the JDK release default (`warn` on Java 25+, `allow`
+/// on earlier releases).
+pub(crate) fn illegal_native_access_mode<V: VM>(vm: &V) -> String {
+    let runtime_args = vm.runtime_arguments();
+    let mut resolved: Option<String> = None;
+    let mut idx = 0;
+    while let Some(arg) = runtime_args.get(idx) {
+        if let Some(mode) = arg.strip_prefix("--illegal-native-access=") {
+            resolved = Some(mode.to_string());
+        } else if arg == "--illegal-native-access"
+            && let Some(mode) = runtime_args.get(idx + 1)
+        {
+            resolved = Some(mode.clone());
+            idx += 1;
+        }
+        idx += 1;
+    }
+    if let Some(mode) = resolved {
+        return mode;
+    }
+    if vm.java_major_version() >= 25 {
+        "warn".to_string()
+    } else {
+        "allow".to_string()
+    }
+}
+
+/// Computes the default platform `java.library.path` search path when not explicitly overridden
+/// by `-Djava.library.path=...`.
+pub(crate) fn default_java_library_path<V: VM>(vm: &V) -> String {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = vm;
+        String::new()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut entries: Vec<String> = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(dyld) = env::var("DYLD_LIBRARY_PATH")
+                && !dyld.is_empty()
+            {
+                entries.push(dyld);
+            }
+            if let Some(home) = dirs::home_dir() {
+                entries.push(
+                    home.join("Library/Java/Extensions")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            entries.push("/Library/Java/Extensions".to_string());
+            entries.push("/Network/Library/Java/Extensions".to_string());
+            entries.push("/System/Library/Java/Extensions".to_string());
+            entries.push("/usr/lib/java".to_string());
+            entries.push(".".to_string());
+            let _ = vm;
+            entries.join(":")
+        }
+        #[cfg(target_os = "windows")]
+        {
+            entries.push(vm.java_home().join("bin").to_string_lossy().into_owned());
+            if let Ok(path) = env::var("PATH")
+                && !path.is_empty()
+            {
+                entries.push(path);
+            }
+            entries.push(".".to_string());
+            entries.join(";")
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            if let Ok(ld) = env::var("LD_LIBRARY_PATH")
+                && !ld.is_empty()
+            {
+                entries.push(ld);
+            }
+            entries.push("/usr/java/packages/lib".to_string());
+            entries.push("/usr/lib64".to_string());
+            entries.push("/lib64".to_string());
+            entries.push("/lib".to_string());
+            entries.push("/usr/lib".to_string());
+            entries.push(".".to_string());
+            let _ = vm;
+            entries.join(":")
+        }
+    }
 }
 
 /// `OpenJDK` uses platform-specific spellings for the x86 architectures in `os.arch`.
@@ -295,8 +387,10 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
         tmp_dir.to_string_lossy().into_owned().into(),
     );
 
-    // TODO: implement java.library.path
-    properties.insert("java.library.path", Cow::Borrowed(""));
+    properties.insert(
+        "java.library.path",
+        Cow::Owned(default_java_library_path(vm)),
+    );
     properties.insert(
         "java.specification.name",
         "Java Platform API Specification".into(),

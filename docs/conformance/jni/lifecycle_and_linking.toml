@@ -1,0 +1,63 @@
+# Java SE 8-25 JNI lifecycle, version negotiation, symbol mangling, RegisterNatives, and JEP 472 (jni/lifecycle_and_linking).
+version = 2
+suite = "jni/lifecycle_and_linking"
+id_prefix = "JNI.LINK."
+inventory = true
+
+[spec]
+jni_design = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html"
+jni_invocation = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/invocation.html"
+jni_functions = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/functions.html"
+jep472 = "https://openjdk.org/jeps/472"
+
+[[case]]
+id = "JNI.LINK.VERSION_AND_ONLOAD"
+spec = ["jni_invocation", "jni_functions"]
+java = "$all"
+native_libs = ["jni_ver_ok.c", "jni_ver_bad.c", "jni_ver_throw.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JNI_OnLoad negotiates version, GetVersion returns the exact LTS JNI version, unsupported JNI_OnLoad versions fail with UnsatisfiedLinkError, and exceptions thrown in JNI_OnLoad propagate."
+
+[[case]]
+id = "JNI.LINK.SYMBOL_MANGLING"
+spec = ["jni_design"]
+java = "$all"
+native_libs = ["jni_mangle.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JNI resolves short names, overloaded long names with primitive/object/array signatures, underscored identifiers, nested classes, Unicode identifiers, and throws UnsatisfiedLinkError for missing symbols."
+
+[[case]]
+id = "JNI.LINK.REGISTER_NATIVES"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_reg.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "RegisterNatives binds custom native entry points, UnregisterNatives unbinds them back to UnsatisfiedLinkError, synchronized native methods acquire monitors, and native frames appear in stack traces."
+
+[[case]]
+id = "JNI.LINK.NATIVE_ACCESS_DENY"
+spec = ["jep472"]
+java = "$jdk25"
+native_libs = ["jni_access.c"]
+jvm_args = ["--illegal-native-access=deny"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Under JEP 472 --illegal-native-access=deny on Java 25, loading a JNI library from an unnamed module without --enable-native-access throws IllegalCallerException."
+
+[[case]]
+id = "JNI.LINK.NATIVE_ACCESS_ENABLED"
+spec = ["jep472"]
+java = "$jdk25"
+native_libs = ["jni_access.c"]
+jvm_args = ["--illegal-native-access=deny", "--enable-native-access=ALL-UNNAMED"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Under JEP 472 --illegal-native-access=deny with --enable-native-access=ALL-UNNAMED on Java 25, loading and invoking a JNI library from an unnamed module succeeds."

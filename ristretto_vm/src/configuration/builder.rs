@@ -56,6 +56,7 @@ pub struct ConfigurationBuilder {
     preview_features: bool,
     finalization_enabled: bool,
     allow_native_memory_access: bool,
+    check_jni: bool,
     verify_mode: VerifyMode,
     max_java_stack_size: usize,
     max_heap_size: usize,
@@ -118,6 +119,7 @@ impl ConfigurationBuilder {
             preview_features: false,
             finalization_enabled: true,
             allow_native_memory_access: false,
+            check_jni: false,
             verify_mode: VerifyMode::default(),
             max_java_stack_size: DEFAULT_MAX_JAVA_STACK_SIZE,
             max_heap_size: usize::MAX,
@@ -299,6 +301,15 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn allow_native_memory_access(mut self, allow_native_memory_access: bool) -> Self {
         self.allow_native_memory_access = allow_native_memory_access;
+        self
+    }
+
+    /// Enable or disable `-Xcheck:jni` runtime JNI validation (defaults to `false`).
+    ///
+    /// Also enabled automatically when `-Xcheck:jni` is present in runtime arguments.
+    #[must_use]
+    pub fn check_jni(mut self, check_jni: bool) -> Self {
+        self.check_jni = check_jni;
         self
     }
 
@@ -573,6 +584,7 @@ impl ConfigurationBuilder {
             preview_features: self.preview_features,
             finalization_enabled: self.finalization_enabled,
             allow_native_memory_access: self.allow_native_memory_access,
+            check_jni: self.check_jni,
             verify_mode: self.verify_mode,
             max_java_stack_size,
             max_heap_size: self.max_heap_size,

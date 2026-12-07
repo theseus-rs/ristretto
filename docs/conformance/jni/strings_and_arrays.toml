@@ -1,0 +1,38 @@
+# Java SE 8-25 JNI string operations and primitive/object array operations (jni/strings_and_arrays).
+version = 2
+suite = "jni/strings_and_arrays"
+id_prefix = "JNI.DATA."
+inventory = true
+
+[spec]
+jni_functions = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/functions.html"
+
+[[case]]
+id = "JNI.DATA.STRINGS_UTF16_AND_MUTF8"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_strings.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "UTF-16, Modified UTF-8, region, and critical string functions handle ASCII, Latin-1, BMP, supplementary surrogate pairs, embedded NULs, and StringIndexOutOfBoundsException."
+
+[[case]]
+id = "JNI.DATA.STRING_UTF_LENGTH_AS_LONG"
+spec = ["jni_functions"]
+java = "$jdk25"
+native_libs = ["jni_utf_long.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetStringUTFLengthAsLong (JNI 24 / Java 25) returns exact Modified UTF-8 byte lengths across ASCII, Latin-1, BMP, embedded NUL, and supplementary characters."
+
+[[case]]
+id = "JNI.DATA.PRIMITIVE_AND_OBJECT_ARRAYS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_arrays.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Object arrays and all 8 primitive array types support creation, element copy with 0/JNI_COMMIT/JNI_ABORT modes, region copy, critical pinning, ArrayStoreException, and ArrayIndexOutOfBoundsException."
