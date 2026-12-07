@@ -57,6 +57,10 @@
       {
         "slug": "ristretto_jshell",
         "path": "./ristretto_jshell"
+      },
+      {
+        "slug": "ristretto_serialver",
+        "path": "./ristretto_serialver"
       }
     ]
   }

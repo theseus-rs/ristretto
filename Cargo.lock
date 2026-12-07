@@ -4016,6 +4016,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristretto_serialver"
+version = "0.36.0"
+dependencies = [
+ "ristretto_classfile",
+ "ristretto_jimage",
+ "ristretto_test_util",
+ "sha1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "ristretto_test_util"
 version = "0.36.0"
 dependencies = [
