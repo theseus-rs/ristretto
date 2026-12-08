@@ -2,15 +2,37 @@
 use super::BLOCK_STATE_ALLOCATING;
 use super::{
     BLOCK_HEADER_SIZE, BLOCK_MASK, BLOCK_SIZE, CARD_CLEAN, CARD_DIRTY, CARD_SHIFT, CARDS_PER_BLOCK,
-    FIRST_USABLE_LINE, GEN_YOUNG, LINE_SHIFT, LINES_PER_BLOCK,
+    FIRST_USABLE_LINE, GEN_YOUNG, LINE_SHIFT, LINES_PER_BLOCK, MARK_PAGES_PER_BLOCK,
+    MARK_WORDS_PER_PAGE,
 };
 use crate::header::ObjectHeader;
 use portable_atomic::AtomicU64;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-/// Bitmask of reserved header lines (`0..6`).
+/// Bitmask of reserved header lines (`0..8`).
 const HEADER_LINES_MASK: u64 = (1u64 << FIRST_USABLE_LINE) - 1;
+
+/// 16-entry LUT expanding a 4-bit line mask (4 × 256 B lines) into a 64-bit granule mask
+/// (64 × 16 B granules = one word of `obj_start_bitmap`) for O(1) `GEN_MIXED` Young sweep.
+const NIBBLE_TO_GRANULE_MASK: [u64; 16] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_FFFF,
+    0x0000_0000_FFFF_0000,
+    0x0000_0000_FFFF_FFFF,
+    0x0000_FFFF_0000_0000,
+    0x0000_FFFF_0000_FFFF,
+    0x0000_FFFF_FFFF_0000,
+    0x0000_FFFF_FFFF_FFFF,
+    0xFFFF_0000_0000_0000,
+    0xFFFF_0000_0000_FFFF,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_0000_FFFF_FFFF,
+    0xFFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_0000_FFFF,
+    0xFFFF_FFFF_FFFF_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
 
 /// Record of an object inside an Immix block that requires Rust `Drop`,
 /// `Finalize`, `HeapOwner`, or cold `handle_index` cleanup when swept.
@@ -33,7 +55,29 @@ pub(crate) struct DropList {
     pub entries: Mutex<Vec<DropEntry>>,
 }
 
-/// Metadata header occupying the first 1536 bytes (lines `0..6`) of every 64 KiB Immix block.
+/// Cache-line-aligned 64-word granule bitmap (512 bytes = 8 × 64 B cache lines,
+/// one cache line per 8 KiB Green Tea marking page).
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct AlignedGranuleBitmap(pub [AtomicU64; 64]);
+
+impl std::ops::Deref for AlignedGranuleBitmap {
+    type Target = [AtomicU64; 64];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlignedGranuleBitmap {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Metadata header occupying the first 2,048 bytes (lines `0..8`) of every 64 KiB Immix block.
 #[repr(C, align(64))]
 pub struct BlockHeader {
     /// Index in the contiguous arena (`u32::MAX` for standalone slab blocks).
@@ -42,35 +86,35 @@ pub struct BlockHeader {
     pub span_blocks: u32,
     /// Lifecycle state (`BLOCK_STATE_*`).
     pub state: AtomicU8,
-    /// Generation (`GEN_YOUNG` or `GEN_OLD`).
+    /// Generation (`GEN_YOUNG`, `GEN_OLD`, or `GEN_MIXED`).
     pub generation: AtomicU8,
     /// Survival count in young collections before promotion.
     pub age: AtomicU8,
     /// True if any object in this block has `HAS_DROP_BIT` or `HANDLE_REGISTERED_BIT`.
     pub has_drop_objects: AtomicBool,
-    /// True if a `GEN_OLD` block has young objects allocated into its recycled free-line holes.
-    pub has_young_allocs: AtomicBool,
+    /// Green Tea 8 KiB page-queued bitmask (bit `p` in `0..8` set while page `p` is queued).
+    pub page_queued: AtomicU8,
     /// Monotonic GC cycle ID during which this block is participating in sweep (`0` if not).
-    pub sweep_cycle_id: AtomicU32,
+    pub sweep_cycle_id: AtomicU64,
     /// For Arena LOS head blocks: monotonic `cycle_id` when this LOS object was last marked.
-    pub los_marked_cycle_id: AtomicU32,
+    pub los_marked_cycle_id: AtomicU64,
     /// Post-`RootScan` G1-TAMS birth cycle ID (`0` if born before `RootScan` completed).
     /// Blocks with `tams_cycle_id >= cur_cycle` are implicitly black and skipped by marking/SATB.
-    pub tams_cycle_id: AtomicU32,
+    pub tams_cycle_id: AtomicU64,
     /// High-water mark of non-zero payload bytes written past `BLOCK_HEADER_SIZE` (0 = guaranteed zeroed).
     pub dirty_payload_end: AtomicU32,
-    /// Total charged bytes allocated in this block (for fast O(1) sweep refund when empty).
-    pub charged_bytes: AtomicUsize,
     /// Total object count allocated in this block (for statistics).
     pub object_count: AtomicU32,
-    /// Exact promoted `GEN_OLD` object count in this block (for O(1) mixed-block young sweeps).
-    pub old_object_count: AtomicU32,
-    /// Exact promoted `GEN_OLD` charged bytes in this block (for O(1) mixed-block young sweeps).
-    pub old_charged_bytes: AtomicUsize,
+    /// Total charged bytes allocated in this block (for fast O(1) sweep refund when empty).
+    pub charged_bytes: AtomicUsize,
     /// Exact surviving object count tallied during `sweep_cycle_id`.
     pub cycle_live_objects: AtomicU32,
+    /// Pinned old-generation live object count preserved across Young sweeps in `GEN_MIXED` blocks.
+    pub old_live_objects: AtomicU32,
     /// Exact surviving charged bytes tallied during `sweep_cycle_id`.
     pub cycle_live_bytes: AtomicUsize,
+    /// Pinned old-generation charged bytes preserved across Young sweeps in `GEN_MIXED` blocks.
+    pub old_charged_bytes: AtomicUsize,
     /// Lazily allocated side list of objects requiring drop/finalize/handle cleanup.
     pub(crate) drop_list: AtomicPtr<DropList>,
     /// Immutable-during-allocation bitmap of live lines from the last completed sweep
@@ -79,21 +123,25 @@ pub struct BlockHeader {
     /// Live-line bitmap populated by the currently running GC mark phase
     /// (4 × u64 = 256 lines = 32 B). Never read by TLAB hole scanning.
     pub curr_line_bitmap: [AtomicU64; 4],
-    /// Bitmap of usable lines (`FIRST_USABLE_LINE..LINES_PER_BLOCK`) occupied by promoted
-    /// `GEN_OLD` objects (4 × u64 = 256 lines = 32 B). Disjoint from recycled young hole lines.
+    /// Pinned old-generation live lines in `GEN_MIXED` blocks (4 × u64 = 32 B).
     pub old_line_bitmap: [AtomicU64; 4],
     /// Inline generational card table (`CARD_DIRTY = 0`, `CARD_CLEAN = 1`) for Wasm32/Miri.
     pub cards: [AtomicU8; CARDS_PER_BLOCK],
     /// 1 bit per 16-byte granule (`4096` bits = 512 B) recording valid object starts for
     /// O(1) dirty-card scanning in old blocks and O(1) interior-pointer validation.
-    pub obj_start_bitmap: [AtomicU64; 64],
-    /// 1 bit per 16-byte granule (`4096` bits = 512 B) recording cycle-scoped liveness marks.
-    /// Zeroed at the start of every cycle so wraparound/stale marks are impossible and marking
-    /// never dirties object headers!
-    pub mark_bitmap: [AtomicU64; 64],
+    pub obj_start_bitmap: AlignedGranuleBitmap,
+    /// Green Tea `seen` bitmap: 1 bit per 16-byte granule (`4096` bits = 512 B, 1 cache line
+    /// per 8 KiB page). Zeroed at cycle start so marking never dirties object headers.
+    pub mark_bitmap: AlignedGranuleBitmap,
+    /// Green Tea `scanned` bitmap: 1 bit per 16-byte granule (`4096` bits = 512 B, 1 cache line
+    /// per 8 KiB page). `seen & !scanned` yields exact unscanned objects in ascending order.
+    pub scanned_bitmap: AlignedGranuleBitmap,
 }
 
 const _: () = assert!(size_of::<BlockHeader>() <= BLOCK_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(BlockHeader, obj_start_bitmap).is_multiple_of(64));
+const _: () = assert!(core::mem::offset_of!(BlockHeader, mark_bitmap).is_multiple_of(64));
+const _: () = assert!(core::mem::offset_of!(BlockHeader, scanned_bitmap).is_multiple_of(64));
 
 /// Byte offset of [`BlockHeader::obj_start_bitmap`] within every 64 KiB Immix block
 /// (exported for inline Cranelift JIT allocation).
@@ -125,17 +173,17 @@ impl BlockHeader {
         self.generation = AtomicU8::new(GEN_YOUNG);
         self.age = AtomicU8::new(0);
         self.has_drop_objects = AtomicBool::new(false);
-        self.has_young_allocs = AtomicBool::new(false);
-        self.sweep_cycle_id = AtomicU32::new(0);
-        self.los_marked_cycle_id = AtomicU32::new(0);
-        self.tams_cycle_id = AtomicU32::new(0);
+        self.page_queued = AtomicU8::new(0);
+        self.sweep_cycle_id = AtomicU64::new(0);
+        self.los_marked_cycle_id = AtomicU64::new(0);
+        self.tams_cycle_id = AtomicU64::new(0);
         self.dirty_payload_end = AtomicU32::new(0);
         self.charged_bytes = AtomicUsize::new(0);
         self.object_count = AtomicU32::new(0);
-        self.old_object_count = AtomicU32::new(0);
-        self.old_charged_bytes = AtomicUsize::new(0);
         self.cycle_live_objects = AtomicU32::new(0);
+        self.old_live_objects = AtomicU32::new(0);
         self.cycle_live_bytes = AtomicUsize::new(0);
+        self.old_charged_bytes = AtomicUsize::new(0);
         self.drop_list = AtomicPtr::new(std::ptr::null_mut());
         // Reserve header lines `0..FIRST_USABLE_LINE` in `prev_line_bitmap`.
         self.prev_line_bitmap = [
@@ -159,10 +207,13 @@ impl BlockHeader {
         for card in &mut self.cards {
             *card = AtomicU8::new(CARD_CLEAN);
         }
-        for word in &mut self.obj_start_bitmap {
+        for word in &mut self.obj_start_bitmap.0 {
             *word = AtomicU64::new(0);
         }
-        for word in &mut self.mark_bitmap {
+        for word in &mut self.mark_bitmap.0 {
+            *word = AtomicU64::new(0);
+        }
+        for word in &mut self.scanned_bitmap.0 {
             *word = AtomicU64::new(0);
         }
     }
@@ -182,16 +233,16 @@ impl BlockHeader {
         self.generation.store(GEN_YOUNG, Ordering::Relaxed);
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
-        self.has_young_allocs.store(false, Ordering::Relaxed);
+        self.page_queued.store(0, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
-        self.old_object_count.store(0, Ordering::Relaxed);
-        self.old_charged_bytes.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
         self.los_marked_cycle_id.store(0, Ordering::Relaxed);
         self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.cycle_live_objects.store(0, Ordering::Relaxed);
+        self.old_live_objects.store(0, Ordering::Relaxed);
         self.cycle_live_bytes.store(0, Ordering::Relaxed);
+        self.old_charged_bytes.store(0, Ordering::Relaxed);
         self.prev_line_bitmap[0].store(HEADER_LINES_MASK, Ordering::Relaxed);
         self.prev_line_bitmap[1].store(0, Ordering::Relaxed);
         self.prev_line_bitmap[2].store(0, Ordering::Relaxed);
@@ -212,7 +263,7 @@ impl BlockHeader {
                 card.store(CARD_CLEAN, Ordering::Relaxed);
             }
         }
-        for word in &self.obj_start_bitmap {
+        for word in &self.obj_start_bitmap.0 {
             if word.load(Ordering::Relaxed) != 0 {
                 word.store(0, Ordering::Relaxed);
             }
@@ -232,16 +283,16 @@ impl BlockHeader {
         self.generation.store(GEN_YOUNG, Ordering::Relaxed);
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
-        self.has_young_allocs.store(false, Ordering::Relaxed);
+        self.page_queued.store(0, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
-        self.old_object_count.store(0, Ordering::Relaxed);
-        self.old_charged_bytes.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
         self.los_marked_cycle_id.store(0, Ordering::Relaxed);
         self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.cycle_live_objects.store(0, Ordering::Relaxed);
+        self.old_live_objects.store(0, Ordering::Relaxed);
         self.cycle_live_bytes.store(0, Ordering::Relaxed);
+        self.old_charged_bytes.store(0, Ordering::Relaxed);
         self.prev_line_bitmap[0].store(HEADER_LINES_MASK, Ordering::Relaxed);
         self.state.store(BLOCK_STATE_ALLOCATING, Ordering::Release);
     }
@@ -253,10 +304,10 @@ impl BlockHeader {
         self.generation.store(GEN_YOUNG, Ordering::Relaxed);
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
-        self.has_young_allocs.store(false, Ordering::Relaxed);
+        self.page_queued.store(0, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
-        self.old_object_count.store(0, Ordering::Relaxed);
+        self.old_live_objects.store(0, Ordering::Relaxed);
         self.old_charged_bytes.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
         self.los_marked_cycle_id.store(0, Ordering::Relaxed);
@@ -365,8 +416,11 @@ impl BlockHeader {
         }
     }
 
-    /// Atomically marks the 16-byte granule at `offset` in `mark_bitmap`.
+    /// Atomically marks the 16-byte granule at `offset` in `mark_bitmap` (`seen`).
     /// Returns `true` if this call won the `0 -> 1` transition.
+    ///
+    /// Uses `SeqCst` on the winning RMW to pair with Green Tea `page_queued` clearing
+    /// so no concurrent page scan can miss a newly seen granule.
     #[inline]
     pub fn try_mark_granule(&self, offset: usize) -> bool {
         let granule = offset >> crate::header::GRANULE_SHIFT;
@@ -378,7 +432,110 @@ impl BlockHeader {
         if (word.load(Ordering::Relaxed) & bit) != 0 {
             return false;
         }
-        (word.fetch_or(bit, Ordering::AcqRel) & bit) == 0
+        (word.fetch_or(bit, Ordering::SeqCst) & bit) == 0
+    }
+
+    /// Marks the 16-byte granule at `offset` as already scanned in `scanned_bitmap`
+    /// (used for the leaf-object fast path so Green Tea page scans skip primitive arrays
+    /// and reference-free instances without ever touching their headers).
+    #[inline]
+    pub fn mark_granule_scanned(&self, offset: usize) {
+        let granule = offset >> crate::header::GRANULE_SHIFT;
+        let word_idx = granule >> 6;
+        let bit = 1u64 << (granule & 63);
+        if let Some(word) = self.scanned_bitmap.get(word_idx)
+            && (word.load(Ordering::Relaxed) & bit) == 0
+        {
+            word.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    /// Atomically claims the Green Tea `page_queued` bit for 8 KiB `page_idx` (`0..8`).
+    /// Returns `true` iff this call transitioned the bit `0 -> 1` and should enqueue the page.
+    #[inline]
+    pub fn try_enqueue_page(&self, page_idx: usize) -> bool {
+        debug_assert!(page_idx < MARK_PAGES_PER_BLOCK);
+        let bit = 1u8 << page_idx;
+        if (self.page_queued.load(Ordering::SeqCst) & bit) != 0 {
+            return false;
+        }
+        (self.page_queued.fetch_or(bit, Ordering::SeqCst) & bit) == 0
+    }
+
+    /// Clears the Green Tea `page_queued` bit for `page_idx` with `SeqCst` ordering BEFORE
+    /// reading the page's `mark_bitmap` words, guaranteeing any concurrent discovery either
+    /// becomes visible in the ensuing scan or sees `page_queued == 0` and re-enqueues the page.
+    #[inline]
+    pub fn clear_page_queued(&self, page_idx: usize) {
+        debug_assert!(page_idx < MARK_PAGES_PER_BLOCK);
+        let bit = 1u8 << page_idx;
+        self.page_queued.fetch_and(!bit, Ordering::SeqCst);
+    }
+
+    /// Computes a SIMD `seen & !scanned` snapshot for an entire 8 KiB Green Tea page
+    /// (1 cache line = 8 × `u64`), returning `(diff_words, has_any)` before claiming bits.
+    #[inline]
+    #[must_use]
+    pub fn snapshot_page_unscanned(&self, page_idx: usize) -> ([u64; 8], bool) {
+        let base = page_idx * MARK_WORDS_PER_PAGE;
+        let mut seen = [0u64; 8];
+        let mut scanned = [0u64; 8];
+        for i in 0..MARK_WORDS_PER_PAGE {
+            let wi = base + i;
+            if let (Some(ms), Some(ss), Some(sd), Some(cd)) = (
+                self.mark_bitmap.get(wi),
+                self.scanned_bitmap.get(wi),
+                seen.get_mut(i),
+                scanned.get_mut(i),
+            ) {
+                *sd = ms.load(Ordering::SeqCst);
+                *cd = ss.load(Ordering::Relaxed);
+            }
+        }
+        let mut diff = [0u64; 8];
+        let any = crate::simd::page_bitmap_diff(&seen, &scanned, &mut diff);
+        (diff, any)
+    }
+
+    /// Atomically claims one 64-granule word (`seen & !scanned`) inside `page_idx` (`word_in_page` in `0..8`),
+    /// using a precomputed candidate `diff` bitmask to skip zero words in O(1).
+    #[inline]
+    pub fn claim_unscanned_word_from_diff(
+        &self,
+        page_idx: usize,
+        word_in_page: usize,
+        diff: u64,
+    ) -> u64 {
+        if diff == 0 {
+            return 0;
+        }
+        let word_idx = page_idx * MARK_WORDS_PER_PAGE + word_in_page;
+        let Some(scan_slot) = self.scanned_bitmap.get(word_idx) else {
+            return 0;
+        };
+        let prev = scan_slot.fetch_or(diff, Ordering::AcqRel);
+        diff & !prev
+    }
+
+    /// Atomically claims one 64-granule word (`seen & !scanned`) inside `page_idx` (`word_in_page` in `0..8`).
+    /// Returns the exact bitmask of granules exclusively claimed by this worker for scanning.
+    #[inline]
+    pub fn claim_unscanned_word(&self, page_idx: usize, word_in_page: usize) -> u64 {
+        let word_idx = page_idx * MARK_WORDS_PER_PAGE + word_in_page;
+        let Some(mark_slot) = self.mark_bitmap.get(word_idx) else {
+            return 0;
+        };
+        let Some(scan_slot) = self.scanned_bitmap.get(word_idx) else {
+            return 0;
+        };
+        let seen = mark_slot.load(Ordering::SeqCst);
+        let scanned = scan_slot.load(Ordering::Relaxed);
+        let diff = seen & !scanned;
+        if diff == 0 {
+            return 0;
+        }
+        let prev = scan_slot.fetch_or(diff, Ordering::AcqRel);
+        diff & !prev
     }
 
     /// Returns `true` if the 16-byte granule at `offset` is marked in `mark_bitmap`.
@@ -393,10 +550,17 @@ impl BlockHeader {
             .is_some_and(|word| (word.load(Ordering::Acquire) & bit) != 0)
     }
 
-    /// Clears `mark_bitmap` before a new GC cycle begins (zero contention with mutators).
+    /// Clears `mark_bitmap`, `scanned_bitmap`, and `page_queued` before a new GC cycle begins
+    /// (zero contention with mutators).
     #[inline]
     pub fn clear_mark_bitmap(&self) {
-        for word in &self.mark_bitmap {
+        self.page_queued.store(0, Ordering::Relaxed);
+        for word in &self.mark_bitmap.0 {
+            if word.load(Ordering::Relaxed) != 0 {
+                word.store(0, Ordering::Relaxed);
+            }
+        }
+        for word in &self.scanned_bitmap.0 {
             if word.load(Ordering::Relaxed) != 0 {
                 word.store(0, Ordering::Relaxed);
             }
@@ -406,7 +570,7 @@ impl BlockHeader {
     /// Resets per-cycle mark bitmap, live tallies, and `curr_line_bitmap` before marking begins
     /// on a block participating in `cycle_id`'s sweep.
     #[inline]
-    pub fn prepare_for_cycle(&self, cycle_id: u32) {
+    pub fn prepare_for_cycle(&self, cycle_id: u64) {
         self.clear_mark_bitmap();
         self.tams_cycle_id.store(0, Ordering::Relaxed);
         self.cycle_live_objects.store(0, Ordering::Relaxed);
@@ -440,80 +604,6 @@ impl BlockHeader {
         self.prev_line_bitmap[3].store(lines[3], Ordering::Release);
     }
 
-    /// Snapshots `curr_line_bitmap` (usable lines only) into `old_line_bitmap`.
-    #[inline]
-    pub fn copy_curr_to_old_lines(&self) {
-        let lines = [
-            self.curr_line_bitmap[0].load(Ordering::Acquire) & !HEADER_LINES_MASK,
-            self.curr_line_bitmap[1].load(Ordering::Acquire),
-            self.curr_line_bitmap[2].load(Ordering::Acquire),
-            self.curr_line_bitmap[3].load(Ordering::Acquire),
-        ];
-        self.store_old_lines(lines);
-    }
-
-    /// Loads `old_line_bitmap` (usable lines only).
-    #[inline]
-    #[must_use]
-    pub fn load_old_lines(&self) -> [u64; 4] {
-        [
-            self.old_line_bitmap[0].load(Ordering::Acquire) & !HEADER_LINES_MASK,
-            self.old_line_bitmap[1].load(Ordering::Acquire),
-            self.old_line_bitmap[2].load(Ordering::Acquire),
-            self.old_line_bitmap[3].load(Ordering::Acquire),
-        ]
-    }
-
-    /// Stores `lines` (usable lines only) into `old_line_bitmap`.
-    #[inline]
-    pub fn store_old_lines(&self, lines: [u64; 4]) {
-        self.old_line_bitmap[0].store(lines[0] & !HEADER_LINES_MASK, Ordering::Release);
-        self.old_line_bitmap[1].store(lines[1], Ordering::Release);
-        self.old_line_bitmap[2].store(lines[2], Ordering::Release);
-        self.old_line_bitmap[3].store(lines[3], Ordering::Release);
-    }
-
-    /// Returns the union of `old_line_bitmap` and `curr_line_bitmap` (usable lines only).
-    #[inline]
-    #[must_use]
-    pub fn combine_old_and_curr_lines(&self) -> [u64; 4] {
-        [
-            (self.old_line_bitmap[0].load(Ordering::Acquire)
-                | self.curr_line_bitmap[0].load(Ordering::Acquire))
-                & !HEADER_LINES_MASK,
-            self.old_line_bitmap[1].load(Ordering::Acquire)
-                | self.curr_line_bitmap[1].load(Ordering::Acquire),
-            self.old_line_bitmap[2].load(Ordering::Acquire)
-                | self.curr_line_bitmap[2].load(Ordering::Acquire),
-            self.old_line_bitmap[3].load(Ordering::Acquire)
-                | self.curr_line_bitmap[3].load(Ordering::Acquire),
-        ]
-    }
-
-    /// Counts usable lines (`FIRST_USABLE_LINE..LINES_PER_BLOCK`) set in `lines`.
-    #[inline]
-    #[must_use]
-    pub const fn count_usable_lines(lines: [u64; 4]) -> usize {
-        ((lines[0] & !HEADER_LINES_MASK).count_ones()
-            + lines[1].count_ones()
-            + lines[2].count_ones()
-            + lines[3].count_ones()) as usize
-    }
-
-    /// Returns `true` if `line_idx` is occupied by promoted `GEN_OLD` objects.
-    #[inline]
-    #[must_use]
-    pub fn is_old_line(&self, line_idx: usize) -> bool {
-        if !(FIRST_USABLE_LINE..LINES_PER_BLOCK).contains(&line_idx) {
-            return false;
-        }
-        let word_idx = line_idx >> 6;
-        let bit = 1u64 << (line_idx & 63);
-        self.old_line_bitmap
-            .get(word_idx)
-            .is_some_and(|w| (w.load(Ordering::Acquire) & bit) != 0)
-    }
-
     /// Expands the 4 lines covered by `obj_start_bitmap[word_idx]` (`word_idx` in `0..64`)
     /// from `old_line_bitmap` into a 64-bit granule mask (`1` = old line, `0` = young hole line).
     #[inline]
@@ -526,20 +616,155 @@ impl BlockHeader {
             .old_line_bitmap
             .get(line_word_idx)
             .map_or(0, |w| (w.load(Ordering::Acquire) >> line_bit_shift) & 0xF);
-        let mut mask = 0u64;
-        if (nibble & 0b0001) != 0 {
-            mask |= 0x0000_0000_0000_FFFF;
+        NIBBLE_TO_GRANULE_MASK
+            .get(usize::try_from(nibble).unwrap_or(0))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Publishes `curr_line_bitmap | old_line_bitmap | HEADER_LINES_MASK` into `prev_line_bitmap`
+    /// at sweep completion for `GEN_MIXED` blocks so TLAB hole scanning skips both surviving
+    /// young lines and pinned old-generation lines.
+    #[inline]
+    pub fn publish_swept_lines_with_old(&self) {
+        for idx in 0..4 {
+            let curr = self
+                .curr_line_bitmap
+                .get(idx)
+                .map_or(0, |w| w.load(Ordering::Acquire));
+            let old = self
+                .old_line_bitmap
+                .get(idx)
+                .map_or(0, |w| w.load(Ordering::Acquire));
+            let mut bits = curr | old;
+            if idx == 0 {
+                bits |= HEADER_LINES_MASK;
+            }
+            if let Some(dst) = self.prev_line_bitmap.get(idx) {
+                dst.store(bits, Ordering::Release);
+            }
         }
-        if (nibble & 0b0010) != 0 {
-            mask |= 0x0000_0000_FFFF_0000;
+    }
+
+    /// Snapshots `curr_line_bitmap` and old-generation counts into `old_line_bitmap`,
+    /// `old_live_objects`, and `old_charged_bytes` when transitioning a sparse old block to `GEN_MIXED`.
+    #[inline]
+    pub fn snapshot_old_lines(&self, live_objects: usize, live_bytes: usize) {
+        for idx in 0..4 {
+            let mut bits = self
+                .curr_line_bitmap
+                .get(idx)
+                .map_or(0, |w| w.load(Ordering::Acquire));
+            if idx == 0 {
+                bits &= !HEADER_LINES_MASK;
+            }
+            if let Some(dst) = self.old_line_bitmap.get(idx) {
+                dst.store(bits, Ordering::Release);
+            }
         }
-        if (nibble & 0b0100) != 0 {
-            mask |= 0x0000_FFFF_0000_0000;
+        self.old_live_objects.store(
+            u32::try_from(live_objects).unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
+        self.old_charged_bytes.store(live_bytes, Ordering::Release);
+    }
+
+    /// Merges newly promoted young lines (`curr_line_bitmap`) into `old_line_bitmap` and updates
+    /// the pinned old-partition totals while keeping this block in `GEN_MIXED`.
+    #[inline]
+    pub fn merge_curr_into_old_lines(&self, total_old_objects: usize, total_old_bytes: usize) {
+        for idx in 0..4 {
+            let mut curr = self
+                .curr_line_bitmap
+                .get(idx)
+                .map_or(0, |w| w.load(Ordering::Acquire));
+            if idx == 0 {
+                curr &= !HEADER_LINES_MASK;
+            }
+            if let Some(dst) = self.old_line_bitmap.get(idx) {
+                let prev = dst.load(Ordering::Acquire);
+                dst.store(prev | curr, Ordering::Release);
+            }
         }
-        if (nibble & 0b1000) != 0 {
-            mask |= 0xFFFF_0000_0000_0000;
+        self.old_live_objects.store(
+            u32::try_from(total_old_objects).unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
+        self.old_charged_bytes
+            .store(total_old_bytes, Ordering::Release);
+    }
+
+    /// Clears `old_line_bitmap` and pinned old-generation counters when leaving `GEN_MIXED`.
+    #[inline]
+    pub fn clear_old_lines(&self) {
+        for w in &self.old_line_bitmap {
+            if w.load(Ordering::Relaxed) != 0 {
+                w.store(0, Ordering::Release);
+            }
+        }
+        self.old_live_objects.store(0, Ordering::Release);
+        self.old_charged_bytes.store(0, Ordering::Release);
+    }
+
+    /// Expands the 256-bit `old_line_bitmap` into a 4,096-bit granule preservation mask
+    /// (`64 × u64`) via a 16-entry nibble LUT so `simd::sweep_granule_bitmaps` preserves
+    /// all old-generation `obj_start_bitmap` bits in O(1) during `GEN_MIXED` Young sweep.
+    #[inline]
+    #[must_use]
+    pub fn expand_old_line_granule_mask(&self) -> [u64; 64] {
+        let lines = [
+            self.old_line_bitmap[0].load(Ordering::Acquire) & !HEADER_LINES_MASK,
+            self.old_line_bitmap[1].load(Ordering::Acquire),
+            self.old_line_bitmap[2].load(Ordering::Acquire),
+            self.old_line_bitmap[3].load(Ordering::Acquire),
+        ];
+        let mut mask = [0u64; 64];
+        for (w, dst) in mask.iter_mut().enumerate() {
+            let line_word = lines.get(w >> 4).copied().unwrap_or(0);
+            let nibble = ((line_word >> ((w & 15) * 4)) & 0xF) as usize;
+            *dst = NIBBLE_TO_GRANULE_MASK.get(nibble).copied().unwrap_or(0);
         }
         mask
+    }
+
+    /// Returns `true` if `line_idx` is pinned in `old_line_bitmap`.
+    #[inline]
+    #[must_use]
+    pub fn is_old_line(&self, line_idx: usize) -> bool {
+        if !(FIRST_USABLE_LINE..LINES_PER_BLOCK).contains(&line_idx) {
+            return false;
+        }
+        let word = self
+            .old_line_bitmap
+            .get(line_idx >> 6)
+            .map_or(0, |w| w.load(Ordering::Acquire));
+        (word & (1u64 << (line_idx & 63))) != 0
+    }
+
+    /// Counts usable lines (`FIRST_USABLE_LINE..LINES_PER_BLOCK`) marked in either
+    /// `curr_line_bitmap` or `old_line_bitmap` (for `GEN_MIXED` recycling and promotion).
+    #[must_use]
+    pub fn count_combined_live_lines(&self) -> usize {
+        let w0 = (self.curr_line_bitmap[0].load(Ordering::Acquire)
+            | self.old_line_bitmap[0].load(Ordering::Acquire))
+            & !HEADER_LINES_MASK;
+        let w1 = self.curr_line_bitmap[1].load(Ordering::Acquire)
+            | self.old_line_bitmap[1].load(Ordering::Acquire);
+        let w2 = self.curr_line_bitmap[2].load(Ordering::Acquire)
+            | self.old_line_bitmap[2].load(Ordering::Acquire);
+        let w3 = self.curr_line_bitmap[3].load(Ordering::Acquire)
+            | self.old_line_bitmap[3].load(Ordering::Acquire);
+        (w0.count_ones() + w1.count_ones() + w2.count_ones() + w3.count_ones()) as usize
+    }
+
+    /// Counts usable lines pinned in `old_line_bitmap`.
+    #[must_use]
+    pub fn count_old_lines(&self) -> usize {
+        let w0 = self.old_line_bitmap[0].load(Ordering::Acquire) & !HEADER_LINES_MASK;
+        let w1 = self.old_line_bitmap[1].load(Ordering::Acquire);
+        let w2 = self.old_line_bitmap[2].load(Ordering::Acquire);
+        let w3 = self.old_line_bitmap[3].load(Ordering::Acquire);
+        (w0.count_ones() + w1.count_ones() + w2.count_ones() + w3.count_ones()) as usize
     }
 
     /// Tallies one marked surviving object of `charged_bytes` in this block.
@@ -751,24 +976,25 @@ mod tests {
             generation: AtomicU8::new(GEN_YOUNG),
             age: AtomicU8::new(0),
             has_drop_objects: AtomicBool::new(false),
-            has_young_allocs: AtomicBool::new(false),
-            sweep_cycle_id: AtomicU32::new(0),
-            los_marked_cycle_id: AtomicU32::new(0),
-            tams_cycle_id: AtomicU32::new(0),
+            page_queued: AtomicU8::new(0),
+            sweep_cycle_id: AtomicU64::new(0),
+            los_marked_cycle_id: AtomicU64::new(0),
+            tams_cycle_id: AtomicU64::new(0),
             dirty_payload_end: AtomicU32::new(0),
-            charged_bytes: AtomicUsize::new(0),
             object_count: AtomicU32::new(0),
-            old_object_count: AtomicU32::new(0),
-            old_charged_bytes: AtomicUsize::new(0),
+            charged_bytes: AtomicUsize::new(0),
             cycle_live_objects: AtomicU32::new(0),
+            old_live_objects: AtomicU32::new(0),
             cycle_live_bytes: AtomicUsize::new(0),
+            old_charged_bytes: AtomicUsize::new(0),
             drop_list: AtomicPtr::new(std::ptr::null_mut()),
             prev_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
             curr_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
             old_line_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
             cards: std::array::from_fn(|_| AtomicU8::new(CARD_CLEAN)),
-            obj_start_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
-            mark_bitmap: std::array::from_fn(|_| AtomicU64::new(0)),
+            obj_start_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
+            mark_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
+            scanned_bitmap: AlignedGranuleBitmap(std::array::from_fn(|_| AtomicU64::new(0))),
         });
         blk.init(0, 1, BLOCK_STATE_FULL);
         blk
@@ -777,33 +1003,39 @@ mod tests {
     #[test]
     fn old_granule_mask_matches_exact_object_start_bits() {
         let blk = test_block();
-        // Mark line 6 (offset 1536, word 1, bits 32..48) and line 255 (offset 65280, word 63, bits 48..64).
+        // Mark line 8 (`FIRST_USABLE_LINE`, offset 2048, word 2, bits 0..16) and line 255
+        // (offset 65280, word 63, bits 48..64).
         blk.mark_lines(BLOCK_HEADER_SIZE, 32);
         blk.mark_lines(BLOCK_SIZE - 32, 32);
-        blk.copy_curr_to_old_lines();
+        blk.snapshot_old_lines(2, 64);
 
         assert!(blk.is_old_line(FIRST_USABLE_LINE));
         assert!(!blk.is_old_line(FIRST_USABLE_LINE + 1));
         assert!(blk.is_old_line(LINES_PER_BLOCK - 1));
-        assert_eq!(blk.old_granule_mask(1), 0x0000_FFFF_0000_0000);
+        assert_eq!(blk.old_granule_mask(2), 0x0000_0000_0000_FFFF);
         assert_eq!(blk.old_granule_mask(63), 0xFFFF_0000_0000_0000);
-        assert_eq!(blk.old_granule_mask(2), 0);
+        assert_eq!(blk.old_granule_mask(3), 0);
+        let expanded = blk.expand_old_line_granule_mask();
+        assert_eq!(expanded[2], blk.old_granule_mask(2));
+        assert_eq!(expanded[63], blk.old_granule_mask(63));
+        assert_eq!(expanded[3], 0);
     }
 
     #[test]
     fn find_free_hole_at_least_skips_small_holes() {
         let blk = test_block();
-        // Occupy line 7 (leaving a 1-line = 256 B hole at line 6, then a huge hole at 8..256).
-        blk.mark_lines(7 * super::super::LINE_SIZE, 32);
+        // Occupy line `FIRST_USABLE_LINE + 1` (leaving a 1-line = 256 B hole at `FIRST_USABLE_LINE`,
+        // then a large hole at `FIRST_USABLE_LINE + 2..LINES_PER_BLOCK`).
+        blk.mark_lines((FIRST_USABLE_LINE + 1) * super::super::LINE_SIZE, 32);
         blk.publish_swept_lines();
 
         assert_eq!(
             blk.find_free_hole_at_least(FIRST_USABLE_LINE, 256),
-            Some((6, 7))
+            Some((FIRST_USABLE_LINE, FIRST_USABLE_LINE + 1))
         );
         assert_eq!(
             blk.find_free_hole_at_least(FIRST_USABLE_LINE, 512),
-            Some((8, LINES_PER_BLOCK))
+            Some((FIRST_USABLE_LINE + 2, LINES_PER_BLOCK))
         );
     }
 }

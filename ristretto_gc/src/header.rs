@@ -445,13 +445,67 @@ impl TypeDescriptor {
     }
 }
 
+/// Precompiled GC scanning entry wrapping a [`TypeDescriptor`] with an inline 64-word
+/// pointer bitmap (Green Tea style) for zero-indirection SIMD instance scanning.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledTypeEntry {
+    pub descriptor: TypeDescriptor,
+    /// Bit `k` (`0..64`) is 1 iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds a
+    /// traceable strong reference field (excluding `Reference.referent`), covering up to 64
+    /// pointer-sized slots (512 bytes on 64-bit targets, 256 bytes on 32-bit targets).
+    pub ref_word_bitmap: u64,
+    /// `true` iff any traceable strong reference lies outside the inline 64-word bitmap
+    /// (`offset >= HEADER_SIZE + 64 * size_of::<HeapRef>()` or not `HeapRef`-aligned).
+    pub has_overflow_refs: bool,
+    /// `true` iff instances of this type can never hold traceable strong references.
+    pub is_leaf: bool,
+}
+
+impl CompiledTypeEntry {
+    fn from_descriptor(descriptor: TypeDescriptor) -> Self {
+        let mut ref_word_bitmap = 0u64;
+        let mut has_overflow_refs = false;
+        let is_leaf = match descriptor.kind {
+            FlatObjectKind::Instance => {
+                const REF_SLOT_SIZE: usize = size_of::<HeapRef>();
+                let skip_referent = descriptor.reference_kind.is_some();
+                let mut any_ref = false;
+                for &off in &descriptor.ref_offsets {
+                    if skip_referent && off == descriptor.referent_offset {
+                        continue;
+                    }
+                    any_ref = true;
+                    let off_usize = off as usize;
+                    if let Some(rel) = off_usize.checked_sub(HEADER_SIZE)
+                        && rel.is_multiple_of(REF_SLOT_SIZE)
+                        && (rel / REF_SLOT_SIZE) < 64
+                    {
+                        ref_word_bitmap |= 1u64 << (rel / REF_SLOT_SIZE);
+                    } else {
+                        has_overflow_refs = true;
+                    }
+                }
+                !any_ref
+            }
+            FlatObjectKind::PrimitiveArray { .. } => true,
+            FlatObjectKind::ReferenceArray => false,
+        };
+        Self {
+            descriptor,
+            ref_word_bitmap,
+            has_overflow_refs,
+            is_leaf,
+        }
+    }
+}
+
 const TYPE_PAGE_SIZE: usize = 256;
 const TYPE_DIR_SIZE: usize = 256;
 const MAX_TYPE_DIRS: usize = 256;
 const MAX_TYPE_IDS: usize = MAX_TYPE_DIRS * TYPE_DIR_SIZE * TYPE_PAGE_SIZE;
 
 struct TypePage {
-    entries: [AtomicPtr<TypeDescriptor>; TYPE_PAGE_SIZE],
+    entries: [AtomicPtr<CompiledTypeEntry>; TYPE_PAGE_SIZE],
 }
 
 impl TypePage {
@@ -563,7 +617,10 @@ impl TypeTable {
                     klass_owner: None,
                 };
                 if let Some(slot) = page.entries.get(id as usize) {
-                    slot.store(Box::into_raw(Box::new(desc)), Ordering::Release);
+                    slot.store(
+                        Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(desc))),
+                        Ordering::Release,
+                    );
                 }
             }
         }
@@ -651,15 +708,16 @@ impl TypeTable {
             .entries
             .get(slot_idx)
             .expect("TypeTable slot index verified within bounds");
-        let raw = Box::into_raw(Box::new(descriptor));
+        let raw = Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(descriptor)));
         slot.store(raw, Ordering::Release);
         id
     }
 
-    /// Lock-free O(1) lookup returning a direct reference to the registered [`TypeDescriptor`].
+    /// Lock-free O(1) lookup returning the precompiled GC entry (including inline 64-word
+    /// instance pointer bitmap and leaf flag).
     #[inline]
     #[must_use]
-    pub fn get(&self, id: u32) -> Option<&TypeDescriptor> {
+    pub(crate) fn get_compiled(&self, id: u32) -> Option<&CompiledTypeEntry> {
         let index = id as usize;
         let page_total = index / TYPE_PAGE_SIZE;
         let dir_idx = page_total / TYPE_DIR_SIZE;
@@ -681,8 +739,15 @@ impl TypeTable {
         if desc_ptr.is_null() {
             return None;
         }
-        // SAFETY: published `TypeDescriptor` is immutable and lives until `TypeTable::drop`.
+        // SAFETY: published `CompiledTypeEntry` is immutable and lives until `TypeTable::drop`.
         Some(unsafe { &*desc_ptr })
+    }
+
+    /// Lock-free O(1) lookup returning a direct reference to the registered [`TypeDescriptor`].
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: u32) -> Option<&TypeDescriptor> {
+        self.get_compiled(id).map(|entry| &entry.descriptor)
     }
 
     /// Invokes `f` with the registered descriptor for `id`, if present (lock-free).
@@ -991,5 +1056,42 @@ mod tests {
         assert!(last_id > 65_536);
         let desc = table.get(last_id).expect("descriptor beyond 65k cap");
         assert_eq!(desc.klass_token, target_count);
+    }
+
+    #[test]
+    fn compiled_type_entry_uses_heap_ref_slot_stride() {
+        let slot = size_of::<HeapRef>();
+        let off0 = u32::try_from(HEADER_SIZE).expect("header fits u32");
+        let off1 = u32::try_from(HEADER_SIZE + slot).expect("slot 1 fits u32");
+        let off3 = u32::try_from(HEADER_SIZE + 3 * slot).expect("slot 3 fits u32");
+        let entry = CompiledTypeEntry::from_descriptor(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: u32::try_from(HEADER_SIZE + 4 * slot).expect("size fits u32"),
+            ref_offsets: Box::new([off0, off1, off3]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 1,
+            klass_owner: None,
+        });
+        assert!(!entry.is_leaf);
+        assert!(!entry.has_overflow_refs);
+        assert_eq!(
+            entry.ref_word_bitmap,
+            (1u64 << 0) | (1u64 << 1) | (1u64 << 3)
+        );
+
+        let overflow_off = u32::try_from(HEADER_SIZE + 64 * slot).expect("slot 64 fits u32");
+        let overflow_entry = CompiledTypeEntry::from_descriptor(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: u32::try_from(HEADER_SIZE + 65 * slot).expect("size fits u32"),
+            ref_offsets: Box::new([off0, overflow_off]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 2,
+            klass_owner: None,
+        });
+        assert!(!overflow_entry.is_leaf);
+        assert!(overflow_entry.has_overflow_refs);
+        assert_eq!(overflow_entry.ref_word_bitmap, 1u64 << 0);
     }
 }

@@ -7,8 +7,9 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::header::{HEADER_SIZE, ObjectHeader, align_granule};
+use portable_atomic::AtomicU64;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// First card index covering usable object payload (`1536 / 512 == 3`).
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
@@ -29,9 +30,9 @@ pub(crate) struct ExternalLosEntry {
     pub payload_offset: usize,
     pub generation: u8,
     pub age: u8,
-    pub born_cycle_id: u32,
-    pub tams_cycle_id: u32,
-    pub marked_cycle_id: AtomicU32,
+    pub born_cycle_id: u64,
+    pub tams_cycle_id: u64,
+    pub marked_cycle_id: AtomicU64,
     pub dirty_card: AtomicBool,
 }
 
@@ -47,7 +48,7 @@ pub(crate) struct ArenaLosSpan {
     pub start_block: usize,
     pub span_blocks: usize,
     pub charged_bytes: usize,
-    pub born_cycle_id: u32,
+    pub born_cycle_id: u64,
 }
 
 impl Arena {
@@ -66,8 +67,8 @@ impl Arena {
         total_size: usize,
         align: usize,
         charged_bytes: usize,
-        born_cycle_id: u32,
-        tams_cycle_id: u32,
+        born_cycle_id: u64,
+        tams_cycle_id: u64,
     ) -> Result<(*mut ObjectHeader, bool, bool)> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         if align <= HEADER_SIZE {
@@ -113,7 +114,7 @@ impl Arena {
             age: 0,
             born_cycle_id,
             tams_cycle_id,
-            marked_cycle_id: AtomicU32::new(0),
+            marked_cycle_id: AtomicU64::new(0),
             dirty_card: AtomicBool::new(false),
         };
         self.external_los
@@ -133,8 +134,8 @@ impl Arena {
         span_blocks: usize,
         aligned_obj_bytes: usize,
         charged_bytes: usize,
-        born_cycle_id: u32,
-        tams_cycle_id: u32,
+        born_cycle_id: u64,
+        tams_cycle_id: u64,
     ) -> Option<(*mut ObjectHeader, bool)> {
         let mut state = self
             .contiguous
@@ -402,7 +403,6 @@ impl Arena {
         dirty_len: usize,
         selective: bool,
     ) {
-        const CLEAN_WORD: u64 = u64::from_ne_bytes([CARD_CLEAN; 8]);
         let first_card = block_idx * CARDS_PER_BLOCK;
         let has_cards = first_card + CARDS_PER_BLOCK <= self.card_table_len;
         if selective && has_cards {
@@ -419,25 +419,21 @@ impl Arena {
                 }
             }
             let blk_u8 = blk.cast::<u8>();
-            let mut c = 0usize;
-            while c + 8 <= CARDS_PER_BLOCK {
-                // SAFETY: `first_card + c + 8 <= self.card_table_len`.
-                let word = unsafe {
-                    u64::from_ne_bytes([
-                        (&*self.card_table_ptr.add(first_card + c)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 1)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 2)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 3)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 4)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 5)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 6)).load(Ordering::Relaxed),
-                        (&*self.card_table_ptr.add(first_card + c + 7)).load(Ordering::Relaxed),
-                    ])
-                };
-                if word != CLEAN_WORD {
-                    self.zero_dirty_card_group(blk_u8, first_card, c);
-                }
-                c += 8;
+            // SAFETY: `first_card + FIRST_PAYLOAD_CARD .. first_card + CARDS_PER_BLOCK` lies in `card_table_ptr`.
+            let payload_cards = unsafe { self.card_table_ptr.add(first_card + FIRST_PAYLOAD_CARD) };
+            let payload_card_count = CARDS_PER_BLOCK - FIRST_PAYLOAD_CARD;
+            // SAFETY: exclusively owned dead block; SIMD skips clean runs and zeroes only dirty 512 B cards.
+            unsafe {
+                crate::simd::visit_dirty_cards(
+                    payload_cards,
+                    payload_card_count,
+                    CARD_CLEAN,
+                    |rel| {
+                        let card_in_blk = FIRST_PAYLOAD_CARD + rel;
+                        std::ptr::write_bytes(blk_u8.add(card_in_blk * CARD_SIZE), 0, CARD_SIZE);
+                        (&*payload_cards.add(rel)).store(CARD_CLEAN, Ordering::Relaxed);
+                    },
+                );
             }
         } else {
             if dirty_len > 0 {
@@ -462,26 +458,6 @@ impl Arena {
         }
     }
 
-    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-    #[inline]
-    fn zero_dirty_card_group(&self, blk_u8: *mut u8, first_card: usize, base_card: usize) {
-        for off in 0..8 {
-            let card_in_blk = base_card + off;
-            if card_in_blk < FIRST_PAYLOAD_CARD {
-                continue;
-            }
-            // SAFETY: `first_card + card_in_blk < self.card_table_len`.
-            let slot = unsafe { &*self.card_table_ptr.add(first_card + card_in_blk) };
-            if slot.load(Ordering::Relaxed) != CARD_CLEAN {
-                // SAFETY: `card_in_blk` lies in `FIRST_PAYLOAD_CARD..CARDS_PER_BLOCK`.
-                unsafe {
-                    std::ptr::write_bytes(blk_u8.add(card_in_blk * CARD_SIZE), 0, CARD_SIZE);
-                }
-                slot.store(CARD_CLEAN, Ordering::Relaxed);
-            }
-        }
-    }
-
     /// Single-pass O(N) in-place sweep of Arena LOS spans (Native Unix).
     ///
     /// Dead spans whose objects have neither `Drop` nor handle registration (100% of Java arrays!)
@@ -496,7 +472,7 @@ impl Arena {
     pub(crate) fn sweep_arena_los_spans(
         &self,
         is_full: bool,
-        cur_cycle: u32,
+        cur_cycle: u64,
         promotion_age: usize,
         types: &crate::header::TypeTable,
     ) -> (usize, usize, usize, Vec<(ArenaLosSpan, *mut ObjectHeader)>) {
@@ -540,6 +516,16 @@ impl Arena {
             }
             let marked = blk_ref.los_marked_cycle_id.load(Ordering::Acquire) == cur_cycle;
             if marked {
+                // Clear stale birth/TAMS cycle stamps once the span has survived past birth.
+                if span.born_cycle_id != 0 && span.born_cycle_id < cur_cycle {
+                    if let Some(slot) = state.active_los_spans.get_mut(idx) {
+                        slot.born_cycle_id = 0;
+                    }
+                    blk_ref.sweep_cycle_id.store(0, Ordering::Relaxed);
+                }
+                if blk_ref.tams_cycle_id.load(Ordering::Relaxed) < cur_cycle {
+                    blk_ref.tams_cycle_id.store(0, Ordering::Relaxed);
+                }
                 if generation == GEN_YOUNG {
                     let next_age = blk_ref
                         .age
@@ -663,7 +649,7 @@ impl Arena {
 
     /// Atomically marks an external LOS entry with `cycle_id`, returning `true` if newly marked
     /// (and `false` for G1-TAMS newborn entries born during or after `cycle_id`).
-    pub(crate) fn try_mark_external_los(&self, header: *mut ObjectHeader, cycle_id: u32) -> bool {
+    pub(crate) fn try_mark_external_los(&self, header: *mut ObjectHeader, cycle_id: u64) -> bool {
         let los = self
             .external_los
             .lock()
@@ -680,7 +666,7 @@ impl Arena {
     }
 
     /// Returns true if an external LOS entry is live for `cycle_id` (born in this cycle or marked).
-    pub(crate) fn is_external_los_live(&self, header: *mut ObjectHeader, cycle_id: u32) -> bool {
+    pub(crate) fn is_external_los_live(&self, header: *mut ObjectHeader, cycle_id: u64) -> bool {
         let los = self
             .external_los
             .lock()

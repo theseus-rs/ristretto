@@ -1,0 +1,1097 @@
+//! SIMD-assisted scanning kernels for Green Tea marking, sweeping, and card-table scans.
+//!
+//! Uses pure stable `std::arch` intrinsics with runtime feature detection on `x86_64`
+//! (`AVX-512F+BW+VL` -> `AVX2` -> `SSE2`), compile-time `aarch64` NEON and `wasm32` `simd128`
+//! where enabled, and a portable scalar fallback for Miri and other architectures.
+
+use crate::header::ObjectHeader;
+use portable_atomic::AtomicU64;
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+/// Detected SIMD tier on `x86_64` (cached once in an atomic byte).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const TIER_UNINIT: u8 = 0;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const TIER_SSE2: u8 = 1;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const TIER_AVX2: u8 = 2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const TIER_AVX512: u8 = 3;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+static X86_SIMD_TIER: AtomicU8 = AtomicU8::new(TIER_UNINIT);
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn x86_simd_tier() -> u8 {
+    let cached = X86_SIMD_TIER.load(Ordering::Relaxed);
+    if cached != TIER_UNINIT {
+        return cached;
+    }
+    let detected = if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+    {
+        TIER_AVX512
+    } else if std::arch::is_x86_feature_detected!("avx2") {
+        TIER_AVX2
+    } else {
+        TIER_SSE2
+    };
+    X86_SIMD_TIER.store(detected, Ordering::Relaxed);
+    detected
+}
+
+// ===========================================================================
+// Kernel 1: Green Tea 8 KiB Page `seen & !scanned` Diff (8 × u64 = 64 bytes)
+// ===========================================================================
+
+/// Computes `out[i] = seen[i] & !scanned[i]` across an 8-word (64-byte cache-line)
+/// Green Tea marking page bitmap, returning `true` iff at least one unscanned bit exists.
+#[inline]
+#[must_use]
+pub(crate) fn page_bitmap_diff(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        match x86_simd_tier() {
+            TIER_AVX512 => {
+                // SAFETY: `x86_simd_tier()` verified AVX-512F support on this CPU.
+                unsafe { page_bitmap_diff_avx512(seen, scanned, out) }
+            }
+            TIER_AVX2 => {
+                // SAFETY: `x86_simd_tier()` verified AVX2 support on this CPU.
+                unsafe { page_bitmap_diff_avx2(seen, scanned, out) }
+            }
+            _ => {
+                // SAFETY: SSE2 is baseline on all `x86_64` CPUs.
+                unsafe { page_bitmap_diff_sse2(seen, scanned, out) }
+            }
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: NEON is enabled on this `aarch64` target.
+        unsafe { page_bitmap_diff_neon(seen, scanned, out) }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        // SAFETY: `simd128` is enabled on this `wasm32` target.
+        unsafe { page_bitmap_diff_wasm(seen, scanned, out) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+    )))]
+    page_bitmap_diff_scalar(seen, scanned, out)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn page_bitmap_diff_scalar(
+    seen: &[u64; 8],
+    scanned: &[u64; 8],
+    out: &mut [u64; 8],
+) -> bool {
+    let mut acc = 0u64;
+    for i in 0..8 {
+        if let (Some(&s), Some(&sc), Some(dst)) = (seen.get(i), scanned.get(i), out.get_mut(i)) {
+            let d = s & !sc;
+            *dst = d;
+            acc |= d;
+        }
+    }
+    acc != 0
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn page_bitmap_diff_avx512(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    use std::arch::x86_64::{
+        _mm512_andnot_si512, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_test_epi64_mask,
+    };
+    // SAFETY: arrays are 64 bytes (`[u64; 8]`).
+    unsafe {
+        let v_seen = _mm512_loadu_si512(seen.as_ptr().cast());
+        let v_scanned = _mm512_loadu_si512(scanned.as_ptr().cast());
+        let diff = _mm512_andnot_si512(v_scanned, v_seen);
+        _mm512_storeu_si512(out.as_mut_ptr().cast(), diff);
+        _mm512_test_epi64_mask(diff, diff) != 0
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn page_bitmap_diff_avx2(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    use std::arch::x86_64::{
+        _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
+        _mm256_testz_si256,
+    };
+    // SAFETY: arrays are 64 bytes (`2 × 32 B`).
+    unsafe {
+        let s0 = _mm256_loadu_si256(seen.as_ptr().cast());
+        let c0 = _mm256_loadu_si256(scanned.as_ptr().cast());
+        let d0 = _mm256_andnot_si256(c0, s0);
+        _mm256_storeu_si256(out.as_mut_ptr().cast(), d0);
+
+        let s1 = _mm256_loadu_si256(seen.as_ptr().add(4).cast());
+        let c1 = _mm256_loadu_si256(scanned.as_ptr().add(4).cast());
+        let d1 = _mm256_andnot_si256(c1, s1);
+        _mm256_storeu_si256(out.as_mut_ptr().add(4).cast(), d1);
+
+        let any = _mm256_or_si256(d0, d1);
+        _mm256_testz_si256(any, any) == 0
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "sse2")]
+unsafe fn page_bitmap_diff_sse2(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    use std::arch::x86_64::{
+        _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_setzero_si128, _mm_storeu_si128,
+    };
+    // SAFETY: arrays are 64 bytes (`4 × 16 B`).
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        for chunk in 0..4 {
+            let off = chunk * 2;
+            let s = _mm_loadu_si128(seen.as_ptr().add(off).cast());
+            let c = _mm_loadu_si128(scanned.as_ptr().add(off).cast());
+            let d = _mm_andnot_si128(c, s);
+            _mm_storeu_si128(out.as_mut_ptr().add(off).cast(), d);
+            acc = _mm_or_si128(acc, d);
+        }
+        let zero = _mm_setzero_si128();
+        _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) != 0xFFFF
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+unsafe fn page_bitmap_diff_neon(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    use std::arch::aarch64::{
+        vbicq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64, vorrq_u64, vst1q_u64,
+    };
+    // SAFETY: arrays are 64 bytes (`4 × 16 B`).
+    unsafe {
+        let mut acc = vdupq_n_u64(0);
+        for chunk in 0..4 {
+            let off = chunk * 2;
+            let s = vld1q_u64(seen.as_ptr().add(off));
+            let c = vld1q_u64(scanned.as_ptr().add(off));
+            let d = vbicq_u64(s, c);
+            vst1q_u64(out.as_mut_ptr().add(off), d);
+            acc = vorrq_u64(acc, d);
+        }
+        (vgetq_lane_u64::<0>(acc) | vgetq_lane_u64::<1>(acc)) != 0
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[target_feature(enable = "simd128")]
+unsafe fn page_bitmap_diff_wasm(seen: &[u64; 8], scanned: &[u64; 8], out: &mut [u64; 8]) -> bool {
+    use std::arch::wasm32::{
+        i64x2_splat, v128_andnot, v128_any_true, v128_load, v128_or, v128_store,
+    };
+    // SAFETY: arrays are 64 bytes (`4 × 16 B`).
+    unsafe {
+        let mut acc = i64x2_splat(0);
+        for chunk in 0..4 {
+            let off = chunk * 2;
+            let s = v128_load(seen.as_ptr().add(off).cast());
+            let c = v128_load(scanned.as_ptr().add(off).cast());
+            let d = v128_andnot(s, c);
+            v128_store(out.as_mut_ptr().add(off).cast(), d);
+            acc = v128_or(acc, d);
+        }
+        v128_any_true(acc)
+    }
+}
+
+// ===========================================================================
+// Kernel 2: 64-Word Sweep Bitmap Cleanup (`starts & (marks | preserve)`)
+// ===========================================================================
+
+/// Computes `out_live[i] = starts[i] & (marks[i] | preserve[i])` across all 64 words (512 B)
+/// of a block's granule bitmaps, writing changed words back to `starts`.
+pub(crate) fn sweep_granule_bitmaps(
+    starts: &[AtomicU64; 64],
+    marks: &[AtomicU64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    let mut s_buf = [0u64; 64];
+    let mut m_buf = [0u64; 64];
+    for i in 0..64 {
+        if let (Some(s_slot), Some(m_slot), Some(s_dst), Some(m_dst)) = (
+            starts.get(i),
+            marks.get(i),
+            s_buf.get_mut(i),
+            m_buf.get_mut(i),
+        ) {
+            *s_dst = s_slot.load(Ordering::Acquire);
+            *m_dst = m_slot.load(Ordering::Acquire);
+        }
+    }
+    sweep_bitmaps_compute(&s_buf, &m_buf, preserve, out_live);
+    for i in 0..64 {
+        if let (Some(&prev), Some(&live), Some(s_slot)) =
+            (s_buf.get(i), out_live.get(i), starts.get(i))
+            && live != prev
+        {
+            s_slot.store(live, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn sweep_bitmaps_compute(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        match x86_simd_tier() {
+            TIER_AVX512 => {
+                // SAFETY: `x86_simd_tier()` verified AVX-512F support.
+                unsafe {
+                    sweep_bitmaps_avx512(starts, marks, preserve, out_live);
+                }
+            }
+            TIER_AVX2 => {
+                // SAFETY: `x86_simd_tier()` verified AVX2 support.
+                unsafe {
+                    sweep_bitmaps_avx2(starts, marks, preserve, out_live);
+                }
+            }
+            _ => {
+                sweep_bitmaps_scalar(starts, marks, preserve, out_live);
+            }
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: NEON is enabled on `aarch64`.
+        unsafe {
+            sweep_bitmaps_neon(starts, marks, preserve, out_live);
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        // SAFETY: `simd128` is enabled on `wasm32`.
+        unsafe {
+            sweep_bitmaps_wasm(starts, marks, preserve, out_live);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+    )))]
+    sweep_bitmaps_scalar(starts, marks, preserve, out_live);
+}
+
+pub(crate) fn sweep_bitmaps_scalar(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    for i in 0..64 {
+        let s = starts.get(i).copied().unwrap_or(0);
+        let m = marks.get(i).copied().unwrap_or(0);
+        let p = preserve.and_then(|arr| arr.get(i).copied()).unwrap_or(0);
+        if let Some(dst) = out_live.get_mut(i) {
+            *dst = s & (m | p);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn sweep_bitmaps_avx512(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_or_si512, _mm512_storeu_si512,
+    };
+    // SAFETY: 64 × u64 = 8 × 64-byte AVX-512 vectors.
+    unsafe {
+        for chunk in 0..8 {
+            let off = chunk * 8;
+            let s = _mm512_loadu_si512(starts.as_ptr().add(off).cast());
+            let mut m = _mm512_loadu_si512(marks.as_ptr().add(off).cast());
+            if let Some(p_arr) = preserve {
+                let p = _mm512_loadu_si512(p_arr.as_ptr().add(off).cast());
+                m = _mm512_or_si512(m, p);
+            }
+            _mm512_storeu_si512(
+                out_live.as_mut_ptr().add(off).cast(),
+                _mm512_and_si512(s, m),
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn sweep_bitmaps_avx2(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
+    };
+    // SAFETY: 64 × u64 = 16 × 32-byte AVX2 vectors.
+    unsafe {
+        for chunk in 0..16 {
+            let off = chunk * 4;
+            let s = _mm256_loadu_si256(starts.as_ptr().add(off).cast());
+            let mut m = _mm256_loadu_si256(marks.as_ptr().add(off).cast());
+            if let Some(p_arr) = preserve {
+                let p = _mm256_loadu_si256(p_arr.as_ptr().add(off).cast());
+                m = _mm256_or_si256(m, p);
+            }
+            _mm256_storeu_si256(
+                out_live.as_mut_ptr().add(off).cast(),
+                _mm256_and_si256(s, m),
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+unsafe fn sweep_bitmaps_neon(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    use std::arch::aarch64::{vandq_u64, vld1q_u64, vorrq_u64, vst1q_u64};
+    // SAFETY: 64 × u64 = 32 × 16-byte NEON vectors.
+    unsafe {
+        for chunk in 0..32 {
+            let off = chunk * 2;
+            let s = vld1q_u64(starts.as_ptr().add(off));
+            let mut m = vld1q_u64(marks.as_ptr().add(off));
+            if let Some(p_arr) = preserve {
+                let p = vld1q_u64(p_arr.as_ptr().add(off));
+                m = vorrq_u64(m, p);
+            }
+            vst1q_u64(out_live.as_mut_ptr().add(off), vandq_u64(s, m));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[target_feature(enable = "simd128")]
+unsafe fn sweep_bitmaps_wasm(
+    starts: &[u64; 64],
+    marks: &[u64; 64],
+    preserve: Option<&[u64; 64]>,
+    out_live: &mut [u64; 64],
+) {
+    use std::arch::wasm32::{v128_and, v128_load, v128_or, v128_store};
+    // SAFETY: 64 × u64 = 32 × 16-byte wasm simd128 vectors.
+    unsafe {
+        for chunk in 0..32 {
+            let off = chunk * 2;
+            let s = v128_load(starts.as_ptr().add(off).cast());
+            let mut m = v128_load(marks.as_ptr().add(off).cast());
+            if let Some(p_arr) = preserve {
+                let p = v128_load(p_arr.as_ptr().add(off).cast());
+                m = v128_or(m, p);
+            }
+            v128_store(out_live.as_mut_ptr().add(off).cast(), v128_and(s, m));
+        }
+    }
+}
+
+// ===========================================================================
+// Kernel 3: Bulk Dirty-Card Scanner (64 / 32 / 16 cards per iteration)
+// ===========================================================================
+
+/// Scans `len` card bytes starting at `cards`, invoking `on_dirty(rel_idx)` for every card
+/// whose byte value differs from `clean_byte`.
+///
+/// # Safety
+/// `cards` must be valid for reads of `len` contiguous `AtomicU8` card slots.
+pub(crate) unsafe fn visit_dirty_cards(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    mut on_dirty: impl FnMut(usize),
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        match x86_simd_tier() {
+            TIER_AVX512 => {
+                // SAFETY: caller guarantees `cards..cards+len` readable; AVX-512BW verified.
+                unsafe {
+                    visit_dirty_cards_avx512(cards, len, clean_byte, &mut on_dirty);
+                }
+            }
+            TIER_AVX2 => {
+                // SAFETY: caller guarantees `cards..cards+len` readable; AVX2 verified.
+                unsafe {
+                    visit_dirty_cards_avx2(cards, len, clean_byte, &mut on_dirty);
+                }
+            }
+            _ => {
+                // SAFETY: caller guarantees `cards..cards+len` readable; SSE2 is baseline.
+                unsafe {
+                    visit_dirty_cards_sse2(cards, len, clean_byte, &mut on_dirty);
+                }
+            }
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: caller guarantees `cards..cards+len` readable; NEON enabled.
+        unsafe {
+            visit_dirty_cards_neon(cards, len, clean_byte, &mut on_dirty);
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        // SAFETY: caller guarantees `cards..cards+len` readable; simd128 enabled.
+        unsafe {
+            visit_dirty_cards_wasm(cards, len, clean_byte, &mut on_dirty);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+        all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+    )))]
+    // SAFETY: caller guarantees `cards..cards+len` readable.
+    unsafe {
+        visit_dirty_cards_scalar(cards, len, clean_byte, &mut on_dirty);
+    }
+}
+
+pub(crate) unsafe fn visit_dirty_cards_scalar(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    let clean_word = u64::from_ne_bytes([clean_byte; 8]);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let word = unsafe {
+            u64::from_ne_bytes([
+                (&*cards.add(i)).load(Ordering::Relaxed),
+                (&*cards.add(i + 1)).load(Ordering::Relaxed),
+                (&*cards.add(i + 2)).load(Ordering::Relaxed),
+                (&*cards.add(i + 3)).load(Ordering::Relaxed),
+                (&*cards.add(i + 4)).load(Ordering::Relaxed),
+                (&*cards.add(i + 5)).load(Ordering::Relaxed),
+                (&*cards.add(i + 6)).load(Ordering::Relaxed),
+                (&*cards.add(i + 7)).load(Ordering::Relaxed),
+            ])
+        };
+        if word != clean_word {
+            std::sync::atomic::fence(Ordering::Acquire);
+            for off in 0..8 {
+                // SAFETY: `i + off < len`.
+                if unsafe { (&*cards.add(i + off)).load(Ordering::Relaxed) } != clean_byte {
+                    on_dirty(i + off);
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        if unsafe { (&*cards.add(i)).load(Ordering::Acquire) } != clean_byte {
+            on_dirty(i);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn visit_dirty_cards_avx512(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    use std::arch::x86_64::{_mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_set1_epi8};
+    // SAFETY: `i + 64 <= len` bounds every 64-byte unaligned load.
+    unsafe {
+        let clean = _mm512_set1_epi8(clean_byte.cast_signed());
+        let mut i = 0usize;
+        while i + 64 <= len {
+            let v = _mm512_loadu_si512(cards.add(i).cast());
+            let mut dirty_mask = _mm512_cmpneq_epi8_mask(v, clean);
+            if dirty_mask != 0 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                while dirty_mask != 0 {
+                    let bit = dirty_mask.trailing_zeros() as usize;
+                    dirty_mask &= dirty_mask - 1;
+                    on_dirty(i + bit);
+                }
+            }
+            i += 64;
+        }
+        if i < len {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn visit_dirty_cards_avx2(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    use std::arch::x86_64::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+    // SAFETY: `i + 32 <= len` bounds every 32-byte unaligned load.
+    unsafe {
+        let clean = _mm256_set1_epi8(clean_byte.cast_signed());
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let v = _mm256_loadu_si256(cards.add(i).cast());
+            let eq_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, clean)).cast_unsigned();
+            let mut dirty_mask = !eq_mask;
+            if dirty_mask != 0 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                while dirty_mask != 0 {
+                    let bit = dirty_mask.trailing_zeros() as usize;
+                    dirty_mask &= dirty_mask - 1;
+                    on_dirty(i + bit);
+                }
+            }
+            i += 32;
+        }
+        if i < len {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "sse2")]
+unsafe fn visit_dirty_cards_sse2(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    // SAFETY: `i + 16 <= len` bounds every 16-byte unaligned load.
+    unsafe {
+        let clean = _mm_set1_epi8(clean_byte.cast_signed());
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = _mm_loadu_si128(cards.add(i).cast());
+            let eq_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, clean)).cast_unsigned();
+            let mut dirty_mask = (!eq_mask) & 0xFFFF;
+            if dirty_mask != 0 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                while dirty_mask != 0 {
+                    let bit = dirty_mask.trailing_zeros() as usize;
+                    dirty_mask &= dirty_mask - 1;
+                    on_dirty(i + bit);
+                }
+            }
+            i += 16;
+        }
+        if i < len {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+unsafe fn visit_dirty_cards_neon(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8};
+    // SAFETY: `i + 16 <= len` bounds every 16-byte load.
+    unsafe {
+        let clean = vdupq_n_u8(clean_byte);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = vld1q_u8(cards.add(i).cast());
+            let eq = vceqq_u8(v, clean);
+            if vminvq_u8(eq) == 0 {
+                for off in 0..16 {
+                    if (&*cards.add(i + off)).load(Ordering::Acquire) != clean_byte {
+                        on_dirty(i + off);
+                    }
+                }
+            }
+            i += 16;
+        }
+        if i < len {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[target_feature(enable = "simd128")]
+unsafe fn visit_dirty_cards_wasm(
+    cards: *const AtomicU8,
+    len: usize,
+    clean_byte: u8,
+    on_dirty: &mut impl FnMut(usize),
+) {
+    use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
+    // SAFETY: `i + 16 <= len` bounds every 16-byte load.
+    unsafe {
+        let clean = u8x16_splat(clean_byte);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = v128_load(cards.add(i).cast());
+            let eq_mask = u32::from(u8x16_bitmask(u8x16_eq(v, clean)));
+            let mut dirty_mask = (!eq_mask) & 0xFFFF;
+            if dirty_mask != 0 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                while dirty_mask != 0 {
+                    let bit = dirty_mask.trailing_zeros() as usize;
+                    dirty_mask &= dirty_mask - 1;
+                    on_dirty(i + bit);
+                }
+            }
+            i += 16;
+        }
+        if i < len {
+            visit_dirty_cards_scalar(cards.add(i), len - i, clean_byte, &mut |rel| {
+                on_dirty(i + rel);
+            });
+        }
+    }
+}
+
+// ===========================================================================
+// Kernel 4: Non-Null Reference Array & Inline Instance Pointer-Bitmap Scanner
+// ===========================================================================
+
+/// Scans `len` contiguous `AtomicPtr<ObjectHeader>` reference slots using SIMD non-null
+/// filtering, invoking `on_non_null(child)` for every non-null reference (with `Acquire` fence).
+///
+/// # Safety
+/// `slots` must point to `len` valid, aligned `AtomicPtr<ObjectHeader>` elements.
+pub(crate) unsafe fn scan_ref_slots(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    mut on_non_null: impl FnMut(*mut ObjectHeader),
+) {
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(miri)))]
+    {
+        match x86_simd_tier() {
+            TIER_AVX512 => {
+                // SAFETY: caller guarantees `slots..slots+len` readable; AVX-512F verified.
+                unsafe {
+                    scan_ref_slots_avx512(slots, len, &mut on_non_null);
+                }
+            }
+            TIER_AVX2 => {
+                // SAFETY: caller guarantees `slots..slots+len` readable; AVX2 verified.
+                unsafe {
+                    scan_ref_slots_avx2(slots, len, &mut on_non_null);
+                }
+            }
+            _ => {
+                // SAFETY: caller guarantees `slots..slots+len` readable; SSE2 is baseline.
+                unsafe {
+                    scan_ref_slots_sse2(slots, len, &mut on_non_null);
+                }
+            }
+        }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    {
+        // SAFETY: caller guarantees `slots..slots+len` readable; NEON enabled.
+        unsafe {
+            scan_ref_slots_neon(slots, len, &mut on_non_null);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_pointer_width = "64", not(miri)),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon",
+            not(miri)
+        )
+    )))]
+    // SAFETY: caller guarantees `slots..slots+len` readable.
+    unsafe {
+        scan_ref_slots_scalar(slots, len, &mut on_non_null);
+    }
+}
+
+pub(crate) unsafe fn scan_ref_slots_scalar(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    let mut i = 0usize;
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len`.
+        let (c0, c1, c2, c3) = unsafe {
+            (
+                (&*slots.add(i)).load(Ordering::Relaxed),
+                (&*slots.add(i + 1)).load(Ordering::Relaxed),
+                (&*slots.add(i + 2)).load(Ordering::Relaxed),
+                (&*slots.add(i + 3)).load(Ordering::Relaxed),
+            )
+        };
+        if ((c0 as usize) | (c1 as usize) | (c2 as usize) | (c3 as usize)) != 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            for child in [c0, c1, c2, c3] {
+                if !child.is_null() {
+                    on_non_null(child);
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        let child = unsafe { (&*slots.add(i)).load(Ordering::Acquire) };
+        if !child.is_null() {
+            on_non_null(child);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_ref_slots_avx512(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_test_epi64_mask};
+    // SAFETY: `i + 8 <= len` bounds every 64-byte load of 8 pointers.
+    unsafe {
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let v = _mm512_loadu_si512(slots.add(i).cast());
+            let mut non_null = _mm512_test_epi64_mask(v, v);
+            if non_null != 0 {
+                while non_null != 0 {
+                    let lane = non_null.trailing_zeros() as usize;
+                    non_null &= non_null - 1;
+                    let child = (&*slots.add(i + lane)).load(Ordering::Acquire);
+                    if !child.is_null() {
+                        on_non_null(child);
+                    }
+                }
+            }
+            i += 8;
+        }
+        if i < len {
+            scan_ref_slots_scalar(slots.add(i), len - i, on_non_null);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_ref_slots_avx2(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    use std::arch::x86_64::{
+        _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_movemask_pd,
+        _mm256_setzero_si256,
+    };
+    // SAFETY: `i + 4 <= len` bounds every 32-byte load of 4 pointers.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = _mm256_loadu_si256(slots.add(i).cast());
+            let eq_mask = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v, zero)));
+            let mut non_null = (!eq_mask.cast_unsigned()) & 0xF;
+            if non_null != 0 {
+                while non_null != 0 {
+                    let lane = non_null.trailing_zeros() as usize;
+                    non_null &= non_null - 1;
+                    let child = (&*slots.add(i + lane)).load(Ordering::Acquire);
+                    if !child.is_null() {
+                        on_non_null(child);
+                    }
+                }
+            }
+            i += 4;
+        }
+        if i < len {
+            scan_ref_slots_scalar(slots.add(i), len - i, on_non_null);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(miri)))]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_ref_slots_sse2(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    use std::arch::x86_64::{
+        _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
+    };
+    // SAFETY: `i + 2 <= len` bounds every 16-byte load of 2 pointers.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut i = 0usize;
+        while i + 2 <= len {
+            let v = _mm_loadu_si128(slots.add(i).cast());
+            let eq32 = _mm_movemask_epi8(_mm_cmpeq_epi32(v, zero)).cast_unsigned();
+            if eq32 != 0xFFFF {
+                if (eq32 & 0x00FF) != 0x00FF {
+                    let c0 = (&*slots.add(i)).load(Ordering::Acquire);
+                    if !c0.is_null() {
+                        on_non_null(c0);
+                    }
+                }
+                if (eq32 & 0xFF00) != 0xFF00 {
+                    let c1 = (&*slots.add(i + 1)).load(Ordering::Acquire);
+                    if !c1.is_null() {
+                        on_non_null(c1);
+                    }
+                }
+            }
+            i += 2;
+        }
+        if i < len {
+            let c = (&*slots.add(i)).load(Ordering::Acquire);
+            if !c.is_null() {
+                on_non_null(c);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_pointer_width = "64",
+    target_feature = "neon",
+    not(miri)
+))]
+#[target_feature(enable = "neon")]
+unsafe fn scan_ref_slots_neon(
+    slots: *const AtomicPtr<ObjectHeader>,
+    len: usize,
+    on_non_null: &mut impl FnMut(*mut ObjectHeader),
+) {
+    use std::arch::aarch64::{vgetq_lane_u64, vld1q_u64};
+    // SAFETY: `i + 2 <= len` bounds every 16-byte load.
+    unsafe {
+        let mut i = 0usize;
+        while i + 2 <= len {
+            let v = vld1q_u64(slots.add(i).cast());
+            let a = vgetq_lane_u64::<0>(v);
+            let b = vgetq_lane_u64::<1>(v);
+            if (a | b) != 0 {
+                if a != 0 {
+                    let c0 = (&*slots.add(i)).load(Ordering::Acquire);
+                    if !c0.is_null() {
+                        on_non_null(c0);
+                    }
+                }
+                if b != 0 {
+                    let c1 = (&*slots.add(i + 1)).load(Ordering::Acquire);
+                    if !c1.is_null() {
+                        on_non_null(c1);
+                    }
+                }
+            }
+            i += 2;
+        }
+        if i < len {
+            let c = (&*slots.add(i)).load(Ordering::Acquire);
+            if !c.is_null() {
+                on_non_null(c);
+            }
+        }
+    }
+}
+
+/// Scans an instance's payload using its precomputed 64-word inline pointer bitmap
+/// (`bit k == 1` iff `payload + k * size_of::<HeapRef>()` holds a traceable strong reference).
+///
+/// Exploits Java's reference-first field packing (`InstanceLayout`): when the low `N >= 4`
+/// bits of `ref_word_bitmap` form a contiguous prefix (the common case for classes with
+/// multiple reference fields), dispatches directly to [`scan_ref_slots`] for SIMD filtering
+/// before walking any remaining sparse high bits via `trailing_zeros()`.
+///
+/// # Safety
+/// Every set bit `k` in `ref_word_bitmap` must identify a valid aligned `AtomicPtr<ObjectHeader>`
+/// at `payload_words.add(k)`.
+#[inline]
+pub(crate) unsafe fn scan_instance_ref_bitmap(
+    payload_words: *const AtomicPtr<ObjectHeader>,
+    mut ref_word_bitmap: u64,
+    mut on_non_null: impl FnMut(*mut ObjectHeader),
+) {
+    // Fast SIMD path for contiguous leading reference prefix (`>= 4` packed ref fields).
+    let leading_ones = ref_word_bitmap.trailing_ones() as usize;
+    if leading_ones >= 4 {
+        // SAFETY: bits `0..leading_ones` are all set in `ref_word_bitmap`.
+        unsafe {
+            scan_ref_slots(payload_words, leading_ones, &mut on_non_null);
+        }
+        if leading_ones == 64 {
+            return;
+        }
+        ref_word_bitmap &= !((1u64 << leading_ones) - 1);
+    }
+    while ref_word_bitmap != 0 {
+        let word_idx = ref_word_bitmap.trailing_zeros() as usize;
+        ref_word_bitmap &= ref_word_bitmap - 1;
+        // SAFETY: `word_idx` is a validated reference field word slot.
+        let child = unsafe { (&*payload_words.add(word_idx)).load(Ordering::Acquire) };
+        if !child.is_null() {
+            on_non_null(child);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_bitmap_diff_matches_scalar_reference() {
+        let patterns: [([u64; 8], [u64; 8]); 4] = [
+            ([0; 8], [0; 8]),
+            ([u64::MAX; 8], [u64::MAX; 8]),
+            (
+                [1, 0, 0xF0F0, 0xAAAA_5555, 0, 1 << 63, 0xFF, 0x1234],
+                [1, 0, 0x00F0, 0x0000_5555, 0, 0, 0xFF, 0x0200],
+            ),
+            ([0, 0, 0, 0, 0, 0, 0, 1 << 63], [0; 8]),
+        ];
+        for (seen, scanned) in patterns {
+            let mut out_simd = [0u64; 8];
+            let mut out_scalar = [0u64; 8];
+            let any_simd = page_bitmap_diff(&seen, &scanned, &mut out_simd);
+            let any_scalar = page_bitmap_diff_scalar(&seen, &scanned, &mut out_scalar);
+            assert_eq!(any_simd, any_scalar);
+            assert_eq!(out_simd, out_scalar);
+        }
+    }
+
+    #[test]
+    fn sweep_bitmaps_matches_scalar_reference_with_and_without_preserve() {
+        let starts: [u64; 64] =
+            std::array::from_fn(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let marks: [u64; 64] =
+            std::array::from_fn(|i| (i as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let preserve: [u64; 64] =
+            std::array::from_fn(|i| if i % 3 == 0 { 0xFFFF_0000_FFFF_0000 } else { 0 });
+
+        for opt in [None, Some(&preserve)] {
+            let mut out_simd = [0u64; 64];
+            let mut out_scalar = [0u64; 64];
+            sweep_bitmaps_compute(&starts, &marks, opt, &mut out_simd);
+            sweep_bitmaps_scalar(&starts, &marks, opt, &mut out_scalar);
+            assert_eq!(out_simd, out_scalar);
+        }
+    }
+
+    #[test]
+    fn dirty_card_scan_matches_scalar_across_lengths_and_positions() {
+        for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 137] {
+            let cards: Vec<AtomicU8> = (0..len)
+                .map(|i| {
+                    let dirty = i == 0 || i + 1 == len || i % 17 == 5 || i == 63 || i == 64;
+                    AtomicU8::new(u8::from(!dirty))
+                })
+                .collect();
+            let mut simd_hits = Vec::new();
+            let mut scalar_hits = Vec::new();
+            // SAFETY: `cards` has `len` valid contiguous `AtomicU8` elements.
+            unsafe {
+                visit_dirty_cards(cards.as_ptr(), len, 1, |idx| simd_hits.push(idx));
+                visit_dirty_cards_scalar(cards.as_ptr(), len, 1, &mut |idx| scalar_hits.push(idx));
+            }
+            assert_eq!(simd_hits, scalar_hits, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn ref_slot_scan_and_instance_bitmap_match_scalar() {
+        let fake_objs = [0u128; 20];
+        let base_ptr = fake_objs.as_ptr();
+        let slots: Vec<AtomicPtr<ObjectHeader>> = (0..19usize)
+            .map(|i| {
+                if i % 3 == 1 || i == 18 {
+                    // SAFETY: `i < fake_objs.len()` and `u128` has 16-byte alignment matching `ObjectHeader`.
+                    let ptr = unsafe { base_ptr.add(i).cast_mut().cast::<ObjectHeader>() };
+                    AtomicPtr::new(ptr)
+                } else {
+                    AtomicPtr::new(std::ptr::null_mut())
+                }
+            })
+            .collect();
+
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 19] {
+            let mut simd_out = Vec::new();
+            let mut scalar_out = Vec::new();
+            // SAFETY: `len <= slots.len()`.
+            unsafe {
+                scan_ref_slots(slots.as_ptr(), len, |p| simd_out.push(p as usize));
+                scan_ref_slots_scalar(slots.as_ptr(), len, &mut |p| scalar_out.push(p as usize));
+            }
+            assert_eq!(simd_out, scalar_out, "mismatch at len={len}");
+        }
+
+        // Instance bitmap test (contiguous prefix of 6 fields + sparse high bit at 18).
+        let bitmap: u64 = 0b0011_1111 | (1u64 << 18);
+        let mut found = Vec::new();
+        // SAFETY: all set bits in `bitmap` are `< slots.len()`.
+        unsafe {
+            scan_instance_ref_bitmap(slots.as_ptr(), bitmap, |p| found.push(p as usize));
+        }
+        let expected: Vec<usize> = [1usize, 4, 18]
+            .into_iter()
+            .filter_map(|idx| slots.get(idx).map(|s| s.load(Ordering::Relaxed) as usize))
+            .collect();
+        assert_eq!(found, expected);
+    }
+}

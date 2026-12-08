@@ -1431,6 +1431,16 @@ impl ristretto_types::Thread for Thread {
         })
     }
 
+    fn verify_class<'a>(
+        &'a self,
+        class: &'a Arc<Class>,
+    ) -> ristretto_types::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let vm = self.vm()?;
+            self.verify_class_if_needed(&vm, class).await
+        })
+    }
+
     fn invoke<'a>(
         &'a self,
         class: &'a str,

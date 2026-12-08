@@ -168,6 +168,10 @@ pub const FRAME_ROOT_CAPACITY: usize = 4096;
 /// Maximum logical arguments (including an instance receiver) supported by the compiled call ABI.
 pub const CALL_ARGUMENT_CAPACITY: usize = 255;
 
+/// Maximum bytecode byte offset eligible for fast JIT compilation (matching `HotSpot`'s
+/// `-XX:HugeMethodLimit=8000`) so giant one-shot resource/table initializers stay interpreted.
+pub const HUGE_METHOD_BYTECODE_LIMIT: usize = 8000;
+
 /// Returns `Some(CompilationRejection)` explaining why `method` cannot be compiled by the JIT on
 /// this target, or `None` if it is eligible for compilation.
 #[must_use]
@@ -241,6 +245,12 @@ pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<Compi
         });
     }
     for (bci, ins) in Instruction::with_offsets(instructions) {
+        if bci >= HUGE_METHOD_BYTECODE_LIMIT {
+            return Some(CompilationRejection {
+                reason: "huge_method",
+                bytecode: Some((bci, ins.code())),
+            });
+        }
         if matches!(
             ins,
             Instruction::Jsr(_)

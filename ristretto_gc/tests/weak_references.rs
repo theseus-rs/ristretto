@@ -99,7 +99,8 @@ fn minor_collections_skip_promoted_weak_referents() -> Result<()> {
             .full_collection_interval(usize::MAX)
             .build(),
     );
-    let targets: Vec<_> = (0..1000).map(|i| Gc::new(&gc, i).into_rooted()).collect();
+    let count: i32 = if cfg!(miri) { 64 } else { 1000 };
+    let targets: Vec<_> = (0..count).map(|i| Gc::new(&gc, i).into_rooted()).collect();
     let weak: Vec<_> = targets
         .iter()
         .map(|target| GcWeak::new(target, ReferenceKind::Weak, 0))

@@ -30,10 +30,13 @@ pub mod handles;
 pub mod handshake;
 #[doc(hidden)]
 pub mod header;
+mod histogram;
 mod identity;
+mod pacing;
 #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
 pub mod pause_recorder;
 mod root_guard;
+mod simd;
 #[doc(hidden)]
 pub mod sync;
 #[doc(hidden)]
@@ -42,10 +45,13 @@ mod trace_owner;
 mod weak;
 
 pub use collector::{
-    CollectionKind, GarbageCollector, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
+    CollectionKind, GarbageCollector, HeapOwner, HeapVerificationReport, SchedulingStatistics,
+    Trace, TraceProgress,
 };
 pub use config::{Configuration, ConfigurationBuilder, GcRecord, Statistics};
-pub use diagnostics::{Diagnostics, TimingStatistics};
+pub use diagnostics::{
+    CYCLE_SUMMARY_RING_CAPACITY, CycleSummary, CycleTriggerReason, Diagnostics, TimingStatistics,
+};
 pub use error::{Error, Result};
 pub use finalizer::Finalize;
 pub use gc::Gc;
@@ -58,6 +64,7 @@ pub use header::{
     TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
     TypeDescriptor, TypeTable, align_granule,
 };
+pub use histogram::LatencyHistogramSnapshot;
 pub use identity::ObjectId;
 pub use root_guard::GcRootGuard;
 pub use tlab::{ExecutionContext, Tlab};

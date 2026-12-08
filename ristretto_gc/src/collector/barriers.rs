@@ -1,4 +1,7 @@
-use super::{BarrierState, CollectionKind, GarbageCollector, HandlePtr, MarkWork, Trace, lock};
+use super::{
+    BarrierState, ChunkWork, CollectionKind, GarbageCollector, HandlePtr, MARK_BARRIERS_SWEEPING,
+    Trace, lock,
+};
 use crate::arena::{BLOCK_MASK, BlockHeader, DropEntry, GEN_OLD, ValidatedHeader};
 use crate::gc::Gc;
 use crate::handles::GlobalRootSlot;
@@ -7,6 +10,12 @@ use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+enum SweepLiveness {
+    Live,
+    Dead,
+    StaleCycle,
+}
 
 impl GarbageCollector {
     /// Combined generational card-mark + SATB pre-write barrier for flat JVM reference stores.
@@ -144,29 +153,44 @@ impl GarbageCollector {
         self.try_root_header_addr(header_addr, None, check_header)
     }
 
-    fn is_validated_header_live_in_active_sweep(&self, validated: &ValidatedHeader<'_>) -> bool {
-        let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
-        if cycle_id == 0 {
-            return true;
+    fn check_validated_header_in_sweep(
+        &self,
+        validated: &ValidatedHeader<'_>,
+        sweep_cycle_id: u64,
+        sweep_kind: CollectionKind,
+    ) -> SweepLiveness {
+        if sweep_cycle_id == 0 {
+            return SweepLiveness::Live;
         }
-        let kind = if self.active_kind.load(Ordering::Acquire) != 0 {
-            CollectionKind::Full
-        } else {
-            CollectionKind::Young
-        };
-        match validated {
+        let live = match validated {
             ValidatedHeader::ExternalLos(entry) => {
-                (kind == CollectionKind::Young && entry.generation == GEN_OLD)
-                    || entry.born_cycle_id >= cycle_id
-                    || entry.marked_cycle_id.load(Ordering::Acquire) == cycle_id
+                (sweep_kind == CollectionKind::Young && entry.generation == GEN_OLD)
+                    || entry.born_cycle_id >= sweep_cycle_id
+                    || entry.marked_cycle_id.load(Ordering::Acquire) == sweep_cycle_id
             }
             #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
             ValidatedHeader::Contiguous(header) => {
-                Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
+                Self::is_live_for_cycle_non_external(*header, sweep_kind, sweep_cycle_id)
             }
             ValidatedHeader::Slab(header) => {
-                Self::is_live_for_cycle_non_external(*header, kind, cycle_id)
+                Self::is_live_for_cycle_non_external(*header, sweep_kind, sweep_cycle_id)
             }
+        };
+        if live {
+            return SweepLiveness::Live;
+        }
+        // Dekker SeqCst fence against `finish_sweep_and_close_cycle` clearing `SWEEPING` and
+        // `begin_cycle_locked` advancing `active_cycle_id` before zeroing `mark_bitmap`:
+        // if `sweep_cycle_id` is no longer the active sweeping cycle, the unmarked observation
+        // may belong to a newly started cycle whose mark bitmaps were just cleared, so retry.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let still_same_sweep =
+            (self.active_mark_barriers.load(Ordering::Acquire) & MARK_BARRIERS_SWEEPING) != 0
+                && self.active_cycle_id.load(Ordering::Acquire) == sweep_cycle_id;
+        if still_same_sweep {
+            SweepLiveness::Dead
+        } else {
+            SweepLiveness::StaleCycle
         }
     }
 
@@ -179,7 +203,15 @@ impl GarbageCollector {
         expected_id: Option<ObjectId>,
         check_header: impl Fn(&ObjectHeader) -> bool,
     ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
-        let initial_state = self.begin_mark_barrier_or_sweep_state();
+        enum Attempt<'a> {
+            Rooted(
+                *mut ObjectHeader,
+                GlobalRootSlot,
+                Option<super::MarkBarrier<'a>>,
+            ),
+            Retry,
+        }
+
         let matches_header = |header: *mut ObjectHeader| -> bool {
             // SAFETY: caller validated `header` inside an active Immix block/LOS span or locked
             // slab/external-LOS entry and rejected doomed objects when sweeping is active.
@@ -193,48 +225,69 @@ impl GarbageCollector {
             check_header(hdr)
         };
 
-        let (header, slot, late_barrier) =
-            self.arena.with_validated_header(header_addr, |validated| {
+        loop {
+            let initial_state = self.begin_mark_barrier_or_sweep_state();
+            let attempt = self.arena.with_validated_header(header_addr, |validated| {
                 let header = validated.header();
                 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
                 let is_contiguous = matches!(validated, ValidatedHeader::Contiguous(_));
                 #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
                 let is_contiguous = false;
 
-                if matches!(initial_state, BarrierState::Sweeping)
-                    && !self.is_validated_header_live_in_active_sweep(&validated)
-                {
-                    return None;
+                if let BarrierState::Sweeping { cycle_id, kind } = initial_state {
+                    match self.check_validated_header_in_sweep(&validated, cycle_id, kind) {
+                        SweepLiveness::Live => {}
+                        SweepLiveness::Dead => return None,
+                        SweepLiveness::StaleCycle => return Some(Attempt::Retry),
+                    }
                 }
                 if !matches_header(header) {
                     return None;
                 }
                 let slot = self.insert_global_root(header);
                 if matches!(initial_state, BarrierState::Marking(_)) {
-                    return Some((header, slot, None));
+                    return Some(Attempt::Rooted(header, slot, None));
                 }
                 let post_state = self.begin_mark_barrier_or_sweep_state();
-                let still_valid = (!is_contiguous
-                    || (self.arena.is_active_header(header) && matches_header(header)))
-                    && (!matches!(post_state, BarrierState::Sweeping)
-                        || self.is_validated_header_live_in_active_sweep(&validated));
-                if !still_valid {
+                if is_contiguous && !(self.arena.is_active_header(header) && matches_header(header))
+                {
                     let _ = self.global_roots.remove(slot);
                     return None;
                 }
+                if let BarrierState::Sweeping { cycle_id, kind } = post_state {
+                    match self.check_validated_header_in_sweep(&validated, cycle_id, kind) {
+                        SweepLiveness::Live => {}
+                        SweepLiveness::Dead => {
+                            let _ = self.global_roots.remove(slot);
+                            return None;
+                        }
+                        SweepLiveness::StaleCycle => {
+                            let _ = self.global_roots.remove(slot);
+                            return Some(Attempt::Retry);
+                        }
+                    }
+                }
                 let late = match post_state {
                     BarrierState::Marking(guard) => Some(guard),
-                    BarrierState::Idle | BarrierState::Sweeping => None,
+                    BarrierState::Idle | BarrierState::Sweeping { .. } => None,
                 };
-                Some((header, slot, late))
+                Some(Attempt::Rooted(header, slot, late))
             })?;
 
-        if matches!(initial_state, BarrierState::Marking(_)) || late_barrier.is_some() {
-            self.enqueue_mark_root(header);
+            match attempt {
+                Attempt::Retry => {
+                    drop(initial_state);
+                }
+                Attempt::Rooted(header, slot, late_barrier) => {
+                    if matches!(initial_state, BarrierState::Marking(_)) || late_barrier.is_some() {
+                        self.enqueue_mark_root(header);
+                    }
+                    drop(late_barrier);
+                    drop(initial_state);
+                    return Some((header, slot));
+                }
+            }
         }
-        drop(late_barrier);
-        drop(initial_state);
-        Some((header, slot))
     }
 
     #[inline]
@@ -248,6 +301,7 @@ impl GarbageCollector {
 
     #[cold]
     fn satb_record_slow(&self, header: *mut ObjectHeader) {
+        let barrier_start = self.diagnostics_timestamp();
         let cycle_id = self.active_cycle_id.load(Ordering::Acquire);
         if cycle_id == 0 {
             return;
@@ -295,6 +349,11 @@ impl GarbageCollector {
         // publication guarantees SATB records emitted after `execute_remark`'s handshake
         // (including from detached mutator threads) can never be stranded undrained across Sweep.
         self.enqueue_mark_root(header);
+        if self.config.diagnostics {
+            self.diagnostics
+                .barrier_slow_path
+                .record_duration(barrier_start.map(|t| t.elapsed()));
+        }
     }
 
     /// Resurrection/SATB shade barrier called on `GcWeak::upgrade` and handle recovery.
@@ -329,16 +388,18 @@ impl GarbageCollector {
             self.arena.mark_card_for_addr(owner, 0);
         }
         if record_owner_barrier && let Some(_barrier) = self.begin_mark_barrier() {
+            let started = self.diagnostics_timestamp();
             self.diagnostics
                 .pending_barrier_records
                 .fetch_add(1, Ordering::Relaxed);
+            // Re-push mutated parent to Lane 2 chunk queue so any unrooted child edge is traced.
+            self.work_pool
+                .push_global_chunk(ChunkWork::rust_plain(owner));
             if self.config.diagnostics {
-                self.diagnostics
-                    .barrier_record
-                    .record(crate::diagnostics::now());
+                let elapsed = started.map(|t| t.elapsed());
+                self.diagnostics.barrier_record.record_duration(elapsed);
+                self.diagnostics.barrier_slow_path.record_duration(elapsed);
             }
-            // Re-push mutated parent to mark queue so any unrooted child edge is traced.
-            lock(&self.mark_queue).push(MarkWork::plain(owner));
         }
     }
 

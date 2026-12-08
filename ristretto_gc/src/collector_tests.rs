@@ -18,7 +18,7 @@ fn final_mark_drain_traces_descendants_after_satb_closes() -> Result<()> {
         gc.retire_idle_and_self_tlabs();
         let cycle_id = {
             let mut cycle = lock(&gc.cycle);
-            gc.begin_cycle_locked(&mut cycle, kind);
+            gc.begin_cycle_locked(&mut cycle, kind, CycleTriggerReason::Explicit);
             cycle.stage = CycleStage::RefProcess;
             cycle.cycle_id
         };
@@ -58,7 +58,11 @@ fn final_mark_drain_waits_for_admitted_mutator_work() {
     gc.retire_idle_and_self_tlabs();
     let cycle_id = {
         let mut cycle = lock(&gc.cycle);
-        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
         cycle.stage = CycleStage::RefProcess;
         cycle.cycle_id
     };
@@ -109,7 +113,11 @@ fn weak_target_in_allocating_block_retains_its_sweepable_children() -> Result<()
     // cycle snapshot. Model that boundary without retiring the parent's TLAB.
     {
         let mut cycle = lock(&gc.cycle);
-        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
     }
     while !gc.step() {}
     let parent = weak.upgrade().expect("allocation block remains live");
@@ -248,7 +256,11 @@ fn doomed_objects_cannot_be_recovered_during_sweeping_stage() -> Result<()> {
     gc.retire_idle_and_self_tlabs();
     let cycle_id = {
         let mut cycle = lock(&gc.cycle);
-        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
         cycle.stage = CycleStage::RefProcess;
         cycle.cycle_id
     };
@@ -294,7 +306,11 @@ fn ref_process_drains_upgraded_weak_referent_transitive_children_before_clearing
     gc.retire_idle_and_self_tlabs();
     let cycle_id = {
         let mut cycle = lock(&gc.cycle);
-        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
         cycle.stage = CycleStage::RefProcess;
         cycle.cycle_id
     };
@@ -349,7 +365,11 @@ fn ref_process_prunes_foreign_slots_and_flat_refs_after_closing_mark_barriers() 
     gc.retire_idle_and_self_tlabs();
     let cycle_id = {
         let mut cycle = lock(&gc.cycle);
-        gc.begin_cycle_locked(&mut cycle, CollectionKind::Full);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
         cycle.stage = CycleStage::RefProcess;
         cycle.cycle_id
     };

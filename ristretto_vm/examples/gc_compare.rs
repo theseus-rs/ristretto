@@ -84,12 +84,16 @@ async fn run(
     if jit_enabled && cfg!(target_family = "wasm") {
         return Err("JIT comparison is native only".into());
     }
+    let telemetry_enabled = std::env::var_os("RISTRETTO_GC_TELEMETRY").is_some();
     let gc_configuration = match policy {
         "stock" | "stock-counted" => Configuration::builder()
             .max_heap_bytes(heap)
             .threads(workers)
+            .diagnostics(telemetry_enabled)
             .build(),
-        "baseline" | "candidate" => collector_configuration(heap, workers, policy == "candidate"),
+        "baseline" | "candidate" => {
+            collector_configuration(heap, workers, policy == "candidate", telemetry_enabled)
+        }
         _ => return Err("unknown collector policy".into()),
     };
     let counted = matches!(policy, "stock-counted" | "candidate");
@@ -164,16 +168,59 @@ async fn run(
         jit_enabled,
         statistics.collections_completed
     );
+    if telemetry_enabled {
+        let diag = gc.diagnostics();
+        let cycles = gc.recent_cycles();
+        let hist_json = |h: ristretto_gc::LatencyHistogramSnapshot| {
+            format!(
+                "{{\"count\":{},\"total_ns\":{},\"min_ns\":{},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"p999_ns\":{},\"p9999_ns\":{},\"max_ns\":{}}}",
+                h.count,
+                h.total_ns,
+                h.min_ns,
+                h.p50_ns,
+                h.p95_ns,
+                h.p99_ns,
+                h.p999_ns,
+                h.p9999_ns,
+                h.max_ns,
+            )
+        };
+        println!(
+            "RISTRETTO_GC_TELEMETRY {{\"cycles_recorded\":{},\"phase_begin_cycle\":{},\"phase_root_scan\":{},\"phase_marking\":{},\"phase_remark\":{},\"phase_ref_process\":{},\"phase_sweeping\":{},\"phase_finishing\":{},\"young_cycle_total\":{},\"full_cycle_total\":{},\"handshake_round\":{},\"handshake_ttsp\":{},\"tlab_refill\":{},\"mutator_assist\":{},\"allocation_stall\":{},\"barrier_slow_path\":{}}}",
+            cycles.len(),
+            hist_json(diag.phase_begin_cycle),
+            hist_json(diag.phase_root_scan),
+            hist_json(diag.phase_marking),
+            hist_json(diag.phase_remark),
+            hist_json(diag.phase_ref_process),
+            hist_json(diag.phase_sweeping),
+            hist_json(diag.phase_finishing),
+            hist_json(diag.young_cycle_total),
+            hist_json(diag.full_cycle_total),
+            hist_json(diag.handshake_round),
+            hist_json(diag.handshake_ttsp),
+            hist_json(diag.tlab_refill),
+            hist_json(diag.mutator_assist),
+            hist_json(diag.allocation_stall),
+            hist_json(diag.barrier_slow_path),
+        );
+    }
     vm.wait_for_non_daemon_threads().await?;
     #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
     gc.stop()?;
     Ok(())
 }
 
-fn collector_configuration(heap: usize, workers: usize, candidate: bool) -> Configuration {
+fn collector_configuration(
+    heap: usize,
+    workers: usize,
+    candidate: bool,
+    diagnostics: bool,
+) -> Configuration {
     Configuration::builder()
         .max_heap_bytes(heap)
         .threads(workers)
         .predictive_collection(candidate)
+        .diagnostics(diagnostics)
         .build()
 }

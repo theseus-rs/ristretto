@@ -7,6 +7,7 @@ import java.security.Signature;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.util.Arrays;
+import java.util.Random;
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
 import javax.crypto.SecretKey;
@@ -16,6 +17,16 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 public class Test {
+    private static SecureRandom deterministicRandom(long seed) {
+        final Random rng = new Random(seed);
+        return new SecureRandom() {
+            @Override
+            public void nextBytes(byte[] bytes) {
+                rng.nextBytes(bytes);
+            }
+        };
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] msg = "modern-crypto-conformance-message".getBytes(StandardCharsets.UTF_8);
 
@@ -59,12 +70,12 @@ public class Test {
 
         // 4. RSASSA-PSS
         KeyPairGenerator rsaKpg = KeyPairGenerator.getInstance("RSA");
-        rsaKpg.initialize(1024);
+        rsaKpg.initialize(1024, deterministicRandom(13L));
         KeyPair rsaKp = rsaKpg.generateKeyPair();
         Signature pss = Signature.getInstance("RSASSA-PSS");
         PSSParameterSpec pssSpec = new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1);
         pss.setParameter(pssSpec);
-        pss.initSign(rsaKp.getPrivate());
+        pss.initSign(rsaKp.getPrivate(), deterministicRandom(2L));
         pss.update(msg);
         byte[] rsaSig = pss.sign();
         pss.initVerify(rsaKp.getPublic());

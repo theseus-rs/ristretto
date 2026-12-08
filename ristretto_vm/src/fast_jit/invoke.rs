@@ -8,7 +8,7 @@ use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
 use crate::method_ref_cache::InvokeKind;
 use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr};
-use ristretto_classloader::{Class, GcObject, Value};
+use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
@@ -163,22 +163,28 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     thread.verify_class_if_needed(&vm, &target_class).await?;
                 }
 
-                // Try to compile callee into a direct `FastFunction` if it's a normal Java method!
-                let fast_callee = if intrinsic.is_none()
+                if invoke_kind == InvokeKind::Special
+                    && target_class.name() == "java/lang/Object"
+                    && target_method.name() == "<init>"
+                    && caller_final_non_finalizable
+                {
+                    return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
+                }
+
+                let direct_jit_eligible = !vm.is_debug_active()
+                    && !thread.has_mounted_continuation()
+                    && intrinsic.is_none()
                     && !resolved.is_polymorphic
                     && resolved.call_site_type.is_none()
-                {
-                    if let Some(c) = vm.compiler() {
-                        c.compile_fast_eager(&vm, &thread, &target_class, &target_method)
-                            .await
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                    && !target_method.is_native();
 
-                if let Some(callee_fn) = fast_callee {
+                // Reuse an already-compiled fast callee immediately without re-entering the
+                // interpreter, while letting cold callees warm up under `compile_fast`'s tiered
+                // invocation threshold instead of eagerly compiling the entire transitive JDK.
+                if direct_jit_eligible
+                    && let Some(c) = vm.compiler()
+                    && let Some(callee_fn) = c.lookup_fast_compiled(&target_method)
+                {
                     if target_class.name().starts_with("jdk/incubator/vector/")
                         || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
                     {
@@ -186,16 +192,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     }
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
                         callee_fn,
-                        target_class,
-                        target_method,
                         recv_tid,
                     });
                 }
 
-                // Otherwise execute via normal VM dispatch (intrinsics, native, synchronized,
-                // `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by `run_async_gc_safe`)
-                // has already mirrored the full active Fast-JIT / inlined frame chain onto
-                // `thread.stack`.
+                // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,
+                // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
+                // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
+                // frame chain onto `thread.stack`.
                 let result = thread
                     .execute_from_fast_jit(
                         &target_class,
@@ -209,51 +213,58 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 {
                     refresh_vector_type_ids(&vm, &gc).await;
                 }
+                let promoted_callee = if direct_jit_eligible {
+                    vm.compiler()
+                        .and_then(|c| c.lookup_fast_compiled(&target_method))
+                } else {
+                    None
+                };
+                let permanently_slow = !direct_jit_eligible
+                    || vm
+                        .compiler()
+                        .is_none_or(|c| c.is_fast_rejected(&target_class, &target_method));
                 Ok(InvokeSlowOutcome::Executed {
                     result,
                     ret_type,
-                    is_static_or_special: matches!(
-                        invoke_kind,
-                        InvokeKind::Static | InvokeKind::Special
-                    ),
+                    promoted_callee,
+                    recv_tid,
+                    mark_slow_only: matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                        && permanently_slow,
                 })
             });
 
             match resolved_res {
+                Ok(InvokeSlowOutcome::NoopInit) => {
+                    let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::NoopInit);
+                    0
+                }
                 Ok(InvokeSlowOutcome::FastDirect {
                     callee_fn,
-                    target_class,
-                    target_method,
                     recv_tid,
                 }) => {
                     // Populate CallIc atomically under its epoch-checked writer lock so concurrent
                     // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
                     // concurrent class redefinition (`FastIcTable::reset_calls`) never gets
                     // overwritten with a stale target.
-                    let ic_target = if invoke_kind == InvokeKind::Special
-                        && target_class.name() == "java/lang/Object"
-                        && target_method.name() == "<init>"
-                        && caller_final_non_finalizable
-                    {
-                        Some(CallIcTarget::NoopInit)
-                    } else if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
-                        Some(CallIcTarget::DirectFast {
-                            fn_ptr: callee_fn.entry_point_addr(),
-                            owner: callee_fn.clone(),
-                        })
-                    } else if recv_tid != 0 {
-                        Some(CallIcTarget::PolymorphicFast {
-                            expected_type_id: recv_tid,
-                            fn_ptr: callee_fn.entry_point_addr(),
-                            owner: callee_fn.clone(),
-                        })
-                    } else {
-                        None
-                    };
+                    let ic_target =
+                        if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                            Some(CallIcTarget::DirectFast {
+                                fn_ptr: callee_fn.entry_point_addr(),
+                                owner: callee_fn.clone(),
+                            })
+                        } else if recv_tid != 0 {
+                            Some(CallIcTarget::PolymorphicFast {
+                                expected_type_id: recv_tid,
+                                fn_ptr: callee_fn.entry_point_addr(),
+                                owner: callee_fn.clone(),
+                            })
+                        } else {
+                            None
+                        };
                     if let Some(target) = ic_target {
                         let _ = ic_table.try_populate_call(ic, call_epoch, target);
                     }
-                    // Immediately invoke the freshly compiled callee directly on this thread!
+                    // Immediately invoke the compiled callee directly on this thread!
                     let ret = with_fast_jit_stack(|| {
                         // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
                         unsafe { callee_fn.call_raw(jit_ctx, &raw_args) }
@@ -263,9 +274,30 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 Ok(InvokeSlowOutcome::Executed {
                     result,
                     ret_type,
-                    is_static_or_special,
+                    promoted_callee,
+                    recv_tid,
+                    mark_slow_only,
                 }) => {
-                    if is_static_or_special {
+                    if let Some(callee_fn) = promoted_callee {
+                        let ic_target =
+                            if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                                Some(CallIcTarget::DirectFast {
+                                    fn_ptr: callee_fn.entry_point_addr(),
+                                    owner: callee_fn,
+                                })
+                            } else if recv_tid != 0 {
+                                Some(CallIcTarget::PolymorphicFast {
+                                    expected_type_id: recv_tid,
+                                    fn_ptr: callee_fn.entry_point_addr(),
+                                    owner: callee_fn,
+                                })
+                            } else {
+                                None
+                            };
+                        if let Some(target) = ic_target {
+                            let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                        }
+                    } else if mark_slow_only {
                         let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
                     }
                     encode_opt_value(result, ret_type.as_ref()) as i64
@@ -280,15 +312,16 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
 }
 
 enum InvokeSlowOutcome {
+    NoopInit,
     FastDirect {
         callee_fn: Arc<FastFunction>,
-        target_class: Arc<Class>,
-        target_method: Arc<ristretto_classloader::Method>,
         recv_tid: u32,
     },
     Executed {
         result: Option<Value>,
         ret_type: Option<FieldType>,
-        is_static_or_special: bool,
+        promoted_callee: Option<Arc<FastFunction>>,
+        recv_tid: u32,
+        mark_slow_only: bool,
     },
 }

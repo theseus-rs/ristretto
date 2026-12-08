@@ -347,6 +347,19 @@ impl Tlab {
         min_bytes: usize,
         check_budget: bool,
     ) -> Result<()> {
+        let refill_start = collector.diagnostics_timestamp();
+        let result = self.refill_inner(collector, slot, min_bytes, check_budget);
+        collector.record_tlab_refill_latency(refill_start);
+        result
+    }
+
+    fn refill_inner(
+        &mut self,
+        collector: &GarbageCollector,
+        slot: &MutatorSlot,
+        min_bytes: usize,
+        check_budget: bool,
+    ) -> Result<()> {
         self.local_refills = self.local_refills.saturating_add(1);
         self.flush_counters(collector, slot);
         if slot.safepoint_flag.load(Ordering::Acquire) != 0 {
@@ -474,15 +487,19 @@ impl Tlab {
         self.alloc_mark_word = collector.current_alloc_mark_word();
         slot.shadow_frame_top
             .store(self.shadow_frame_top.cast_mut(), Ordering::Release);
-        let target_epoch = collector.handshake().current_epoch();
         #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-        slot.acknowledge_self_recorded(target_epoch, collector.pause_recorder(), |ptr| {
-            collector.enqueue_mark_root(ptr);
-        });
+        slot.acknowledge_self_with_epoch_recorded(
+            collector.handshake().epoch_atomic(),
+            collector.pause_recorder(),
+            |ptr| {
+                collector.enqueue_mark_root(ptr);
+            },
+        );
         #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
-        slot.acknowledge_self(target_epoch, |ptr| {
+        slot.acknowledge_self_with_epoch(collector.handshake().epoch_atomic(), |ptr| {
             collector.enqueue_mark_root(ptr);
         });
+        collector.handshake().record_mutator_ttsp();
         // Re-read after handshake in case mark color flipped.
         self.alloc_mark_word = collector.current_alloc_mark_word();
     }

@@ -250,6 +250,14 @@ pub trait Thread: Send + Sync {
         initialize: bool,
     ) -> crate::BoxFuture<'a, Result<Arc<Class>>>;
 
+    /// Verify a class's bytecode if verification is enabled and it has not yet been verified.
+    ///
+    /// # Errors
+    /// Returns an error (such as `VerifyError`) if bytecode verification fails.
+    fn verify_class<'a>(&'a self, _class: &'a Arc<Class>) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Resolve a symbolic class reference using its referring class's defining loader.
     ///
     /// # Errors
@@ -609,6 +617,10 @@ impl<T: Thread> Thread for Arc<T> {
         initialize: bool,
     ) -> crate::BoxFuture<'a, Result<Arc<Class>>> {
         (**self).resolve_class(class, initialize)
+    }
+
+    fn verify_class<'a>(&'a self, class: &'a Arc<Class>) -> crate::BoxFuture<'a, Result<()>> {
+        (**self).verify_class(class)
     }
 
     fn invoke<'a>(
