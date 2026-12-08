@@ -60,7 +60,7 @@ pub async fn get_named_con<T: Thread + 'static>(
         ("MN_IS_TYPE", 0x0008_0000),
         ("MN_CALLER_SENSITIVE", 0x0010_0000),
         ("MN_REFERENCE_KIND_SHIFT", 24),
-        ("MN_REFERENCE_KIND_MASK", 0x0F00_0000),
+        ("MN_REFERENCE_KIND_MASK", 0x0F),
         ("MN_SEARCH_SUPERCLASSES", 0x0010_0000),
         ("MN_SEARCH_INTERFACES", 0x0020_0000),
         ("T_BOOLEAN", 4),

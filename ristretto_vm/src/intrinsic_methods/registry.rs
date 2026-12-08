@@ -256,9 +256,6 @@ mod tests {
         // Required methods for ristretto; some are version-specific or OS-specific
         let mut required_methods = vec![
             "java/lang/Object.<init>()V".to_string(),
-            "java/lang/System.allowSecurityManager()Z".to_string(),
-            "java/lang/System.getSecurityManager()Ljava/lang/SecurityManager;".to_string(),
-            "java/lang/System.setSecurityManager(Ljava/lang/SecurityManager;)V".to_string(),
             "jdk/internal/module/ModuleBootstrap.boot()Ljava/lang/ModuleLayer;".to_string(),
         ];
 

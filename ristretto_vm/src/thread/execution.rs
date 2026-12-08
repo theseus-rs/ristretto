@@ -1,7 +1,7 @@
 use super::debug::DebugStepOutcome;
 use super::{
     ActiveFrame, DispatchResult, ExecutionBoundary, InterpreterExit, MonitorGuard,
-    NativeReentryGuard, StackEntry, Thread,
+    NativeReentryGuard, RestoredActiveFrameGuard, StackEntry, Thread,
 };
 use crate::Error::InternalError;
 use crate::JavaError::{StackOverflowError, UnsatisfiedLinkError};
@@ -38,6 +38,36 @@ const MAX_NATIVE_REENTRY_DEPTH: usize = 512;
 
 /// Additional native re-entry depth reserved while constructing and unwinding `StackOverflowError`.
 const NATIVE_REENTRY_RESERVE_DEPTH: usize = 64;
+
+/// Caller frame state passed to method dispatch, either leased from `Thread.stack` (`Active`)
+/// or standalone (`State`, used by unit tests).
+enum CallerFrame<'a, 'b> {
+    Active(&'a mut ActiveFrame<'b>),
+    State(&'a mut FrameState),
+}
+
+impl<'b> CallerFrame<'_, 'b> {
+    fn state(&self) -> &FrameState {
+        match self {
+            Self::Active(active) => &active.state,
+            Self::State(state) => state,
+        }
+    }
+
+    fn state_mut(&mut self) -> &mut FrameState {
+        match self {
+            Self::Active(active) => &mut active.state,
+            Self::State(state) => state,
+        }
+    }
+
+    fn restore(&mut self) -> Option<RestoredActiveFrameGuard<'_, 'b>> {
+        match self {
+            Self::Active(active) => Some(RestoredActiveFrameGuard::enter(active)),
+            Self::State(_) => None,
+        }
+    }
+}
 
 impl Thread {
     /// Resolve and invoke a method. Instance methods dispatch on the first parameter's run-time
@@ -393,10 +423,30 @@ impl Thread {
         call: MethodCall,
         caller: Option<&mut FrameState>,
     ) -> Result<DispatchResult> {
+        self.dispatch_method_inner(call, caller.map(CallerFrame::State))
+            .await
+    }
+
+    async fn dispatch_method_from_active(
+        &self,
+        call: MethodCall,
+        caller: &mut ActiveFrame<'_>,
+    ) -> Result<DispatchResult> {
+        self.dispatch_method_inner(call, Some(CallerFrame::Active(caller)))
+            .await
+    }
+
+    async fn dispatch_method_inner(
+        &self,
+        call: MethodCall,
+        caller: Option<CallerFrame<'_, '_>>,
+    ) -> Result<DispatchResult> {
         #[cfg(not(target_family = "wasm"))]
         crate::native_stack::check_entry()?;
         let scoped_access = {
-            let arguments = call.parameters.as_values(caller.as_deref())?;
+            let arguments = call
+                .parameters
+                .as_values(caller.as_ref().map(CallerFrame::state))?;
             let vm = self.vm()?;
             Self::begin_scoped_access(&vm, &call.method, &arguments)
         };
@@ -412,7 +462,7 @@ impl Thread {
     async fn dispatch_ordinary_method(
         &self,
         call: MethodCall,
-        mut caller: Option<&mut FrameState>,
+        mut caller: Option<CallerFrame<'_, '_>>,
         scoped_access: Option<Arc<ScopedAccess>>,
     ) -> Result<DispatchResult> {
         let vm = self.vm()?;
@@ -513,19 +563,23 @@ impl Thread {
                 // execute identical single-acquisition locking semantics.
                 stack.push_jit(frame, has_return_type, MonitorGuard::default())?;
             }
-            let arguments = parameters.as_values(caller.as_deref())?;
+            let arguments: Vec<Value> = match parameters {
+                CallParameters::Stack(count) => {
+                    let caller = caller.as_mut().ok_or_else(|| {
+                        InternalError("Missing caller for stack arguments".to_owned())
+                    })?;
+                    caller.state_mut().stack.drain_values(count)?.collect()
+                }
+                CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => values,
+            };
             #[cfg(feature = "execution-profile")]
             vm.execution_recorder.compiled(&class, &method);
-            let result =
-                crate::fast_jit::execute_fast(&fast_method, &arguments, gc, &vm, &thread).await;
+            let result = {
+                let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                crate::fast_jit::execute_fast(&fast_method, &arguments, gc, &vm, &thread).await
+            };
             drop(arguments);
             self.pop_frame()?;
-            if let CallParameters::Stack(count) = parameters {
-                let caller = caller.ok_or_else(|| {
-                    InternalError("Missing caller for stack arguments".to_owned())
-                })?;
-                drop(caller.stack.drain_values(count)?);
-            }
             Self::debug_result(&class, &method, &result);
             return result.map(DispatchResult::Completed);
         }
@@ -534,20 +588,20 @@ impl Thread {
         // threads never pin the VM and prevent `VM::drop` / runtime teardown.
         drop(vm);
         let mut monitor_guard = {
-            let arguments = parameters.as_values(caller.as_deref())?;
+            let arguments = parameters.as_values(caller.as_ref().map(CallerFrame::state))?;
             let acquired = self.acquire_sync_monitor(&class, &method, &arguments).await;
             drop(arguments);
             match acquired {
                 Ok(guard) => guard,
                 Err(error) => {
                     if matches!(error, crate::Error::ContinuationPreempt { .. })
-                        && let Some(caller_state) = caller.as_deref_mut()
+                        && let Some(caller_frame) = caller.as_mut()
                     {
                         match parameters {
                             CallParameters::Owned(values)
                             | CallParameters::Polymorphic(values, _) => {
                                 for value in values {
-                                    caller_state.stack.push(value)?;
+                                    caller_frame.state_mut().stack.push(value)?;
                                 }
                             }
                             CallParameters::Stack(_) => {}
@@ -562,12 +616,16 @@ impl Thread {
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
-            let parameters = parameters.into_parameters(caller)?;
+            let parameters =
+                parameters.into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
             #[cfg(feature = "execution-profile")]
             self.vm()?.execution_recorder.intrinsic(&class, &method);
-            let result = match rust_method {
-                IntrinsicMethod::Sync(function) => function(thread, parameters),
-                IntrinsicMethod::Async(function) => function(thread, parameters).await,
+            let result = {
+                let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                match rust_method {
+                    IntrinsicMethod::Sync(function) => function(thread, parameters),
+                    IntrinsicMethod::Async(function) => function(thread, parameters).await,
+                }
             };
             let monitor_result = monitor_guard.release();
             let result = match monitor_result {
@@ -590,7 +648,7 @@ impl Thread {
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let pop_frame_args = if debug_active {
             parameters
-                .as_values(caller.as_deref())
+                .as_values(caller.as_ref().map(CallerFrame::state))
                 .ok()
                 .map(std::borrow::Cow::into_owned)
         } else {
@@ -604,7 +662,12 @@ impl Thread {
             if self.gc_context.is_some() {
                 let _ = state.unpin_for_sync(vm.garbage_collector());
             }
-            let deferred = parameters.initialize(&mut state, &class, &method, caller)?;
+            let deferred = parameters.initialize(
+                &mut state,
+                &class,
+                &method,
+                caller.as_mut().map(CallerFrame::state_mut),
+            )?;
             let frame = stack.take_frame(&self.thread, &class, &method);
             stack.push(
                 frame,
@@ -953,7 +1016,7 @@ impl Thread {
                 Ok(ExecutionResult::Continue) => Ok(None),
                 Ok(ExecutionResult::Call(call)) => {
                     let has_return_type = call.has_return_type;
-                    match self.dispatch_method(call, Some(&mut active.state)).await {
+                    match self.dispatch_method_from_active(call, &mut active).await {
                         Ok(DispatchResult::FramePushed) => Ok(None),
                         Ok(DispatchResult::Completed(value)) => active
                             .frame

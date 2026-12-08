@@ -464,6 +464,35 @@ impl ClassLoader {
         })
     }
 
+    /// Return the local filesystem path of the signed JAR matching `code_source_url` in this
+    /// class loader's classpath (or dynamically appended classpath entries), if any.
+    pub async fn signed_jar_path_for_code_source(
+        &self,
+        code_source_url: &str,
+    ) -> Option<std::path::PathBuf> {
+        if code_source_url.ends_with('/') {
+            return None;
+        }
+        if let Some(path) = self
+            .class_path
+            .signed_jar_path_for_code_source(code_source_url)
+            .await
+        {
+            return Some(path);
+        }
+        let extra = self.extra_class_path.read().clone();
+        for entry in &extra {
+            if let ClassPathEntry::Jar(jar) = entry
+                && ClassPath::code_source_url_for_entry(entry).as_deref() == Some(code_source_url)
+                && let Some(local_path) = jar.local_path().await
+                && jar.has_signature_files().await.unwrap_or(false)
+            {
+                return Some(local_path);
+            }
+        }
+        None
+    }
+
     /// Determines and sets the module name for a class based on its package.
     ///
     /// This uses the module configuration's package-to-module mapping to determine which module

@@ -543,6 +543,17 @@ impl Class {
         Ok(())
     }
 
+    /// Returns `true` if eager signed-JAR verification has completed for this class.
+    #[must_use]
+    pub fn is_signed_jar_verified(&self) -> bool {
+        self.signed_jar_verified.load(Ordering::Acquire)
+    }
+
+    /// Marks this class as having completed eager signed-JAR verification.
+    pub fn set_signed_jar_verified(&self) {
+        self.signed_jar_verified.store(true, Ordering::Release);
+    }
+
     /// Look up a live-object constant pool patch installed for `index`, if any.
     ///
     /// # Errors

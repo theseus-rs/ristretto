@@ -95,10 +95,6 @@ spec = ["mgmt"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ThreadInfo.from(CompositeData) round-trips live ThreadMXBean composite data returned via PlatformMBeanServer."
-[[case.xfail]]
-java = ["8", "11"]
-engine = ["all"]
-reason = "ThreadInfo.from(CompositeData) throws ExceptionInInitializerError during ThreadInfoCompositeData initialization on Java 8 and 11"
 
 [[case]]
 id = "API.MODULES.MANAGEMENT_COMPILATION_AND_MEMORY_POOLS"

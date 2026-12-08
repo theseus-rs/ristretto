@@ -51,6 +51,7 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/api/io_net_security/charsets.toml` ↔ `tests/conformance/api/io_net_security/charsets/`
 - `docs/conformance/api/io_net_security/net.toml` ↔ `tests/conformance/api/io_net_security/net/`
 - `docs/conformance/api/io_net_security/security_crypto.toml` ↔ `tests/conformance/api/io_net_security/security_crypto/`
+- `docs/conformance/api/io_net_security/security_manager.toml` ↔ `tests/conformance/api/io_net_security/security_manager/`
 
 **Standard Modules, Desktop, Native & JPMS (`api/modules/`)**
 - `docs/conformance/api/modules/beans.toml` ↔ `tests/conformance/api/modules/beans/`

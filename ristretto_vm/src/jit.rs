@@ -905,6 +905,10 @@ fn register_inline_class(
         target_os = "solaris"
     ))
 ))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline provider preloads bounded bytecode call graphs with security and loader guards"
+)]
 async fn preload_inline_provider<'a>(
     vm: &'a VM,
     thread: &Thread,
@@ -915,9 +919,19 @@ async fn preload_inline_provider<'a>(
     let mut by_name = ahash::AHashMap::default();
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
-    // Avoid triggering extra class loads when compiling JDK library methods; same-class helpers
-    // still inline directly from `root_owner`.
-    if !is_jdk_class_name(root_owner.class.name()) {
+    // Avoid triggering extra class loads when compiling JDK library methods, when a
+    // SecurityManager is active, or when the owning class was defined by a custom Java
+    // ClassLoader (speculative compile-time loading runs before the callee frame is pushed and
+    // would observe the caller's AccessControlContext or premature loadClass side effects).
+    let allow_speculative_preload = !is_jdk_class_name(root_owner.class.name())
+        && thread.active_security_manager().await.is_none()
+        && root_owner
+            .class
+            .class_loader()
+            .ok()
+            .flatten()
+            .is_some_and(|loader| loader.loader_type().is_some());
+    if allow_speculative_preload {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
         let mut worklist = vec![(root_owner.clone(), root_method.clone(), 0usize)];

@@ -27,7 +27,7 @@ use ristretto_classfile::{JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, Value};
 use ristretto_types::native_memory::ScopedAccess;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
@@ -497,6 +497,58 @@ impl Drop for ActiveFrame<'_> {
     }
 }
 
+/// Temporarily returns a leased `ActiveFrame`'s `FrameState` to `Thread.stack` while a nested
+/// Fast-JIT call or intrinsic executes so stack-local inspectors (such as
+/// `AccessController.executePrivileged` and `ScopedValue.runWith`) can observe this frame's
+/// locals across nested calls.
+struct RestoredActiveFrameGuard<'a, 'b> {
+    active: &'a mut ActiveFrame<'b>,
+}
+
+impl<'a, 'b> RestoredActiveFrameGuard<'a, 'b> {
+    fn enter(active: &'a mut ActiveFrame<'b>) -> Self {
+        let mut unpinned = (None, None);
+        {
+            let mut stack = active.thread.stack.write();
+            if let Some(entry) = stack.entries.get_mut(active.depth)
+                && Arc::ptr_eq(&entry.frame, &active.frame)
+            {
+                debug_assert!(entry.state.is_none());
+                let mut state = std::mem::take(&mut active.state);
+                if active.thread.gc_context.is_some() {
+                    unpinned = state.take_pinned();
+                }
+                entry.state = Some(state);
+            }
+        }
+        drop(unpinned);
+        Self { active }
+    }
+}
+
+impl Drop for RestoredActiveFrameGuard<'_, '_> {
+    fn drop(&mut self) {
+        let gc = self
+            .active
+            .thread
+            .vm()
+            .ok()
+            .map(|vm| vm.garbage_collector().clone());
+        let mut stack = self.active.thread.stack.write();
+        if let Some(entry) = stack.entries.get_mut(self.active.depth)
+            && Arc::ptr_eq(&entry.frame, &self.active.frame)
+            && let Some(mut state) = entry.state.take()
+        {
+            if self.active.thread.gc_context.is_some()
+                && let Some(gc) = &gc
+            {
+                state.pin(gc);
+            }
+            self.active.state = state;
+        }
+    }
+}
+
 pub(crate) struct StackOverflowReserve<'a> {
     thread: &'a Thread,
 }
@@ -556,6 +608,16 @@ struct ThreadControlState {
     notify: Notify,
 }
 
+/// Active privileged boundary pushed by Java <= 11 native `AccessController.doPrivileged` or
+/// VM-internal privileged operations.
+#[derive(Clone, Debug)]
+struct PrivilegedFrame {
+    token: usize,
+    frame_depth: usize,
+    caller_class: Option<Arc<Class>>,
+    context: Option<Value>,
+}
+
 /// A thread is a single sequential flow of control within a program. It has its own call stack
 /// and program counter.
 ///
@@ -573,6 +635,8 @@ pub struct Thread {
     current_thread: Arc<RwLock<Value>>,
     scoped_value_cache: Arc<RwLock<Value>>,
     mounted_continuations: parking_lot::RwLock<Vec<MountedContinuation>>,
+    privileged_frames: parking_lot::RwLock<Vec<PrivilegedFrame>>,
+    next_privileged_token: AtomicUsize,
     pin_count: AtomicU32,
     stack: parking_lot::RwLock<JavaStack>,
     instruction_yield_count: AtomicU32,
@@ -584,6 +648,8 @@ pub struct Thread {
     java_cl_loading: Mutex<HashSet<(ristretto_gc::ObjectId, String)>>,
     transforming_classes: Mutex<HashSet<(Option<ristretto_gc::ObjectId>, String)>>,
     verifying_classes: Mutex<HashSet<usize>>,
+    signed_jar_verifying: Mutex<HashSet<usize>>,
+    checking_package_access: Mutex<HashSet<String>>,
     park_state: ParkState,
     thread_control: ThreadControlState,
     debug_exempt: bool,
@@ -709,6 +775,8 @@ impl Thread {
             current_thread: Arc::new(RwLock::new(java_object)),
             scoped_value_cache: Arc::new(RwLock::new(Value::Object(None))),
             mounted_continuations: parking_lot::RwLock::new(Vec::new()),
+            privileged_frames: parking_lot::RwLock::new(Vec::new()),
+            next_privileged_token: AtomicUsize::new(0),
             pin_count: AtomicU32::new(0),
             stack: parking_lot::RwLock::new(JavaStack::new(max_stack_slots)),
             instruction_yield_count: AtomicU32::new(0),
@@ -717,6 +785,8 @@ impl Thread {
             java_cl_loading: Mutex::new(HashSet::new()),
             transforming_classes: Mutex::new(HashSet::new()),
             verifying_classes: Mutex::new(HashSet::new()),
+            signed_jar_verifying: Mutex::new(HashSet::new()),
+            checking_package_access: Mutex::new(HashSet::new()),
             park_state: ParkState::new(),
             thread_control: ThreadControlState::default(),
             debug_exempt,
@@ -913,6 +983,139 @@ impl Thread {
     /// if the frames cannot be accessed.
     pub fn frames(&self) -> Result<Vec<Arc<Frame>>> {
         Ok(self.stack.read().frames())
+    }
+
+    /// Push a native privileged frame boundary (Java <= 11 `AccessController.doPrivileged` or
+    /// VM-internal privileged operations) onto this thread's privileged stack.
+    pub fn push_privileged_frame(
+        &self,
+        caller_class: Option<Arc<Class>>,
+        context: Option<Value>,
+    ) -> usize {
+        let frame_depth = self.stack.read().entries.len();
+        let token = self.next_privileged_token.fetch_add(1, Ordering::Relaxed) + 1;
+        self.privileged_frames.write().push(PrivilegedFrame {
+            token,
+            frame_depth,
+            caller_class,
+            context,
+        });
+        token
+    }
+
+    /// Pop the privileged frame boundary identified by `token`.
+    pub fn pop_privileged_frame(&self, token: usize) {
+        let mut frames = self.privileged_frames.write();
+        if let Some(pos) = frames.iter().rposition(|frame| frame.token == token) {
+            frames.remove(pos);
+        }
+    }
+
+    /// Return the frame index of the innermost active privileged boundary (`doPrivileged` or
+    /// `executePrivileged`) within the current continuation/thread stack, if any.
+    pub fn innermost_privileged_frame_depth(&self) -> Option<usize> {
+        let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
+        let stack = self.stack.read();
+        let total = stack.entries.len();
+        let native_depth = self
+            .privileged_frames
+            .read()
+            .iter()
+            .rev()
+            .find(|pf| pf.frame_depth >= start_depth && pf.frame_depth <= total)
+            .map(|pf| pf.frame_depth);
+        let java_depth = stack
+            .entries
+            .get(start_depth..total)
+            .and_then(|slice| {
+                slice.iter().rposition(|entry| {
+                    entry.frame.class().name() == "java/security/AccessController"
+                        && entry.frame.method().name() == "executePrivileged"
+                })
+            })
+            .map(|offset| start_depth + offset);
+        match (native_depth, java_depth) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Capture the current thread's access-control stack snapshot for
+    /// `AccessController.getStackAccessControlContext()`.
+    ///
+    /// # Errors
+    ///
+    /// if the stack cannot be inspected.
+    pub fn access_control_stack(&self) -> Result<ristretto_types::AccessControlStack> {
+        let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
+        let stack = self.stack.read();
+        let privileged = self.privileged_frames.read();
+        let total_entries = stack.entries.len();
+        let active_pf = privileged
+            .iter()
+            .rev()
+            .find(|pf| pf.frame_depth >= start_depth && pf.frame_depth <= total_entries);
+
+        let mut result = ristretto_types::AccessControlStack::default();
+
+        if let Some(pf) = active_pf
+            && pf.frame_depth == total_entries
+        {
+            result.is_privileged = true;
+            result.privileged_context.clone_from(&pf.context);
+            if let Some(caller) = &pf.caller_class {
+                result.classes.push(caller.clone());
+            }
+            return Ok(result);
+        }
+
+        let stop_depth = active_pf.map_or(start_depth, |pf| pf.frame_depth);
+        for entry in stack
+            .entries
+            .get(stop_depth..total_entries)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+        {
+            let class = entry.frame.class();
+            let class_name = class.name();
+            let method_name = entry.frame.method().name();
+
+            if class_name == "java/security/AccessController" {
+                if method_name == "executePrivileged" {
+                    result.is_privileged = true;
+                    if let Some(state) = &entry.state {
+                        if let Ok(Some(ctx)) = state.locals.get_object(1) {
+                            result.privileged_context = Some(Value::Object(Some(ctx)));
+                        }
+                        if let Ok(Some(caller_mirror)) = state.locals.get_object(2) {
+                            result.privileged_caller_mirror =
+                                Some(Value::Object(Some(caller_mirror)));
+                        }
+                    }
+                    return Ok(result);
+                }
+                continue;
+            }
+            if class_name.starts_with("jdk/internal/reflect/")
+                || class_name.starts_with("sun/reflect/")
+            {
+                continue;
+            }
+            result.classes.push(class.clone());
+        }
+
+        if let Some(pf) = active_pf {
+            result.is_privileged = true;
+            result.privileged_context.clone_from(&pf.context);
+            if let Some(caller) = &pf.caller_class {
+                result.classes.push(caller.clone());
+            }
+        }
+
+        Ok(result)
     }
 
     /// Get the current frame in the thread.
@@ -1342,6 +1545,26 @@ impl ristretto_types::Thread for Thread {
 
     fn frames(&self) -> ristretto_types::BoxFuture<'_, Result<Vec<Arc<Frame>>>> {
         Box::pin(std::future::ready(Self::frames(self)))
+    }
+
+    fn access_control_stack(&self) -> Result<ristretto_types::AccessControlStack> {
+        Self::access_control_stack(self)
+    }
+
+    fn push_privileged_frame(
+        &self,
+        caller_class: Option<Arc<Class>>,
+        context: Option<Value>,
+    ) -> usize {
+        Self::push_privileged_frame(self, caller_class, context)
+    }
+
+    fn pop_privileged_frame(&self, token: usize) {
+        Self::pop_privileged_frame(self, token);
+    }
+
+    fn innermost_privileged_frame_depth(&self) -> Option<usize> {
+        Self::innermost_privileged_frame_depth(self)
     }
 
     fn interrupt(&self) {

@@ -447,14 +447,6 @@ pub fn arraycopy<T: Thread + 'static>(
     Ok(None)
 }
 
-#[intrinsic_method("java/lang/System.allowSecurityManager()Z", Any)]
-pub fn allow_security_manager<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
-) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
-}
-
 #[intrinsic_method("java/lang/System.currentTimeMillis()J", Any)]
 pub fn current_time_millis<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -466,24 +458,6 @@ pub fn current_time_millis<T: Thread + 'static>(
         .map_err(|error| InternalError(error.to_string()))?;
     let time = i64::try_from(duration.as_millis())?;
     Ok(Some(Value::Long(time)))
-}
-
-#[intrinsic_method(
-    "java/lang/System.getSecurityManager()Ljava/lang/SecurityManager;",
-    Any
-)]
-pub fn get_security_manager<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
-) -> Result<Option<Value>> {
-    // The SecurityManager is not supported in Ristretto.
-    //
-    // NOTE: This is not a native method in any version of Java.  This is here to prevent the JVM
-    // from initializing the SecurityManager class in System.initPhase1() prior to the module layer
-    // being initialized in System.initPhase2(). This is necessary because the SecurityManager
-    // class is loaded when System.getProperty() is called, which in turn calls this method and
-    // attempts to initialize the field class.
-    Ok(Some(Value::Object(None)))
 }
 
 #[intrinsic_method("java/lang/System.identityHashCode(Ljava/lang/Object;)I", Any)]
@@ -650,22 +624,6 @@ pub async fn set_err_0<T: Thread + 'static>(
     let value = Value::Object(print_stream);
     system.set_static_value_unchecked("err", value)?;
     Ok(None)
-}
-
-#[intrinsic_method(
-    "java/lang/System.setSecurityManager(Ljava/lang/SecurityManager;)V",
-    Any
-)]
-pub fn set_security_manager<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let _security_manager = parameters.pop().ok();
-    // The SecurityManager is not supported in Ristretto (JEP 411 / JEP 486).
-    Err(ristretto_types::JavaError::UnsupportedOperationException(
-        "The Security Manager is deprecated and will be removed in a future release".to_string(),
-    )
-    .into())
 }
 
 #[cfg(test)]
@@ -1348,22 +1306,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_allow_security_manager() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = allow_security_manager(thread, Parameters::default())?;
-        assert_eq!(Some(Value::from(false)), result);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_security_manager() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = get_security_manager(thread, Parameters::default())?;
-        assert_eq!(Some(Value::Object(None)), result);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_current_time_millis_retains_wall_clock_epoch() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
         let before = SystemTime::now()
@@ -1395,19 +1337,6 @@ mod tests {
             .as_i64()?
             .cast_unsigned();
         assert!(later >= time);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_set_security_manager() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = set_security_manager(thread, Parameters::default());
-        assert!(matches!(
-            result,
-            Err(JavaError(
-                ristretto_types::JavaError::UnsupportedOperationException(_)
-            ))
-        ));
         Ok(())
     }
 

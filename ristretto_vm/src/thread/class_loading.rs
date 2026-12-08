@@ -5,13 +5,83 @@ use crate::Result;
 use crate::java_object::JavaObject;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{FieldAccessFlags, FieldType, JAVA_PREVIEW_MINOR_VERSION, JavaStr};
-use ristretto_classloader::{Class, Value};
+use ristretto_classloader::{Class, ClassLoaderType, GcObject, Value};
 use ristretto_macros::async_method;
-use ristretto_types::{Assignable, VM as _};
+use ristretto_types::{Assignable, PrivilegedFrameGuard, VM as _};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::debug;
+
+/// VM-scoped cache of opened `java.util.jar.JarFile` instances (opened with `verify = true`)
+/// keyed by canonical JAR path.
+struct SignedJarCache {
+    files: tokio::sync::Mutex<ahash::AHashMap<String, Value>>,
+}
+
+impl SignedJarCache {
+    fn for_vm(vm: &crate::VM) -> Result<Arc<Self>> {
+        vm.resource_manager().get_or_init(|| Self {
+            files: tokio::sync::Mutex::new(ahash::AHashMap::new()),
+        })
+    }
+}
+
+/// Remove an in-progress signed JAR verification key when verification exits.
+struct SignedJarVerifyGuard<'a> {
+    set: &'a Mutex<HashSet<usize>>,
+    key: Option<usize>,
+}
+
+impl Drop for SignedJarVerifyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut guard) = self.set.lock()
+        {
+            guard.remove(&key);
+        }
+    }
+}
+
+/// Remove an in-progress package access check key when `checkPackageAccess` exits.
+struct PackageAccessGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    package: Option<String>,
+}
+
+impl Drop for PackageAccessGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pkg) = self.package.take()
+            && let Ok(mut guard) = self.set.lock()
+        {
+            guard.remove(&pkg);
+        }
+    }
+}
+
+/// Extract the dot-separated package name from an internal class or array descriptor name.
+/// Returns `None` for primitives, primitive arrays, or classes in the unnamed/default package.
+fn package_name_for_security_check(name: &JavaStr) -> Option<String> {
+    let raw = name.to_str_lossy();
+    let mut s = raw.as_ref();
+    while let Some(stripped) = s.strip_prefix('[') {
+        s = stripped;
+    }
+    if s.len() == 1 {
+        // Primitive array component (e.g. `[I`, `[B`).
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix('L').and_then(|v| v.strip_suffix(';')) {
+        s = inner;
+    }
+    let normalized = s.replace('.', "/");
+    let (pkg, _) = normalized.rsplit_once('/')?;
+    if pkg.is_empty() {
+        return None;
+    }
+    Some(pkg.replace('/', "."))
+}
 
 /// A cancelled initializer cannot leave other logical threads waiting forever,
 /// or allow its partial side effects to replay on a later initialization attempt.
@@ -177,6 +247,36 @@ impl Thread {
                     .await?;
                 return self.link_class(class).await;
             }
+            // Enforce `SecurityManager.checkPackageAccess` for VM-backed non-bootstrap loaders
+            // (matching HotSpot's `SystemDictionary` + `AppClassLoader.loadClass`) when a
+            // SecurityManager is installed. If the target class is already defined in this loader
+            // with the same code source (identical `ProtectionDomain`), skip redundant checks just
+            // as HotSpot's `validate_protection_domain` does.
+            if loader.loader_type() == Some(ClassLoaderType::System) || loader.name() == "jar" {
+                let same_loader_same_pd = if self.active_security_manager().await.is_none() {
+                    true
+                } else if let Some(existing) = loader.find_loaded_local(name).await {
+                    let caller_cs = caller.class_file().code_source_url.as_deref();
+                    let existing_cs = existing.class_file().code_source_url.as_deref();
+                    if caller_cs.is_some() && caller_cs == existing_cs {
+                        true
+                    } else if let Some(Value::Object(Some(existing_pd))) =
+                        existing.protection_domain()?
+                    {
+                        let caller_pd =
+                            ristretto_types::build_protection_domain_for_class(self, caller, None)
+                                .await?;
+                        matches!(&caller_pd, Value::Object(Some(c_pd)) if c_pd.ptr_eq(&existing_pd))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !same_loader_same_pd {
+                    self.check_vm_package_access(caller, name).await?;
+                }
+            }
             let class = match self.load_class_with_instrumentation(&loader, name).await {
                 Ok(class) => class,
                 Err(crate::Error::ClassLoaderError(
@@ -192,6 +292,271 @@ impl Thread {
             return self.link_class(class).await;
         }
         self.load_and_link_class(name).await
+    }
+
+    /// Returns the currently installed `java.lang.SecurityManager` (if any) without invoking
+    /// Java methods.
+    pub(crate) async fn active_security_manager(&self) -> Option<Value> {
+        let vm = self.vm().ok()?;
+        let root = vm.class_loader().read().await.clone();
+        let system_name = JavaStr::try_from_str("java/lang/System").ok()?;
+        let system_class = root.find_loaded(system_name).await?;
+        let sm = system_class.static_value("security").ok()?;
+        (!sm.is_null()).then_some(sm)
+    }
+
+    /// Enforce `SecurityManager.checkPackageAccess(pkg)` when a non-bootstrap VM-backed class
+    /// loader resolves a symbolic class reference, matching `AppClassLoader.loadClass`.
+    async fn check_vm_package_access(&self, caller: &Arc<Class>, name: &JavaStr) -> Result<()> {
+        let Some(sm) = self.active_security_manager().await else {
+            return Ok(());
+        };
+        // Avoid self-checking when the custom SecurityManager implementation itself resolves
+        // classes while performing a security check.
+        if let Ok(sm_obj) = sm.as_object_ref()
+            && Arc::ptr_eq(caller, sm_obj.class())
+        {
+            return Ok(());
+        }
+        let Some(pkg) = package_name_for_security_check(name) else {
+            return Ok(());
+        };
+        let _guard = {
+            let Ok(mut set) = self.checking_package_access.lock() else {
+                return Ok(());
+            };
+            if set.contains(&pkg) || set.len() >= 4 {
+                return Ok(());
+            }
+            set.insert(pkg.clone());
+            PackageAccessGuard {
+                set: &self.checking_package_access,
+                package: Some(pkg.clone()),
+            }
+        };
+        let pkg_val = pkg.to_object(self).await?;
+        let _ = self
+            .invoke(
+                "java.lang.SecurityManager",
+                "checkPackageAccess(Ljava/lang/String;)V",
+                &[sm, pkg_val],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Eagerly verify a class entry loaded from a signed JAR on `-cp` or `-jar` via JDK's
+    /// `java.util.jar.JarFile` (`verify = true`), throwing `SecurityException` on tampered
+    /// entries and populating `CodeSource` signers and `Class.getSigners()` on valid entries.
+    async fn verify_signed_jar_if_needed(&self, class: &Arc<Class>) -> Result<()> {
+        if class.is_signed_jar_verified() {
+            return Ok(());
+        }
+        if class.is_array() || class.is_primitive() || class.is_hidden() {
+            class.set_signed_jar_verified();
+            return Ok(());
+        }
+        if class.protection_domain()?.is_some() {
+            class.set_signed_jar_verified();
+            return Ok(());
+        }
+        let Some(url_str) = class.class_file().code_source_url.clone() else {
+            class.set_signed_jar_verified();
+            return Ok(());
+        };
+        if url_str.ends_with('/') {
+            class.set_signed_jar_verified();
+            return Ok(());
+        }
+        let Some(loader) = class.class_loader()? else {
+            class.set_signed_jar_verified();
+            return Ok(());
+        };
+        if loader.loader_type() == Some(ClassLoaderType::Bootstrap) {
+            class.set_signed_jar_verified();
+            return Ok(());
+        }
+        let Some(jar_path) = loader.signed_jar_path_for_code_source(&url_str).await else {
+            class.set_signed_jar_verified();
+            return Ok(());
+        };
+
+        let class_key = Arc::as_ptr(class) as usize;
+        let _verify_guard = {
+            let Ok(mut set) = self.signed_jar_verifying.lock() else {
+                return Ok(());
+            };
+            if !set.insert(class_key) {
+                return Ok(());
+            }
+            SignedJarVerifyGuard {
+                set: &self.signed_jar_verifying,
+                key: Some(class_key),
+            }
+        };
+
+        self.verify_signed_jar_entry(class, &jar_path).await?;
+        class.set_signed_jar_verified();
+        Ok(())
+    }
+
+    async fn verify_signed_jar_entry(&self, class: &Arc<Class>, jar_path: &Path) -> Result<()> {
+        let vm = self.vm()?;
+        let _privileged = PrivilegedFrameGuard::enter(self, None, None);
+
+        let canonical = jar_path
+            .canonicalize()
+            .unwrap_or_else(|_| jar_path.to_path_buf());
+        let jar_key = strip_windows_verbatim_prefix(&canonical.to_string_lossy());
+        let cache = SignedJarCache::for_vm(&vm)?;
+
+        let jar_file = {
+            let existing = cache.files.lock().await.get(&jar_key).cloned();
+            if let Some(jf) = existing {
+                jf
+            } else {
+                let jar_path_val = jar_key.to_object(self).await?;
+                let jf = self
+                    .object(
+                        "java/util/jar/JarFile",
+                        "Ljava/lang/String;Z",
+                        &[jar_path_val, Value::from(true)],
+                    )
+                    .await?;
+                let mut guard = cache.files.lock().await;
+                guard.entry(jar_key).or_insert_with(|| jf.clone()).clone()
+            }
+        };
+
+        let entry_name_str = format!("{}.class", class.name());
+        let entry_name = entry_name_str.to_object(self).await?;
+        let jar_entry = self
+            .try_invoke(
+                "java.util.jar.JarFile",
+                "getJarEntry(Ljava/lang/String;)Ljava/util/jar/JarEntry;",
+                &[jar_file.clone(), entry_name],
+            )
+            .await?;
+        if jar_entry.is_null() {
+            return Ok(());
+        }
+
+        let input_stream = self
+            .try_invoke(
+                "java.util.jar.JarFile",
+                "getInputStream(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;",
+                &[jar_file, jar_entry.clone()],
+            )
+            .await?;
+        if !input_stream.is_null() {
+            let buffer = Value::Object(Some(GcObject::try_from_primitive_slice(
+                vm.garbage_collector(),
+                ristretto_gc::TYPE_ID_BYTE_ARRAY,
+                &vec![0i8; 8192],
+            )?));
+            let mut drain_result = Ok(());
+            loop {
+                match self
+                    .try_invoke(
+                        "java.io.InputStream",
+                        "read([B)I",
+                        &[input_stream.clone(), buffer.clone()],
+                    )
+                    .await
+                {
+                    Ok(Value::Int(n)) if n < 0 => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        drain_result = Err(err);
+                        break;
+                    }
+                }
+            }
+            let _ = self
+                .invoke("java.io.InputStream", "close()V", &[input_stream])
+                .await;
+            drain_result?;
+        }
+
+        let code_signers = self
+            .try_invoke(
+                "java.util.jar.JarEntry",
+                "getCodeSigners()[Ljava/security/CodeSigner;",
+                std::slice::from_ref(&jar_entry),
+            )
+            .await?;
+        let certs = self
+            .try_invoke(
+                "java.util.jar.JarEntry",
+                "getCertificates()[Ljava/security/cert/Certificate;",
+                &[jar_entry],
+            )
+            .await?;
+        if !certs.is_null() {
+            class.set_signers(Some(certs))?;
+        }
+        let signers_opt = (!code_signers.is_null()).then_some(code_signers);
+        ristretto_types::build_protection_domain_for_class(self, class, signers_opt).await?;
+        Ok(())
+    }
+
+    /// Invoke `ClassLoader.checkPackageAccess(Class, ProtectionDomain)` for a class's resolved
+    /// supertypes when a `SecurityManager` is installed, matching `HotSpot`'s
+    /// `SystemDictionary::validate_protection_domain`.
+    async fn check_supertype_package_access(&self, class: &Arc<Class>) -> Result<()> {
+        if class.is_array() || class.is_primitive() || class.is_hidden() {
+            return Ok(());
+        }
+        let Some(loader) = class.class_loader()? else {
+            return Ok(());
+        };
+        if loader.loader_type() == Some(ClassLoaderType::Bootstrap) {
+            return Ok(());
+        }
+        if self.active_security_manager().await.is_none() {
+            return Ok(());
+        }
+        let pd = ristretto_types::build_protection_domain_for_class(self, class, None).await?;
+        if pd.is_null() {
+            return Ok(());
+        }
+        let loader_obj = loader.to_object(self).await?;
+        if loader_obj.is_null() {
+            return Ok(());
+        }
+        let cl_class = self.class("java.lang.ClassLoader").await?;
+        let Some(check_method) = cl_class.method(
+            "checkPackageAccess",
+            "(Ljava/lang/Class;Ljava/security/ProtectionDomain;)V",
+        ) else {
+            return Ok(());
+        };
+        let mut supertypes = Vec::new();
+        if let Some(parent) = class.parent()? {
+            supertypes.push(parent);
+        }
+        supertypes.extend(class.interfaces()?);
+        for supertype in supertypes {
+            let same_loader = match supertype.class_loader()? {
+                Some(super_loader) => Arc::ptr_eq(&loader, &super_loader),
+                None => false,
+            };
+            if same_loader || supertype.name() == "java/lang/Object" {
+                continue;
+            }
+            if package_name_for_security_check(supertype.java_name()).is_none() {
+                continue;
+            }
+            let super_mirror = supertype.to_object(self).await?;
+            let _ = self
+                .execute(
+                    &cl_class,
+                    &check_method,
+                    &[loader_obj.clone(), super_mirror, pd.clone()],
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Synthesize and link an array from its resolved component without initialization.
@@ -241,6 +606,7 @@ impl Thread {
         if class.is_linked() {
             return Ok(class);
         }
+        self.verify_signed_jar_if_needed(&class).await?;
         let link_start = ristretto_types::metrics::monotonic_now();
 
         let derivation_guard = if class.is_array() || class.is_primitive() {
@@ -316,6 +682,7 @@ impl Thread {
 
         class.validate_hierarchy()?;
         drop(derivation_guard);
+        self.check_supertype_package_access(&class).await?;
         class.finalize_field_layout()?;
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -796,5 +1163,38 @@ impl Thread {
         let class_loader = class_loader_lock.read().await;
         class_loader.register(class).await?;
         Ok(())
+    }
+}
+
+/// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) produced by
+/// [`Path::canonicalize`] so paths can be passed to `java.util.jar.JarFile` / `java.nio.file`.
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod verbatim_path_tests {
+    use super::strip_windows_verbatim_prefix;
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\signed.jar"),
+            r"C:\Users\runner\signed.jar"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\signed.jar"),
+            r"\\server\share\signed.jar"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/tmp/signed.jar"),
+            "/tmp/signed.jar"
+        );
     }
 }
