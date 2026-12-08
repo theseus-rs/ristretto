@@ -94,6 +94,10 @@ pub struct BlockHeader {
     pub has_drop_objects: AtomicBool,
     /// Green Tea 8 KiB page-queued bitmask (bit `p` in `0..8` set while page `p` is queued).
     pub page_queued: AtomicU8,
+    /// True if any marked surviving object in this block (or LOS span) may contain outgoing
+    /// references. Pure leaf `GEN_OLD` blocks/LOS with `has_ref_objects == false` skip dirty-card
+    /// scanning in O(1) during every Young GC!
+    pub has_ref_objects: AtomicBool,
     /// Monotonic GC cycle ID during which this block is participating in sweep (`0` if not).
     pub sweep_cycle_id: AtomicU64,
     /// For Arena LOS head blocks: monotonic `cycle_id` when this LOS object was last marked.
@@ -174,6 +178,7 @@ impl BlockHeader {
         self.age = AtomicU8::new(0);
         self.has_drop_objects = AtomicBool::new(false);
         self.page_queued = AtomicU8::new(0);
+        self.has_ref_objects = AtomicBool::new(false);
         self.sweep_cycle_id = AtomicU64::new(0);
         self.los_marked_cycle_id = AtomicU64::new(0);
         self.tams_cycle_id = AtomicU64::new(0);
@@ -234,6 +239,7 @@ impl BlockHeader {
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
         self.page_queued.store(0, Ordering::Relaxed);
+        self.has_ref_objects.store(false, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
@@ -284,6 +290,7 @@ impl BlockHeader {
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
         self.page_queued.store(0, Ordering::Relaxed);
+        self.has_ref_objects.store(false, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
         self.sweep_cycle_id.store(0, Ordering::Relaxed);
@@ -305,6 +312,7 @@ impl BlockHeader {
         self.age.store(0, Ordering::Relaxed);
         self.has_drop_objects.store(false, Ordering::Relaxed);
         self.page_queued.store(0, Ordering::Relaxed);
+        self.has_ref_objects.store(false, Ordering::Relaxed);
         self.charged_bytes.store(0, Ordering::Relaxed);
         self.object_count.store(0, Ordering::Relaxed);
         self.old_live_objects.store(0, Ordering::Relaxed);
@@ -569,10 +577,16 @@ impl BlockHeader {
 
     /// Resets per-cycle mark bitmap, live tallies, and `curr_line_bitmap` before marking begins
     /// on a block participating in `cycle_id`'s sweep.
+    ///
+    /// When `reset_ref_flag` is `true` (Full GC or `GEN_YOUNG` Young GC), resets `has_ref_objects`
+    /// so blocks whose pointer-bearing objects died can become O(1)-skippable leaf old blocks.
     #[inline]
-    pub fn prepare_for_cycle(&self, cycle_id: u64) {
+    pub fn prepare_for_cycle(&self, cycle_id: u64, reset_ref_flag: bool) {
         self.clear_mark_bitmap();
         self.tams_cycle_id.store(0, Ordering::Relaxed);
+        if reset_ref_flag {
+            self.has_ref_objects.store(false, Ordering::Relaxed);
+        }
         self.cycle_live_objects.store(0, Ordering::Relaxed);
         self.cycle_live_bytes.store(0, Ordering::Relaxed);
         for word in &self.curr_line_bitmap {
@@ -976,6 +990,7 @@ mod tests {
             generation: AtomicU8::new(GEN_YOUNG),
             age: AtomicU8::new(0),
             has_drop_objects: AtomicBool::new(false),
+            has_ref_objects: AtomicBool::new(false),
             page_queued: AtomicU8::new(0),
             sweep_cycle_id: AtomicU64::new(0),
             los_marked_cycle_id: AtomicU64::new(0),

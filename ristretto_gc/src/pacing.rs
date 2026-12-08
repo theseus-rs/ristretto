@@ -45,6 +45,17 @@ const BYTES_PER_WORKER_QUANTUM: usize = 4 * 1024 * 1024;
 /// Tight upper bound on mutator assist steps per TLAB refill to protect p99.99 tail latency.
 const MAX_ASSIST_STEPS_PER_REFILL: usize = 4;
 
+/// Bounds for dynamic tenuring age when `adaptive_tenuring` is enabled (G1/V8 style).
+/// Never lowers below `2` automatically so newborn objects crossing a single young GC boundary
+/// do not spill prematurely into the old generation.
+const MIN_DYNAMIC_PROMOTION_AGE: usize = 2;
+const MAX_DYNAMIC_PROMOTION_AGE: usize = 6;
+
+/// Default initial Initiating Heap Occupancy Percent (IHOP) for old-generation collection.
+const DEFAULT_IHOP_PERCENT: usize = 45;
+const MIN_IHOP_PERCENT: usize = 30;
+const MAX_IHOP_PERCENT: usize = 80;
+
 /// Returns the automatic native maximum worker count (`clamp(available_parallelism / 2, 1, 8)`).
 /// Returns `1` on Wasm and Miri (where no background threads are spawned).
 #[must_use]
@@ -80,6 +91,10 @@ pub(crate) struct CycleCompletionInput {
     pub used_before: usize,
     pub used_after: usize,
     pub committed_after: usize,
+    pub old_gen_bytes: usize,
+    pub promoted_bytes: usize,
+    /// Fraction of old-generation bytes reclaimed during a Full GC (`0..=1_000_000`), if known.
+    pub old_mortality_ppm: Option<u64>,
     pub pages_scanned: usize,
     pub assist_steps: u64,
     pub cycle_alloc_bytes: u64,
@@ -96,6 +111,12 @@ pub(crate) struct CycleCompletionOutput {
     pub should_trim_rss: bool,
     pub trim_keep_bytes: usize,
     pub active_worker_target: usize,
+    /// Adaptive tenuring age (`1..=6`, or pinned `config.promotion_age` when non-adaptive).
+    pub effective_promotion_age: usize,
+    /// Adaptive G1-style Initiating Heap Occupancy threshold (bytes) for concurrent old/full GC.
+    pub ihop_bytes: usize,
+    /// `true` when post-Young old-gen occupancy reached adaptive `ihop_bytes`.
+    pub should_trigger_old_gc: bool,
 }
 
 /// Adaptive ZGC/Go pacing and .NET DATAS dynamic heap & worker controller.
@@ -129,6 +150,18 @@ pub(crate) struct PacingController {
     soft_heap_target: usize,
     /// Current dynamic worker target (`1..=max_workers`).
     active_worker_target: usize,
+    /// Adaptive tenuring age (`1..=MAX_DYNAMIC_PROMOTION_AGE`).
+    effective_promotion_age: usize,
+    /// Consecutive young cycles with high survival (`> 70%`) for lowering tenuring age.
+    high_survival_streak: u32,
+    /// EWMA old-generation mortality observed on Full GCs (`0..=1_000_000`).
+    old_mortality_ppm: u64,
+    /// Completed Full GC cycles observed (for adaptive tenuring warmup).
+    full_samples: u64,
+    /// EWMA promotion rate into `GEN_OLD` (bytes/sec).
+    promotion_rate_bps: f64,
+    /// Adaptive G1-style IHOP threshold (bytes) for triggering old/full collection.
+    ihop_bytes: usize,
     /// Most recently published lock-free thresholds.
     thresholds: PacingThresholds,
     /// Total completed cycle samples observed.
@@ -146,6 +179,8 @@ impl PacingController {
         } else {
             config.threads.min(MAX_WORKERS_CAP)
         };
+        let initial_soft = Self::initial_soft_heap(config);
+        let initial_ihop = Self::compute_ihop_bytes(config, initial_soft, 0.0, 0.0, 0.0);
         let mut controller = Self {
             origin: crate::diagnostics::now(),
             last_sample_time_ns: 0,
@@ -163,12 +198,18 @@ impl PacingController {
             gc_cpu_ratio: 0.0,
             smoothed_live_bytes: 0,
             headroom_multiplier: DEFAULT_HEADROOM_MULTIPLIER,
-            soft_heap_target: Self::initial_soft_heap(config),
+            soft_heap_target: initial_soft,
             active_worker_target: initial_workers.min(max_auto_workers.max(initial_workers)),
+            effective_promotion_age: config.promotion_age.max(1),
+            high_survival_streak: 0,
+            old_mortality_ppm: 0,
+            full_samples: 0,
+            promotion_rate_bps: 0.0,
+            ihop_bytes: initial_ihop,
             thresholds: PacingThresholds {
                 debt_trigger: config.allocation_threshold,
                 occupancy_trigger: usize::MAX,
-                soft_heap_target: Self::initial_soft_heap(config),
+                soft_heap_target: initial_soft,
             },
             samples: 0,
             requests: 0,
@@ -190,6 +231,16 @@ impl PacingController {
     #[must_use]
     pub(crate) const fn active_worker_target(&self) -> usize {
         self.active_worker_target
+    }
+
+    #[must_use]
+    pub(crate) const fn effective_promotion_age(&self) -> usize {
+        self.effective_promotion_age
+    }
+
+    #[must_use]
+    pub(crate) const fn ihop_bytes(&self) -> usize {
+        self.ihop_bytes
     }
 
     pub(crate) const fn record_request(&mut self) {
@@ -346,8 +397,24 @@ impl PacingController {
                     self.last_sample_alloc_bytes = input.cumulative_allocated;
                 }
 
-                // Estimate wall GC CPU fraction between cycle completions.
+                // Estimate wall GC CPU fraction and promotion rate between cycle completions.
                 let wall_interval = now_ns.saturating_sub(self.last_cycle_end_ns).max(ns).max(1);
+                if input.kind == CollectionKind::Young && input.promoted_bytes > 0 {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "EWMA promotion rate uses f64 bytes/sec"
+                    )]
+                    let inst_prom_rate =
+                        (input.promoted_bytes as f64) * 1e9 / (wall_interval as f64);
+                    if self.promotion_rate_bps == 0.0 {
+                        self.promotion_rate_bps = inst_prom_rate;
+                    } else {
+                        self.promotion_rate_bps = inst_prom_rate.mul_add(
+                            ALPHA_ALLOC_RATE,
+                            self.promotion_rate_bps * (1.0 - ALPHA_ALLOC_RATE),
+                        );
+                    }
+                }
                 #[expect(clippy::cast_precision_loss, reason = "GC CPU ratio uses f64 fraction")]
                 let inst_cpu = (ns_f / (wall_interval as f64)).clamp(0.0, 1.0);
                 if self.last_cycle_end_ns == 0 {
@@ -428,12 +495,118 @@ impl PacingController {
             self.active_worker_target = config.threads.clamp(1, MAX_WORKERS_CAP);
         }
 
+        // 8. G1/V8 dynamic tenuring age & adaptive IHOP old-gen occupancy trigger (P2A).
+        if input.kind == CollectionKind::Full {
+            self.full_samples = self.full_samples.saturating_add(1);
+            if let Some(mort_ppm) = input.old_mortality_ppm {
+                if self.full_samples == 1 {
+                    self.old_mortality_ppm = mort_ppm;
+                } else {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "old_mortality_ppm is bounded in 0..=1_000_000"
+                    )]
+                    let next = (mort_ppm as f64)
+                        .mul_add(
+                            ALPHA_SURVIVAL,
+                            (self.old_mortality_ppm as f64) * (1.0 - ALPHA_SURVIVAL),
+                        )
+                        .clamp(0.0, 1_000_000.0) as u64;
+                    self.old_mortality_ppm = next;
+                }
+            }
+            if config.adaptive_tenuring && self.full_samples >= 2 {
+                // High old-gen death rate means medium-lived objects are prematurely promoted:
+                // raise tenuring age to keep them in the young generation longer.
+                if self.old_mortality_ppm > 350_000 {
+                    self.effective_promotion_age = self
+                        .effective_promotion_age
+                        .saturating_add(1)
+                        .min(MAX_DYNAMIC_PROMOTION_AGE);
+                    self.high_survival_streak = 0;
+                } else if self.old_mortality_ppm < 150_000 && self.high_survival_streak >= 3 {
+                    self.effective_promotion_age = self
+                        .effective_promotion_age
+                        .saturating_sub(1)
+                        .max(MIN_DYNAMIC_PROMOTION_AGE);
+                    self.high_survival_streak = 0;
+                }
+            }
+        } else if config.adaptive_tenuring {
+            if self.survival_ppm >= 700_000 {
+                self.high_survival_streak = self.high_survival_streak.saturating_add(1);
+                if self.high_survival_streak >= 4 && self.old_mortality_ppm <= 150_000 {
+                    self.effective_promotion_age = self
+                        .effective_promotion_age
+                        .saturating_sub(1)
+                        .max(MIN_DYNAMIC_PROMOTION_AGE);
+                    self.high_survival_streak = 0;
+                }
+            } else {
+                self.high_survival_streak = 0;
+            }
+        }
+        if !config.adaptive_tenuring {
+            self.effective_promotion_age = config.promotion_age.max(1);
+        }
+
+        self.ihop_bytes = Self::compute_ihop_bytes(
+            config,
+            self.soft_heap_target,
+            self.promotion_rate_bps,
+            self.full_cycle_ns,
+            self.full_cycle_var,
+        );
+        let should_trigger_old_gc = input.kind == CollectionKind::Young
+            && config.allocation_threshold != usize::MAX
+            && input.old_gen_bytes >= self.ihop_bytes;
+
         CycleCompletionOutput {
             thresholds: self.thresholds,
             should_trim_rss,
             trim_keep_bytes,
             active_worker_target: self.active_worker_target,
+            effective_promotion_age: self.effective_promotion_age,
+            ihop_bytes: self.ihop_bytes,
+            should_trigger_old_gc,
         }
+    }
+
+    fn compute_ihop_bytes(
+        config: &Configuration,
+        soft_heap_target: usize,
+        promotion_rate_bps: f64,
+        full_cycle_ns: f64,
+        full_cycle_var: f64,
+    ) -> usize {
+        let cap = config.soft_max_heap_bytes.min(config.max_heap_bytes);
+        let basis = if cap < usize::MAX {
+            cap.min(soft_heap_target.max((cap * 60) / 100))
+        } else {
+            soft_heap_target
+        };
+        let min_ihop = ((basis * MIN_IHOP_PERCENT) / 100).max(BLOCK_SIZE * 4);
+        let max_ihop = ((basis * MAX_IHOP_PERCENT) / 100).max(min_ihop);
+        let default_ihop = ((basis * DEFAULT_IHOP_PERCENT) / 100).clamp(min_ihop, max_ihop);
+
+        if promotion_rate_bps <= 0.0 || full_cycle_ns <= 0.0 {
+            return default_ihop;
+        }
+        let worst_old_secs = 2.0f64.mul_add(full_cycle_var.max(0.0).sqrt(), full_cycle_ns) / 1e9;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "clamped non-negative predicted promotion bytes during concurrent old mark"
+        )]
+        let predicted_promo =
+            (promotion_rate_bps * worst_old_secs).clamp(0.0, (basis / 2) as f64) as usize;
+        let reserve = (basis / 10).max(BLOCK_SIZE * 2);
+        basis
+            .saturating_sub(predicted_promo.saturating_add(reserve))
+            .clamp(min_ihop, max_ihop)
     }
 
     /// Computes smooth Go-style proportional mutator assist steps for a single TLAB refill
@@ -725,6 +898,9 @@ mod tests {
                 used_before: 160 * 1024 * 1024,
                 used_after: live,
                 committed_after: 180 * 1024 * 1024,
+                old_gen_bytes: live,
+                promoted_bytes: 0,
+                old_mortality_ppm: Some(100_000),
                 pages_scanned: 4096,
                 assist_steps: 0,
                 cycle_alloc_bytes: 8 * 1024 * 1024,
@@ -767,6 +943,9 @@ mod tests {
                 used_before: 64 * 1024 * 1024,
                 used_after: 64 * 1024 * 1024,
                 committed_after: 80 * 1024 * 1024,
+                old_gen_bytes: 64 * 1024 * 1024,
+                promoted_bytes: 0,
+                old_mortality_ppm: Some(0),
                 pages_scanned: 2048,
                 assist_steps: 0,
                 cycle_alloc_bytes: 4 * 1024 * 1024,
@@ -791,6 +970,9 @@ mod tests {
                     used_before: 1024 * 1024,
                     used_after: 512 * 1024,
                     committed_after: 80 * 1024 * 1024,
+                    old_gen_bytes: 512 * 1024,
+                    promoted_bytes: 0,
+                    old_mortality_ppm: Some(0),
                     pages_scanned: 16,
                     assist_steps: 0,
                     cycle_alloc_bytes: 64 * 1024,
@@ -910,6 +1092,9 @@ mod tests {
                 used_before: 2 * 1024 * 1024,
                 used_after: 1024 * 1024,
                 committed_after: 2 * 1024 * 1024,
+                old_gen_bytes: 1024 * 1024,
+                promoted_bytes: 0,
+                old_mortality_ppm: Some(250_000),
                 pages_scanned: 64,
                 assist_steps: 0,
                 cycle_alloc_bytes: 512 * 1024,
@@ -927,5 +1112,177 @@ mod tests {
         assert_eq!(sched.allocation_bytes_per_second, None);
         assert_eq!(sched.reclamation_latency_ns, None);
         assert_eq!(sched.survival_ppm, 500_000);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises both upward and downward adaptive tenuring transitions"
+    )]
+    fn dynamic_tenuring_raises_age_on_high_old_mortality_and_lowers_on_high_young_survival() {
+        let config = Configuration::default();
+        assert!(config.adaptive_tenuring);
+        let mut pacing = PacingController::new(&config, 2);
+        assert_eq!(pacing.effective_promotion_age(), 2);
+
+        // Two Full GCs showing 60% premature old-gen mortality -> raise tenuring age above 2.
+        for _ in 0..3 {
+            let _ = pacing.on_cycle_complete(
+                &config,
+                CycleCompletionInput {
+                    kind: CollectionKind::Full,
+                    duration_ns: Some(2_000_000),
+                    now: crate::diagnostics::now(),
+                    used_before: 10 * 1024 * 1024,
+                    used_after: 4 * 1024 * 1024,
+                    committed_after: 12 * 1024 * 1024,
+                    old_gen_bytes: 4 * 1024 * 1024,
+                    promoted_bytes: 0,
+                    old_mortality_ppm: Some(600_000),
+                    pages_scanned: 128,
+                    assist_steps: 0,
+                    cycle_alloc_bytes: 1024 * 1024,
+                    cycle_steps: 16,
+                    active_workers: 1,
+                    max_auto_workers: 2,
+                    cumulative_allocated: 16 * 1024 * 1024,
+                },
+            );
+        }
+        let raised = pacing.effective_promotion_age();
+        assert!(
+            raised > 2 && raised <= MAX_DYNAMIC_PROMOTION_AGE,
+            "expected adaptive tenuring age > 2 under high old mortality, got {raised}"
+        );
+
+        // Sustained high young survival + low old mortality -> lower tenuring age back down.
+        let _ = pacing.on_cycle_complete(
+            &config,
+            CycleCompletionInput {
+                kind: CollectionKind::Full,
+                duration_ns: Some(1_000_000),
+                now: crate::diagnostics::now(),
+                used_before: 8 * 1024 * 1024,
+                used_after: 8 * 1024 * 1024,
+                committed_after: 10 * 1024 * 1024,
+                old_gen_bytes: 8 * 1024 * 1024,
+                promoted_bytes: 0,
+                old_mortality_ppm: Some(0),
+                pages_scanned: 128,
+                assist_steps: 0,
+                cycle_alloc_bytes: 512 * 1024,
+                cycle_steps: 8,
+                active_workers: 1,
+                max_auto_workers: 2,
+                cumulative_allocated: 20 * 1024 * 1024,
+            },
+        );
+        for _ in 0..8 {
+            let _ = pacing.on_cycle_complete(
+                &config,
+                CycleCompletionInput {
+                    kind: CollectionKind::Full,
+                    duration_ns: Some(1_000_000),
+                    now: crate::diagnostics::now(),
+                    used_before: 8 * 1024 * 1024,
+                    used_after: 8 * 1024 * 1024,
+                    committed_after: 10 * 1024 * 1024,
+                    old_gen_bytes: 8 * 1024 * 1024,
+                    promoted_bytes: 0,
+                    old_mortality_ppm: Some(0),
+                    pages_scanned: 128,
+                    assist_steps: 0,
+                    cycle_alloc_bytes: 512 * 1024,
+                    cycle_steps: 8,
+                    active_workers: 1,
+                    max_auto_workers: 2,
+                    cumulative_allocated: 24 * 1024 * 1024,
+                },
+            );
+            for _ in 0..4 {
+                let _ = pacing.on_cycle_complete(
+                    &config,
+                    CycleCompletionInput {
+                        kind: CollectionKind::Young,
+                        duration_ns: Some(500_000),
+                        now: crate::diagnostics::now(),
+                        used_before: 10 * 1024 * 1024,
+                        used_after: 9 * 1024 * 1024,
+                        committed_after: 12 * 1024 * 1024,
+                        old_gen_bytes: 8 * 1024 * 1024,
+                        promoted_bytes: 1024 * 1024,
+                        old_mortality_ppm: None,
+                        pages_scanned: 64,
+                        assist_steps: 0,
+                        cycle_alloc_bytes: 1024 * 1024,
+                        cycle_steps: 8,
+                        active_workers: 1,
+                        max_auto_workers: 2,
+                        cumulative_allocated: 25 * 1024 * 1024,
+                    },
+                );
+            }
+        }
+        assert!(
+            pacing.effective_promotion_age() < raised,
+            "expected tenuring age to decrease from {raised} under sustained high survival, got {}",
+            pacing.effective_promotion_age()
+        );
+    }
+
+    #[test]
+    fn ihop_triggers_old_gc_when_old_bytes_cross_threshold() {
+        let config = Configuration::builder()
+            .max_heap_bytes(32 * 1024 * 1024)
+            .build();
+        let mut pacing = PacingController::new(&config, 2);
+        let initial_ihop = pacing.ihop_bytes();
+        assert!(initial_ihop > 0 && initial_ihop < 32 * 1024 * 1024);
+
+        let low = pacing.on_cycle_complete(
+            &config,
+            CycleCompletionInput {
+                kind: CollectionKind::Young,
+                duration_ns: Some(500_000),
+                now: crate::diagnostics::now(),
+                used_before: 4 * 1024 * 1024,
+                used_after: 2 * 1024 * 1024,
+                committed_after: 6 * 1024 * 1024,
+                old_gen_bytes: 1024 * 1024,
+                promoted_bytes: 256 * 1024,
+                old_mortality_ppm: None,
+                pages_scanned: 32,
+                assist_steps: 0,
+                cycle_alloc_bytes: 2 * 1024 * 1024,
+                cycle_steps: 8,
+                active_workers: 1,
+                max_auto_workers: 2,
+                cumulative_allocated: 4 * 1024 * 1024,
+            },
+        );
+        assert!(!low.should_trigger_old_gc);
+
+        let high = pacing.on_cycle_complete(
+            &config,
+            CycleCompletionInput {
+                kind: CollectionKind::Young,
+                duration_ns: Some(500_000),
+                now: crate::diagnostics::now(),
+                used_before: 24 * 1024 * 1024,
+                used_after: 22 * 1024 * 1024,
+                committed_after: 26 * 1024 * 1024,
+                old_gen_bytes: 20 * 1024 * 1024,
+                promoted_bytes: 4 * 1024 * 1024,
+                old_mortality_ppm: None,
+                pages_scanned: 128,
+                assist_steps: 0,
+                cycle_alloc_bytes: 4 * 1024 * 1024,
+                cycle_steps: 16,
+                active_workers: 1,
+                max_auto_workers: 2,
+                cumulative_allocated: 24 * 1024 * 1024,
+            },
+        );
+        assert!(high.should_trigger_old_gc);
     }
 }

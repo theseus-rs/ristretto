@@ -572,3 +572,50 @@ fn unbounded_heap_slab_overflow_cards_promotion_and_sweep() -> Result<()> {
     assert!(gc.arena().committed_blocks() < blocks_before);
     Ok(())
 }
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn external_los_pretenured_born_in_old_gen_survives_young_and_reclaims_on_full() -> Result<()> {
+    use crate::header::{EXTERNAL_LOS_BIT, HEADER_SIZE, LOS_BIT, OLD_BIT, TYPE_ID_BYTE_ARRAY};
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .full_collection_interval(usize::MAX)
+            .verify_heap(true)
+            .build(),
+    );
+    let size = 32 * 1024;
+    let payload_len = u32::try_from(size - HEADER_SIZE).unwrap_or(u32::MAX);
+    gc.reserve_managed_bytes(size)?;
+    // `align = 64 > HEADER_SIZE` exercises the External LOS path on every platform (including Unix).
+    let (header, is_ext, _zeroed) = gc
+        .arena
+        .allocate_large_in_generation(size, 64, size, 0, 0, GEN_OLD)?;
+    assert!(is_ext, "over-aligned LOS must take External LOS path");
+    // SAFETY: `header` is a freshly allocated, zeroed External LOS header.
+    unsafe {
+        (*header).init(
+            gc.current_alloc_mark_word() | EXTERNAL_LOS_BIT | LOS_BIT | OLD_BIT,
+            TYPE_ID_BYTE_ARRAY,
+            payload_len,
+        );
+        assert!((*header).is_old());
+        assert!((*header).is_external_los());
+    }
+    let root = gc.insert_global_root(header);
+    gc.live_objects.fetch_add(1, Ordering::Relaxed);
+    gc.old_gen_bytes.fetch_add(size, Ordering::Relaxed);
+    gc.verify_heap()?;
+
+    // Even after unrooting, a Young GC must skip the pretenured `GEN_OLD` External LOS entry.
+    gc.unroot_flat_header(root, header);
+    gc.run_collection_to_completion(CollectionKind::Young)?;
+    assert_eq!(gc.statistics()?.live_objects, 1);
+
+    // Full GC must sweep and deallocate the unrooted `GEN_OLD` External LOS entry cleanly.
+    gc.collect_full()?;
+    gc.verify_heap()?;
+    assert_eq!(gc.statistics()?.live_objects, 0);
+    Ok(())
+}

@@ -38,9 +38,9 @@ flowchart TB
     end
 
     subgraph Collector["GarbageCollector State Machine"]
-        CYC["Idle -> RootScan -> Marking -> Remark -> RefProcess -> Sweeping -> Finishing"]
-        WL["Dual-Lane Work Pool<br/>(Lane 1: per-worker 8 KiB PageFifoRing<br/>Lane 2: LOS / Array Slices / Rust)"]
-        PC["PacingController & DATAS<br/>(EWMA + variance, soft heap target,<br/>proportional assist, active_worker_target)"]
+        CYC["Idle -> Preparing -> RootScan -> Marking -> Remark -> RefProcess -> Sweeping -> Finishing"]
+        WL["Dual-Lane Work Pool<br/>(Lane 1: per-worker 8 KiB PageFifoRing<br/>Lane 2: LOS / Array Slices / Cards / Rust)"]
+        PC["PacingController, DATAS & IHOP<br/>(EWMA + variance, dynamic tenuring,<br/>IHOP old-gen trigger, soft heap target)"]
         RP["5-Step Java Reference Processor<br/>(Soft/Weak, Final, Enqueue, Phantom)"]
         WRK["Native Worker Pool (1..=8)<br/>or Cooperative Wasm step()"]
     end
@@ -122,9 +122,10 @@ Immix is non-moving, so no relocation forwarding or pinning bits are required. O
 ### Type Descriptors
 
 - **`TypeTable`** (per collector): Lock-free dynamically paged table (256-slot pages, expanding past 65,536 types) read with `Acquire` loads. Primitive arrays reserve fixed IDs `1..=8` (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`); dynamic classes start at `FIRST_DYNAMIC_TYPE_ID = 9`. Each registered `TypeDescriptor` (`FlatObjectKind`, `instance_size`, `ref_offsets: Box<[u32]>`, optional `ReferenceKind` and `referent_offset`, opaque `klass_token`) is wrapped internally in a `CompiledTypeEntry` that precomputes:
-  - `ref_word_bitmap: u64`: inline bitmask where bit `k` is set iff byte offset `HEADER_SIZE + k * 8` holds a traceable strong reference (excluding `Reference.referent`), covering payloads up to 512 B (~99% of Java classes) with zero indirect `ref_offsets` pointer chases during marking.
-  - `has_overflow_refs: bool`: set only if any reference field lies at offset `>= HEADER_SIZE + 512` (falls back to `&desc.ref_offsets`).
-  - `is_leaf: bool`: `ref_word_bitmap == 0 && !has_overflow_refs`, enabling the Green Tea leaf fast path.
+  - `ref_word_bitmap: u64`: inline bitmask where bit `k` is set iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds a traceable strong reference (excluding `Reference.referent`), covering up to 64 pointer-sized slots (512 B on 64-bit, 256 B on 32-bit `wasm32`) with zero indirect `ref_offsets` pointer chases during marking.
+  - `has_overflow_refs: bool`: set only if any reference field lies outside the inline 64-word bitmap (falls back to `&desc.ref_offsets`).
+  - `is_leaf: bool`: `ref_word_bitmap == 0 && !has_overflow_refs`, enabling the Green Tea leaf fast path, O(1) pure-leaf old-block dirty-card skip, and conservative leaf pretenuring.
+  - `pretenure_allocs` / `pretenure_promotions` / `should_pretenure`: per-type atomic counters that promote leaf types with `>= 75%` survival after `>= 64` observations directly into `old_tlab` (`GEN_OLD` Immix blocks) or `GEN_OLD` Arena LOS so long-lived leaf data bypasses Young GC churn.
 - **`GlobalRustTypes`** (process-global `OnceLock`, 64 pages × 256 slots): Keyed by `(std::any::TypeId, has_finalizer)`, storing payload layout, `needs_drop`, `may_contain_refs`, and function pointers for `trace_fn`, `trace_step_fn`, `drop_fn`, `finalize_fn`, `heap_owner_fn`, and `external_size_fn`.
 
 ---
@@ -241,41 +242,50 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> RootScan: Pacing trigger / explicit collect / OOM recovery
-    RootScan --> Marking: Handshake #1 + GlobalRoots + Young dirty-card scan
+    Idle --> Preparing: Pacing trigger / explicit collect / OOM recovery
+    Preparing --> RootScan: Parallel/bounded 32-block bitmap clear + SATB open
+    RootScan --> Marking: Handshake #1 + GlobalRoots + Lane 2 card/allocating scans
     Marking --> Remark: Mark queue empty
-    Remark --> RefProcess: Handshake #2 + SATB drain + transitive closure
+    Remark --> RefProcess: Handshake #2 + SATB drain + Lane 2 dirty cards + closure
     RefProcess --> Sweeping: 5-step Java Reference Processor + satb_active = 0
     Sweeping --> Finishing: All sweepable blocks processed
-    Finishing --> Idle: Reclaim empty blocks & LOS, update stats, schedule follow-up if needed
+    Finishing --> Idle: Reclaim empty blocks & LOS, update stats/IHOP/tenuring, schedule follow-up
 ```
 
-1. **`Idle -> RootScan`**: Retires fallback and detached TLABs, increments 64-bit `active_cycle_id`, drains recyclable pools, snapshots non-`ALLOCATING` blocks into `sweep_blocks` (Young GC sweeps both `GEN_YOUNG` and `GEN_MIXED` while skipping pure `GEN_OLD`), clears per-block `mark_bitmap`, `scanned_bitmap`, `page_queued`, and `curr_line_bitmap` on sweepable blocks, and enables the SATB barrier (`satb_active = 1`).
-2. **`RootScan`**: For Young cycles, snapshots and clears dirty `GEN_OLD` and `GEN_MIXED` cards *before* handshake round 1 (asymmetric zero-fence card protocol so any concurrent mutator write racing the clear is guaranteed visible after the handshake). Executes handshake round 1, publishes post-`RootScan` `tams_cycle_id`, scans all 16 `GlobalRoots` shards, and scans the pre-handshake dirty-card snapshot (filtering `GEN_MIXED` cards to `is_old()` objects only).
-3. **`Marking`**: Parallel Green Tea 8 KiB page-oriented marking across per-worker lock-free FIFO rings (`PageFifoRing`, Lane 1) and the object/chunk queue (Lane 2 for LOS, large `ReferenceArray` slices `> 512` elements, TAMS newborn parents, and resumable Rust `Gc<T>`). Each popped 8 KiB page computes `seen & !scanned` via SIMD and scans objects in strictly ascending address order using inline 64-word `CompiledTypeEntry::ref_word_bitmap` and SIMD `ReferenceArray` non-null filtering.
-4. **`Remark`**: Snapshots and clears newly dirtied `GEN_OLD`/`GEN_MIXED` cards before handshake round 2, executes handshake round 2 to drain remaining thread-local SATB buffers and stack roots, re-scans `GlobalRoots`, scans the dirty-card snapshot, and drains transitive closure across both lanes.
+1. **`Idle -> Preparing`**: Retires fallback, old-pretenuring, and detached TLABs, increments 64-bit `active_cycle_id`, drains recyclable pools, and snapshots non-`ALLOCATING` blocks into `prep_blocks`. For small heaps (`<= 32` blocks), `Preparing` runs inline; for larger heaps, workers claim 32-block slices in parallel (and Wasm `step()` advances 1 bounded 32-block slice per call) to clear per-block `mark_bitmap`, `scanned_bitmap`, `page_queued`, and `curr_line_bitmap` on sweepable blocks before activating the SATB barrier (`satb_active = 1`) and transitioning to `RootScan`.
+2. **`RootScan`**: For Young cycles, snapshots and clears dirty `GEN_OLD` and `GEN_MIXED` cards *before* handshake round 1 (skipping pure-leaf old blocks where `has_ref_objects == false` in O(1)). Executes handshake round 1, publishes post-`RootScan` `tams_cycle_id`, scans all 16 `GlobalRoots` shards, and enqueues the pre-handshake dirty-card snapshots (`DirtyImmixCard`, `DirtyLosCard`, `DirtyExtLos`) plus 8-word slices of pre-TAMS allocating blocks (`AllocatingBlock`) onto Lane 2 so all GC workers scan them in parallel (and Wasm `step()` processes them in bounded increments).
+3. **`Marking`**: Parallel Green Tea 8 KiB page-oriented marking across per-worker lock-free FIFO rings (`PageFifoRing`, Lane 1) and the object/chunk queue (Lane 2 for LOS, large `ReferenceArray` slices `> 512` elements with immediate half-splitting when `local_chunks.len() > 16`, dirty-card chunks, allocating-block root slices, TAMS newborn parents, and resumable Rust `Gc<T>`). Each popped 8 KiB page computes `seen & !scanned` via SIMD and scans objects in strictly ascending address order using inline 64-word `CompiledTypeEntry::ref_word_bitmap` and SIMD `ReferenceArray` non-null filtering.
+4. **`Remark`**: Snapshots and clears newly dirtied `GEN_OLD`/`GEN_MIXED` cards (skipping pure-leaf old blocks) before handshake round 2, executes handshake round 2 to drain remaining thread-local SATB buffers and stack roots, re-scans `GlobalRoots`, enqueues the dirty-card snapshot onto Lane 2, and drains transitive closure across both lanes.
 5. **`RefProcess` (5-Step Java Reference Processor)**: Processes both Rust `GcWeak` / `FlatWeak` slots and flat `java.lang.ref.Reference` objects while releasing `reference_lock` before transitive mark drains to prevent lock-order inversion with `cell::RwLock`:
    - **Step 1**: Clear unreachable `Soft` and `Weak` referents; record tentative owner enqueues.
    - **Step 2**: Discover unreachable `Final` referents, mark them alive (resurrection closure), and record tentative owner enqueues.
    - **Step 3**: Enqueue reachable `Soft` / `Weak` / `Final` owners onto `pending_refs` (strongly rooted via `GlobalRootSlot`).
    - **Step 4**: Process `Phantom` (clear referent) and Java 8 `PhantomRetained` (retain referent + closure) and enqueue reachable owners.
    - **Step 5**: Prune dead reference entries, wake `pending_wakers`, atomically close `active_mark_barriers` while verifying all worker rings and Lane 2 are empty (`satb_active = 0`), run optional post-mark `verify_heap`, and enter `Sweeping`.
-6. **`Sweeping` & `Finishing`**: Parallel 32-block sweep destroys dead `DropList` entries (preserving old entries in `GEN_MIXED` during Young GC), updates exact O(1) live counts, runs SIMD `starts & (marks | old_mask)` bitmap cleanup, promotes aged survivors (dirtying full object card ranges), transitions sparse old blocks (`<= 200` live lines) to `GEN_MIXED` (or `201..=232` to `old_recyclable_blocks`), publishes swept line bitmaps, reclaims empty blocks and LOS spans, runs optional post-sweep `verify_heap`, records `CycleSummary` & phase latency histograms, updates `PacingController` / DATAS soft heap target & `active_worker_target`, and trims excess idle RSS via `madvise(MADV_DONTNEED)` when the live set shrinks.
+6. **`Sweeping` & `Finishing`**: Parallel 32-block sweep destroys dead `DropList` entries (preserving old entries in `GEN_MIXED` during Young GC), updates exact O(1) live counts, runs SIMD `starts & (marks | old_mask)` bitmap cleanup, promotes aged survivors using the dynamic tenuring threshold (dirtying full object card ranges for pointer-bearing objects and updating per-type leaf pretenuring stats), transitions sparse old blocks (`<= 200` live lines) to `GEN_MIXED` (or `201..=232` to `old_recyclable_blocks`), publishes swept line bitmaps, reclaims empty blocks and LOS spans, runs optional post-sweep `verify_heap`, records `CycleSummary` & phase latency histograms, updates `PacingController` (dynamic tenuring, IHOP old-gen occupancy threshold, DATAS soft heap target, and `active_worker_target`), and trims excess idle RSS via `madvise(MADV_DONTNEED)` when the live set shrinks.
 
-### Write Barriers
+### Write Barriers & JIT Elision (`ristretto_jit`)
 
-- **Card-table write barrier (generational)**: Every store of a non-null reference into a heap object writes `CARD_DIRTY (0)` to the 512 B card covering the slot address (`card_table[(addr - arena_base) >> 9]` on Unix, `BlockHeader::cards` on Wasm/Windows/Miri, or `ExternalLosEntry::dirty_card`). Because Young GC clears dirty cards *before* the RootScan/Remark handshakes and scans them *after*, mutator write barriers require zero `StoreLoad` fences.
+- **Card-table write barrier (generational)**: Stores of non-null references into heap objects write `CARD_DIRTY (0)` to the 512 B card covering the slot address (`card_table[(addr - arena_base) >> 9]` on Unix, `BlockHeader::cards` on Wasm/Windows/Miri, or `ExternalLosEntry::dirty_card`). Because Young GC clears dirty cards *before* the RootScan/Remark handshakes and scans them *after*, mutator write barriers use a plain 1-byte relaxed store with zero `StoreLoad` fences (`mfence`).
 - **SATB pre-write barrier (concurrent marking)**: Guarded by a 1-byte load of `satb_active`. When active, the overwritten reference is recorded into the mutator's 256-entry thread-local `satb_buffer` (flushing lock-free into Green Tea page bitmaps and worklists when full), guaranteeing snapshot completeness without stopping mutators.
+- **V8-style JIT barrier & fence elision (`ristretto_jit/src/fast/compiler.rs`)**: Per-basic-block `BarrierElisionState` (reset at CFG merges and safepoints, propagated into inlined constructors via `seed_for_inline`) elides:
+  - Card marks and first-write SATB barriers on freshly allocated young `new` instances (`fresh_young`, invalidated on escape, call, or safepoint; `anewarray` intentionally preserves card marks so selective LOS re-zeroing remains exact).
+  - Card marks when storing known `null` (`aconst_null`), duplicate card marks to the same `(owner, exact_offset)` within a basic block, and redundant null checks on proven non-null receivers.
+  - On x86-64 TSO, inline TLAB `obj_start_bitmap` publishing uses a single-writer aligned plain `load + or + store` instead of `LOCK OR` because every allocating TLAB block is exclusively owned (`state == ALLOCATING`, `sweep_cycle_id == 0`) and TSO preserves Store-Store order.
 
-### Adaptive GC Pacing, DATAS Sizing & OOM Recovery (`pacing.rs`)
+### Adaptive GC Pacing, Generational Heuristics & DATAS Sizing (`pacing.rs`)
 
 - **ZGC/Go adaptive pacing**: `PacingController` samples allocation rate (`alloc_rate_bps` + variance) every 256 KiB and tracks separate Young/Full cycle durations (+ variance) and survival rates (`survival_ppm`). Proactive triggers start concurrent GC when remaining headroom approaches `alloc_rate * (cycle_mean + 2*sigma) + safety_reserve`, publishing lock-free cached thresholds (`pacing_debt_trigger`, `pacing_occupancy_trigger`, `pacing_soft_heap_target`) for zero-contention hot-path checks. Bare clockless `wasm32` falls back to deterministic allocation-per-step ratios without fabricating timing metrics.
+- **G1-style adaptive IHOP, dynamic tenuring & leaf pretenuring**:
+  - **Dynamic tenuring (`2..=6`)**: Adapts the Young-to-Old promotion age from recent Young survival rates (lowering to `2` when survival is high to avoid repeatedly copying long-lived survivors, raising up to `6` when survival is low to keep short-lived garbage out of `GEN_OLD`).
+  - **Adaptive IHOP**: Tracks old-generation promotion rate and Full GC duration to trigger concurrent Full GCs when `old_bytes` approaches `old_target - promo_rate * full_duration - reserve`, replacing fixed `full_gc_interval` modulo cadence once telemetry warms up (while honoring explicit user-configured `full_gc_interval`).
+  - **Conservative leaf pretenuring**: Leaf-only types (`is_leaf == true`) whose survival/promotion ratio reaches `>= 75%` after `>= 64` observations allocate directly into `old_tlab` (acquiring from `old_recyclable_blocks` or fresh `GEN_OLD` blocks) or `GEN_OLD` Arena LOS, bypassing Young GC completely without adding dirty-card roots.
 - **Smooth Go-style proportional mutator assist**: While a concurrent cycle is active and projected allocation enters the upper half of the pacing zone, mutators not holding managed `cell::RwLock` guards (`!cell::has_guards()`) ramp smoothly from `0` to `4` bounded assist steps per TLAB refill. At 100% hard `max_heap_bytes`, `make_room` runs Young -> Full -> Full recovery before returning `Error::OutOfMemory`.
 - **.NET DATAS dynamic heap & worker sizing**: Peak-decay EWMA live-set tracking and a GC-CPU feedback loop (`target_gc_cpu_percent`, default `8%`) steer `headroom_multiplier` (`0.35..=2.0`) and `soft_heap_target` (honoring optional ZGC-style `soft_max_heap_bytes` without causing OOM on transient spikes, and eliminating 8 MiB thrashing on large unbounded heaps). When the live set shrinks on Full GC, `Arena::trim_idle_blocks_to_target` releases excess free payload pages via `madvise(MADV_DONTNEED)`. With `threads(0)`, workers start at 1 and lazily scale `active_worker_target` across `1..=clamp(available_parallelism / 2, 1, 8)` at cycle boundaries, parking excess workers silently on `cycle_cv` when the heap shrinks.
 
 ### Correctness Verification & End-to-End Latency Telemetry
 
-- **3-layer verification suite**: (1) Exhaustive weak-memory DFS protocol model checker (`tests/protocol_models.rs`) covering Dekker handshakes, asymmetric pre-handshake card clearing, SATB admission closure, and Green Tea `seen`/`scanned`/`page_queued` invariants; (2) opt-in runtime heap-invariant verifier (`ConfigurationBuilder::verify_heap(true)` and `GarbageCollector::verify_heap()`, validating bitmap containment, Green Tea scan completeness, `GEN_MIXED` line segregation, referential integrity, generational dirty-card invariants, and exact accounting); (3) multi-threaded adversarial stress tests (`tests/concurrent_verification.rs`, `tests/old_gen_reuse.rs`).
+- **3-layer verification suite**: (1) Exhaustive weak-memory DFS protocol model checker (`tests/protocol_models.rs`, 7 models) covering Dekker handshakes, asymmetric pre-handshake card clearing, relaxed Store-Store card-mark reordering, SATB admission closure, and Green Tea `seen`/`scanned`/`page_queued` invariants; (2) opt-in runtime heap-invariant verifier (`ConfigurationBuilder::verify_heap(true)` and `GarbageCollector::verify_heap()`, validating bitmap containment, Green Tea scan completeness, `GEN_MIXED` line segregation, referential integrity, generational dirty-card invariants, and exact accounting); (3) multi-threaded adversarial stress tests (`tests/concurrent_verification.rs`, `tests/old_gen_reuse.rs`, `tests/generational_heuristics.rs`, `tests/incremental_tracing.rs`).
 - **End-to-end latency histograms & JFR cycle summaries**: `LatencyHistogram` (100-bucket log-linear, zero heap allocation, sub-20 ns record) tracks p50/p95/p99/p99.9/p99.99/max across all 7 GC phases, Young/Full cycle totals, handshake rounds, per-mutator TTSP, TLAB refills, mutator assist, allocation stalls, and write-barrier slow paths. A 64-entry `CycleSummaryRing` exposes `recent_cycles()` and streaming `drain_completed_cycles()` (with `RISTRETTO_GC_TELEMETRY=1` JSON dump support in `ristretto_vm/examples/gc_compare.rs`).
 
 ### Execution Modes: Native vs. WebAssembly

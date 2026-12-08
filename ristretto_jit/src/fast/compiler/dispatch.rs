@@ -61,6 +61,7 @@ pub(super) fn emit_bytecode_loop(
                 }
                 builder.switch_to_block(block);
                 stack.reset(builder)?;
+                emit.barrier_elision.on_block_boundary();
             }
             block_is_terminated = false;
         } else if block_is_terminated {
@@ -236,7 +237,12 @@ fn emit_instruction(
 ) -> Result<()> {
     match instruction {
         Instruction::Nop => nop(),
-        Instruction::Aconst_null => aconst_null(builder, stack)?,
+        Instruction::Aconst_null => {
+            aconst_null(builder, stack)?;
+            if let Some(&null_val) = stack.as_slice().last() {
+                emit.barrier_elision.record_known_null(null_val);
+            }
+        }
         Instruction::Iconst_m1 => iconst_m1(builder, stack)?,
         Instruction::Iconst_0 => iconst_0(builder, stack)?,
         Instruction::Iconst_1 => iconst_1(builder, stack)?,
@@ -586,6 +592,7 @@ fn emit_instruction(
                 .ins()
                 .call(emit.helpers.monitorenter, &[emit.ctx_ptr, bci_v, obj]);
             emit.emit_pending_exception_check(builder, bci);
+            emit.barrier_elision.on_safepoint_or_call();
         }
         Instruction::Monitorexit => {
             let obj = stack.pop_object(builder)?;
@@ -597,6 +604,7 @@ fn emit_instruction(
                 .ins()
                 .call(emit.helpers.monitorexit, &[emit.ctx_ptr, bci_v, obj]);
             emit.emit_pending_exception_check(builder, bci);
+            emit.barrier_elision.on_safepoint_or_call();
         }
 
         // Exceptions

@@ -23,6 +23,11 @@ impl GarbageCollector {
         let mut swept_objects = 0usize;
         let mut swept_bytes = 0usize;
         let mut promoted_objects = 0usize;
+        let mut promoted_bytes = 0usize;
+        let mut old_prev_bytes = 0usize;
+        let mut old_dead_bytes = 0usize;
+        let mut old_live_bytes = 0usize;
+        let promotion_age = self.effective_promotion_age();
 
         for blk in batch_blocks {
             // SAFETY: `blk` was snapshotted from active arena blocks and has not been freed.
@@ -96,7 +101,7 @@ impl GarbageCollector {
                     hdr.age.store(0, Ordering::Relaxed);
                 } else {
                     let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                    if usize::from(next_age) >= self.config.promotion_age {
+                    if usize::from(next_age) >= promotion_age {
                         promote_young = true;
                     }
                 }
@@ -109,6 +114,9 @@ impl GarbageCollector {
                         promote_young,
                     );
                     promoted_objects = promoted_objects.saturating_add(newly_promoted);
+                    if promote_young {
+                        promoted_bytes = promoted_bytes.saturating_add(live_young_bytes);
+                    }
                 }
 
                 if promote_young {
@@ -157,6 +165,23 @@ impl GarbageCollector {
             swept_objects = swept_objects.saturating_add(dead_objs);
             swept_bytes = swept_bytes.saturating_add(dead_bytes);
 
+            if kind == CollectionKind::Full && generation != GEN_YOUNG {
+                let prev_old = if generation == GEN_MIXED {
+                    hdr.old_charged_bytes.load(Ordering::Relaxed)
+                } else {
+                    prev_bytes
+                };
+                old_prev_bytes = old_prev_bytes.saturating_add(prev_old);
+                if live_objs == 0 {
+                    old_dead_bytes = old_dead_bytes.saturating_add(prev_old);
+                } else if generation == GEN_OLD {
+                    old_dead_bytes = old_dead_bytes.saturating_add(dead_bytes);
+                } else {
+                    old_dead_bytes =
+                        old_dead_bytes.saturating_add(prev_old.saturating_sub(live_bytes));
+                }
+            }
+
             hdr.object_count.store(
                 u32::try_from(live_objs).unwrap_or(u32::MAX),
                 Ordering::Relaxed,
@@ -178,9 +203,10 @@ impl GarbageCollector {
                 if generation == GEN_YOUNG {
                     let next_age = hdr.age.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     let eligible_to_promote = dead_objs == 0 || live_lines >= 128;
-                    if usize::from(next_age) >= self.config.promotion_age && eligible_to_promote {
+                    if usize::from(next_age) >= promotion_age && eligible_to_promote {
                         current_gen = GEN_OLD;
                         promote = true;
+                        promoted_bytes = promoted_bytes.saturating_add(live_bytes);
                     } else if !eligible_to_promote {
                         hdr.age.store(0, Ordering::Relaxed);
                     }
@@ -204,12 +230,14 @@ impl GarbageCollector {
                 } else if live_lines <= OLD_RECYCLE_LINE_LIMIT {
                     // Sparse old/mixed block (`<= 200/248` live lines): pin old lines in
                     // `old_line_bitmap` and recycle free holes via `GEN_MIXED`!
+                    old_live_bytes = old_live_bytes.saturating_add(live_bytes);
                     hdr.snapshot_old_lines(live_objs, live_bytes);
                     hdr.generation.store(GEN_MIXED, Ordering::Release);
                     hdr.age.store(0, Ordering::Relaxed);
                     hdr.publish_swept_lines();
                     self.arena.push_recyclable_block(blk);
                 } else {
+                    old_live_bytes = old_live_bytes.saturating_add(live_bytes);
                     hdr.clear_old_lines();
                     hdr.generation.store(GEN_OLD, Ordering::Release);
                     hdr.age.store(0, Ordering::Relaxed);
@@ -248,6 +276,10 @@ impl GarbageCollector {
             cycle.empty_blocks.extend(local_empty);
             cycle.cycle_freed_bytes = cycle.cycle_freed_bytes.saturating_add(swept_bytes);
             cycle.cycle_swept_objects = cycle.cycle_swept_objects.saturating_add(swept_objects);
+            cycle.cycle_promoted_bytes = cycle.cycle_promoted_bytes.saturating_add(promoted_bytes);
+            cycle.cycle_old_prev_bytes = cycle.cycle_old_prev_bytes.saturating_add(old_prev_bytes);
+            cycle.cycle_old_dead_bytes = cycle.cycle_old_dead_bytes.saturating_add(old_dead_bytes);
+            cycle.cycle_old_live_bytes = cycle.cycle_old_live_bytes.saturating_add(old_live_bytes);
             cycle.active_sweepers = cycle.active_sweepers.saturating_sub(1);
             if cycle.stage == CycleStage::Sweeping
                 && cycle.sweep_cursor >= cycle.sweep_blocks.len()
@@ -359,8 +391,21 @@ impl GarbageCollector {
                             let obj = &*obj_hdr;
                             if !obj.is_old() {
                                 obj.set_old();
-                                let size = self.object_total_size(obj_hdr);
-                                self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
+                                if !obj.is_rust_gc()
+                                    && let Some(entry) = self.types.get_compiled(obj.type_id)
+                                {
+                                    entry.record_promotion();
+                                    if !entry.is_leaf {
+                                        let size = entry
+                                            .descriptor
+                                            .total_alloc_size(obj.aux)
+                                            .max(HEADER_SIZE);
+                                        self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
+                                    }
+                                } else {
+                                    let size = self.object_total_size(obj_hdr);
+                                    self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
+                                }
                                 newly_promoted += 1;
                             }
                         }
@@ -386,25 +431,49 @@ impl GarbageCollector {
         self.arena.reclaim_empty_blocks(&empty, decommit);
 
         // 2. Single-pass O(N) Arena LOS sweep (Native Unix), honoring G1-TAMS (`born_cycle_id < cur_cycle`).
+        let promotion_age = self.effective_promotion_age();
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
-        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) = {
-            let (swept_o, swept_b, prom, deferred) = self.arena.sweep_arena_los_spans(
+        let (
+            mut los_swept_objs,
+            mut los_swept_bytes,
+            mut los_promoted,
+            mut los_promoted_bytes,
+            mut los_old_prev_bytes,
+            mut los_old_dead_bytes,
+        ) = {
+            let res = self.arena.sweep_arena_los_spans(
                 kind == CollectionKind::Full,
                 cur_cycle,
-                self.config.promotion_age,
+                promotion_age,
                 &self.types,
             );
-            if !deferred.is_empty() {
-                for &(_, obj_hdr) in &deferred {
+            if !res.deferred_destroy.is_empty() {
+                for &(_, obj_hdr) in &res.deferred_destroy {
                     self.destroy_dead_header(obj_hdr);
                 }
-                self.arena
-                    .reclaim_deferred_los_spans(&deferred, kind == CollectionKind::Full);
+                self.arena.reclaim_deferred_los_spans(
+                    &res.deferred_destroy,
+                    kind == CollectionKind::Full,
+                );
             }
-            (swept_o, swept_b, prom)
+            (
+                res.swept_objects,
+                res.swept_bytes,
+                res.promoted_objects,
+                res.promoted_bytes,
+                res.old_prev_bytes,
+                res.old_dead_bytes,
+            )
         };
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
-        let (mut los_swept_objs, mut los_swept_bytes, mut los_promoted) = (0usize, 0usize, 0usize);
+        let (
+            mut los_swept_objs,
+            mut los_swept_bytes,
+            mut los_promoted,
+            mut los_promoted_bytes,
+            mut los_old_prev_bytes,
+            mut los_old_dead_bytes,
+        ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
 
         // 3. Sweep External LOS entries, honoring G1-TAMS (`born_cycle_id < cur_cycle`).
         let dead_external = {
@@ -421,6 +490,9 @@ impl GarbageCollector {
                     idx += 1;
                     continue;
                 }
+                if kind == CollectionKind::Full && entry.generation == GEN_OLD {
+                    los_old_prev_bytes = los_old_prev_bytes.saturating_add(entry.charged_bytes);
+                }
                 let marked = entry.marked_cycle_id.load(Ordering::Acquire) == cur_cycle;
                 if marked {
                     if entry.born_cycle_id != 0 && entry.born_cycle_id < cur_cycle {
@@ -431,14 +503,22 @@ impl GarbageCollector {
                     }
                     if entry.generation == GEN_YOUNG {
                         entry.age = entry.age.saturating_add(1);
-                        if usize::from(entry.age) >= self.config.promotion_age {
+                        if usize::from(entry.age) >= promotion_age {
                             // SAFETY: `entry.header` is live.
                             unsafe {
-                                (&*entry.header).set_old();
+                                let h = &*entry.header;
+                                h.set_old();
+                                if !h.is_rust_gc()
+                                    && let Some(tentry) = self.types.get_compiled(h.type_id)
+                                {
+                                    tentry.record_promotion();
+                                }
                             }
                             entry.dirty_card.store(true, Ordering::Release);
                             entry.generation = GEN_OLD;
                             los_promoted += 1;
+                            los_promoted_bytes =
+                                los_promoted_bytes.saturating_add(entry.charged_bytes);
                         }
                     }
                     idx += 1;
@@ -446,6 +526,10 @@ impl GarbageCollector {
                     let removed = los.swap_remove(idx);
                     los_swept_objs += 1;
                     los_swept_bytes = los_swept_bytes.saturating_add(removed.charged_bytes);
+                    if kind == CollectionKind::Full && removed.generation == GEN_OLD {
+                        los_old_dead_bytes =
+                            los_old_dead_bytes.saturating_add(removed.charged_bytes);
+                    }
                     dead.push(removed);
                 }
             }
@@ -527,6 +611,10 @@ impl GarbageCollector {
             summary,
             cycle_alloc_bytes,
             cycle_steps,
+            cycle_promoted_bytes,
+            cycle_old_prev_bytes,
+            cycle_old_dead_bytes,
+            cycle_old_live_bytes,
         ) = {
             let cycle = lock(&self.cycle);
             let started_at = cycle.started_at;
@@ -534,6 +622,20 @@ impl GarbageCollector {
             let committed_before = cycle.committed_before;
             let cycle_alloc_bytes = cumulative_now.saturating_sub(cycle.cycle_alloc_bytes_start);
             let cycle_steps = cycle.cycle_steps.max(1);
+            let cycle_promoted_bytes = cycle
+                .cycle_promoted_bytes
+                .saturating_add(los_promoted_bytes);
+            let cycle_old_prev_bytes = cycle
+                .cycle_old_prev_bytes
+                .saturating_add(los_old_prev_bytes);
+            let cycle_old_dead_bytes = cycle
+                .cycle_old_dead_bytes
+                .saturating_add(los_old_dead_bytes);
+            let cycle_old_live_bytes = cycle.cycle_old_live_bytes.saturating_add(
+                los_old_prev_bytes
+                    .saturating_sub(los_old_dead_bytes)
+                    .saturating_add(los_promoted_bytes),
+            );
             let elapsed = started_at.map(|s| s.elapsed());
             let total_ns = elapsed.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
             let summary = crate::diagnostics::CycleSummary {
@@ -568,8 +670,39 @@ impl GarbageCollector {
                 summary,
                 cycle_alloc_bytes,
                 cycle_steps,
+                cycle_promoted_bytes,
+                cycle_old_prev_bytes,
+                cycle_old_dead_bytes,
+                cycle_old_live_bytes,
             )
         };
+        let old_gen_after = match kind {
+            CollectionKind::Full => {
+                let reconciled = cycle_old_live_bytes.min(used_after);
+                self.old_gen_bytes.store(reconciled, Ordering::Relaxed);
+                reconciled
+            }
+            CollectionKind::Young => self
+                .old_gen_bytes
+                .fetch_add(cycle_promoted_bytes, Ordering::Relaxed)
+                .saturating_add(cycle_promoted_bytes)
+                .min(used_after),
+        };
+        let old_mortality_ppm =
+            (kind == CollectionKind::Full && cycle_old_prev_bytes > 0).then(|| {
+                let dead = cycle_old_dead_bytes.min(cycle_old_prev_bytes);
+                u64::try_from(
+                    (dead as u128)
+                        .saturating_mul(1_000_000)
+                        .checked_div(cycle_old_prev_bytes as u128)
+                        .unwrap_or(0),
+                )
+                .unwrap_or(1_000_000)
+            });
+        if kind == CollectionKind::Full {
+            self.types
+                .update_pretenuring(old_mortality_ppm.unwrap_or(0));
+        }
         if self.config.diagnostics {
             match kind {
                 CollectionKind::Young => {
@@ -637,6 +770,9 @@ impl GarbageCollector {
                     used_before,
                     used_after,
                     committed_after,
+                    old_gen_bytes: old_gen_after,
+                    promoted_bytes: cycle_promoted_bytes,
+                    old_mortality_ppm,
                     pages_scanned: summary.pages_scanned,
                     assist_steps: summary.assist_steps,
                     cycle_alloc_bytes,
@@ -648,6 +784,10 @@ impl GarbageCollector {
             )
         };
         self.publish_pacing_thresholds(pacing_out.thresholds);
+        self.effective_promotion_age
+            .store(pacing_out.effective_promotion_age, Ordering::Relaxed);
+        self.ihop_bytes
+            .store(pacing_out.ihop_bytes, Ordering::Relaxed);
         let prev_workers = self
             .active_worker_target
             .swap(pacing_out.active_worker_target, Ordering::AcqRel);
@@ -676,17 +816,28 @@ impl GarbageCollector {
                 }
                 CollectionKind::Young => {
                     cycle.young_since_full += 1;
-                    if (self.config.full_collection_interval > 0
-                        && cycle.young_since_full >= self.config.full_collection_interval)
+                    let is_default_interval = self.config.full_collection_interval
+                        == crate::config::DEFAULT_FULL_COLLECTION_INTERVAL;
+                    let interval_due = self.config.full_collection_interval > 0
+                        && if is_default_interval {
+                            cycle.young_since_full
+                                >= self.config.full_collection_interval.saturating_mul(2)
+                        } else {
+                            cycle.young_since_full >= self.config.full_collection_interval
+                        };
+                    let occupancy_due = pacing_out.should_trigger_old_gc
                         || (self.config.allocation_threshold != usize::MAX
                             && effective_soft_limit != usize::MAX
-                            && (post_live > (effective_soft_limit * 55) / 100
+                            && (post_live > (effective_soft_limit * 65) / 100
                                 || (effective_soft_limit >= BLOCK_SIZE * 4
-                                    && post_committed_bytes >= (effective_soft_limit * 70) / 100)))
-                    {
+                                    && post_committed_bytes >= (effective_soft_limit * 75) / 100)));
+                    if interval_due || occupancy_due {
                         cycle.pending_full = true;
-                        cycle.pending_trigger =
-                            crate::diagnostics::CycleTriggerReason::HeapOccupancy;
+                        cycle.pending_trigger = if interval_due && !occupancy_due {
+                            crate::diagnostics::CycleTriggerReason::FullInterval
+                        } else {
+                            crate::diagnostics::CycleTriggerReason::HeapOccupancy
+                        };
                     }
                 }
             }

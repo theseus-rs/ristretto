@@ -224,6 +224,7 @@ pub(super) fn emit_getfield(
             emit.ic_table.retain_owner(owner);
         }
         emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+        emit.barrier_elision.record_non_null(obj);
         let bits = if resolved.is_volatile {
             let addr = builder
                 .ins()
@@ -306,6 +307,8 @@ pub(super) fn emit_getfield(
         .jump(done_block, &[BlockArg::Value(slow_bits)]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_non_null(obj);
     let bits = builder.block_params(done_block)[0];
     push_field_bits(builder, stack, kind, bits)
 }
@@ -344,6 +347,7 @@ pub(super) fn emit_putfield(
         let mut npe_refs = refs.clone();
         npe_refs.extend_from_slice(extra_for_npe);
         emit.emit_null_check(builder, locals, &npe_refs, obj, bci)?;
+        emit.barrier_elision.record_non_null(obj);
         if matches!(kind, FieldKind::Object) {
             let addr = builder
                 .ins()
@@ -355,6 +359,7 @@ pub(super) fn emit_putfield(
                 &[obj, val],
                 obj,
                 addr,
+                Some(resolved.byte_offset),
                 val,
                 bci,
                 resolved.is_volatile,
@@ -422,6 +427,7 @@ pub(super) fn emit_putfield(
             &[obj, val],
             obj,
             addr,
+            None,
             val,
             bci,
             false,
@@ -437,6 +443,7 @@ pub(super) fn emit_putfield(
             &[obj, val],
             obj,
             addr,
+            None,
             val,
             bci,
             true,
@@ -487,6 +494,8 @@ pub(super) fn emit_putfield(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
+    emit.barrier_elision.record_non_null(obj);
     Ok(())
 }
 
@@ -588,6 +597,7 @@ pub(super) fn emit_getstatic(
         .jump(done_block, &[BlockArg::Value(slow_bits)]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     let bits = builder.block_params(done_block)[0];
     push_field_bits(builder, stack, kind, bits)
 }
@@ -653,6 +663,7 @@ pub(super) fn emit_putstatic(
             ],
         );
         emit.emit_pending_exception_check(builder, bci);
+        emit.barrier_elision.on_safepoint_or_call();
         return Ok(());
     }
 
@@ -720,6 +731,7 @@ pub(super) fn emit_putstatic(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     Ok(())
 }
 
@@ -797,6 +809,7 @@ pub(super) fn emit_checkcast(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     stack.push_object(builder, obj)
 }
 
@@ -905,6 +918,7 @@ pub(super) fn emit_instanceof(
     builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     let result = builder.block_params(done_block)[0];
     stack.push_int(builder, result)
 }
@@ -945,6 +959,7 @@ pub(super) fn emit_ldc(
             );
             let obj = builder.inst_results(call)[0];
             emit.emit_pending_exception_check(builder, bci);
+            emit.barrier_elision.on_safepoint_or_call();
             stack.push_object(builder, obj)
         }
     }

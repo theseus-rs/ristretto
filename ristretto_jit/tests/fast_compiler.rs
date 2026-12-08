@@ -22,7 +22,8 @@ use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStac
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FastCompiler, FastIcTable, FastJitContext, FlatHeapAbi, IndyIc,
-    MAX_FAST_CALL_DEPTH, PIC_ENTRIES, symbols,
+    InlineCalleeCallback, InlineProvider, MAX_FAST_CALL_DEPTH, PIC_ENTRIES, ResolvedInstanceField,
+    symbols,
 };
 use ristretto_jit::{CompilationRejection, Result};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
@@ -1326,6 +1327,241 @@ fn large_shadow_frame_triggers_weighted_depth_overflow_before_512() -> Result<()
     Ok(())
 }
 
+struct BarrierTestInliner {
+    field_a_cp: u16,
+    field_b_cp: u16,
+}
+
+impl InlineProvider for BarrierTestInliner {
+    fn with_inline_callee(
+        &self,
+        _caller_class_ptr: usize,
+        _invoke_kind: u32,
+        _cp_index: u16,
+        _f: &mut InlineCalleeCallback<'_>,
+    ) -> bool {
+        false
+    }
+
+    fn resolve_instance_field(
+        &self,
+        caller_class_ptr: usize,
+        cp_index: u16,
+    ) -> Option<ResolvedInstanceField> {
+        let byte_offset = if cp_index == self.field_a_cp {
+            16
+        } else if cp_index == self.field_b_cp {
+            24
+        } else {
+            return None;
+        };
+        Some(ResolvedInstanceField {
+            byte_offset,
+            is_volatile: false,
+            is_final: false,
+            in_arena: true,
+            declaring_class_ptr: caller_class_ptr,
+            owner: None,
+        })
+    }
+}
+
+static SATB_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SATB_LAST_OLD: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn record_satb(_ctx: *mut FastJitContext, old_val: i64) {
+    SATB_COUNT.fetch_add(1, Ordering::SeqCst);
+    SATB_LAST_OLD.store(old_val as usize, Ordering::SeqCst);
+}
+
+#[repr(align(512))]
+struct AlignedTestObj([u64; 8]);
+
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "JIT FFI ABI passes 64-bit object pointers as i64"
+)]
+extern "C" fn alloc_from_vm_ctx(ctx: *mut FastJitContext) -> i64 {
+    // SAFETY: `ctx` is initialized by the test harness with `vm_ctx` pointing to a zeroed buffer.
+    unsafe { (*ctx).vm_ctx as usize as i64 }
+}
+
+fn barrier_test_heap_abi() -> FlatHeapAbi {
+    FlatHeapAbi {
+        card_dirty: 0,
+        arena_always_contiguous: true,
+        ..TEST_HEAP_ABI
+    }
+}
+
+fn barrier_test_symbols() -> Vec<(&'static str, *const u8)> {
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::SATB_BARRIER {
+            *ptr = record_satb as *const u8;
+        } else if *name == symbols::ALLOC_OBJECT_SLOW {
+            *ptr = alloc_from_vm_ctx as *const u8;
+        }
+    }
+    syms
+}
+
+fn build_barrier_test_class<'a>(
+    descriptor: &str,
+    build_code: impl FnOnce(u16, u16, u16) -> Vec<Instruction>,
+) -> Result<(ClassFile<'a>, u16, u16)> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("Node")?;
+    let field_a = cp.add_field_ref(this_class, "a", "Ljava/lang/Object;")?;
+    let field_b = cp.add_field_ref(this_class, "b", "Ljava/lang/Object;")?;
+    let code_index = cp.add_utf8("Code")?;
+    let name_index = cp.add_utf8("test")?;
+    let descriptor_index = cp.add_utf8(descriptor)?;
+    let instructions = build_code(this_class, field_a, field_b);
+    let max_stack = instructions.max_stack(&cp)?;
+    let mut method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index,
+        descriptor_index,
+        attributes: Vec::new(),
+    };
+    let max_locals = instructions.max_locals(&cp, &method)?;
+    method.attributes.push(Attribute::Code {
+        name_index: code_index,
+        max_stack,
+        max_locals,
+        code: instructions,
+        exception_table: Vec::new(),
+        attributes: Vec::new(),
+    });
+    let cf = ClassFile {
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+    Ok((cf, field_a, field_b))
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end JIT barrier elision integration test"
+)]
+fn barrier_elision_skips_fresh_initializing_barriers_and_preserves_second_satb() -> Result<()> {
+    let compiler = FastCompiler::new()?;
+    let abi = barrier_test_heap_abi();
+    let syms = barrier_test_symbols();
+
+    // 1. Fresh `new` + initializing stores to two distinct fields: elides BOTH SATB and card marks.
+    let (init_cf, init_first_cp, init_second_cp) = build_barrier_test_class(
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        |cls, first, second| {
+            vec![
+                Instruction::New(cls),
+                Instruction::Dup,
+                Instruction::Aload_0,
+                Instruction::Putfield(first),
+                Instruction::Dup,
+                Instruction::Aload_1,
+                Instruction::Putfield(second),
+                Instruction::Areturn,
+            ]
+        },
+    )?;
+    let init_inliner = BarrierTestInliner {
+        field_a_cp: init_first_cp,
+        field_b_cp: init_second_cp,
+    };
+    let init_fn = compiler.compile_with_inliner(
+        &init_cf,
+        &init_cf.methods[0],
+        0x1000,
+        0x2000,
+        abi,
+        &syms,
+        &init_inliner,
+    )?;
+
+    let mut obj_buf = AlignedTestObj([0; 8]);
+    let mut cards = [1u8; 4]; // 1 = CARD_CLEAN, 0 = CARD_DIRTY
+    let obj_addr = std::ptr::from_mut(&mut obj_buf).cast::<u8>() as usize;
+    let bias = cards.as_mut_ptr().wrapping_sub(obj_addr >> abi.card_shift);
+    let active_satb = 1u8;
+    let zero_sp = 0u8;
+    let mut ctx = test_jit_context(&zero_sp);
+    ctx.satb_active = std::ptr::from_ref(&active_satb);
+    ctx.card_table_bias = bias;
+    ctx.arena_base = obj_addr;
+    ctx.arena_len = 2048;
+    ctx.vm_ctx = std::ptr::from_mut(&mut obj_buf).cast();
+
+    SATB_COUNT.store(0, Ordering::SeqCst);
+    SATB_LAST_OLD.store(0, Ordering::SeqCst);
+    // SAFETY: `ctx` and `obj_buf` are valid for the compiled static `(Object, Object) -> Object` method.
+    let ret1 = unsafe { init_fn.call_raw(&raw mut ctx, &[0x1111, 0x2222]) };
+    assert_eq!(ret1 as usize, obj_addr);
+    assert_eq!(obj_buf.0[2], 0x1111);
+    assert_eq!(obj_buf.0[3], 0x2222);
+    assert_eq!(
+        SATB_COUNT.load(Ordering::SeqCst),
+        0,
+        "fresh init stores must elide SATB"
+    );
+    assert_eq!(cards[0], 1, "fresh init stores must elide card mark");
+
+    // 2. Second write to the SAME field on the fresh object must re-enable SATB while still
+    //    eliding the card mark.
+    let (overwrite_cf, overwrite_first_cp, overwrite_second_cp) = build_barrier_test_class(
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        |cls, first, _second| {
+            vec![
+                Instruction::New(cls),
+                Instruction::Dup,
+                Instruction::Aload_0,
+                Instruction::Putfield(first),
+                Instruction::Dup,
+                Instruction::Aload_1,
+                Instruction::Putfield(first),
+                Instruction::Areturn,
+            ]
+        },
+    )?;
+    let overwrite_inliner = BarrierTestInliner {
+        field_a_cp: overwrite_first_cp,
+        field_b_cp: overwrite_second_cp,
+    };
+    let overwrite_fn = compiler.compile_with_inliner(
+        &overwrite_cf,
+        &overwrite_cf.methods[0],
+        0x1000,
+        0x2000,
+        abi,
+        &syms,
+        &overwrite_inliner,
+    )?;
+    obj_buf.0 = [0; 8];
+    cards = [1u8; 4];
+    SATB_COUNT.store(0, Ordering::SeqCst);
+    SATB_LAST_OLD.store(0, Ordering::SeqCst);
+    // SAFETY: `ctx` and `obj_buf` are valid for the compiled static method.
+    let ret2 = unsafe { overwrite_fn.call_raw(&raw mut ctx, &[0xAAAA, 0xBBBB]) };
+    assert_eq!(ret2 as usize, obj_addr);
+    assert_eq!(obj_buf.0[2], 0xBBBB);
+    assert_eq!(
+        SATB_COUNT.load(Ordering::SeqCst),
+        1,
+        "second write to fresh field must run SATB"
+    );
+    assert_eq!(SATB_LAST_OLD.load(Ordering::SeqCst), 0xAAAA);
+    assert_eq!(
+        cards[0], 1,
+        "fresh object still skips card mark on second write"
+    );
+    Ok(())
+}
+
 #[test]
 fn call_ic_reset_while_populating_rejects_stale_commit() {
     let table = Arc::new(FastIcTable::new(0, 0, 0, 0, 2, 0, Vec::new()));
@@ -1450,4 +1686,98 @@ fn call_ic_concurrent_populate_and_reset_never_publishes_stale_target() {
     for ic in &table.calls {
         assert_eq!(ic.state.load(Ordering::Acquire), CallIc::UNRESOLVED);
     }
+}
+
+#[test]
+fn barrier_elision_known_null_skips_card_and_non_fresh_relaxed_store_dirties_card() -> Result<()> {
+    let compiler = FastCompiler::new()?;
+    let abi = barrier_test_heap_abi();
+    let syms = barrier_test_symbols();
+
+    // 1. Existing object + `aconst_null`: preserves SATB, elides card mark.
+    let (null_cf, null_first_cp, null_second_cp) =
+        build_barrier_test_class("(Ljava/lang/Object;)V", |_cls, first, _second| {
+            vec![
+                Instruction::Aload_0,
+                Instruction::Aconst_null,
+                Instruction::Putfield(first),
+                Instruction::Return,
+            ]
+        })?;
+    let null_fn = compiler.compile_with_inliner(
+        &null_cf,
+        &null_cf.methods[0],
+        0x1000,
+        0x2000,
+        abi,
+        &syms,
+        &BarrierTestInliner {
+            field_a_cp: null_first_cp,
+            field_b_cp: null_second_cp,
+        },
+    )?;
+
+    // 2. Existing object + non-null reference: runs SATB and dirties card via relaxed store.
+    let (store_cf, store_first_cp, store_second_cp) = build_barrier_test_class(
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        |_cls, first, _second| {
+            vec![
+                Instruction::Aload_0,
+                Instruction::Aload_1,
+                Instruction::Putfield(first),
+                Instruction::Return,
+            ]
+        },
+    )?;
+    let store_fn = compiler.compile_with_inliner(
+        &store_cf,
+        &store_cf.methods[0],
+        0x1000,
+        0x2000,
+        abi,
+        &syms,
+        &BarrierTestInliner {
+            field_a_cp: store_first_cp,
+            field_b_cp: store_second_cp,
+        },
+    )?;
+
+    let mut obj_buf = AlignedTestObj([0; 8]);
+    let mut cards = [1u8; 4];
+    let obj_addr = std::ptr::from_mut(&mut obj_buf).cast::<u8>() as usize;
+    let bias = cards.as_mut_ptr().wrapping_sub(obj_addr >> abi.card_shift);
+    let active_satb = 1u8;
+    let zero_sp = 0u8;
+    let mut ctx = test_jit_context(&zero_sp);
+    ctx.satb_active = std::ptr::from_ref(&active_satb);
+    ctx.card_table_bias = bias;
+    ctx.arena_base = obj_addr;
+    ctx.arena_len = 2048;
+
+    // Known null store on old object: SATB fires for old value `0xDEAD`, card stays CLEAN.
+    obj_buf.0[2] = 0xDEAD;
+    SATB_COUNT.store(0, Ordering::SeqCst);
+    SATB_LAST_OLD.store(0, Ordering::SeqCst);
+    // SAFETY: `obj_addr` points to 64-byte aligned buffer matching offset +16.
+    unsafe {
+        let _ = null_fn.call_raw(&raw mut ctx, &[obj_addr as u64]);
+    }
+    assert_eq!(obj_buf.0[2], 0);
+    assert_eq!(SATB_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(SATB_LAST_OLD.load(Ordering::SeqCst), 0xDEAD);
+    assert_eq!(cards[0], 1, "known-null store must skip card mark");
+
+    // Non-null store on old object: SATB fires for `0xBEEF` and card becomes DIRTY (`0`).
+    obj_buf.0[2] = 0xBEEF;
+    SATB_COUNT.store(0, Ordering::SeqCst);
+    SATB_LAST_OLD.store(0, Ordering::SeqCst);
+    // SAFETY: `obj_addr` points to 64-byte aligned buffer matching offset +16.
+    unsafe {
+        let _ = store_fn.call_raw(&raw mut ctx, &[obj_addr as u64, 0xCAFE]);
+    }
+    assert_eq!(obj_buf.0[2], 0xCAFE);
+    assert_eq!(SATB_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(SATB_LAST_OLD.load(Ordering::SeqCst), 0xBEEF);
+    assert_eq!(cards[0], 0, "non-fresh reference store must dirty card");
+    Ok(())
 }

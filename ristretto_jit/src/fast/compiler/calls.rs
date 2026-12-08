@@ -5,8 +5,8 @@ use super::dispatch::{
     field_type_to_value_kind, pop_value_by_kind, push_value_by_kind, stack_live_refs,
 };
 use super::{
-    EmitCtx, FastHelpers, IcCursors, InlineProvider, KnownIntrinsic, PendingExceptionDispatch,
-    ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+    BarrierElisionState, EmitCtx, FastHelpers, IcCursors, InlineProvider, KnownIntrinsic,
+    PendingExceptionDispatch, ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
@@ -130,6 +130,7 @@ pub(super) fn emit_invoke(
                 let recv = stack.pop_object(builder)?;
                 let refs = stack_live_refs(stack);
                 emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                emit.barrier_elision.record_non_null(recv);
                 return Ok(());
             }
         }
@@ -162,6 +163,7 @@ pub(super) fn emit_invoke(
         let remaining_refs = stack_live_refs(stack);
         if let Some(recv) = recv_val {
             emit.emit_null_check(builder, locals, &remaining_refs, recv, bci)?;
+            emit.barrier_elision.record_non_null(recv);
         }
 
         // Capture all live caller roots (strictly dominates every block in the inlined callee).
@@ -229,6 +231,7 @@ pub(super) fn emit_invoke(
         let inliner = emit.inliner;
         let inline_plan = emit.inline_plan;
         let caller_class_ptr = emit.declaring_class_ptr;
+        let mut child_elision = Some(emit.barrier_elision.seed_for_inline(&typed_args));
         let mut emitted_return = false;
         let mut inline_err: Option<crate::Error> = None;
         let found = {
@@ -273,6 +276,7 @@ pub(super) fn emit_invoke(
                         emit.cursors,
                         inliner,
                         inline_plan,
+                        child_elision.take().unwrap_or_default(),
                         builder,
                         callee_cf,
                         callee_method,
@@ -309,6 +313,7 @@ pub(super) fn emit_invoke(
         }
 
         builder.switch_to_block(inline_done_block);
+        emit.barrier_elision.on_safepoint_or_call();
         let result_bits = builder.block_params(inline_done_block)[0];
         if let Some(rt) = ret_type {
             let vk = field_type_to_value_kind(&rt);
@@ -550,6 +555,10 @@ pub(super) fn emit_invoke(
     builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
+    if let Some(recv) = recv_val {
+        emit.barrier_elision.record_non_null(recv);
+    }
     let result_bits = builder.block_params(done_block)[0];
     if let Some(rt) = ret_type {
         let vk = field_type_to_value_kind(&rt);
@@ -761,6 +770,7 @@ pub(super) fn emit_invokedynamic(
     builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
 
     builder.switch_to_block(done_block);
+    emit.barrier_elision.on_safepoint_or_call();
     let result_bits = builder.block_params(done_block)[0];
     if let Some(rt) = ret_type {
         let vk = field_type_to_value_kind(&rt);
@@ -793,6 +803,7 @@ fn emit_inlined_callee<'a>(
     cursors: &'a mut IcCursors,
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
+    barrier_elision: BarrierElisionState,
     builder: &mut FunctionBuilder<'_>,
     callee_cf: &'a ClassFile<'a>,
     callee_method: &Method,
@@ -921,6 +932,7 @@ fn emit_inlined_callee<'a>(
         cursors,
         inliner,
         inline_plan,
+        barrier_elision,
     };
 
     emit_bytecode_loop(

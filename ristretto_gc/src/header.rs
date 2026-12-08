@@ -7,7 +7,7 @@ use crate::weak::ReferenceKind;
 use portable_atomic::AtomicU64;
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Size and alignment of every managed object header (16 bytes).
@@ -445,9 +445,13 @@ impl TypeDescriptor {
     }
 }
 
+/// Minimum observed leaf promotions between Full GCs before enabling pretenuring for a type.
+const PRETENURE_PROMOTION_THRESHOLD: u32 = 128;
+
 /// Precompiled GC scanning entry wrapping a [`TypeDescriptor`] with an inline 64-word
-/// pointer bitmap (Green Tea style) for zero-indirection SIMD instance scanning.
-#[derive(Clone, Debug)]
+/// pointer bitmap (Green Tea style) for zero-indirection SIMD instance scanning and
+/// V8-style leaf pretenuring telemetry.
+#[derive(Debug)]
 pub(crate) struct CompiledTypeEntry {
     pub descriptor: TypeDescriptor,
     /// Bit `k` (`0..64`) is 1 iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds a
@@ -459,6 +463,11 @@ pub(crate) struct CompiledTypeEntry {
     pub has_overflow_refs: bool,
     /// `true` iff instances of this type can never hold traceable strong references.
     pub is_leaf: bool,
+    /// Cold counter of young->old promotions observed for this leaf type since the last Full GC.
+    promoted_count: AtomicU32,
+    /// Advisory pretenuring hint: when `true` on a leaf type, slow-path & LOS allocations may
+    /// allocate directly into `GEN_OLD` (`old_recyclable_blocks` / old LOS) with `OLD_BIT` set.
+    pretenured: AtomicBool,
 }
 
 impl CompiledTypeEntry {
@@ -495,6 +504,41 @@ impl CompiledTypeEntry {
             ref_word_bitmap,
             has_overflow_refs,
             is_leaf,
+            promoted_count: AtomicU32::new(0),
+            pretenured: AtomicBool::new(false),
+        }
+    }
+
+    /// Records a young->old promotion for a leaf object of this type (cold sweep path only).
+    #[inline]
+    pub fn record_promotion(&self) {
+        if self.is_leaf {
+            self.promoted_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `true` if this leaf type is currently advised for direct old-generation allocation.
+    #[inline]
+    #[must_use]
+    pub fn is_pretenured(&self) -> bool {
+        self.is_leaf && self.pretenured.load(Ordering::Relaxed)
+    }
+
+    /// Updates this entry's pretenuring hint on a Full GC boundary from observed old mortality.
+    fn update_pretenuring(&self, old_mortality_ppm: u64) {
+        if !self.is_leaf {
+            return;
+        }
+        let promos = self.promoted_count.swap(0, Ordering::Relaxed);
+        if old_mortality_ppm > 400_000 {
+            if self.pretenured.load(Ordering::Relaxed) {
+                self.pretenured.store(false, Ordering::Release);
+            }
+        } else if promos >= PRETENURE_PROMOTION_THRESHOLD && old_mortality_ppm <= 250_000 {
+            self.pretenured.store(true, Ordering::Release);
+        } else if promos > 0 {
+            // Preserve half-decayed promotion momentum across consecutive Full GCs.
+            self.promoted_count.fetch_add(promos / 2, Ordering::Relaxed);
         }
     }
 }
@@ -754,6 +798,24 @@ impl TypeTable {
     #[inline]
     pub fn with_descriptor<R>(&self, id: u32, f: impl FnOnce(&TypeDescriptor) -> R) -> Option<R> {
         self.get(id).map(f)
+    }
+
+    /// Returns `true` if `id` is a registered leaf type advised for pretenured old-gen allocation.
+    #[inline]
+    #[must_use]
+    pub fn is_leaf_pretenured(&self, id: u32) -> bool {
+        self.get_compiled(id)
+            .is_some_and(CompiledTypeEntry::is_pretenured)
+    }
+
+    /// Updates pretenuring hints across all registered leaf types at a Full GC boundary.
+    pub(crate) fn update_pretenuring(&self, old_mortality_ppm: u64) {
+        let count = self.next_id.load(Ordering::Acquire);
+        for id in 1..count {
+            if let Some(entry) = self.get_compiled(id) {
+                entry.update_pretenuring(old_mortality_ppm);
+            }
+        }
     }
 }
 

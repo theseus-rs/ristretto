@@ -34,7 +34,9 @@ pub use types::{CollectionKind, HeapOwner, SchedulingStatistics, Trace, TracePro
 pub use verify::HeapVerificationReport;
 use worklist::{ChunkWork, MarkWorkPool};
 
-use crate::arena::{Arena, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BlockHeader, DropEntry, GEN_OLD};
+use crate::arena::{
+    Arena, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BlockHeader, DropEntry, GEN_OLD, GEN_YOUNG,
+};
 use crate::config::{Configuration, Statistics};
 use crate::diagnostics::{
     Counters, CycleSummary, CycleSummaryRing, CycleTriggerReason, Diagnostics,
@@ -79,9 +81,13 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // Incremental Generational Immix Cycle State
 // ---------------------------------------------------------------------------
 
+/// Number of Immix blocks prepared (bitmap-cleared) per parallel / incremental `Preparing` slice.
+const PREP_BATCH_SIZE: usize = 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CycleStage {
     Idle,
+    Preparing,
     RootScan,
     Marking,
     Remark,
@@ -96,6 +102,11 @@ struct CycleState {
     kind: CollectionKind,
     cycle_id: u64,
     started_at: Option<Instant>,
+    /// Blocks queued for parallel/bounded per-cycle bitmap clearing during `Preparing`.
+    prep_blocks: Vec<*mut BlockHeader>,
+    prep_cursor: usize,
+    active_preppers: usize,
+    prep_started_at: Option<Instant>,
     /// Blocks participating in sweep for this cycle.
     sweep_blocks: Vec<*mut BlockHeader>,
     sweep_cursor: usize,
@@ -119,6 +130,10 @@ struct CycleState {
     /// Reclaimed bytes and objects in current cycle (for adaptive pacing & cycle telemetry).
     cycle_freed_bytes: usize,
     cycle_swept_objects: usize,
+    cycle_promoted_bytes: usize,
+    cycle_old_prev_bytes: usize,
+    cycle_old_dead_bytes: usize,
+    cycle_old_live_bytes: usize,
     cycle_marked_objects_start: usize,
     cycle_handshakes: u32,
     cycle_pages_scanned: usize,
@@ -161,6 +176,10 @@ impl Default for CycleState {
             kind: CollectionKind::Young,
             cycle_id: 0,
             started_at: None,
+            prep_blocks: Vec::new(),
+            prep_cursor: 0,
+            active_preppers: 0,
+            prep_started_at: None,
             sweep_blocks: Vec::new(),
             sweep_cursor: 0,
             empty_blocks: Vec::new(),
@@ -175,6 +194,10 @@ impl Default for CycleState {
             total_generation: 0,
             cycle_freed_bytes: 0,
             cycle_swept_objects: 0,
+            cycle_promoted_bytes: 0,
+            cycle_old_prev_bytes: 0,
+            cycle_old_dead_bytes: 0,
+            cycle_old_live_bytes: 0,
             cycle_marked_objects_start: 0,
             cycle_handshakes: 0,
             cycle_pages_scanned: 0,
@@ -290,6 +313,46 @@ struct FallbackAlloc {
 // SAFETY: guarded by `Mutex`.
 unsafe impl Send for FallbackAlloc {}
 
+/// Lightweight hole-carving bump cursor for pretenured reference-free leaf objects allocated
+/// directly into `arena.old_recyclable_blocks` (`OLD_BIT` set, zero handshake slot overhead).
+struct OldAlloc {
+    block: *mut BlockHeader,
+    cursor: *mut u8,
+    limit: *mut u8,
+    next_hole_line: usize,
+}
+
+// SAFETY: guarded exclusively by `GarbageCollector::old_tlab` mutex.
+unsafe impl Send for OldAlloc {}
+
+impl Default for OldAlloc {
+    fn default() -> Self {
+        Self {
+            block: std::ptr::null_mut(),
+            cursor: std::ptr::null_mut(),
+            limit: std::ptr::null_mut(),
+            next_hole_line: crate::arena::FIRST_USABLE_LINE,
+        }
+    }
+}
+
+impl OldAlloc {
+    fn retire(&mut self) {
+        if !self.block.is_null() {
+            // SAFETY: `self.block` is exclusively held by `OldAlloc`.
+            unsafe {
+                (&*self.block)
+                    .state
+                    .store(crate::arena::BLOCK_STATE_FULL, Ordering::Release);
+            }
+            self.block = std::ptr::null_mut();
+        }
+        self.cursor = std::ptr::null_mut();
+        self.limit = std::ptr::null_mut();
+        self.next_hole_line = crate::arena::FIRST_USABLE_LINE;
+    }
+}
+
 /// Generational Immix concurrent mark-region garbage collector.
 pub struct GarbageCollector {
     self_weak: RwLock<Weak<Self>>,
@@ -337,6 +400,9 @@ pub struct GarbageCollector {
     work_pool: MarkWorkPool,
     /// Fallback TLAB for unscoped allocations outside an `ExecutionContext`.
     fallback: Mutex<Option<FallbackAlloc>>,
+    /// Dedicated old-generation hole-carving cursor using `old_recyclable_blocks`
+    /// for pretenured reference-free leaf types (Phase 2A hook).
+    old_tlab: Mutex<OldAlloc>,
     /// Weak/Soft/Final/Phantom reference registry and lock synchronizing `upgrade()` vs clearing.
     reference_lock: Mutex<()>,
     weak_slots: Mutex<Vec<Weak<WeakSlot>>>,
@@ -372,6 +438,12 @@ pub struct GarbageCollector {
     pacing_occupancy_trigger: AtomicUsize,
     /// Lock-free cached DATAS soft heap target (bytes) published by `PacingController`.
     pacing_soft_heap_target: AtomicUsize,
+    /// Dynamic effective tenuring age (`1..=6`) published by `PacingController`.
+    effective_promotion_age: AtomicUsize,
+    /// Tracked old-generation live bytes (reconciled on Full GC, updated on promotion/pretenuring).
+    old_gen_bytes: AtomicUsize,
+    /// Adaptive G1-style Initiating Heap Occupancy threshold (bytes) for old/full GC.
+    ihop_bytes: AtomicUsize,
     /// Next cumulative allocation byte mark at which to sample allocation rate.
     pacing_next_sample_bytes: AtomicU64,
     /// DATAS dynamic active worker target (`1..=max_workers`). Workers with `worker_id >= target`
@@ -446,6 +518,8 @@ impl GarbageCollector {
         let pacing = PacingController::new(&configuration, max_auto_workers);
         let initial_thresholds = pacing.initial_thresholds();
         let initial_worker_target = pacing.active_worker_target();
+        let initial_promotion_age = pacing.effective_promotion_age();
+        let initial_ihop_bytes = pacing.ihop_bytes();
         let gc = Arc::new(Self {
             self_weak: RwLock::new(Weak::new()),
             config: configuration,
@@ -472,6 +546,7 @@ impl GarbageCollector {
             cycle_cv: Condvar::new(),
             work_pool: MarkWorkPool::new(),
             fallback: Mutex::new(None),
+            old_tlab: Mutex::new(OldAlloc::default()),
             reference_lock: Mutex::new(()),
             weak_slots: Mutex::new(Vec::new()),
             flat_refs: Mutex::new(Vec::new()),
@@ -490,6 +565,9 @@ impl GarbageCollector {
             pacing_debt_trigger: AtomicUsize::new(initial_thresholds.debt_trigger),
             pacing_occupancy_trigger: AtomicUsize::new(initial_thresholds.occupancy_trigger),
             pacing_soft_heap_target: AtomicUsize::new(initial_thresholds.soft_heap_target),
+            effective_promotion_age: AtomicUsize::new(initial_promotion_age),
+            old_gen_bytes: AtomicUsize::new(0),
+            ihop_bytes: AtomicUsize::new(initial_ihop_bytes),
             pacing_next_sample_bytes: AtomicU64::new(ALLOC_SAMPLE_STRIDE_BYTES),
             active_worker_target: AtomicUsize::new(initial_worker_target),
             max_auto_workers,
@@ -713,6 +791,25 @@ impl GarbageCollector {
     #[must_use]
     pub fn soft_heap_target_bytes(&self) -> usize {
         self.pacing_soft_heap_target.load(Ordering::Relaxed)
+    }
+
+    /// Current effective tenuring age governing young->old promotion (`1..=6` when
+    /// `adaptive_tenuring` is enabled, or pinned `config.promotion_age`).
+    #[must_use]
+    pub fn effective_promotion_age(&self) -> usize {
+        self.effective_promotion_age.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Tracked old-generation live bytes (used by G1-style IHOP old-gen triggering).
+    #[must_use]
+    pub fn old_gen_bytes(&self) -> usize {
+        self.old_gen_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Current G1-style Initiating Heap Occupancy threshold (bytes) for concurrent old/full GC.
+    #[must_use]
+    pub fn ihop_threshold_bytes(&self) -> usize {
+        self.ihop_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1072,6 +1169,7 @@ impl GarbageCollector {
     )]
     pub fn step(&self) -> bool {
         enum ParallelWork {
+            Prepare(CollectionKind, u64, Vec<*mut BlockHeader>),
             Mark(CollectionKind, u64),
             Sweep(CollectionKind, u64, Vec<*mut BlockHeader>),
             FinishSweep(CollectionKind, u64),
@@ -1096,11 +1194,30 @@ impl GarbageCollector {
             .then(crate::diagnostics::now)
             .flatten();
 
-        // Fast parallel path for `Marking` and `Sweeping` (zero `step_lock` serialization!).
+        // Fast parallel path for `Preparing`, `Marking`, and `Sweeping` (zero `step_lock`!).
 
         let work = {
             let mut cycle = lock(&self.cycle);
             match cycle.stage {
+                CycleStage::Preparing => {
+                    let total = cycle.prep_blocks.len();
+                    let start = cycle.prep_cursor;
+                    let end = start.saturating_add(PREP_BATCH_SIZE).min(total);
+                    if start < end {
+                        cycle.prep_cursor = end;
+                        cycle.active_preppers += 1;
+                        let batch = cycle
+                            .prep_blocks
+                            .get(start..end)
+                            .map_or_else(Vec::new, <[_]>::to_vec);
+                        ParallelWork::Prepare(cycle.kind, cycle.cycle_id, batch)
+                    } else if cycle.active_preppers == 0 {
+                        self.finish_preparing_locked(&mut cycle);
+                        ParallelWork::Serialized
+                    } else {
+                        ParallelWork::WaitPeers
+                    }
+                }
                 CycleStage::Marking => {
                     if self.work_pool.has_work() {
                         cycle.active_markers += 1;
@@ -1164,6 +1281,9 @@ impl GarbageCollector {
         };
 
         match work {
+            ParallelWork::Prepare(kind, cycle_id, batch) => {
+                self.execute_prepare_batch_parallel(&batch, kind, cycle_id);
+            }
             ParallelWork::Mark(kind, cycle_id) => {
                 self.execute_mark_step_parallel(kind, cycle_id);
             }
@@ -1180,7 +1300,7 @@ impl GarbageCollector {
                 return false;
             }
             ParallelWork::Serialized => {
-                let _step_guard = self.acquire_step_lock();
+                let step_guard = self.acquire_step_lock();
                 let action = {
                     let mut cycle = lock(&self.cycle);
                     match cycle.stage {
@@ -1191,10 +1311,20 @@ impl GarbageCollector {
                                 (Some(CollectionKind::Full), cycle.pending_trigger)
                             } else if cycle.pending_young {
                                 cycle.pending_young = false;
-                                if self.config.full_collection_interval > 0
-                                    && cycle.young_since_full
-                                        >= self.config.full_collection_interval
-                                {
+                                let is_default_interval = self.config.full_collection_interval
+                                    == crate::config::DEFAULT_FULL_COLLECTION_INTERVAL;
+                                let interval_due = self.config.full_collection_interval > 0
+                                    && if is_default_interval {
+                                        cycle.young_since_full
+                                            >= self
+                                                .config
+                                                .full_collection_interval
+                                                .saturating_mul(2)
+                                    } else {
+                                        cycle.young_since_full
+                                            >= self.config.full_collection_interval
+                                    };
+                                if interval_due {
                                     (Some(CollectionKind::Full), CycleTriggerReason::FullInterval)
                                 } else {
                                     (Some(CollectionKind::Young), cycle.pending_trigger)
@@ -1211,21 +1341,34 @@ impl GarbageCollector {
                             if cycle.stage != CycleStage::Idle {
                                 return false;
                             }
-                            self.begin_cycle_locked(&mut cycle, kind, trigger);
-                            StepAction::RootScan(kind, cycle.cycle_id)
+                            if let Some(batch) = self.begin_cycle_locked(&mut cycle, kind, trigger)
+                            {
+                                StepAction::PrepareBatch(kind, cycle.cycle_id, batch)
+                            } else {
+                                StepAction::RootScan(kind, cycle.cycle_id)
+                            }
                         }
                         CycleStage::RootScan => StepAction::RootScan(cycle.kind, cycle.cycle_id),
                         CycleStage::Remark => StepAction::Remark(cycle.kind, cycle.cycle_id),
                         CycleStage::RefProcess => {
                             StepAction::RefProcess(cycle.kind, cycle.cycle_id)
                         }
-                        CycleStage::Marking | CycleStage::Sweeping | CycleStage::Finishing => {
+                        CycleStage::Preparing
+                        | CycleStage::Marking
+                        | CycleStage::Sweeping
+                        | CycleStage::Finishing => {
                             return false;
                         }
                     }
                 };
 
                 match action {
+                    StepAction::PrepareBatch(kind, cycle_id, batch) => {
+                        // Release `step_lock` before running parallel bitmap clearing so peer
+                        // workers can help prepare and immediately enter `RootScan` when done.
+                        drop(step_guard);
+                        self.execute_prepare_batch_parallel(&batch, kind, cycle_id);
+                    }
                     StepAction::RootScan(kind, cycle_id) => self.execute_root_scan(kind, cycle_id),
                     StepAction::Remark(kind, cycle_id) => self.execute_remark(kind, cycle_id),
                     StepAction::RefProcess(kind, cycle_id) => {
@@ -1255,12 +1398,15 @@ impl GarbageCollector {
         cycle.stage == CycleStage::Idle && !cycle.pending_full && !cycle.pending_young
     }
 
-    /// Retires fallback, detached, and caller-local TLAB blocks before snapshotting `sweep_blocks`.
+    /// Retires fallback, old-space, detached, and caller-local TLAB blocks before snapshotting `sweep_blocks`.
     fn retire_idle_and_self_tlabs(&self) {
         if let Ok(mut fb_guard) = self.fallback.try_lock()
             && let Some(fb) = fb_guard.as_mut()
         {
             fb.tlab.retire_block(self, &fb.slot);
+        }
+        if let Ok(mut old_guard) = self.old_tlab.try_lock() {
+            old_guard.retire();
         }
         let self_slot = crate::handshake::current_attached_slot()
             .or_else(current_thread_slot)
@@ -1271,12 +1417,84 @@ impl GarbageCollector {
         self.handshake.retire_detached_tlabs(self, self_slot);
     }
 
+    fn prepare_block_slice(
+        blocks: &[*mut BlockHeader],
+        kind: CollectionKind,
+        cycle_id: u64,
+        sweepable_out: &mut Vec<*mut BlockHeader>,
+    ) {
+        for &blk in blocks {
+            // SAFETY: `blk` is a live block snapshotted from the arena and cannot be freed before Sweep.
+            let hdr = unsafe { &*blk };
+            if hdr.state.load(Ordering::Acquire) == BLOCK_STATE_ALLOCATING {
+                hdr.clear_mark_bitmap();
+                hdr.sweep_cycle_id.store(0, Ordering::Release);
+                continue;
+            }
+            let generation = hdr.generation.load(Ordering::Acquire);
+            if kind == CollectionKind::Full || generation != GEN_OLD {
+                // Sweep both `GEN_YOUNG` and `GEN_MIXED` blocks during Young GC (preserving
+                // `old_line_bitmap` on `GEN_MIXED` blocks); sweep all non-allocating blocks on Full.
+                let reset_ref_flag = kind == CollectionKind::Full || generation == GEN_YOUNG;
+                hdr.prepare_for_cycle(cycle_id, reset_ref_flag);
+                sweepable_out.push(blk);
+            } else {
+                // Pure `GEN_OLD` blocks are never marked during Young GC; skip 64-word bitmap clear!
+                hdr.sweep_cycle_id.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    fn finish_preparing_locked(&self, cycle: &mut CycleState) {
+        cycle.prep_blocks.clear();
+        cycle.prep_cursor = 0;
+        // Activate SATB pre-write barrier AFTER all per-block mark bitmaps are zeroed across
+        // all workers so zero mutator or marker can observe stale bits or race `clear_mark_bitmap`.
+        self.active_mark_barriers
+            .store(MARK_BARRIERS_OPEN, Ordering::Release);
+        self.satb_active.store(1, Ordering::Release);
+
+        if let Some(started) = cycle.prep_started_at.take() {
+            let elapsed = started.elapsed();
+            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            cycle.begin_cycle_ns = cycle.begin_cycle_ns.saturating_add(ns);
+            if self.config.diagnostics {
+                self.diagnostics.phase_begin_cycle.record_ns(ns);
+            }
+        } else if self.config.diagnostics {
+            self.diagnostics.phase_begin_cycle.record_duration(None);
+        }
+
+        cycle.stage = CycleStage::RootScan;
+        self.cycle_cv.notify_all();
+    }
+
+    fn execute_prepare_batch_parallel(
+        &self,
+        batch: &[*mut BlockHeader],
+        kind: CollectionKind,
+        cycle_id: u64,
+    ) {
+        let mut local_sweepable = Vec::with_capacity(batch.len());
+        Self::prepare_block_slice(batch, kind, cycle_id, &mut local_sweepable);
+
+        let mut cycle = lock(&self.cycle);
+        cycle.sweep_blocks.extend(local_sweepable);
+        cycle.active_preppers = cycle.active_preppers.saturating_sub(1);
+        if cycle.stage == CycleStage::Preparing
+            && cycle.prep_cursor >= cycle.prep_blocks.len()
+            && cycle.active_preppers == 0
+        {
+            self.finish_preparing_locked(&mut cycle);
+        }
+    }
+
     fn begin_cycle_locked(
         &self,
         cycle: &mut CycleState,
         kind: CollectionKind,
         trigger: CycleTriggerReason,
-    ) {
+    ) -> Option<Vec<*mut BlockHeader>> {
         let phase_start = crate::diagnostics::now();
         cycle.kind = kind;
         cycle.trigger = trigger;
@@ -1284,6 +1502,10 @@ impl GarbageCollector {
         cycle.started_at = phase_start;
         cycle.used_before = self.managed_bytes.load(Ordering::Relaxed);
         cycle.committed_before = self.committed_heap_bytes();
+        cycle.prep_blocks.clear();
+        cycle.prep_cursor = 0;
+        cycle.active_preppers = 0;
+        cycle.prep_started_at = phase_start;
         cycle.sweep_blocks.clear();
         cycle.sweep_cursor = 0;
         cycle.empty_blocks.clear();
@@ -1291,6 +1513,10 @@ impl GarbageCollector {
         cycle.active_sweepers = 0;
         cycle.cycle_freed_bytes = 0;
         cycle.cycle_swept_objects = 0;
+        cycle.cycle_promoted_bytes = 0;
+        cycle.cycle_old_prev_bytes = 0;
+        cycle.cycle_old_dead_bytes = 0;
+        cycle.cycle_old_live_bytes = 0;
         cycle.cycle_marked_objects_start = self.objects_marked_total.load(Ordering::Relaxed);
         cycle.cycle_handshakes = 0;
         cycle.cycle_pages_scanned = 0;
@@ -1306,7 +1532,6 @@ impl GarbageCollector {
         cycle.marking_started_at = None;
         cycle.sweeping_started_at = None;
         let _ = self.handshake.take_cycle_max_ttsp_ns();
-        cycle.stage = CycleStage::RootScan;
 
         self.cycle_active.store(true, Ordering::Release);
         self.active_kind
@@ -1326,71 +1551,34 @@ impl GarbageCollector {
             self.arena.clear_recyclable_pool();
         }
 
-        // Prepare per-block mark bitmaps BEFORE activating SATB (`satb_active = 1`) so ZERO
-        // mutator or marker can observe stale bits or race with `clear_mark_bitmap()`.
-        // G1-TAMS: snapshot ONLY non-ALLOCATING blocks into `sweep_blocks`.
+        {
+            let mut stats = lock(&self.stats);
+            stats.collections_started = stats.collections_started.saturating_add(1);
+            stats.last_collection_start = cycle.started_at;
+        }
+
+        // G1-TAMS: snapshot ONLY active arena blocks into preparation.
+        // Small heaps (`<= PREP_BATCH_SIZE` blocks) prepare inline with zero extra stage transition;
+        // larger heaps fan out 32-block slices across `CycleStage::Preparing` for parallel workers
+        // and O(1)-bounded cooperative Wasm `step()` slices!
         let blocks = self.arena.snapshot_active_blocks();
-        let mut sweepable = Vec::with_capacity(blocks.len());
-        let mut allocating = Vec::new();
-        for blk in blocks {
-            // SAFETY: `blk` is a live block in the arena.
-            let hdr = unsafe { &*blk };
-            if hdr.state.load(Ordering::Acquire) == BLOCK_STATE_ALLOCATING {
-                hdr.clear_mark_bitmap();
-                hdr.sweep_cycle_id.store(0, Ordering::Release);
-                allocating.push(blk);
-                continue;
-            }
-            if kind == CollectionKind::Full || hdr.generation.load(Ordering::Acquire) != GEN_OLD {
-                // Sweep both `GEN_YOUNG` and `GEN_MIXED` blocks during Young GC (preserving
-                // `old_line_bitmap` on `GEN_MIXED` blocks); sweep all non-allocating blocks on Full.
-                hdr.prepare_for_cycle(cycle.cycle_id);
-                sweepable.push(blk);
-            } else {
-                // Pure `GEN_OLD` blocks are never marked during Young GC; skip 64-word bitmap clear!
-                hdr.sweep_cycle_id.store(0, Ordering::Release);
-            }
+        if blocks.len() <= PREP_BATCH_SIZE {
+            let mut sweepable = Vec::with_capacity(blocks.len());
+            Self::prepare_block_slice(&blocks, kind, cycle.cycle_id, &mut sweepable);
+            cycle.sweep_blocks = sweepable;
+            self.finish_preparing_locked(cycle);
+            None
+        } else {
+            let first_end = PREP_BATCH_SIZE.min(blocks.len());
+            let first_batch = blocks.get(..first_end).map_or_else(Vec::new, <[_]>::to_vec);
+            cycle.sweep_blocks.reserve(blocks.len());
+            cycle.prep_blocks = blocks;
+            cycle.prep_cursor = first_end;
+            cycle.active_preppers = 1;
+            cycle.stage = CycleStage::Preparing;
+            self.cycle_cv.notify_all();
+            Some(first_batch)
         }
-        cycle.sweep_blocks = sweepable;
-
-        // Activate SATB pre-write barrier AFTER all mark bitmaps are zeroed!
-        self.active_mark_barriers
-            .store(MARK_BARRIERS_OPEN, Ordering::Release);
-        self.satb_active.store(1, Ordering::Release);
-
-        // Allocation blocks are implicitly live for reference processing. A weak
-        // target in one can still be upgraded, so retain its transitive children
-        // even when they reside in blocks participating in this cycle's sweep.
-        for blk in allocating {
-            // SAFETY: these blocks were active at the cycle snapshot and cannot be swept.
-            let hdr = unsafe { &*blk };
-            for (word_idx, word) in hdr.obj_start_bitmap.0.iter().enumerate() {
-                let mut starts = word.load(Ordering::Acquire);
-                while starts != 0 {
-                    let bit = starts.trailing_zeros() as usize;
-                    starts &= starts - 1;
-                    let offset = (word_idx * 64 + bit) << crate::header::GRANULE_SHIFT;
-                    // SAFETY: published object-start bits identify initialized headers.
-                    let header = unsafe { blk.cast::<u8>().add(offset).cast::<ObjectHeader>() };
-                    self.mark_header(header, kind, cycle.cycle_id);
-                }
-            }
-        }
-
-        if let Some(started) = phase_start {
-            let elapsed = started.elapsed();
-            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-            cycle.begin_cycle_ns = ns;
-            if self.config.diagnostics {
-                self.diagnostics.phase_begin_cycle.record_ns(ns);
-            }
-        } else if self.config.diagnostics {
-            self.diagnostics.phase_begin_cycle.record_duration(None);
-        }
-
-        let mut stats = lock(&self.stats);
-        stats.collections_started = stats.collections_started.saturating_add(1);
-        stats.last_collection_start = cycle.started_at;
     }
 
     // -----------------------------------------------------------------------
@@ -1590,8 +1778,8 @@ impl Drop for GarbageCollector {
     }
 }
 
-#[derive(Clone, Copy)]
 enum StepAction {
+    PrepareBatch(CollectionKind, u64, Vec<*mut BlockHeader>),
     RootScan(CollectionKind, u64),
     Remark(CollectionKind, u64),
     RefProcess(CollectionKind, u64),
