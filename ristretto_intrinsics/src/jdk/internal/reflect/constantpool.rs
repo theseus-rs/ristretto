@@ -3,12 +3,28 @@ use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{CONSTRUCTOR_NAME, Constant, FieldType, JAVA_11, JavaStr};
 use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Error::InternalError;
+use ristretto_types::JavaError::IllegalArgumentException;
 use ristretto_types::Parameters;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{JavaObject, Result};
 use std::sync::Arc;
+
+fn parse_cp_index(raw_index: i32) -> Result<u16> {
+    u16::try_from(raw_index).map_err(|_| {
+        IllegalArgumentException(format!("Constant pool index out of bounds: {raw_index}")).into()
+    })
+}
+
+fn map_cp_error(error: ristretto_classfile::Error) -> ristretto_types::Error {
+    match error {
+        ristretto_classfile::Error::InvalidConstantPoolIndex(_)
+        | ristretto_classfile::Error::InvalidConstantPoolIndexType(_) => {
+            IllegalArgumentException(error.to_string()).into()
+        }
+        other => other.into(),
+    }
+}
 
 #[intrinsic_method(
     "jdk/internal/reflect/ConstantPool.getClassAt0(Ljava/lang/Object;I)Ljava/lang/Class;",
@@ -18,11 +34,11 @@ pub async fn get_class_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let class_name = constant_pool.try_get_class(index)?;
+    let class_name = constant_pool.try_get_class(index).map_err(map_cp_error)?;
     let class = thread.load_referenced_class(&class, class_name).await?;
     let result = class.to_object(&thread).await?;
     Ok(Some(result))
@@ -36,11 +52,11 @@ pub async fn get_class_at_if_loaded_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let class_name = constant_pool.try_get_class(index)?;
+    let class_name = constant_pool.try_get_class(index).map_err(map_cp_error)?;
     let class = thread.load_referenced_class(&class, class_name).await?;
     let result = class.to_object(&thread).await?;
     Ok(Some(result))
@@ -54,18 +70,19 @@ pub async fn get_class_ref_index_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let class_index = match constant_pool.try_get(index)? {
+    let class_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::FieldRef { class_index, .. }
         | Constant::InterfaceMethodRef { class_index, .. }
         | Constant::MethodRef { class_index, .. } => class_index,
         value => {
-            return Err(InternalError(format!(
+            return Err(IllegalArgumentException(format!(
                 "Expected class reference, found: {value:?}",
-            )));
+            ))
+            .into());
         }
     };
     let class_index = i32::from(*class_index);
@@ -80,11 +97,11 @@ pub async fn get_double_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let double = constant_pool.try_get_double(index)?;
+    let double = constant_pool.try_get_double(index).map_err(map_cp_error)?;
     Ok(Some(Value::Double(*double)))
 }
 
@@ -96,17 +113,24 @@ pub async fn get_field_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let (class_index, name_and_type_index) = constant_pool.try_get_field_ref(index)?;
-    let class_name = constant_pool.try_get_class(*class_index)?;
+    let (class_index, name_and_type_index) = constant_pool
+        .try_get_field_ref(index)
+        .map_err(map_cp_error)?;
+    let class_name = constant_pool
+        .try_get_class(*class_index)
+        .map_err(map_cp_error)?;
     let class = thread.load_referenced_class(&class, class_name).await?;
     let class_object = class.to_object(&thread).await?;
-    let (name_index, _descriptor_index) =
-        constant_pool.try_get_name_and_type(*name_and_type_index)?;
-    let field_name = constant_pool.try_get_utf8(*name_index)?;
+    let (name_index, _descriptor_index) = constant_pool
+        .try_get_name_and_type(*name_and_type_index)
+        .map_err(map_cp_error)?;
+    let field_name = constant_pool
+        .try_get_utf8(*name_index)
+        .map_err(map_cp_error)?;
     let field_name = field_name.to_object(&thread).await?;
 
     let field = thread
@@ -138,11 +162,11 @@ pub async fn get_float_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let float = constant_pool.try_get_float(index)?;
+    let float = constant_pool.try_get_float(index).map_err(map_cp_error)?;
     Ok(Some(Value::Float(*float)))
 }
 
@@ -154,11 +178,11 @@ pub async fn get_int_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let integer = constant_pool.try_get_integer(index)?;
+    let integer = constant_pool.try_get_integer(index).map_err(map_cp_error)?;
     Ok(Some(Value::Int(*integer)))
 }
 
@@ -170,11 +194,11 @@ pub async fn get_long_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let long = constant_pool.try_get_long(index)?;
+    let long = constant_pool.try_get_long(index).map_err(map_cp_error)?;
     Ok(Some(Value::Long(*long)))
 }
 
@@ -186,35 +210,45 @@ pub async fn get_member_ref_info_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let (class_index, name_and_type_index) = match constant_pool.try_get(index)? {
-        Constant::FieldRef {
-            class_index,
-            name_and_type_index,
-        }
-        | Constant::InterfaceMethodRef {
-            class_index,
-            name_and_type_index,
-        }
-        | Constant::MethodRef {
-            class_index,
-            name_and_type_index,
-        } => (class_index, name_and_type_index),
-        value => {
-            return Err(InternalError(format!(
-                "Expected class, name and type reference, found: {value:?}",
-            )));
-        }
-    };
-    let class_name = constant_pool.try_get_class(*class_index)?;
+    let (class_index, name_and_type_index) =
+        match constant_pool.try_get(index).map_err(map_cp_error)? {
+            Constant::FieldRef {
+                class_index,
+                name_and_type_index,
+            }
+            | Constant::InterfaceMethodRef {
+                class_index,
+                name_and_type_index,
+            }
+            | Constant::MethodRef {
+                class_index,
+                name_and_type_index,
+            } => (class_index, name_and_type_index),
+            value => {
+                return Err(IllegalArgumentException(format!(
+                    "Expected class, name and type reference, found: {value:?}",
+                ))
+                .into());
+            }
+        };
+    let class_name = constant_pool
+        .try_get_class(*class_index)
+        .map_err(map_cp_error)?;
     let class_name = class_name.to_object(&thread).await?;
-    let (name_index, type_index) = constant_pool.try_get_name_and_type(*name_and_type_index)?;
-    let name = constant_pool.try_get_utf8(*name_index)?;
+    let (name_index, type_index) = constant_pool
+        .try_get_name_and_type(*name_and_type_index)
+        .map_err(map_cp_error)?;
+    let name = constant_pool
+        .try_get_utf8(*name_index)
+        .map_err(map_cp_error)?;
     let name = name.to_object(&thread).await?;
-    let descriptor = constant_pool.try_get_utf8(*type_index)?;
+    let descriptor = constant_pool
+        .try_get_utf8(*type_index)
+        .map_err(map_cp_error)?;
     let descriptor = descriptor.to_object(&thread).await?;
     let string_class = thread.class("[Ljava/lang/String;").await?;
     let string_array = vec![class_name, name, descriptor];
@@ -231,18 +265,27 @@ pub async fn get_method_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let (class_index, name_and_type_index) = constant_pool.try_get_method_ref(index)?;
-    let class_name = constant_pool.try_get_class(*class_index)?;
+    let (class_index, name_and_type_index) = constant_pool
+        .try_get_method_ref(index)
+        .map_err(map_cp_error)?;
+    let class_name = constant_pool
+        .try_get_class(*class_index)
+        .map_err(map_cp_error)?;
     let declaring_class = thread.load_referenced_class(&class, class_name).await?;
     let class_object = declaring_class.to_object(&thread).await?;
-    let (name_index, descriptor_index) =
-        constant_pool.try_get_name_and_type(*name_and_type_index)?;
-    let method_name = constant_pool.try_get_utf8(*name_index)?;
-    let method_descriptor = constant_pool.try_get_utf8(*descriptor_index)?;
+    let (name_index, descriptor_index) = constant_pool
+        .try_get_name_and_type(*name_and_type_index)
+        .map_err(map_cp_error)?;
+    let method_name = constant_pool
+        .try_get_utf8(*name_index)
+        .map_err(map_cp_error)?;
+    let method_descriptor = constant_pool
+        .try_get_utf8(*descriptor_index)
+        .map_err(map_cp_error)?;
 
     let mut parameters_classes = Vec::new();
     let (parameter_types, _return_type) = FieldType::parse_method_descriptor(method_descriptor)?;
@@ -300,11 +343,11 @@ pub async fn get_name_and_type_ref_index_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let name_and_type_index = match constant_pool.try_get(index)? {
+    let name_and_type_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::Dynamic {
             name_and_type_index,
             ..
@@ -326,9 +369,10 @@ pub async fn get_name_and_type_ref_index_at_0<T: Thread + 'static>(
             ..
         } => name_and_type_index,
         value => {
-            return Err(InternalError(format!(
+            return Err(IllegalArgumentException(format!(
                 "Expected name and type reference, found: {value:?}"
-            )));
+            ))
+            .into());
         }
     };
     let name_and_type_index = i32::from(*name_and_type_index);
@@ -343,11 +387,11 @@ pub async fn get_name_and_type_ref_info_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let name_and_type_index = match constant_pool.try_get(index)? {
+    let name_and_type_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::Dynamic {
             name_and_type_index,
             ..
@@ -369,15 +413,22 @@ pub async fn get_name_and_type_ref_info_at_0<T: Thread + 'static>(
             ..
         } => name_and_type_index,
         value => {
-            return Err(InternalError(format!(
+            return Err(IllegalArgumentException(format!(
                 "Expected name and type reference, found: {value:?}"
-            )));
+            ))
+            .into());
         }
     };
-    let (name_index, type_index) = constant_pool.try_get_name_and_type(*name_and_type_index)?;
-    let name = constant_pool.try_get_utf8(*name_index)?;
+    let (name_index, type_index) = constant_pool
+        .try_get_name_and_type(*name_and_type_index)
+        .map_err(map_cp_error)?;
+    let name = constant_pool
+        .try_get_utf8(*name_index)
+        .map_err(map_cp_error)?;
     let name = name.to_object(&thread).await?;
-    let descriptor = constant_pool.try_get_utf8(*type_index)?;
+    let descriptor = constant_pool
+        .try_get_utf8(*type_index)
+        .map_err(map_cp_error)?;
     let descriptor = descriptor.to_object(&thread).await?;
     let string_class = thread.class("[Ljava/lang/String;").await?;
     let string_array = vec![name, descriptor];
@@ -409,11 +460,11 @@ pub async fn get_string_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let utf8 = constant_pool.try_get_string(index)?;
+    let utf8 = constant_pool.try_get_string(index).map_err(map_cp_error)?;
     let result = utf8.to_object(&thread).await?;
     Ok(Some(result))
 }
@@ -426,11 +477,11 @@ pub async fn get_tag_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let constant = constant_pool.try_get(index)?;
+    let constant = constant_pool.try_get(index).map_err(map_cp_error)?;
     thread
         .invoke(
             "jdk.internal.reflect.ConstantPool$Tag",
@@ -448,11 +499,11 @@ pub async fn get_utf_8_at_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let index = u16::try_from(parameters.pop_int()?)?;
+    let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
     let constant_pool = class.constant_pool();
-    let utf8 = constant_pool.try_get_utf8(index)?;
+    let utf8 = constant_pool.try_get_utf8(index).map_err(map_cp_error)?;
     let result = utf8.to_object(&thread).await?;
     Ok(Some(result))
 }
@@ -971,5 +1022,49 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_get_utf_8_at_0() -> Result<()> {
         get_utf_8_at_test(get_utf_8_at_0).await
+    }
+
+    #[tokio::test]
+    async fn test_constant_pool_invalid_index_and_type_errors() -> Result<()> {
+        assert!(parse_cp_index(-1).is_err());
+        assert!(parse_cp_index(i32::MAX).is_err());
+        assert_eq!(parse_cp_index(15)?, 15);
+        assert!(matches!(
+            map_cp_error(ristretto_classfile::Error::IoError("io".to_string())),
+            ristretto_types::Error::ClassFileError(_)
+        ));
+
+        let (_vm, thread, object) = test_object().await?;
+        // Index 15 is a Utf8 constant ("foo"), not a field/method/name-and-type ref.
+        assert!(
+            get_class_ref_index_at_0(
+                thread.clone(),
+                Parameters::new(vec![object.clone(), Value::Int(15)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_member_ref_info_at_0(
+                thread.clone(),
+                Parameters::new(vec![object.clone(), Value::Int(15)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_name_and_type_ref_index_at_0(
+                thread.clone(),
+                Parameters::new(vec![object.clone(), Value::Int(15)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_name_and_type_ref_info_at_0(thread, Parameters::new(vec![object, Value::Int(15)]))
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

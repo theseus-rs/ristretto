@@ -5,7 +5,7 @@ use crate::java::io::filedescriptor::raw_file_descriptor;
 use crate::java::io::{filedescriptor, randomaccessfile};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17, JAVA_25};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{GcObject, Reference, Value};
 use ristretto_macros::intrinsic_method;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use ristretto_types::JavaError::RuntimeException;
@@ -14,7 +14,7 @@ use ristretto_types::JavaError::RuntimeException;
     not(target_os = "windows")
 ))]
 use ristretto_types::JavaError::{AccessControlException, IllegalArgumentException};
-use ristretto_types::JavaError::{FileNotFoundException, IoException};
+use ristretto_types::JavaError::{FileNotFoundException, IoException, NullPointerException};
 use ristretto_types::Thread;
 use ristretto_types::VM;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
@@ -39,6 +39,45 @@ use tokio::fs::OpenOptions;
 #[cfg(not(target_family = "wasm"))]
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use zerocopy::transmute_ref;
+
+#[cfg(target_os = "wasi")]
+pub(crate) fn ensure_not_directory(file: &std::fs::File, path: &str) -> Result<()> {
+    if file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(FileNotFoundException([path, " (Is a directory)"].concat()).into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn ensure_not_directory(file: &tokio::fs::File, path: &str) -> Result<()> {
+    if file
+        .metadata()
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(FileNotFoundException([path, " (Is a directory)"].concat()).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn read_slice_bounds(
+    bytes: Option<GcObject>,
+    raw_offset: i32,
+    raw_length: i32,
+) -> Result<(GcObject, usize, usize)> {
+    let Some(bytes_ref) = bytes else {
+        return Err(NullPointerException(None).into());
+    };
+    let buffer_len = {
+        let bytes_guard = bytes_ref.as_reference()?;
+        let ristretto_classloader::FlatReference::ByteArray(bytes) = bytes_guard else {
+            return Err(IoException("Cannot read bytes from reference".to_string()).into());
+        };
+        bytes.len()
+    };
+    let (offset, length) = bounds::check_slice_bounds(raw_offset, raw_length, buffer_len)?;
+    Ok((bytes_ref, offset, length))
+}
 
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 fn resolve_path<T: Thread + 'static>(thread: &Arc<T>, path: &str) -> Result<PathBuf> {
@@ -279,12 +318,9 @@ pub async fn open_0<T: Thread + 'static>(
         match file_result {
             Ok(file) => {
                 #[cfg(target_os = "wasi")]
-                let metadata = file.metadata()?;
+                ensure_not_directory(&file, &path)?;
                 #[cfg(not(target_family = "wasm"))]
-                let metadata = file.metadata().await?;
-                if metadata.is_dir() {
-                    return Err(FileNotFoundException(format!("{path} (Is a directory)")).into());
-                }
+                ensure_not_directory(&file, &path).await?;
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();
@@ -304,6 +340,9 @@ pub async fn open_0<T: Thread + 'static>(
                         }
                         ErrorKind::PermissionDenied => {
                             AccessControlException(["Access denied: ", &path].concat())
+                        }
+                        ErrorKind::IsADirectory => {
+                            FileNotFoundException([&path, " (Is a directory)"].concat())
                         }
                         ErrorKind::InvalidInput => {
                             IllegalArgumentException(["Invalid file path: ", &path].concat())
@@ -379,10 +418,11 @@ pub async fn read_bytes<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = usize::try_from(parameters.pop_int()?)?;
-    let offset = usize::try_from(parameters.pop_int()?)?;
+    let raw_length = parameters.pop_int()?;
+    let raw_offset = parameters.pop_int()?;
     let bytes = parameters.pop_reference()?;
     let file_input_stream = parameters.pop()?;
+    let (bytes_ref, offset, length) = read_slice_bounds(bytes, raw_offset, raw_length)?;
     let file_descriptor = {
         let file_input_stream = file_input_stream.as_object_ref()?;
         file_input_stream.value("fd")?
@@ -455,9 +495,6 @@ pub async fn read_bytes<T: Thread + 'static>(
         }
     };
 
-    let Some(bytes_ref) = bytes else {
-        return Err(IoException("Cannot read bytes from reference".to_string()).into());
-    };
     let mut bytes_guard = bytes_ref.as_reference_mut()?;
     let ristretto_classloader::FlatReferenceMut::ByteArray(ref mut bytes) = bytes_guard else {
         return Err(IoException("Cannot read bytes from reference".to_string()).into());
@@ -547,8 +584,9 @@ pub async fn skip_0<T: Thread + 'static>(
             .map_err(|error| IoException(error.to_string()))?;
     }
 
-    let skipped_bytes = current_position.saturating_sub(original_position);
-    let skipped_bytes = i64::try_from(skipped_bytes)?;
+    let original_position = i64::try_from(original_position)?;
+    let current_position = i64::try_from(current_position)?;
+    let skipped_bytes = current_position - original_position;
     Ok(Some(Value::Long(skipped_bytes)))
 }
 

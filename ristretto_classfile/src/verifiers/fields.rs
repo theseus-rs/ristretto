@@ -9,11 +9,26 @@ use crate::verifiers::error::VerifyError::{
 use crate::verifiers::{attributes, field_access_flags};
 use ahash::AHashSet;
 
-/// Verify the `ClassFile` fields.
+/// Verify the `ClassFile` fields strictly.
 ///
 /// # Errors
 /// Returns `VerificationError` if the fields are invalid.
 pub(crate) fn verify(class_file: &ClassFile<'_>) -> Result<()> {
+    verify_with_mode(class_file, attributes::AttributeVerificationMode::Strict)
+}
+
+/// Verify the `ClassFile` fields with runtime JVM laziness for reflective attributes.
+///
+/// # Errors
+/// Returns `VerificationError` if the fields are invalid.
+pub(crate) fn verify_runtime(class_file: &ClassFile<'_>) -> Result<()> {
+    verify_with_mode(class_file, attributes::AttributeVerificationMode::Runtime)
+}
+
+fn verify_with_mode(
+    class_file: &ClassFile<'_>,
+    mode: attributes::AttributeVerificationMode,
+) -> Result<()> {
     let mut fields = AHashSet::new();
     for field in &class_file.fields {
         field_access_flags::verify(class_file, field)?;
@@ -30,7 +45,7 @@ pub(crate) fn verify(class_file: &ClassFile<'_>) -> Result<()> {
             ));
         }
         let context = AttributeContext::Field(field);
-        attributes::verify(class_file, &field.attributes, context)?;
+        attributes::verify_with_mode(class_file, &field.attributes, context, None, mode)?;
     }
     Ok(())
 }

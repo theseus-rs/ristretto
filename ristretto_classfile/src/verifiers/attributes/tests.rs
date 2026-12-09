@@ -1,4 +1,4 @@
-use super::{AttributeContext, verify_attribute};
+use super::{AttributeContext, AttributeVerificationMode, verify_attribute};
 use crate::attributes::Attribute;
 use crate::class_file::ClassFile;
 use crate::constant::Constant;
@@ -17,7 +17,14 @@ fn verify(
     let location = context.location();
     for (index, attribute) in attributes.iter().enumerate() {
         if location.recognizes(attribute.kind()) {
-            verify_attribute(class_file, attribute, &attributes[..index], context, None)?;
+            verify_attribute(
+                class_file,
+                attribute,
+                &attributes[..index],
+                context,
+                None,
+                AttributeVerificationMode::Strict,
+            )?;
         }
     }
     Ok(())

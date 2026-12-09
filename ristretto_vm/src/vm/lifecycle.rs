@@ -88,9 +88,26 @@ impl VM {
                         .push(ristretto_types::JavaObject::to_object(parameters, &*thread).await?);
                 }
 
-                thread
-                    .execute(&target.declaring_class, &target.method, &arguments)
-                    .await
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let exit_state = ristretto_types::VmExitState::for_vm(self)?;
+                    let thread_id = thread.id();
+                    tokio::select! {
+                        biased;
+                        () = exit_state.notified_shutdown_for(thread_id) => {
+                            Err(crate::Error::Exit(exit_state.exit_code().unwrap_or(0)))
+                        }
+                        result = thread.execute(&target.declaring_class, &target.method, &arguments) => {
+                            result
+                        }
+                    }
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    thread
+                        .execute(&target.declaring_class, &target.method, &arguments)
+                        .await
+                }
             })
             .await
     }

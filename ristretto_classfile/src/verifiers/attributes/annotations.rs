@@ -222,12 +222,16 @@ pub(super) fn verify_type_annotations(
     class_file: &ClassFile<'_>,
     context: AttributeContext<'_>,
     type_annotations: &[TypeAnnotation],
+    verify_constant_pool: bool,
 ) -> Result<()> {
     for type_annotation in type_annotations {
         type_annotation.target_type.validate()?;
         verify_annotation_target(class_file, context, &type_annotation.target_type)?;
         for path in &type_annotation.type_path {
             path.validate()?;
+        }
+        if !verify_constant_pool {
+            continue;
         }
         match class_file.constant_pool.get(type_annotation.type_index) {
             Some(Constant::Utf8(descriptor)) => {

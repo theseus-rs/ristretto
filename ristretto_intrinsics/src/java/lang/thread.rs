@@ -906,6 +906,14 @@ pub async fn start_0<T: Thread + 'static>(
             // 3. Default uncaughtExceptionHandler
             match result {
                 Ok(_) => {}
+                Err(ristretto_types::Error::Exit(_)) => {
+                    // VM halted via System.exit / Runtime.halt; do not mark the thread
+                    // TERMINATED or notify join() waiters so halted threads cannot resume.
+                    if let Some(spawn_vm) = spawn_vm.upgrade() {
+                        let _ = spawn_vm.thread_handles().remove(&internal_thread_id).await;
+                    }
+                    return;
+                }
                 Err(ristretto_types::Error::Throwable(throwable)) => {
                     let throwable_val = throwable.clone();
                     let thread_ref = thread_object.clone();
@@ -926,6 +934,19 @@ pub async fn start_0<T: Thread + 'static>(
                         spawn_thread.id()
                     );
                 }
+            }
+
+            // If another thread halted the VM concurrently, exit immediately without marking
+            // this thread TERMINATED or waking Thread.join() callers.
+            if let Some(spawn_vm_ref) = spawn_vm.upgrade()
+                && ristretto_types::VmExitState::for_vm(&*spawn_vm_ref)
+                    .is_ok_and(|state| state.exit_code().is_some())
+            {
+                let _ = spawn_vm_ref
+                    .thread_handles()
+                    .remove(&internal_thread_id)
+                    .await;
+                return;
             }
 
             // Notify JVMTI listeners of thread termination before marking the thread dead.

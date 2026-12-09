@@ -263,16 +263,37 @@ pub async fn wait_0<T: Thread + 'static>(
                 None
             },
         };
-        let interrupted = if millis == 0 {
-            monitor
-                .wait_interruptibly(logical_id, is_interrupted)
-                .await?
-        } else {
-            let duration = Duration::from_millis(u64::try_from(millis)?);
-            monitor
-                .wait_timeout_interruptibly(logical_id, duration, is_interrupted)
-                .await?
+        #[cfg(not(target_family = "wasm"))]
+        let exit_state = thread
+            .vm()
+            .ok()
+            .and_then(|vm| ristretto_types::VmExitState::for_vm(&*vm).ok());
+        #[cfg(not(target_family = "wasm"))]
+        let thread_id = thread.id();
+        let wait_future = async {
+            if millis == 0 {
+                monitor.wait_interruptibly(logical_id, is_interrupted).await
+            } else {
+                let duration = Duration::from_millis(u64::try_from(millis)?);
+                monitor
+                    .wait_timeout_interruptibly(logical_id, duration, is_interrupted)
+                    .await
+            }
         };
+        #[cfg(not(target_family = "wasm"))]
+        let interrupted = if let Some(exit_state) = exit_state {
+            tokio::select! {
+                biased;
+                () = exit_state.notified_shutdown_for(thread_id) => {
+                    return Err(ristretto_types::Error::Exit(exit_state.exit_code().unwrap_or(0)));
+                }
+                result = wait_future => result?,
+            }
+        } else {
+            wait_future.await?
+        };
+        #[cfg(target_family = "wasm")]
+        let interrupted = wait_future.await?;
         drop(wait_guard);
 
         thread.poll_thread_control().await?;

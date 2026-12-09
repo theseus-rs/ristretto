@@ -45,7 +45,7 @@ pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
                     crate::attributes::attribute::AttributeLocation::Method,
                 )?;
             } else {
-                attributes::verify(
+                attributes::verify_runtime(
                     class_file,
                     std::slice::from_ref(attribute),
                     AttributeContext::Method(method),
@@ -57,13 +57,40 @@ pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Verify the `ClassFile` methods.
+/// Verify the `ClassFile` methods strictly.
 ///
 /// # Errors
 /// Returns `VerificationError` if the methods are invalid.
 pub(crate) fn verify(
     class_file: &ClassFile<'_>,
+    on_method: impl FnMut(VerifiedMethod),
+) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        on_method,
+        attributes::AttributeVerificationMode::Strict,
+    )
+}
+
+/// Verify the `ClassFile` methods with runtime JVM laziness for reflective attributes.
+///
+/// # Errors
+/// Returns `VerificationError` if the methods are invalid.
+pub(crate) fn verify_runtime(
+    class_file: &ClassFile<'_>,
+    on_method: impl FnMut(VerifiedMethod),
+) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        on_method,
+        attributes::AttributeVerificationMode::Runtime,
+    )
+}
+
+fn verify_with_mode(
+    class_file: &ClassFile<'_>,
     mut on_method: impl FnMut(VerifiedMethod),
+    mode: attributes::AttributeVerificationMode,
 ) -> Result<()> {
     let mut methods = AHashSet::new();
     for method in &class_file.methods {
@@ -84,11 +111,12 @@ pub(crate) fn verify(
             .map(CodeInfo::from_code)
             .transpose()?;
         verify_return_instructions(class_file, method, info.as_ref())?;
-        attributes::verify_with_code_info(
+        attributes::verify_with_mode(
             class_file,
             &method.attributes,
             AttributeContext::Method(method),
             info.as_ref(),
+            mode,
         )?;
         super::format::verify_method_contents(class_file, method)?;
         on_method(VerifiedMethod { code_info: info });

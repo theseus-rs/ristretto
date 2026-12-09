@@ -1,4 +1,4 @@
-use super::get_class_no_init;
+use super::{get_class_no_init, resolve_referenced_class};
 use byteorder::{BigEndian, WriteBytesExt};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classfile::attributes::{Attribute, InnerClass};
@@ -40,9 +40,7 @@ pub async fn get_declared_classes_0<T: Thread + 'static>(
             continue;
         }
         let inner_class_name = constant_pool.try_get_class(inner_class.class_info_index)?;
-        let class = thread
-            .load_referenced_class(&class, inner_class_name)
-            .await?;
+        let class = resolve_referenced_class(&thread, &class, inner_class_name).await?;
         let class = class.to_object(&thread).await?;
         declared_classes.push(class);
     }
@@ -87,9 +85,9 @@ pub async fn get_declared_constructors_0<T: Thread + 'static>(
         let mut parameters = Vec::new();
         for parameter in method.parameters() {
             let class_name = parameter.class_name();
-            let class = thread
-                .load_referenced_class(&class, &JavaStr::cow_from_str(&class_name))
-                .await?;
+            let class =
+                resolve_referenced_class(&thread, &class, &JavaStr::cow_from_str(&class_name))
+                    .await?;
             parameters.push(class.to_object(&thread).await?);
         }
         let parameter_types = {
@@ -201,9 +199,12 @@ pub async fn get_declared_fields_0<T: Thread + 'static>(
         let field_name = { thread.intern_string(field.name()).await? };
 
         let field_type_class_name = field.field_type().class_name();
-        let field_type_class = thread
-            .load_referenced_class(&class, &JavaStr::cow_from_str(&field_type_class_name))
-            .await?;
+        let field_type_class = resolve_referenced_class(
+            &thread,
+            &class,
+            &JavaStr::cow_from_str(&field_type_class_name),
+        )
+        .await?;
         let field_type = field_type_class.to_object(&thread).await?;
         let modifiers = Value::Int(i32::from(access_flags.bits()));
         let slot = Value::Int(i32::from(field.offset()));
@@ -318,9 +319,9 @@ pub async fn get_declared_methods_0<T: Thread + 'static>(
         let mut parameters = Vec::new();
         for parameter in method.parameters() {
             let class_name = parameter.class_name();
-            let class = thread
-                .load_referenced_class(&class, &JavaStr::cow_from_str(&class_name))
-                .await?;
+            let class =
+                resolve_referenced_class(&thread, &class, &JavaStr::cow_from_str(&class_name))
+                    .await?;
             parameters.push(class.to_object(&thread).await?);
         }
         let parameter_types = {
@@ -329,9 +330,9 @@ pub async fn get_declared_methods_0<T: Thread + 'static>(
         };
         let return_type = if let Some(return_type) = method.return_type() {
             let class_name = return_type.class_name();
-            let class = thread
-                .load_referenced_class(&class, &JavaStr::cow_from_str(&class_name))
-                .await?;
+            let class =
+                resolve_referenced_class(&thread, &class, &JavaStr::cow_from_str(&class_name))
+                    .await?;
             class.to_object(&thread).await?
         } else {
             let class = thread.class("void").await?;
@@ -464,7 +465,7 @@ pub async fn get_declaring_class_0<T: Thread + 'static>(
                     continue;
                 }
                 let outer_name = constant_pool.try_get_class(inner.outer_class_info_index)?;
-                let outer = thread.load_referenced_class(&class, outer_name).await?;
+                let outer = resolve_referenced_class(&thread, &class, outer_name).await?;
                 return Ok(Some(outer.to_object(&thread).await?));
             }
         }
@@ -489,7 +490,7 @@ pub async fn get_enclosing_method_0<T: Thread + 'static>(
         {
             let constant_pool = &class_file.constant_pool;
             let class_name = constant_pool.try_get_class(*class_index)?;
-            let class = thread.load_referenced_class(&class, class_name).await?;
+            let class = resolve_referenced_class(&thread, &class, class_name).await?;
             let class = class.to_object(&thread).await?;
             let (method_name, method_descriptor) = if *method_index == 0 {
                 (Value::Object(None), Value::Object(None))
@@ -536,7 +537,7 @@ pub async fn get_exceptions<T: Thread + 'static>(
         {
             for exception_index in exception_indexes {
                 let class_name = constant_pool.try_get_class(*exception_index)?;
-                let exception = thread.load_referenced_class(class, class_name).await?;
+                let exception = resolve_referenced_class(thread, class, class_name).await?;
                 let exception = exception.to_object(thread).await?;
                 exceptions.push(exception);
             }

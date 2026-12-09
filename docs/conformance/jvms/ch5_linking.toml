@@ -555,10 +555,6 @@ spec = ["s5_3"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Class.forName rejects internal slash-separated binary names and slash-separated array descriptors with ClassNotFoundException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Class.forName accepts slash-separated internal class names instead of throwing ClassNotFoundException"
 
 [[case]]
 id = "JVMS.5.3.FORNAME_NON_LINKING"
@@ -566,10 +562,6 @@ spec = ["s5_3", "s5_4"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Class.forName with initialize=false loads a class with an unresolvable method parameter type without error, deferring NoClassDefFoundError until reflective method inspection."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Class.getDeclaredMethods leaks raw ClassNotFoundException instead of wrapping missing parameter types in NoClassDefFoundError"
 
 [[case]]
 id = "JVMS.5.3.3.ARRAY_MODIFIERS"
@@ -577,10 +569,6 @@ spec = ["s5_3_3"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Array class modifiers match the accessibility of their component type combined with abstract and final, while primitive arrays are public abstract final."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Array classes always report public abstract final modifiers instead of inheriting component type accessibility"
 
 [[case]]
 id = "JVMS.5.3.2.LOADER_NULL_AND_EXCEPTION"
@@ -605,10 +593,6 @@ oracle = "exit_code"
 timeout_secs = 20
 evidence = ["Test.java#main"]
 expect = "Invoking System.exit from a worker thread terminates the VM with the requested exit code without allowing a main thread blocked in join() to resume."
-[[case.xfail]]
-java = "$all"
-engine = ["int"]
-reason = "In interpreted mode System.exit from a worker thread allows main blocked in join() to resume before VM termination"
 
 [[case]]
 id = "JVMS.5.3.2.SYMBOLIC_RESOLUTION_BROKEN_LOADER"

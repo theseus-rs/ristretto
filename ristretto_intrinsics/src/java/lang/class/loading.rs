@@ -283,10 +283,9 @@ pub async fn for_name_0<T: Thread + 'static>(
     }
 
     let class_name = object.as_string()?;
-    // A hidden class name contains '/', so it is not a binary name; JEP 371 keeps hidden
-    // classes undiscoverable through Class.forName even though the VM can resolve the
-    // public form internally from a Class mirror.
-    if class_name.contains("/0x") {
+    // Class.forName requires binary names (dot-separated) or array descriptors with dot-separated
+    // element names; slash-separated internal names (including hidden class names) are rejected.
+    if class_name.contains('/') {
         return Err(ClassNotFoundException(class_name).into());
     }
 

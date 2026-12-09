@@ -119,10 +119,6 @@ spec = ["reflect"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Array.newInstance(Class, new int[0]) rejects an empty dimensions array with IllegalArgumentException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Array.newInstance(Class, new int[0]) throws InternalError instead of IllegalArgumentException"
 
 [[case]]
 id = "API.REFLECT.ACCESS_FLAGS_ARRAYS"
@@ -130,14 +126,6 @@ spec = ["cls", "reflect"]
 java = "$jdk21_plus"
 evidence = ["Test.java#main"]
 expect = "Class.accessFlags() on primitive and reference array types reflects component accessibility plus ABSTRACT and FINAL."
-[[case.xfail]]
-java = ["21"]
-engine = ["all"]
-reason = "Class.accessFlags() on array types reports PUBLIC instead of inheriting component visibility modifiers"
-[[case.xfail]]
-java = ["25"]
-engine = ["all"]
-reason = "Class.accessFlags() on array types throws IllegalArgumentException for unmatched bit position 0x411 under class file format RELEASE_0"
 
 [[case]]
 id = "API.REFLECT.ANNOTATED_TYPES_AND_OWNER"
