@@ -6,7 +6,7 @@ use super::{
     USABLE_BLOCK_BYTES, coalesce_free_span,
 };
 use crate::error::{Error, Result};
-use crate::header::{HEADER_SIZE, ObjectHeader, align_granule};
+use crate::header::{EXTERNAL_LOS_BIT, HEADER_SIZE, LOS_BIT, ObjectHeader, align_granule};
 use portable_atomic::AtomicU64;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,53 @@ unsafe impl Send for ExternalLosEntry {}
 // SAFETY: guarded by `Mutex` in `Arena`.
 unsafe impl Sync for ExternalLosEntry {}
 
+/// A reserved Large Object Space allocation whose header and payload are initialized before
+/// [`LargeAllocation::publish`] makes it visible to concurrent lookup and GC recovery paths.
+pub(crate) struct LargeAllocation<'a> {
+    arena: &'a Arena,
+    pub(crate) header: *mut ObjectHeader,
+    pub(crate) already_zeroed: bool,
+    external: Option<ExternalLosEntry>,
+}
+
+impl LargeAllocation<'_> {
+    /// Returns `true` if this allocation is backed by External LOS (`std::alloc`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
+    /// Returns the `ObjectHeader::mark_word` LOS flags for this allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn header_flags(&self) -> u64 {
+        if self.is_external() {
+            LOS_BIT | EXTERNAL_LOS_BIT
+        } else {
+            LOS_BIT
+        }
+    }
+
+    /// Publishes this fully initialized Large Object so concurrent header validation can observe it.
+    pub(crate) fn publish(self) {
+        if let Some(entry) = self.external {
+            self.arena
+                .external_los
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entry);
+        } else {
+            #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+            {
+                // SAFETY: only a contiguous LOS head can be reserved without an external entry.
+                let block = unsafe { &*BlockHeader::from_interior_ptr(self.header.cast()) };
+                block.object_count.store(1, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Active Large Object Space span living inside the contiguous `mmap` arena.
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +117,8 @@ impl Arena {
     /// contiguous `mmap` arena (zero syscalls!) whenever `align <= 16` and space permits,
     /// falling back to external `std::alloc` otherwise.
     ///
-    /// Returns `(header_ptr, is_external_los, already_zeroed)`.
+    /// Returns `(header_ptr, is_external_los, already_zeroed)`. Callers must synchronize
+    /// initialization with concurrent collection and raw-address lookups.
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] on allocation failure.
@@ -82,17 +130,24 @@ impl Arena {
         born_cycle_id: u64,
         tams_cycle_id: u64,
     ) -> Result<(*mut ObjectHeader, bool, bool)> {
-        self.allocate_large_in_generation(
+        let allocation = self.reserve_large_in_generation(
             total_size,
             align,
             charged_bytes,
             born_cycle_id,
             tams_cycle_id,
             GEN_YOUNG,
-        )
+        )?;
+        let result = (
+            allocation.header,
+            allocation.is_external(),
+            allocation.already_zeroed,
+        );
+        allocation.publish();
+        Ok(result)
     }
 
-    /// Allocates a Large Object directly in the specified `generation` (`GEN_YOUNG` or `GEN_OLD`).
+    /// Reserves a Large Object directly in the specified `generation` (`GEN_YOUNG` or `GEN_OLD`).
     ///
     /// Used by leaf pretenuring so both contiguous Arena LOS spans (64-bit Unix) and external
     /// `std::alloc` LOS entries (Windows, Wasm32, Miri, and huge fallback) are published with
@@ -100,7 +155,7 @@ impl Arena {
     ///
     /// # Errors
     /// Returns [`Error::OutOfMemory`] on allocation failure.
-    pub(crate) fn allocate_large_in_generation(
+    pub(crate) fn reserve_large_in_generation(
         &self,
         total_size: usize,
         align: usize,
@@ -108,7 +163,7 @@ impl Arena {
         born_cycle_id: u64,
         tams_cycle_id: u64,
         generation: u8,
-    ) -> Result<(*mut ObjectHeader, bool, bool)> {
+    ) -> Result<LargeAllocation<'_>> {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         if align <= HEADER_SIZE {
             let aligned_obj = align_granule(total_size);
@@ -124,7 +179,12 @@ impl Arena {
                 tams_cycle_id,
                 generation,
             ) {
-                return Ok((header, false, already_zeroed));
+                return Ok(LargeAllocation {
+                    arena: self,
+                    header,
+                    already_zeroed,
+                    external: None,
+                });
             }
         }
         // External LOS path (Wasm32, Miri, Windows, over-aligned Rust types, or huge fallback).
@@ -157,11 +217,12 @@ impl Arena {
             marked_cycle_id: AtomicU64::new(0),
             dirty_card: AtomicBool::new(false),
         };
-        self.external_los
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
-        Ok((header, true, true))
+        Ok(LargeAllocation {
+            arena: self,
+            header,
+            already_zeroed: true,
+            external: Some(entry),
+        })
     }
 
     #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
@@ -301,7 +362,7 @@ impl Arena {
             (&*head_ptr)
                 .charged_bytes
                 .store(charged_bytes, Ordering::Relaxed);
-            (&*head_ptr).object_count.store(1, Ordering::Relaxed);
+            (&*head_ptr).object_count.store(0, Ordering::Relaxed);
         }
         for idx in (start + 1)..end {
             // SAFETY: `idx < state.num_blocks`.

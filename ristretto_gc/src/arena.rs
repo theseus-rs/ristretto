@@ -22,7 +22,7 @@ pub(crate) use block::DropEntry;
 pub use block::{BlockHeader, OBJ_START_BITMAP_OFFSET};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 pub(crate) use los::ArenaLosSpan;
-pub(crate) use los::ExternalLosEntry;
+pub(crate) use los::{ExternalLosEntry, LargeAllocation};
 
 use crate::error::{Error, Result};
 use crate::header::{HEADER_SIZE, ObjectHeader};
@@ -930,7 +930,10 @@ impl Arena {
                     BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL => {
                         blk.is_object_start(offset_in_block)
                     }
-                    BLOCK_STATE_LARGE => offset_in_block == BLOCK_HEADER_SIZE,
+                    BLOCK_STATE_LARGE => {
+                        offset_in_block == BLOCK_HEADER_SIZE
+                            && blk.object_count.load(Ordering::Acquire) != 0
+                    }
                     _ => false,
                 };
             }
@@ -1044,7 +1047,10 @@ impl Arena {
                     BLOCK_STATE_ALLOCATING | BLOCK_STATE_RECYCLABLE | BLOCK_STATE_FULL => {
                         blk.is_object_start(offset_in_block)
                     }
-                    BLOCK_STATE_LARGE => offset_in_block == BLOCK_HEADER_SIZE,
+                    BLOCK_STATE_LARGE => {
+                        offset_in_block == BLOCK_HEADER_SIZE
+                            && blk.object_count.load(Ordering::Acquire) != 0
+                    }
                     _ => false,
                 };
                 if !valid {

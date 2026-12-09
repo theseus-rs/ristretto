@@ -66,27 +66,7 @@ pub fn load_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let throw_exception_if_fail = parameters.pop_bool()?;
     let is_jni = parameters.pop_bool()?;
-    let is_builtin = parameters.pop_bool()?;
-    let name = parameters.pop()?.as_string()?;
-    let native_library_value = parameters.pop()?;
-    let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
-    let is_static = is_builtin && !intrinsic;
-    let vm = thread.vm()?;
-    let (handle, jni_version) = match crate::native_library::libraries(vm.as_ref())?
-        .load_with_options(&name, intrinsic, is_static, is_jni)
-    {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            if throw_exception_if_fail || matches!(error, ristretto_types::Error::Throwable(_)) {
-                return Err(error);
-            }
-            return Ok(Some(Value::Int(0)));
-        }
-    };
-    let mut native_library = native_library_value.as_object_mut()?;
-    native_library.set_value("handle", Value::Long(handle))?;
-    native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;
-    Ok(Some(Value::Int(1)))
+    load_native_library(thread.as_ref(), parameters, is_jni, throw_exception_if_fail)
 }
 
 #[intrinsic_method(
@@ -98,6 +78,15 @@ pub fn load_1<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let throw_exception_if_fail = parameters.pop_bool()?;
+    load_native_library(thread.as_ref(), parameters, true, throw_exception_if_fail)
+}
+
+pub(crate) fn load_native_library<T: Thread + 'static>(
+    thread: &T,
+    mut parameters: Parameters,
+    is_jni: bool,
+    throw_exception_if_fail: bool,
+) -> Result<Option<Value>> {
     let is_builtin = parameters.pop_bool()?;
     let name = parameters.pop()?.as_string()?;
     let native_library_value = parameters.pop()?;
@@ -105,15 +94,13 @@ pub fn load_1<T: Thread + 'static>(
     let is_static = is_builtin && !intrinsic;
     let vm = thread.vm()?;
     let (handle, jni_version) = match crate::native_library::libraries(vm.as_ref())?
-        .load_with_options(&name, intrinsic, is_static, true)
+        .try_load_with_options(&name, intrinsic, is_static, is_jni)
     {
         Ok(loaded) => loaded,
-        Err(error) => {
-            if throw_exception_if_fail || matches!(error, ristretto_types::Error::Throwable(_)) {
-                return Err(error);
-            }
-            return Ok(Some(Value::Int(0)));
+        Err(crate::native_library::LibraryLoadError::Open(_)) if !throw_exception_if_fail => {
+            return Ok(Some(Value::from(false)));
         }
+        Err(error) => return Err(error.into()),
     };
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;

@@ -166,10 +166,15 @@ pub fn hide_touch_keyboard<T: Thread + 'static>(
 }
 
 #[intrinsic_method("sun/awt/windows/WToolkit.init()Z", Any)]
-pub fn init<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn init<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    // WToolkit marks the toolkit thread busy before starting it. With no native
+    // event pump, initialization is the last opportunity to release that hold.
+    thread
+        .invoke("sun.awt.AWTAutoShutdown", "notifyToolkitThreadFree()V", &[])
+        .await?;
     Ok(Some(Value::from(false)))
 }
 
@@ -495,7 +500,7 @@ mod tests {
     #[tokio::test]
     async fn test_init() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = init(thread, Parameters::default())?;
+        let result = init(thread, Parameters::default()).await?;
         assert_eq!(result, Some(Value::from(false)));
         Ok(())
     }

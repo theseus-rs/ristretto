@@ -22,8 +22,13 @@ const MAX_FREED_TOMBSTONES: usize = 16_384;
 /// errors. When a tombstone is evicted, its range is removed before the buffer is dropped.
 #[cfg(not(target_family = "wasm"))]
 const MAX_FREED_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
+const MAPPING_ALIGNMENT: u16 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16_384
+} else {
+    4096
+};
 #[cfg(not(target_family = "wasm"))]
-const PAGE_SIZE: usize = 4096;
+const PAGE_SIZE: usize = MAPPING_ALIGNMENT as usize;
 #[cfg(not(target_family = "wasm"))]
 const WORDS_PER_PAGE: usize = PAGE_SIZE / 8;
 
@@ -43,15 +48,19 @@ pub enum NativeAccessResult<T> {
 
 /// A single page-aligned block of host memory backed by hardware-atomic 64-bit words.
 ///
-/// Storing allocations as `Box<[PageBlock]>` provides pinned, 4096-byte aligned real host virtual
+/// Storing allocations as `Box<[PageBlock]>` provides pinned, page-aligned real host virtual
 /// addresses suitable for passing directly to native FFI code and performing lock-free hardware
 /// atomic compare-and-exchange without requiring `unsafe` code.
 #[cfg(not(target_family = "wasm"))]
-#[repr(align(4096))]
+#[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), repr(align(16384)))]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    repr(align(4096))
+)]
 struct PageBlock([AtomicU64; WORDS_PER_PAGE]);
 
 #[cfg(not(target_family = "wasm"))]
-const _: () = assert!(size_of::<PageBlock>() == PAGE_SIZE);
+const _: () = assert!(align_of::<PageBlock>() == PAGE_SIZE && size_of::<PageBlock>() == PAGE_SIZE);
 
 #[cfg(not(target_family = "wasm"))]
 impl PageBlock {
@@ -565,7 +574,7 @@ impl Default for NativeMemory {
 
 impl NativeMemory {
     /// Byte alignment of virtual memory mappings.
-    pub const PAGE_ALIGNMENT: i64 = 4096;
+    pub const PAGE_ALIGNMENT: i64 = MAPPING_ALIGNMENT as i64;
 
     /// Creates a new `NativeMemory` instance with arbitrary foreign host pointer access disabled.
     #[must_use]
@@ -660,7 +669,7 @@ impl NativeMemory {
 
     /// Allocates a block of memory and returns the base address.
     ///
-    /// On native targets the returned address is a real, pinned, 4096-byte aligned host virtual
+    /// On native targets the returned address is a real, pinned, page-aligned host virtual
     /// address that can be passed directly to native FFI functions. On WebAssembly a synthetic
     /// page-aligned address is returned.
     ///
@@ -1543,22 +1552,23 @@ mod tests {
     #[test]
     fn test_multipage_crossing_reads_and_writes() {
         let mem = NativeMemory::new();
-        let addr = allocate(&mem, 8192);
-        // Write across the 4096-byte page boundary
-        mem.write_i64(addr + 4092, 0x0102_0304_0506_0708);
-        assert_eq!(mem.read_i64(addr + 4092), Some(0x0102_0304_0506_0708));
+        let addr = allocate(&mem, 2 * usize::from(MAPPING_ALIGNMENT));
+        let boundary = addr + NativeMemory::PAGE_ALIGNMENT;
+        // Write across the page boundary
+        mem.write_i64(boundary - 4, 0x0102_0304_0506_0708);
+        assert_eq!(mem.read_i64(boundary - 4), Some(0x0102_0304_0506_0708));
         // CAS across page boundary
         let old = mem.compare_exchange(
-            addr + 4092,
+            boundary - 4,
             0x0102_0304_0506_0708i64.to_ne_bytes(),
             0x1122_3344_5566_7788i64.to_ne_bytes(),
         );
         assert_eq!(old, Some(0x0102_0304_0506_0708i64.to_ne_bytes()));
-        assert_eq!(mem.read_i64(addr + 4092), Some(0x1122_3344_5566_7788));
+        assert_eq!(mem.read_i64(boundary - 4), Some(0x1122_3344_5566_7788));
         // C string crossing page boundary
-        mem.write_bytes(addr + 4093, b"hello_page\0");
+        mem.write_bytes(boundary - 3, b"hello_page\0");
         assert_eq!(
-            mem.try_read_cstring(addr + 4093),
+            mem.try_read_cstring(boundary - 3),
             Some(b"hello_page".to_vec())
         );
     }

@@ -1,7 +1,7 @@
 use super::{CollectionKind, GarbageCollector, Trace, lock};
 use crate::arena::{
     BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_FULL, BlockHeader, DropEntry, FIRST_USABLE_LINE, GEN_OLD,
-    GEN_YOUNG, LINE_SIZE, MAX_IMMIX_OBJECT_SIZE,
+    GEN_YOUNG, LINE_SIZE, LargeAllocation, MAX_IMMIX_OBJECT_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::finalizer::FinalizerFn;
@@ -9,8 +9,8 @@ use crate::gc::Gc;
 use crate::handles::GlobalRootSlot;
 use crate::handshake::MutatorSlot;
 use crate::header::{
-    EXTERNAL_LOS_BIT, FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT,
-    IS_REFERENCE_BIT, LOS_BIT, OLD_BIT, ObjectHeader, RUST_KIND_BIT, align_granule, rust_type_id,
+    FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT, IS_REFERENCE_BIT,
+    OLD_BIT, ObjectHeader, RUST_KIND_BIT, align_granule, rust_type_id,
 };
 use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
@@ -203,44 +203,53 @@ impl GarbageCollector {
             self.try_reserve_managed_bytes_once(aligned)?;
         }
 
-        let publish_flat =
-            |header: *mut ObjectHeader, is_los: bool, is_ext: bool, already_zeroed: bool| {
-                let los_flag = if is_los { LOS_BIT } else { 0 };
-                let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
-                let mark_word = self.current_alloc_mark_word() | extra_flags | los_flag | ext_flag;
-                // SAFETY: `header` is a freshly allocated `aligned`-byte region.
-                unsafe {
-                    if !already_zeroed && aligned > HEADER_SIZE {
-                        std::ptr::write_bytes(
-                            header.cast::<u8>().add(HEADER_SIZE),
-                            0,
-                            aligned - HEADER_SIZE,
-                        );
-                    }
-                    (*header).init(mark_word, type_id, aux);
-                }
-                if !is_los {
-                    // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
-                    let blk = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
-                    let offset = (header as usize) & BLOCK_MASK;
-                    blk.set_object_start(offset);
-                    blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
-                    blk.object_count.fetch_add(1, Ordering::Relaxed);
-                }
-                if (extra_flags & IS_REFERENCE_BIT) != 0 {
-                    self.register_flat_reference(header);
-                }
-                let root_slot = if register_root {
-                    self.insert_global_root(header)
-                } else {
-                    GlobalRootSlot::from_usize(0)
-                };
-                self.live_objects.fetch_add(1, Ordering::Relaxed);
-                (header, root_slot)
-            };
-
         let pretenure_leaf =
             (extra_flags & IS_REFERENCE_BIT) == 0 && self.types.is_leaf_pretenured(type_id);
+
+        let publish_flat = |header: *mut ObjectHeader, large: Option<LargeAllocation<'_>>| {
+            let old = pretenure_leaf && large.is_some();
+            let generation_flag = if old { OLD_BIT } else { 0 };
+            let large_flags = large.as_ref().map_or(0, LargeAllocation::header_flags);
+            let already_zeroed = large
+                .as_ref()
+                .is_some_and(|allocation| allocation.already_zeroed);
+            let mark_word =
+                self.current_alloc_mark_word() | extra_flags | generation_flag | large_flags;
+            // SAFETY: `header` is a freshly allocated `aligned`-byte region.
+            unsafe {
+                if !already_zeroed && aligned > HEADER_SIZE {
+                    std::ptr::write_bytes(
+                        header.cast::<u8>().add(HEADER_SIZE),
+                        0,
+                        aligned - HEADER_SIZE,
+                    );
+                }
+                (*header).init(mark_word, type_id, aux);
+            }
+            if let Some(allocation) = large {
+                allocation.publish();
+            } else {
+                // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
+                let blk = unsafe { &*BlockHeader::from_interior_ptr(header.cast::<u8>()) };
+                let offset = (header as usize) & BLOCK_MASK;
+                blk.set_object_start(offset);
+                blk.charged_bytes.fetch_add(aligned, Ordering::Relaxed);
+                blk.object_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if (extra_flags & IS_REFERENCE_BIT) != 0 {
+                self.register_flat_reference(header);
+            }
+            let root_slot = if register_root {
+                self.insert_global_root(header)
+            } else {
+                GlobalRootSlot::from_usize(0)
+            };
+            if old {
+                self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
+            }
+            self.live_objects.fetch_add(1, Ordering::Relaxed);
+            (header, root_slot)
+        };
 
         if aligned <= MAX_IMMIX_OBJECT_SIZE {
             // V8-style leaf pretenuring: route high-survival reference-free leaf objects directly
@@ -274,12 +283,7 @@ impl GarbageCollector {
                 let raw = tlab
                     .alloc_fast_uncounted(aligned)
                     .ok_or(Error::OutOfMemory)?;
-                Ok(publish_flat(
-                    raw.cast::<ObjectHeader>(),
-                    false,
-                    false,
-                    false,
-                ))
+                Ok(publish_flat(raw.cast::<ObjectHeader>(), None))
             };
 
             let res = if let Some(res) =
@@ -314,7 +318,7 @@ impl GarbageCollector {
             let born_cycle = self.current_cycle_id();
             let tams_cycle = self.current_tams_cycle_id();
             let initial_gen = if pretenure_leaf { GEN_OLD } else { GEN_YOUNG };
-            let (header, is_ext, already_zeroed) = match self.arena.allocate_large_in_generation(
+            let allocation = match self.arena.reserve_large_in_generation(
                 aligned,
                 HEADER_SIZE,
                 aligned,
@@ -322,42 +326,13 @@ impl GarbageCollector {
                 tams_cycle,
                 initial_gen,
             ) {
-                Ok(triple) => triple,
+                Ok(allocation) => allocation,
                 Err(err) => {
                     self.release_managed_bytes(aligned);
                     return Err(err);
                 }
             };
-            if pretenure_leaf {
-                // Pretenure long-lived leaf LOS arrays (both Arena LOS on Unix and External LOS
-                // on Windows/Wasm/Miri/huge fallback) directly into `GEN_OLD` so they skip young
-                // promotion cycles and never require dirty-card scans (`has_ref_objects = false`).
-                let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
-                // SAFETY: `header` is a freshly allocated `aligned`-byte LOS object.
-                unsafe {
-                    if !already_zeroed && aligned > HEADER_SIZE {
-                        std::ptr::write_bytes(
-                            header.cast::<u8>().add(HEADER_SIZE),
-                            0,
-                            aligned - HEADER_SIZE,
-                        );
-                    }
-                    (*header).init(
-                        self.current_alloc_mark_word() | extra_flags | ext_flag | LOS_BIT | OLD_BIT,
-                        type_id,
-                        aux,
-                    );
-                }
-                let root_slot = if register_root {
-                    self.insert_global_root(header)
-                } else {
-                    GlobalRootSlot::from_usize(0)
-                };
-                self.live_objects.fetch_add(1, Ordering::Relaxed);
-                self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
-                return Ok((header, root_slot));
-            }
-            Ok(publish_flat(header, true, is_ext, already_zeroed))
+            Ok(publish_flat(allocation.header, Some(allocation)))
         }
     }
 
@@ -532,13 +507,11 @@ impl GarbageCollector {
         let base_flags = RUST_KIND_BIT | drop_flag | HASH_BIT | (raw_id << ID_HASH_SHIFT);
 
         let publish_in_place = |header: *mut ObjectHeader,
-                                is_los: bool,
-                                is_ext: bool,
+                                large: Option<LargeAllocation<'_>>,
                                 mut value: T|
          -> (*mut ObjectHeader, GlobalRootSlot) {
-            let los_flag = if is_los { LOS_BIT } else { 0 };
-            let ext_flag = if is_ext { EXTERNAL_LOS_BIT } else { 0 };
-            let mark_word = self.current_alloc_mark_word() | base_flags | los_flag | ext_flag;
+            let large_flags = large.as_ref().map_or(0, LargeAllocation::header_flags);
+            let mark_word = self.current_alloc_mark_word() | base_flags | large_flags;
             // SAFETY: `header` is a freshly allocated, properly aligned region of `total_size`.
             unsafe {
                 (*header).init(mark_word, type_id, aux);
@@ -560,8 +533,10 @@ impl GarbageCollector {
                 std::ptr::write(payload_ptr.cast::<T>(), value);
             }
 
-            // Register `obj_start_bitmap` bit & drop entry BEFORE releasing TLAB lock!
-            if !is_los {
+            // Publish the initialized payload before another thread can recover this address.
+            if let Some(allocation) = large {
+                allocation.publish();
+            } else {
                 // SAFETY: non-LOS object sits inside a 64 KiB-aligned Immix block.
                 let block = unsafe { BlockHeader::from_interior_ptr(header.cast::<u8>()) };
                 let offset = (header as usize) & BLOCK_MASK;
@@ -620,7 +595,7 @@ impl GarbageCollector {
                 let Some(val) = value_opt.take() else {
                     return Err(Error::OutOfMemory);
                 };
-                let result = publish_in_place(header, false, false, val);
+                let result = publish_in_place(header, None, val);
                 if !tlab.block.is_null() {
                     // SAFETY: `tlab.block` is exclusively held by this TLAB lock.
                     let blk = unsafe { &*tlab.block };
@@ -670,17 +645,16 @@ impl GarbageCollector {
             // Large Object Space path (`born_cycle_id` read while attached so G1-TAMS protects it).
             let born_cycle = self.current_cycle_id();
             let tams_cycle = self.current_tams_cycle_id();
-            let (header, is_ext, _) = match self
-                .arena
-                .allocate_large(total_size, align, charged, born_cycle, tams_cycle)
-            {
-                Ok(triple) => triple,
+            let allocation = match self.arena.reserve_large_in_generation(
+                total_size, align, charged, born_cycle, tams_cycle, GEN_YOUNG,
+            ) {
+                Ok(allocation) => allocation,
                 Err(err) => {
                     self.release_managed_bytes(charged);
                     return Err((err, data));
                 }
             };
-            Ok(publish_in_place(header, true, is_ext, data))
+            Ok(publish_in_place(allocation.header, Some(allocation), data))
         }
     }
 

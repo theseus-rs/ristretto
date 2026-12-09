@@ -13,7 +13,7 @@ use crate::collector::GarbageCollector;
 use crate::error::{Error, Result};
 use crate::handles::{HandleScope, RootStatistics, ShadowFrame};
 use crate::handshake::{AttachToken, MUTATOR_DETACHED, MutatorSlot};
-use crate::header::{HEADER_SIZE, HeapRef, LOS_BIT, ObjectHeader, align_granule};
+use crate::header::{HEADER_SIZE, HeapRef, ObjectHeader, align_granule};
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
@@ -228,28 +228,26 @@ impl Tlab {
             collector.reserve_managed_bytes(aligned)?;
             let born_cycle = collector.current_cycle_id();
             let tams_cycle = collector.current_tams_cycle_id();
-            let (header, is_ext, already_zeroed) = match collector.arena().allocate_large(
+            let allocation = match collector.arena().reserve_large_in_generation(
                 aligned,
                 HEADER_SIZE,
                 aligned,
                 born_cycle,
                 tams_cycle,
+                crate::arena::GEN_YOUNG,
             ) {
-                Ok(triple) => triple,
+                Ok(allocation) => allocation,
                 Err(err) => {
                     collector.release_managed_bytes(aligned);
                     return Err(err);
                 }
             };
-            let ext_bit = if is_ext {
-                crate::header::EXTERNAL_LOS_BIT
-            } else {
-                0
-            };
-            let mark_word = collector.current_alloc_mark_word() | LOS_BIT | ext_bit | extra_flags;
+            let header = allocation.header;
+            let large_flags = allocation.header_flags();
+            let mark_word = collector.current_alloc_mark_word() | large_flags | extra_flags;
             // SAFETY: `header` points to freshly allocated `aligned` bytes.
             unsafe {
-                if !already_zeroed && aligned > HEADER_SIZE {
+                if !allocation.already_zeroed && aligned > HEADER_SIZE {
                     std::ptr::write_bytes(
                         header.cast::<u8>().add(HEADER_SIZE),
                         0,
@@ -258,6 +256,7 @@ impl Tlab {
                 }
                 (*header).init(mark_word, type_id, aux);
             }
+            allocation.publish();
             collector.record_object_allocated(1);
             slot.total_allocated_bytes
                 .fetch_add(aligned as u64, Ordering::Relaxed);
@@ -1022,24 +1021,24 @@ impl ExecutionContext {
         }
         let born_cycle = collector.current_cycle_id();
         let tams_cycle = collector.current_tams_cycle_id();
-        let Ok((header, is_ext, already_zeroed)) =
-            collector
-                .arena()
-                .allocate_large(aligned, HEADER_SIZE, aligned, born_cycle, tams_cycle)
-        else {
+        let Ok(allocation) = collector.arena().reserve_large_in_generation(
+            aligned,
+            HEADER_SIZE,
+            aligned,
+            born_cycle,
+            tams_cycle,
+            crate::arena::GEN_YOUNG,
+        ) else {
             collector.release_managed_bytes(aligned);
             return None;
         };
-        let ext_bit = if is_ext {
-            crate::header::EXTERNAL_LOS_BIT
-        } else {
-            0
-        };
+        let header = allocation.header;
+        let large_flags = allocation.header_flags();
         let mw = collector.current_alloc_mark_word();
-        let mark_word = mw | LOS_BIT | ext_bit | extra_flags;
+        let mark_word = mw | large_flags | extra_flags;
         // SAFETY: `header` points to freshly allocated `aligned` bytes.
         unsafe {
-            if !already_zeroed && aligned > HEADER_SIZE {
+            if !allocation.already_zeroed && aligned > HEADER_SIZE {
                 std::ptr::write_bytes(
                     header.cast::<u8>().add(HEADER_SIZE),
                     0,
@@ -1048,6 +1047,7 @@ impl ExecutionContext {
             }
             (*header).init(mark_word, type_id, aux);
         }
+        allocation.publish();
         collector.record_object_allocated(1);
         self.inner
             .slot

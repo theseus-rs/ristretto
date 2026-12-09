@@ -152,9 +152,11 @@ impl<T: Trace + 'static> GcWeak<T> {
         if !rust_type_matches::<T>(type_id) {
             return None;
         }
-        // SATB resurrection barrier: ensure concurrently marking collector keeps upgraded referent live.
+        // Publish the root before checking for marking. A cycle starting during the
+        // upgrade must either scan the new root or see its resurrection barrier.
+        let rooted = Gc::from_live_header_rooted(&gc, header);
         gc.shade_for_resurrection(header);
-        Some(Gc::from_live_header_rooted(&gc, header))
+        Some(rooted)
     }
 
     /// Permanently clears this reference.
@@ -279,8 +281,8 @@ impl FlatWeak {
         if header.is_null() {
             return None;
         }
-        gc.shade_for_resurrection(header);
         let root_slot = gc.root_flat_header(header);
+        gc.shade_for_resurrection(header);
         drop(guard);
         Some((gc, header, root_slot))
     }
