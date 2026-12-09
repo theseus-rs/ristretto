@@ -5,7 +5,10 @@ set -euo pipefail
 # third-party feeds, which can fail independently of the Ubuntu archive.
 apt_sources=()
 if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
-    apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+    candidate=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+    if [[ -n $(apt-get "${candidate[@]}" --print-uris update 2>/dev/null || true) ]]; then
+        apt_sources=("${candidate[@]}")
+    fi
 fi
 
 run_apt() {
@@ -38,5 +41,14 @@ for package in build-essential libasound2-dev libfontconfig-dev pkg-config xvfb 
 done
 if (( ${#missing[@]} )); then
     run_apt update
-    run_apt install -y --no-install-recommends "${missing[@]}"
+    if ! run_apt install -y --no-install-recommends "${missing[@]}"; then
+        if (( ${#apt_sources[@]} )); then
+            echo "Retrying apt-get with default system sources..." >&2
+            apt_sources=()
+            run_apt update
+            run_apt install -y --no-install-recommends "${missing[@]}"
+        else
+            exit 1
+        fi
+    fi
 fi

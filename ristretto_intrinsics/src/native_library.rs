@@ -607,6 +607,7 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "osxkrb5"
             | "osxsecurity"
             | "prefs"
+            | "rmi"
             | "sctp"
             | "sunec"
             | "sunmscapi"
@@ -831,6 +832,10 @@ mod tests {
             "osxsecurity",
             "libosxsecurity.dylib",
             "libprefs.so",
+            "rmi",
+            "librmi.so",
+            "librmi.dylib",
+            "rmi.dll",
             "libsctp.so",
             "sunmscapi",
             "sunmscapi.dll",

@@ -1,4 +1,6 @@
-use super::loading::{BUILTIN_CLASSLOADER_NAMES, is_builtin_class_loader};
+use super::loading::{
+    BUILTIN_CLASSLOADER_NAMES, is_builtin_class_loader, is_platform_or_ext_class_loader,
+};
 use super::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{
@@ -176,6 +178,32 @@ async fn test_is_builtin_class_loader_base_classloader_returns_false() -> Result
     // java.lang.ClassLoader itself is not a built-in classloader
     let class = thread.class("java.lang.ClassLoader").await?;
     assert!(!is_builtin_class_loader(&class)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_platform_or_ext_class_loader_java9() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let platform = thread
+        .class("jdk.internal.loader.ClassLoaders$PlatformClassLoader")
+        .await?;
+    let app = thread
+        .class("jdk.internal.loader.ClassLoaders$AppClassLoader")
+        .await?;
+    let url = thread.class("java.net.URLClassLoader").await?;
+    assert!(is_platform_or_ext_class_loader(&platform)?);
+    assert!(!is_platform_or_ext_class_loader(&app)?);
+    assert!(!is_platform_or_ext_class_loader(&url)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_platform_or_ext_class_loader_java8() -> Result<()> {
+    let (_vm, thread) = crate::test::java8_thread().await?;
+    let ext = thread.class("sun.misc.Launcher$ExtClassLoader").await?;
+    let app = thread.class("sun.misc.Launcher$AppClassLoader").await?;
+    assert!(is_platform_or_ext_class_loader(&ext)?);
+    assert!(!is_platform_or_ext_class_loader(&app)?);
     Ok(())
 }
 
@@ -1355,5 +1383,49 @@ async fn test_set_signers() -> Result<()> {
     .await?;
     let cleared = get_signers(thread, Parameters::new(vec![class_object])).await?;
     assert_eq!(cleared, Some(Value::Object(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_platform_class_loader_detection_and_fallback() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let platform_class = thread
+        .class("jdk/internal/loader/ClassLoaders$PlatformClassLoader")
+        .await?;
+    let string_class = thread.class("java/lang/String").await?;
+    assert!(loading::is_platform_or_ext_class_loader(&platform_class)?);
+    assert!(!loading::is_platform_or_ext_class_loader(&string_class)?);
+
+    // Subclass of PlatformClassLoader is also detected via parent chain walk.
+    let mut cp = ConstantPool::new();
+    let this_idx = cp.add_class("CustomPlatformClassLoader")?;
+    let super_idx = cp.add_class("jdk/internal/loader/ClassLoaders$PlatformClassLoader")?;
+    let class_file = ClassFile {
+        version: JAVA_17,
+        constant_pool: cp,
+        this_class: this_idx,
+        super_class: super_idx,
+        ..Default::default()
+    };
+    let vm = thread.vm()?;
+    let loader = vm.class_loader().read().await.clone();
+    let sub_class = Class::from(Some(Arc::downgrade(&loader)), class_file)?;
+    sub_class.set_parent(Some(platform_class))?;
+    assert!(loading::is_platform_or_ext_class_loader(&sub_class)?);
+
+    // PlatformClassLoader must not fall back to application classpath classes like `Simple`.
+    let platform_loader = thread
+        .try_invoke(
+            "java.lang.ClassLoader",
+            "getPlatformClassLoader()Ljava/lang/ClassLoader;",
+            &[] as &[Value],
+        )
+        .await?;
+    let mut params = Parameters::default();
+    params.push("Simple".to_object(&thread).await?);
+    params.push_bool(false);
+    params.push(platform_loader);
+    params.push(Value::Object(None));
+    assert!(for_name_0(thread, params).await.is_err());
     Ok(())
 }

@@ -94,6 +94,28 @@ pub(super) fn is_builtin_class_loader(class: &Arc<Class>) -> Result<bool> {
     Ok(false)
 }
 
+/// Returns `true` if `class` is the JDK platform (`Java 9+`) or extension (`Java 8`) class loader.
+///
+/// Unlike the application/system class loader, these loaders sit above the application class path
+/// and must never fall back to `vm.class_loader()` (which includes `-cp` user classes).
+pub(super) fn is_platform_or_ext_class_loader(class: &Arc<Class>) -> Result<bool> {
+    const PLATFORM_OR_EXT_NAMES: &[&str] = &[
+        "jdk/internal/loader/ClassLoaders$PlatformClassLoader",
+        "sun/misc/Launcher$ExtClassLoader",
+    ];
+    if PLATFORM_OR_EXT_NAMES.contains(&class.name()) {
+        return Ok(true);
+    }
+    let mut current = class.parent()?;
+    while let Some(parent) = current {
+        if PLATFORM_OR_EXT_NAMES.contains(&parent.name()) {
+            return Ok(true);
+        }
+        current = parent.parent()?;
+    }
+    Ok(false)
+}
+
 /// Determines whether a `Throwable` value is a `ClassNotFoundException` or a subclass thereof.
 ///
 /// Walks the class hierarchy of the throwable's runtime class to check if any class in the chain
@@ -315,6 +337,10 @@ pub async fn for_name_0<T: Thread + 'static>(
             None => false,
         };
 
+        let is_platform_or_ext = loader_class
+            .as_ref()
+            .map_or(Ok(false), is_platform_or_ext_class_loader)?;
+
         match load_result {
             Ok(_) if is_builtin => {
                 // Built-in classloader returned null. Fall through to try the Rust-side classloader
@@ -354,6 +380,15 @@ pub async fn for_name_0<T: Thread + 'static>(
             }
             Ok(_) => return Err(ClassNotFoundException(class_name).into()),
             Err(e) => return Err(e),
+        }
+
+        // Platform/extension loaders must only fall back to the runtime bootstrap loader,
+        // never to the application classpath loader (which breaks RMI LoaderHandler proxy
+        // resolution when MarshalInputStream passes PlatformClassLoader as defaultLoader).
+        if is_platform_or_ext {
+            return Ok(Some(
+                for_name_bootstrap(&thread, &class_name, initialize).await?,
+            ));
         }
     }
     let class = if initialize {

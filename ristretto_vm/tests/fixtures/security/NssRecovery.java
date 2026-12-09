@@ -1,7 +1,7 @@
 import java.nio.file.Path;
-import java.security.Security;
 import java.util.Arrays;
 import sun.security.pkcs11.wrapper.CK_ATTRIBUTE;
+import sun.security.pkcs11.wrapper.CK_C_INITIALIZE_ARGS;
 import sun.security.pkcs11.wrapper.CK_MECHANISM;
 import sun.security.pkcs11.wrapper.CK_MECHANISM_INFO;
 import sun.security.pkcs11.wrapper.PKCS11;
@@ -14,9 +14,10 @@ public class NssRecovery {
 
     public static void main(String[] args) throws Exception {
         Path library = Path.of(System.getProperty("fixture.softoken")).toAbsolutePath();
-        Security.getProvider("SunPKCS11").configure("--name=NssRecovery\nnssLibraryDirectory="
-                + library.getParent() + "\nnssDbMode=noDb\nnssModule=crypto\n");
-        PKCS11 token = PKCS11.getInstance(library.toString(), "C_GetFunctionList", null, false);
+        CK_C_INITIALIZE_ARGS initArgs = new CK_C_INITIALIZE_ARGS();
+        initArgs.flags = CKF_OS_LOCKING_OK;
+        initArgs.pReserved = "configdir='' certPrefix='' keyPrefix='' secmod='' flags=readOnly,noCertDB,noModDB,forceOpen,optimizeSpace ";
+        PKCS11 token = PKCS11.getInstance(library.toString(), "C_GetFunctionList", initArgs, false);
         long slot = token.C_GetSlotList(true)[0];
         CK_MECHANISM_INFO info = token.C_GetMechanismInfo(slot, CKM_RSA_PKCS);
         check((info.flags & (CKF_SIGN_RECOVER | CKF_VERIFY_RECOVER)) == (CKF_SIGN_RECOVER | CKF_VERIFY_RECOVER),
