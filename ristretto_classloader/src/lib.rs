@@ -87,6 +87,11 @@ pub use gc_object::{
     FlatSliceMut, FlatSliceRef, GcObject, GcObjectWeak, RawFieldValue,
 };
 pub use method::Method;
+#[doc(hidden)]
+pub use method::fast_code::{
+    FastCode, FastLookupSwitch, FastOp, FastOpcode, FastTableSwitch,
+    INVALID_TARGET as FAST_INVALID_TARGET,
+};
 pub use object::Object;
 pub use reference::{ObjectArray, Reference};
 pub use ristretto_classfile::{BaseType, FieldAccessFlags, FieldType, JavaStr, MethodAccessFlags};

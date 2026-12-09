@@ -421,7 +421,7 @@ impl Thread {
             drained
         };
 
-        let held_explicit_monitors = self.explicit_monitors.detach_since(monitor_checkpoint);
+        let held_explicit_monitors = self.explicit_monitors.detach_since(monitor_checkpoint, gc);
         let frame_count = i32::try_from(frozen_entries.len().max(1)).unwrap_or(1);
 
         // Ensure `cont.tail` is a non-empty `jdk.internal.vm.StackChunk` (`sp = 0`, `bottom = count`).

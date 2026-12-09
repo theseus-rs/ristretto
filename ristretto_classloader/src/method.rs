@@ -1,9 +1,36 @@
+pub mod fast_code;
+
 use crate::Result;
+use fast_code::FastCode;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction, LineNumber};
 use ristretto_classfile::{ClassFile, FieldType, MethodAccessFlags};
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Lazily populated pre-decoded interpreter bytecode cache attached to a [`Method`].
+#[derive(Default)]
+struct FastCodeCache(OnceLock<FastCode>);
+
+impl Clone for FastCodeCache {
+    fn clone(&self) -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl Debug for FastCodeCache {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FastCodeCache")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for FastCodeCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 /// Methods borrow immutable definitions from their class; standalone/synthetic methods own theirs.
 #[derive(Clone)]
@@ -60,6 +87,7 @@ pub struct Method {
     instruction_offsets: Vec<u16>,
     instruction_indices: Vec<u16>,
     branch_targets: Vec<u16>,
+    fast_code: FastCodeCache,
     line_numbers: Vec<LineNumber>,
     exception_table: Vec<ExceptionTableEntry>,
 }
@@ -192,6 +220,7 @@ impl Method {
             instruction_offsets,
             instruction_indices,
             branch_targets,
+            fast_code: FastCodeCache::default(),
             line_numbers,
             exception_table,
         })
@@ -222,6 +251,7 @@ impl Method {
             instruction_offsets: vec![0],
             instruction_indices: Vec::new(),
             branch_targets: Vec::new(),
+            fast_code: FastCodeCache::default(),
             line_numbers: Vec::new(),
             exception_table: Vec::new(),
         }
@@ -324,6 +354,35 @@ impl Method {
     #[must_use]
     pub fn max_locals(&self) -> usize {
         self.max_locals
+    }
+
+    /// Get the compact pre-decoded interpreter bytecode stream, building it lazily on first use.
+    #[inline]
+    #[must_use]
+    pub fn fast_code(&self) -> &FastCode {
+        if let Some(code) = self.fast_code.0.get() {
+            return code;
+        }
+        self.init_fast_code()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_fast_code(&self) -> &FastCode {
+        self.fast_code.0.get_or_init(|| {
+            let cp = self.class_file().map(|cf| &cf.constant_pool);
+            FastCode::build(
+                self.code(),
+                &self.instruction_offsets,
+                &self.instruction_indices,
+                &self.branch_targets,
+                cp,
+                self.max_stack,
+                self.max_locals,
+                &self.parameters,
+                self.return_type.as_ref(),
+            )
+        })
     }
 
     /// Get the code.
@@ -542,9 +601,54 @@ mod tests {
             instruction_offsets: vec![0],
             instruction_indices: Vec::new(),
             branch_targets: Vec::new(),
+            fast_code: FastCodeCache::default(),
             line_numbers: Vec::new(),
             exception_table: Vec::new(),
         };
         assert_eq!("test() -> void", method.to_string());
+    }
+
+    #[test]
+    fn test_fast_code_cache_traits_and_lazy_init() -> Result<()> {
+        let mut constant_pool = ConstantPool::default();
+        let code_index = constant_pool.add_utf8("Code")?;
+        let name_index = constant_pool.add_utf8("add")?;
+        let descriptor_index = constant_pool.add_utf8("(II)I")?;
+        let class_file = ClassFile {
+            constant_pool,
+            ..Default::default()
+        };
+        let definition = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index,
+            descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_index,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Iload_1,
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        let method = Method::from(&class_file, &definition)?;
+        let debug_before = format!("{method:?}");
+        assert!(debug_before.contains("FastCodeCache(false)"));
+
+        let first = method.fast_code();
+        let second = method.fast_code();
+        assert!(std::ptr::eq(first, second));
+        let debug_after = format!("{method:?}");
+        assert!(debug_after.contains("FastCodeCache(true)"));
+
+        let cloned = method.clone();
+        assert_eq!(method, cloned);
+        assert!(format!("{cloned:?}").contains("FastCodeCache(false)"));
+        Ok(())
     }
 }
