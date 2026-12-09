@@ -650,7 +650,8 @@ fn test_views_group_recorded_runtime_events() {
     }
     check_recorded_vm_and_latencies(&recording, &options, &reference)
         .expect("recorded durations and VM information");
-    check_runtime_views(&recording, &options).expect("recorded runtime views");
+    check_runtime_views(&recording, &options, &jdk, &dir.path().join("views.jfr"))
+        .expect("recorded runtime views");
     let writes = render_view(&recording, "file-writes-by-path", &options).expect("write totals");
     let row = writes
         .lines()
@@ -792,19 +793,38 @@ fn check_recorded_vm_and_latencies(
 fn check_runtime_views(
     recording: &ristretto_jfr::Recording,
     options: &ristretto_jfr::ViewOptions,
+    jdk: &Path,
+    recording_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let view = |name| ristretto_jfr::render_view(recording, name, options);
     for (name, group) in [
         ("contention-by-class", "ViewEvents$ContendedLock"),
         ("contention-by-thread", "view-contender"),
-        ("contention-by-site", "ViewEvents.lambda$"),
+        ("contention-by-site", "ViewEvents.lambda$recordContention$"),
     ] {
-        let result = view(name)?;
-        let row = result
-            .lines()
-            .find(|line| line.contains(group))
-            .ok_or_else(|| format!("missing {group} in {name}"))?;
-        assert_eq!(row.split_whitespace().nth(1), Some("1"), "{row}");
+        let oracle = Command::new(tool_path(jdk, "jfr"))
+            .args(["view", "--width", "240", name])
+            .arg(recording_path)
+            .output()?;
+        assert!(
+            oracle.status.success(),
+            "{}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        let count = |output: &str| {
+            output
+                .lines()
+                .find(|line| line.trim_start().starts_with(group))
+                // The method label may contain spaces between parameter types.
+                .and_then(|row| {
+                    row.split_whitespace()
+                        .find_map(|field| field.parse::<usize>().ok())
+                })
+                .ok_or_else(|| format!("missing count for {group} in {name}: {output}"))
+        };
+        let expected = count(&String::from_utf8_lossy(&oracle.stdout))?;
+        assert!(expected > 0, "no recorded contention for {group}");
+        assert_eq!(count(&view(name)?)?, expected, "{name}: {group}");
     }
     assert!(view("system-properties")?.lines().any(|line| {
         line.split_whitespace()

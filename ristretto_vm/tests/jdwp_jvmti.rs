@@ -1564,7 +1564,8 @@ async fn openjdk_jdb_real_interop() -> Result<()> {
         });
 
         let wait_limit = Duration::from_secs(20);
-        let mut cursor = wait_for_output(&shared_out, 0, "> ", wait_limit)?;
+        // jdb may select the main thread before printing its first prompt.
+        let mut cursor = wait_for_output(&shared_out, 0, "VM Started:", wait_limit)?;
 
         let mut send = |cmd: &str| -> Result<()> {
             writeln!(stdin, "{cmd}")?;

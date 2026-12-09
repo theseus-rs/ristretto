@@ -472,17 +472,20 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    # A cold Intel macOS build can spend over 70 minutes compiling the test binaries.
-    timeout-minutes: ${{ matrix.platform == 'macos-x64' && 150 || 90 }}
+    timeout-minutes: ${{ matrix.timeout || 90 }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-x64
             os: macos-26-intel
+            # Cold builds can take over 100 minutes before the workspace tests start.
+            timeout: 210
             target: x86_64-apple-darwin
           - platform: windows-arm
             os: windows-11-arm
+            # This runner also executes the compatibility suite serially.
+            timeout: 150
             target: aarch64-pc-windows-msvc
           - platform: linux-riscv64
             os: ubuntu-latest

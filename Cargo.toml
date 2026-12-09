@@ -115,7 +115,7 @@ os_info = "3.15.0"
 os_pipe = "1.2.4"
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
-p521 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
+p521 = { version = "0.14.1", default-features = false, features = ["arithmetic", "ecdh"] }
 parking_lot = "0.13.0"
 plotters = { version = "0.3.7", default-features = false }
 portable-atomic = "1.15.0"
