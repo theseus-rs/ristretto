@@ -359,7 +359,10 @@ impl GarbageCollector {
     /// Resurrection/SATB shade barrier called on `GcWeak::upgrade` and handle recovery.
     #[inline]
     pub(crate) fn shade_for_resurrection(&self, header: *mut ObjectHeader) {
-        self.satb_record_if_active(header);
+        if self.satb_active.load(Ordering::Acquire) != 0 {
+            self.resurrection_epoch.fetch_add(1, Ordering::Release);
+            self.satb_record_slow(header);
+        }
     }
 
     /// Marks `owner`'s generational card dirty without pushing redundant owner trace work.

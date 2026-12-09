@@ -43,6 +43,28 @@ pub trait HeapOwner: Send + Sync {
     fn release_heap_roots(&self);
 }
 
+/// VM-supplied callback participating in GC root scanning, conditional Full-GC tracing
+/// (such as JLS §12.7 class-loader reachability), and pre-sweep metadata unloading.
+pub trait GcReachabilityHook: Send + Sync {
+    /// Reports managed object headers that must be treated as roots during a **Young**
+    /// collection (class unloading only occurs during Full collections).
+    fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut crate::header::ObjectHeader));
+
+    /// Conditionally marks managed objects owned by entities whose sentinel header (e.g., a
+    /// custom `ClassLoader`) is already marked in the current **Full** collection cycle.
+    ///
+    /// Returns `true` if any previously unmarked header was supplied to `mark`.
+    fn trace_full_conditional(
+        &self,
+        is_marked: &dyn Fn(*mut crate::header::ObjectHeader) -> bool,
+        mark: &mut dyn FnMut(*mut crate::header::ObjectHeader),
+    ) -> bool;
+
+    /// Detaches and unloads VM metadata for entities whose sentinel header is not live at the
+    /// end of a **Full** collection's reference-processing phase (immediately before sweep).
+    fn on_full_unload(&self, is_live: &dyn Fn(*mut crate::header::ObjectHeader) -> bool);
+}
+
 /// Visit outgoing managed references. Implementations must not allocate Java objects.
 ///
 /// # Safety

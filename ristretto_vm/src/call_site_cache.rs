@@ -2,7 +2,8 @@
 use crate::{Error, JavaError, Result, Thread};
 use dashmap::DashMap;
 use ristretto_classfile::{CONSTRUCTOR_NAME, JavaString};
-use ristretto_classloader::{Class, Method, Object, Value};
+use ristretto_classloader::{Class, ClassValueSlot, Method, Object, Value};
+use ristretto_gc::ObjectHeader;
 use ristretto_types::Assignable;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -61,15 +62,16 @@ impl Hash for CallSiteKey {
 #[derive(Debug)]
 struct LinkageFailure {
     class_name: JavaString,
-    message: Value,
+    message: ClassValueSlot,
 }
 
 impl LinkageFailure {
     async fn replay(&self, thread: &Thread) -> Result<Value> {
-        let (descriptor, mut arguments) = if self.message.is_null() {
+        let message = self.message.to_value().unwrap_or(Value::Object(None));
+        let (descriptor, mut arguments) = if message.is_null() {
             ("()V", vec![])
         } else {
-            ("(Ljava/lang/String;)V", vec![self.message.clone()])
+            ("(Ljava/lang/String;)V", vec![message])
         };
         // Repeated linkage errors are recreated by the VM's bootstrap loader.
         let loader = thread.vm()?.class_loader().read().await.clone();
@@ -98,7 +100,7 @@ impl LinkageFailure {
     }
 }
 
-type SiteEntry = OnceLock<Result<Value, LinkageFailure>>;
+type SiteEntry = OnceLock<Result<ClassValueSlot, LinkageFailure>>;
 
 #[derive(Debug, Default)]
 pub struct CallSiteCache {
@@ -108,6 +110,59 @@ pub struct CallSiteCache {
 impl CallSiteCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Visits weak call-site and linkage-failure objects for unloadable caller classes on Young GC.
+    pub(crate) fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        for entry in &self.states {
+            if !entry.key().class.is_unloadable() {
+                continue;
+            }
+            if let Some(result) = entry.value().get() {
+                let hdr = match result {
+                    Ok(slot) => slot.weak_header_raw(),
+                    Err(failure) => failure.message.weak_header_raw(),
+                };
+                if !hdr.is_null() {
+                    visitor(hdr);
+                }
+            }
+        }
+    }
+
+    /// Conditionally traces weak call-site values when their caller class's defining loader is marked.
+    pub(crate) fn trace_full_conditional(
+        &self,
+        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
+        mark: &mut dyn FnMut(*mut ObjectHeader),
+    ) -> bool {
+        let mut marked_any = false;
+        for entry in &self.states {
+            let Some(loader_hdr) = entry.key().class.defining_loader_header_raw() else {
+                continue;
+            };
+            if !is_marked(loader_hdr) {
+                continue;
+            }
+            if let Some(result) = entry.value().get() {
+                let hdr = match result {
+                    Ok(slot) => slot.weak_header_raw(),
+                    Err(failure) => failure.message.weak_header_raw(),
+                };
+                if !hdr.is_null() && !is_marked(hdr) {
+                    mark(hdr);
+                    marked_any = true;
+                }
+            }
+        }
+        marked_any
+    }
+
+    /// Removes call sites belonging to unloaded custom-loader classes.
+    pub(crate) fn prune_unloaded(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
+        self.states.retain(|key, _| {
+            !key.class.is_unloaded() && key.class.defining_loader_header_raw().is_none_or(is_live)
+        });
     }
 
     /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
@@ -122,11 +177,13 @@ impl CallSiteCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value>>,
     {
+        let weak = key.class.is_unloadable();
         let entry = self.states.entry(key).or_default().clone();
         if entry.get().is_none() {
             match resolver().await {
                 Ok(site) => {
-                    let _ = entry.set(Ok(site));
+                    let slot = ClassValueSlot::from_value(site, weak);
+                    let _ = entry.set(Ok(slot));
                 }
                 Err(error) => {
                     let throwable =
@@ -144,7 +201,7 @@ impl CallSiteCache {
                     if entry
                         .set(Err(LinkageFailure {
                             class_name: class.java_name().to_owned(),
-                            message,
+                            message: ClassValueSlot::from_value(message, weak),
                         }))
                         .is_ok()
                     {
@@ -161,7 +218,7 @@ impl CallSiteCache {
             .get()
             .ok_or_else(|| Error::InternalError("Missing invokedynamic linkage result".into()))?
         {
-            Ok(site) => Ok(site.clone()),
+            Ok(site) => Ok(site.to_value().unwrap_or(Value::Object(None))),
             Err(error) => error.replay(thread).await,
         }
     }
@@ -300,6 +357,92 @@ mod tests {
             .await?;
 
         assert_eq!(result1, result2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_call_site_cache_gc_tracing_and_pruning_for_unloadable_class() -> Result<()> {
+        use ristretto_classloader::{ClassLoader, ClassPath};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let object_class = thread.class("java/lang/Object").await?;
+        let method = object_class.try_get_method("<init>", "()V")?;
+        let loader_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let loader = ClassLoader::new_custom("custom-callsite-loader", ClassPath::from(&[""]));
+        loader.set_object(Some(loader_obj.clone())).await;
+
+        let mut constant_pool = ristretto_classfile::ConstantPool::new();
+        let this_class = constant_pool.add_class("UnloadableCaller")?;
+        let unloadable_class = Class::from(
+            Some(Arc::downgrade(&loader)),
+            ristretto_classfile::ClassFile {
+                constant_pool,
+                this_class,
+                ..Default::default()
+            },
+        )?;
+        assert!(unloadable_class.is_unloadable());
+        let loader_hdr = unloadable_class
+            .defining_loader_header_raw()
+            .expect("custom loader header");
+
+        let cache = CallSiteCache::new();
+        // Also populate a non-unloadable entry to exercise the skip branch.
+        let non_unloadable_key = CallSiteKey::new(test_class()?, method.clone(), 1);
+        cache
+            .resolve_with_cache(&thread, non_unloadable_key, || async { Ok(Value::Int(7)) })
+            .await?;
+
+        // Populate an Ok object call site on the unloadable class.
+        let site_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let ok_key = CallSiteKey::new(unloadable_class.clone(), method.clone(), 2);
+        cache
+            .resolve_with_cache(&thread, ok_key, || async { Ok(site_obj.clone()) })
+            .await?;
+
+        // Populate a LinkageError failure entry with a non-null detailMessage on the unloadable class.
+        let err_key = CallSiteKey::new(unloadable_class.clone(), method, 3);
+        let err_res = cache
+            .resolve_with_cache(&thread, err_key.clone(), || async {
+                Err(JavaError::BootstrapMethodError("boom".to_string()).into())
+            })
+            .await;
+        assert!(err_res.is_err());
+        // Replay cached linkage failure.
+        let replay_res = cache
+            .resolve_with_cache(&thread, err_key, || async {
+                panic!("should replay cached linkage failure")
+            })
+            .await;
+        assert!(replay_res.is_err());
+
+        // Exercise visit_young_roots.
+        let mut young_visited = Vec::new();
+        cache.visit_young_roots(&mut |hdr| young_visited.push(hdr));
+        assert_eq!(young_visited.len(), 2);
+
+        // Exercise trace_full_conditional when loader is NOT marked -> nothing marked.
+        let mut full_marked = Vec::new();
+        assert!(!cache.trace_full_conditional(&|_| false, &mut |hdr| full_marked.push(hdr)));
+        assert_eq!(full_marked, Vec::new());
+
+        // Exercise trace_full_conditional when loader IS marked -> both site and message marked.
+        assert!(
+            cache
+                .trace_full_conditional(&|hdr| hdr == loader_hdr, &mut |hdr| full_marked.push(hdr))
+        );
+        assert_eq!(full_marked.len(), 2);
+
+        // Exercise prune_unloaded when loader is live vs dead.
+        cache.prune_unloaded(&|hdr| hdr == loader_hdr);
+        assert_eq!(cache.len(), 3);
+        cache.prune_unloaded(&|_| false);
+        assert_eq!(cache.len(), 1);
+        let _ = (vm, loader, loader_obj, site_obj);
         Ok(())
     }
 }

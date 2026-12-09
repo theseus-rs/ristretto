@@ -23,7 +23,10 @@ use crate::JavaError::IllegalAccessError;
 use crate::intrinsic_methods::{IntrinsicMethod, MethodRegistry};
 use crate::reference_cache::ReferenceCache;
 use ristretto_classfile::{FieldType, JavaStr};
-use ristretto_classloader::{Class, Method, POLYMORPHIC_METHODS, ResolvedMethod};
+use ristretto_classloader::{
+    Class, ClassValueSlot, Method, POLYMORPHIC_METHODS, ResolvedMethod, Value,
+};
+use ristretto_gc::ObjectHeader;
 use std::sync::{Arc, OnceLock};
 
 /// The kind of method invocation.
@@ -67,7 +70,7 @@ pub struct ResolvedMethodRef {
     /// `HashMap` lookup at invocation time.
     pub is_polymorphic: bool,
     /// Caller-resolved signature of a signature-polymorphic invocation.
-    pub(crate) call_site_type: Option<ristretto_classloader::Value>,
+    call_site_type: Option<ClassValueSlot>,
     /// Number of parameters to pop from the operand stack. For polymorphic methods, this is
     /// computed from the call site descriptor. For regular methods, this is the method's declared
     /// parameter count.
@@ -135,6 +138,32 @@ impl ResolvedMethodRef {
         }
     }
 
+    /// Returns true if a polymorphic call-site `MethodType` is attached to this entry.
+    #[inline]
+    pub(crate) fn has_call_site_type(&self) -> bool {
+        self.call_site_type.is_some()
+    }
+
+    /// Sets the caller-resolved polymorphic call-site `MethodType` (weak when caller is unloadable).
+    pub(crate) fn set_call_site_type(&mut self, value: Value, weak: bool) {
+        self.call_site_type = Some(ClassValueSlot::from_value(value, weak));
+    }
+
+    /// Returns the caller-resolved polymorphic call-site `MethodType` if present and live.
+    pub(crate) fn call_site_type(&self) -> Option<Value> {
+        self.call_site_type
+            .as_ref()
+            .and_then(ClassValueSlot::to_value)
+    }
+
+    /// Returns the raw weak `ObjectHeader` pointer of `call_site_type`, or null if absent/strong.
+    #[inline]
+    pub(crate) fn call_site_type_weak_header_raw(&self) -> *mut ObjectHeader {
+        self.call_site_type
+            .as_ref()
+            .map_or(std::ptr::null_mut(), ClassValueSlot::weak_header_raw)
+    }
+
     /// Select after checking the receiver for null, and cache only successful selections.
     pub(crate) fn select_special(
         &self,
@@ -192,6 +221,20 @@ impl MethodRefEntry {
         self.slot(resolved.invoke_kind)
             .get_or_init(|| resolved)
             .clone()
+    }
+
+    /// Visits every populated `ResolvedMethodRef` slot synchronously (for GC hooks).
+    pub(crate) fn for_each_resolved(&self, mut f: impl FnMut(&ResolvedMethodRef)) {
+        for slot in [
+            &self.r#static,
+            &self.special,
+            &self.r#virtual,
+            &self.interface,
+        ] {
+            if let Some(resolved) = slot.get() {
+                f(resolved);
+            }
+        }
     }
 }
 

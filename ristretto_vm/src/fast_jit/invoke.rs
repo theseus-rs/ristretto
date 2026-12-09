@@ -175,7 +175,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     && !thread.has_mounted_continuation()
                     && intrinsic.is_none()
                     && !resolved.is_polymorphic
-                    && resolved.call_site_type.is_none()
+                    && !resolved.has_call_site_type()
                     && !target_method.is_native();
 
                 // Reuse an already-compiled fast callee immediately without re-entering the
@@ -200,12 +200,13 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
                 // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
                 // frame chain onto `thread.stack`.
+                let call_site_type = resolved.call_site_type();
                 let result = thread
                     .execute_from_fast_jit(
                         &target_class,
                         &target_method,
                         &parameters,
-                        resolved.call_site_type.as_ref(),
+                        call_site_type.as_ref(),
                     )
                     .await?;
                 if target_class.name().starts_with("jdk/incubator/vector/")

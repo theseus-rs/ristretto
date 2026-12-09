@@ -20,8 +20,8 @@ use crate::{Configuration, ConfigurationBuilder, Result};
 use ahash::AHashMap;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::Version;
-use ristretto_classloader::{Class, ClassLoader, ClassPath, Value};
-use ristretto_gc::{GarbageCollector, Statistics};
+use ristretto_classloader::{Class, ClassLoader, ClassPath, ClassValueSlot, Value};
+use ristretto_gc::{GarbageCollector, GcReachabilityHook, ObjectHeader, Statistics};
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
 use ristretto_types::handles::{FileHandle, HandleManager, MemberHandle, ThreadHandle};
@@ -95,7 +95,7 @@ pub struct VM {
     string_pool: StringPool,
     /// Call site cache for caching resolved call sites.
     call_site_cache: CallSiteCache,
-    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<Value, Value>>>,
+    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassValueSlot, ClassValueSlot>>>,
     /// Method reference cache for caching resolved method references with access checks.
     method_ref_cache: MethodRefCache,
     /// Field reference cache for caching resolved field references.
@@ -124,6 +124,8 @@ pub struct VM {
     /// Per-VM JNI runtime, `JavaVM*`, reference tables, and native method bindings.
     #[cfg(not(target_family = "wasm"))]
     jni: Arc<crate::jni::JniRuntime>,
+    /// GC reachability/unloading hook for VM-owned caches and dynamic modules.
+    gc_reachability_hook: OnceLock<Arc<VmReachabilityHook>>,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
     /// when the default drop order applies. The explicit `Drop` impl below also calls `stop()`
     /// before any fields are dropped, making this ordering defense-in-depth rather than the
@@ -180,8 +182,117 @@ impl Drop for VM {
     }
 }
 
+#[derive(Debug)]
+struct VmReachabilityHook {
+    vm: Weak<VM>,
+}
+
+impl GcReachabilityHook for VmReachabilityHook {
+    fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        let Some(vm) = self.vm.upgrade() else {
+            return;
+        };
+        vm.call_site_cache.visit_young_roots(visitor);
+        vm.module_system.visit_young_roots(visitor);
+        vm.resolved_constants.for_each_table(|table| {
+            if !table.class().is_unloadable() {
+                return;
+            }
+            for entry in table.entries() {
+                if let Some(Ok(slot) | Err(slot)) = entry.get() {
+                    let hdr = slot.weak_header_raw();
+                    if !hdr.is_null() {
+                        visitor(hdr);
+                    }
+                }
+            }
+        });
+        vm.method_ref_cache.for_each_table(|table| {
+            if !table.class().is_unloadable() {
+                return;
+            }
+            for entry in table.entries() {
+                entry.for_each_resolved(|resolved| {
+                    let hdr = resolved.call_site_type_weak_header_raw();
+                    if !hdr.is_null() {
+                        visitor(hdr);
+                    }
+                });
+            }
+        });
+    }
+
+    fn trace_full_conditional(
+        &self,
+        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
+        mark: &mut dyn FnMut(*mut ObjectHeader),
+    ) -> bool {
+        let Some(vm) = self.vm.upgrade() else {
+            return false;
+        };
+        let mut marked_any = vm.call_site_cache.trace_full_conditional(is_marked, mark);
+        marked_any |= vm.module_system.trace_full_conditional(is_marked, mark);
+        vm.resolved_constants.for_each_table(|table| {
+            let Some(loader_hdr) = table.class().defining_loader_header_raw() else {
+                return;
+            };
+            if !is_marked(loader_hdr) {
+                return;
+            }
+            for entry in table.entries() {
+                if let Some(Ok(slot) | Err(slot)) = entry.get() {
+                    let hdr = slot.weak_header_raw();
+                    if !hdr.is_null() && !is_marked(hdr) {
+                        mark(hdr);
+                        marked_any = true;
+                    }
+                }
+            }
+        });
+        vm.method_ref_cache.for_each_table(|table| {
+            let Some(loader_hdr) = table.class().defining_loader_header_raw() else {
+                return;
+            };
+            if !is_marked(loader_hdr) {
+                return;
+            }
+            for entry in table.entries() {
+                entry.for_each_resolved(|resolved| {
+                    let hdr = resolved.call_site_type_weak_header_raw();
+                    if !hdr.is_null() && !is_marked(hdr) {
+                        mark(hdr);
+                        marked_any = true;
+                    }
+                });
+            }
+        });
+        marked_any
+    }
+
+    fn on_full_unload(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
+        let Some(vm) = self.vm.upgrade() else {
+            return;
+        };
+        vm.module_system.prune_unloaded(is_live);
+        vm.call_site_cache.prune_unloaded(is_live);
+        vm.resolved_constants.retain_live_classes(is_live);
+        vm.method_ref_cache.retain_live_classes(is_live);
+        vm.field_ref_cache.retain_live_classes(is_live);
+        vm.alloc_ref_cache.retain_live_classes(is_live);
+    }
+}
+
 /// VM
 impl VM {
+    pub(crate) fn register_gc_reachability_hook(&self) {
+        let hook = self.gc_reachability_hook.get_or_init(|| {
+            Arc::new(VmReachabilityHook {
+                vm: self.vm.clone(),
+            })
+        });
+        self.garbage_collector.register_reachability_hook(hook);
+    }
+
     /// Create a new VM with the default configuration
     ///
     /// # Errors

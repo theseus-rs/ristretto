@@ -706,3 +706,52 @@ async fn receiver_cache_supports_concurrent_publication() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn field_resolution_enforces_loading_constraints() -> Result<()> {
+    let loader_a = ClassLoader::new("loader_a", ClassPath::new(Vec::new()));
+    let loader_b = ClassLoader::new("loader_b", ClassPath::new(Vec::new()));
+    let token_a = Class::from(
+        Some(Arc::downgrade(&loader_a)),
+        definition("FieldToken", &[], None)?,
+    )?;
+    let token_b = Class::from(
+        Some(Arc::downgrade(&loader_b)),
+        definition("FieldToken", &[], None)?,
+    )?;
+    loader_a.register(token_a.clone()).await?;
+    loader_b.register(token_b).await?;
+
+    let owner = Class::from(
+        Some(Arc::downgrade(&loader_a)),
+        definition(
+            "FieldOwner",
+            &[("tok", "LFieldToken;", FieldAccessFlags::PUBLIC)],
+            None,
+        )?,
+    )?;
+    owner.finalize_field_layout()?;
+    loader_a.register(owner.clone()).await?;
+
+    // Conflicting loaders: loader_b has a different FieldToken than loader_a -> LinkageError.
+    let caller_bad = Class::from(
+        Some(Arc::downgrade(&loader_b)),
+        definition("FieldCallerBad", &[], None)?,
+    )?;
+    let field = owner.declared_field("tok").expect("tok field");
+    let result = enforce_field_loading_constraints(&caller_bad, &owner, &field);
+    assert!(matches!(
+        result,
+        Err(JavaError(crate::JavaError::LinkageError(_)))
+    ));
+
+    // Valid delegation: loader_c records the same FieldToken as loader_a -> Ok.
+    let loader_c = ClassLoader::new("loader_c", ClassPath::new(Vec::new()));
+    loader_c.record_initiated(&token_a)?;
+    let caller_ok = Class::from(
+        Some(Arc::downgrade(&loader_c)),
+        definition("FieldCallerOk", &[], None)?,
+    )?;
+    enforce_field_loading_constraints(&caller_ok, &owner, &field)?;
+    Ok(())
+}

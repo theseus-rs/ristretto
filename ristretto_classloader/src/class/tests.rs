@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error::{FieldNotFound, IllegalAccessError, MethodNotFound};
-use crate::{ClassPath, Error, runtime};
+use crate::{ClassPath, Error, Value, runtime};
 use ristretto_classfile::{BaseType, CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME};
 use std::path::PathBuf;
 

@@ -54,10 +54,13 @@ impl LoaderBindings {
         let mut classes = Vec::with_capacity(bindings.len());
         for binding in bindings.values() {
             match binding {
-                Binding::Loaded(class) => classes.push(class.clone()),
+                Binding::Loaded(class) if !class.is_unloaded() => classes.push(class.clone()),
+                Binding::Loaded(_) => {}
                 Binding::Constrained(group) => {
                     let root = Group::root(group.clone());
-                    if let State::Root(Some(class)) = &*root.0.lock() {
+                    if let State::Root(Some(class)) = &*root.0.lock()
+                        && !class.is_unloaded()
+                    {
                         classes.push(class.clone());
                     }
                 }
@@ -83,7 +86,9 @@ impl LoaderBindings {
             let mut first = left.0.lock();
             let mut second = right.0.lock();
             if let (State::Root(a), State::Root(b)) = (&mut *first, &mut *second) {
-                if let Some(class) = b {
+                if let Some(class) = b
+                    && !class.is_unloaded()
+                {
                     bind(a, class)?;
                 }
                 *second = State::Joined(left.clone());
@@ -129,7 +134,9 @@ impl Group {
 
 fn bind(current: &mut Option<Arc<Class>>, class: &Arc<Class>) -> Result<()> {
     if let Some(existing) = current {
-        if !Arc::ptr_eq(existing, class) {
+        if existing.is_unloaded() {
+            *current = Some(class.clone());
+        } else if !Arc::ptr_eq(existing, class) {
             return Err(Error::LoadingConstraint(class.name().to_owned()));
         }
     } else {
@@ -179,6 +186,50 @@ mod tests {
         unrelated.record(&other)?;
         a.record(&value)?;
         b.record(&value)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unloaded_custom_class_vacates_constraint_binding() -> Result<()> {
+        let custom_loader =
+            crate::ClassLoader::new_custom("custom", crate::ClassPath::new(Vec::new()));
+        let mut pool = ConstantPool::new();
+        let this_class = pool.add_class("Token")?;
+        let unloaded = Class::from(
+            Some(Arc::downgrade(&custom_loader)),
+            ClassFile {
+                constant_pool: pool,
+                this_class,
+                ..Default::default()
+            },
+        )?;
+        let replacement = {
+            let mut pool = ConstantPool::new();
+            let this_class = pool.add_class("Token")?;
+            Class::from(
+                None,
+                ClassFile {
+                    constant_pool: pool,
+                    this_class,
+                    ..Default::default()
+                },
+            )?
+        };
+        let live_bindings = LoaderBindings::default();
+        let dead_bindings = LoaderBindings::default();
+        let name = unloaded.java_name();
+        dead_bindings.record(&unloaded)?;
+        dead_bindings.constrain(&live_bindings, name)?;
+        assert!(matches!(
+            live_bindings.record(&replacement),
+            Err(Error::LoadingConstraint(_))
+        ));
+
+        custom_loader.mark_unloaded();
+        assert!(unloaded.is_unloaded());
+        assert_eq!(dead_bindings.loaded_classes().len(), 0);
+        live_bindings.record(&replacement)?;
+        assert_eq!(live_bindings.loaded_classes().len(), 1);
         Ok(())
     }
 }

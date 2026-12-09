@@ -821,6 +821,9 @@ impl Thread {
                 if let Some(thread) = weak_thread.upgrade() {
                     let stack = thread.stack.read();
                     for entry in &stack.entries {
+                        if let Some(loader_hdr) = entry.frame.class().defining_loader_header_raw() {
+                            visitor(loader_hdr);
+                        }
                         if let Some(state) = &entry.state {
                             state.visit_roots(visitor);
                         }

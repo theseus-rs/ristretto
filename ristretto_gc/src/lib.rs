@@ -45,8 +45,8 @@ mod trace_owner;
 mod weak;
 
 pub use collector::{
-    CollectionKind, GarbageCollector, HeapOwner, HeapVerificationReport, SchedulingStatistics,
-    Trace, TraceProgress,
+    CollectionKind, GarbageCollector, GcReachabilityHook, HeapOwner, HeapVerificationReport,
+    SchedulingStatistics, Trace, TraceProgress,
 };
 pub use config::{Configuration, ConfigurationBuilder, GcRecord, Statistics};
 pub use diagnostics::{

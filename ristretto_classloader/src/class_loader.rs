@@ -1,16 +1,17 @@
 use crate::Error::{ClassNotFound, InternalError};
 use crate::module::{ModuleDescriptor, ModuleDescriptorCache, ResolvedConfiguration};
-use crate::{Class, ClassLoaderType, ClassPath, ClassPathEntry, Result, Value};
+use crate::{Class, ClassLoaderType, ClassPath, ClassPathEntry, ClassValueSlot, Result, Value};
 use ahash::AHashMap;
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, JAVA_1_0_2, JavaStr, JavaString,
 };
+use ristretto_gc::ObjectHeader;
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use tokio::sync::RwLock;
 
@@ -60,12 +61,18 @@ pub struct ClassLoader {
     bindings: Arc<crate::loading_constraints::LoaderBindings>,
     name: String,
     loader_type: Option<ClassLoaderType>,
+    /// True for user-defined custom class loaders eligible for JLS §12.7 unloading.
+    unloadable: bool,
+    /// Set once this custom class loader is unloaded during a Full GC.
+    unloaded: Arc<AtomicBool>,
+    /// Raw managed `ObjectHeader` pointer of the Java `ClassLoader` instance (lock-free for GC).
+    object_header: Arc<AtomicPtr<ObjectHeader>>,
     class_path: ClassPath,
     /// Additional class path entries appended at runtime (e.g., via `Instrumentation.appendTo*ClassLoaderSearch`).
     extra_class_path: Arc<ristretto_gc::sync::RwLock<Vec<ClassPathEntry>>>,
     parent: Arc<RwLock<Option<Arc<Self>>>>,
-    classes: Arc<RwLock<AHashMap<JavaString, Arc<Class>>>>,
-    object: Arc<RwLock<Option<Value>>>,
+    classes: Arc<ristretto_gc::sync::RwLock<AHashMap<JavaString, Arc<Class>>>>,
+    object: Arc<ristretto_gc::sync::RwLock<Option<ClassValueSlot>>>,
     /// Module configuration for JPMS support.
     /// When set, the class loader will determine module names from packages during class loading.
     /// Uses a synchronous lock to avoid async overhead on every class load.
@@ -78,20 +85,26 @@ pub struct ClassLoader {
 }
 
 impl ClassLoader {
-    /// Create a custom class loader with the given name and class path.
+    /// Create a non-unloadable class loader with the given name and class path.
     pub fn new<S: AsRef<str>>(name: S, class_path: ClassPath) -> Arc<Self> {
-        Self::new_inner(name.as_ref(), None, class_path)
+        Self::new_inner(name.as_ref(), None, false, class_path)
+    }
+
+    /// Create a user-defined custom class loader eligible for JLS §12.7 class unloading.
+    pub fn new_custom<S: AsRef<str>>(name: S, class_path: ClassPath) -> Arc<Self> {
+        Self::new_inner(name.as_ref(), None, true, class_path)
     }
 
     /// Create a built-in class loader with the name defined by the Java runtime.
     #[must_use]
     pub fn new_builtin(loader_type: ClassLoaderType, class_path: ClassPath) -> Arc<Self> {
-        Self::new_inner(loader_type.name(), Some(loader_type), class_path)
+        Self::new_inner(loader_type.name(), Some(loader_type), false, class_path)
     }
 
     fn new_inner(
         name: &str,
         loader_type: Option<ClassLoaderType>,
+        unloadable: bool,
         class_path: ClassPath,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
@@ -99,15 +112,61 @@ impl ClassLoader {
             bindings: Arc::default(),
             name: name.to_string(),
             loader_type,
+            unloadable,
+            unloaded: Arc::new(AtomicBool::new(false)),
+            object_header: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
             class_path,
             extra_class_path: Arc::new(ristretto_gc::sync::RwLock::new(Vec::new())),
             parent: Arc::new(RwLock::new(None)),
-            classes: Arc::new(RwLock::new(AHashMap::default())),
-            object: Arc::new(RwLock::new(None)),
+            classes: Arc::new(ristretto_gc::sync::RwLock::new(AHashMap::default())),
+            object: Arc::new(ristretto_gc::sync::RwLock::new(None)),
             module_configuration: Arc::new(ModuleConfigLock::new(None)),
             module_descriptor_cache: Arc::new(ModuleDescriptorCache::default()),
             java_class_file_major: AtomicU16::new(0),
         })
+    }
+
+    /// Returns true if this class loader is a user-defined custom loader eligible for JLS §12.7 unloading.
+    #[must_use]
+    pub const fn is_unloadable(&self) -> bool {
+        self.unloadable
+    }
+
+    /// Returns true if this custom class loader has been unloaded by GC.
+    #[must_use]
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded.load(Ordering::Acquire)
+    }
+
+    /// Returns the raw `ObjectHeader` pointer of the associated Java `ClassLoader` instance,
+    /// or null if unset or unloaded.
+    #[must_use]
+    pub fn object_header_raw(&self) -> *mut ObjectHeader {
+        if self.unloaded.load(Ordering::Acquire) {
+            return std::ptr::null_mut();
+        }
+        self.object_header.load(Ordering::Acquire)
+    }
+
+    /// Synchronously snapshots all classes defined by this loader (safe inside GC hooks).
+    #[must_use]
+    pub fn loaded_classes_sync(&self) -> Vec<Arc<Class>> {
+        self.classes.read().values().cloned().collect()
+    }
+
+    /// Marks this custom class loader as unloaded and detaches its defined classes and metadata.
+    pub fn mark_unloaded(&self) {
+        self.unloaded.store(true, Ordering::Release);
+        self.object_header
+            .store(std::ptr::null_mut(), Ordering::Release);
+        *self.object.write() = None;
+        let classes: Vec<Arc<Class>> = {
+            let mut guard = self.classes.write();
+            guard.drain().map(|(_, class)| class).collect()
+        };
+        for class in classes {
+            ristretto_gc::HeapOwner::release_heap_roots(&*class);
+        }
     }
 
     /// Get the name of the class loader.
@@ -333,7 +392,7 @@ impl ClassLoader {
         }
         class.apply_jfr_preparation(&jfr_prep);
         self.set_class_module_name(&class, &class_name_str)?;
-        self.cache_class(class_name, class).await
+        self.cache_class(class_name, class)
     }
 
     /// Get the parent class loader.
@@ -386,7 +445,7 @@ impl ClassLoader {
 
         // Check if the class is already loaded in this class loader.
         {
-            let classes = self.classes.read().await;
+            let classes = self.classes.read();
             if let Some(class) = classes.get(&*class_name_internal) {
                 return Ok((Arc::clone(class), true));
             }
@@ -440,7 +499,7 @@ impl ClassLoader {
                 let class = Class::from_shared(Some(self.this.clone()), class_file)?;
                 class.apply_jfr_preparation(&jfr_prep);
                 self.set_class_module_name(&class, &class_name_str)?;
-                return self.cache_class(class_name.to_owned(), class).await;
+                return self.cache_class(class_name.to_owned(), class);
             }
             let extra = self.extra_class_path.read().clone();
             for entry in &extra {
@@ -457,7 +516,7 @@ impl ClassLoader {
                     let class = Class::from_shared(Some(self.this.clone()), class_file)?;
                     class.apply_jfr_preparation(&jfr_prep);
                     self.set_class_module_name(&class, &class_name_str)?;
-                    return self.cache_class(class_name.to_owned(), class).await;
+                    return self.cache_class(class_name.to_owned(), class);
                 }
             }
             Err(ClassNotFound(class_name.to_rust_string()))
@@ -545,12 +604,8 @@ impl ClassLoader {
     }
 
     /// Cache a class in the class loader.
-    async fn cache_class(
-        &self,
-        class_name: JavaString,
-        class: Arc<Class>,
-    ) -> Result<(Arc<Class>, bool)> {
-        let mut classes = self.classes.write().await;
+    fn cache_class(&self, class_name: JavaString, class: Arc<Class>) -> Result<(Arc<Class>, bool)> {
+        let mut classes = self.classes.write();
         // Check if the class was loaded while waiting for the lock.
         if let Some(class) = classes.get(&*class_name) {
             return Ok((class.clone(), true));
@@ -601,13 +656,11 @@ impl ClassLoader {
             .array_defining_loader(array_base_class.as_ref())
             .await?;
         let defining_loader = defining_loader.as_deref().unwrap_or(self);
-        let (class, loaded) = defining_loader
-            .create_array_class(name, array_base_class)
-            .await?;
+        let (class, loaded) = defining_loader.create_array_class(name, array_base_class)?;
         if std::ptr::eq(self, defining_loader) {
             return Ok((class, loaded));
         }
-        let (class, raced) = self.cache_class(name.to_owned(), class).await?;
+        let (class, raced) = self.cache_class(name.to_owned(), class)?;
         Ok((class, loaded || raced))
     }
 
@@ -644,7 +697,7 @@ impl ClassLoader {
         };
         let defining_loader = self.array_defining_loader(base.as_ref()).await?;
         let defining_loader = defining_loader.as_deref().unwrap_or(self);
-        let (class, _) = defining_loader.create_array_class(&name, base).await?;
+        let (class, _) = defining_loader.create_array_class(&name, base)?;
         Ok(class)
     }
 
@@ -683,12 +736,12 @@ impl ClassLoader {
         Ok(bootstrap)
     }
 
-    async fn create_array_class(
+    fn create_array_class(
         &self,
         name: &JavaStr,
         array_base_class: Option<Arc<Class>>,
     ) -> Result<(Arc<Class>, bool)> {
-        let cached = self.classes.read().await.get(name).cloned();
+        let cached = self.classes.read().get(name).cloned();
         if let Some(class) = cached {
             return Ok((class, true));
         }
@@ -700,7 +753,7 @@ impl ClassLoader {
             .constant_pool
             .set(1, Constant::Utf8(Cow::Owned(name.to_owned())))?;
         let class = Class::from_array(Some(self.this.clone()), class_file, array_base_class)?;
-        self.cache_class(name.to_owned(), class).await
+        self.cache_class(name.to_owned(), class)
     }
 
     /// Register a class with the class loader.
@@ -708,8 +761,13 @@ impl ClassLoader {
     /// # Errors
     ///
     /// if the class cannot be registered.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn register(&self, class: Arc<Class>) -> Result<()> {
-        let mut classes = self.classes.write().await;
+        let mut classes = self.classes.write();
         let class_name = JavaString::from(class.java_name());
         self.record_initiated(&class)?;
         classes.insert(class_name, class);
@@ -721,11 +779,16 @@ impl ClassLoader {
     /// # Errors
     ///
     /// if the class cannot be registered.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn register_all<I>(&self, class: I) -> Result<()>
     where
         I: IntoIterator<Item = Arc<Class>>,
     {
-        let mut classes = self.classes.write().await;
+        let mut classes = self.classes.write();
         for class in class {
             let class_name = JavaString::from(class.java_name());
             if let std::collections::hash_map::Entry::Vacant(entry) = classes.entry(class_name) {
@@ -737,9 +800,14 @@ impl ClassLoader {
     }
 
     /// Get the object for the class loader.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn object(&self) -> Option<Value> {
-        let object_guard = self.object.read().await;
-        object_guard.as_ref().cloned()
+        let slot = self.object.read().clone();
+        slot.and_then(|s| s.to_value())
     }
 
     /// Set the object for the class loader.
@@ -747,9 +815,25 @@ impl ClassLoader {
     /// # Errors
     ///
     /// if the object cannot be set due to a poisoned lock.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn set_object(&self, object: Option<Value>) {
-        let mut object_guard = self.object.write().await;
-        *object_guard = object;
+        let header = match &object {
+            Some(Value::Object(Some(obj))) => obj.header_ptr(),
+            _ => std::ptr::null_mut(),
+        };
+        let slot = object.map(|value| ClassValueSlot::from_value(value, self.unloadable));
+        let old = {
+            let mut object_guard = self.object.write();
+            self.object_header.store(header, Ordering::Release);
+            std::mem::replace(&mut *object_guard, slot)
+        };
+        if let Some(old) = old {
+            old.shade_for_satb();
+        }
     }
 
     /// Get the module configuration for JPMS support.
@@ -784,9 +868,13 @@ impl ClassLoader {
     }
 
     /// Get all loaded classes.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn loaded_classes(&self) -> Vec<Arc<Class>> {
-        let classes = self.classes.read().await;
-        classes.values().cloned().collect()
+        self.loaded_classes_sync()
     }
 
     /// Check whether a class with the given name has already been loaded (cached) by this
@@ -808,6 +896,11 @@ impl ClassLoader {
     /// Find a cached class in this loader only, without consulting native parents.
     /// Java loaders combine this with their initiating associations before applying
     /// their own delegation policy.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn find_loaded_local(&self, class_name: &JavaStr) -> Option<Arc<Class>> {
         let class_name_internal: Cow<'_, JavaStr> =
             if memchr::memchr(b'.', class_name.as_bytes()).is_none() {
@@ -825,11 +918,7 @@ impl ClassLoader {
                 Cow::Owned(unsafe { JavaString::from_mutf8_unchecked(bytes) })
             };
 
-        self.classes
-            .read()
-            .await
-            .get(&*class_name_internal)
-            .cloned()
+        self.classes.read().get(&*class_name_internal).cloned()
     }
 
     /// Traverse the classloader hierarchy to find the bootstrap (root) classloader.
@@ -858,6 +947,9 @@ impl Clone for ClassLoader {
             bindings: self.bindings.clone(),
             name: self.name.clone(),
             loader_type: self.loader_type,
+            unloadable: self.unloadable,
+            unloaded: Arc::clone(&self.unloaded),
+            object_header: Arc::clone(&self.object_header),
             class_path: self.class_path.clone(),
             extra_class_path: Arc::clone(&self.extra_class_path),
             parent: Arc::clone(&self.parent),
@@ -1458,8 +1550,8 @@ mod tests {
         let clone_parent = clone.parent().await;
         assert_eq!(original_parent.is_some(), clone_parent.is_some());
         assert_eq!(
-            class_loader.classes.read().await.len(),
-            clone.classes.read().await.len()
+            class_loader.classes.read().len(),
+            clone.classes.read().len()
         );
         Ok(())
     }

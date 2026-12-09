@@ -2,11 +2,11 @@ use crate::{Result, Thread, VM};
 use ahash::{AHashMap, AHashSet};
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use ristretto_classfile::{JAVA_8, JavaStr};
-use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, GcObject, Value};
-use ristretto_gc::GarbageCollector;
+use ristretto_classloader::{Class, ClassLoader, ClassLoaderType, ClassPath, GcObjectWeak, Value};
 use ristretto_gc::sync::RwLock;
+use ristretto_gc::{GarbageCollector, GcReachabilityHook, ObjectHeader};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 /// Per-VM exit state and cooperative shutdown notifier.
 ///
@@ -94,20 +94,33 @@ impl VmExitState {
     }
 }
 
-type PackageModules = AHashMap<String, Arc<GcObject>>;
+#[derive(Debug)]
+struct MirrorEntry {
+    mirror: GcObjectWeak,
+    class: Arc<Class>,
+}
+
+#[derive(Debug)]
+struct LoaderNamedPackages {
+    loader: GcObjectWeak,
+    packages: AHashMap<String, GcObjectWeak>,
+}
 
 /// Native metadata associated with Java class and class-loader mirrors.
 ///
-/// Mirrors and loaders are keyed by object identity, with initiated classes scoped to each
-/// loader. Like Java allocations, these associations live until VM teardown. Keeping loaders
-/// alive also preserves classes' weak references to their defining loaders.
+/// Mirrors, named module packages, custom loaders, and initiated-class mappings are keyed by
+/// stable `ObjectId` and hold non-rooting [`GcObjectWeak`] handles so unreachable custom
+/// `ClassLoader` instances and their classes can be reclaimed by Full GC per JLS §12.7.
+/// Live loaders' dependent classes, mirrors, and modules are kept alive conditionally via
+/// [`GcReachabilityHook`].
 #[derive(Debug, Default)]
 pub struct ClassRegistry {
-    mirrors: RwLock<AHashMap<ristretto_gc::ObjectId, Arc<Class>>>,
-    named_packages: RwLock<AHashMap<ristretto_gc::ObjectId, PackageModules>>,
-    loaders: Mutex<AHashMap<ristretto_gc::ObjectId, Arc<ClassLoader>>>,
-    initiated_classes: RwLock<AHashMap<i64, InitiatingLoaderClasses>>,
+    mirrors: RwLock<AHashMap<ristretto_gc::ObjectId, MirrorEntry>>,
+    named_packages: RwLock<AHashMap<ristretto_gc::ObjectId, LoaderNamedPackages>>,
+    loaders: RwLock<AHashMap<ristretto_gc::ObjectId, Arc<ClassLoader>>>,
+    initiated_classes: RwLock<AHashMap<ristretto_gc::ObjectId, InitiatingLoaderClasses>>,
     deriving: RwLock<AHashSet<(u64, usize, String)>>,
+    gc_hook_registered: AtomicBool,
 }
 
 /// RAII guard removing an active class-derivation key when dropped.
@@ -125,19 +138,185 @@ impl Drop for DerivationGuard {
 
 #[derive(Debug)]
 struct InitiatingLoaderClasses {
-    // Root the loader as well as its mirrors so pointer keys cannot be reused by GC.
-    _loader: GcObject,
-    classes: AHashMap<String, GcObject>,
+    loader: GcObjectWeak,
+    classes: AHashMap<String, GcObjectWeak>,
+}
+
+impl GcReachabilityHook for ClassRegistry {
+    fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        let mut emit = |hdr: *mut ObjectHeader| {
+            if !hdr.is_null() {
+                visitor(hdr);
+            }
+        };
+        {
+            let loaders = self.loaders.read();
+            for loader in loaders.values() {
+                emit(loader.object_header_raw());
+                for class in loader.loaded_classes_sync() {
+                    class.visit_weak_headers(&mut emit);
+                }
+            }
+        }
+        {
+            let mirrors = self.mirrors.read();
+            for entry in mirrors.values() {
+                emit(entry.mirror.target_header_raw());
+            }
+        }
+        {
+            let initiated = self.initiated_classes.read();
+            for entry in initiated.values() {
+                emit(entry.loader.target_header_raw());
+                for mirror in entry.classes.values() {
+                    emit(mirror.target_header_raw());
+                }
+            }
+        }
+        {
+            let named = self.named_packages.read();
+            for entry in named.values() {
+                emit(entry.loader.target_header_raw());
+                for module in entry.packages.values() {
+                    emit(module.target_header_raw());
+                }
+            }
+        }
+    }
+
+    fn trace_full_conditional(
+        &self,
+        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
+        mark: &mut dyn FnMut(*mut ObjectHeader),
+    ) -> bool {
+        let mut marked_any = false;
+        let mut emit = |hdr: *mut ObjectHeader| {
+            if !hdr.is_null() && !is_marked(hdr) {
+                mark(hdr);
+                marked_any = true;
+            }
+        };
+        {
+            let loaders = self.loaders.read();
+            for loader in loaders.values() {
+                let loader_hdr = loader.object_header_raw();
+                if !loader_hdr.is_null() && is_marked(loader_hdr) {
+                    for class in loader.loaded_classes_sync() {
+                        class.visit_weak_headers(&mut emit);
+                    }
+                }
+            }
+        }
+        {
+            let mirrors = self.mirrors.read();
+            for entry in mirrors.values() {
+                if let Some(loader_hdr) = entry.class.defining_loader_header_raw()
+                    && is_marked(loader_hdr)
+                {
+                    emit(entry.mirror.target_header_raw());
+                    entry.class.visit_weak_headers(&mut emit);
+                }
+            }
+        }
+        {
+            let initiated = self.initiated_classes.read();
+            for entry in initiated.values() {
+                let loader_hdr = entry.loader.target_header_raw();
+                if !loader_hdr.is_null() && is_marked(loader_hdr) {
+                    for mirror in entry.classes.values() {
+                        emit(mirror.target_header_raw());
+                    }
+                }
+            }
+        }
+        {
+            let named = self.named_packages.read();
+            for entry in named.values() {
+                let loader_hdr = entry.loader.target_header_raw();
+                if !loader_hdr.is_null() && is_marked(loader_hdr) {
+                    for module in entry.packages.values() {
+                        emit(module.target_header_raw());
+                    }
+                }
+            }
+        }
+        marked_any
+    }
+
+    fn on_full_unload(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
+        let mut dead_loaders = Vec::new();
+        {
+            let mut loaders = self.loaders.write();
+            loaders.retain(|_, loader| {
+                let hdr = loader.object_header_raw();
+                if !hdr.is_null() && is_live(hdr) {
+                    true
+                } else {
+                    dead_loaders.push(Arc::clone(loader));
+                    false
+                }
+            });
+        }
+        for loader in dead_loaders {
+            loader.mark_unloaded();
+        }
+        self.initiated_classes.write().retain(|_, entry| {
+            let hdr = entry.loader.target_header_raw();
+            !hdr.is_null() && is_live(hdr)
+        });
+        self.named_packages.write().retain(|_, entry| {
+            let hdr = entry.loader.target_header_raw();
+            !hdr.is_null() && is_live(hdr)
+        });
+        let mut dead_classes = Vec::new();
+        {
+            let mut mirrors = self.mirrors.write();
+            mirrors.retain(|_, entry| {
+                if entry.class.is_unloaded() {
+                    dead_classes.push(Arc::clone(&entry.class));
+                    return false;
+                }
+                let hdr = entry.mirror.target_header_raw();
+                if !hdr.is_null() && is_live(hdr) {
+                    true
+                } else {
+                    if entry.class.is_unloadable() {
+                        dead_classes.push(Arc::clone(&entry.class));
+                    }
+                    false
+                }
+            });
+        }
+        for class in dead_classes {
+            ristretto_gc::HeapOwner::release_heap_roots(&*class);
+        }
+    }
 }
 
 impl ClassRegistry {
     /// Releases mirror and static roots when their owning VM shuts down.
     /// Classes without instances must participate as well as allocation metadata owners.
     pub fn release_heap_roots(&self) {
-        let classes: Vec<_> = self.mirrors.read().values().cloned().collect();
+        let classes: Vec<_> = self
+            .mirrors
+            .write()
+            .drain()
+            .map(|(_, entry)| entry.class)
+            .collect();
         for class in classes {
             ristretto_gc::HeapOwner::release_heap_roots(&*class);
         }
+        let loaders: Vec<_> = self
+            .loaders
+            .write()
+            .drain()
+            .map(|(_, loader)| loader)
+            .collect();
+        for loader in loaders {
+            loader.mark_unloaded();
+        }
+        self.initiated_classes.write().clear();
+        self.named_packages.write().clear();
     }
 
     /// Get the registry owned by this VM.
@@ -145,7 +324,16 @@ impl ClassRegistry {
     /// # Errors
     /// Returns an error if the VM resource cannot be accessed.
     pub fn for_vm(vm: &impl VM) -> Result<Arc<Self>> {
-        vm.resource_manager().get_or_init(Self::default)
+        let registry = vm.resource_manager().get_or_init(Self::default)?;
+        if !registry.gc_hook_registered.load(Ordering::Acquire)
+            && registry
+                .gc_hook_registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            vm.garbage_collector().register_reachability_hook(&registry);
+        }
+        Ok(registry)
     }
 
     /// Record that `thread_id` is currently deriving `(loader_id, class_name)`.
@@ -172,7 +360,13 @@ impl ClassRegistry {
     /// Associate a class with its canonical Java mirror.
     pub fn register_mirror(&self, mirror: &Value, class: Arc<Class>) {
         if let Value::Object(Some(reference)) = mirror {
-            self.mirrors.write().insert(reference.identity(), class);
+            self.mirrors.write().insert(
+                reference.identity(),
+                MirrorEntry {
+                    mirror: reference.downgrade(),
+                    class,
+                },
+            );
         }
     }
 
@@ -181,18 +375,37 @@ impl ClassRegistry {
         let Value::Object(Some(reference)) = mirror else {
             return None;
         };
-        self.mirrors.read().get(&(reference.identity())).cloned()
+        self.mirrors
+            .read()
+            .get(&reference.identity())
+            .filter(|entry| !entry.class.is_unloaded())
+            .map(|entry| Arc::clone(&entry.class))
     }
 
     /// Return all classes that have registered canonical Java mirrors.
     #[must_use]
     pub fn all_mirrors(&self) -> Vec<Arc<Class>> {
-        self.mirrors.read().values().cloned().collect()
+        self.mirrors
+            .read()
+            .values()
+            .filter(|entry| !entry.class.is_unloaded() && !entry.mirror.is_cleared())
+            .map(|entry| Arc::clone(&entry.class))
+            .collect()
     }
 
     /// Return all non-builtin custom class loaders registered with this VM.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves public async API while using synchronous GC-safe RwLock"
+    )]
     pub async fn all_loaders(&self) -> Vec<Arc<ClassLoader>> {
-        self.loaders.lock().await.values().cloned().collect()
+        self.loaders
+            .read()
+            .values()
+            .filter(|loader| !loader.is_unloaded())
+            .cloned()
+            .collect()
     }
 
     /// Return all classes recorded as initiated by a specific Java `ClassLoader` instance.
@@ -201,16 +414,15 @@ impl ClassRegistry {
         let Value::Object(Some(loader)) = loader else {
             return Vec::new();
         };
-        self.initiated_classes
+        let weaks: Vec<GcObjectWeak> = self
+            .initiated_classes
             .read()
-            .get(&loader.as_handle_i64())
-            .map_or_default(|entry| {
-                entry
-                    .classes
-                    .values()
-                    .map(|mirror| Value::Object(Some(mirror.rooted_clone())))
-                    .collect()
-            })
+            .get(&loader.identity())
+            .map_or_default(|entry| entry.classes.values().cloned().collect());
+        weaks
+            .into_iter()
+            .filter_map(|mirror| mirror.upgrade().map(|obj| Value::Object(Some(obj))))
+            .collect()
     }
 
     /// Associate a named module's packages with their defining Java loader.
@@ -225,12 +437,18 @@ impl ClassRegistry {
     ) -> Result<()> {
         let loader = module.as_object_ref()?.value("loader")?;
         if let (Value::Object(Some(loader)), Value::Object(Some(module))) = (loader, module) {
-            // Rooting the module also retains its loader, so identities cannot be recycled.
-            let root = Arc::new(module.clone());
+            let module_weak = module.downgrade();
             let mut all = self.named_packages.write();
-            let by_package = all.entry(loader.identity()).or_default();
+            let entry = all
+                .entry(loader.identity())
+                .or_insert_with(|| LoaderNamedPackages {
+                    loader: loader.downgrade(),
+                    packages: AHashMap::default(),
+                });
             for package in packages {
-                by_package.insert(package.replace('.', "/"), root.clone());
+                entry
+                    .packages
+                    .insert(package.replace('.', "/"), module_weak.clone());
             }
         }
         Ok(())
@@ -242,11 +460,14 @@ impl ClassRegistry {
             return None;
         };
         let package = ClassLoader::package_from_class_name(class.name());
-        self.named_packages
+        let module_weak = self
+            .named_packages
             .read()
             .get(&loader.identity())?
+            .packages
             .get(package)
-            .map(|module| Value::Object(Some(module.rooted_clone())))
+            .cloned()?;
+        module_weak.upgrade().map(|obj| Value::Object(Some(obj)))
     }
 
     /// Find a successful resolution by initiating loader and binary class name.
@@ -255,12 +476,14 @@ impl ClassRegistry {
         let Value::Object(Some(loader)) = loader else {
             return None;
         };
-        self.initiated_classes
+        let mirror_weak = self
+            .initiated_classes
             .read()
-            .get(&loader.as_handle_i64())?
+            .get(&loader.identity())?
             .classes
             .get(name)
-            .map(|class| Value::Object(Some(class.rooted_clone())))
+            .cloned()?;
+        mirror_weak.upgrade().map(|obj| Value::Object(Some(obj)))
     }
 
     /// Record a successful resolution using its binary class name before initialization.
@@ -275,16 +498,16 @@ impl ClassRegistry {
         let (Value::Object(Some(loader)), Value::Object(Some(class))) = (loader, class) else {
             return;
         };
-        self.initiated_classes
-            .write()
-            .entry(loader.as_handle_i64())
+        let loader_id = loader.identity();
+        let class_weak = class.downgrade();
+        let mut guard = self.initiated_classes.write();
+        let entry = guard
+            .entry(loader_id)
             .or_insert_with(|| InitiatingLoaderClasses {
-                _loader: loader.clone(),
+                loader: loader.downgrade(),
                 classes: AHashMap::default(),
-            })
-            .classes
-            .entry(name.to_string())
-            .or_insert_with(|| class.clone());
+            });
+        entry.classes.entry(name.to_string()).or_insert(class_weak);
     }
 
     /// Find or create the native metadata for a Java defining loader.
@@ -344,8 +567,9 @@ impl ClassRegistry {
         };
         let id = reference.identity();
         let registry = Self::for_vm(&*vm)?;
-        let cached = registry.loaders.lock().await.get(&id).cloned();
-        if let Some(loader) = cached {
+        if let Some(loader) = registry.loaders.read().get(&id).cloned()
+            && !loader.is_unloaded()
+        {
             return Ok(loader);
         }
         let declaration = thread
@@ -359,14 +583,16 @@ impl ClassRegistry {
             )
         };
         let parent = Box::pin(Self::loader(thread, &parent)).await?;
-        // Recheck after resolving the parent; two threads can define through the same loader.
-        let mut loaders = registry.loaders.lock().await;
-        if let Some(loader) = loaders.get(&id) {
-            return Ok(loader.clone());
-        }
-        let loader = ClassLoader::new(name, ClassPath::new(Vec::new()));
+        let loader = ClassLoader::new_custom(name, ClassPath::new(Vec::new()));
         loader.set_parent(Some(parent)).await;
         loader.set_object(Some(java_loader.clone())).await;
+        // Recheck after resolving the parent; two threads can define through the same loader.
+        let mut loaders = registry.loaders.write();
+        if let Some(existing) = loaders.get(&id)
+            && !existing.is_unloaded()
+        {
+            return Ok(existing.clone());
+        }
         loaders.insert(id, loader.clone());
         Ok(loader)
     }

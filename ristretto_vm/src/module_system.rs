@@ -25,8 +25,9 @@ mod tests;
 
 use crate::Result;
 use ahash::{AHashMap, AHashSet};
-use ristretto_classloader::Value;
 use ristretto_classloader::module::ResolvedConfiguration;
+use ristretto_classloader::{ClassValueSlot, GcObjectWeak, Value};
+use ristretto_gc::ObjectHeader;
 use ristretto_gc::sync::RwLock;
 use ristretto_types::ModuleAccess;
 use std::sync::Arc;
@@ -45,6 +46,70 @@ pub const ALL_MODULES: &str = "ALL";
 
 /// The `java.base` module name; implicitly readable by all modules.
 pub const JAVA_BASE_MODULE: &str = "java.base";
+
+#[derive(Debug)]
+struct StoredModule {
+    name: String,
+    is_open: bool,
+    version: Option<String>,
+    location: Option<String>,
+    packages: AHashSet<String>,
+    loader: Option<GcObjectWeak>,
+    module_object: Option<ClassValueSlot>,
+}
+
+impl StoredModule {
+    fn from_defined(module: DefinedModule) -> Self {
+        let loader_weak = if let Some(Value::Object(Some(mod_obj))) = &module.module_object
+            && let Ok(view) = mod_obj.as_object_view()
+            && let Ok(Value::Object(Some(loader_obj))) = view.value("loader")
+            && let Ok(loader_view) = loader_obj.as_object_view()
+            && !is_builtin_loader_class(loader_view.class().name())
+        {
+            Some(loader_obj.downgrade())
+        } else {
+            None
+        };
+        let is_custom_loader = loader_weak.is_some();
+        let module_object = module
+            .module_object
+            .map(|val| ClassValueSlot::from_value(val, is_custom_loader));
+        Self {
+            name: module.name,
+            is_open: module.is_open,
+            version: module.version,
+            location: module.location,
+            packages: module.packages,
+            loader: loader_weak,
+            module_object,
+        }
+    }
+
+    fn snapshot_without_upgrade(&self) -> (DefinedModule, Option<ClassValueSlot>) {
+        (
+            DefinedModule {
+                name: self.name.clone(),
+                is_open: self.is_open,
+                version: self.version.clone(),
+                location: self.location.clone(),
+                packages: self.packages.clone(),
+                module_object: None,
+            },
+            self.module_object.clone(),
+        )
+    }
+}
+
+fn is_builtin_loader_class(name: &str) -> bool {
+    matches!(
+        name,
+        "jdk/internal/loader/ClassLoaders$AppClassLoader"
+            | "jdk/internal/loader/ClassLoaders$PlatformClassLoader"
+            | "jdk/internal/loader/ClassLoaders$BootClassLoader"
+            | "sun/misc/Launcher$AppClassLoader"
+            | "sun/misc/Launcher$ExtClassLoader"
+    )
+}
 
 /// Complete module system combining static configuration and dynamic runtime state.
 ///
@@ -73,7 +138,7 @@ pub struct ModuleSystem {
 
     /// Defined modules: `module_name` -> module info.
     /// Tracks modules that have been defined via `Module.defineModule0`.
-    modules: RwLock<AHashMap<String, DefinedModule>>,
+    modules: RwLock<AHashMap<String, StoredModule>>,
 
     /// The boot class loader's unnamed module.
     /// This is set by `BootLoader.setBootLoaderUnnamedModule0` during JVM initialization
@@ -293,22 +358,102 @@ impl ModuleSystem {
     ///
     /// This is called by `Module.defineModule0`.
     pub fn define_module(&self, module: DefinedModule) {
+        let name = module.name.clone();
+        let stored = StoredModule::from_defined(module);
         let mut modules = self.modules.write();
-        modules.insert(module.name.clone(), module);
+        modules.insert(name, stored);
     }
 
     /// Gets a defined module by name.
     #[must_use]
     pub fn get_module(&self, name: &str) -> Option<DefinedModule> {
-        let modules = self.modules.read();
-        modules.get(name).cloned()
+        let (mut defined, slot) = {
+            let modules = self.modules.read();
+            let stored = modules.get(name)?;
+            if stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared) {
+                return None;
+            }
+            stored.snapshot_without_upgrade()
+        };
+        defined.module_object = slot.and_then(|s| s.to_value());
+        Some(defined)
     }
 
     /// Returns snapshots of all dynamically defined modules.
     #[must_use]
     pub fn all_modules(&self) -> Vec<DefinedModule> {
+        let snapshots: Vec<(DefinedModule, Option<ClassValueSlot>)> = {
+            let modules = self.modules.read();
+            modules
+                .values()
+                .filter(|stored| !stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared))
+                .map(StoredModule::snapshot_without_upgrade)
+                .collect()
+        };
+        snapshots
+            .into_iter()
+            .map(|(mut defined, slot)| {
+                defined.module_object = slot.and_then(|s| s.to_value());
+                defined
+            })
+            .collect()
+    }
+
+    /// Visits weak custom-loader module objects during Young GC.
+    pub(crate) fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
         let modules = self.modules.read();
-        modules.values().cloned().collect()
+        for stored in modules.values() {
+            if let Some(loader) = &stored.loader {
+                let hdr = loader.target_header_raw();
+                if !hdr.is_null() {
+                    visitor(hdr);
+                }
+            }
+            if let Some(slot) = &stored.module_object {
+                let hdr = slot.weak_header_raw();
+                if !hdr.is_null() {
+                    visitor(hdr);
+                }
+            }
+        }
+    }
+
+    /// Conditionally marks custom-loader `java.lang.Module` objects while their loader is marked.
+    pub(crate) fn trace_full_conditional(
+        &self,
+        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
+        mark: &mut dyn FnMut(*mut ObjectHeader),
+    ) -> bool {
+        let mut marked_any = false;
+        let modules = self.modules.read();
+        for stored in modules.values() {
+            let Some(loader) = &stored.loader else {
+                continue;
+            };
+            let loader_hdr = loader.target_header_raw();
+            if loader_hdr.is_null() || !is_marked(loader_hdr) {
+                continue;
+            }
+            if let Some(slot) = &stored.module_object {
+                let mod_hdr = slot.weak_header_raw();
+                if !mod_hdr.is_null() && !is_marked(mod_hdr) {
+                    mark(mod_hdr);
+                    marked_any = true;
+                }
+            }
+        }
+        marked_any
+    }
+
+    /// Prunes dynamically defined modules whose custom class loader has been unloaded.
+    pub(crate) fn prune_unloaded(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
+        self.modules.write().retain(|_, stored| {
+            let Some(loader) = &stored.loader else {
+                return true;
+            };
+            let hdr = loader.target_header_raw();
+            !hdr.is_null() && is_live(hdr)
+        });
     }
 
     /// Checks if a module is defined and is open.
@@ -372,21 +517,30 @@ impl ModuleSystem {
         let dot_package = package.replace('/', ".");
 
         // First check the defined modules from defineModule0 calls
-        let modules = self.modules.read();
-        for module in modules.values() {
-            if module.packages.contains(&dot_package) {
-                return module.module_object.clone();
+        let slot = {
+            let modules = self.modules.read();
+            let mut found = None;
+            for module in modules.values() {
+                if module.packages.contains(&dot_package)
+                    && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+                {
+                    found.clone_from(&module.module_object);
+                    break;
+                }
             }
-        }
+            if found.is_none()
+                && let Some(module_name) =
+                    self.resolved_configuration.find_module_for_package(package)
+                && let Some(module) = modules.get(module_name)
+                && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+            {
+                found.clone_from(&module.module_object);
+            }
+            found
+        };
 
-        // Check the static resolved configuration
-        if let Some(module_name) = self.resolved_configuration.find_module_for_package(package)
-            && let Some(module) = modules.get(module_name)
-        {
-            return module.module_object.clone();
-        }
-
-        None
+        let slot = slot?;
+        slot.to_value()
     }
 
     /// Sets the boot class loader's unnamed module.
@@ -513,5 +667,65 @@ impl ModuleAccess for ModuleSystem {
 impl Default for ModuleSystem {
     fn default() -> Self {
         Self::empty()
+    }
+}
+
+#[cfg(test)]
+mod unloading_tests {
+    use super::*;
+    use ristretto_classfile::BaseType;
+    use ristretto_classloader::GcObject;
+    use ristretto_gc::GarbageCollector;
+
+    #[test]
+    fn test_module_system_weak_loader_tracing_and_pruning() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let loader_obj = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let mod_obj = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let loader_hdr = loader_obj.header_ptr();
+        let mod_hdr = mod_obj.header_ptr();
+
+        let ms = ModuleSystem::empty();
+        let mut packages = AHashSet::default();
+        packages.insert("com.example.dyn".to_string());
+        ms.modules.write().insert(
+            "dyn.mod".to_string(),
+            StoredModule {
+                name: "dyn.mod".to_string(),
+                is_open: true,
+                version: None,
+                location: None,
+                packages,
+                loader: Some(loader_obj.downgrade()),
+                module_object: Some(ClassValueSlot::from_value(
+                    Value::Object(Some(mod_obj.clone())),
+                    true,
+                )),
+            },
+        );
+
+        assert!(ms.get_module("dyn.mod").is_some());
+        assert_eq!(ms.all_modules().len(), 1);
+        assert!(ms.get_module_for_package("com/example/dyn").is_some());
+
+        let mut young_visited = Vec::new();
+        ms.visit_young_roots(&mut |hdr| young_visited.push(hdr));
+        assert!(young_visited.contains(&loader_hdr));
+        assert!(young_visited.contains(&mod_hdr));
+
+        // Conditional full mark: when loader is marked and module is unmarked, marks module.
+        let mut marked = Vec::new();
+        assert!(ms.trace_full_conditional(&|h| h == loader_hdr, &mut |h| marked.push(h)));
+        assert_eq!(marked, vec![mod_hdr]);
+        // When both are marked, returns false.
+        assert!(!ms.trace_full_conditional(&|h| h == loader_hdr || h == mod_hdr, &mut |_| {}));
+
+        // Pruning keeps live loader and removes dead loader.
+        ms.prune_unloaded(&|h| h == loader_hdr);
+        assert!(ms.get_module("dyn.mod").is_some());
+        ms.prune_unloaded(&|_| false);
+        assert!(ms.get_module("dyn.mod").is_none());
+        drop((loader_obj, mod_obj));
+        Ok(())
     }
 }

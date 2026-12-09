@@ -39,6 +39,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by `FastIcTable`.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
+            let caller_is_unloadable = caller_class.is_unloadable();
             let caller_cf = owner.class_file.clone();
             // SAFETY: `method_ptr` is an `Arc<Method>` pointer retained by `FastIcTable`.
             let caller_method = unsafe { arc_method_from_ptr(method_ptr as usize) };
@@ -135,7 +136,13 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         Value::Object(Some(obj)) => Some(obj),
                         _ => None,
                     };
-                    populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
+                    if caller_is_unloadable && object_owner.is_some() {
+                        // Do not pin object constants in FastIcTable for unloadable custom-loader
+                        // classes; the CallSiteCache holds the constant conditionally instead.
+                        populate_indy_slow_only(ic, ic_table, call_epoch);
+                    } else {
+                        populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
+                    }
                     encoded as i64
                 }
                 Ok(IndySlowOutcome::FastDirect {

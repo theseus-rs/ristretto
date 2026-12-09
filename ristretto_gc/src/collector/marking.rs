@@ -165,6 +165,12 @@ impl GarbageCollector {
             discovered_roots.push(hdr);
         });
 
+        // 2b. During Young collections, keep all custom-classloader-managed young objects alive
+        // (JLS §12.7 class unloading only runs on Full collections).
+        if kind == CollectionKind::Young {
+            self.collect_young_hook_roots(&mut discovered_roots);
+        }
+
         // 3. Mark all discovered roots, coalescing Immix roots into 8 KiB Green Tea pages.
         let mut pages = Vec::with_capacity(64);
         let mut chunks = Vec::new();
@@ -1024,6 +1030,12 @@ impl GarbageCollector {
         if !self.drain_mark_queue(kind, cycle_id, false) {
             return;
         }
+        // During Full collections, run conditional reachability hooks (e.g., custom ClassLoader ->
+        // defined classes/statics/mirrors) to a fixed point before entering RefProcess.
+        if kind == CollectionKind::Full && !self.drain_full_conditional_hooks(kind, cycle_id, false)
+        {
+            return;
+        }
 
         let mut cycle = lock(&self.cycle);
         cycle.cycle_handshakes = cycle.cycle_handshakes.saturating_add(1);
@@ -1133,6 +1145,64 @@ impl GarbageCollector {
                 .saturating_add(local_pages_scanned);
         }
         result
+    }
+
+    /// Runs registered [`crate::GcReachabilityHook::trace_full_conditional`] hooks to a fixed
+    /// point, draining newly discovered objects' transitive closures between iterations.
+    pub(super) fn drain_full_conditional_hooks(
+        &self,
+        kind: CollectionKind,
+        cycle_id: u64,
+        force_complete: bool,
+    ) -> bool {
+        if kind != CollectionKind::Full || !self.has_reachability_hooks.load(Ordering::Acquire) {
+            return true;
+        }
+        let hooks = self.snapshot_reachability_hooks();
+        if hooks.is_empty() {
+            return true;
+        }
+        loop {
+            let mut discovered = Vec::new();
+            let mut any_new = false;
+            let is_marked = |hdr: *mut ObjectHeader| self.is_live_for_cycle(hdr, kind, cycle_id);
+            for hook in &hooks {
+                let mut mark = |child: *mut ObjectHeader| {
+                    if !child.is_null() && !self.is_live_for_cycle(child, kind, cycle_id) {
+                        discovered.push(child);
+                        any_new = true;
+                    }
+                };
+                if hook.trace_full_conditional(&is_marked, &mut mark) {
+                    any_new = true;
+                }
+            }
+            if !any_new || discovered.is_empty() {
+                return true;
+            }
+            let mut pages = Vec::new();
+            let mut chunks = Vec::new();
+            let mut local_marked = 0usize;
+            for hdr in discovered {
+                self.mark_header_collect(
+                    hdr,
+                    kind,
+                    cycle_id,
+                    &mut pages,
+                    &mut chunks,
+                    &mut local_marked,
+                );
+            }
+            if local_marked > 0 {
+                self.objects_marked_total
+                    .fetch_add(local_marked, Ordering::Relaxed);
+            }
+            self.work_pool.push_global_pages(&pages);
+            self.work_pool.push_global_chunks(chunks);
+            if !self.drain_mark_queue(kind, cycle_id, force_complete) {
+                return false;
+            }
+        }
     }
 
     /// Returns true if a non-external-LOS `hdr` is live for `cycle_id` (marked, old during Young,
@@ -1382,7 +1452,7 @@ impl GarbageCollector {
             let sz = entry.descriptor.total_alloc_size(hdr.aux);
             let refs = match entry.descriptor.kind {
                 FlatObjectKind::Instance => !entry.is_leaf,
-                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::ReferenceArray => hdr.aux > 0 || !entry.keep_alive_header.is_null(),
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
             (sz, sz, refs)
@@ -1493,9 +1563,23 @@ impl GarbageCollector {
         );
     }
 
+    fn collect_young_hook_roots(&self, discovered_roots: &mut Vec<*mut ObjectHeader>) {
+        if !self.has_reachability_hooks.load(Ordering::Acquire) {
+            return;
+        }
+        for hook in self.snapshot_reachability_hooks() {
+            hook.visit_young_roots(&mut |hdr| {
+                if !hdr.is_null() {
+                    discovered_roots.push(hdr);
+                }
+            });
+        }
+    }
+
     #[inline]
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "hot flat object scanner shared between Green Tea marking and dirty-card scanning"
     )]
     fn trace_flat_object_into_inner(
@@ -1514,12 +1598,25 @@ impl GarbageCollector {
             return;
         };
         let desc = &entry.descriptor;
+        if kind == CollectionKind::Full && !entry.keep_alive_header.is_null() {
+            self.mark_header_for_worker(
+                entry.keep_alive_header.0,
+                kind,
+                cycle_id,
+                worker_slot,
+                local_chunks,
+                local_marked,
+            );
+        }
         match desc.kind {
             FlatObjectKind::Instance => {
                 if entry.is_leaf {
                     return;
                 }
                 if !entry.has_overflow_refs {
+                    if entry.ref_word_bitmap == 0 {
+                        return;
+                    }
                     // Fast Green Tea inline 64-word pointer-bitmap kernel (zero ref_offsets indirection!).
                     let payload_words =
                         ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();

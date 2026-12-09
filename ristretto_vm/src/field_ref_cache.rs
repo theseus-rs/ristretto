@@ -447,6 +447,7 @@ pub(crate) async fn resolve_field_reference_in_class_file(
         .resolve_field(&name, Some(&field_type))?
         .ok_or_else(|| NoSuchFieldError([target.name(), ".", &name, ":", &descriptor].concat()))?;
     let protected_receiver = check_access(thread, caller, &declaring_class, &field).await?;
+    enforce_field_loading_constraints(caller, &declaring_class, &field)?;
     let slot = declaring_class.field_storage_slot(&field)?;
     let storage = if field.access_flags().contains(FieldAccessFlags::STATIC) {
         FieldStorage::Static(declaring_class.static_storage(slot)?)
@@ -517,6 +518,29 @@ async fn check_access(
         .concat(),
     )
     .into())
+}
+
+/// Enforces JVMS §5.3.4 / §5.4.3.2 loading constraints between `caller` and `declaring`
+/// class loaders for the field's reference type.
+fn enforce_field_loading_constraints(
+    caller: &Arc<Class>,
+    declaring: &Arc<Class>,
+    field: &Field,
+) -> Result<()> {
+    let (Some(source), Some(target)) = (caller.class_loader()?, declaring.class_loader()?) else {
+        return Ok(());
+    };
+    if Arc::ptr_eq(&source, &target) {
+        return Ok(());
+    }
+    let mut component = field.field_type();
+    while let FieldType::Array(inner) = component {
+        component = inner;
+    }
+    if let FieldType::Object(name) = component {
+        source.constrain(&target, name)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use crate::Error::{InternalError, PoisonedLock};
-use crate::{ClassLoader, Field, Method, Result, Value};
+use crate::{ClassLoader, ClassValueSlot, Field, Method, Result};
 use ahash::AHashMap;
 use indexmap::IndexMap;
 use portable_atomic::AtomicU64;
@@ -127,6 +127,8 @@ pub enum InitializationAction {
 #[derive(Debug)]
 pub struct Class {
     class_loader: Option<Weak<ClassLoader>>,
+    /// True when defined by an unloadable custom class loader (JLS §12.7).
+    unloadable: bool,
     name: JavaString,
     /// Cached lossy UTF-8 conversion of the class name for APIs requiring `&str`.
     name_str: String,
@@ -172,11 +174,11 @@ pub struct Class {
     /// Using `IndexMap` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
     methods: IndexMap<String, Arc<Method>>,
-    object: RwLock<Option<Value>>,
-    protection_domain: RwLock<Option<Value>>,
-    signers: RwLock<Option<Value>>,
+    object: RwLock<Option<ClassValueSlot>>,
+    protection_domain: RwLock<Option<ClassValueSlot>>,
+    signers: RwLock<Option<ClassValueSlot>>,
     /// Live-object constant pool patches installed by `Unsafe.defineAnonymousClass`.
-    constant_pool_patches: RwLock<Option<AHashMap<u16, Value>>>,
+    constant_pool_patches: RwLock<Option<AHashMap<u16, ClassValueSlot>>>,
     /// Fast-path guard avoiding lock acquisition when no constant pool patches are installed.
     has_constant_pool_patches: AtomicBool,
     /// The initialization state of the class
@@ -287,6 +289,11 @@ impl Class {
             _ => {}
         }
 
+        let unloadable = class_loader
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|loader| loader.is_unloadable());
+
         let mut static_fields = Vec::new();
         let mut static_values = Vec::new();
         let mut object_fields = Vec::new();
@@ -298,7 +305,9 @@ impl Class {
                 static_fields.push(field.clone());
                 let value = field.default_static_value(constant_pool)?;
                 let kind = FlatFieldKind::from_field_type(field.field_type());
-                static_values.push(Arc::new(StaticFieldStorage::new(kind, value)));
+                static_values.push(Arc::new(StaticFieldStorage::new_with_weak(
+                    kind, value, unloadable,
+                )));
             } else {
                 object_fields.push(field);
             }
@@ -347,6 +356,7 @@ impl Class {
 
         Ok(Arc::new(Self {
             class_loader,
+            unloadable,
             name,
             name_str,
             hidden,
@@ -509,6 +519,97 @@ impl Class {
             ));
         };
         Ok(Some(class_loader))
+    }
+
+    /// Returns true if this class is defined by an unloadable custom class loader (JLS §12.7).
+    #[must_use]
+    pub const fn is_unloadable(&self) -> bool {
+        self.unloadable
+    }
+
+    /// Returns true if this class's defining custom class loader has been unloaded by GC.
+    #[must_use]
+    pub fn is_unloaded(&self) -> bool {
+        if !self.unloadable {
+            return false;
+        }
+        self.class_loader
+            .as_ref()
+            .is_none_or(|weak| weak.upgrade().is_none_or(|loader| loader.is_unloaded()))
+    }
+
+    /// Lock-free lookup of this class's defining custom `ClassLoader`'s raw `ObjectHeader`
+    /// pointer (for stack-frame root scanning and GC keep-alive tracking).
+    ///
+    /// Returns `None` for non-unloadable built-in classes or unloaded loaders.
+    #[must_use]
+    pub fn defining_loader_header_raw(&self) -> Option<*mut ristretto_gc::ObjectHeader> {
+        if !self.unloadable {
+            return None;
+        }
+        let loader = self.class_loader.as_ref()?.upgrade()?;
+        let ptr = loader.object_header_raw();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    /// Visits all non-null weak heap headers owned by this class (mirror, metadata, static
+    /// reference fields, and defining loaders of supertypes/base elements) for GC reachability
+    /// hooks.
+    pub fn visit_weak_headers(&self, visitor: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader)) {
+        let mut emit = |hdr: *mut ristretto_gc::ObjectHeader| {
+            if !hdr.is_null() {
+                visitor(hdr);
+            }
+        };
+        if let Ok(guard) = self.object.read()
+            && let Some(slot) = guard.as_ref()
+        {
+            emit(slot.weak_header_raw());
+        }
+        if let Ok(guard) = self.protection_domain.read()
+            && let Some(slot) = guard.as_ref()
+        {
+            emit(slot.weak_header_raw());
+        }
+        if let Ok(guard) = self.signers.read()
+            && let Some(slot) = guard.as_ref()
+        {
+            emit(slot.weak_header_raw());
+        }
+        if self.has_constant_pool_patches.load(Ordering::Acquire)
+            && let Ok(guard) = self.constant_pool_patches.read()
+            && let Some(patches) = guard.as_ref()
+        {
+            for slot in patches.values() {
+                emit(slot.weak_header_raw());
+            }
+        }
+        for storage in &self.static_values {
+            emit(storage.weak_header_raw());
+        }
+        if let Ok(guard) = self.parent.read()
+            && let Some(parent) = guard.as_ref()
+            && let Some(hdr) = parent.defining_loader_header_raw()
+        {
+            emit(hdr);
+        }
+        if let Ok(guard) = self.interfaces.read() {
+            for iface in guard.iter() {
+                if let Some(hdr) = iface.defining_loader_header_raw() {
+                    emit(hdr);
+                }
+            }
+        }
+        if let Some(base) = self.array_base_class.as_ref()
+            && let Some(hdr) = base.defining_loader_header_raw()
+        {
+            emit(hdr);
+        }
+        if let Some(host) = self.dynamic_nest_host.get()
+            && let Some(hdr) = host.defining_loader_header_raw()
+        {
+            emit(hdr);
+        }
     }
 
     /// Get the class name as a string slice.
@@ -1073,7 +1174,7 @@ impl PartialEq for Class {
         else {
             return false;
         };
-        let (Ok(self_object), Ok(other_object)) = (self.object.read(), other.object.read()) else {
+        let (Ok(self_object), Ok(other_object)) = (self.object(), other.object()) else {
             return false;
         };
 
@@ -1085,19 +1186,14 @@ impl PartialEq for Class {
             && self.static_fields == other.static_fields
             && self.object_fields == other.object_fields
             && self.methods == other.methods
-            && *self_object == *other_object
+            && self_object == other_object
     }
 }
 
 impl ristretto_gc::HeapOwner for Class {
     fn release_heap_roots(&self) {
         for value in &self.static_values {
-            let mut value = value
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*value, Value::Object(_)) {
-                *value = Value::Object(None);
-            }
+            value.clear_reference();
         }
         *self
             .object
