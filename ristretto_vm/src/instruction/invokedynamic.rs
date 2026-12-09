@@ -136,7 +136,7 @@ use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use crate::{JavaObject, Result};
 use ristretto_classfile::attributes::{Attribute, BootstrapMethod};
-use ristretto_classfile::{ClassAccessFlags, Constant, ConstantPool, FieldType, JavaStr};
+use ristretto_classfile::{Constant, ConstantPool, FieldType, JavaStr};
 use ristretto_classloader::{Class, Reference, Value};
 use ristretto_intrinsics::call_method_handle_target;
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::{
@@ -223,35 +223,7 @@ async fn resolve_bootstrap_class(
 ) -> Result<Arc<Class>> {
     let cause = match thread.load_referenced_class(caller, name).await {
         Ok(class) => {
-            // An array has the accessibility of its innermost component.
-            let mut element = class.clone();
-            while element.is_array() {
-                element = thread.array_component_class(&element).await?;
-            }
-            if !element.is_primitive() && !Arc::ptr_eq(caller, &element) {
-                if !element
-                    .class_file()
-                    .access_flags
-                    .contains(ClassAccessFlags::PUBLIC)
-                    && !caller.same_runtime_package(&element)?
-                {
-                    return Err(crate::JavaError::IllegalAccessError(format!(
-                        "{} cannot access {}",
-                        caller.name(),
-                        element.name()
-                    ))
-                    .into());
-                }
-                let source = caller.module_name()?;
-                let target = element.module_name()?;
-                if source != target {
-                    thread.vm()?.module_system().require_access(
-                        source.as_deref(),
-                        target.as_deref(),
-                        element.name(),
-                    )?;
-                }
-            }
+            super::method_resolver::check_class_access(thread, caller, &class).await?;
             return Ok(class);
         }
         Err(crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(

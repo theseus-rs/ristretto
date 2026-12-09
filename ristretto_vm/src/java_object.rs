@@ -353,7 +353,17 @@ async fn to_class_object(thread: &Thread, class: &Arc<Class>) -> Result<Value> {
         class.set_module_name(Some(module.as_object_ref()?.value("name")?.as_string()?))?;
         module
     } else {
-        get_class_module(thread, class, &class_loader_object).await?
+        let module = get_class_module(thread, class, &class_loader_object).await?;
+        if class.module_name()?.is_none()
+            && !module.is_null()
+            && let Ok(obj) = module.as_object_ref()
+            && let Ok(name_val) = obj.value("name")
+            && !name_val.is_null()
+            && let Ok(name) = name_val.as_string()
+        {
+            class.set_module_name(Some(name))?;
+        }
+        module
     };
 
     // Build constructor parameters based on Java version

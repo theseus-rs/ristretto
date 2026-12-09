@@ -420,7 +420,7 @@ pub(crate) async fn resolve_symbolic_class(
     Err(crate::Error::Throwable(error))
 }
 
-fn is_magic_accessor(class: &Arc<Class>) -> bool {
+pub(super) fn is_magic_accessor(class: &Arc<Class>) -> bool {
     let mut current = class.parent().ok().flatten();
     while let Some(parent) = current {
         if matches!(
@@ -436,7 +436,7 @@ fn is_magic_accessor(class: &Arc<Class>) -> bool {
 
 /// Checks class and JPMS accessibility from `caller` to `target_class` per JVMS §5.4.4.
 /// Array classes inherit the accessibility of their innermost element type.
-async fn check_class_access(
+pub(super) async fn check_class_access(
     thread: &Thread,
     caller: &Arc<Class>,
     target_class: &Arc<Class>,
@@ -551,8 +551,23 @@ pub(crate) fn check_jpms_access_for_class(
     caller_class: &Arc<Class>,
     target_class: &Arc<Class>,
 ) -> Result<()> {
-    // Same class always has access
-    if Arc::ptr_eq(caller_class, target_class) {
+    // Generated reflective accessors bypass normal access checks
+    if is_magic_accessor(caller_class) {
+        return Ok(());
+    }
+
+    // Unwrap array classes to their innermost non-array element class (primitive arrays are always accessible)
+    let target_class = if target_class.is_array() {
+        let Some(base) = target_class.array_base_class() else {
+            return Ok(());
+        };
+        base
+    } else {
+        target_class
+    };
+
+    // Primitive types and same class always have access
+    if target_class.is_primitive() || Arc::ptr_eq(caller_class, target_class) {
         return Ok(());
     }
 
@@ -565,8 +580,11 @@ pub(crate) fn check_jpms_access_for_class(
         return Ok(());
     }
 
-    // Get VM for access checking
+    // Get VM for version and access checking
     let vm = thread.vm()?;
+    if !should_enforce_jpms_access(vm.java_major_version()) {
+        return Ok(());
+    }
 
     // Perform combined static + dynamic JPMS check
     let result = vm.module_system().check_access(
@@ -579,12 +597,6 @@ pub(crate) fn check_jpms_access_for_class(
         return Ok(());
     }
 
-    // Determine if we should enforce access
-    // For now, relax enforcement for system modules to avoid breaking tests
-    if !should_enforce_jpms_access(caller_module.as_deref(), target_module.as_deref()) {
-        return Ok(());
-    }
-
     // Generate appropriate error
     let from = caller_module.as_deref().unwrap_or(ALL_UNNAMED);
     let to = target_module.as_deref().unwrap_or(ALL_UNNAMED);
@@ -593,29 +605,12 @@ pub(crate) fn check_jpms_access_for_class(
     Err(crate::JavaError::IllegalAccessError(error_msg).into())
 }
 
-/// Determines whether to enforce JPMS access checking.
+/// Determines whether JPMS access enforcement applies for the given Java major version.
 ///
-/// Currently relaxes enforcement for system modules while the module system
-/// is being fully integrated.
-fn should_enforce_jpms_access(caller_module: Option<&str>, target_module: Option<&str>) -> bool {
-    // Don't enforce if either is in the unnamed module
-    if caller_module.is_none() || target_module.is_none() {
-        return false;
-    }
-
-    let target = target_module.unwrap_or("");
-
-    // Don't enforce access to system modules for now
-    if target.starts_with("java.")
-        || target.starts_with("jdk.")
-        || target.starts_with("sun.")
-        || target.starts_with("com.sun.")
-    {
-        return false;
-    }
-
-    // Enforce access for application modules
-    true
+/// Java 8 and earlier do not have JPMS; Java 9+ enforces strong encapsulation across all modules.
+#[inline]
+const fn should_enforce_jpms_access(java_major_version: u16) -> bool {
+    java_major_version >= ristretto_classfile::JAVA_9.java()
 }
 
 /// Creates a cached JPMS access error.
@@ -754,40 +749,13 @@ mod tests {
     }
 
     #[test]
-    fn test_should_enforce_jpms_access_unnamed() {
-        // Both unnamed; don't enforce
-        assert!(!should_enforce_jpms_access(None, None));
-        // Caller unnamed; don't enforce
-        assert!(!should_enforce_jpms_access(None, Some("app.module")));
-        // Target unnamed; don't enforce
-        assert!(!should_enforce_jpms_access(Some("app.module"), None));
-    }
-
-    #[test]
-    fn test_should_enforce_jpms_access_system_modules() {
-        let caller = Some("my.app");
-        // System modules should not be enforced
-        assert!(!should_enforce_jpms_access(caller, Some("java.base")));
-        assert!(!should_enforce_jpms_access(caller, Some("java.sql")));
-        assert!(!should_enforce_jpms_access(caller, Some("jdk.compiler")));
-        assert!(!should_enforce_jpms_access(caller, Some("sun.misc")));
-        assert!(!should_enforce_jpms_access(
-            caller,
-            Some("com.sun.crypto.provider")
-        ));
-    }
-
-    #[test]
-    fn test_should_enforce_jpms_access_app_modules() {
-        // Application modules should be enforced
-        assert!(should_enforce_jpms_access(
-            Some("my.app"),
-            Some("other.app")
-        ));
-        assert!(should_enforce_jpms_access(
-            Some("com.example"),
-            Some("org.lib")
-        ));
+    fn test_should_enforce_jpms_access_by_java_version() {
+        assert!(!should_enforce_jpms_access(8));
+        assert!(should_enforce_jpms_access(9));
+        assert!(should_enforce_jpms_access(11));
+        assert!(should_enforce_jpms_access(17));
+        assert!(should_enforce_jpms_access(21));
+        assert!(should_enforce_jpms_access(25));
     }
 
     #[test]
@@ -915,6 +883,65 @@ mod tests {
             assert!(result.is_err());
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_jpms_access_for_class_enforces_system_internals() -> Result<()> {
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+
+        let vm = VM::default().await?;
+        let thread = Thread::new(&Arc::downgrade(&vm), 1);
+
+        let mut cp_unnamed = ConstantPool::default();
+        let this_u = cp_unnamed.add_class("UnnamedCaller")?;
+        let super_u = cp_unnamed.add_class("java/lang/Object")?;
+        let unnamed_caller = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: this_u,
+                super_class: super_u,
+                constant_pool: cp_unnamed,
+                ..Default::default()
+            },
+        )?;
+
+        let mut cp_named = ConstantPool::default();
+        let this_n = cp_named.add_class("app/NamedCaller")?;
+        let super_n = cp_named.add_class("java/lang/Object")?;
+        let named_caller = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class: this_n,
+                super_class: super_n,
+                constant_pool: cp_named,
+                ..Default::default()
+            },
+        )?;
+        named_caller.set_module_name(Some("app.mod".to_string()))?;
+
+        let string_class = thread.class("java/lang/String").await?;
+        let unsafe_class = thread.class("jdk/internal/misc/Unsafe").await?;
+
+        // Exported java.base class is allowed for both unnamed and named callers
+        check_jpms_access_for_class(&thread, &unnamed_caller, &string_class)?;
+        check_jpms_access_for_class(&thread, &named_caller, &string_class)?;
+
+        // Unexported java.base internal class is denied for both unnamed and named callers
+        assert!(check_jpms_access_for_class(&thread, &unnamed_caller, &unsafe_class).is_err());
+        assert!(check_jpms_access_for_class(&thread, &named_caller, &unsafe_class).is_err());
+
+        // Dynamic export using dotted package notation (as passed by Module.addExports0) grants access
+        vm.module_system()
+            .add_export("java.base", "jdk.internal.misc", Some("app.mod"));
+        check_jpms_access_for_class(&thread, &named_caller, &unsafe_class)?;
+        assert!(check_jpms_access_for_class(&thread, &unnamed_caller, &unsafe_class).is_err());
+
+        vm.module_system()
+            .add_export_to_all_unnamed("java.base", "jdk.internal.misc");
+        check_jpms_access_for_class(&thread, &unnamed_caller, &unsafe_class)?;
         Ok(())
     }
 }

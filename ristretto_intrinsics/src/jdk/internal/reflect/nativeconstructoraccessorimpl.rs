@@ -4,9 +4,6 @@ use ristretto_classfile::{JAVA_11, JAVA_21};
 use ristretto_classloader::{Class, Object, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{self, InternalError};
-use ristretto_types::Frame;
-use ristretto_types::JavaError::IllegalAccessException;
-use ristretto_types::ModuleAccess;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
@@ -30,32 +27,11 @@ pub(crate) fn unbox_primitive(values: &mut [Value], index: usize) -> Result<()> 
     Ok(())
 }
 
-/// Gets the caller module from the call stack.
-///
-/// Walks up the call stack to find the first frame that is not in the reflection
-/// implementation, and returns that frame's module.
-async fn get_caller_module<T: Thread + 'static>(thread: &Arc<T>) -> Result<Option<String>> {
-    let frames = thread.frames().await?;
-    // Skip reflection frames to find the actual caller
-    for frame in frames.iter().rev() {
-        let class_name = frame.class().name();
-        // Skip reflection implementation classes
-        if class_name.starts_with("java/lang/reflect/")
-            || class_name.starts_with("jdk/internal/reflect/")
-            || class_name.starts_with("sun/reflect/")
-        {
-            continue;
-        }
-        return frame.class().module_name().map_err(Into::into);
-    }
-    // If all frames are reflection frames, return unnamed module
-    Ok(None)
-}
-
 /// Creates a new instance via reflection.
 ///
-/// This method implements JPMS module access checking for reflective constructor access.
-/// For non-public constructors, the target module must open the package to the caller module.
+/// Invoked after `Constructor.newInstance` has checked access and `setAccessible` permissions.
+/// The accessor can hold the root `Constructor`, whose `override` flag differs from the checked
+/// copy.
 #[intrinsic_method(
     "jdk/internal/reflect/NativeConstructorAccessorImpl.newInstance0(Ljava/lang/reflect/Constructor;[Ljava/lang/Object;)Ljava/lang/Object;",
     Between(JAVA_11, JAVA_21)
@@ -71,81 +47,13 @@ pub async fn new_instance_0<T: Thread + 'static>(
         arguments.try_into()?
     };
     let method = parameters.pop()?;
-    let (class_object, parameter_types, modifiers, override_flag) = {
+    let (class_object, parameter_types) = {
         let method = method.as_object_ref()?;
         let class_object = method.value("clazz")?;
         let parameter_types: Vec<Value> = method.value("parameterTypes")?.try_into()?;
-        let modifiers = method
-            .value("modifiers")
-            .and_then(|v| v.as_i32())
-            .unwrap_or(0);
-        // Check if setAccessible(true) was called (override flag)
-        let override_flag = method
-            .value("override")
-            .is_ok_and(|v| v.as_i32().unwrap_or(0) != 0);
-        (class_object, parameter_types, modifiers, override_flag)
+        (class_object, parameter_types)
     };
     let class = class::get_class(&thread, &class_object).await?;
-
-    // Check module reflection access unless setAccessible(true) was called
-    // Note: Public constructors in exported packages don't require opens
-    let is_public = modifiers & 0x0001 != 0; // ACC_PUBLIC
-    if !override_flag && !is_public {
-        let vm = thread.vm()?;
-        let caller_module = get_caller_module(&thread).await?;
-        let target_module = class.module_name()?;
-
-        // Only check if modules are different
-        if caller_module != target_module {
-            let result = vm.module_system().check_reflection_access(
-                caller_module.as_deref(),
-                target_module.as_deref(),
-                class.name(),
-            );
-
-            // Enforce module access for all reflective access when denied
-            // Exception: system module to system module access is allowed (internal JDK usage)
-            if result.is_denied() {
-                let caller = caller_module.as_deref().unwrap_or("");
-                let target = target_module.as_deref().unwrap_or("");
-
-                let caller_is_system = caller.starts_with("java.")
-                    || caller.starts_with("jdk.")
-                    || caller.starts_with("sun.")
-                    || caller.starts_with("com.sun.");
-                let target_is_system = target.starts_with("java.")
-                    || target.starts_with("jdk.")
-                    || target.starts_with("sun.")
-                    || target.starts_with("com.sun.");
-
-                // Allow system-to-system access, deny all other denied cases
-                if !(caller_is_system && target_is_system) {
-                    let class_name = class.name().replace('/', ".");
-                    let caller_display = if caller.is_empty() {
-                        "unnamed module".to_string()
-                    } else {
-                        ["module ", caller].concat()
-                    };
-                    let error_msg = [
-                        "class ",
-                        &caller_display,
-                        " cannot access class ",
-                        &class_name,
-                        " (in module ",
-                        target_module.as_deref().unwrap_or("unnamed module"),
-                        ") because module ",
-                        target_module.as_deref().unwrap_or("unnamed module"),
-                        " does not export ",
-                        &ristretto_types::package_from_class_name(class.name()).replace('/', "."),
-                        " to ",
-                        &caller_display,
-                    ]
-                    .concat();
-                    return Err(IllegalAccessException(error_msg).into());
-                }
-            }
-        }
-    }
 
     let mut descriptor = String::from("(");
     for (index, parameter_type) in parameter_types.iter().enumerate() {

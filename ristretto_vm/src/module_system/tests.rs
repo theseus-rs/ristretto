@@ -1016,3 +1016,66 @@ fn test_classpath_add_modules_preserves_default_root_modules() {
     assert!(roots.contains(&"jdk.incubator.vector".to_string()));
     assert!(roots.contains(&"java.logging".to_string()));
 }
+
+#[test]
+fn test_named_to_unnamed_requires_read_edge() {
+    let module_system = ModuleSystem::empty();
+
+    assert_eq!(
+        module_system.check_access(Some("app.mod"), None, "cp/Helper"),
+        AccessCheckResult::NotReadable
+    );
+
+    module_system.add_read("app.mod", ALL_UNNAMED);
+
+    assert_eq!(
+        module_system.check_access(Some("app.mod"), None, "cp/Helper"),
+        AccessCheckResult::Allowed
+    );
+}
+
+#[test]
+fn test_dotted_package_export_and_opens_match_internal_class_names() {
+    let module_system = ModuleSystem::empty();
+    module_system.add_read("app.mod", "lib.mod");
+    module_system.add_export("lib.mod", "lib.internal", Some("app.mod"));
+    module_system.add_opens("lib.mod", "lib.secret", Some("app.mod"));
+    module_system.add_export_to_all_unnamed("lib.mod", "lib.internal");
+
+    assert_eq!(
+        module_system.check_access(Some("app.mod"), Some("lib.mod"), "lib/internal/Util"),
+        AccessCheckResult::Allowed
+    );
+    assert_eq!(
+        module_system.check_access(None, Some("lib.mod"), "lib/internal/Util"),
+        AccessCheckResult::Allowed
+    );
+    assert_eq!(
+        module_system.check_reflection_access(
+            Some("app.mod"),
+            Some("lib.mod"),
+            "lib/secret/Hidden"
+        ),
+        AccessCheckResult::Allowed
+    );
+}
+
+#[test]
+fn test_unnamed_and_dynamic_package_notation_lookup() {
+    let system = ModuleSystem::empty();
+    assert!(system.is_exported(ALL_UNNAMED, "any/pkg", "mod.b"));
+    assert!(system.is_opened(ALL_UNNAMED, "any/pkg", "mod.b"));
+
+    system.add_export_to_all("mod.a", "com.example.dotted");
+    system.add_export("mod.a", "com/example/slashed", Some("mod.b"));
+    system.add_opens_to_all("mod.a", "com.example.dotted");
+    system.add_opens("mod.a", "com/example/slashed", Some("mod.b"));
+
+    assert!(system.is_exported("mod.a", "com/example/dotted", "mod.c"));
+    assert!(system.is_exported("mod.a", "com.example.slashed", "mod.b"));
+    assert!(!system.is_exported("mod.a", "single", "mod.b"));
+
+    assert!(system.is_opened("mod.a", "com/example/dotted", "mod.c"));
+    assert!(system.is_opened("mod.a", "com.example.slashed", "mod.b"));
+    assert!(!system.is_opened("mod.a", "single", "mod.b"));
+}

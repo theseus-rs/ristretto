@@ -589,6 +589,14 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     }
     let class_loader = parameters.pop()?;
     set_defining_class_loader(&class, &class_loader)?;
+    // Preserve the lookup class's Java Module object on the defined class mirror (e.g. for
+    // hidden classes in named boot-layer modules loaded by a built-in class loader).
+    if let Ok(lookup_module) = lookup.as_object_ref().and_then(|o| o.value("module"))
+        && !lookup_module.is_null()
+    {
+        let mut class_object = class.as_object_mut()?;
+        class_object.set_value_unchecked("module", lookup_module)?;
+    }
     // Set classData for hidden classes; this is used by StringConcatFactory and others
     if !class_data.is_null() {
         let mut class_object = class.as_object_mut()?;
