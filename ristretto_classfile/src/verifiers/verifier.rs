@@ -1,7 +1,7 @@
 use crate::class_access_flags::ClassAccessFlags;
 use crate::class_file::ClassFile;
 use crate::constant::Constant;
-use crate::verifiers::attributes::AttributeContext;
+use crate::verifiers::attributes::{AttributeContext, AttributeVerificationMode};
 use crate::verifiers::error::Result;
 use crate::verifiers::error::VerifyError::{
     InvalidConstantPoolIndex, InvalidConstantPoolIndexType,
@@ -41,8 +41,20 @@ pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
 
 /// Structural verification returns method boundaries for the bytecode verifier to consume.
 pub(crate) fn verify_with_code_info(class_file: &ClassFile<'_>) -> Result<Vec<VerifiedMethod>> {
+    verify_with_code_info_mode(class_file, AttributeVerificationMode::Runtime)
+}
+
+/// Structural verification with explicit attribute verification mode.
+pub(crate) fn verify_with_code_info_mode(
+    class_file: &ClassFile<'_>,
+    mode: AttributeVerificationMode,
+) -> Result<Vec<VerifiedMethod>> {
     let mut verified = Vec::with_capacity(class_file.methods.len());
-    verify_impl(class_file, |method| verified.push(method), true)?;
+    verify_impl(
+        class_file,
+        |method| verified.push(method),
+        mode == AttributeVerificationMode::Runtime,
+    )?;
     Ok(verified)
 }
 

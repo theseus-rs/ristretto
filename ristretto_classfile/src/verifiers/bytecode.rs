@@ -83,7 +83,7 @@ pub(crate) mod verifier;
 pub use cache::VerificationCache;
 pub use config::{FallbackStrategy, VerifierConfig, VerifierFlags, VerifyMode};
 pub use unified::{
-    VerificationPath, VerificationResult, verify_class, verify_class_cached, verify_method,
-    verify_method_cached,
+    ErrorClass, VerificationPath, VerificationResult, verify_class, verify_class_cached,
+    verify_method, verify_method_cached,
 };
 pub use verifier::verify;

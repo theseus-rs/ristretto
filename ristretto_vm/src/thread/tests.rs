@@ -1079,9 +1079,11 @@ async fn test_verifier_rejects_missing_unassignable_class() -> Result<()> {
     assert!(
         matches!(
             result,
-            Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
+            Err(crate::Error::JavaError(
+                crate::JavaError::NoClassDefFoundError(_)
+            ))
         ),
-        "expected VerifyError when missing source class cannot be loaded, got {result:?}"
+        "expected NoClassDefFoundError when missing source class cannot be loaded, got {result:?}"
     );
 
     // Also verify missing TARGET class (`MissingTarget bad(String x) { return x; }`) is rejected!
@@ -1118,9 +1120,11 @@ async fn test_verifier_rejects_missing_unassignable_class() -> Result<()> {
     assert!(
         matches!(
             result2,
-            Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
+            Err(crate::Error::JavaError(
+                crate::JavaError::NoClassDefFoundError(_)
+            ))
         ),
-        "expected VerifyError when missing target class cannot be loaded, got {result2:?}"
+        "expected NoClassDefFoundError when missing target class cannot be loaded, got {result2:?}"
     );
     Ok(())
 }
@@ -1219,14 +1223,130 @@ async fn test_passive_class_loading_defers_verification_until_use() -> Result<()
         "passive signature loading via getDeclaredMethods() must not eagerly verify referenced types"
     );
 
-    // Explicitly initializing `OptionalReactiveSupport` MUST verify it and report VerifyError.
+    // Explicitly initializing `OptionalReactiveSupport` MUST verify it and report
+    // NoClassDefFoundError for the missing target type per JVMS §4.10.1.2.
     let init_res = thread.initialize_class(&opt_class).await;
     assert!(
         matches!(
             init_res,
+            Err(crate::Error::JavaError(
+                crate::JavaError::NoClassDefFoundError(_)
+            ))
+        ),
+        "expected NoClassDefFoundError when initializing OptionalReactiveSupport, got {init_res:?}"
+    );
+    Ok(())
+}
+
+fn build_single_static_method_class(
+    class_name: &str,
+    descriptor: &str,
+    code: Vec<Instruction>,
+    build_code_attrs: impl FnOnce(&mut ConstantPool<'_>) -> Result<Vec<Attribute>>,
+) -> Result<Arc<Class>> {
+    let mut cp = ConstantPool::new();
+    let this_class = cp.add_class(class_name)?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let code_name = cp.add_utf8("Code")?;
+    let method_name = cp.add_utf8("f")?;
+    let method_desc = cp.add_utf8(descriptor)?;
+    let attributes = build_code_attrs(&mut cp)?;
+    Ok(Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_8,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: method_name,
+                descriptor_index: method_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code,
+                    exception_table: Vec::new(),
+                    attributes,
+                }],
+            }],
+            ..Default::default()
+        },
+    )?)
+}
+
+#[tokio::test]
+async fn test_verifier_preserves_exact_error_classes() -> Result<()> {
+    use ristretto_classfile::attributes::{StackFrame, VerificationType};
+
+    let configuration = ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(VerifyMode::All)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 5);
+    let object_class = thread.class("java/lang/Object").await?;
+
+    // 1. Malformed StackMapTable CP entry -> ClassFormatError (not VerifyError).
+    let cf_class = build_single_static_method_class(
+        "BadSmtCpClass",
+        "()V",
+        vec![Instruction::Goto(3), Instruction::Return],
+        |cp| {
+            let smt = cp.add_utf8("StackMapTable")?;
+            let bad_utf8 = cp.add_utf8("NotAClassEntry")?;
+            Ok(vec![Attribute::StackMapTable {
+                name_index: smt,
+                frames: vec![StackFrame::FullFrame {
+                    frame_type: 255,
+                    offset_delta: 3,
+                    locals: vec![VerificationType::Object {
+                        cpool_index: bad_utf8,
+                    }],
+                    stack: Vec::new(),
+                }],
+            }])
+        },
+    )?;
+    cf_class.set_parent(Some(object_class.clone()))?;
+    let cf_res = thread.verify_class_if_needed(&vm, &cf_class).await;
+    assert!(
+        matches!(
+            cf_res,
+            Err(crate::Error::JavaError(crate::JavaError::ClassFormatError(
+                _
+            )))
+        ),
+        "expected ClassFormatError for malformed StackMapTable CP entry, got {cf_res:?}"
+    );
+
+    // 2. Actual bytecode type mismatch -> VerifyError.
+    let ve_class = build_single_static_method_class(
+        "TypeMismatchClass",
+        "(Ljava/lang/Integer;)Ljava/lang/String;",
+        vec![Instruction::Aload_0, Instruction::Areturn],
+        |_| Ok(Vec::new()),
+    )?;
+    ve_class.set_parent(Some(object_class.clone()))?;
+    let ve_res = thread.verify_class_if_needed(&vm, &ve_class).await;
+    assert!(
+        matches!(
+            ve_res,
             Err(crate::Error::JavaError(crate::JavaError::VerifyError(_)))
         ),
-        "expected VerifyError when initializing OptionalReactiveSupport, got {init_res:?}"
+        "expected VerifyError for type mismatch, got {ve_res:?}"
     );
+
+    // 3. Interface assignability target does NOT load missing source class (JVMS §4.10.1.2).
+    let iface_class = build_single_static_method_class(
+        "IfaceTargetMissingSrc",
+        "(Lexample/DoesNotExist;)Ljava/lang/Runnable;",
+        vec![Instruction::Aload_0, Instruction::Areturn],
+        |_| Ok(Vec::new()),
+    )?;
+    iface_class.set_parent(Some(object_class))?;
+    thread.verify_class_if_needed(&vm, &iface_class).await?;
     Ok(())
 }

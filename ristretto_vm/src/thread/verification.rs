@@ -1,24 +1,56 @@
 use super::Thread;
-use crate::JavaError::VerifyError;
+use crate::JavaError::{
+    ClassFormatError, IllegalAccessError, IncompatibleClassChangeError, NoClassDefFoundError,
+    UnsupportedClassVersionError, VerifyError,
+};
 use crate::configuration::VerifyMode;
 use crate::{Result, VM};
 use ristretto_classfile::attributes::Instruction;
-use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
+use ristretto_classfile::verifiers::bytecode::{ErrorClass, VerifierConfig, verify_class};
 use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
-use ristretto_classfile::{FieldAccessFlags, JavaStr, JavaString, MethodAccessFlags};
-use ristretto_classloader::{Class, ClassLoaderType};
+use ristretto_classfile::{ClassFile, FieldAccessFlags, JavaStr, JavaString, MethodAccessFlags};
+use ristretto_classloader::{Class, ClassLoaderType, VerificationFailure};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-pub(super) struct RuntimeVerificationContext<'a> {
-    pub(super) class: &'a Arc<Class>,
-    pub(super) resolved: &'a HashMap<String, Arc<Class>>,
-    pub(super) attempted: &'a HashSet<String>,
-    pub(super) missing: RefCell<Vec<JavaString>>,
+struct RuntimeVerificationContext<'a> {
+    class: &'a Arc<Class>,
+    resolved: &'a HashMap<String, Arc<Class>>,
+    attempted: &'a HashSet<String>,
+    failed: &'a HashMap<String, VerificationFailure>,
+    missing: RefCell<Vec<JavaString>>,
 }
 
 impl RuntimeVerificationContext<'_> {
+    fn failed_load_error(&self, name: &JavaStr) -> ristretto_classfile::verifiers::VerifyError {
+        use ristretto_classfile::verifiers::VerifyError as ClassfileVerifyError;
+        let name_str = name.to_str_lossy();
+        if let Some(failure) = self.failed.get(name_str.as_ref()) {
+            match failure.error_class {
+                ErrorClass::ClassFormatError => {
+                    ClassfileVerifyError::ClassFormatError(failure.message.clone())
+                }
+                ErrorClass::UnsupportedClassVersionError => {
+                    ClassfileVerifyError::UnsupportedClassVersionError(failure.message.clone())
+                }
+                ErrorClass::NoClassDefFoundError => {
+                    ClassfileVerifyError::NoClassDefFoundError(failure.message.clone())
+                }
+                ErrorClass::IllegalAccessError => {
+                    ClassfileVerifyError::IllegalAccessError(failure.message.clone())
+                }
+                ErrorClass::IncompatibleClassChangeError => {
+                    ClassfileVerifyError::IncompatibleClassChangeError(failure.message.clone())
+                }
+                ErrorClass::VerifyError => {
+                    ClassfileVerifyError::VerifyError(failure.message.clone())
+                }
+            }
+        } else {
+            ClassfileVerifyError::NoClassDefFoundError(name_str.into_owned())
+        }
+    }
     fn is_attempted(&self, name: &JavaStr) -> bool {
         if name == self.class.java_name() {
             return true;
@@ -156,6 +188,15 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
             return Ok(());
         }
         let Some(declarer) = self.find_protected_declarer(access) else {
+            if self.is_attempted(access.owner)
+                && !self
+                    .resolved
+                    .contains_key(access.owner.to_str_lossy().as_ref())
+                && access.owner != self.class.java_name()
+                && !access.owner.as_bytes().starts_with(b"[")
+            {
+                return Err(self.failed_load_error(access.owner));
+            }
             return Ok(());
         };
         if self.class.same_runtime_package(&declarer).unwrap_or(true) {
@@ -190,8 +231,11 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
             return Ok(Self::is_class_subclass(sub_cls, superclass));
         }
         // Optimistically continue only while `subclass` has not yet been demand-loaded.
-        // Once loading has been attempted and failed, reject rather than silently passing.
-        Ok(!self.is_attempted(subclass))
+        // Once loading has been attempted and failed, propagate NoClassDefFoundError per JVMS §4.10.1.2.
+        if self.is_attempted(subclass) {
+            return Err(self.failed_load_error(subclass));
+        }
+        Ok(true)
     }
 
     fn is_assignable(
@@ -217,24 +261,26 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
         if target.as_bytes().starts_with(b"[") {
             return Ok(false);
         }
-        // JVMS §4.10.1.2: bytecode verifier treats interface targets as assignable from any reference.
+        // JVMS §4.10.1.2: bytecode verifier treats interface targets as assignable from any reference
+        // without loading `source`. Load `target` first to determine whether it is an interface.
         match self.lookup(target) {
             Some(target_cls) if target_cls.is_interface() => return Ok(true),
             None if !self.is_attempted(target) => {
-                // Queue `source` in the same demand-loading round if also unattempted.
-                let _ = self.lookup(source);
                 return Ok(true);
             }
             None => {
-                // `target` was attempted and failed to load; do not optimistically allow assignment.
-                return Ok(false);
+                // `target` was attempted and failed to load; propagate NoClassDefFoundError.
+                return Err(self.failed_load_error(target));
             }
             Some(_) => {}
         }
         if let Some(source_cls) = self.lookup(source) {
             return Ok(Self::is_class_subclass(source_cls, target));
         }
-        Ok(!self.is_attempted(source))
+        if self.is_attempted(source) {
+            return Err(self.failed_load_error(source));
+        }
+        Ok(true)
     }
 
     fn common_superclass(
@@ -268,6 +314,12 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
                 }
                 cur = cls.parent().ok().flatten();
             }
+        }
+        if c1.is_none() && self.is_attempted(class1) {
+            return Err(self.failed_load_error(class1));
+        }
+        if c2.is_none() && self.is_attempted(class2) {
+            return Err(self.failed_load_error(class2));
         }
         Ok(JavaString::from("java/lang/Object"))
     }
@@ -345,25 +397,137 @@ impl Thread {
         }
     }
 
-    async fn verify_class_with_demand_loading(
+    fn map_demand_load_error(name: &JavaStr, error: &crate::Error) -> VerificationFailure {
+        let name_str = name.to_str_lossy().into_owned();
+        match error {
+            crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(_))
+            | crate::Error::JavaError(crate::JavaError::ClassNotFoundException(_)) => {
+                VerificationFailure::new(ErrorClass::NoClassDefFoundError, name_str)
+            }
+            crate::Error::JavaError(NoClassDefFoundError(message)) => {
+                VerificationFailure::new(ErrorClass::NoClassDefFoundError, message.clone())
+            }
+            crate::Error::JavaError(ClassFormatError(message)) => {
+                VerificationFailure::new(ErrorClass::ClassFormatError, message.clone())
+            }
+            crate::Error::JavaError(UnsupportedClassVersionError(message)) => {
+                VerificationFailure::new(ErrorClass::UnsupportedClassVersionError, message.clone())
+            }
+            crate::Error::JavaError(IllegalAccessError(message)) => {
+                VerificationFailure::new(ErrorClass::IllegalAccessError, message.clone())
+            }
+            crate::Error::JavaError(IncompatibleClassChangeError(message)) => {
+                VerificationFailure::new(ErrorClass::IncompatibleClassChangeError, message.clone())
+            }
+            crate::Error::JavaError(VerifyError(message)) => {
+                VerificationFailure::new(ErrorClass::VerifyError, message.clone())
+            }
+            crate::Error::UnsupportedClassFileVersion(_)
+            | crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassFileError(
+                ristretto_classfile::Error::InvalidVersion { .. },
+            )) => VerificationFailure::new(
+                ErrorClass::UnsupportedClassVersionError,
+                error.to_string(),
+            ),
+            crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassFileError(_)) => {
+                VerificationFailure::new(ErrorClass::ClassFormatError, error.to_string())
+            }
+            crate::Error::Throwable(value) => {
+                let throwable_name = value
+                    .as_object_ref()
+                    .ok()
+                    .map(|obj| obj.class().name().to_owned());
+                let detail = value
+                    .as_object_ref()
+                    .ok()
+                    .and_then(|obj| obj.value("detailMessage").ok())
+                    .and_then(|msg| msg.as_string().ok())
+                    .unwrap_or_else(|| name_str.clone());
+                match throwable_name.as_deref() {
+                    Some("java/lang/ClassFormatError") => {
+                        VerificationFailure::new(ErrorClass::ClassFormatError, detail)
+                    }
+                    Some("java/lang/UnsupportedClassVersionError") => {
+                        VerificationFailure::new(ErrorClass::UnsupportedClassVersionError, detail)
+                    }
+                    Some("java/lang/IllegalAccessError") => {
+                        VerificationFailure::new(ErrorClass::IllegalAccessError, detail)
+                    }
+                    Some("java/lang/IncompatibleClassChangeError") => {
+                        VerificationFailure::new(ErrorClass::IncompatibleClassChangeError, detail)
+                    }
+                    Some("java/lang/VerifyError") => {
+                        VerificationFailure::new(ErrorClass::VerifyError, detail)
+                    }
+                    Some("java/lang/NoClassDefFoundError") => {
+                        VerificationFailure::new(ErrorClass::NoClassDefFoundError, detail)
+                    }
+                    _ => VerificationFailure::new(ErrorClass::NoClassDefFoundError, name_str),
+                }
+            }
+            _ => VerificationFailure::new(ErrorClass::NoClassDefFoundError, name_str),
+        }
+    }
+
+    pub(super) fn verification_failure_to_error(
+        class_name: &str,
+        failure: &VerificationFailure,
+    ) -> crate::Error {
+        match failure.error_class {
+            ErrorClass::ClassFormatError => ClassFormatError(format!(
+                "Verification failed for class {class_name}: {}",
+                failure.message
+            ))
+            .into(),
+            ErrorClass::UnsupportedClassVersionError => UnsupportedClassVersionError(format!(
+                "Verification failed for class {class_name}: {}",
+                failure.message
+            ))
+            .into(),
+            ErrorClass::NoClassDefFoundError => {
+                NoClassDefFoundError(failure.message.clone()).into()
+            }
+            ErrorClass::IllegalAccessError => IllegalAccessError(format!(
+                "Verification failed for class {class_name}: {}",
+                failure.message
+            ))
+            .into(),
+            ErrorClass::IncompatibleClassChangeError => IncompatibleClassChangeError(format!(
+                "Verification failed for class {class_name}: {}",
+                failure.message
+            ))
+            .into(),
+            ErrorClass::VerifyError => VerifyError(format!(
+                "Verification failed for class {class_name}: {}",
+                failure.message
+            ))
+            .into(),
+        }
+    }
+
+    pub(super) async fn verify_class_file_with_demand_loading(
         &self,
         class: &Arc<Class>,
-    ) -> std::result::Result<(), String> {
+        class_file: &ClassFile<'_>,
+    ) -> std::result::Result<(), VerificationFailure> {
         let mut resolved = HashMap::new();
         Self::insert_hierarchy(&mut resolved, class);
         let mut attempted: HashSet<String> = HashSet::new();
         attempted.insert(class.name().to_string());
+        let mut failed: HashMap<String, VerificationFailure> = HashMap::new();
+        let config = VerifierConfig::default().with_deferred_reflection_attributes(true);
 
         for _ in 0..32 {
             let context = RuntimeVerificationContext {
                 class,
                 resolved: &resolved,
                 attempted: &attempted,
+                failed: &failed,
                 missing: RefCell::new(Vec::new()),
             };
-            let result = verify_class(class.class_file(), &context, &VerifierConfig::default())
+            let result = verify_class(class_file, &context, &config)
                 .map(|_| ())
-                .map_err(|error| error.to_string());
+                .map_err(|error| VerificationFailure::from_verify_error(&error));
             let missing = context.missing.into_inner();
             if missing.is_empty() {
                 return result;
@@ -376,9 +540,14 @@ impl Thread {
                     continue;
                 }
                 attempted_new = true;
-                if let Ok(loaded) = self.load_referenced_class(class, name.as_java_str()).await {
-                    Self::insert_hierarchy(&mut resolved, &loaded);
-                    loaded_any = true;
+                match self.load_referenced_class(class, name.as_java_str()).await {
+                    Ok(loaded) => {
+                        Self::insert_hierarchy(&mut resolved, &loaded);
+                        loaded_any = true;
+                    }
+                    Err(error) => {
+                        failed.insert(name_str, Self::map_demand_load_error(&name, &error));
+                    }
                 }
             }
             if !loaded_any && !attempted_new {
@@ -390,11 +559,20 @@ impl Thread {
             class,
             resolved: &resolved,
             attempted: &attempted,
+            failed: &failed,
             missing: RefCell::new(Vec::new()),
         };
-        verify_class(class.class_file(), &context, &VerifierConfig::default())
+        verify_class(class_file, &context, &config)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| VerificationFailure::from_verify_error(&error))
+    }
+
+    async fn verify_class_with_demand_loading(
+        &self,
+        class: &Arc<Class>,
+    ) -> std::result::Result<(), VerificationFailure> {
+        self.verify_class_file_with_demand_loading(class, class.class_file())
+            .await
     }
 
     pub(crate) async fn verify_class_if_needed(
@@ -406,12 +584,8 @@ impl Thread {
             return Ok(());
         }
         if class.is_verified() {
-            if let Err(error) = class.verify_cached_with(|| Ok(())) {
-                let class_name = class.name();
-                return Err(VerifyError(format!(
-                    "Verification failed for class {class_name}: {error}"
-                ))
-                .into());
+            if let Err(failure) = class.verify_cached_with(|| Ok(())) {
+                return Err(Self::verification_failure_to_error(class.name(), failure));
             }
             return Ok(());
         }
@@ -435,13 +609,264 @@ impl Thread {
             let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             ristretto_types::VM::metrics(&**vm).record_class_verified(elapsed_ns);
         }
-        if let Err(error) = class.verify_cached_with(|| verification_result) {
-            let class_name = class.name();
-            return Err(VerifyError(format!(
-                "Verification failed for class {class_name}: {error}"
-            ))
-            .into());
+        if let Err(failure) = class.verify_cached_with(|| verification_result) {
+            return Err(Self::verification_failure_to_error(class.name(), failure));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::verifiers::VerifyError as ClassfileVerifyError;
+    use ristretto_classfile::{ConstantPool, JAVA_21};
+
+    fn dummy_class(name: &str) -> Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::new();
+        let this_class = constant_pool.add_class(name)?;
+        Ok(Class::from(
+            None,
+            ClassFile {
+                version: JAVA_21,
+                constant_pool,
+                this_class,
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[test]
+    fn test_failed_load_error_maps_all_error_classes_and_fallback() -> Result<()> {
+        let cls = dummy_class("pkg/Owner")?;
+        let resolved = HashMap::new();
+        let attempted = HashSet::new();
+        let mut failed = HashMap::new();
+        failed.insert(
+            "a/Fmt".to_string(),
+            VerificationFailure::new(ErrorClass::ClassFormatError, "fmt".to_string()),
+        );
+        failed.insert(
+            "a/Ver".to_string(),
+            VerificationFailure::new(ErrorClass::UnsupportedClassVersionError, "ver".to_string()),
+        );
+        failed.insert(
+            "a/Ncdf".to_string(),
+            VerificationFailure::new(ErrorClass::NoClassDefFoundError, "ncdf".to_string()),
+        );
+        failed.insert(
+            "a/Iae".to_string(),
+            VerificationFailure::new(ErrorClass::IllegalAccessError, "iae".to_string()),
+        );
+        failed.insert(
+            "a/Icce".to_string(),
+            VerificationFailure::new(ErrorClass::IncompatibleClassChangeError, "icce".to_string()),
+        );
+        failed.insert(
+            "a/Ve".to_string(),
+            VerificationFailure::new(ErrorClass::VerifyError, "ve".to_string()),
+        );
+        let ctx = RuntimeVerificationContext {
+            class: &cls,
+            resolved: &resolved,
+            attempted: &attempted,
+            failed: &failed,
+            missing: RefCell::new(Vec::new()),
+        };
+
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Fmt")?),
+            ClassfileVerifyError::ClassFormatError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Ver")?),
+            ClassfileVerifyError::UnsupportedClassVersionError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Ncdf")?),
+            ClassfileVerifyError::NoClassDefFoundError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Iae")?),
+            ClassfileVerifyError::IllegalAccessError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Icce")?),
+            ClassfileVerifyError::IncompatibleClassChangeError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Ve")?),
+            ClassfileVerifyError::VerifyError(_)
+        ));
+        assert!(matches!(
+            ctx.failed_load_error(JavaStr::try_from_str("a/Unrecorded")?),
+            ClassfileVerifyError::NoClassDefFoundError(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_verification_failure_to_error_maps_all_variants() {
+        let cases = [
+            ErrorClass::ClassFormatError,
+            ErrorClass::UnsupportedClassVersionError,
+            ErrorClass::NoClassDefFoundError,
+            ErrorClass::IllegalAccessError,
+            ErrorClass::IncompatibleClassChangeError,
+            ErrorClass::VerifyError,
+        ];
+        for error_class in cases {
+            let failure = VerificationFailure::new(error_class, "detail".to_string());
+            let err = Thread::verification_failure_to_error("pkg/Test", &failure);
+            assert!(matches!(err, crate::Error::JavaError(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_map_demand_load_error_variants_and_throwables() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let name = JavaStr::try_from_str("pkg/Target")?;
+
+        assert_eq!(
+            Thread::map_demand_load_error(name, &NoClassDefFoundError("m".into()).into())
+                .error_class,
+            ErrorClass::NoClassDefFoundError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &ClassFormatError("m".into()).into()).error_class,
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &UnsupportedClassVersionError("m".into()).into())
+                .error_class,
+            ErrorClass::UnsupportedClassVersionError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &IllegalAccessError("m".into()).into()).error_class,
+            ErrorClass::IllegalAccessError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &IncompatibleClassChangeError("m".into()).into())
+                .error_class,
+            ErrorClass::IncompatibleClassChangeError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &VerifyError("m".into()).into()).error_class,
+            ErrorClass::VerifyError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &crate::Error::UnsupportedClassFileVersion(99))
+                .error_class,
+            ErrorClass::UnsupportedClassVersionError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(
+                name,
+                &crate::Error::ClassLoaderError(ristretto_classloader::Error::ClassFileError(
+                    ristretto_classfile::Error::InvalidMagicNumber(0)
+                ))
+            )
+            .error_class,
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            Thread::map_demand_load_error(name, &crate::Error::InternalError("other".into()))
+                .error_class,
+            ErrorClass::NoClassDefFoundError
+        );
+
+        let throwable_cases = [
+            ("java/lang/ClassFormatError", ErrorClass::ClassFormatError),
+            (
+                "java/lang/UnsupportedClassVersionError",
+                ErrorClass::UnsupportedClassVersionError,
+            ),
+            (
+                "java/lang/IllegalAccessError",
+                ErrorClass::IllegalAccessError,
+            ),
+            (
+                "java/lang/IncompatibleClassChangeError",
+                ErrorClass::IncompatibleClassChangeError,
+            ),
+            ("java/lang/VerifyError", ErrorClass::VerifyError),
+            (
+                "java/lang/NoClassDefFoundError",
+                ErrorClass::NoClassDefFoundError,
+            ),
+            (
+                "java/lang/RuntimeException",
+                ErrorClass::NoClassDefFoundError,
+            ),
+        ];
+        for (class_name, expected) in throwable_cases {
+            let throwable = thread
+                .object(
+                    class_name,
+                    "Ljava/lang/String;",
+                    &[ristretto_classloader::Value::Object(None)],
+                )
+                .await?;
+            let mapped = Thread::map_demand_load_error(name, &crate::Error::Throwable(throwable));
+            assert_eq!(mapped.error_class, expected, "class_name={class_name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_verification_context_propagates_attempted_load_failures() -> Result<()> {
+        let cls = dummy_class("pkg/Sub")?;
+        let resolved = HashMap::new();
+        let mut attempted = HashSet::new();
+        attempted.insert("pkg/Missing".to_string());
+        attempted.insert("pkg/BadTarget".to_string());
+        let mut failed = HashMap::new();
+        failed.insert(
+            "pkg/BadTarget".to_string(),
+            VerificationFailure::new(ErrorClass::ClassFormatError, "bad".to_string()),
+        );
+        let ctx = RuntimeVerificationContext {
+            class: &cls,
+            resolved: &resolved,
+            attempted: &attempted,
+            failed: &failed,
+            missing: RefCell::new(Vec::new()),
+        };
+
+        let missing = JavaStr::try_from_str("pkg/Missing")?;
+        let bad = JavaStr::try_from_str("pkg/BadTarget")?;
+        let unattempted = JavaStr::try_from_str("pkg/Unattempted")?;
+
+        assert!(matches!(
+            ctx.is_subclass(missing, bad),
+            Err(ClassfileVerifyError::NoClassDefFoundError(_))
+        ));
+        assert!(matches!(
+            ctx.is_assignable(bad, missing),
+            Err(ClassfileVerifyError::ClassFormatError(_))
+        ));
+        assert!(matches!(
+            ctx.is_assignable(cls.java_name(), missing),
+            Err(ClassfileVerifyError::NoClassDefFoundError(_))
+        ));
+        assert!(matches!(
+            ctx.common_superclass(missing, bad),
+            Err(ClassfileVerifyError::NoClassDefFoundError(_))
+        ));
+        assert!(matches!(
+            ctx.common_superclass(cls.java_name(), bad),
+            Err(ClassfileVerifyError::ClassFormatError(_))
+        ));
+        assert!(matches!(ctx.is_assignable(unattempted, missing), Ok(true)));
+        let access = MemberAccess {
+            instruction: &Instruction::Invokevirtual(1),
+            current_class: cls.java_name(),
+            owner: bad,
+            name: JavaStr::try_from_str("m")?,
+            descriptor: JavaStr::try_from_str("()V")?,
+            receiver: Some(JavaStr::try_from_str("Lpkg/Other;")?),
+        };
+        assert!(ctx.verify_member_access(&access).is_ok());
         Ok(())
     }
 }

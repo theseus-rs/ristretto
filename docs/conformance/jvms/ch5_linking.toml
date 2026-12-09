@@ -622,3 +622,17 @@ spec = ["s5_3_4"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Overriding a method whose return type resolves to two distinct classes with the same name across parent and child loaders triggers LinkageError."
+
+[[case]]
+id = "JVMS.5.4.3.2.FIELD_LOADER_CONSTRAINT"
+spec = ["s5_4_3_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Symbolic resolution of static and instance field references imposes loading constraints on the field descriptor reference type between the current class loader and the declaring class loader, raising LinkageError on conflict."
+
+[[case]]
+id = "JVMS.5.4.6.DISPATCH_LOADER_CONSTRAINT"
+spec = ["s5_4_6", "s5_4_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Method overriding preparation and virtual/interface dispatch selection impose loading constraints on parameter and return reference types across defining loaders, including inherited superclass implementations of superinterface methods."

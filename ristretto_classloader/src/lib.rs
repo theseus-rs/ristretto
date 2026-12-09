@@ -73,7 +73,7 @@ mod value;
 pub use class::{
     Class, FlatFieldKind, InitializationAction, InitializationState, InstanceLayout,
     JavaReferenceField, MethodResolutionError, POLYMORPHIC_METHODS, ResolvedMethod,
-    StaticFieldReadGuard, StaticFieldStorage, StaticFieldWriteGuard,
+    StaticFieldReadGuard, StaticFieldStorage, StaticFieldWriteGuard, VerificationFailure,
 };
 pub use class_loader::ClassLoader;
 pub use class_loader_type::ClassLoaderType;
