@@ -6,7 +6,8 @@ use super::dispatch::{
 };
 use super::{
     BarrierElisionState, EmitCtx, FastHelpers, IcCursors, InlineProvider, KnownIntrinsic,
-    PendingExceptionDispatch, ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+    PendingExceptionDispatch, ShadowState, ThrowPolicy, call_target_info,
+    class_has_final_instance_fields, classify_intrinsic,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
@@ -893,6 +894,8 @@ fn emit_inlined_callee<'a>(
         "<clinit>" => 1 << 29,
         _ => 0,
     };
+    let callee_emit_final_freeze =
+        callee_method_name.as_ref() == "<init>" && class_has_final_instance_fields(callee_cf);
 
     let Some(&block_zero) = callee_blocks.get(&0) else {
         return Err(InvalidBlockAddress(0));
@@ -929,6 +932,7 @@ fn emit_inlined_callee<'a>(
         throw_policy,
         ic_table,
         method_kind_flags: callee_method_kind_flags,
+        emit_final_freeze: callee_emit_final_freeze,
         return_base_type: callee_return_base_type,
         scope_id: child_scope_id,
         cursors,

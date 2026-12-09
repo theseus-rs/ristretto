@@ -5,7 +5,9 @@ use crate::Error::{FieldNotFound, MethodNotFound, PoisonedLock};
 use crate::field::FieldKey;
 use crate::{ClassValueSlot, Field, Method, Result, Value};
 use ahash::AHashMap;
-use ristretto_classfile::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, MethodAccessFlags};
+use ristretto_classfile::{
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, MethodAccessFlags,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -164,11 +166,13 @@ impl Class {
     ///
     /// if the field is not found.
     pub fn static_value<K: FieldKey>(&self, key: K) -> Result<Value> {
-        if let Ok((_field, value_lock)) = self.static_field_value(key) {
-            let value_guard = value_lock
-                .read()
-                .map_err(|error| PoisonedLock(error.to_string()))?;
-            return Ok(value_guard.clone());
+        if let Ok((field, storage)) = self.static_field_value(key) {
+            let ordering = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+                Ordering::SeqCst
+            } else {
+                Ordering::Acquire
+            };
+            return storage.load_ordered(ordering);
         }
 
         if let Some(parent) = &self.parent()?
@@ -189,13 +193,14 @@ impl Class {
     ///
     /// if the field is not found.
     pub fn set_static_value<K: FieldKey>(&self, key: K, value: Value) -> Result<()> {
-        let (field, value_lock) = self.static_field_value(key)?;
+        let (field, storage) = self.static_field_value(key)?;
         let value = field.checked_value(value)?;
-        let mut value_guard = value_lock
-            .write()
-            .map_err(|error| PoisonedLock(error.to_string()))?;
-        *value_guard = value;
-        Ok(())
+        let ordering = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        storage.store_ordered(value, ordering)
     }
 
     /// Set a static field value without checking field constraints.
@@ -204,12 +209,20 @@ impl Class {
     ///
     /// if the field is not found.
     pub fn set_static_value_unchecked<K: FieldKey>(&self, key: K, value: Value) -> Result<()> {
-        let (_field, value_lock) = self.static_field_value(key)?;
-        let mut value_guard = value_lock
-            .write()
-            .map_err(|error| PoisonedLock(error.to_string()))?;
-        *value_guard = value;
-        Ok(())
+        let (field, storage) = self.static_field_value(key)?;
+        let ordering = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        storage.store_ordered(value, ordering)
+    }
+
+    /// Returns `true` if this class declares at least one non-static `final` field.
+    #[inline]
+    #[must_use]
+    pub const fn has_final_instance_fields(&self) -> bool {
+        self.has_final_instance_fields
     }
 
     /// Get the object fields for this class.

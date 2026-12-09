@@ -1781,3 +1781,126 @@ fn barrier_elision_known_null_skips_card_and_non_fresh_relaxed_store_dirties_car
     assert_eq!(cards[0], 0, "non-fresh reference store must dirty card");
     Ok(())
 }
+
+static EXC_MATCH_ERROR_TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn mock_athrow_installs_orig(ctx: *mut FastJitContext, _bci: i32, _exc: i64) {
+    // SAFETY: `ctx` is our stack-allocated `FastJitContext` in the test below.
+    unsafe {
+        (*ctx).pending_exception = 0x1111;
+    }
+}
+
+extern "C" fn mock_exception_matches_returns_error(
+    ctx: *mut FastJitContext,
+    _class_ptr: *const u8,
+    _catch_idx: i32,
+) -> i32 {
+    // Replace pending exception with a linkage-error throwable (`0x2222`) and signal `-1`.
+    // SAFETY: `ctx` is our stack-allocated `FastJitContext` in the test below.
+    unsafe {
+        (*ctx).pending_exception = 0x2222;
+    }
+    -1
+}
+
+extern "C" fn mock_take_exception_records(ctx: *mut FastJitContext) -> i64 {
+    EXC_MATCH_ERROR_TAKEN.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `ctx` is our stack-allocated `FastJitContext` in the test below.
+    unsafe {
+        let exc = (*ctx).pending_exception.cast_signed();
+        (*ctx).pending_exception = 0;
+        exc
+    }
+}
+
+#[test]
+fn exception_matches_negative_error_unwinds_past_catch_all_handler() -> Result<()> {
+    use ristretto_classfile::attributes::ExceptionTableEntry;
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("ExcMatchErrorTest")?;
+    let missing_catch = pool.add_class("MissingCatchClass")?;
+    let code_idx = pool.add_utf8("Code")?;
+    let name_idx = pool.add_utf8("run")?;
+    let desc_idx = pool.add_utf8("()I")?;
+    // bci 0: aconst_null
+    // bci 1: athrow           (covered by both entry 0 [missing_catch] and entry 1 [catch-all])
+    // bci 2: pop              (handler for missing_catch -> returns 10)
+    // bci 3: bipush 10
+    // bci 5: ireturn
+    // bci 6: pop              (catch-all finally handler -> returns 20; MUST NOT RUN!)
+    // bci 7: bipush 20
+    // bci 9: ireturn
+    let code = vec![
+        Instruction::Aconst_null,
+        Instruction::Athrow,
+        Instruction::Pop,
+        Instruction::Bipush(10),
+        Instruction::Ireturn,
+        Instruction::Pop,
+        Instruction::Bipush(20),
+        Instruction::Ireturn,
+    ];
+    let method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: name_idx,
+        descriptor_index: desc_idx,
+        attributes: vec![Attribute::Code {
+            name_index: code_idx,
+            max_stack: 2,
+            max_locals: 0,
+            code,
+            exception_table: vec![
+                ExceptionTableEntry {
+                    range_pc: 0..2,
+                    handler_pc: 2,
+                    catch_type: missing_catch,
+                },
+                ExceptionTableEntry {
+                    range_pc: 0..2,
+                    handler_pc: 6,
+                    catch_type: 0,
+                },
+            ],
+            attributes: vec![],
+        }],
+    };
+    let cf = ClassFile {
+        access_flags: ClassAccessFlags::PUBLIC,
+        constant_pool: pool,
+        this_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        match *name {
+            symbols::ATHROW => *ptr = mock_athrow_installs_orig as *const u8,
+            symbols::EXCEPTION_MATCHES => *ptr = mock_exception_matches_returns_error as *const u8,
+            symbols::TAKE_EXCEPTION => *ptr = mock_take_exception_records as *const u8,
+            _ => {}
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let func = compiler.compile(&cf, &cf.methods[0], 0x1000, 0x2000, TEST_HEAP_ABI, &syms)?;
+    let zero_flag = 0u8;
+    let mut ctx = test_jit_context(&zero_flag);
+    EXC_MATCH_ERROR_TAKEN.store(0, Ordering::SeqCst);
+
+    // SAFETY: `ctx` is initialized for this synthetic exception-dispatch test.
+    let raw = unsafe { func.call_raw(&raw mut ctx, &[]) };
+    assert_eq!(raw, 0, "unwinding on catch resolution error must return 0");
+    assert_eq!(
+        ctx.pending_exception, 0x2222,
+        "new error installed by exception_matches must propagate"
+    );
+    assert_eq!(
+        EXC_MATCH_ERROR_TAKEN.load(Ordering::SeqCst),
+        0,
+        "catch-all handler must not execute when catch-type resolution fails"
+    );
+    Ok(())
+}

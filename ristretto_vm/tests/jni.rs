@@ -2746,3 +2746,276 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
 
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies jweak phantom-strength clearing after finalization and non-resurrecting IsSameObject under concurrent GC"
+)]
+async fn weak_global_ref_phantom_strength_and_non_resurrecting_is_same_object() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("FinalizableWeakProbe.java");
+    std::fs::write(
+        &src,
+        "
+import java.lang.ref.WeakReference;
+public class FinalizableWeakProbe {
+    public static volatile int finalized = 0;
+    public static volatile Object resurrected = null;
+    public static WeakReference<Object> javaWeak = null;
+    public static Object createAndTrack() {
+        FinalizableWeakProbe obj = new FinalizableWeakProbe();
+        javaWeak = new WeakReference<Object>(obj);
+        return obj;
+    }
+    @Override
+    protected void finalize() {
+        finalized++;
+        resurrected = this;
+    }
+    public static void releaseResurrected() {
+        resurrected = null;
+    }
+    public static boolean isJavaWeakCleared() {
+        return javaWeak != null && javaWeak.get() == null;
+    }
+}
+",
+    )?;
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".ristretto")
+        .join(if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "macos-aarch64"
+            } else {
+                "macos-x64"
+            }
+        } else if cfg!(target_os = "windows") {
+            "windows-x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "linux-aarch64"
+        } else {
+            "linux-x64"
+        })
+        .join("25");
+    let javac = home.join("bin").join("javac");
+    if javac.is_file() {
+        let status = Command::new(&javac)
+            .arg("-d")
+            .arg(dir.path())
+            .arg(&src)
+            .status()?;
+        assert!(
+            status.success(),
+            "javac failed compiling FinalizableWeakProbe"
+        );
+
+        let config = ConfigurationBuilder::new()
+            .class_path(ClassPath::from(&[dir.path().to_path_buf()]))
+            .build()?;
+        let vm = VM::new(config).await?;
+        let vm_ptr = vm.java_vm_ptr();
+
+        // 1. Create a finalizable object, track it with both Java WeakReference and JNI jweak,
+        //    then drop the local ref and run GC.
+        // SAFETY: `vm_ptr` is a valid live `JavaVM*` owned by `vm`.
+        let jweak_addr = unsafe {
+            let invoke = &*(*vm_ptr);
+            let mut env_raw: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+                JNI_OK
+            );
+            let env = env_raw.cast::<JNIEnv>();
+            let fns = &*(*env);
+            let cls_name = CString::new("FinalizableWeakProbe").expect("cstring");
+            let cls = (fns.find_class)(env, cls_name.as_ptr());
+            assert!(!cls.is_null());
+            let m_name = CString::new("createAndTrack").expect("cstring");
+            let m_sig = CString::new("()Ljava/lang/Object;").expect("cstring");
+            let mid = (fns.get_static_method_id)(env, cls, m_name.as_ptr(), m_sig.as_ptr());
+            assert!(!mid.is_null());
+            let obj = (fns.call_static_object_method)(env, cls, mid);
+            assert!(!obj.is_null());
+            let jweak = (fns.new_weak_global_ref)(env, obj);
+            assert!(!jweak.is_null());
+            assert_eq!((fns.is_same_object)(env, jweak, obj), JNI_TRUE);
+            assert_eq!((fns.is_same_object)(env, jweak, null_mut()), JNI_FALSE);
+            (fns.delete_local_ref)(env, obj);
+            (fns.delete_local_ref)(env, cls);
+            assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+            jweak.expose_provenance()
+        };
+
+        // Run GC until finalizer executes (and resurrects the object).
+        let probe_cls = vm.class("FinalizableWeakProbe").await?;
+        vm.garbage_collector().collect_full()?;
+        vm.garbage_collector().collect_full()?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while probe_cls.static_value("finalized")?.as_i32()? == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "FinalizableWeakProbe.finalize() did not run"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        // Java WeakReference MUST have been cleared BEFORE finalization, whereas JNI jweak
+        // (phantom-strength per JNI spec) MUST have survived finalization!
+        assert_eq!(
+            vm.invoke(
+                "FinalizableWeakProbe",
+                "isJavaWeakCleared()Z",
+                &[] as &[ristretto_classloader::Value]
+            )
+            .await?,
+            Some(ristretto_classloader::Value::from(true)),
+            "Java WeakReference must clear before finalization"
+        );
+        // SAFETY: `vm_ptr` and `jweak_addr` remain valid until `DeleteWeakGlobalRef`.
+        unsafe {
+            let invoke = &*(*vm_ptr);
+            let mut env_raw: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+                JNI_OK
+            );
+            let env = env_raw.cast::<JNIEnv>();
+            let fns = &*(*env);
+            let jweak = std::ptr::with_exposed_provenance_mut::<c_void>(jweak_addr);
+            assert_eq!(
+                (fns.is_same_object)(env, jweak, null_mut()),
+                JNI_FALSE,
+                "JNI jweak must NOT be cleared before/during finalization"
+            );
+            let upgraded = (fns.new_local_ref)(env, jweak);
+            assert!(
+                !upgraded.is_null(),
+                "JNI jweak must still upgrade to the finalized/resurrected object"
+            );
+            (fns.delete_local_ref)(env, upgraded);
+            assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+        }
+
+        // Now release the resurrected reference and collect again: finalize() will not run a
+        // second time, so jweak MUST now be cleared!
+        vm.invoke(
+            "FinalizableWeakProbe",
+            "releaseResurrected()V",
+            &[] as &[ristretto_classloader::Value],
+        )
+        .await?;
+        vm.garbage_collector().collect_full()?;
+        vm.garbage_collector().collect_full()?;
+
+        // SAFETY: `vm_ptr` and `jweak_addr` remain valid until `DeleteWeakGlobalRef`.
+        unsafe {
+            let invoke = &*(*vm_ptr);
+            let mut env_raw: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+                JNI_OK
+            );
+            let env = env_raw.cast::<JNIEnv>();
+            let fns = &*(*env);
+            let jweak = std::ptr::with_exposed_provenance_mut::<c_void>(jweak_addr);
+            assert_eq!(
+                (fns.is_same_object)(env, jweak, null_mut()),
+                JNI_TRUE,
+                "JNI jweak must clear after finalization completes and referent is unreachable"
+            );
+            assert!((fns.new_local_ref)(env, jweak).is_null());
+            (fns.delete_weak_global_ref)(env, jweak);
+            assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+        }
+    }
+
+    // 2. Non-resurrecting `IsSameObject`: hammering `IsSameObject(jweak, NULL)` and
+    //    `IsSameObject(jweak1, jweak2)` concurrently with full GCs must never prevent GC from
+    //    clearing the weak global references.
+    let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let vm_ptr = vm.java_vm_ptr();
+    // SAFETY: `vm_ptr` is a valid live `JavaVM*` owned by `vm`.
+    let (w1_addr, w2_addr) = unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        let cls_name = CString::new("java/lang/Object").expect("cstring");
+        let cls = (fns.find_class)(env, cls_name.as_ptr());
+        let obj = (fns.alloc_object)(env, cls);
+        let w1 = (fns.new_weak_global_ref)(env, obj);
+        let w2 = (fns.new_weak_global_ref)(env, obj);
+        assert_eq!((fns.is_same_object)(env, w1, w2), JNI_TRUE);
+        assert_eq!((fns.is_same_object)(env, w1, null_mut()), JNI_FALSE);
+        (fns.delete_local_ref)(env, obj);
+        (fns.delete_local_ref)(env, cls);
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+        (w1.expose_provenance(), w2.expose_provenance())
+    };
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_probe = Arc::clone(&stop);
+    let vm_addr = vm_ptr.expose_provenance();
+    let probe_thread = std::thread::spawn(move || {
+        let vm_p = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+        let w1 = std::ptr::with_exposed_provenance_mut::<c_void>(w1_addr);
+        let w2 = std::ptr::with_exposed_provenance_mut::<c_void>(w2_addr);
+        // SAFETY: `vm_p`, `w1`, `w2` remain alive until this thread joins below.
+        unsafe {
+            let invoke = &*(*vm_p);
+            let mut env_raw: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vm_p, &raw mut env_raw, null_mut()),
+                JNI_OK
+            );
+            let env = env_raw.cast::<JNIEnv>();
+            let fns = &*(*env);
+            while !stop_probe.load(std::sync::atomic::Ordering::Acquire) {
+                assert_eq!((fns.is_same_object)(env, w1, w2), JNI_TRUE);
+                if (fns.is_same_object)(env, w1, null_mut()) == JNI_TRUE {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!((invoke.detach_current_thread)(vm_p), JNI_OK);
+        }
+    });
+
+    for _ in 0..8 {
+        vm.garbage_collector().collect_full()?;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    probe_thread.join().expect("probe thread join");
+
+    // SAFETY: `vm_ptr`, `w1_addr`, and `w2_addr` remain valid until `DeleteWeakGlobalRef`.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        let w1 = std::ptr::with_exposed_provenance_mut::<c_void>(w1_addr);
+        let w2 = std::ptr::with_exposed_provenance_mut::<c_void>(w2_addr);
+        assert_eq!(
+            (fns.is_same_object)(env, w1, null_mut()),
+            JNI_TRUE,
+            "continuous IsSameObject(jweak, NULL) must not resurrect referent"
+        );
+        assert_eq!((fns.is_same_object)(env, w2, null_mut()), JNI_TRUE);
+        assert_eq!((fns.is_same_object)(env, w1, w2), JNI_TRUE);
+        (fns.delete_weak_global_ref)(env, w1);
+        (fns.delete_weak_global_ref)(env, w2);
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    Ok(())
+}

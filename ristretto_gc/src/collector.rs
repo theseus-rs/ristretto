@@ -1519,9 +1519,12 @@ impl GarbageCollector {
         cycle.prep_cursor = 0;
         // Activate SATB pre-write barrier AFTER all per-block mark bitmaps are zeroed across
         // all workers so zero mutator or marker can observe stale bits or race `clear_mark_bitmap`.
+        // Use `SeqCst` on `satb_active` so lock-free static-reference updates (`raw.store(SeqCst)`
+        // before unrooting old `GcObject` -> `satb_active.load(Acquire)`) cannot reorder past GC
+        // cycle startup.
         self.active_mark_barriers
             .store(MARK_BARRIERS_OPEN, Ordering::Release);
-        self.satb_active.store(1, Ordering::Release);
+        self.satb_active.store(1, Ordering::SeqCst);
 
         if let Some(started) = cycle.prep_started_at.take() {
             let elapsed = started.elapsed();

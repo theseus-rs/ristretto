@@ -196,13 +196,30 @@ impl ManagedBuffer {
     }
 
     fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
+        self.copy_to_ordered(offset, dst, Ordering::Relaxed)
+    }
+
+    fn copy_to_ordered(&self, offset: usize, dst: &mut [u8], ordering: Ordering) -> Option<()> {
         match self {
-            Self::External(backing) => backing.copy_to(offset, dst),
+            Self::External(backing) => {
+                backing.copy_to(offset, dst)?;
+                match ordering {
+                    Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst => {
+                        std::sync::atomic::fence(ordering);
+                    }
+                    _ => {}
+                }
+            }
             Self::Heap { blocks, len } => {
                 let end = offset.checked_add(dst.len())?;
                 if end > *len {
                     return None;
                 }
+                let load_ord = match ordering {
+                    Ordering::SeqCst => Ordering::SeqCst,
+                    Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+                    _ => Ordering::Relaxed,
+                };
                 let mut pos = offset;
                 let mut written = 0;
                 while written < dst.len() {
@@ -211,7 +228,7 @@ impl ManagedBuffer {
                     let word_idx = page_off / 8;
                     let lane = page_off % 8;
                     let chunk = (8 - lane).min(dst.len() - written);
-                    let word = blocks.get(page)?.0.get(word_idx)?.load(Ordering::Relaxed);
+                    let word = blocks.get(page)?.0.get(word_idx)?.load(load_ord);
                     let word_bytes = word.to_ne_bytes();
                     let src_slice = word_bytes.get(lane..lane + chunk)?;
                     let dst_slice = dst.get_mut(written..written + chunk)?;
@@ -219,19 +236,39 @@ impl ManagedBuffer {
                     pos += chunk;
                     written += chunk;
                 }
-                Some(())
             }
         }
+        Some(())
     }
 
     fn copy_from(&self, offset: usize, src: &[u8]) -> Option<()> {
+        self.copy_from_ordered(offset, src, Ordering::Relaxed)
+    }
+
+    fn copy_from_ordered(&self, offset: usize, src: &[u8], ordering: Ordering) -> Option<()> {
         match self {
-            Self::External(backing) => backing.copy_from(offset, src),
+            Self::External(backing) => {
+                match ordering {
+                    Ordering::Release | Ordering::AcqRel | Ordering::SeqCst => {
+                        std::sync::atomic::fence(ordering);
+                    }
+                    _ => {}
+                }
+                backing.copy_from(offset, src)?;
+                if matches!(ordering, Ordering::SeqCst) {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+            }
             Self::Heap { blocks, len } => {
                 let end = offset.checked_add(src.len())?;
                 if end > *len {
                     return None;
                 }
+                let store_ord = match ordering {
+                    Ordering::SeqCst => Ordering::SeqCst,
+                    Ordering::Release | Ordering::AcqRel => Ordering::Release,
+                    _ => Ordering::Relaxed,
+                };
                 let mut pos = offset;
                 let mut read = 0;
                 while read < src.len() {
@@ -244,7 +281,7 @@ impl ManagedBuffer {
                     let src_slice = src.get(read..read + chunk)?;
                     if lane == 0 && chunk == 8 {
                         let word = <[u8; 8]>::try_from(src_slice).ok()?;
-                        atom.store(u64::from_ne_bytes(word), Ordering::Relaxed);
+                        atom.store(u64::from_ne_bytes(word), store_ord);
                     } else {
                         // Use a CAS loop for partial-word updates so concurrent hardware atomic CAS
                         // on adjacent lanes in the same 64-bit word cannot be clobbered.
@@ -257,7 +294,7 @@ impl ManagedBuffer {
                             match atom.compare_exchange_weak(
                                 cur,
                                 next,
-                                Ordering::Relaxed,
+                                store_ord,
                                 Ordering::Relaxed,
                             ) {
                                 Ok(_) => break,
@@ -268,9 +305,9 @@ impl ManagedBuffer {
                     pos += chunk;
                     read += chunk;
                 }
-                Some(())
             }
         }
+        Some(())
     }
 
     fn fill(&self, offset: usize, len: usize, value: u8) -> Option<()> {
@@ -325,6 +362,19 @@ impl ManagedBuffer {
     where
         F: FnOnce(&[u8]) -> R,
     {
+        self.read_with_ordering(offset, len, Ordering::Relaxed, f)
+    }
+
+    fn read_with_ordering<F, R>(
+        &self,
+        offset: usize,
+        len: usize,
+        ordering: Ordering,
+        f: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
         let end = offset.checked_add(len)?;
         if end > self.len() {
             return None;
@@ -335,13 +385,13 @@ impl ManagedBuffer {
         if len <= 16 {
             let mut stack_buf = [0u8; 16];
             let slice = stack_buf.get_mut(..len)?;
-            self.copy_to(offset, slice)?;
+            self.copy_to_ordered(offset, slice, ordering)?;
             return Some(f(slice));
         }
         let mut buf = Vec::new();
         buf.try_reserve_exact(len).ok()?;
         buf.resize(len, 0);
-        self.copy_to(offset, &mut buf)?;
+        self.copy_to_ordered(offset, &mut buf, ordering)?;
         Some(f(&buf))
     }
 
@@ -481,6 +531,20 @@ impl ManagedBuffer {
         Some(())
     }
 
+    fn copy_from_ordered(&mut self, offset: usize, src: &[u8], ordering: Ordering) -> Option<()> {
+        match ordering {
+            Ordering::Release | Ordering::AcqRel | Ordering::SeqCst => {
+                std::sync::atomic::fence(ordering);
+            }
+            _ => {}
+        }
+        self.copy_from(offset, src)?;
+        if matches!(ordering, Ordering::SeqCst) {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        Some(())
+    }
+
     fn fill(&mut self, offset: usize, len: usize, value: u8) -> Option<()> {
         let end = offset.checked_add(len)?;
         let destination = self.0.get_mut(offset..end)?;
@@ -494,6 +558,26 @@ impl ManagedBuffer {
     {
         let end = offset.checked_add(len)?;
         self.0.get(offset..end).map(f)
+    }
+
+    fn read_with_ordering<F, R>(
+        &self,
+        offset: usize,
+        len: usize,
+        ordering: Ordering,
+        f: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let value = self.read_with(offset, len, f)?;
+        match ordering {
+            Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst => {
+                std::sync::atomic::fence(ordering);
+            }
+            _ => {}
+        }
+        Some(value)
     }
 
     fn compare_exchange<const N: usize>(
@@ -1023,6 +1107,22 @@ impl NativeMemory {
     where
         F: FnOnce(&[u8]) -> R,
     {
+        self.read_with_ordering(address, len, Ordering::Relaxed, f)
+    }
+
+    /// Reads `len` bytes through closure `f` with the requested atomic memory [`Ordering`],
+    /// atomically distinguishing live managed hits, partially out-of-bounds accesses, freed
+    /// managed ranges, and truly unmanaged addresses.
+    pub fn read_with_ordering<F, R>(
+        &self,
+        address: i64,
+        len: usize,
+        ordering: Ordering,
+        f: F,
+    ) -> NativeAccessResult<R>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
         if len == 0 {
             return NativeAccessResult::Managed(f(&[]));
         }
@@ -1030,7 +1130,7 @@ impl NativeMemory {
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
             let buf = buf_lock.read();
-            if let Some(value) = buf.read_with(offset, len, f) {
+            if let Some(value) = buf.read_with_ordering(offset, len, ordering, f) {
                 return NativeAccessResult::Managed(value);
             }
         }
@@ -1078,6 +1178,17 @@ impl NativeMemory {
     /// Writes `data` starting at `address`, atomically classifying active, OOB, freed, and
     /// unmanaged address ranges.
     pub fn write_bytes_with_status(&self, address: i64, data: &[u8]) -> NativeAccessResult<()> {
+        self.write_bytes_with_ordering(address, data, Ordering::Relaxed)
+    }
+
+    /// Writes `data` starting at `address` with the requested atomic memory [`Ordering`],
+    /// atomically classifying active, OOB, freed, and unmanaged address ranges.
+    pub fn write_bytes_with_ordering(
+        &self,
+        address: i64,
+        data: &[u8],
+        ordering: Ordering,
+    ) -> NativeAccessResult<()> {
         if data.is_empty() {
             return NativeAccessResult::Managed(());
         }
@@ -1085,11 +1196,25 @@ impl NativeMemory {
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
             #[cfg(not(target_family = "wasm"))]
-            let buf = buf_lock.write();
+            {
+                if matches!(data.len(), 1 | 2 | 4 | 8) && offset.is_multiple_of(data.len()) {
+                    let buf = buf_lock.read();
+                    if buf.copy_from_ordered(offset, data, ordering).is_some() {
+                        return NativeAccessResult::Managed(());
+                    }
+                } else {
+                    let buf = buf_lock.write();
+                    if buf.copy_from_ordered(offset, data, ordering).is_some() {
+                        return NativeAccessResult::Managed(());
+                    }
+                }
+            }
             #[cfg(target_family = "wasm")]
-            let mut buf = buf_lock.write();
-            if buf.copy_from(offset, data).is_some() {
-                return NativeAccessResult::Managed(());
+            {
+                let mut buf = buf_lock.write();
+                if buf.copy_from_ordered(offset, data, ordering).is_some() {
+                    return NativeAccessResult::Managed(());
+                }
             }
         }
         self.classify_miss_locked(&guard, address, data.len())

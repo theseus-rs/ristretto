@@ -249,9 +249,17 @@ impl FlatWeak {
         Self { collector, slot }
     }
 
-    /// Returns true if this weak reference still points to `target_header`.
+    /// Returns true if this weak reference still points to `target_header`, without resurrecting
+    /// the referent during concurrent marking.
     #[must_use]
     pub fn refers_to(&self, target_header: *mut ObjectHeader) -> bool {
+        if target_header.is_null() {
+            return self.is_cleared();
+        }
+        let gc = self.collector.upgrade();
+        let _guard = gc
+            .as_ref()
+            .and_then(|gc| gc.satb_is_active().then(|| gc.reference_processing_lock()));
         if self.slot.cleared.load(Ordering::Acquire) {
             return false;
         }
@@ -259,9 +267,14 @@ impl FlatWeak {
         !current.is_null() && current == target_header
     }
 
-    /// Returns true if this weak reference has been cleared.
+    /// Returns true if this weak reference has been cleared, without resurrecting the referent
+    /// during concurrent marking.
     #[must_use]
     pub fn is_cleared(&self) -> bool {
+        let gc = self.collector.upgrade();
+        let _guard = gc
+            .as_ref()
+            .and_then(|gc| gc.satb_is_active().then(|| gc.reference_processing_lock()));
         self.slot.cleared.load(Ordering::Acquire)
             || self.slot.target.load(Ordering::Acquire).is_null()
     }
@@ -293,6 +306,48 @@ impl FlatWeak {
             if !header.is_null() {
                 gc.shade_for_resurrection(header);
             }
+        }
+    }
+
+    /// Returns true if `self` and `other` refer to the same heap object (or both have been
+    /// cleared), without resurrecting either referent during concurrent marking.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        let load_raw = |slot: &WeakSlot| -> *mut ObjectHeader {
+            if slot.cleared.load(Ordering::Acquire) {
+                std::ptr::null_mut()
+            } else {
+                slot.target.load(Ordering::Acquire)
+            }
+        };
+        let gc_a = self.collector.upgrade();
+        let gc_b = other.collector.upgrade();
+        match (gc_a, gc_b) {
+            (Some(a), Some(b)) if Arc::ptr_eq(&a, &b) => {
+                let _guard = a.satb_is_active().then(|| a.reference_processing_lock());
+                load_raw(&self.slot) == load_raw(&other.slot)
+            }
+            (Some(a), Some(b)) => {
+                // Distinct collectors can only compare equal if both weak handles are cleared.
+                let a_cleared = {
+                    let _guard = a.satb_is_active().then(|| a.reference_processing_lock());
+                    load_raw(&self.slot).is_null()
+                };
+                let b_cleared = {
+                    let _guard = b.satb_is_active().then(|| b.reference_processing_lock());
+                    load_raw(&other.slot).is_null()
+                };
+                a_cleared && b_cleared
+            }
+            (Some(a), None) => {
+                let _guard = a.satb_is_active().then(|| a.reference_processing_lock());
+                load_raw(&self.slot).is_null() && load_raw(&other.slot).is_null()
+            }
+            (None, Some(b)) => {
+                let _guard = b.satb_is_active().then(|| b.reference_processing_lock());
+                load_raw(&self.slot).is_null() && load_raw(&other.slot).is_null()
+            }
+            (None, None) => load_raw(&self.slot) == load_raw(&other.slot),
         }
     }
 
@@ -337,6 +392,7 @@ impl FlatWeak {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TYPE_ID_BYTE_ARRAY;
     use crate::collector::GarbageCollector;
 
     #[test]
@@ -377,5 +433,88 @@ mod tests {
 
         gc.unroot_flat_header(root, header);
         gc.stop().expect("stop");
+    }
+
+    #[test]
+    fn test_flat_weak_refers_to_is_cleared_and_same_target() {
+        let gc1 = GarbageCollector::new();
+        let gc2 = GarbageCollector::new();
+        let (h1, r1) = gc1
+            .alloc_flat_zeroed_rooted(32, TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("alloc h1");
+        let (h2, r2) = gc1
+            .alloc_flat_zeroed_rooted(32, TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("alloc h2");
+        let (h3, r3) = gc2
+            .alloc_flat_zeroed_rooted(32, TYPE_ID_BYTE_ARRAY, 16, 0)
+            .expect("alloc h3");
+
+        // SAFETY: `h1` is a live rooted flat header in `gc1`.
+        let w1a = unsafe { FlatWeak::new(Arc::downgrade(&gc1), h1, ReferenceKind::Weak) };
+        // SAFETY: `h1` is a live rooted flat header in `gc1`.
+        let w1b = unsafe { FlatWeak::new(Arc::downgrade(&gc1), h1, ReferenceKind::Weak) };
+        // SAFETY: `h2` is a live rooted flat header in `gc1`.
+        let w2 = unsafe { FlatWeak::new(Arc::downgrade(&gc1), h2, ReferenceKind::Weak) };
+        // SAFETY: `h3` is a live rooted flat header in `gc2`.
+        let w3 = unsafe { FlatWeak::new(Arc::downgrade(&gc2), h3, ReferenceKind::Weak) };
+        // SAFETY: null target header is explicitly allowed by `FlatWeak::new`.
+        let w3_cleared = unsafe {
+            FlatWeak::new(
+                Arc::downgrade(&gc2),
+                std::ptr::null_mut(),
+                ReferenceKind::Weak,
+            )
+        };
+        // SAFETY: null target header is explicitly allowed by `FlatWeak::new`.
+        let w_null = unsafe {
+            FlatWeak::new(
+                Arc::downgrade(&gc1),
+                std::ptr::null_mut(),
+                ReferenceKind::Weak,
+            )
+        };
+
+        assert!(!w1a.is_cleared());
+        assert!(w_null.is_cleared());
+        assert!(w1a.refers_to(h1));
+        assert!(!w1a.refers_to(h2));
+        assert!(!w1a.refers_to(std::ptr::null_mut()));
+        assert!(w_null.refers_to(std::ptr::null_mut()));
+        assert!(!w_null.refers_to(h1));
+
+        // Same collector comparisons.
+        assert!(w1a.same_target(&w1b));
+        assert!(!w1a.same_target(&w2));
+        assert!(!w1a.same_target(&w_null));
+
+        // Distinct collector comparisons.
+        assert!(!w1a.same_target(&w3));
+        assert!(!w_null.same_target(&w3));
+        assert!(w_null.same_target(&w3_cleared));
+
+        // Dropped/detached collector cases: (Some, None), (None, Some), (None, None).
+        // SAFETY: `h1` remains live and rooted until the end of this test.
+        let w_dead_live = unsafe { FlatWeak::new(Weak::new(), h1, ReferenceKind::Weak) };
+        // SAFETY: null target header is explicitly allowed by `FlatWeak::new`.
+        let w_dead_cleared =
+            unsafe { FlatWeak::new(Weak::new(), std::ptr::null_mut(), ReferenceKind::Weak) };
+        assert!(!w1a.same_target(&w_dead_cleared));
+        assert!(w_null.same_target(&w_dead_cleared));
+        assert!(!w_dead_cleared.same_target(&w1a));
+        assert!(w_dead_cleared.same_target(&w_null));
+        assert!(w_dead_cleared.same_target(&w_dead_cleared));
+        assert!(!w_dead_live.same_target(&w_dead_cleared));
+        w_dead_live.clear();
+        assert!(w_dead_live.same_target(&w_dead_cleared));
+
+        w1a.clear();
+        assert!(w1a.is_cleared());
+        assert!(!w1a.refers_to(h1));
+        assert!(w1a.refers_to(std::ptr::null_mut()));
+        assert!(w1a.same_target(&w_null));
+
+        gc1.unroot_flat_header(r1, h1);
+        gc1.unroot_flat_header(r2, h2);
+        gc2.unroot_flat_header(r3, h3);
     }
 }

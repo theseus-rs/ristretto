@@ -17,6 +17,7 @@ use crate::local_variables::FrameValue;
 use crate::method_ref_cache::MethodRefEntry;
 use crate::reference_cache::ClassReferences;
 use crate::{LocalVariables, OperandStack, Result, Thread};
+use ristretto_classfile::CONSTRUCTOR_NAME;
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_gc::{GarbageCollector, ObjectHeader};
@@ -152,6 +153,7 @@ pub struct Frame {
     class: Arc<Class>,
     method: Arc<Method>,
     class_file_ptr: usize,
+    freeze_final_fields: bool,
     instruction_index: AtomicUsize,
     invalid_program_counter: AtomicUsize,
     method_refs: OnceLock<Arc<ClassReferences<MethodRefEntry>>>,
@@ -365,11 +367,14 @@ impl Frame {
     /// operand stack. The thread owns interpreter storage separately.
     pub fn new(thread: &Weak<Thread>, class: &Arc<Class>, method: &Arc<Method>) -> Self {
         let class_file_ptr = Self::resolve_class_file_ptr(class, method);
+        let freeze_final_fields =
+            method.name() == CONSTRUCTOR_NAME && class.has_final_instance_fields();
         Self {
             thread: thread.clone(),
             class: class.clone(),
             method: method.clone(),
             class_file_ptr,
+            freeze_final_fields,
             instruction_index: AtomicUsize::new(0),
             invalid_program_counter: AtomicUsize::new(0),
             method_refs: OnceLock::new(),
@@ -407,7 +412,16 @@ impl Frame {
         if !Arc::ptr_eq(&self.method, method) {
             self.method = method.clone();
         }
+        self.freeze_final_fields =
+            method.name() == CONSTRUCTOR_NAME && class.has_final_instance_fields();
         self.instruction_index.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if normal exit from this frame must execute a JLS §17.5 `final`-field
+    /// freeze fence (`Release` / `StoreStore`).
+    #[inline]
+    pub(crate) const fn freeze_final_fields(&self) -> bool {
+        self.freeze_final_fields
     }
 
     /// Rebind this frame to a carrier thread after thawing a continuation.

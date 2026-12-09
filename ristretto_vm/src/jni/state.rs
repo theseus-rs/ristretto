@@ -191,6 +191,18 @@ impl JniEnvBox {
         )
     }
 
+    /// Resolves a JNI object reference for identity comparison without resurrecting weak global
+    /// referents during concurrent GC marking.
+    pub(crate) fn resolve_identity(&self, handle: jobject) -> super::references::RefIdentity {
+        let local = self.local_refs.lock();
+        super::references::resolve_identity(
+            &local,
+            &self.runtime.global_refs,
+            &self.runtime.weak_global_refs,
+            handle,
+        )
+    }
+
     /// Resolves a JNI object reference into a `Value` (`Value::Object(None)` for `NULL` or cleared
     /// weak global).
     pub(crate) fn resolve_value(&self, handle: jobject) -> Value {

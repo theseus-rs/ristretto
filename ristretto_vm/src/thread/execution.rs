@@ -1006,6 +1006,15 @@ impl Thread {
                 match self.debug_before_instruction(base_depth).await? {
                     DebugStepOutcome::Continue => {}
                     DebugStepOutcome::ForceEarlyReturn(value) => {
+                        if self
+                            .stack
+                            .read()
+                            .entries
+                            .last()
+                            .is_some_and(|entry| entry.frame.freeze_final_fields())
+                        {
+                            std::sync::atomic::fence(Ordering::Release);
+                        }
                         let (has_return_type, monitor_result) = if let Ok(vm) = self.vm() {
                             self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
                         } else {

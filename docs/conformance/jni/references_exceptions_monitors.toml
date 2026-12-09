@@ -57,3 +57,14 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "IsVirtualThread (JNI 21+) distinguishes virtual threads from platform threads, non-Thread objects, and null."
+
+[[case]]
+id = "JNI.RT.WEAK_GLOBAL_FINALIZATION_AND_IDENTITY"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_jweak.c"]
+isolated = true
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JNI weak global references (jweak) survive until after finalization (outliving Java WeakReference), clear once finalization completes, and IsSameObject compares jweak without resurrecting referents."

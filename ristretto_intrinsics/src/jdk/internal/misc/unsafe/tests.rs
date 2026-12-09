@@ -1102,3 +1102,220 @@ async fn test_unsafe_gates_raw_host_memory_access() -> Result<()> {
     drop(host_buf);
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies volatile, acquire/release, opaque, and ordered accesses on primitive/reference arrays and unaligned byte views"
+)]
+async fn test_unsafe_ordered_primitive_and_reference_array_access() -> Result<()> {
+    let (vm, thread) = crate::test::java25_thread().await?;
+    let gc = vm.garbage_collector();
+
+    // 1. int[] volatile / acquire / release / opaque / sun.misc.Unsafe putOrderedInt
+    let int_array = Value::try_new_object(gc, Reference::from(vec![0i32; 4]))?;
+    let int_base = i64::from(
+        array_base_offset_0(
+            thread.clone(),
+            Parameters::new(vec![thread.class("[I").await?.to_object(&thread).await?]),
+        )?
+        .expect("base")
+        .as_i32()?,
+    );
+    let int_scale = i64::from(
+        array_index_scale_0(
+            thread.clone(),
+            Parameters::new(vec![thread.class("[I").await?.to_object(&thread).await?]),
+        )
+        .await?
+        .expect("scale")
+        .as_i32()?,
+    );
+    let idx1 = int_base + int_scale;
+
+    put_int_volatile(
+        thread.clone(),
+        Parameters::new(vec![int_array.clone(), Value::Long(idx1), Value::Int(111)]),
+    )
+    .await?;
+    assert_eq!(
+        get_int_volatile(
+            thread.clone(),
+            Parameters::new(vec![int_array.clone(), Value::Long(idx1)]),
+        )
+        .await?,
+        Some(Value::Int(111))
+    );
+
+    put_int_release(
+        thread.clone(),
+        Parameters::new(vec![int_array.clone(), Value::Long(idx1), Value::Int(222)]),
+    )
+    .await?;
+    assert_eq!(
+        get_int_acquire(
+            thread.clone(),
+            Parameters::new(vec![int_array.clone(), Value::Long(idx1)]),
+        )
+        .await?,
+        Some(Value::Int(222))
+    );
+
+    put_int_opaque(
+        thread.clone(),
+        Parameters::new(vec![int_array.clone(), Value::Long(idx1), Value::Int(333)]),
+    )
+    .await?;
+    assert_eq!(
+        get_int_opaque(
+            thread.clone(),
+            Parameters::new(vec![int_array.clone(), Value::Long(idx1)]),
+        )
+        .await?,
+        Some(Value::Int(333))
+    );
+
+    crate::sun::misc::r#unsafe::put_ordered_int(
+        thread.clone(),
+        Parameters::new(vec![int_array.clone(), Value::Long(idx1), Value::Int(444)]),
+    )
+    .await?;
+    assert_eq!(
+        get_int_volatile(
+            thread.clone(),
+            Parameters::new(vec![int_array, Value::Long(idx1)]),
+        )
+        .await?,
+        Some(Value::Int(444))
+    );
+
+    // 2. byte[] aligned and UNALIGNED volatile/release/acquire 64-bit accesses (no tearing).
+    let byte_array = Value::try_new_object(gc, Reference::from(vec![0i8; 24]))?;
+    let byte_base = i64::from(
+        array_base_offset_0(
+            thread.clone(),
+            Parameters::new(vec![thread.class("[B").await?.to_object(&thread).await?]),
+        )?
+        .expect("base")
+        .as_i32()?,
+    );
+    let unaligned_off = byte_base + 3;
+    let pattern_a = 0x1122_3344_5566_7788u64.cast_signed();
+    put_long_volatile(
+        thread.clone(),
+        Parameters::new(vec![
+            byte_array.clone(),
+            Value::Long(unaligned_off),
+            Value::Long(pattern_a),
+        ]),
+    )
+    .await?;
+    assert_eq!(
+        get_long_volatile(
+            thread.clone(),
+            Parameters::new(vec![byte_array.clone(), Value::Long(unaligned_off)]),
+        )
+        .await?,
+        Some(Value::Long(pattern_a))
+    );
+
+    // Concurrent multi-threaded 64-bit volatile writes/reads at an unaligned byte[] offset:
+    // must observe only complete pattern_a or pattern_b with zero torn words.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let pattern_b = 0xAABB_CCDD_EEFF_0011u64.cast_signed();
+        let arr_writer = byte_array.clone();
+        let arr_reader = byte_array.clone();
+        let t_writer = thread.clone();
+        let t_reader = thread.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..2000 {
+                let v = if i % 2 == 0 { pattern_a } else { pattern_b };
+                put_long_volatile(
+                    t_writer.clone(),
+                    Parameters::new(vec![
+                        arr_writer.clone(),
+                        Value::Long(unaligned_off),
+                        Value::Long(v),
+                    ]),
+                )
+                .await?;
+            }
+            Ok::<_, ristretto_types::Error>(())
+        });
+        let reader = tokio::spawn(async move {
+            for _ in 0..2000 {
+                let v = get_long_volatile(
+                    t_reader.clone(),
+                    Parameters::new(vec![arr_reader.clone(), Value::Long(unaligned_off)]),
+                )
+                .await?
+                .expect("long")
+                .as_i64()?;
+                assert!(
+                    v == pattern_a || v == pattern_b,
+                    "torn 64-bit volatile read at unaligned byte[] offset: {v:#x}"
+                );
+            }
+            Ok::<_, ristretto_types::Error>(())
+        });
+        writer.await.expect("writer join")?;
+        reader.await.expect("reader join")?;
+    }
+
+    // 3. Object[] volatile / acquire / release / opaque / putOrderedObject.
+    let obj_class = thread.class("java/lang/Object").await?;
+    let obj_arr_class = thread.class("[Ljava/lang/Object;").await?;
+    let elem1 = Value::from_object(gc, Object::new(obj_class.clone())?);
+    let elem2 = Value::from_object(gc, Object::new(obj_class)?);
+    let obj_array = Value::try_new_object(
+        gc,
+        Reference::try_from((obj_arr_class.clone(), vec![Value::Object(None); 2]))?,
+    )?;
+    let ref_base = i64::from(
+        array_base_offset_0(
+            thread.clone(),
+            Parameters::new(vec![obj_arr_class.to_object(&thread).await?]),
+        )?
+        .expect("base")
+        .as_i32()?,
+    );
+    put_reference_volatile(
+        thread.clone(),
+        Parameters::new(vec![
+            obj_array.clone(),
+            Value::Long(ref_base),
+            elem1.clone(),
+        ]),
+    )
+    .await?;
+    let got1 = get_reference_acquire(
+        thread.clone(),
+        Parameters::new(vec![obj_array.clone(), Value::Long(ref_base)]),
+    )
+    .await?
+    .expect("ref1");
+    assert!(
+        matches!((&got1, &elem1), (Value::Object(Some(a)), Value::Object(Some(b))) if a.ptr_eq(b))
+    );
+
+    crate::sun::misc::r#unsafe::put_ordered_object(
+        thread.clone(),
+        Parameters::new(vec![
+            obj_array.clone(),
+            Value::Long(ref_base),
+            elem2.clone(),
+        ]),
+    )
+    .await?;
+    let got2 = get_reference_volatile(
+        thread,
+        Parameters::new(vec![obj_array, Value::Long(ref_base)]),
+    )
+    .await?
+    .expect("ref2");
+    assert!(
+        matches!((&got2, &elem2), (Value::Object(Some(a)), Value::Object(Some(b))) if a.ptr_eq(b))
+    );
+    Ok(())
+}

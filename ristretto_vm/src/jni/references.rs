@@ -373,8 +373,12 @@ struct WeakGlobalRefTableInner {
 
 impl WeakGlobalRefTable {
     /// Creates a new weak global reference for `gc_obj`.
+    ///
+    /// Per the JNI specification, weak global references are functionally weaker than soft/weak
+    /// references and finalization: they remain upgradeable until finalization has completed
+    /// (phantom-strength clearing), matching [`ReferenceKind::Phantom`].
     pub(crate) fn add(&self, gc_obj: &GcObject) -> jobject {
-        let weak = GcObjectWeak::new(gc_obj, ReferenceKind::Weak);
+        let weak = GcObjectWeak::new(gc_obj, ReferenceKind::Phantom);
         let mut inner = self.inner.write();
         if let Some(index) = inner.free.pop()
             && let Some(slot) = inner.slots.get_mut(index)
@@ -406,6 +410,22 @@ impl WeakGlobalRefTable {
             return None;
         }
         slot.weak.as_ref().and_then(GcObjectWeak::upgrade)
+    }
+
+    /// Returns a cloned [`GcObjectWeak`] handle without upgrading or resurrecting its referent.
+    /// Returns `None` if `handle` is not a valid allocated weak global reference.
+    #[must_use]
+    pub(crate) fn get_weak(&self, handle: jobject) -> Option<GcObjectWeak> {
+        let decoded = decode_handle(handle)?;
+        if decoded.kind != RefKind::WeakGlobal {
+            return None;
+        }
+        let inner = self.inner.read();
+        let slot = inner.slots.get(decoded.index)?;
+        if slot.generation != decoded.generation {
+            return None;
+        }
+        slot.weak.clone()
     }
 
     /// Returns `true` if `handle` is an allocated weak global reference (even if its referent was
@@ -477,6 +497,37 @@ pub(crate) fn classify_ref(
         RefKind::Global if global.is_valid(handle) => JObjectRefType::Global,
         RefKind::WeakGlobal if weak.is_valid(handle) => JObjectRefType::WeakGlobal,
         _ => JObjectRefType::Invalid,
+    }
+}
+
+/// Non-resurrecting resolved identity of a JNI object handle for `IsSameObject`.
+pub(crate) enum RefIdentity {
+    Null,
+    Strong(GcObject),
+    Weak(GcObjectWeak),
+}
+
+/// Resolves any JNI handle without resurrecting weak global referents during concurrent marking.
+#[must_use]
+pub(crate) fn resolve_identity(
+    local: &LocalRefTable,
+    global: &GlobalRefTable,
+    weak: &WeakGlobalRefTable,
+    handle: jobject,
+) -> RefIdentity {
+    let Some(decoded) = decode_handle(handle) else {
+        return RefIdentity::Null;
+    };
+    match decoded.kind {
+        RefKind::Local => local
+            .get(handle)
+            .map_or(RefIdentity::Null, RefIdentity::Strong),
+        RefKind::Global => global
+            .get(handle)
+            .map_or(RefIdentity::Null, RefIdentity::Strong),
+        RefKind::WeakGlobal => weak
+            .get_weak(handle)
+            .map_or(RefIdentity::Null, RefIdentity::Weak),
     }
 }
 

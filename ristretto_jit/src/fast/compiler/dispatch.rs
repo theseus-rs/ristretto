@@ -532,6 +532,12 @@ fn emit_instruction(
             builder.ins().jump(emit.return_block, &[BlockArg::Value(v)]);
         }
         Instruction::Return => {
+            if emit.emit_final_freeze {
+                // JLS §17.5: freeze instance `final` fields before normal `<init>` exit so
+                // weakly ordered architectures (AArch64 / RISC-V) cannot reorder final-field
+                // stores past publication of `this`.
+                builder.ins().fence();
+            }
             let zero = builder.ins().iconst(types::I64, 0);
             emit.return_emitted = true;
             builder

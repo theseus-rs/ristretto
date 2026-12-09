@@ -78,7 +78,15 @@ impl GarbageCollector {
             Err(Error::OutOfMemory) => {}
             Err(err) => return Err(err),
         }
-        self.make_room_async(aligned).await?;
+        if self.config.max_heap_bytes == usize::MAX {
+            // Unbounded heap hit an OS/arena allocation failure: clear all softly-reachable
+            // references before retrying or throwing `OutOfMemoryError`.
+            self.retire_idle_and_self_tlabs();
+            self.collect_full_async().await?;
+            self.collect_full_async().await?;
+        } else {
+            self.make_room_async(aligned).await?;
+        }
         self.alloc_flat_raw(aligned, type_id, aux, extra_flags, false, true)
     }
 
@@ -912,6 +920,12 @@ impl GarbageCollector {
             return Ok(());
         }
         if size > limit {
+            // Even when a single allocation exceeds `max_heap_bytes`, run full GC first so all
+            // softly-reachable `SoftReference`s are guaranteed to be cleared before
+            // `OutOfMemoryError` is thrown (per `java.lang.ref.SoftReference` specification).
+            self.retire_idle_and_self_tlabs();
+            self.collect_full()?;
+            self.collect_full()?;
             return Err(Error::OutOfMemory);
         }
         if self
@@ -937,6 +951,7 @@ impl GarbageCollector {
     }
 
     fn make_room_recovery(&self, size: usize, limit: usize) -> Result<()> {
+        self.retire_idle_and_self_tlabs();
         // Try young collection first if we haven't already; then full collection.
         self.run_collection_to_completion(CollectionKind::Young)?;
         if self
@@ -986,6 +1001,12 @@ impl GarbageCollector {
             return Ok(());
         }
         if size > limit {
+            // Even when a single allocation exceeds `max_heap_bytes`, run full GC first so all
+            // softly-reachable `SoftReference`s are guaranteed to be cleared before
+            // `OutOfMemoryError` is thrown (per `java.lang.ref.SoftReference` specification).
+            self.retire_idle_and_self_tlabs();
+            self.collect_full_async().await?;
+            self.collect_full_async().await?;
             return Err(Error::OutOfMemory);
         }
         let _measure = self
@@ -1003,6 +1024,7 @@ impl GarbageCollector {
     }
 
     async fn make_room_async_recovery(&self, size: usize, limit: usize) -> Result<()> {
+        self.retire_idle_and_self_tlabs();
         self.collect_full_async().await?;
         if self
             .managed_bytes
