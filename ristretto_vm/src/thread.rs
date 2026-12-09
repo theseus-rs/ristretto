@@ -17,7 +17,13 @@ mod verification;
 use crate::Error::InternalError;
 use crate::JavaError::{RuntimeException, StackOverflowError};
 use crate::configuration::{DEFAULT_MAX_JAVA_STACK_SIZE, JAVA_STACK_SLOT_SIZE};
+use crate::field_ref_cache::FieldRefEntry;
+use crate::flat_fast::AllocRefEntry;
+use crate::frame::fast_dispatch::{InlineTargetKind, resolve_inline_call_target};
 use crate::frame::{BatchExit, CallParameters, FrameState, MethodCall};
+use crate::local_variables::FrameValue;
+use crate::method_ref_cache::{InvokeKind, MethodRefEntry};
+use crate::reference_cache::ClassReferences;
 use crate::{Frame, Result, VM};
 use continuation::MountedContinuation;
 pub(crate) use continuation::clear_registry as clear_continuations;
@@ -25,6 +31,7 @@ use explicit_monitors::ExplicitMonitors;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::{JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, Value};
+use ristretto_gc::GarbageCollector;
 use ristretto_types::native_memory::ScopedAccess;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -49,6 +56,21 @@ pub(crate) struct InstructionBudget<'a> {
 }
 
 impl InstructionBudget<'_> {
+    /// Remaining bytecodes before this thread must yield to the Tokio runtime.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn remaining(&self) -> usize {
+        self.remaining as usize
+    }
+
+    /// Account for `count` executed bytecodes in bulk.
+    #[inline]
+    pub(crate) fn consume(&mut self, count: usize) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.consumed = self.consumed.saturating_add(count);
+        self.remaining = self.remaining.saturating_sub(count);
+    }
+
     /// The caller must stop dispatch when this returns true, before executing that bytecode.
     #[inline]
     #[must_use]
@@ -127,16 +149,142 @@ impl Drop for MethodMonitor {
     }
 }
 
+const CLASS_REF_SETS: usize = 64;
+const CLASS_REF_SLOTS: usize = CLASS_REF_SETS * 2;
+const CACHED_FRAME_SETS: usize = 64;
+const CACHED_FRAME_SLOTS: usize = CACHED_FRAME_SETS * 2;
+
+/// Result of completing an inline synchronous frame return.
 #[derive(Debug)]
-struct StackEntry {
-    frame: Arc<Frame>,
-    state: Option<FrameState>,
+pub(crate) enum InlineReturnOutcome {
+    /// Popped callee and pushed return value onto caller frame.
+    ResumedCaller,
+    /// Popped root frame of the current `Thread::execute` invocation.
+    CompletedRoot(Option<Value>),
+}
+
+#[inline]
+const fn ptr_set_base(ptr: usize) -> usize {
+    let set = ((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u8;
+    (set as usize) * 2
+}
+
+/// Cached constant-pool reference tables for one `(class, class_file)` pair on this thread.
+#[derive(Debug)]
+pub(crate) struct ClassRefBundle {
+    pub(crate) class_file_ptr: usize,
+    pub(crate) method_refs: Arc<ClassReferences<MethodRefEntry>>,
+    pub(crate) field_refs: Arc<ClassReferences<FieldRefEntry>>,
+    pub(crate) alloc_refs: Arc<ClassReferences<AllocRefEntry>>,
+}
+
+#[derive(Debug)]
+struct ClassRefTable {
+    epoch: u64,
+    slots: [Option<ClassRefBundle>; CLASS_REF_SLOTS],
+}
+
+impl ClassRefTable {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, vm_epoch: u64) {
+        if self.epoch != vm_epoch {
+            self.epoch = vm_epoch;
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, vm: &VM, class: &Arc<Class>, method: &Arc<Method>) -> usize {
+        let cf_ptr = Frame::resolve_class_file_ptr(class, method);
+        let base = ptr_set_base(cf_ptr);
+        if let Some(Some(bundle)) = self.slots.get(base)
+            && bundle.class_file_ptr == cf_ptr
+            && !bundle.method_refs.is_invalidated()
+        {
+            return base;
+        }
+        let way1 = base + 1;
+        if let Some(Some(bundle)) = self.slots.get(way1)
+            && bundle.class_file_ptr == cf_ptr
+            && !bundle.method_refs.is_invalidated()
+        {
+            return way1;
+        }
+        self.populate(base, cf_ptr, vm, class, method)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn populate(
+        &mut self,
+        base: usize,
+        cf_ptr: usize,
+        vm: &VM,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> usize {
+        let method_cf = method.class_file();
+        let bundle = ClassRefBundle {
+            class_file_ptr: cf_ptr,
+            method_refs: vm.method_ref_cache().for_class_file(class, method_cf),
+            field_refs: vm.field_ref_cache().for_class_file(class, method_cf),
+            alloc_refs: vm.alloc_ref_cache().for_class_file(class, method_cf),
+        };
+        let way1 = base + 1;
+        // Prefer an empty or invalidated way; otherwise evict way1 and promote new entry into way0.
+        if self
+            .slots
+            .get(base)
+            .is_some_and(|s| s.as_ref().is_none_or(|b| b.method_refs.is_invalidated()))
+        {
+            if let Some(slot) = self.slots.get_mut(base) {
+                *slot = Some(bundle);
+            }
+            return base;
+        }
+        if self
+            .slots
+            .get(way1)
+            .is_some_and(|s| s.as_ref().is_none_or(|b| b.method_refs.is_invalidated()))
+        {
+            if let Some(slot) = self.slots.get_mut(way1) {
+                *slot = Some(bundle);
+            }
+            return way1;
+        }
+        if let Some([s0, s1]) = self.slots.get_mut(base..=way1) {
+            *s1 = s0.replace(bundle);
+        }
+        base
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StackEntry {
+    pub(crate) frame: Arc<Frame>,
+    pub(crate) state: Option<FrameState>,
     slots: usize,
     has_return_type: bool,
     is_jit: bool,
     monitor: MonitorGuard,
     _scoped_access: Option<Arc<ScopedAccess>>,
     pop_frame_args: Option<Vec<Value>>,
+}
+
+impl StackEntry {
+    #[inline]
+    pub(crate) const fn has_held_monitor(&self) -> bool {
+        self.monitor.0.is_some()
+    }
 }
 
 /// A small, bounded cache retains both identities, including synthetic methods and loaders.
@@ -147,9 +295,11 @@ struct InterpretedTarget {
 }
 
 #[derive(Debug)]
-struct JavaStack {
+pub(crate) struct JavaStack {
     entries: Vec<StackEntry>,
     free_frames: Vec<Arc<Frame>>,
+    cached_frames: [Option<Arc<Frame>>; CACHED_FRAME_SLOTS],
+    cached_frame_count: usize,
     free_states: Vec<FrameState>,
     pooled_slots: usize,
     used_slots: usize,
@@ -157,6 +307,7 @@ struct JavaStack {
     overflow_reserve_depth: usize,
     native_reentry_depth: usize,
     interpreted_targets: [Option<InterpretedTarget>; 64],
+    class_refs: ClassRefTable,
 }
 
 impl JavaStack {
@@ -165,6 +316,8 @@ impl JavaStack {
         Self {
             entries: Vec::with_capacity(entry_capacity),
             free_frames: Vec::new(),
+            cached_frames: std::array::from_fn(|_| None),
+            cached_frame_count: 0,
             free_states: Vec::new(),
             pooled_slots: 0,
             used_slots: 0,
@@ -172,7 +325,225 @@ impl JavaStack {
             overflow_reserve_depth: 0,
             native_reentry_depth: 0,
             interpreted_targets: std::array::from_fn(|_| None),
+            class_refs: ClassRefTable::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn sync_class_refs_epoch(&mut self, vm_epoch: u64) {
+        self.class_refs.sync_epoch(vm_epoch);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_top_class_refs(&mut self, vm: &VM) -> Result<Option<usize>> {
+        let top = self
+            .entries
+            .last()
+            .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+        if top.frame.class_file_ptr() == 0
+            || !top
+                .state
+                .as_ref()
+                .is_some_and(|s| s.stack.is_unpinned_sync() && s.locals.is_unpinned_sync())
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.class_refs.ensure(
+            vm,
+            top.frame.class(),
+            top.frame.method(),
+        )))
+    }
+
+    #[inline]
+    pub(crate) fn top_entry(&self) -> Option<&StackEntry> {
+        self.entries.last()
+    }
+
+    #[inline]
+    pub(crate) fn top_entry_and_refs_mut(
+        &mut self,
+        refs_slot: usize,
+    ) -> Result<(&mut StackEntry, &ClassRefBundle)> {
+        let entry = self
+            .entries
+            .last_mut()
+            .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+        let refs = self
+            .class_refs
+            .slots
+            .get(refs_slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| InternalError("Missing cached class references".to_owned()))?;
+        Ok((entry, refs))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Disjoint-field borrowing on JavaStack performs zero-refcount inline call push"
+    )]
+    #[inline]
+    pub(crate) fn push_inline_call(
+        &mut self,
+        thread: &Thread,
+        vm: &VM,
+        gc: &Arc<GarbageCollector>,
+        refs_slot: usize,
+        cp_idx: u16,
+        invoke_kind: InvokeKind,
+        target: InlineTargetKind,
+        arg_count: usize,
+        has_return_type: bool,
+    ) -> Result<()> {
+        let Some(bundle) = self
+            .class_refs
+            .slots
+            .get(refs_slot)
+            .and_then(Option::as_ref)
+        else {
+            return Err(InternalError("Missing cached class references".to_owned()));
+        };
+        let Some((class, method)) = resolve_inline_call_target(bundle, cp_idx, invoke_kind, target)
+        else {
+            return Err(InternalError(
+                "Missing cached inline call target".to_owned(),
+            ));
+        };
+        let slots = Frame::stack_slots_for(method)?;
+        let max_locals = method.max_locals();
+        let max_stack = method.max_stack();
+        let has_wide_params = method.fast_code().has_wide_params;
+
+        let reserve = if self.overflow_reserve_depth == 0 {
+            0
+        } else {
+            STACK_OVERFLOW_RESERVE_SLOTS
+        };
+        let limit = self
+            .max_slots
+            .checked_add(reserve)
+            .ok_or_else(|| InternalError("Java stack limit overflow".to_string()))?;
+        let used_slots = self
+            .used_slots
+            .checked_add(slots)
+            .ok_or_else(|| InternalError("Java stack slot count overflow".to_string()))?;
+        if used_slots > limit {
+            if self.overflow_reserve_depth == 0 {
+                return Err(StackOverflowError(
+                    [class.name(), ".", method.name(), method.descriptor()].concat(),
+                )
+                .into());
+            }
+            return Err(InternalError(
+                "StackOverflowError emergency reserve exhausted".to_string(),
+            ));
+        }
+
+        let mut state = self.free_states.pop().unwrap_or_default();
+        self.pooled_slots -= state.capacity();
+        if !state.stack.is_unpinned_sync() || !state.locals.is_unpinned_sync() {
+            let _ = state.unpin_for_sync(gc);
+        }
+        state.stack.reset_unpinned(max_stack);
+
+        let caller = self
+            .entries
+            .last_mut()
+            .and_then(|e| e.state.as_mut())
+            .ok_or_else(|| InternalError("Missing caller for inline stack arguments".to_owned()))?;
+        let caller_sp = caller.stack.sp();
+        let Some(arg_start) = caller_sp.checked_sub(arg_count) else {
+            state.clear();
+            let cap = state.capacity();
+            self.pooled_slots += cap;
+            self.free_states.push(state);
+            return Err(crate::Error::OperandStackUnderflow);
+        };
+        let Some(args_slice) = caller.stack.raw_live_slice().get(arg_start..caller_sp) else {
+            state.clear();
+            let cap = state.capacity();
+            self.pooled_slots += cap;
+            self.free_states.push(state);
+            return Err(crate::Error::OperandStackUnderflow);
+        };
+        let param_slots =
+            state
+                .locals
+                .reset_from_slice_unpinned(args_slice, max_locals, has_wide_params);
+        if param_slots > max_locals {
+            state.clear();
+            let cap = state.capacity();
+            self.pooled_slots += cap;
+            self.free_states.push(state);
+            return Err(InternalError(format!(
+                "Method parameters require {param_slots} local-variable slots, but {}.{}{} declares {max_locals}",
+                class.name(),
+                method.name(),
+                method.descriptor(),
+            )));
+        }
+        caller.stack.set_sp(arg_start);
+
+        let frame = Self::take_frame_from_pools(
+            &mut self.cached_frames,
+            &mut self.cached_frame_count,
+            &mut self.free_frames,
+            &thread.thread,
+            class,
+            method,
+        );
+        #[cfg(feature = "execution-profile")]
+        vm.execution_recorder.interpreted(class, method);
+        #[cfg(not(feature = "execution-profile"))]
+        let _ = vm;
+
+        self.used_slots = used_slots;
+        self.entries.push(StackEntry {
+            frame,
+            state: Some(state),
+            slots,
+            has_return_type,
+            is_jit: false,
+            monitor: MonitorGuard::default(),
+            _scoped_access: None,
+            pop_frame_args: None,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn complete_inline_return(
+        &mut self,
+        gc: &Arc<GarbageCollector>,
+        base_depth: usize,
+        ret_val: Option<FrameValue>,
+    ) -> Result<InlineReturnOutcome> {
+        let entry = self
+            .pop()
+            .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+        let has_return_type = entry.has_return_type;
+        if self.entries.len() == base_depth {
+            let rooted = ret_val.map(|fv| fv.into_value(Some(gc), None));
+            self.recycle(entry.frame, entry.state);
+            return Ok(InlineReturnOutcome::CompletedRoot(rooted));
+        }
+        self.recycle(entry.frame, entry.state);
+        let caller = self
+            .entries
+            .last_mut()
+            .ok_or_else(|| InternalError("Interpreter caller unexpectedly missing".to_owned()))?;
+        let state = caller.state.as_mut().ok_or_else(|| {
+            InternalError("Interpreter caller state is already in use".to_owned())
+        })?;
+        if has_return_type {
+            let fv = ret_val.unwrap_or(FrameValue::Object(ristretto_gc::HeapRef::NULL));
+            state.stack.push_frame_value(fv)?;
+        }
+        caller
+            .frame
+            .set_instruction_index(caller.frame.instruction_index_raw() + 1);
+        Ok(InlineReturnOutcome::ResumedCaller)
     }
 
     /// Intrinsics, synchronization and JIT decisions must use the full dispatch boundary.
@@ -417,19 +788,65 @@ impl JavaStack {
         Some(entry)
     }
 
+    #[inline]
+    fn take_frame_from_pools(
+        cached_frames: &mut [Option<Arc<Frame>>; CACHED_FRAME_SLOTS],
+        cached_frame_count: &mut usize,
+        free_frames: &mut Vec<Arc<Frame>>,
+        thread: &Weak<Thread>,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> Arc<Frame> {
+        let method_ptr = Arc::as_ptr(method) as usize;
+        let base = ptr_set_base(method_ptr);
+        for idx in [base, base + 1] {
+            if let Some(slot) = cached_frames.get_mut(idx)
+                && let Some(cached) = slot.as_ref()
+                && Arc::ptr_eq(cached.method(), method)
+                && Arc::ptr_eq(cached.class(), class)
+                && let Some(mut frame) = slot.take()
+            {
+                *cached_frame_count = cached_frame_count.saturating_sub(1);
+                if let Some(metadata) = Arc::get_mut(&mut frame) {
+                    metadata.reset_same_method();
+                    return frame;
+                }
+            }
+        }
+        while let Some(mut frame) = free_frames.pop() {
+            if let Some(metadata) = Arc::get_mut(&mut frame) {
+                metadata.reset(class, method);
+                return frame;
+            }
+        }
+        if *cached_frame_count > 0 {
+            for slot in cached_frames.iter_mut() {
+                if let Some(mut frame) = slot.take() {
+                    *cached_frame_count = cached_frame_count.saturating_sub(1);
+                    if let Some(metadata) = Arc::get_mut(&mut frame) {
+                        metadata.reset(class, method);
+                        return frame;
+                    }
+                }
+            }
+        }
+        Arc::new(Frame::new(thread, class, method))
+    }
+
     fn take_frame(
         &mut self,
         thread: &Weak<Thread>,
         class: &Arc<Class>,
         method: &Arc<Method>,
     ) -> Arc<Frame> {
-        while let Some(mut frame) = self.free_frames.pop() {
-            if let Some(metadata) = Arc::get_mut(&mut frame) {
-                metadata.reset(class, method);
-                return frame;
-            }
-        }
-        Arc::new(Frame::new(thread, class, method))
+        Self::take_frame_from_pools(
+            &mut self.cached_frames,
+            &mut self.cached_frame_count,
+            &mut self.free_frames,
+            thread,
+            class,
+            method,
+        )
     }
 
     fn take_state(&mut self) -> FrameState {
@@ -450,11 +867,34 @@ impl JavaStack {
             }
         }
         // Retained Arc/Weak snapshots must continue to describe the original invocation.
-        if Arc::strong_count(&frame) == 1
-            && Arc::weak_count(&frame) == 0
-            && self.free_frames.len() < limit
-        {
-            self.free_frames.push(frame);
+        if Arc::strong_count(&frame) == 1 && Arc::weak_count(&frame) == 0 {
+            let method_ptr = Arc::as_ptr(frame.method()) as usize;
+            let base = ptr_set_base(method_ptr);
+            let total = self
+                .free_frames
+                .len()
+                .saturating_add(self.cached_frame_count);
+            if let Some([s0, s1]) = self.cached_frames.get_mut(base..=base + 1) {
+                if s0.is_none() {
+                    if total < limit {
+                        *s0 = Some(frame);
+                        self.cached_frame_count += 1;
+                    }
+                } else if s1.is_none() {
+                    if total < limit {
+                        *s1 = s0.replace(frame);
+                        self.cached_frame_count += 1;
+                    }
+                } else {
+                    let prev0 = s0.replace(frame);
+                    let evicted = std::mem::replace(s1, prev0);
+                    if let Some(evicted) = evicted
+                        && total < limit
+                    {
+                        self.free_frames.push(evicted);
+                    }
+                }
+            }
         }
     }
 }
@@ -828,6 +1268,7 @@ impl Thread {
                             state.visit_roots(visitor);
                         }
                     }
+                    thread.explicit_monitors.visit_roots(visitor);
                 }
             });
             if let Ok(mut guard) = context.slot().frame_root_scanner.lock() {
@@ -872,6 +1313,16 @@ impl Thread {
             remaining: INSTRUCTION_YIELD_COUNT - count % INSTRUCTION_YIELD_COUNT,
             consumed: 0,
         }
+    }
+
+    /// Returns true if a GC handshake safepoint or thread-control event is pending.
+    #[inline]
+    pub(crate) fn has_pending_safepoint_or_control(&self) -> bool {
+        self.has_thread_control_event()
+            || self
+                .gc_context
+                .as_ref()
+                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
     }
 
     /// Get the virtual machine that owns the thread.
@@ -1819,7 +2270,8 @@ impl ristretto_types::Thread for Thread {
                 }
             }
         }
-        result.extend(self.explicit_monitors.snapshot_held());
+        let gc = self.vm().ok().map(|vm| vm.garbage_collector().clone());
+        result.extend(self.explicit_monitors.snapshot_held(gc.as_ref()));
         result
     }
 }

@@ -22,12 +22,42 @@ use crate::Error::InternalError;
 use crate::JavaError::IllegalAccessError;
 use crate::intrinsic_methods::{IntrinsicMethod, MethodRegistry};
 use crate::reference_cache::ReferenceCache;
-use ristretto_classfile::{FieldType, JavaStr};
+use ristretto_classfile::{FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{
     Class, ClassValueSlot, Method, POLYMORPHIC_METHODS, ResolvedMethod, Value,
 };
 use ristretto_gc::ObjectHeader;
 use std::sync::{Arc, OnceLock};
+
+#[inline]
+#[must_use]
+pub(crate) fn method_can_inline_interpret(
+    method: &Method,
+    intrinsic: Option<IntrinsicMethod>,
+) -> bool {
+    intrinsic.is_none()
+        && !method.is_native()
+        && !method.is_scoped_memory_access()
+        && !method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn is_object_init_method(class: &Class, method: &Method) -> bool {
+    class.name() == "java/lang/Object" && method.name() == "<init>" && method.descriptor() == "()V"
+}
+
+/// Cached special-invocation target with precomputed fast-dispatch metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct SpecialTarget {
+    pub(crate) class: Arc<Class>,
+    pub(crate) method: Arc<Method>,
+    pub(crate) intrinsic: Option<IntrinsicMethod>,
+    pub(crate) can_inline_interpret: bool,
+    pub(crate) is_object_init: bool,
+}
 
 /// The kind of method invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +76,10 @@ pub enum InvokeKind {
 ///
 /// This contains all information needed to invoke the method without
 /// re-resolving or re-checking access.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Precomputed resolution metadata flags avoid per-invocation method checks"
+)]
 #[derive(Debug)]
 pub struct ResolvedMethodRef {
     /// Symbolic target, which can differ from the method declaring class.
@@ -53,13 +87,17 @@ pub struct ResolvedMethodRef {
     /// Checked receiver targets, published only after successful dispatch.
     pub dispatch: ReceiverCache,
     /// Successful special selection for this caller's symbolic reference.
-    special_target: OnceLock<(ResolvedMethod, Option<IntrinsicMethod>)>,
+    special_target: OnceLock<SpecialTarget>,
     /// The class that declares the method.
     pub declaring_class: Arc<Class>,
     /// The resolved method.
     pub method: Arc<Method>,
     /// Intrinsic bound to this actual target in the owning VM, including a cached miss.
     pub intrinsic: Option<IntrinsicMethod>,
+    /// Precomputed check: non-intrinsic, non-native, non-synchronized, non-scoped interpreted target.
+    pub(crate) can_inline_interpret: bool,
+    /// Whether this target is `java/lang/Object.<init>()V`.
+    pub(crate) is_object_init: bool,
     /// The kind of invocation.
     pub invoke_kind: InvokeKind,
     /// Method name (cached for error messages).
@@ -121,6 +159,9 @@ impl ResolvedMethodRef {
             (method.parameters().len(), method.return_type().is_some())
         };
 
+        let can_inline_interpret = method_can_inline_interpret(&method, intrinsic);
+        let is_object_init = is_object_init_method(&declaring_class, &method);
+
         Self {
             referenced_class,
             dispatch: ReceiverCache::default(),
@@ -128,6 +169,8 @@ impl ResolvedMethodRef {
             declaring_class,
             method,
             intrinsic,
+            can_inline_interpret,
+            is_object_init,
             invoke_kind,
             method_name,
             method_descriptor,
@@ -164,14 +207,20 @@ impl ResolvedMethodRef {
             .map_or(std::ptr::null_mut(), ClassValueSlot::weak_header_raw)
     }
 
+    /// Borrow an already-selected special target with zero refcounting or VM upgrades.
+    #[inline]
+    pub(crate) fn special_target_fast(&self) -> Option<&SpecialTarget> {
+        self.special_target.get()
+    }
+
     /// Select after checking the receiver for null, and cache only successful selections.
-    pub(crate) fn select_special(
+    pub(crate) fn select_special_ref(
         &self,
         caller: &Arc<Class>,
         registry: &MethodRegistry,
-    ) -> crate::Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+    ) -> crate::Result<&SpecialTarget> {
         if let Some(target) = self.special_target.get() {
-            return Ok(target.clone());
+            return Ok(target);
         }
         let resolved = ResolvedMethod {
             declaring_class: self.declaring_class.clone(),
@@ -187,10 +236,31 @@ impl ResolvedMethodRef {
                 target.method.descriptor(),
             )
             .copied();
-        Ok(self
-            .special_target
-            .get_or_init(|| (target, intrinsic))
-            .clone())
+        let can_inline_interpret = method_can_inline_interpret(&target.method, intrinsic);
+        let is_object_init = is_object_init_method(&target.declaring_class, &target.method);
+        Ok(self.special_target.get_or_init(|| SpecialTarget {
+            class: target.declaring_class,
+            method: target.method,
+            intrinsic,
+            can_inline_interpret,
+            is_object_init,
+        }))
+    }
+
+    /// Select after checking the receiver for null, and cache only successful selections.
+    pub(crate) fn select_special(
+        &self,
+        caller: &Arc<Class>,
+        registry: &MethodRegistry,
+    ) -> crate::Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+        let target = self.select_special_ref(caller, registry)?;
+        Ok((
+            ResolvedMethod {
+                declaring_class: target.class.clone(),
+                method: target.method.clone(),
+            },
+            target.intrinsic,
+        ))
     }
 }
 
@@ -244,11 +314,14 @@ pub(crate) type MethodRefCache = ReferenceCache<MethodRefEntry>;
 /// A receiver target whose invocation checks have already succeeded.
 #[derive(Debug, Clone)]
 pub struct ReceiverTarget {
+    pub receiver_type_id: u32,
     pub receiver_class: Arc<Class>,
     pub class: Arc<Class>,
     pub method: Arc<Method>,
     /// Intrinsic bound to this actual target in the owning VM, including a cached miss.
     pub intrinsic: Option<IntrinsicMethod>,
+    /// Precomputed check: non-intrinsic, non-native, non-synchronized, non-scoped interpreted target.
+    pub can_inline_interpret: bool,
 }
 
 /// The first slot is monomorphic; three additional slots cover small polymorphic sites.
@@ -264,15 +337,47 @@ impl ReceiverCache {
     }
 
     #[inline]
-    pub fn get_by_ref(&self, receiver_class: &Class) -> Option<&ReceiverTarget> {
-        let ptr = std::ptr::from_ref(receiver_class);
-        for slot in &self.targets {
+    pub fn get_by_type_id(&self, tid: u32) -> Option<&ReceiverTarget> {
+        self.get_slot_by_type_id(tid).map(|(_, target)| target)
+    }
+
+    #[inline]
+    pub fn get_slot_by_type_id(&self, tid: u32) -> Option<(u8, &ReceiverTarget)> {
+        if tid == 0 {
+            return None;
+        }
+        for (idx, slot) in self.targets.iter().enumerate() {
             let target = slot.get()?;
-            if std::ptr::eq(Arc::as_ptr(&target.receiver_class), ptr) {
-                return Some(target);
+            if target.receiver_type_id == tid {
+                #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
+                return Some((idx as u8, target));
             }
         }
         None
+    }
+
+    #[inline]
+    pub fn get_slot_by_ref(&self, receiver_class: &Class) -> Option<(u8, &ReceiverTarget)> {
+        let ptr = std::ptr::from_ref(receiver_class);
+        for (idx, slot) in self.targets.iter().enumerate() {
+            let target = slot.get()?;
+            if std::ptr::eq(Arc::as_ptr(&target.receiver_class), ptr) {
+                #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
+                return Some((idx as u8, target));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_slot(&self, idx: u8) -> Option<&ReceiverTarget> {
+        self.targets.get(usize::from(idx))?.get()
+    }
+
+    #[inline]
+    pub fn get_by_ref(&self, receiver_class: &Class) -> Option<&ReceiverTarget> {
+        self.get_slot_by_ref(receiver_class)
+            .map(|(_, target)| target)
     }
 
     pub fn store(&self, mut target: ReceiverTarget) {

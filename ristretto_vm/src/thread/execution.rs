@@ -8,10 +8,12 @@ use crate::Error::InternalError;
 use crate::JavaError::StackOverflowError;
 #[cfg(target_family = "wasm")]
 use crate::JavaError::{StackOverflowError, UnsatisfiedLinkError};
+use crate::frame::fast_dispatch::{FastDispatchConfig, FastSyncLoopExit};
 use crate::frame::{
     BatchExit, CallParameters, ExecutionResult, FrameState, INSTRUCTION_BATCH_SIZE, MethodCall,
 };
 use crate::java_object::JavaObject;
+use crate::local_variables::FrameValue;
 use crate::rust_value::process_values;
 use crate::{Frame, IntrinsicMethod, Result, RustValue, VM};
 use ristretto_classfile::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, MethodAccessFlags};
@@ -42,32 +44,114 @@ const MAX_NATIVE_REENTRY_DEPTH: usize = 512;
 /// Additional native re-entry depth reserved while constructing and unwinding `StackOverflowError`.
 const NATIVE_REENTRY_RESERVE_DEPTH: usize = 64;
 
-/// Caller frame state passed to method dispatch, either leased from `Thread.stack` (`Active`)
-/// or standalone (`State`, used by unit tests).
+/// Caller frame state passed to method dispatch, either leased from `Thread.stack` (`Active`),
+/// kept directly inside `Thread.stack` (`InStack`), or standalone (`State`, used by unit tests).
 enum CallerFrame<'a, 'b> {
     Active(&'a mut ActiveFrame<'b>),
+    InStack(&'b Thread),
     State(&'a mut FrameState),
 }
 
 impl<'b> CallerFrame<'_, 'b> {
-    fn state(&self) -> &FrameState {
-        match self {
-            Self::Active(active) => &active.state,
-            Self::State(state) => state,
+    fn as_values<'a>(
+        caller: Option<&'a Self>,
+        parameters: &'a CallParameters,
+    ) -> Result<std::borrow::Cow<'a, [Value]>> {
+        match caller {
+            Some(Self::Active(active)) => parameters.as_values(Some(&active.state)),
+            Some(Self::State(state)) => parameters.as_values(Some(state)),
+            Some(Self::InStack(thread)) => match parameters {
+                CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => {
+                    Ok(std::borrow::Cow::Borrowed(values))
+                }
+                CallParameters::Stack(count) => {
+                    let stack = thread.stack.read();
+                    let top = stack
+                        .top_entry()
+                        .and_then(|entry| entry.state.as_ref())
+                        .ok_or_else(|| {
+                            InternalError("Missing caller for stack arguments".to_owned())
+                        })?;
+                    Ok(std::borrow::Cow::Owned(top.stack.last_values(*count)?))
+                }
+            },
+            None => parameters.as_values(None),
         }
     }
 
-    fn state_mut(&mut self) -> &mut FrameState {
-        match self {
-            Self::Active(active) => &mut active.state,
-            Self::State(state) => state,
+    fn drain_values_vec(
+        caller: &mut Option<Self>,
+        parameters: CallParameters,
+    ) -> Result<Vec<Value>> {
+        match parameters {
+            CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => Ok(values),
+            CallParameters::Stack(count) => match caller.as_mut() {
+                Some(Self::Active(active)) => Ok(active.state.stack.drain_values(count)?.collect()),
+                Some(Self::State(state)) => Ok(state.stack.drain_values(count)?.collect()),
+                Some(Self::InStack(thread)) => {
+                    let mut stack = thread.stack.write();
+                    let top = stack
+                        .entries
+                        .last_mut()
+                        .and_then(|entry| entry.state.as_mut())
+                        .ok_or_else(|| {
+                            InternalError("Missing caller for stack arguments".to_owned())
+                        })?;
+                    Ok(top.stack.drain_values(count)?.collect())
+                }
+                None => Err(InternalError(
+                    "Missing caller for stack arguments".to_owned(),
+                )),
+            },
         }
+    }
+
+    fn into_parameters(
+        caller: &mut Option<Self>,
+        parameters: CallParameters,
+    ) -> Result<crate::Parameters> {
+        match parameters {
+            CallParameters::Owned(values) => Ok(crate::Parameters::new(values)),
+            CallParameters::Polymorphic(values, method_type) => {
+                let mut params = crate::Parameters::new(values);
+                params.call_site_type = Some(method_type);
+                Ok(params)
+            }
+            CallParameters::Stack(count) => Ok(crate::Parameters::new(Self::drain_values_vec(
+                caller,
+                CallParameters::Stack(count),
+            )?)),
+        }
+    }
+
+    fn push_back_values(&mut self, values: Vec<Value>) -> Result<()> {
+        match self {
+            Self::Active(active) => {
+                for value in values {
+                    active.state.stack.push(value)?;
+                }
+            }
+            Self::State(state) => {
+                for value in values {
+                    state.stack.push(value)?;
+                }
+            }
+            Self::InStack(thread) => {
+                let mut stack = thread.stack.write();
+                if let Some(state) = stack.entries.last_mut().and_then(|e| e.state.as_mut()) {
+                    for value in values {
+                        state.stack.push(value)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn restore(&mut self) -> Option<RestoredActiveFrameGuard<'_, 'b>> {
         match self {
             Self::Active(active) => Some(RestoredActiveFrameGuard::enter(active)),
-            Self::State(_) => None,
+            Self::InStack(_) | Self::State(_) => None,
         }
     }
 }
@@ -439,6 +523,11 @@ impl Thread {
             .await
     }
 
+    async fn dispatch_method_from_stack(&self, call: MethodCall) -> Result<DispatchResult> {
+        self.dispatch_method_inner(call, Some(CallerFrame::InStack(self)))
+            .await
+    }
+
     async fn dispatch_method_inner(
         &self,
         call: MethodCall,
@@ -446,12 +535,12 @@ impl Thread {
     ) -> Result<DispatchResult> {
         #[cfg(not(target_family = "wasm"))]
         crate::native_stack::check_entry()?;
-        let scoped_access = {
-            let arguments = call
-                .parameters
-                .as_values(caller.as_ref().map(CallerFrame::state))?;
+        let scoped_access = if call.method.is_scoped_memory_access() {
+            let arguments = CallerFrame::as_values(caller.as_ref(), &call.parameters)?;
             let vm = self.vm()?;
             Self::begin_scoped_access(&vm, &call.method, &arguments)
+        } else {
+            None
         };
 
         self.dispatch_ordinary_method(call, caller, scoped_access)
@@ -557,23 +646,43 @@ impl Thread {
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
-            {
+            let arguments = {
                 let mut stack = self.stack.write();
                 stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
+                let arguments = match parameters {
+                    CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => {
+                        values
+                    }
+                    CallParameters::Stack(count) => match caller.as_mut() {
+                        Some(CallerFrame::Active(active)) => {
+                            active.state.stack.drain_values(count)?.collect()
+                        }
+                        Some(CallerFrame::State(state)) => {
+                            state.stack.drain_values(count)?.collect()
+                        }
+                        Some(CallerFrame::InStack(_)) => stack
+                            .entries
+                            .last_mut()
+                            .and_then(|e| e.state.as_mut())
+                            .ok_or_else(|| {
+                                InternalError("Missing caller for stack arguments".to_owned())
+                            })?
+                            .stack
+                            .drain_values(count)?
+                            .collect(),
+                        None => {
+                            return Err(InternalError(
+                                "Missing caller for stack arguments".to_owned(),
+                            ));
+                        }
+                    },
+                };
                 let frame = stack.take_frame(&self.thread, &class, &method);
                 // Compiled `FastFunction`s acquire and release their own `ACC_SYNCHRONIZED`
                 // monitor in prologue/epilogue so direct JIT-to-JIT and VM-dispatched entries
                 // execute identical single-acquisition locking semantics.
                 stack.push_jit(frame, has_return_type, MonitorGuard::default())?;
-            }
-            let arguments: Vec<Value> = match parameters {
-                CallParameters::Stack(count) => {
-                    let caller = caller.as_mut().ok_or_else(|| {
-                        InternalError("Missing caller for stack arguments".to_owned())
-                    })?;
-                    caller.state_mut().stack.drain_values(count)?.collect()
-                }
-                CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => values,
+                arguments
             };
             #[cfg(feature = "execution-profile")]
             vm.execution_recorder.compiled(&class, &method);
@@ -590,8 +699,11 @@ impl Thread {
         // Drop `Arc<VM>` before potentially suspending on a contended monitor so blocked daemon
         // threads never pin the VM and prevent `VM::drop` / runtime teardown.
         drop(vm);
-        let mut monitor_guard = {
-            let arguments = parameters.as_values(caller.as_ref().map(CallerFrame::state))?;
+        let mut monitor_guard = if method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+        {
+            let arguments = CallerFrame::as_values(caller.as_ref(), &parameters)?;
             let acquired = self.acquire_sync_monitor(&class, &method, &arguments).await;
             drop(arguments);
             match acquired {
@@ -603,9 +715,7 @@ impl Thread {
                         match parameters {
                             CallParameters::Owned(values)
                             | CallParameters::Polymorphic(values, _) => {
-                                for value in values {
-                                    caller_frame.state_mut().stack.push(value)?;
-                                }
+                                caller_frame.push_back_values(values)?;
                             }
                             CallParameters::Stack(_) => {}
                         }
@@ -613,14 +723,15 @@ impl Thread {
                     return Err(error);
                 }
             }
+        } else {
+            MonitorGuard::default()
         };
 
         if let Some(rust_method) = rust_method {
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
-            let parameters =
-                parameters.into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
+            let parameters = CallerFrame::into_parameters(&mut caller, parameters)?;
             #[cfg(feature = "execution-profile")]
             self.vm()?.execution_recorder.intrinsic(&class, &method);
             let result = {
@@ -645,15 +756,7 @@ impl Thread {
                 let Some(thread) = self.thread.upgrade() else {
                     return Err(InternalError("Call stack is not available".to_string()));
                 };
-                let arguments = parameters
-                    .as_values(caller.as_ref().map(CallerFrame::state))?
-                    .into_owned();
-                if let CallParameters::Stack(count) = parameters {
-                    let caller = caller.as_mut().ok_or_else(|| {
-                        InternalError("Missing caller for stack arguments".to_owned())
-                    })?;
-                    drop(caller.state_mut().stack.drain_values(count)?);
-                }
+                let arguments = CallerFrame::drain_values_vec(&mut caller, parameters)?;
                 {
                     let mut stack = self.stack.write();
                     stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
@@ -691,8 +794,7 @@ impl Thread {
 
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let pop_frame_args = if debug_active {
-            parameters
-                .as_values(caller.as_ref().map(CallerFrame::state))
+            CallerFrame::as_values(caller.as_ref(), &parameters)
                 .ok()
                 .map(std::borrow::Cow::into_owned)
         } else {
@@ -706,12 +808,21 @@ impl Thread {
             if self.gc_context.is_some() {
                 let _ = state.unpin_for_sync(vm.garbage_collector());
             }
-            let deferred = parameters.initialize(
-                &mut state,
-                &class,
-                &method,
-                caller.as_mut().map(CallerFrame::state_mut),
-            )?;
+            let deferred = match caller.as_mut() {
+                Some(CallerFrame::Active(active)) => {
+                    parameters.initialize(&mut state, &class, &method, Some(&mut active.state))?
+                }
+                Some(CallerFrame::State(caller_state)) => {
+                    parameters.initialize(&mut state, &class, &method, Some(caller_state))?
+                }
+                Some(CallerFrame::InStack(_)) => parameters.initialize(
+                    &mut state,
+                    &class,
+                    &method,
+                    stack.entries.last_mut().and_then(|e| e.state.as_mut()),
+                )?,
+                None => parameters.initialize(&mut state, &class, &method, None)?,
+            };
             let frame = stack.take_frame(&self.thread, &class, &method);
             stack.push(
                 frame,
@@ -834,6 +945,37 @@ impl Thread {
         Ok((has_return_type, monitor_result))
     }
 
+    /// Complete a call on the top frame directly inside `self.stack` without leasing or pinning
+    /// `ActiveFrame`, dropping any rooted `Value` strictly after releasing the stack lock.
+    fn complete_top_call(&self, value: Option<Value>, has_return_type: bool) -> Result<()> {
+        let mut deferred = None;
+        let result = {
+            let mut stack = self.stack.write();
+            let entry = stack
+                .entries
+                .last_mut()
+                .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
+            let state = entry.state.as_mut().ok_or_else(|| {
+                InternalError("Interpreter frame state is already in use".to_owned())
+            })?;
+            if has_return_type && state.stack.is_unpinned_sync() {
+                let fv = value.as_ref().map_or(
+                    FrameValue::Object(ristretto_gc::HeapRef::NULL),
+                    FrameValue::from_value,
+                );
+                deferred = value;
+                entry.frame.complete_call_frame(state, fv, true)
+            } else if !has_return_type {
+                deferred = value;
+                entry.frame.complete_call(state, None, false)
+            } else {
+                entry.frame.complete_call(state, value, true)
+            }
+        };
+        drop(deferred);
+        result
+    }
+
     /// Execute ordinary calls and returns within one bounded synchronous stack borrow.
     /// No intrinsic or asynchronous handler runs under this lock. Stack walkers can observe
     /// the complete frame chain and exact bytecode PCs at every batch boundary.
@@ -849,6 +991,125 @@ impl Thread {
         let debug = event_enabled!(Level::DEBUG);
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let in_continuation = self.has_mounted_continuation();
+
+        if !debug && !debug_active && self.gc_context.is_some() {
+            let allow_inline_calls = in_continuation
+                || vm
+                    .compiler()
+                    .is_none_or(crate::jit::Compiler::is_interpreted);
+            let cfg = FastDispatchConfig {
+                allow_inline_calls,
+                allow_inline_intrinsics: !in_continuation,
+                finalization_enabled: vm.finalization_enabled(),
+            };
+            let gc = vm.garbage_collector();
+            let mut thread_arc: Option<Arc<Self>> = None;
+            let mut pending_return: Option<(FrameValue, bool)> = None;
+
+            loop {
+                let exit = {
+                    let mut stack = self.stack.write();
+                    if let Some((fv, has_return_type)) = pending_return.take() {
+                        let entry = stack.entries.last_mut().ok_or_else(|| {
+                            InternalError("Interpreter stack unexpectedly empty".to_owned())
+                        })?;
+                        let state = entry.state.as_mut().ok_or_else(|| {
+                            InternalError("Interpreter frame state is already in use".to_owned())
+                        })?;
+                        if let Err(err) =
+                            entry.frame.complete_call_frame(state, fv, has_return_type)
+                        {
+                            return Ok(InterpreterExit::Boundary(BatchExit::Fault(err)));
+                        }
+                    }
+                    let can_run_fast = stack.top_entry().is_some_and(|top| {
+                        top.frame.class_file_ptr() != 0
+                            && top.state.as_ref().is_some_and(|s| {
+                                s.stack.is_unpinned_sync() && s.locals.is_unpinned_sync()
+                            })
+                    });
+                    if !can_run_fast {
+                        drop(stack);
+                        break;
+                    }
+                    let mut budget = self.instruction_budget();
+                    crate::frame::fast_dispatch::run_fast_sync_loop(
+                        self,
+                        vm,
+                        gc,
+                        &mut stack,
+                        &mut budget,
+                        base_depth,
+                        cfg,
+                    )?
+                };
+                match exit {
+                    FastSyncLoopExit::Continue => {
+                        return Ok(InterpreterExit::Boundary(BatchExit::Complete(
+                            ExecutionResult::Continue,
+                        )));
+                    }
+                    FastSyncLoopExit::Completed(value) => {
+                        return Ok(InterpreterExit::Completed(value));
+                    }
+                    FastSyncLoopExit::Boundary(boundary) => {
+                        return Ok(InterpreterExit::Boundary(boundary));
+                    }
+                    FastSyncLoopExit::Fatal(err) => {
+                        return Err(err);
+                    }
+                    FastSyncLoopExit::InlineSyncIntrinsic {
+                        func,
+                        params,
+                        has_return_type,
+                        class,
+                        method,
+                    } => {
+                        #[cfg(feature = "execution-profile")]
+                        vm.execution_recorder.intrinsic(&class, &method);
+                        #[cfg(not(feature = "execution-profile"))]
+                        let _ = (&class, &method);
+                        let thread = if let Some(arc) = &thread_arc {
+                            Arc::clone(arc)
+                        } else {
+                            let arc = self.thread.upgrade().ok_or_else(|| {
+                                InternalError("Call stack is not available".to_owned())
+                            })?;
+                            thread_arc = Some(Arc::clone(&arc));
+                            arc
+                        };
+                        match func(thread, params) {
+                            Ok(value) => {
+                                let has_rooted_obj = matches!(value, Some(Value::Object(Some(_))));
+                                if has_rooted_obj || self.has_pending_safepoint_or_control() {
+                                    if let Err(err) = self.complete_top_call(value, has_return_type)
+                                    {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Fault(
+                                            err,
+                                        )));
+                                    }
+                                    if self.has_pending_safepoint_or_control() {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Complete(
+                                            ExecutionResult::Continue,
+                                        )));
+                                    }
+                                } else {
+                                    let fv = value.as_ref().map_or(
+                                        FrameValue::Object(ristretto_gc::HeapRef::NULL),
+                                        FrameValue::from_value,
+                                    );
+                                    pending_return = Some((fv, has_return_type));
+                                }
+                            }
+                            Err(err) => {
+                                return Ok(InterpreterExit::Boundary(BatchExit::Fault(err)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut stack = self.stack.write();
         let mut remaining = if debug_active {
             1
@@ -1001,8 +1262,18 @@ impl Thread {
             // Keep `Arc<VM>` tightly scoped so suspended daemon threads never hold a strong VM
             // reference across `.await` points (which would prevent VM shutdown and `LocalSet`
             // teardown).
-            let debug_active = !self.debug_exempt && self.vm()?.is_debug_active();
-            if debug_active {
+            let (debug_active, batch) = {
+                let vm = self.vm()?;
+                let debug_active = !self.debug_exempt && vm.is_debug_active();
+                if debug_active {
+                    (true, None)
+                } else {
+                    (false, Some(self.run_sync_interpreter(&vm, base_depth)))
+                }
+            };
+            let batch = if let Some(batch) = batch {
+                batch
+            } else {
                 match self.debug_before_instruction(base_depth).await? {
                     DebugStepOutcome::Continue => {}
                     DebugStepOutcome::ForceEarlyReturn(value) => {
@@ -1018,13 +1289,7 @@ impl Thread {
                         if self.stack.read().entries.len() == base_depth {
                             return Ok(value);
                         }
-                        let mut caller = self.active_frame()?;
-                        let result =
-                            caller
-                                .frame
-                                .complete_call(&mut caller.state, value, has_return_type);
-                        drop(caller);
-                        if let Err(error) = result {
+                        if let Err(error) = self.complete_top_call(value, has_return_type) {
                             Box::pin(self.propagate_error(base_depth, error, false)).await?;
                         }
                         continue;
@@ -1043,8 +1308,6 @@ impl Thread {
                         continue;
                     }
                 }
-            }
-            let batch = {
                 let vm = self.vm()?;
                 self.run_sync_interpreter(&vm, base_depth)
             };
@@ -1054,6 +1317,64 @@ impl Thread {
             let boundary = match batch {
                 Ok(InterpreterExit::Completed(value)) => return Ok(value),
                 Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Continue))) => {
+                    continue;
+                }
+                Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Call(call)))) => {
+                    let has_return_type = call.has_return_type;
+                    match self.dispatch_method_from_stack(call).await {
+                        Ok(DispatchResult::FramePushed) => {}
+                        Ok(DispatchResult::Completed(value)) => {
+                            if let Err(error) = self.complete_top_call(value, has_return_type) {
+                                Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                            }
+                        }
+                        Err(crate::Error::ContinuationYield) => {
+                            self.complete_top_call(Some(Value::Int(0)), true)?;
+                            self.freeze_innermost_continuation().await?;
+                            return Err(crate::Error::ContinuationYield);
+                        }
+                        Err(crate::Error::ContinuationPreempt { advance_void_call }) => {
+                            if advance_void_call {
+                                self.complete_top_call(None, false)?;
+                            }
+                            self.freeze_innermost_continuation().await?;
+                            return Err(crate::Error::ContinuationPreempt { advance_void_call });
+                        }
+                        Err(error) => {
+                            Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                        }
+                    }
+                    continue;
+                }
+                Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Return(
+                    value,
+                )))) => {
+                    if event_enabled!(Level::DEBUG) {
+                        let meta = self
+                            .stack
+                            .read()
+                            .top_entry()
+                            .map(|e| (e.frame.class().clone(), e.frame.method().clone()));
+                        if let Some((class, method)) = meta {
+                            Self::debug_result(&class, &method, &Ok(value.clone()));
+                        }
+                    }
+                    let (has_return_type, monitor_result) =
+                        if debug_active && let Ok(vm) = self.vm() {
+                            self.pop_frame_releasing_monitor_debug(&vm, false, value.clone())?
+                        } else {
+                            self.pop_frame_releasing_monitor()?
+                        };
+                    if let Err(error) = monitor_result {
+                        Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                        continue;
+                    }
+                    if self.stack.read().entries.len() == base_depth {
+                        return Ok(value);
+                    }
+                    if let Err(error) = self.complete_top_call(value, has_return_type) {
+                        Box::pin(self.propagate_error(base_depth, error, false)).await?;
+                    }
                     continue;
                 }
                 Ok(InterpreterExit::Boundary(boundary)) => boundary,
@@ -1129,13 +1450,7 @@ impl Thread {
                     if self.stack.read().entries.len() == base_depth {
                         return Ok(value);
                     }
-                    let mut caller = self.active_frame()?;
-                    let result =
-                        caller
-                            .frame
-                            .complete_call(&mut caller.state, value, has_return_type);
-                    drop(caller);
-                    if let Err(error) = result {
+                    if let Err(error) = self.complete_top_call(value, has_return_type) {
                         Box::pin(self.propagate_error(base_depth, error, false)).await?;
                     }
                 }
@@ -1310,5 +1625,199 @@ impl Thread {
         constructor_parameters.extend(parameters);
         Box::pin(self.execute(&class, &constructor, &constructor_parameters)).await?;
         Ok(object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfigurationBuilder;
+    use crate::configuration::VerifyMode;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+    use ristretto_classloader::Class;
+    use ristretto_gc::GarbageCollector;
+
+    async fn execution_test_class(thread: &Arc<Thread>) -> Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::default();
+        let super_class = constant_pool.add_class("java/lang/Object")?;
+        let this_class = constant_pool.add_class("ExecutionUnitTestClass")?;
+        let code_index = constant_pool.add_utf8("Code")?;
+        let name_index = constant_pool.add_utf8("id")?;
+        let desc_index = constant_pool.add_utf8("(I)I")?;
+        let method = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index,
+            descriptor_index: desc_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_index,
+                max_stack: 4,
+                max_locals: 2,
+                code: vec![Instruction::Iload_0, Instruction::Ireturn],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        let class = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool,
+                this_class,
+                super_class,
+                methods: vec![method],
+                ..Default::default()
+            },
+        )?;
+        thread.register_class(class.clone()).await?;
+        Ok(class)
+    }
+
+    async fn execution_test_thread() -> Result<(Arc<VM>, Arc<Thread>)> {
+        let gc = GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let cfg = ConfigurationBuilder::new()
+            .interpreted(true)
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(gc)
+            .build()?;
+        let vm = VM::new(cfg).await?;
+        let thread = Thread::new(&Arc::downgrade(&vm), 1);
+        Ok((vm, thread))
+    }
+
+    #[tokio::test]
+    async fn test_caller_frame_variants() -> Result<()> {
+        let (_vm, thread) = execution_test_thread().await?;
+        let class = execution_test_class(&thread).await?;
+        let method = class.try_get_method("id", "(I)I")?;
+
+        // Empty-stack errors for InStack and None.
+        assert!(
+            CallerFrame::as_values(
+                Some(&CallerFrame::InStack(&thread)),
+                &CallParameters::Stack(1)
+            )
+            .is_err()
+        );
+        let mut empty_in_stack = Some(CallerFrame::InStack(&thread));
+        assert!(
+            CallerFrame::drain_values_vec(&mut empty_in_stack, CallParameters::Stack(1)).is_err()
+        );
+        let mut no_caller: Option<CallerFrame<'_, '_>> = None;
+        assert!(CallerFrame::drain_values_vec(&mut no_caller, CallParameters::Stack(1)).is_err());
+
+        // Owned and Polymorphic paths with InStack and None.
+        let owned = CallParameters::Owned(vec![Value::Int(7)]);
+        assert_eq!(
+            CallerFrame::as_values(Some(&CallerFrame::InStack(&thread)), &owned)?.as_ref(),
+            &[Value::Int(7)]
+        );
+        assert_eq!(
+            CallerFrame::as_values(None, &owned)?.as_ref(),
+            &[Value::Int(7)]
+        );
+        let poly_params = CallerFrame::into_parameters(
+            &mut no_caller,
+            CallParameters::Polymorphic(vec![Value::Int(3)], Value::Object(None)),
+        )?;
+        assert!(poly_params.call_site_type.is_some());
+        let owned_params = CallerFrame::into_parameters(
+            &mut no_caller,
+            CallParameters::Owned(vec![Value::Int(4)]),
+        )?;
+        assert!(owned_params.call_site_type.is_none());
+
+        // State variant: as_values, push_back_values, drain_values_vec, into_parameters, restore.
+        let mut standalone = FrameState::default();
+        standalone.reset(&class, &method, [Value::Int(1)])?;
+        let mut state_caller = CallerFrame::State(&mut standalone);
+        state_caller.push_back_values(vec![Value::Int(11), Value::Int(12)])?;
+        assert!(state_caller.restore().is_none());
+        assert_eq!(
+            CallerFrame::as_values(Some(&state_caller), &CallParameters::Stack(2))?.as_ref(),
+            &[Value::Int(11), Value::Int(12)]
+        );
+        let mut opt_state = Some(state_caller);
+        let drained = CallerFrame::drain_values_vec(&mut opt_state, CallParameters::Stack(1))?;
+        assert_eq!(drained, vec![Value::Int(12)]);
+        let from_stack = CallerFrame::into_parameters(&mut opt_state, CallParameters::Stack(1))?;
+        assert_eq!(from_stack.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_caller_frame_in_stack_active_and_complete_top_call() -> Result<()> {
+        let (vm, thread) = execution_test_thread().await?;
+        let class = execution_test_class(&thread).await?;
+        let method = class.try_get_method("id", "(I)I")?;
+
+        assert!(thread.complete_top_call(Some(Value::Int(1)), true).is_err());
+
+        let frame = Arc::new(Frame::new(&Arc::downgrade(&thread), &class, &method));
+        let mut stack_state = FrameState::default();
+        stack_state.reset(&class, &method, [Value::Int(5)])?;
+        thread.stack.write().push(
+            frame,
+            stack_state,
+            true,
+            MonitorGuard::default(),
+            None,
+            None,
+        )?;
+
+        // InStack push_back_values, as_values, drain_values_vec, restore.
+        let mut in_stack = CallerFrame::InStack(&thread);
+        in_stack.push_back_values(vec![Value::Int(21)])?;
+        assert!(in_stack.restore().is_none());
+        assert_eq!(
+            CallerFrame::as_values(Some(&in_stack), &CallParameters::Stack(1))?.as_ref(),
+            &[Value::Int(21)]
+        );
+        let mut opt_in_stack = Some(in_stack);
+        assert_eq!(
+            CallerFrame::drain_values_vec(&mut opt_in_stack, CallParameters::Stack(1))?,
+            vec![Value::Int(21)]
+        );
+
+        // Pinned complete_top_call (value + void) and unpinned complete_top_call (value + null).
+        thread.complete_top_call(Some(Value::Int(9)), true)?;
+        thread.complete_top_call(Some(Value::Int(9)), false)?;
+        {
+            let mut stack = thread.stack.write();
+            let state = stack
+                .entries
+                .last_mut()
+                .and_then(|e| e.state.as_mut())
+                .expect("top frame state");
+            let _ = state.unpin_for_sync(vm.garbage_collector());
+        }
+        thread.complete_top_call(Some(Value::Int(10)), true)?;
+        thread.complete_top_call(None, true)?;
+
+        // Active variant + state-already-in-use error on complete_top_call.
+        let mut active = thread.active_frame()?;
+        assert!(thread.complete_top_call(Some(Value::Int(1)), true).is_err());
+        {
+            let mut active_caller = CallerFrame::Active(&mut active);
+            active_caller.push_back_values(vec![Value::Int(31)])?;
+            assert_eq!(
+                CallerFrame::as_values(Some(&active_caller), &CallParameters::Stack(1))?.as_ref(),
+                &[Value::Int(31)]
+            );
+            {
+                let guard = active_caller.restore();
+                assert!(guard.is_some());
+            }
+            let mut opt_active = Some(active_caller);
+            assert_eq!(
+                CallerFrame::drain_values_vec(&mut opt_active, CallParameters::Stack(1))?,
+                vec![Value::Int(31)]
+            );
+        }
+        drop(active);
+        let _ = thread.stack.write().pop();
+        Ok(())
     }
 }

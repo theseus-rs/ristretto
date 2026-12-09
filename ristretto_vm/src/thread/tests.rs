@@ -1230,3 +1230,331 @@ async fn test_passive_class_loading_defers_verification_until_use() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn test_instruction_budget_remaining_and_consume() {
+    let thread = Thread::new(&Weak::new(), 1);
+    {
+        let mut budget = thread.instruction_budget();
+        let initial = budget.remaining();
+        assert!(initial > 0);
+        budget.consume(5);
+        assert_eq!(budget.remaining(), initial.saturating_sub(5));
+    }
+    assert_eq!(thread.instruction_count(), 5);
+}
+
+fn synthetic_static_class(name: &str, max_locals: u16) -> Result<Arc<Class>> {
+    let mut cp = ConstantPool::default();
+    let super_class = cp.add_class("java/lang/Object")?;
+    let this_class = cp.add_class(name)?;
+    let code_index = cp.add_utf8("Code")?;
+    let method_name = cp.add_utf8("step")?;
+    let method_desc = cp.add_utf8("(I)I")?;
+    let void_name = cp.add_utf8("noop")?;
+    let void_desc = cp.add_utf8("()V")?;
+    let step_ref = cp.add_method_ref(this_class, "step", "(I)I")?;
+    let step_method = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: method_name,
+        descriptor_index: method_desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals,
+            code: vec![
+                Instruction::Iload_0,
+                Instruction::Invokestatic(step_ref),
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let void_method = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: void_name,
+        descriptor_index: void_desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 1,
+            max_locals: 0,
+            code: vec![Instruction::Return],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    Ok(Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![step_method, void_method],
+            ..Default::default()
+        },
+    )?)
+}
+
+#[tokio::test]
+async fn test_class_ref_table_and_frame_cache_paths() -> Result<()> {
+    let (vm, thread) = interpreted_test_thread().await?;
+    let gc = vm.garbage_collector();
+
+    assert!(!thread.has_pending_safepoint_or_control());
+    thread.thread_control.pending.store(true, Ordering::Relaxed);
+    assert!(thread.has_pending_safepoint_or_control());
+    thread
+        .thread_control
+        .pending
+        .store(false, Ordering::Relaxed);
+
+    let mut classes = Vec::new();
+    for idx in 0..140 {
+        let cls = synthetic_static_class(&format!("InlinePerfClass{idx}"), 1)?;
+        thread.register_class(cls.clone()).await?;
+        classes.push(cls);
+    }
+
+    let primary_class = classes.first().expect("primary class");
+    let primary_method = primary_class.try_get_method("step", "(I)I")?;
+    let void_method = primary_class.try_get_method("noop", "()V")?;
+    let bad_locals_class = synthetic_static_class("InlinePerfBadLocals", 0)?;
+    let bad_locals_method = bad_locals_class.try_get_method("step", "(I)I")?;
+
+    let mut stack = JavaStack::new(64);
+    stack.sync_class_refs_epoch(1);
+    assert!(stack.ensure_top_class_refs(&vm).is_err());
+    assert!(stack.top_entry_and_refs_mut(0).is_err());
+    assert!(stack.complete_inline_return(gc, 0, None).is_err());
+
+    let root_frame = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        primary_class,
+        &primary_method,
+    ));
+    assert_ne!(root_frame.class_file_ptr(), 0);
+    assert_eq!(root_frame.invalid_program_counter_raw(), 0);
+    let mut root_state = FrameState::default();
+    root_state.reset(primary_class, &primary_method, [Value::Int(7)])?;
+    stack.push(
+        root_frame,
+        root_state,
+        true,
+        MonitorGuard::default(),
+        None,
+        None,
+    )?;
+    assert!(stack.ensure_top_class_refs(&vm)?.is_none());
+    assert!(stack.top_entry_and_refs_mut(0).is_err());
+
+    {
+        let top_state = stack.entries.last_mut().unwrap().state.as_mut().unwrap();
+        let _ = top_state.unpin_for_sync(gc);
+    }
+    let refs_slot = stack.ensure_top_class_refs(&vm)?.expect("refs slot");
+    assert_eq!(stack.ensure_top_class_refs(&vm)?, Some(refs_slot));
+    assert!(stack.top_entry_and_refs_mut(refs_slot).is_ok());
+
+    for cls in &classes {
+        let m = cls.try_get_method("step", "(I)I")?;
+        let slot = stack.class_refs.ensure(&vm, cls, &m);
+        let slot_again = stack.class_refs.ensure(&vm, cls, &m);
+        assert_eq!(slot, slot_again);
+    }
+    stack.sync_class_refs_epoch(2);
+    assert!(stack.ensure_top_class_refs(&vm)?.is_some());
+
+    // 2-way cached_frames recycling, same-method reuse, eviction to free_frames, and drain.
+    let f1 = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        primary_class,
+        &primary_method,
+    ));
+    let f2 = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        primary_class,
+        &primary_method,
+    ));
+    let f3 = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        primary_class,
+        &primary_method,
+    ));
+    stack.recycle(f1, None);
+    stack.recycle(f2, None);
+    stack.recycle(f3, None);
+    let _hit0 = stack.take_frame(&Arc::downgrade(&thread), primary_class, &primary_method);
+    let _hit1 = stack.take_frame(&Arc::downgrade(&thread), primary_class, &primary_method);
+    let _from_free = stack.take_frame(&Arc::downgrade(&thread), primary_class, &void_method);
+    let f4 = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        &bad_locals_class,
+        &bad_locals_method,
+    ));
+    stack.recycle(f4, None);
+    let _drained = stack.take_frame(&Arc::downgrade(&thread), primary_class, &void_method);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_java_stack_inline_call_paths() -> Result<()> {
+    let (vm, thread) = interpreted_test_thread().await?;
+    let gc = vm.garbage_collector();
+    let primary_class = synthetic_static_class("InlineCallTargetClass", 1)?;
+    thread.register_class(primary_class.clone()).await?;
+    let primary_method = primary_class.try_get_method("step", "(I)I")?;
+    let cp_idx = primary_class
+        .constant_pool()
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            matches!(c, ristretto_classfile::Constant::MethodRef { .. })
+                .then_some(u16::try_from(i + 1).ok())
+                .flatten()
+        })
+        .expect("method ref cp_idx");
+
+    let mut stack = JavaStack::new(64);
+    let root_frame = Arc::new(Frame::new(
+        &Arc::downgrade(&thread),
+        &primary_class,
+        &primary_method,
+    ));
+    let mut root_state = FrameState::default();
+    root_state.reset(&primary_class, &primary_method, [Value::Int(7)])?;
+    let _ = root_state.unpin_for_sync(gc);
+    stack.push(
+        root_frame.clone(),
+        root_state,
+        true,
+        MonitorGuard::default(),
+        None,
+        None,
+    )?;
+    let refs_slot = stack.ensure_top_class_refs(&vm)?.expect("refs slot");
+
+    let kind = crate::method_ref_cache::InvokeKind::Static;
+    let target = crate::frame::fast_dispatch::InlineTargetKind::Static;
+
+    // Missing refs slot and unresolved inline target errors.
+    assert!(
+        stack
+            .push_inline_call(&thread, &vm, gc, 999, cp_idx, kind, target, 1, true)
+            .is_err()
+    );
+    assert!(
+        stack
+            .push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true)
+            .is_err()
+    );
+
+    // Resolve and cache the method reference so inline lookup succeeds.
+    let _ = crate::instruction::resolve_method_ref(&root_frame, cp_idx, kind).await?;
+
+    // OperandStackUnderflow when caller stack has 0 values but arg_count = 1.
+    assert!(matches!(
+        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        Err(crate::Error::OperandStackUnderflow)
+    ));
+
+    // StackOverflowError (reserve == 0) and emergency reserve exhausted (reserve > 0).
+    let saved_max = stack.max_slots;
+    stack.max_slots = stack.used_slots;
+    assert!(matches!(
+        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        Err(crate::Error::JavaError(StackOverflowError(_)))
+    ));
+    stack.overflow_reserve_depth = 1;
+    stack.max_slots = 0;
+    stack.used_slots = STACK_OVERFLOW_RESERVE_SLOTS + 1;
+    assert!(matches!(
+        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        Err(InternalError(_))
+    ));
+    stack.overflow_reserve_depth = 0;
+    stack.max_slots = saved_max;
+    stack.used_slots = 4;
+
+    // Successful inline call push + ResumedCaller (value & void) + CompletedRoot.
+    stack
+        .entries
+        .last_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .stack
+        .push_frame_value(crate::local_variables::FrameValue::Int(42))?;
+    stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true)?;
+    assert!(matches!(
+        stack.complete_inline_return(gc, 0, Some(crate::local_variables::FrameValue::Int(42)))?,
+        super::InlineReturnOutcome::ResumedCaller
+    ));
+
+    stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, false)?;
+    assert!(matches!(
+        stack.complete_inline_return(gc, 0, None)?,
+        super::InlineReturnOutcome::ResumedCaller
+    ));
+    assert!(matches!(
+        stack.complete_inline_return(gc, 0, Some(crate::local_variables::FrameValue::Int(7)))?,
+        super::InlineReturnOutcome::CompletedRoot(Some(Value::Int(7)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_explicit_monitors_raw_fast_paths_and_edge_cases() -> Result<()> {
+    let (vm, thread_a) = interpreted_test_thread().await?;
+    let thread_b = Thread::new(&Arc::downgrade(&vm), 2);
+    let gc = vm.garbage_collector();
+
+    let obj_class = thread_a.class("java/lang/Object").await?;
+    let first_obj =
+        Value::try_from_object_async(gc, Object::new_in_async(gc, obj_class.clone()).await?)
+            .await?;
+    let second_obj =
+        Value::try_from_object_async(gc, Object::new_in_async(gc, obj_class).await?).await?;
+    let Value::Object(Some(first_gc)) = &first_obj else {
+        panic!("expected object");
+    };
+    let Value::Object(Some(second_gc)) = &second_obj else {
+        panic!("expected object");
+    };
+    let first_href = first_gc.heap_ref();
+    let second_href = second_gc.heap_ref();
+
+    // Unheld exit falls back to registry and raises IllegalMonitorStateException.
+    assert!(thread_a.exit_monitor_raw(&vm, gc, first_href).is_err());
+
+    // Enter first twice (cache miss then last_monitor cache hit) and enter second.
+    assert!(thread_a.try_enter_monitor_raw(&vm, gc, first_href)?);
+    assert!(thread_a.try_enter_monitor_raw(&vm, gc, first_href)?);
+    assert!(thread_a.try_enter_monitor_raw(&vm, gc, second_href)?);
+
+    // Contended try_enter_monitor_raw from second thread returns Ok(false).
+    assert!(!thread_b.try_enter_monitor_raw(&vm, gc, first_href)?);
+
+    // visit_roots & snapshot_held see unpinned held monitor objects.
+    let mut visited = 0usize;
+    thread_a
+        .explicit_monitors
+        .visit_roots(&mut |_| visited += 1);
+    assert!(visited >= 3);
+    let snap = thread_a.explicit_monitors.snapshot_held(Some(gc));
+    assert_eq!(snap.len(), 3);
+
+    // detach_since pins unpinned held monitors in place; reattach restores them.
+    let detached = thread_a.explicit_monitors.detach_since(0, gc);
+    assert_eq!(detached.len(), 3);
+    thread_a.explicit_monitors.reattach(detached);
+
+    // Non-LIFO exit (exit first while second is on top) + LIFO exits.
+    thread_a.exit_monitor_raw(&vm, gc, first_href)?;
+    thread_a.exit_monitor_raw(&vm, gc, second_href)?;
+    thread_a.exit_monitor_raw(&vm, gc, first_href)?;
+    assert_eq!(thread_a.explicit_monitors.snapshot_held(Some(gc)).len(), 0);
+    Ok(())
+}

@@ -14,7 +14,8 @@ use ristretto_classfile::{
 use ristretto_classloader::{
     Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, StaticFieldStorage, Value,
 };
-use ristretto_gc::{GarbageCollector, HeapRef};
+use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) type FieldRefEntry = OnceLock<Arc<ResolvedFieldRef>>;
@@ -31,10 +32,11 @@ enum FieldStorage {
     Static(Arc<StaticFieldStorage>),
 }
 
-/// The common receiver needs only a pointer comparison. Additional receiver classes are
+/// The common receiver needs only a `type_id` comparison. Additional receiver classes are
 /// checked once and retained so class-loader identity cannot be confused by address reuse.
 #[derive(Debug, Default)]
 struct ReceiverChecks {
+    first_type_id: AtomicU32,
     first: OnceLock<Arc<Class>>,
     others: OnceLock<DashMap<usize, Arc<Class>>>,
 }
@@ -42,6 +44,11 @@ struct ReceiverChecks {
 impl ReceiverChecks {
     fn contains(&self, class: &Arc<Class>) -> bool {
         self.contains_ref(class.as_ref())
+    }
+
+    #[inline]
+    fn matches_type_id(&self, tid: u32) -> bool {
+        tid != 0 && self.first_type_id.load(Ordering::Acquire) == tid
     }
 
     #[inline]
@@ -54,6 +61,27 @@ impl ReceiverChecks {
                 .others
                 .get()
                 .is_some_and(|others| others.contains_key(&(ptr as usize)))
+    }
+
+    #[inline]
+    fn contains_ref_and_publish_tid(&self, class: &Class, tid: u32) -> bool {
+        let ptr = std::ptr::from_ref(class);
+        if let Some(first) = self.first.get()
+            && std::ptr::eq(Arc::as_ptr(first), ptr)
+        {
+            if tid != 0 && self.first_type_id.load(Ordering::Relaxed) == 0 {
+                let _ = self.first_type_id.compare_exchange(
+                    0,
+                    tid,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            return true;
+        }
+        self.others
+            .get()
+            .is_some_and(|others| others.contains_key(&(ptr as usize)))
     }
 
     fn insert(&self, class: &Arc<Class>) {
@@ -72,6 +100,8 @@ pub(crate) struct ResolvedFieldRef {
     pub(crate) declaring_class: Arc<Class>,
     field: Arc<Field>,
     storage: FieldStorage,
+    is_final: bool,
+    is_volatile: bool,
     /// Cross-package protected access also constrains the receiver at execution time.
     protected_receiver: Option<Arc<Class>>,
     receivers: ReceiverChecks,
@@ -183,13 +213,17 @@ impl ResolvedFieldRef {
     }
 
     /// Final writes are checked for each instruction, since frames share resolved references.
+    #[inline]
     pub(crate) fn check_write(&self, frame: &Frame) -> Result<()> {
+        if !self.is_final {
+            return Ok(());
+        }
         self.check_write_from(frame.class(), Some(frame.method().name()))
     }
 
     /// Embedding helpers without a Java frame cannot authorize constructor-only writes.
     pub(crate) fn check_write_from(&self, caller: &Arc<Class>, method: Option<&str>) -> Result<()> {
-        if self.field.access_flags().contains(FieldAccessFlags::FINAL)
+        if self.is_final
             && (!Arc::ptr_eq(caller, &self.declaring_class)
                 || (self.declaring_class.class_file().version >= JAVA_9
                     && method
@@ -291,9 +325,12 @@ impl ResolvedFieldRef {
         else {
             return None;
         };
-        let receiver = flat_fast::header_class_ref(gc, href)?;
-        if !self.receivers.contains_ref(receiver) {
-            return None;
+        let tid = flat_fast::header_type_id(href);
+        if !self.receivers.matches_type_id(tid) {
+            let receiver = flat_fast::header_class_ref(gc, href)?;
+            if !self.receivers.contains_ref_and_publish_tid(receiver, tid) {
+                return None;
+            }
         }
         Some(flat_fast::read_field(
             gc,
@@ -323,11 +360,14 @@ impl ResolvedFieldRef {
         else {
             return Ok(false);
         };
-        let Some(receiver) = flat_fast::header_class_ref(gc, href) else {
-            return Ok(false);
-        };
-        if !self.receivers.contains_ref(receiver) {
-            return Ok(false);
+        let tid = flat_fast::header_type_id(href);
+        if !self.receivers.matches_type_id(tid) {
+            let Some(receiver) = flat_fast::header_class_ref(gc, href) else {
+                return Ok(false);
+            };
+            if !self.receivers.contains_ref_and_publish_tid(receiver, tid) {
+                return Ok(false);
+            }
         }
         // Validate FrameValue variant matches FlatFieldKind (identical to Field::checked_value,
         // without allocating or rooting Value).
@@ -350,6 +390,66 @@ impl ResolvedFieldRef {
         }
         flat_fast::write_field(gc, href, byte_offset, kind, value, is_volatile, is_referent)?;
         Ok(true)
+    }
+
+    /// Lock-free, zero-refcount `getstatic` directly into a [`FrameValue`].
+    ///
+    /// For reference static fields, requires `unpinned == true` so the active thread's
+    /// `FrameRootScanner` keeps the loaded `HeapRef` rooted without allocating a `GlobalRoot`.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "JVM primitive bit-reinterpretation from 64-bit static mirror cell"
+    )]
+    pub(crate) fn try_get_static_frame(&self, unpinned: bool) -> Option<FrameValue> {
+        let FieldStorage::Static(storage) = &self.storage else {
+            return None;
+        };
+        let kind = storage.kind();
+        if kind == FlatFieldKind::Reference && !unpinned {
+            return None;
+        }
+        let bits = storage.load_raw(self.is_volatile);
+        Some(match kind {
+            FlatFieldKind::Boolean
+            | FlatFieldKind::Byte
+            | FlatFieldKind::Char
+            | FlatFieldKind::Short
+            | FlatFieldKind::Int => FrameValue::Int(bits as i32),
+            FlatFieldKind::Long => FrameValue::Long(bits as i64),
+            FlatFieldKind::Float => FrameValue::Float(f32::from_bits(bits as u32)),
+            FlatFieldKind::Double => FrameValue::Double(f64::from_bits(bits)),
+            FlatFieldKind::Reference => {
+                FrameValue::Object(HeapRef::from_header(bits as usize as *mut ObjectHeader))
+            }
+        })
+    }
+
+    /// Lock-free `putstatic` for primitive static fields (returns `false` for references or type mismatches).
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "JVM primitive narrowing and two's-complement bit storage in 64-bit static cell"
+    )]
+    pub(crate) fn try_put_static_primitive(&self, value: FrameValue) -> bool {
+        let FieldStorage::Static(storage) = &self.storage else {
+            return false;
+        };
+        let bits = match (storage.kind(), value) {
+            (FlatFieldKind::Boolean, FrameValue::Int(v)) => i64::from(v & 1) as u64,
+            (FlatFieldKind::Byte, FrameValue::Int(v)) => i64::from(v as i8) as u64,
+            (FlatFieldKind::Char, FrameValue::Int(v)) => u64::from(v as u16),
+            (FlatFieldKind::Short, FrameValue::Int(v)) => i64::from(v as i16) as u64,
+            (FlatFieldKind::Int, FrameValue::Int(v)) => i64::from(v) as u64,
+            (FlatFieldKind::Long, FrameValue::Long(v)) => v as u64,
+            (FlatFieldKind::Float, FrameValue::Float(v)) => u64::from(v.to_bits()),
+            (FlatFieldKind::Double, FrameValue::Double(v)) => v.to_bits(),
+            _ => return false,
+        };
+        storage.store_primitive_raw(bits, self.is_volatile);
+        true
     }
 
     pub(crate) fn get(&self, object: &FlatObjectView<'_>) -> Result<Value> {
@@ -462,10 +562,15 @@ pub(crate) async fn resolve_field_reference_in_class_file(
             is_referent,
         }
     };
+    let flags = field.access_flags();
+    let is_final = flags.contains(FieldAccessFlags::FINAL);
+    let is_volatile = flags.contains(FieldAccessFlags::VOLATILE);
     let resolved = Arc::new(ResolvedFieldRef {
         declaring_class,
         field,
         storage,
+        is_final,
+        is_volatile,
         protected_receiver,
         receivers: ReceiverChecks::default(),
     });

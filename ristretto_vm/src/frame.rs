@@ -1,4 +1,5 @@
 mod dispatch;
+pub(crate) mod fast_dispatch;
 #[cfg(test)]
 mod resolution_tests;
 #[cfg(test)]
@@ -380,11 +381,16 @@ impl Frame {
     }
 
     #[inline]
-    fn resolve_class_file_ptr(class: &Class, method: &Method) -> usize {
+    pub(crate) fn resolve_class_file_ptr(class: &Class, method: &Method) -> usize {
         method.class_file().map_or_else(
             || std::ptr::from_ref(class.class_file()) as usize,
             |cf| Arc::as_ptr(cf) as usize,
         )
+    }
+
+    #[inline]
+    pub(crate) const fn class_file_ptr(&self) -> usize {
+        self.class_file_ptr
     }
 
     /// Reuse metadata only while its Arc is unique, so stack-walker snapshots remain stable.
@@ -406,6 +412,19 @@ impl Frame {
         }
         if !Arc::ptr_eq(&self.method, method) {
             self.method = method.clone();
+        }
+        self.instruction_index.store(0, Ordering::Relaxed);
+    }
+
+    /// Fast reset when reusing a cached frame already bound to the exact same `(class, method)`.
+    #[inline]
+    pub(crate) fn reset_same_method(&mut self) {
+        if self
+            .method_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.method_refs.take();
         }
         self.instruction_index.store(0, Ordering::Relaxed);
     }
@@ -570,6 +589,12 @@ impl Frame {
     #[inline]
     pub(crate) fn instruction_index_raw(&self) -> usize {
         self.instruction_index.load(Ordering::Relaxed)
+    }
+
+    /// Returns the preserved invalid program counter byte offset for diagnostics.
+    #[inline]
+    pub(crate) fn invalid_program_counter_raw(&self) -> usize {
+        self.invalid_program_counter.load(Ordering::Relaxed)
     }
 
     /// Sets the raw decoded instruction index cursor directly to a valid instruction boundary.

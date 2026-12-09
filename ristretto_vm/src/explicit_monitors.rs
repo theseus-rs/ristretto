@@ -3,13 +3,42 @@
 //! Only cancelled host execution scopes release outstanding entries automatically;
 //! normal Java completion still relies on its generated monitor-exit handlers.
 use super::{InternalError, Result, Thread};
+use crate::VM;
+use crate::flat_fast;
 use portable_atomic::{AtomicU64, Ordering};
 use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::sync::Mutex;
+use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_intrinsics::get_monitor_id;
 use ristretto_intrinsics::java::lang::thread::{ThreadState, set_thread_status};
 use ristretto_types::monitor::Monitor;
 use std::sync::Arc;
+
+#[derive(Debug)]
+enum HeldMonitorObject {
+    Rooted(GcObject),
+    /// Unpinned reference owned by this thread and traced by `FrameRootScanner`.
+    Unpinned(HeapRef),
+}
+
+impl HeldMonitorObject {
+    fn to_value(&self, gc: Option<&Arc<GarbageCollector>>) -> Value {
+        match self {
+            Self::Rooted(obj) => Value::Object(Some(obj.rooted_clone())),
+            Self::Unpinned(href) => Value::Object(
+                gc.and_then(|collector| GcObject::from_heap_ref_rooted(collector, *href)),
+            ),
+        }
+    }
+
+    fn pin_in_place(&mut self, gc: &Arc<GarbageCollector>) {
+        if let Self::Unpinned(href) = *self
+            && let Some(obj) = GcObject::from_heap_ref_rooted(gc, href)
+        {
+            *self = Self::Rooted(obj);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct HeldMonitor {
@@ -19,7 +48,7 @@ pub(super) struct HeldMonitor {
     monitor: Option<Arc<Monitor>>,
     thread_id: u64,
     // Locks keep their objects alive even if the last Java local is dead.
-    object: GcObject,
+    object: HeldMonitorObject,
 }
 
 impl Drop for HeldMonitor {
@@ -31,9 +60,16 @@ impl Drop for HeldMonitor {
 }
 
 #[derive(Debug, Default)]
+struct ExplicitMonitorState {
+    held: Vec<HeldMonitor>,
+    /// Single-entry cache avoiding `MonitorRegistry` `DashMap` lookups on repeated locks.
+    last_monitor: Option<(i64, Arc<Monitor>)>,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct ExplicitMonitors {
     next_serial: AtomicU64,
-    held: Mutex<Vec<HeldMonitor>>,
+    state: Mutex<ExplicitMonitorState>,
 }
 
 impl ExplicitMonitors {
@@ -41,42 +77,67 @@ impl ExplicitMonitors {
         self.next_serial.load(Ordering::Acquire)
     }
 
+    pub(super) fn visit_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+        let state = self.state.lock();
+        for entry in &state.held {
+            if let HeldMonitorObject::Unpinned(href) = entry.object
+                && !href.is_null()
+            {
+                visitor(href.0);
+            }
+        }
+    }
+
     pub(super) fn has_held_since(&self, checkpoint: u64) -> bool {
-        self.held
+        self.state
             .lock()
+            .held
             .iter()
             .any(|entry| entry.serial >= checkpoint && entry.monitor.is_some())
     }
 
-    pub(super) fn detach_since(&self, checkpoint: u64) -> Vec<HeldMonitor> {
-        let mut held = self.held.lock();
-        let split_idx = held
+    pub(super) fn detach_since(
+        &self,
+        checkpoint: u64,
+        gc: &Arc<GarbageCollector>,
+    ) -> Vec<HeldMonitor> {
+        let mut state = self.state.lock();
+        let split_idx = state
+            .held
             .iter()
             .position(|entry| entry.serial >= checkpoint)
-            .unwrap_or(held.len());
-        held.split_off(split_idx)
+            .unwrap_or(state.held.len());
+        let mut detached = state.held.split_off(split_idx);
+        for entry in &mut detached {
+            entry.object.pin_in_place(gc);
+        }
+        detached
     }
 
     pub(super) fn reattach(&self, mut monitors: Vec<HeldMonitor>) {
         if monitors.is_empty() {
             return;
         }
-        let mut held = self.held.lock();
+        let mut state = self.state.lock();
         for entry in &mut monitors {
             entry.serial = self.next_serial.fetch_add(1, Ordering::AcqRel);
         }
-        held.extend(monitors);
+        state.held.extend(monitors);
     }
 
-    pub(super) fn snapshot_held(&self) -> Vec<(i64, Value, i32)> {
-        self.held
+    pub(super) fn snapshot_held(
+        &self,
+        gc: Option<&Arc<GarbageCollector>>,
+    ) -> Vec<(i64, Value, i32)> {
+        self.state
             .lock()
+            .held
             .iter()
             .filter(|entry| entry.monitor.is_some())
             .map(|entry| {
                 (
                     entry.monitor_id,
-                    Value::Object(Some(entry.object.rooted_clone())),
+                    entry.object.to_value(gc),
                     entry.frame_depth,
                 )
             })
@@ -89,9 +150,13 @@ impl ExplicitMonitors {
         }
         loop {
             let entry = {
-                let mut held = self.held.lock();
-                if held.last().is_some_and(|entry| entry.serial >= checkpoint) {
-                    held.pop()
+                let mut state = self.state.lock();
+                if state
+                    .held
+                    .last()
+                    .is_some_and(|entry| entry.serial >= checkpoint)
+                {
+                    state.held.pop()
                 } else {
                     None
                 }
@@ -178,22 +243,108 @@ impl Thread {
         self.explicit_monitors.cancel_since(checkpoint);
     }
 
+    /// Zero-refcount synchronous uncontended fast path for interpreted `monitorenter`.
+    ///
+    /// Returns `Ok(true)` if acquired immediately (including re-entrant acquisition), or
+    /// `Ok(false)` if another thread owns the monitor and the caller must use async [`Self::enter_monitor`].
+    #[inline(never)]
+    pub(crate) fn try_enter_monitor_raw(
+        &self,
+        vm: &VM,
+        gc: &Arc<GarbageCollector>,
+        href: HeapRef,
+    ) -> Result<bool> {
+        let id = flat_fast::object_handle_i64(gc, href);
+        if id == 0 {
+            return Err(InternalError("object has no monitor identity".to_owned()));
+        }
+        let logical_id = self.logical_thread_id();
+        let mut state = self.explicit_monitors.state.lock();
+        let monitor = if let Some((cached_id, cached_mon)) = &state.last_monitor
+            && *cached_id == id
+        {
+            cached_mon.clone()
+        } else {
+            let fetched = vm.monitor_registry().monitor(id);
+            state.last_monitor = Some((id, fetched.clone()));
+            fetched
+        };
+        if !monitor.try_acquire(logical_id)? {
+            return Ok(false);
+        }
+        let serial = self
+            .explicit_monitors
+            .next_serial
+            .fetch_add(1, Ordering::AcqRel);
+        let object = if self.gc_context.is_some() {
+            HeldMonitorObject::Unpinned(href)
+        } else {
+            let rooted = GcObject::from_heap_ref_rooted(gc, href)
+                .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
+            HeldMonitorObject::Rooted(rooted)
+        };
+        state.held.push(HeldMonitor {
+            serial,
+            monitor_id: id,
+            frame_depth: 0,
+            monitor: Some(monitor),
+            thread_id: logical_id,
+            object,
+        });
+        Ok(true)
+    }
+
+    /// Zero-refcount synchronous fast path for interpreted `monitorexit`.
+    #[inline(never)]
+    pub(crate) fn exit_monitor_raw(
+        &self,
+        vm: &VM,
+        gc: &Arc<GarbageCollector>,
+        href: HeapRef,
+    ) -> Result<()> {
+        let id = flat_fast::object_handle_i64(gc, href);
+        if id == 0 {
+            return Err(InternalError("object has no monitor identity".to_owned()));
+        }
+        let logical_id = self.logical_thread_id();
+        let removed = {
+            let mut state = self.explicit_monitors.state.lock();
+            if state.held.last().is_some_and(|entry| {
+                entry.monitor_id == id && entry.thread_id == logical_id && entry.monitor.is_some()
+            }) {
+                state.held.pop()
+            } else {
+                state
+                    .held
+                    .iter()
+                    .rposition(|entry| {
+                        entry.monitor_id == id
+                            && entry.thread_id == logical_id
+                            && entry.monitor.is_some()
+                    })
+                    .map(|index| state.held.remove(index))
+            }
+        };
+        if let Some(mut entry) = removed {
+            let result = if let Some(monitor) = entry.monitor.take() {
+                monitor.release(logical_id).map(|_| ())
+            } else {
+                Ok(())
+            };
+            drop(entry);
+            return result;
+        }
+        // Not held in this thread's explicit ledger; release through registry to preserve exact
+        // `IllegalMonitorStateException` or re-entrant synchronized-method monitor semantics.
+        let monitor = vm.monitor_registry().monitor(id);
+        monitor.release(logical_id).map(|_| ())
+    }
+
     /// Synchronous uncontended fast path for monitor acquisition (`monitorenter` / `ACC_SYNCHRONIZED`).
     ///
     /// Returns `Ok(true)` if the monitor was acquired immediately (including re-entrant acquisition),
     /// or `Ok(false)` if another thread owns the monitor and the caller must fall back to async
     /// [`Self::enter_monitor`].
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
-    ))]
     pub(crate) fn try_enter_monitor(&self, reference: &GcObject) -> Result<bool> {
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
@@ -210,13 +361,13 @@ impl Thread {
                 value.checked_add(1)
             })
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
-        self.explicit_monitors.held.lock().push(HeldMonitor {
+        self.explicit_monitors.state.lock().held.push(HeldMonitor {
             serial,
             monitor_id: id,
             frame_depth: 0,
             monitor: Some(monitor),
             thread_id: logical_id,
-            object: reference.rooted_clone(),
+            object: HeldMonitorObject::Rooted(reference.rooted_clone()),
         });
         Ok(true)
     }
@@ -252,13 +403,13 @@ impl Thread {
         // Frame depth 0 corresponds to the current top Java frame where `monitorenter` ran.
         let frame_depth = 0;
         // No await separates successful acquisition from the owning record.
-        self.explicit_monitors.held.lock().push(HeldMonitor {
+        self.explicit_monitors.state.lock().held.push(HeldMonitor {
             serial,
             monitor_id: id,
             frame_depth,
             monitor: Some(monitor),
             thread_id: logical_id,
-            object,
+            object: HeldMonitorObject::Rooted(object),
         });
         Ok(())
     }
@@ -270,8 +421,10 @@ impl Thread {
         let monitor = vm.monitor_registry().monitor(id);
         monitor.release(self.logical_thread_id())?;
         let entry = {
-            let mut held = self.explicit_monitors.held.lock();
-            held.iter()
+            let mut state = self.explicit_monitors.state.lock();
+            state
+                .held
+                .iter()
                 .rposition(|entry| {
                     entry
                         .monitor
@@ -279,7 +432,7 @@ impl Thread {
                         .is_some_and(|owned| Arc::ptr_eq(owned, &monitor))
                 })
                 .map(|index| {
-                    let mut entry = held.remove(index);
+                    let mut entry = state.held.remove(index);
                     entry.monitor = None;
                     entry
                 })

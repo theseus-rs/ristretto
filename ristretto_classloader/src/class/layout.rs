@@ -368,6 +368,36 @@ impl StaticFieldStorage {
         self.raw.store(0, Ordering::Release);
     }
 
+    /// Returns the raw 64-bit mirror value without acquiring any lock.
+    ///
+    /// For primitive fields this contains the bit-encoded value; for reference fields this
+    /// contains the raw `*mut ObjectHeader` address (`0` for `null`) of the managed `GcObject`
+    /// held in `value`.
+    #[inline]
+    #[must_use]
+    pub fn load_raw(&self, volatile: bool) -> u64 {
+        let ordering = if volatile {
+            Ordering::SeqCst
+        } else {
+            Ordering::Acquire
+        };
+        self.raw.load(ordering)
+    }
+
+    /// Writes a primitive raw 64-bit mirror value without acquiring any lock.
+    ///
+    /// Callers must only invoke this for non-reference static fields (`self.kind != Reference`).
+    #[inline]
+    pub fn store_primitive_raw(&self, bits: u64, volatile: bool) {
+        debug_assert_ne!(self.kind, FlatFieldKind::Reference);
+        let ordering = if volatile {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        self.raw.store(bits, ordering);
+    }
+
     /// Returns a pinned pointer to the 64-bit raw atomic cell for direct JIT `getstatic`/`putstatic`.
     #[inline]
     #[must_use]
@@ -401,6 +431,8 @@ pub struct InstanceLayout {
     reference_fields: Option<Arc<ReferenceSlots>>,
     /// Byte offset of `java.lang.ref.Reference.referent` when `reference_kind.is_some()`.
     pub referent_byte_offset: Option<u32>,
+    /// Whether this class or any non-`java/lang/Object` ancestor declares `finalize()V`.
+    pub has_finalizer: bool,
 }
 
 /// Pack a class's declared fields starting at `start_offset`, preserving inherited offsets verbatim.
@@ -561,6 +593,8 @@ impl Class {
             .as_deref()
             .and_then(|slots| slots.referent)
             .and_then(|slot| slot_offsets.get(slot).copied());
+        let has_finalizer = parent_layout.is_some_and(|layout| layout.has_finalizer)
+            || (self.name() != "java/lang/Object" && self.method("finalize", "()V").is_some());
         let _ = self.field_layout.set(InstanceLayout {
             fields: fields.into_boxed_slice(),
             slot_offsets: slot_offsets.into_boxed_slice(),
@@ -571,6 +605,7 @@ impl Class {
             reference_kind,
             reference_fields,
             referent_byte_offset,
+            has_finalizer,
         });
         Ok(())
     }
@@ -595,6 +630,7 @@ impl Class {
         let mut layout: Option<InstanceLayout> = None;
         let mut ref_kind = None;
         let mut ref_fields: Option<Arc<ReferenceSlots>> = None;
+        let mut has_finalizer = false;
         for ancestor in &chain {
             let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
                 pack_class_fields(layout.as_ref(), ancestor.object_fields());
@@ -602,6 +638,10 @@ impl Class {
             fields.extend(ancestor.object_fields().iter().cloned());
             if let Some(k) = ancestor.declared_reference_kind() {
                 ref_kind = Some(k);
+            }
+            if ancestor.name() != "java/lang/Object" && ancestor.method("finalize", "()V").is_some()
+            {
+                has_finalizer = true;
             }
             if ancestor.name() == "java/lang/ref/Reference" {
                 use JavaReferenceField::{Discovered, Queue, Referent};
@@ -630,7 +670,11 @@ impl Class {
                 reference_kind: ref_kind,
                 reference_fields: ref_fields.clone(),
                 referent_byte_offset,
+                has_finalizer,
             });
+        }
+        if self.name() != "java/lang/Object" && self.method("finalize", "()V").is_some() {
+            has_finalizer = true;
         }
         let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
             pack_class_fields(layout.as_ref(), &self.object_fields);
@@ -668,7 +712,16 @@ impl Class {
             reference_kind: ref_kind,
             reference_fields: ref_fields,
             referent_byte_offset,
+            has_finalizer,
         }))
+    }
+
+    /// Returns whether this linked class or an ancestor overrides `java/lang/Object.finalize()V`,
+    /// or `None` if the class layout has not been linked yet.
+    #[inline]
+    #[must_use]
+    pub fn has_finalizer_fast(&self) -> Option<bool> {
+        self.field_layout.get().map(|layout| layout.has_finalizer)
     }
 
     /// Returns the total 16-byte-aligned allocation size in bytes for an instance of this class.

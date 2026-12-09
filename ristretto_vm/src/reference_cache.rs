@@ -1,6 +1,7 @@
 //! VM-owned reference tables, indexed by constant pool index within each caller class/version.
 
 use dashmap::DashMap;
+use portable_atomic::{AtomicU64, Ordering as PortableOrdering};
 use ristretto_classfile::ClassFile;
 use ristretto_classloader::Class;
 use std::sync::Arc;
@@ -45,13 +46,20 @@ impl<T> ClassReferences<T> {
 #[derive(Debug)]
 pub(crate) struct ReferenceCache<T> {
     classes: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
+    epoch: AtomicU64,
 }
 
 impl<T: Default> ReferenceCache<T> {
     pub(crate) fn new() -> Self {
         Self {
             classes: DashMap::new(),
+            epoch: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(PortableOrdering::Acquire)
     }
 
     pub(crate) fn for_class(&self, class: &Arc<Class>) -> Arc<ClassReferences<T>> {
@@ -125,6 +133,7 @@ impl<T: Default> ReferenceCache<T> {
 
     /// Invalidate all existing tables and remove them so subsequent lookups re-resolve cleanly.
     pub(crate) fn clear(&self) {
+        self.epoch.fetch_add(1, PortableOrdering::AcqRel);
         for entry in &self.classes {
             entry.value().invalidate();
         }
