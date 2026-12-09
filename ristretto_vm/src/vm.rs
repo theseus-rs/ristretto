@@ -17,11 +17,11 @@ use crate::reference_cache::ReferenceCache;
 use crate::string_pool::StringPool;
 use crate::thread::Thread;
 use crate::{Configuration, ConfigurationBuilder, Result};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use portable_atomic::AtomicU64;
 use ristretto_classfile::Version;
-use ristretto_classloader::{Class, ClassLoader, ClassPath, ClassValueSlot, Value};
-use ristretto_gc::{GarbageCollector, GcReachabilityHook, ObjectHeader, Statistics};
+use ristretto_classloader::{Class, ClassHeapValue, ClassLoader, ClassPath, Value};
+use ristretto_gc::{ClassUnloadingHook, GarbageCollector, ObjectHeader, Statistics};
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
 use ristretto_types::handles::{FileHandle, HandleManager, MemberHandle, ThreadHandle};
@@ -95,7 +95,7 @@ pub struct VM {
     string_pool: StringPool,
     /// Call site cache for caching resolved call sites.
     call_site_cache: CallSiteCache,
-    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassValueSlot, ClassValueSlot>>>,
+    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>,
     /// Method reference cache for caching resolved method references with access checks.
     method_ref_cache: MethodRefCache,
     /// Field reference cache for caching resolved field references.
@@ -124,8 +124,6 @@ pub struct VM {
     /// Per-VM JNI runtime, `JavaVM*`, reference tables, and native method bindings.
     #[cfg(not(target_family = "wasm"))]
     jni: Arc<crate::jni::JniRuntime>,
-    /// GC reachability/unloading hook for VM-owned caches and dynamic modules.
-    gc_reachability_hook: OnceLock<Arc<VmReachabilityHook>>,
     /// The garbage collector for the VM. Declared last so it drops after all other VM resources
     /// when the default drop order applies. The explicit `Drop` impl below also calls `stop()`
     /// before any fields are dropped, making this ordering defense-in-depth rather than the
@@ -182,117 +180,8 @@ impl Drop for VM {
     }
 }
 
-#[derive(Debug)]
-struct VmReachabilityHook {
-    vm: Weak<VM>,
-}
-
-impl GcReachabilityHook for VmReachabilityHook {
-    fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
-        let Some(vm) = self.vm.upgrade() else {
-            return;
-        };
-        vm.call_site_cache.visit_young_roots(visitor);
-        vm.module_system.visit_young_roots(visitor);
-        vm.resolved_constants.for_each_table(|table| {
-            if !table.class().is_unloadable() {
-                return;
-            }
-            for entry in table.entries() {
-                if let Some(Ok(slot) | Err(slot)) = entry.get() {
-                    let hdr = slot.weak_header_raw();
-                    if !hdr.is_null() {
-                        visitor(hdr);
-                    }
-                }
-            }
-        });
-        vm.method_ref_cache.for_each_table(|table| {
-            if !table.class().is_unloadable() {
-                return;
-            }
-            for entry in table.entries() {
-                entry.for_each_resolved(|resolved| {
-                    let hdr = resolved.call_site_type_weak_header_raw();
-                    if !hdr.is_null() {
-                        visitor(hdr);
-                    }
-                });
-            }
-        });
-    }
-
-    fn trace_full_conditional(
-        &self,
-        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
-        mark: &mut dyn FnMut(*mut ObjectHeader),
-    ) -> bool {
-        let Some(vm) = self.vm.upgrade() else {
-            return false;
-        };
-        let mut marked_any = vm.call_site_cache.trace_full_conditional(is_marked, mark);
-        marked_any |= vm.module_system.trace_full_conditional(is_marked, mark);
-        vm.resolved_constants.for_each_table(|table| {
-            let Some(loader_hdr) = table.class().defining_loader_header_raw() else {
-                return;
-            };
-            if !is_marked(loader_hdr) {
-                return;
-            }
-            for entry in table.entries() {
-                if let Some(Ok(slot) | Err(slot)) = entry.get() {
-                    let hdr = slot.weak_header_raw();
-                    if !hdr.is_null() && !is_marked(hdr) {
-                        mark(hdr);
-                        marked_any = true;
-                    }
-                }
-            }
-        });
-        vm.method_ref_cache.for_each_table(|table| {
-            let Some(loader_hdr) = table.class().defining_loader_header_raw() else {
-                return;
-            };
-            if !is_marked(loader_hdr) {
-                return;
-            }
-            for entry in table.entries() {
-                entry.for_each_resolved(|resolved| {
-                    let hdr = resolved.call_site_type_weak_header_raw();
-                    if !hdr.is_null() && !is_marked(hdr) {
-                        mark(hdr);
-                        marked_any = true;
-                    }
-                });
-            }
-        });
-        marked_any
-    }
-
-    fn on_full_unload(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
-        let Some(vm) = self.vm.upgrade() else {
-            return;
-        };
-        vm.module_system.prune_unloaded(is_live);
-        vm.call_site_cache.prune_unloaded(is_live);
-        vm.resolved_constants.retain_live_classes(is_live);
-        vm.method_ref_cache.retain_live_classes(is_live);
-        vm.field_ref_cache.retain_live_classes(is_live);
-        vm.alloc_ref_cache.retain_live_classes(is_live);
-    }
-}
-
 /// VM
 impl VM {
-    pub(crate) fn register_gc_reachability_hook(&self) {
-        let hook = self.gc_reachability_hook.get_or_init(|| {
-            Arc::new(VmReachabilityHook {
-                vm: self.vm.clone(),
-            })
-        });
-        self.garbage_collector.register_reachability_hook(hook);
-    }
-
     /// Create a new VM with the default configuration
     ///
     /// # Errors
@@ -377,7 +266,11 @@ impl VM {
     ///
     /// # Errors
     /// Returns `OutOfMemoryError("Metaspace")` if the configured metaspace limit is exceeded.
-    pub(crate) fn charge_metaspace_for_class(&self, class: &Class, elapsed_ns: u64) -> Result<()> {
+    pub(crate) async fn charge_metaspace_for_class(
+        &self,
+        class: &Class,
+        elapsed_ns: u64,
+    ) -> Result<()> {
         if class.is_metaspace_charged() {
             return Ok(());
         }
@@ -415,10 +308,160 @@ impl VM {
             .metrics
             .try_reserve_class_loaded(total_bytes, method_bytes, elapsed_ns, limit)
         {
+            if limit.is_some() {
+                let _ = self.garbage_collector.collect_full_async().await;
+                if self.metrics.try_reserve_class_loaded(
+                    total_bytes,
+                    method_bytes,
+                    elapsed_ns,
+                    limit,
+                ) {
+                    return Ok(());
+                }
+            }
             class.clear_metaspace_charge();
             return Err(crate::JavaError::OutOfMemoryError("Metaspace".to_string()).into());
         }
         Ok(())
+    }
+
+    /// Registers the VM's [`ClassUnloadingHook`] with its garbage collector using a weak VM
+    /// back-reference so the collector never keeps the VM alive past drop.
+    pub(crate) fn register_class_unloading_hook(self: &Arc<Self>) {
+        let _ = ristretto_types::ClassRegistry::for_vm(&**self);
+        self.garbage_collector
+            .register_class_unloading_hook(Arc::new(VmClassUnloadingHook(Arc::downgrade(self))));
+    }
+
+    fn trace_caches_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        self.resolved_constants.for_each_table(|_, table| {
+            if !table.class().is_unloadable() {
+                return;
+            }
+            for entry in table.entries() {
+                if let Some(outcome) = entry.get() {
+                    let hdr = match outcome {
+                        Ok(val) | Err(val) => val.raw_header(),
+                    };
+                    if !hdr.is_null() {
+                        visit(hdr);
+                    }
+                }
+            }
+        });
+        self.call_site_cache.trace_all_for_young(visit);
+        self.method_ref_cache.for_each_table(|_, table| {
+            if !table.class().is_unloadable() {
+                return;
+            }
+            for entry in table.entries() {
+                entry.visit_heap_refs(visit);
+            }
+        });
+    }
+
+    fn trace_caches_for_class(&self, class_ptr: usize, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        self.resolved_constants.for_each_table(|ptr, table| {
+            if ptr != class_ptr {
+                return;
+            }
+            for entry in table.entries() {
+                if let Some(outcome) = entry.get() {
+                    let hdr = match outcome {
+                        Ok(val) | Err(val) => val.raw_header(),
+                    };
+                    if !hdr.is_null() {
+                        visit(hdr);
+                    }
+                }
+            }
+        });
+        self.call_site_cache.trace_for_class(class_ptr, visit);
+        self.method_ref_cache.for_each_table(|ptr, table| {
+            if ptr != class_ptr {
+                return;
+            }
+            for entry in table.entries() {
+                entry.visit_heap_refs(visit);
+            }
+        });
+    }
+
+    fn on_full_sweep_complete(&self, collector: &GarbageCollector) {
+        // Reclaim cleared weak interned strings on every Full GC.
+        self.string_pool.prune_cleared();
+
+        let Ok(registry) = ristretto_types::ClassRegistry::for_vm(self) else {
+            return;
+        };
+        let pending = registry.take_and_prune_pending_unload();
+        if pending.dead_classes.is_empty() && pending.dead_loaders.is_empty() {
+            return;
+        }
+
+        let mut unloaded_class_ptrs = AHashSet::with_capacity(pending.dead_classes.len());
+        let mut unloaded_type_ids = AHashSet::new();
+        for (_, class) in &pending.dead_classes {
+            unloaded_class_ptrs.insert(Arc::as_ptr(class) as usize);
+            if let Some(tid) = class.registered_type_id(collector) {
+                unloaded_type_ids.insert(tid);
+            }
+        }
+
+        // Prune VM and JIT caches BEFORE unregistering and recycling `TypeTable` IDs so no
+        // surviving cache or inline-cache slot can ever alias a recycled `type_id`.
+        self.resolved_constants
+            .retain_with_invalidation(|class_ptr, _| !unloaded_class_ptrs.contains(&class_ptr));
+        self.call_site_cache
+            .prune_unloaded_classes(&unloaded_class_ptrs);
+        self.method_ref_cache
+            .retain_with_invalidation(|class_ptr, table| {
+                !unloaded_class_ptrs.contains(&class_ptr)
+                    && !table
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.references_unloaded_classes(&unloaded_class_ptrs))
+            });
+        self.field_ref_cache
+            .retain_with_invalidation(|class_ptr, table| {
+                !unloaded_class_ptrs.contains(&class_ptr)
+                    && !table.entries().iter().any(|entry| {
+                        entry
+                            .get()
+                            .is_some_and(|r| r.references_unloaded_classes(&unloaded_class_ptrs))
+                    })
+            });
+        self.alloc_ref_cache
+            .retain_with_invalidation(|class_ptr, table| {
+                !unloaded_class_ptrs.contains(&class_ptr)
+                    && !table.entries().iter().any(|entry| {
+                        entry.references_unloaded(&unloaded_class_ptrs, &unloaded_type_ids)
+                    })
+            });
+        if let Some(compiler) = &self.compiler {
+            compiler.on_classes_unloaded(&unloaded_class_ptrs, &unloaded_type_ids);
+        }
+
+        // Prune weak-hidden array caches and loading constraints on built-in loaders.
+        if let Ok(root_loader) = self.class_loader.try_read() {
+            root_loader.prune_weak_classes_chain();
+        }
+
+        // Release remaining roots, recycle `TypeTable` IDs, and credit metaspace metrics.
+        for (_, class) in &pending.dead_classes {
+            ristretto_gc::HeapOwner::release_heap_roots(&**class);
+            if let Some(tid) = class.registered_type_id(collector) {
+                collector.unregister_type(tid);
+                class.clear_registered_type_id(collector);
+            }
+            if class.is_metaspace_charged() {
+                self.metrics
+                    .record_class_unloaded(class.estimated_metaspace_bytes());
+            }
+        }
+        for (_, loader) in &pending.dead_loaders {
+            loader.clear_for_unload();
+        }
     }
 
     pub(crate) fn out_of_memory_error(&self) -> Option<Value> {
@@ -1038,5 +1081,70 @@ impl ristretto_types::VM for VM {
 
     fn create_thread(&self, id: u64) -> Result<Arc<Thread>> {
         Ok(Thread::new(&self.vm, id))
+    }
+}
+
+/// Bridges `ristretto_gc` class-unloading callbacks to a [`VM`] via a weak back-reference so the
+/// collector never keeps a dropped VM alive.
+struct VmClassUnloadingHook(Weak<VM>);
+
+impl ClassUnloadingHook for VmClassUnloadingHook {
+    fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        let Some(vm) = self.0.upgrade() else {
+            return;
+        };
+        if let Ok(registry) = ristretto_types::ClassRegistry::for_vm(&*vm) {
+            registry.trace_all_for_young(visit);
+        }
+        vm.trace_caches_for_young(visit);
+        vm.module_system.visit_young_roots(visit);
+    }
+
+    fn trace_marked_full(
+        &self,
+        cycle_id: u64,
+        is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+        visit: &mut dyn FnMut(*mut ObjectHeader),
+    ) -> bool {
+        let Some(vm) = self.0.upgrade() else {
+            return false;
+        };
+        let mut marked_any = vm.module_system.trace_full_conditional(is_live, visit);
+        let Ok(registry) = ristretto_types::ClassRegistry::for_vm(&*vm) else {
+            return marked_any;
+        };
+        marked_any |= registry.trace_marked_full(
+            cycle_id,
+            is_live,
+            &mut |hdr| {
+                if is_live(hdr) {
+                    false
+                } else {
+                    visit(hdr);
+                    true
+                }
+            },
+            &mut |class_ptr, visitor| {
+                vm.trace_caches_for_class(class_ptr, visitor);
+            },
+        );
+        marked_any
+    }
+
+    fn on_full_mark_complete(&self, cycle_id: u64, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
+        let Some(vm) = self.0.upgrade() else {
+            return;
+        };
+        vm.module_system.prune_unloaded(is_live);
+        if let Ok(registry) = ristretto_types::ClassRegistry::for_vm(&*vm) {
+            registry.on_full_mark_complete(cycle_id, is_live);
+        }
+    }
+
+    fn on_full_sweep_complete(&self, collector: &GarbageCollector) {
+        let Some(vm) = self.0.upgrade() else {
+            return;
+        };
+        vm.on_full_sweep_complete(collector);
     }
 }

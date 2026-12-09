@@ -221,6 +221,25 @@ impl Thread {
         if caller.java_name() == name {
             return self.link_class(caller.clone()).await;
         }
+        // Self-array references (including arrays of a weak hidden class, which cannot be found
+        // by symbolic name lookup in the defining loader) synthesize directly from `caller`.
+        if name.as_bytes().starts_with(b"[") {
+            let name_str = name.to_str_lossy();
+            let trimmed = name_str.trim_start_matches('[');
+            let dimensions = name_str.len() - trimmed.len();
+            if dimensions > 0
+                && let Some(inner) = trimmed.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                && inner == caller.name()
+            {
+                let loader = if let Some(loader) = caller.class_loader()? {
+                    loader
+                } else {
+                    self.vm()?.class_loader().read().await.clone()
+                };
+                let array = loader.array_class(caller, dimensions).await?;
+                return self.link_class(array).await;
+            }
+        }
         // Primitive mirrors are VM-defined and never go through Java loadClass.
         if matches!(
             name.as_bytes(),
@@ -685,10 +704,13 @@ impl Thread {
         self.check_supertype_package_access(&class).await?;
         class.enforce_overriding_loading_constraints()?;
         class.finalize_field_layout()?;
+        if class.is_unloadable() {
+            ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
+        }
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
-        vm.charge_metaspace_for_class(&class, elapsed_ns)?;
+        vm.charge_metaspace_for_class(&class, elapsed_ns).await?;
         if !self.debug_exempt
             && vm.jvmti_manager().has_class_events()
             && !class.is_array()
@@ -894,7 +916,9 @@ impl Thread {
         }
         {
             let vm = self.vm()?;
-            vm.garbage_collector().register_heap_owner(class);
+            if !class.is_unloadable() {
+                vm.garbage_collector().register_heap_owner(class);
+            }
             // JVMS §5.4 / §5.5: verify bytecode before initialization rather than eagerly during
             // passive class loading (e.g. reflection signature resolution or `Class.forName(..., false)`).
             self.verify_class_if_needed(&vm, class).await?;
@@ -1158,7 +1182,16 @@ impl Thread {
     pub(crate) async fn register_class(&self, class: Arc<Class>) -> Result<()> {
         debug!("register class: {class}");
         let vm = self.vm()?;
-        vm.charge_metaspace_for_class(&class, 0)?;
+        vm.charge_metaspace_for_class(&class, 0).await?;
+        // Weak hidden classes (JEP 371) are not discoverable by name and must not be strongly
+        // pinned by their defining loader's `classes` table so they can unload while the loader
+        // stays live.
+        if class.is_weak_hidden() {
+            return Ok(());
+        }
+        if class.is_unloadable() {
+            ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
+        }
         if let Some(loader) = class.class_loader()? {
             loader.register(class).await?;
             return Ok(());

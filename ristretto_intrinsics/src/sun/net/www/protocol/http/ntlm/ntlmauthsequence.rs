@@ -384,10 +384,10 @@ pub fn get_next_token<T: Thread + 'static>(
         .iter()
         .map(|&b| b.cast_signed())
         .collect();
-    Ok(Some(Value::new_object(
+    Ok(Some(Value::try_new_object(
         vm.garbage_collector(),
         Reference::from(signed),
-    )))
+    )?))
 }
 
 #[intrinsic_method(

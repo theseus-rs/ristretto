@@ -241,10 +241,9 @@ pub async fn get_stack_trace_element<T: Thread + 'static>(
         }
         element.set_value("lineNumber", Value::Int(line_number))?;
         let vm = thread.vm()?;
-        return Ok(Some(Value::new_object(
-            vm.garbage_collector(),
-            Reference::Object(element),
-        )));
+        return Ok(Some(
+            Value::try_new_object_async(vm.garbage_collector(), Reference::Object(element)).await?,
+        ));
     }
     let (_class, elements) = stack_trace.as_class_vec_ref()?;
     let element = elements

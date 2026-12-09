@@ -49,6 +49,9 @@ impl Value {
 
     /// Creates a new flat Immix-backed Java object value (panics only on OOM).
     ///
+    /// Prefer [`Value::try_new_object`] or [`Value::try_new_object_async`] in non-test runtime
+    /// paths so managed heap exhaustion propagates cleanly as `OutOfMemoryError`.
+    ///
     /// # Panics
     /// Panics if managed heap memory cannot satisfy the allocation.
     #[expect(clippy::expect_used, reason = "infallible convenience constructor")]
@@ -152,7 +155,9 @@ impl Value {
         )))
     }
 
-    /// Creates a new nullable object value.
+    /// Creates a new nullable object value (panics on OOM).
+    ///
+    /// Prefer [`Value::try_new_opt_object`] in non-test runtime paths.
     pub fn new_opt_object(collector: &Arc<GarbageCollector>, reference: Option<Reference>) -> Self {
         match reference {
             Some(reference) => Self::new_object(collector, reference),
@@ -160,7 +165,10 @@ impl Value {
         }
     }
 
-    /// Creates a new object value from an `Object`.
+    /// Creates a new object value from an `Object` (panics on OOM).
+    ///
+    /// Prefer [`Value::try_from_object`] or [`Value::try_from_object_async`] in non-test runtime
+    /// paths.
     pub fn from_object(collector: &Arc<GarbageCollector>, object: Object) -> Self {
         Self::new_object(collector, Reference::from(object))
     }

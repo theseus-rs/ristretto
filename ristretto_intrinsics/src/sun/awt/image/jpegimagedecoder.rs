@@ -123,10 +123,11 @@ pub async fn read_image<T: Thread + 'static>(
     if is_gray {
         let send_pixels_resolved = dec_class.resolve_method("sendPixels", "([BI)Z")?;
         let send_pixels = dec_class.select_concrete_method(&send_pixels_resolved)?;
-        let row_val = Value::new_object(
+        let row_val = Value::try_new_object_async(
             vm.garbage_collector(),
             Reference::from(vec![0i8; decoded.width]),
-        );
+        )
+        .await?;
         for y in 0..decoded.height {
             let row_start = y * decoded.width;
             {
@@ -153,10 +154,11 @@ pub async fn read_image<T: Thread + 'static>(
     } else {
         let send_pixels_resolved = dec_class.resolve_method("sendPixels", "([II)Z")?;
         let send_pixels = dec_class.select_concrete_method(&send_pixels_resolved)?;
-        let row_val = Value::new_object(
+        let row_val = Value::try_new_object_async(
             vm.garbage_collector(),
             Reference::from(vec![0i32; decoded.width]),
-        );
+        )
+        .await?;
         let row_stride = decoded.width * 3;
         for y in 0..decoded.height {
             let row_start = y * row_stride;

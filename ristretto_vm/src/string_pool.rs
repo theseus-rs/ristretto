@@ -2,21 +2,73 @@ use crate::thread::Thread;
 use crate::{JavaObject, Result};
 use ahash::AHashMap;
 use ristretto_classfile::{JavaStr, JavaString};
-use ristretto_classloader::Value;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use ristretto_classloader::{GcObjectWeak, Value};
+use ristretto_gc::ReferenceKind;
+use ristretto_gc::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A thread-safe string pool that allows for efficient storage and retrieval of string values
+/// Periodic opportunistic sweep cadence for pruning cleared weak entries between Full GCs.
+const PRUNE_INTERVAL: usize = 1024;
+
+/// A thread-safe, GC-collected string interning pool (`String.intern()`).
+///
+/// Entries hold weak references ([`GcObjectWeak`]) to managed `java.lang.String` objects so
+/// unreachable interned strings can be reclaimed by GC while live interned strings preserve
+/// exact `==` reference identity via SATB-safe weak upgrades.
 #[derive(Debug)]
 pub struct StringPool {
-    strings: Arc<RwLock<AHashMap<JavaString, Value>>>,
+    strings: RwLock<AHashMap<JavaString, GcObjectWeak>>,
+    inserts_since_prune: AtomicUsize,
 }
 
 impl StringPool {
-    /// Creates a new empty string pool
+    /// Creates a new empty string pool.
+    #[must_use]
     pub fn new() -> Self {
         Self {
-            strings: Arc::new(RwLock::new(AHashMap::default())),
+            strings: RwLock::new(AHashMap::default()),
+            inserts_since_prune: AtomicUsize::new(0),
+        }
+    }
+
+    /// Looks up a live interned string without holding `self.strings` across `GcObjectWeak::upgrade`.
+    fn lookup_live(&self, key: &JavaStr) -> Option<Value> {
+        let weak = self.strings.read().get(key).cloned()?;
+        weak.upgrade().map(|obj| Value::Object(Some(obj)))
+    }
+
+    /// Publishes a newly allocated string object into the pool, returning any concurrently
+    /// inserted live entry for the same key so `==` identity is preserved under races.
+    fn insert_or_get_live(&self, key: JavaString, value: Value) -> Value {
+        let Value::Object(Some(obj)) = &value else {
+            return value;
+        };
+        let mut pending = Some((key, GcObjectWeak::new(obj, ReferenceKind::Weak)));
+        loop {
+            let existing = {
+                let mut strings = self.strings.write();
+                let lookup_key = pending.as_ref().map(|(k, _)| k);
+                match lookup_key.and_then(|k| strings.get(k)) {
+                    Some(existing) if !existing.is_cleared() => Some(existing.clone()),
+                    _ => {
+                        if let Some((k, w)) = pending.take() {
+                            strings.insert(k, w);
+                        }
+                        None
+                    }
+                }
+            };
+            let Some(existing) = existing else {
+                let count = self.inserts_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_multiple_of(PRUNE_INTERVAL) {
+                    self.prune_cleared();
+                }
+                return value;
+            };
+            if let Some(live) = existing.upgrade() {
+                return Value::Object(Some(live));
+            }
+            // Existing entry was cleared between the lock check and `upgrade()`; retry insertion.
         }
     }
 
@@ -26,18 +78,12 @@ impl StringPool {
     /// converts MUTF-8 directly to Java's internal UTF-16 representation without going
     /// through standard UTF-8 (which would replace lone surrogates with U+FFFD).
     pub async fn intern_java_str(&self, thread: &Thread, string: &JavaStr) -> Result<Value> {
-        {
-            let strings = self.strings.read().await;
-            if let Some(value) = strings.get(string) {
-                return Ok(value.clone());
-            }
+        if let Some(live) = self.lookup_live(string) {
+            return Ok(live);
         }
         let value = string.to_object(thread).await?;
         let key = string.to_java_string();
-        let mut strings = self.strings.write().await;
-        // Double-check in case another thread inserted it
-        let entry = strings.entry(key).or_insert_with(|| value);
-        Ok(entry.clone())
+        Ok(self.insert_or_get_live(key, value))
     }
 
     /// Interns a Rust `&str` into the pool.
@@ -46,18 +92,31 @@ impl StringPool {
     /// for a new entry or when null/supplementary characters require conversion.
     pub async fn intern(&self, thread: &Thread, string: &str) -> Result<Value> {
         let java_string = JavaStr::cow_from_str(string);
-        {
-            let strings = self.strings.read().await;
-            if let Some(value) = strings.get(java_string.as_ref()) {
-                return Ok(value.clone());
-            }
+        if let Some(live) = self.lookup_live(java_string.as_ref()) {
+            return Ok(live);
         }
         let value = string.to_object(thread).await?;
         let key = java_string.into_owned();
-        let mut strings = self.strings.write().await;
-        // Double-check in case another thread inserted it
-        let entry = strings.entry(key).or_insert_with(|| value);
-        Ok(entry.clone())
+        Ok(self.insert_or_get_live(key, value))
+    }
+
+    /// Removes all entries whose weak `java.lang.String` reference has been cleared by GC.
+    pub fn prune_cleared(&self) {
+        let mut strings = self.strings.write();
+        strings.retain(|_, weak| !weak.is_cleared());
+    }
+
+    /// Returns the current number of entries stored in the pool (for tests and diagnostics).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.strings.read().len()
+    }
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -98,10 +157,68 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_string_pool_reclaims_unreachable_interned_strings() -> Result<()> {
+        let (vm, thread) = thread().await?;
+        let string_pool = StringPool::new();
+        let kept = string_pool.intern(&thread, "kept-live-interned").await?;
+
+        let mut weaks = Vec::new();
+        for idx in 0..16 {
+            let text = format!("ephemeral-intern-{idx}");
+            let first = string_pool.intern(&thread, &text).await?;
+            let second = string_pool.intern(&thread, &text).await?;
+            assert_same_string(&first, &second);
+            let Value::Object(Some(obj)) = &first else {
+                panic!("expected Java String object");
+            };
+            weaks.push(GcObjectWeak::new(obj, ReferenceKind::Weak));
+        }
+        assert_eq!(string_pool.len(), 17);
+
+        let gc = vm.garbage_collector();
+        gc.collect_full_async().await?;
+        gc.collect_full_async().await?;
+        string_pool.prune_cleared();
+
+        for (idx, weak) in weaks.iter().enumerate() {
+            assert!(
+                weak.is_cleared(),
+                "ephemeral interned string {idx} should be reclaimed by GC"
+            );
+        }
+        assert_eq!(string_pool.len(), 1);
+
+        let kept_again = string_pool.intern(&thread, "kept-live-interned").await?;
+        assert_same_string(&kept, &kept_again);
+
+        let recreated = string_pool.intern(&thread, "ephemeral-intern-0").await?;
+        assert_eq!(recreated.as_string()?, "ephemeral-intern-0");
+        assert_eq!(string_pool.len(), 2);
+        Ok(())
+    }
+
     fn assert_same_string(left: &Value, right: &Value) {
         assert!(matches!(
             (left, right),
             (Value::Object(Some(left)), Value::Object(Some(right))) if left.ptr_eq(right)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_string_pool_default_and_duplicate_insert_race() -> Result<()> {
+        let (_vm, thread) = thread().await?;
+        let pool = StringPool::default();
+        assert_eq!(
+            pool.insert_or_get_live(JavaString::from("null"), Value::Object(None)),
+            Value::Object(None)
+        );
+        let first = "race-key".to_object(&thread).await?;
+        let second = "race-key".to_object(&thread).await?;
+        let winner1 = pool.insert_or_get_live(JavaString::from("race-key"), first.clone());
+        let winner2 = pool.insert_or_get_live(JavaString::from("race-key"), second);
+        assert_same_string(&first, &winner1);
+        assert_same_string(&first, &winner2);
+        Ok(())
     }
 }

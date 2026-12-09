@@ -214,8 +214,11 @@ pub async fn resolve_method_ref_for_class_file(
                 | ("java/lang/invoke/MethodHandle", "invoke" | "invokeExact")
         )
     {
-        let method_type = super::get_method_type(thread, caller_class, &method_descriptor).await?;
-        resolved_ref.set_call_site_type(method_type, caller_class.is_unloadable());
+        let site_type = super::get_method_type(thread, caller_class, &method_descriptor).await?;
+        resolved_ref.call_site_type = Some(ristretto_classloader::ClassHeapValue::from_value(
+            caller_class.is_unloadable(),
+            site_type,
+        ));
     }
     Ok(entry.store(Arc::new(resolved_ref)))
 }

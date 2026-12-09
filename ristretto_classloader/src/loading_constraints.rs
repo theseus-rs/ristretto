@@ -3,11 +3,11 @@ use crate::{Class, Error, Result};
 use ahash::AHashMap;
 use ristretto_classfile::{JavaStr, JavaString};
 use ristretto_gc::sync::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Debug)]
 enum Binding {
-    Loaded(Arc<Class>),
+    Loaded(Weak<Class>),
     Constrained(Arc<Group>),
 }
 
@@ -21,11 +21,11 @@ impl LoaderBindings {
         match bindings.get_mut(name) {
             Some(Binding::Constrained(group)) => Group::bind(group.clone(), class),
             Some(Binding::Loaded(old)) => {
-                old.clone_from(class);
+                *old = Arc::downgrade(class);
                 Ok(())
             }
             None => {
-                bindings.insert(name.to_owned(), Binding::Loaded(class.clone()));
+                bindings.insert(name.to_owned(), Binding::Loaded(Arc::downgrade(class)));
                 Ok(())
             }
         }
@@ -35,7 +35,10 @@ impl LoaderBindings {
         let mut bindings = self.0.lock();
         let loaded = match bindings.get(name) {
             Some(Binding::Constrained(group)) => return group.clone(),
-            Some(Binding::Loaded(class)) => Some(class.clone()),
+            Some(Binding::Loaded(class)) => class
+                .upgrade()
+                .filter(|c| !c.is_unloaded())
+                .map(|c| Arc::downgrade(&c)),
             None => None,
         };
         let group = Arc::new(Group(Mutex::new(State::Root(loaded))));
@@ -48,25 +51,49 @@ impl LoaderBindings {
         self.0.lock().is_empty()
     }
 
-    /// Return all resolved classes recorded as initiated by this loader.
+    /// Return all live resolved classes recorded as initiated by this loader.
     pub(crate) fn loaded_classes(&self) -> Vec<Arc<Class>> {
         let bindings = self.0.lock();
         let mut classes = Vec::with_capacity(bindings.len());
         for binding in bindings.values() {
             match binding {
-                Binding::Loaded(class) if !class.is_unloaded() => classes.push(class.clone()),
-                Binding::Loaded(_) => {}
+                Binding::Loaded(class) => {
+                    if let Some(class) = class.upgrade()
+                        && !class.is_unloaded()
+                    {
+                        classes.push(class);
+                    }
+                }
                 Binding::Constrained(group) => {
                     let root = Group::root(group.clone());
                     if let State::Root(Some(class)) = &*root.0.lock()
+                        && let Some(class) = class.upgrade()
                         && !class.is_unloaded()
                     {
-                        classes.push(class.clone());
+                        classes.push(class);
                     }
                 }
             }
         }
         classes
+    }
+
+    /// Remove dead weak bindings for unloaded classes.
+    pub(crate) fn prune_unloaded(&self) {
+        let mut bindings = self.0.lock();
+        bindings.retain(|_, binding| match binding {
+            Binding::Loaded(weak) => weak.strong_count() > 0,
+            Binding::Constrained(group) => {
+                let root = Group::root(group.clone());
+                let mut state = root.0.lock();
+                if let State::Root(Some(weak)) = &mut *state
+                    && weak.strong_count() == 0
+                {
+                    *state = State::Root(None);
+                }
+                true
+            }
+        });
     }
 
     pub(crate) fn constrain(&self, other: &Self, name: &JavaStr) -> Result<()> {
@@ -87,9 +114,11 @@ impl LoaderBindings {
             let mut second = right.0.lock();
             if let (State::Root(a), State::Root(b)) = (&mut *first, &mut *second) {
                 if let Some(class) = b
-                    && !class.is_unloaded()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .filter(|c| !c.is_unloaded())
                 {
-                    bind(a, class)?;
+                    bind(a, &class)?;
                 }
                 *second = State::Joined(left.clone());
                 return Ok(());
@@ -103,7 +132,7 @@ struct Group(Mutex<State>);
 
 #[derive(Debug)]
 enum State {
-    Root(Option<Arc<Class>>),
+    Root(Option<Weak<Class>>),
     Joined(Arc<Group>),
 }
 
@@ -132,15 +161,17 @@ impl Group {
     }
 }
 
-fn bind(current: &mut Option<Arc<Class>>, class: &Arc<Class>) -> Result<()> {
-    if let Some(existing) = current {
-        if existing.is_unloaded() {
-            *current = Some(class.clone());
-        } else if !Arc::ptr_eq(existing, class) {
+fn bind(current: &mut Option<Weak<Class>>, class: &Arc<Class>) -> Result<()> {
+    if let Some(existing) = current
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .filter(|c| !c.is_unloaded())
+    {
+        if !Arc::ptr_eq(&existing, class) {
             return Err(Error::LoadingConstraint(class.name().to_owned()));
         }
     } else {
-        *current = Some(class.clone());
+        *current = Some(Arc::downgrade(class));
     }
     Ok(())
 }

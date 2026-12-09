@@ -33,7 +33,7 @@ pub use raw_ops::{
 pub(crate) use reference_view::values_equal_with_visited;
 pub use reference_view::{FlatReference, FlatReferenceMut};
 pub use wrappers::{
-    ClassValueSlot, FlatGuard, FlatObjectArray, FlatRefArrayWriteGuard, FlatSliceMut, FlatSliceRef,
+    ClassHeapValue, FlatGuard, FlatObjectArray, FlatRefArrayWriteGuard, FlatSliceMut, FlatSliceRef,
     GcObjectWeak,
 };
 

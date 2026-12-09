@@ -26,7 +26,7 @@ mod tests;
 use crate::Result;
 use ahash::{AHashMap, AHashSet};
 use ristretto_classloader::module::ResolvedConfiguration;
-use ristretto_classloader::{ClassValueSlot, GcObjectWeak, Value};
+use ristretto_classloader::{ClassHeapValue, GcObjectWeak, Value};
 use ristretto_gc::ObjectHeader;
 use ristretto_gc::sync::RwLock;
 use ristretto_types::ModuleAccess;
@@ -55,7 +55,7 @@ struct StoredModule {
     location: Option<String>,
     packages: AHashSet<String>,
     loader: Option<GcObjectWeak>,
-    module_object: Option<ClassValueSlot>,
+    module_object: Option<ClassHeapValue>,
 }
 
 impl StoredModule {
@@ -73,7 +73,7 @@ impl StoredModule {
         let is_custom_loader = loader_weak.is_some();
         let module_object = module
             .module_object
-            .map(|val| ClassValueSlot::from_value(val, is_custom_loader));
+            .map(|val| ClassHeapValue::from_value(is_custom_loader, val));
         Self {
             name: module.name,
             is_open: module.is_open,
@@ -85,7 +85,7 @@ impl StoredModule {
         }
     }
 
-    fn snapshot_without_upgrade(&self) -> (DefinedModule, Option<ClassValueSlot>) {
+    fn snapshot_without_upgrade(&self) -> (DefinedModule, Option<ClassHeapValue>) {
         (
             DefinedModule {
                 name: self.name.clone(),
@@ -382,7 +382,7 @@ impl ModuleSystem {
     /// Returns snapshots of all dynamically defined modules.
     #[must_use]
     pub fn all_modules(&self) -> Vec<DefinedModule> {
-        let snapshots: Vec<(DefinedModule, Option<ClassValueSlot>)> = {
+        let snapshots: Vec<(DefinedModule, Option<ClassHeapValue>)> = {
             let modules = self.modules.read();
             modules
                 .values()
@@ -410,7 +410,7 @@ impl ModuleSystem {
                 }
             }
             if let Some(slot) = &stored.module_object {
-                let hdr = slot.weak_header_raw();
+                let hdr = slot.unrooted_header_raw();
                 if !hdr.is_null() {
                     visitor(hdr);
                 }
@@ -435,7 +435,7 @@ impl ModuleSystem {
                 continue;
             }
             if let Some(slot) = &stored.module_object {
-                let mod_hdr = slot.weak_header_raw();
+                let mod_hdr = slot.unrooted_header_raw();
                 if !mod_hdr.is_null() && !is_marked(mod_hdr) {
                     mark(mod_hdr);
                     marked_any = true;
@@ -697,9 +697,9 @@ mod unloading_tests {
                 location: None,
                 packages,
                 loader: Some(loader_obj.downgrade()),
-                module_object: Some(ClassValueSlot::from_value(
-                    Value::Object(Some(mod_obj.clone())),
+                module_object: Some(ClassHeapValue::from_value(
                     true,
+                    Value::Object(Some(mod_obj.clone())),
                 )),
             },
         );

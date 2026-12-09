@@ -157,13 +157,13 @@ async fn build_limited_stack_trace<T: Thread + 'static>(
     if max_depth == Some(0) {
         let ste_array_class = thread.class("[Ljava/lang/StackTraceElement;").await?;
         let empty = Reference::try_from((ste_array_class, Vec::<Value>::new()))?;
-        return Ok(Value::new_object(vm.garbage_collector(), empty));
+        return Ok(Value::try_new_object_async(vm.garbage_collector(), empty).await?);
     }
     let full = build_thread_stack_trace(thread, target_java_thread).await?;
     if full.is_null() {
         let ste_array_class = thread.class("[Ljava/lang/StackTraceElement;").await?;
         let empty = Reference::try_from((ste_array_class, Vec::<Value>::new()))?;
-        return Ok(Value::new_object(vm.garbage_collector(), empty));
+        return Ok(Value::try_new_object_async(vm.garbage_collector(), empty).await?);
     }
     if let Some(limit) = max_depth {
         let elems = {
@@ -178,7 +178,7 @@ async fn build_limited_stack_trace<T: Thread + 'static>(
         if let Some(sliced) = elems {
             let ste_array_class = thread.class("[Ljava/lang/StackTraceElement;").await?;
             let reference = Reference::try_from((ste_array_class, sliced))?;
-            return Ok(Value::new_object(vm.garbage_collector(), reference));
+            return Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?);
         }
     }
     Ok(full)
@@ -256,15 +256,19 @@ async fn build_thread_info<T: Thread + 'static>(
             (Vec::new(), Vec::new())
         };
         let obj_arr_class = thread.class("[Ljava/lang/Object;").await?;
-        let monitors_arr = Value::new_object(
+        let monitors_arr = Value::try_new_object_async(
             vm.garbage_collector(),
             Reference::try_from((obj_arr_class.clone(), monitor_objs))?,
-        );
-        let depths_arr = Value::new_object(vm.garbage_collector(), Reference::from(monitor_depths));
-        let syncs_arr = Value::new_object(
+        )
+        .await?;
+        let depths_arr =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(monitor_depths))
+                .await?;
+        let syncs_arr = Value::try_new_object_async(
             vm.garbage_collector(),
             Reference::try_from((obj_arr_class, Vec::<Value>::new()))?,
-        );
+        )
+        .await?;
         thread
             .object(
                 "java.lang.management.ThreadInfo",
@@ -371,7 +375,9 @@ async fn find_deadlock_cycles<T: Thread + 'static>(
     }
     let array_class = thread.class("[Ljava/lang/Thread;").await?;
     let reference = Reference::try_from((array_class, deadlocked))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 #[intrinsic_method(
@@ -434,7 +440,9 @@ pub async fn dump_threads_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let array_class = thread.class("[Ljava/lang/management/ThreadInfo;").await?;
     let reference = Reference::try_from((array_class, infos))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 #[intrinsic_method(

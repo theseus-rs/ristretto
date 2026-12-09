@@ -454,10 +454,6 @@ const PRETENURE_PROMOTION_THRESHOLD: u32 = 128;
 #[derive(Debug)]
 pub(crate) struct CompiledTypeEntry {
     pub descriptor: TypeDescriptor,
-    /// Optional managed object kept alive whenever an instance or array of this type is
-    /// marked during a Full collection (for example, a custom defining `ClassLoader`).
-    /// `HeapRef::NULL` for built-in types so hot-path marking incurs zero overhead.
-    pub keep_alive_header: HeapRef,
     /// Bit `k` (`0..64`) is 1 iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds a
     /// traceable strong reference field (excluding `Reference.referent`), covering up to 64
     /// pointer-sized slots (512 bytes on 64-bit targets, 256 bytes on 32-bit targets).
@@ -465,25 +461,29 @@ pub(crate) struct CompiledTypeEntry {
     /// `true` iff any traceable strong reference lies outside the inline 64-word bitmap
     /// (`offset >= HEADER_SIZE + 64 * size_of::<HeapRef>()` or not `HeapRef`-aligned).
     pub has_overflow_refs: bool,
-    /// `true` iff instances of this type can never hold traceable strong references or a
-    /// `keep_alive_header`.
+    /// `true` iff instances of this type can never hold traceable strong references.
     pub is_leaf: bool,
     /// Cold counter of young->old promotions observed for this leaf type since the last Full GC.
     promoted_count: AtomicU32,
     /// Advisory pretenuring hint: when `true` on a leaf type, slow-path & LOS allocations may
     /// allocate directly into `GEN_OLD` (`old_recyclable_blocks` / old LOS) with `OLD_BIT` set.
     pretenured: AtomicBool,
+    /// `true` iff this type belongs to an unloadable class (custom `ClassLoader` or weak hidden
+    /// class) whose `java.lang.Class` mirror must be kept alive by live instances/arrays during
+    /// Full GC marking.
+    pub is_unloadable: AtomicBool,
+    /// Raw `ObjectHeader*` of this class's `java.lang.Class` mirror when `is_unloadable` is set.
+    pub mirror_header: AtomicPtr<ObjectHeader>,
+    /// Optional secondary mirror header (e.g., an array class's innermost component `Class` mirror)
+    /// kept alive by live array instances even before the array's own `Class` mirror is created.
+    pub base_mirror_header: AtomicPtr<ObjectHeader>,
+    /// Full GC cycle ID in which an instance/array of this type already marked its mirror(s),
+    /// deduplicating mirror marking to O(1) per class per cycle.
+    pub mirror_marked_cycle_id: AtomicU64,
 }
 
 impl CompiledTypeEntry {
     fn from_descriptor(descriptor: TypeDescriptor) -> Self {
-        Self::from_descriptor_with_keep_alive(descriptor, HeapRef::NULL)
-    }
-
-    fn from_descriptor_with_keep_alive(
-        descriptor: TypeDescriptor,
-        keep_alive_header: HeapRef,
-    ) -> Self {
         let mut ref_word_bitmap = 0u64;
         let mut has_overflow_refs = false;
         let is_leaf = match descriptor.kind {
@@ -506,19 +506,22 @@ impl CompiledTypeEntry {
                         has_overflow_refs = true;
                     }
                 }
-                !any_ref && keep_alive_header.is_null()
+                !any_ref
             }
             FlatObjectKind::PrimitiveArray { .. } => true,
             FlatObjectKind::ReferenceArray => false,
         };
         Self {
             descriptor,
-            keep_alive_header,
             ref_word_bitmap,
             has_overflow_refs,
             is_leaf,
             promoted_count: AtomicU32::new(0),
             pretenured: AtomicBool::new(false),
+            is_unloadable: AtomicBool::new(false),
+            mirror_header: AtomicPtr::new(std::ptr::null_mut()),
+            base_mirror_header: AtomicPtr::new(std::ptr::null_mut()),
+            mirror_marked_cycle_id: AtomicU64::new(0),
         }
     }
 
@@ -585,13 +588,17 @@ impl TypePageDir {
     }
 }
 
-/// Append-only, lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`].
+/// Lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`], with safe
+/// post-sweep slot recycling for unloaded classes.
 ///
-/// Uses a two-level radix directory of 256-entry atomic pointer pages (up to 16,777,216 types) so
-/// GC marking, sweeping, and JIT/VM lookups take zero locks.
+/// Uses a two-level radix directory of 256-entry atomic pointer pages (up to 16,777,216 active types)
+/// so GC marking, sweeping, and JIT/VM lookups take zero locks. Unloaded class slots are recycled
+/// via `free_ids` strictly after Full GC sweep guarantees no live heap object references them.
 pub struct TypeTable {
     dirs: [AtomicPtr<TypePageDir>; MAX_TYPE_DIRS],
     next_id: AtomicU32,
+    free_ids: std::sync::Mutex<Vec<u32>>,
+    active_dynamic: AtomicU32,
 }
 
 // SAFETY: `TypeDescriptor`, `TypePage`, and `TypePageDir` allocations are immutable once published and freed in `Drop`.
@@ -651,6 +658,8 @@ impl TypeTable {
         let table = Self {
             dirs: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             next_id: AtomicU32::new(FIRST_DYNAMIC_TYPE_ID),
+            free_ids: std::sync::Mutex::new(Vec::new()),
+            active_dynamic: AtomicU32::new(0),
         };
         let primitives: [(u32, u8); 8] = [
             (TYPE_ID_BOOLEAN_ARRAY, 1),
@@ -735,25 +744,18 @@ impl TypeTable {
         Some(unsafe { &*ptr })
     }
 
-    /// Registers a new flat JVM type descriptor and returns its nonzero `u32` ID.
+    /// Registers a new flat JVM type descriptor and returns its nonzero `u32` ID, reusing a
+    /// previously recycled slot from unloaded classes when available.
     ///
     /// # Panics
-    /// Panics if the table capacity (`16,777,216` registered types) is exceeded.
+    /// Panics if the table capacity (`16,777,216` concurrently active types) is exceeded.
     pub fn register(&self, descriptor: TypeDescriptor) -> u32 {
-        self.register_with_keep_alive(descriptor, HeapRef::NULL)
-    }
-
-    /// Registers a new flat JVM type descriptor together with an optional managed
-    /// `keep_alive_header` marked whenever an instance/array of this type survives a Full GC.
-    ///
-    /// # Panics
-    /// Panics if the table capacity (`16,777,216` registered types) is exceeded.
-    pub fn register_with_keep_alive(
-        &self,
-        descriptor: TypeDescriptor,
-        keep_alive_header: HeapRef,
-    ) -> u32 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let recycled = self
+            .free_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        let id = recycled.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
         let index = id as usize;
         assert!(
             index < MAX_TYPE_IDS,
@@ -778,11 +780,111 @@ impl TypeTable {
             .entries
             .get(slot_idx)
             .expect("TypeTable slot index verified within bounds");
-        let raw = Box::into_raw(Box::new(
-            CompiledTypeEntry::from_descriptor_with_keep_alive(descriptor, keep_alive_header),
-        ));
+        let raw = Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(descriptor)));
         slot.store(raw, Ordering::Release);
+        self.active_dynamic.fetch_add(1, Ordering::Relaxed);
         id
+    }
+
+    /// Associates unloadable class mirror headers with `id` so live instances/arrays keep their
+    /// defining `Class` mirror (and optional innermost component mirror) reachable during Full GC.
+    ///
+    /// Passing a null pointer leaves the corresponding header unset or clears it.
+    pub fn set_unloadable_mirrors(
+        &self,
+        id: u32,
+        mirror: *mut ObjectHeader,
+        base_mirror: *mut ObjectHeader,
+    ) {
+        if let Some(entry) = self.get_compiled(id) {
+            if !mirror.is_null() {
+                entry.mirror_header.store(mirror, Ordering::Release);
+            }
+            if !base_mirror.is_null() {
+                entry
+                    .base_mirror_header
+                    .store(base_mirror, Ordering::Release);
+            }
+            entry.is_unloadable.store(true, Ordering::Release);
+        }
+    }
+
+    /// Unregisters a dynamically assigned `TypeTable` ID (`>= FIRST_DYNAMIC_TYPE_ID`), dropping
+    /// its descriptor and returning the slot to the recycle free-list.
+    ///
+    /// Callers must only invoke this strictly after Full GC sweep has verified that zero live
+    /// heap objects, stack frames, or inline caches still reference `id`.
+    ///
+    /// Returns `true` if `id` was registered and reclaimed.
+    pub fn unregister(&self, id: u32) -> bool {
+        if id < FIRST_DYNAMIC_TYPE_ID {
+            return false;
+        }
+        let index = id as usize;
+        if index >= MAX_TYPE_IDS {
+            return false;
+        }
+        let page_total = index / TYPE_PAGE_SIZE;
+        let dir_idx = page_total / TYPE_DIR_SIZE;
+        let page_idx = page_total % TYPE_DIR_SIZE;
+        let slot_idx = index % TYPE_PAGE_SIZE;
+        let Some(dir_slot) = self.dirs.get(dir_idx) else {
+            return false;
+        };
+        let dir_ptr = dir_slot.load(Ordering::Acquire);
+        if dir_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: published `TypePageDir` lives until `TypeTable::drop`.
+        let dir = unsafe { &*dir_ptr };
+        let Some(page_slot) = dir.pages.get(page_idx) else {
+            return false;
+        };
+        let page_ptr = page_slot.load(Ordering::Acquire);
+        if page_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: published `TypePage` lives until `TypeTable::drop`.
+        let page = unsafe { &*page_ptr };
+        let Some(entry_slot) = page.entries.get(slot_idx) else {
+            return false;
+        };
+        let old_ptr = entry_slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if old_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: caller guarantees zero live references to `id` remain after Full GC sweep;
+        // `old_ptr` was allocated via `Box::into_raw` in `register`.
+        unsafe {
+            drop(Box::from_raw(old_ptr));
+        }
+        self.active_dynamic.fetch_sub(1, Ordering::Relaxed);
+        self.free_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id);
+        true
+    }
+
+    /// Number of currently active dynamically registered types (`>= FIRST_DYNAMIC_TYPE_ID`).
+    #[must_use]
+    pub fn active_dynamic_types(&self) -> u32 {
+        self.active_dynamic.load(Ordering::Relaxed)
+    }
+
+    /// Number of recycled `TypeTable` IDs currently waiting on the free-list.
+    #[must_use]
+    pub fn free_id_count(&self) -> usize {
+        self.free_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Highest monotonic `TypeTable` ID allocated so far (next fresh ID if free-list is empty).
+    #[must_use]
+    pub fn high_water_type_id(&self) -> u32 {
+        self.next_id.load(Ordering::Relaxed)
     }
 
     /// Lock-free O(1) lookup returning the precompiled GC entry (including inline 64-word
@@ -1183,5 +1285,71 @@ mod tests {
         assert!(!overflow_entry.is_leaf);
         assert!(overflow_entry.has_overflow_refs);
         assert_eq!(overflow_entry.ref_word_bitmap, 1u64 << 0);
+    }
+
+    #[test]
+    fn type_table_recycles_unregistered_slots() {
+        let table = TypeTable::new();
+        let initial_high_water = table.high_water_type_id();
+        let batch_size = 32usize;
+        let batch_size_u32 = u32::try_from(batch_size).expect("batch fits u32");
+        let rounds = 300usize;
+
+        for round in 0..rounds {
+            let mut ids = Vec::with_capacity(batch_size);
+            for slot in 0..batch_size {
+                let token = round * batch_size + slot + 1;
+                let id = table.register(TypeDescriptor {
+                    kind: FlatObjectKind::Instance,
+                    instance_size: 24,
+                    ref_offsets: Box::new([]),
+                    reference_kind: None,
+                    referent_offset: 0,
+                    klass_token: token,
+                    klass_owner: None,
+                });
+                let desc = table.get(id).expect("registered descriptor");
+                assert_eq!(desc.klass_token, token);
+                ids.push(id);
+            }
+            assert_eq!(table.active_dynamic_types(), batch_size_u32);
+            for id in ids {
+                table.unregister(id);
+                assert!(table.get(id).is_none());
+            }
+            assert_eq!(table.active_dynamic_types(), 0);
+        }
+
+        assert!(
+            table.high_water_type_id() <= initial_high_water + batch_size_u32,
+            "TypeTable high-water mark grew unboundedly: {} vs initial {}",
+            table.high_water_type_id(),
+            initial_high_water
+        );
+        assert_eq!(table.free_id_count(), batch_size);
+    }
+
+    #[test]
+    fn type_table_unregister_edge_cases_and_unloadable_mirrors() {
+        let table = TypeTable::new();
+        // Static ID (< FIRST_DYNAMIC_TYPE_ID), out-of-range ID, unallocated dir/page/slot.
+        assert!(!table.unregister(0));
+        assert!(!table.unregister(u32::try_from(MAX_TYPE_IDS).expect("max fits u32")));
+        assert!(!table.unregister(u32::try_from(MAX_TYPE_IDS - 1).expect("max-1 fits u32")));
+        assert!(!table.unregister(FIRST_DYNAMIC_TYPE_ID + 10));
+
+        let id = table.register(TypeDescriptor {
+            kind: FlatObjectKind::Instance,
+            instance_size: 24,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 77,
+            klass_owner: None,
+        });
+        table.set_unloadable_mirrors(id, std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(table.unregister(id));
+        // Double unregister returns false on already-cleared slot.
+        assert!(!table.unregister(id));
     }
 }

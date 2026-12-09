@@ -193,13 +193,14 @@ pub async fn register_native_loops<T: Thread + 'static>(
     let array_class = thread
         .class("[Lsun/java2d/loops/GraphicsPrimitive;")
         .await?;
-    let prim_array = Value::new_object(
+    let prim_array = Value::try_new_object_async(
         vm.garbage_collector(),
         Reference::Array(ObjectArray {
             class: array_class,
             elements: primitives,
         }),
-    );
+    )
+    .await?;
 
     let mgr_class = thread
         .class("sun/java2d/loops/GraphicsPrimitiveMgr")
