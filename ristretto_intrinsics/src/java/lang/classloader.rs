@@ -777,7 +777,10 @@ pub async fn find_builtin_lib<T: Thread + 'static>(
     let library_name_str = parameters.pop()?.as_string()?;
     // These libraries are implemented by Ristretto intrinsics rather than host shared objects.
     // Java 8 and 11 load net, nio, and sctp before invoking the SCTP native entry points.
-    if crate::native_library::is_intrinsic_native_library(&library_name_str) {
+    // Also support JEP 178 statically linked JNI libraries exporting `JNI_OnLoad_<lib>`.
+    if crate::native_library::is_intrinsic_native_library(&library_name_str)
+        || crate::native_library::has_static_jni_onload(&library_name_str)
+    {
         let library_name = library_name_str.to_object(&thread).await?;
         return Ok(Some(library_name));
     }

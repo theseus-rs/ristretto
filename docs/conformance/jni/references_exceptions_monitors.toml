@@ -1,0 +1,59 @@
+# Java SE 8-25 JNI references, exceptions, monitors, direct NIO buffers, and threads (jni/references_exceptions_monitors).
+version = 2
+suite = "jni/references_exceptions_monitors"
+id_prefix = "JNI.RT."
+inventory = true
+
+[spec]
+jni_functions = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/functions.html"
+jni_invocation = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/invocation.html"
+
+[[case]]
+id = "JNI.RT.REFERENCES_AND_FRAMES"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_refs.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Local/global/weak global references, PushLocalFrame/PopLocalFrame, EnsureLocalCapacity, IsSameObject, and GetObjectRefType enforce JNI reference semantics."
+
+[[case]]
+id = "JNI.RT.EXCEPTIONS_AND_REENTRANCY"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_exc.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Throw, ThrowNew, ExceptionOccurred, ExceptionCheck, ExceptionClear, and re-entrant Java-C-Java-C exception propagation match OpenJDK."
+
+[[case]]
+id = "JNI.RT.MONITORS_AND_DIRECT_BUFFERS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_mon_nio.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "MonitorEnter/MonitorExit synchronize with Java synchronized blocks, and NewDirectByteBuffer/GetDirectBufferAddress/GetDirectBufferCapacity interoperate with direct and heap ByteBuffers."
+
+[[case]]
+id = "JNI.RT.NATIVE_THREADS_AND_ATTACH"
+spec = ["jni_invocation", "jni_functions"]
+java = "$all"
+native_libs = ["jni_threads.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetJavaVM, AttachCurrentThread, AttachCurrentThreadAsDaemon, and DetachCurrentThread allow native OS threads to invoke Java methods with custom names and daemon status."
+
+[[case]]
+id = "JNI.RT.IS_VIRTUAL_THREAD"
+spec = ["jni_functions"]
+java = "$jdk21_plus"
+native_libs = ["jni_vthread.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "IsVirtualThread (JNI 21+) distinguishes virtual threads from platform threads, non-Thread objects, and null."

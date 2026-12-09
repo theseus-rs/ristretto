@@ -2184,6 +2184,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "jni_native"
+version = "0.36.0"
+dependencies = [
+ "jni",
+]
+
+[[package]]
+name = "jni_rs"
+version = "0.36.0"
+dependencies = [
+ "jni",
+ "jni_native",
+ "ristretto_javac",
+ "ristretto_vm",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4554,6 +4573,19 @@ version = "0.36.0"
 dependencies = [
  "dirs 7.0.0",
  "postgresql_embedded",
+ "ristretto_javac",
+ "ristretto_resolver",
+ "ristretto_vm",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "sqlite_jdbc"
+version = "0.36.0"
+dependencies = [
+ "dirs 7.0.0",
  "ristretto_javac",
  "ristretto_resolver",
  "ristretto_vm",

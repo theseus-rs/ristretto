@@ -362,6 +362,29 @@ impl JavaStack {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn push_native(
+        &mut self,
+        frame: Arc<Frame>,
+        has_return_type: bool,
+        monitor: MonitorGuard,
+    ) -> Result<()> {
+        let slots = frame.stack_slots()?;
+        let used_slots = self.checked_used_slots(slots, frame.class(), frame.method())?;
+        self.used_slots = used_slots;
+        self.entries.push(StackEntry {
+            frame,
+            state: None,
+            slots,
+            has_return_type,
+            is_jit: false,
+            monitor,
+            _scoped_access: None,
+            pop_frame_args: None,
+        });
+        Ok(())
+    }
+
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -877,6 +900,12 @@ impl Thread {
     pub async fn java_object(&self) -> Value {
         let object = self.current_thread.read().await;
         object.clone()
+    }
+
+    /// Synchronously reads the Java thread object if the lock is uncontended.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn try_java_object_sync(&self) -> Option<Value> {
+        self.current_thread.try_read().ok().map(|obj| obj.clone())
     }
 
     /// Set the carrier Java thread object for this platform thread.

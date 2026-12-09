@@ -44,6 +44,7 @@ pub struct Configuration {
     pub(super) preview_features: bool,
     pub(super) finalization_enabled: bool,
     pub(super) allow_native_memory_access: bool,
+    pub(super) check_jni: bool,
     pub(super) verify_mode: VerifyMode,
     pub(super) max_java_stack_size: usize,
     pub(super) max_heap_size: usize,
@@ -244,6 +245,16 @@ impl Configuration {
             idx += 1;
         }
         false
+    }
+
+    /// Returns whether `-Xcheck:jni` runtime JNI validation is enabled.
+    #[must_use]
+    pub fn check_jni(&self) -> bool {
+        self.check_jni
+            || self
+                .runtime_arguments
+                .iter()
+                .any(|arg| arg == "-Xcheck:jni")
     }
 
     /// Returns the verification mode for class files.

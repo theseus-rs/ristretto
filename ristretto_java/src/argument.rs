@@ -74,6 +74,9 @@ pub struct XOptions {
     #[arg(long = "Xint", hide = true)]
     pub interpreted: bool,
 
+    #[arg(long = "Xcheck-jni", hide = true)]
+    pub check_jni: bool,
+
     #[arg(long = "Xverify", hide = true, default_value = "remote", value_enum)]
     pub verify: VerifyMode,
 }
@@ -189,6 +192,18 @@ pub struct Arguments {
         help = "enable or disable object finalization (JEP 421)"
     )]
     pub finalization: FinalizationMode,
+
+    #[arg(
+        long = "enable-native-access",
+        help = "allow code in modules (or ALL-UNNAMED) to perform restricted native operations"
+    )]
+    pub enable_native_access: Option<Vec<String>>,
+
+    #[arg(
+        long = "illegal-native-access",
+        help = "configure handling of restricted native access (allow, warn, deny; JEP 472)"
+    )]
+    pub illegal_native_access: Option<String>,
 
     #[arg(long = "version", help = "display the version of this tool")]
     pub version: bool,
@@ -589,6 +604,7 @@ impl Arguments {
             s if s == OsStr::new("-Xcomp") => *argument = OsString::from("--Xcomp"),
             s if s == OsStr::new("-Xdebug") => *argument = OsString::from("--Xdebug"),
             s if s == OsStr::new("-Xint") => *argument = OsString::from("--Xint"),
+            s if s == OsStr::new("-Xcheck:jni") => *argument = OsString::from("--Xcheck-jni"),
             s if s == OsStr::new("-Xverify") || s == OsStr::new("-Xverify:remote") => {
                 *argument = OsString::from("--Xverify=remote");
             }

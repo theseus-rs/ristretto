@@ -217,7 +217,9 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
 
     configuration_builder =
         configuration_builder.batch_compilation(cli.x_options.batch_compilation);
-    configuration_builder = configuration_builder.interpreted(cli.x_options.interpreted);
+    configuration_builder = configuration_builder
+        .interpreted(cli.x_options.interpreted)
+        .check_jni(cli.x_options.check_jni);
 
     let verify_mode = match cli.x_options.verify {
         argument::VerifyMode::All => VerifyMode::All,

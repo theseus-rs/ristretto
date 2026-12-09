@@ -1,0 +1,48 @@
+# Java SE 8-25 JNI class loading, object allocation, reflection interop, and modules (jni/classes_and_objects).
+version = 2
+suite = "jni/classes_and_objects"
+id_prefix = "JNI.OBJ."
+inventory = true
+
+[spec]
+jni_functions = "https://docs.oracle.com/en/java/javase/25/docs/specs/jni/functions.html"
+
+[[case]]
+id = "JNI.OBJ.CLASS_OPERATIONS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_cls.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "FindClass, DefineClass, GetSuperclass, and IsAssignableFrom handle bootstrap classes, arrays, interfaces, dynamically defined classes, and NoClassDefFoundError."
+
+[[case]]
+id = "JNI.OBJ.ALLOC_AND_CONSTRUCT"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_obj.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "AllocObject, NewObject, NewObjectV, NewObjectA, GetObjectClass, and IsInstanceOf allocate, construct, inspect instances, and reject abstract classes/interfaces with InstantiationException."
+
+[[case]]
+id = "JNI.OBJ.REFLECTION_INTEROP"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_reflect.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "FromReflectedMethod, FromReflectedField, ToReflectedMethod, and ToReflectedField round-trip instance methods, static methods, constructors, and fields between JNI IDs and java.lang.reflect."
+
+[[case]]
+id = "JNI.OBJ.GET_MODULE"
+spec = ["jni_functions"]
+java = "$jdk11_plus"
+native_libs = ["jni_mod.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetModule (JNI 9+) returns java.base for core/array classes and the unnamed module for classpath classes."

@@ -88,7 +88,7 @@ fn compile_unix(
     if cfg!(target_os = "macos") {
         cmd.arg("-dynamiclib");
     } else {
-        cmd.arg("-shared");
+        cmd.args(["-shared", "-pthread"]);
     }
     cmd.args(["-fPIC", "-O2"]);
     if include_dir.is_dir() {

@@ -24,8 +24,10 @@ WebAssembly (`wasm32-wasip3`)** execution.
 ## Why Ristretto?
 
 - **Embeddable & Async-Native in Rust:** Embed a JVM directly inside a Rust/Tokio application without
-  JNI C-ABI scaffolding. Redirect `stdin`/`stdout`/`stderr`, compile Java source in memory, parse
-  Maven POMs (`ristretto_pom`), and resolve dependency graphs asynchronously (`ristretto_resolver`).
+  mandatory JNI C-ABI scaffolding—or bridge existing native C/C++/Rust libraries via full JNI
+  (`ristretto_vm::jni`, `jni-rs`, and the Invocation API). Redirect `stdin`/`stdout`/`stderr`,
+  compile Java source in memory, parse Maven POMs (`ristretto_pom`), and resolve dependency graphs
+  asynchronously (`ristretto_resolver`).
 - **Zero-Server Browser & Edge WASM Runtime:** Compiles to `wasm32-wasip3` under permissive
   MIT/Apache-2.0 licensing, running full JVM languages (Java, Kotlin, Groovy, Scala, Clojure) in the
   browser or WASI sandboxes with no backend execution server.
@@ -38,10 +40,10 @@ WebAssembly (`wasm32-wasip3`)** execution.
 | Capability                                       | Ristretto                                  | OpenJDK / HotSpot                     | GraalVM                   | CheerpJ                    |
 |--------------------------------------------------|--------------------------------------------|---------------------------------------|---------------------------|----------------------------|
 | **Implementation & License**                     | Rust (MIT / Apache-2.0)                    | C++ (GPLv2+CE)                        | C++ / Java (GFTC / GPLv2) | Closed-source / commercial |
-| **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate)              | Via C JNI                             | Via C JNI / Native Image  | No                         |
+| **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate) + full JNI   | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,575 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,593 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -94,14 +96,15 @@ Ristretto is verified against an executable, specification-anchored differential
 comparing both the **interpreter** and **JIT** directly against matching OpenJDK LTS releases (**Java 8, 11, 17, 21, and
 25**):
 
-| Conformance Layer                    | Suites |     Cases | Scope                                                                                                                                                                                                                      |
-|--------------------------------------|-------:|----------:|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **JVMS (Chapters 1–7 & Runtime)**    |      8 | **1,027** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                               |
-| **JLS**                              |      7 |   **110** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                                                               |
-| **Core SE APIs**                     |     24 |   **321** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                      |
-| **Headless Standard Modules & JPMS** |     16 |    **83** | JPMS, `java.compiler`, `java.desktop` (headless, beans, sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`, JNI |
-| **JDK CLI Tools**                    |     11 |    **34** | `jar`, `javac`, `javadoc`, `javap`, `jdb`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jshell`                                                                                                                             |
-| **Total**                            | **66** | **1,575** | Verified across JDK 8, 11, 17, 21, and 25                                                                                                                                                                                  |
+| Conformance Layer             | Suites |     Cases | Scope                                                                                                                                                                                                                                                               |
+|-------------------------------|-------:|----------:|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **JVMS (Chapters 1–7 & JIT)** |      8 | **1,027** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                                                                        |
+| **JLS**                       |      7 |   **110** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                                                                                                        |
+| **Core SE APIs**              |     24 |   **322** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                                                             |
+| **Standard Modules & JPMS**   |     15 |    **80** | JPMS, `java.beans`, `java.compiler`, `java.desktop` (headless & sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`                                       |
+| **JNI (Java 8–25)**           |      5 |    **20** | `JNI_OnLoad`/`JNI_OnUnload`, symbol mangling, `RegisterNatives`, JEP 472 native access, classes/objects/reflection, fields/methods/ABI, UTF-16/MUTF-8 strings, arrays/critical pinning, references/exceptions/monitors/NIO direct buffers, native OS threads, `GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong` |
+| **JDK CLI Tools**             |     11 |    **34** | `jar`, `javac`, `javadoc`, `javap`, `jdb`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jshell`                                                                                                                                                                      |
+| **Total**                     | **70** | **1,593** | Verified across JDK 8, 11, 17, 21, and 25 (`int` and `jit`)                                                                                                                                                                                                         |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -211,9 +214,9 @@ println!("{disassembly}");
 ### More Examples
 
 See [`examples/`](examples/README.md) for runnable Rust examples covering class file reading and
-writing, class loading, embedded JVM execution, file and in-memory Java compilation, Maven
-dependency resolution, a Spring Boot + embedded PostgreSQL showcase, and `javax.sound` audio/MIDI
-playback.
+writing, class loading, embedded JVM execution, file and in-memory Java compilation, bidirectional
+`jni-rs` interop, SQLite JDBC CRUD via JNI, Maven dependency resolution, a Spring Boot + embedded
+PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
 
 ## Features
 
@@ -235,6 +238,12 @@ playback.
   verification support matching OpenJDK per-version semantics across Java 8–25 (`-Djava.security.manager`,
   `-Djava.security.policy`, [JEP 411](https://openjdk.org/jeps/411) `allow`/`disallow` & deprecation
   warnings on Java 17/21, and [JEP 486](https://openjdk.org/jeps/486) permanent disablement on Java 25).
+- Full **Java Native Interface (JNI)** support across Java 8–25 (`ristretto_vm::jni`): all 236
+  `JNINativeInterface_` functions (`GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong`),
+  Invocation API (`VM::java_vm_ptr()`, Rust-namespaced entry points, and opt-in `jni-c-api` C
+  symbols), unified JNI+JVMTI `JavaVM*`, `-Xcheck:jni`, JEP 178 static native libraries, and
+  JEP 472 native access controls (`--enable-native-access`, `--illegal-native-access`)—compatible
+  with third-party native libraries such as `sqlite-jdbc` and Rust's `jni` crate.
 - Fully asynchronous, non-blocking execution using Rust async/await for:
     - `java.lang.Process`
     - `java.lang.Thread`
@@ -265,9 +274,7 @@ unsupported native method throws `java.lang.UnsatisfiedLinkError`. The unsupport
   management, ImageIO, `javax.sound`, and Unix/macOS CUPS printing are supported.)*
 - **JVMCI / HotSpot compiler internals:** `jdk.vm.ci.runtime.JVMCI` (Ristretto uses Cranelift
   rather than HotSpot/Graal JVMCI).
-- **Third-party JNI native libraries:** Arbitrary C-ABI JNI `native` methods are not supported (use Java's Foreign
-  Function & Memory API for native interop; native JVMTI agents are supported).
-- **WebAssembly (`wasm32-wasip3`) targets:** Host-only capabilities such as dynamic native
+- **WebAssembly (`wasm32-wasip3`) targets:** Host-only capabilities such as dynamic JNI native
   libraries/FFM, child processes, and OS-native security/printing backends are unavailable under
   WASI.
 

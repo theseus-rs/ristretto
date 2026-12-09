@@ -71,6 +71,7 @@ pub(crate) fn is_foreign_host_address(address: i64) -> bool {
 fn authorize_foreign_host_address(
     native_mem: &NativeMemory,
     address: i64,
+    len: usize,
 ) -> Result<Option<usize>> {
     let Ok(addr) = usize::try_from(address) else {
         return Ok(None);
@@ -80,14 +81,16 @@ fn authorize_foreign_host_address(
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        if !native_mem.allows_foreign_host_access() {
+        if !native_mem.allows_foreign_host_access()
+            && !native_mem.is_registered_foreign_range(addr, len)
+        {
             return Err(foreign_access_denied_error(address));
         }
         Ok(Some(addr))
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = native_mem;
+        let _ = (native_mem, len);
         Err(foreign_access_denied_error(address))
     }
 }
@@ -101,7 +104,7 @@ pub(crate) fn read_i8(native_mem: &NativeMemory, address: i64) -> Result<Option<
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 1)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 1)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 1)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -129,7 +132,7 @@ pub(crate) fn read_i16(native_mem: &NativeMemory, address: i64) -> Result<Option
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 2)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 2)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 2)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -157,7 +160,7 @@ pub(crate) fn read_i32(native_mem: &NativeMemory, address: i64) -> Result<Option
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -185,7 +188,7 @@ pub(crate) fn read_i64(native_mem: &NativeMemory, address: i64) -> Result<Option
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -213,7 +216,7 @@ pub(crate) fn read_f32(native_mem: &NativeMemory, address: i64) -> Result<Option
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -241,7 +244,7 @@ pub(crate) fn read_f64(native_mem: &NativeMemory, address: i64) -> Result<Option
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
@@ -266,7 +269,7 @@ pub(crate) fn write_i8(native_mem: &NativeMemory, address: i64, value: i8) -> Re
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 1)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 1)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 1)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -292,7 +295,7 @@ pub(crate) fn write_i16(native_mem: &NativeMemory, address: i64, value: i16) -> 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 2)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 2)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 2)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -318,7 +321,7 @@ pub(crate) fn write_i32(native_mem: &NativeMemory, address: i64, value: i32) -> 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -344,7 +347,7 @@ pub(crate) fn write_i64(native_mem: &NativeMemory, address: i64, value: i64) -> 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -370,7 +373,7 @@ pub(crate) fn write_f32(native_mem: &NativeMemory, address: i64, value: f32) -> 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -396,7 +399,7 @@ pub(crate) fn write_f64(native_mem: &NativeMemory, address: i64, value: f64) -> 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -424,7 +427,7 @@ pub(crate) fn read_bytes(native_mem: &NativeMemory, address: i64, len: usize) ->
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, len)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, len)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, len)? else {
                 return Ok(native_mem.read_bytes(address, len));
             };
             #[cfg(not(target_family = "wasm"))]
@@ -460,7 +463,8 @@ pub(crate) fn write_bytes(native_mem: &NativeMemory, address: i64, data: &[u8]) 
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, data.len())),
         NativeAccessResult::Freed => Err(freed_memory_error(address, data.len())),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, data.len())?
+            else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -494,7 +498,7 @@ pub(crate) fn set_bytes(
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, len)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, len)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, len)? else {
                 return Ok(());
             };
             #[cfg(not(target_family = "wasm"))]
@@ -628,7 +632,7 @@ pub(crate) fn compare_exchange<const N: usize>(
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, N)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, N)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, N)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]

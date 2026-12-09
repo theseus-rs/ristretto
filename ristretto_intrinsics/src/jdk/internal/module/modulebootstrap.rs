@@ -783,7 +783,21 @@ async fn update_loaded_class_modules<T: Thread + 'static>(
             continue;
         };
         drop(obj_ref);
-        let package = ristretto_classloader::ClassLoader::package_from_class_name(class.name());
+        let raw_name = class.name();
+        let element_name = raw_name.trim_start_matches('[');
+        let package = if class.is_array() {
+            if let Some(inner) = element_name
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+            {
+                ristretto_classloader::ClassLoader::package_from_class_name(inner)
+            } else {
+                // Primitive arrays (e.g. `[I`, `[B`) belong to `java.base`.
+                "java/lang"
+            }
+        } else {
+            ristretto_classloader::ClassLoader::package_from_class_name(raw_name)
+        };
         let Some(name) = vm
             .module_system()
             .resolved_configuration()

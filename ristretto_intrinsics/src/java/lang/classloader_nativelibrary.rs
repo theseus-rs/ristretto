@@ -48,9 +48,10 @@ pub fn load<T: Thread + 'static>(
     let name = parameters.pop()?.as_string()?;
     let native_library_value = parameters.pop()?;
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
+    let is_static = is_builtin && !intrinsic;
     let vm = thread.vm()?;
-    let (handle, jni_version) =
-        crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic)?;
+    let (handle, jni_version) = crate::native_library::libraries(vm.as_ref())?
+        .load_with_options(&name, intrinsic, is_static, true)?;
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
     native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;
@@ -67,14 +68,15 @@ pub fn load_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _is_jni = parameters.pop_bool()?;
+    let is_jni = parameters.pop_bool()?;
     let is_builtin = parameters.pop_bool()?;
     let name = parameters.pop()?.as_string()?;
     let native_library_value = parameters.pop()?;
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
+    let is_static = is_builtin && !intrinsic;
     let vm = thread.vm()?;
-    let (handle, jni_version) =
-        crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic)?;
+    let (handle, jni_version) = crate::native_library::libraries(vm.as_ref())?
+        .load_with_options(&name, intrinsic, is_static, is_jni)?;
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
     native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;
@@ -94,9 +96,10 @@ pub fn load_0_early_java_11<T: Thread + 'static>(
     let name = parameters.pop()?.as_string()?;
     let native_library_value = parameters.pop()?;
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
+    let is_static = is_builtin && !intrinsic;
     let vm = thread.vm()?;
-    let (handle, jni_version) =
-        crate::native_library::libraries(vm.as_ref())?.load(&name, intrinsic)?;
+    let (handle, jni_version) = crate::native_library::libraries(vm.as_ref())?
+        .load_with_options(&name, intrinsic, is_static, true)?;
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
     native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;

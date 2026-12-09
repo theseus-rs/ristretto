@@ -1,0 +1,560 @@
+//! Scoped local, global, and weak-global JNI reference tables with generation-validated tagged
+//! handles (`jobject`, `jclass`, `jstring`, `jarray`, `jweak`).
+//!
+//! Handle bit encoding (non-zero pointer-sized integer):
+//! - Bits `0..2`: reference kind tag (`0b01` = Local, `0b10` = Global, `0b11` = `WeakGlobal`)
+//! - Bits `2..32`: 30-bit slot index (up to 1,073,741,824 concurrent slots)
+//! - Bits `32..64` (on 64-bit targets): 32-bit monotonic generation counter catching stale handles
+
+use super::types::{JObjectRefType, jobject};
+use parking_lot::RwLock;
+use ristretto_classloader::{GcObject, GcObjectWeak, Value};
+use ristretto_gc::ReferenceKind;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+const TAG_MASK: usize = 0b11;
+const TAG_LOCAL: usize = 0b01;
+const TAG_GLOBAL: usize = 0b10;
+const TAG_WEAK_GLOBAL: usize = 0b11;
+
+#[cfg(target_pointer_width = "64")]
+const INDEX_BITS: u32 = 30;
+#[cfg(not(target_pointer_width = "64"))]
+const INDEX_BITS: u32 = 20;
+
+const INDEX_MASK: usize = (1usize << INDEX_BITS) - 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RefKind {
+    Local,
+    Global,
+    WeakGlobal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedHandle {
+    pub(crate) kind: RefKind,
+    pub(crate) index: usize,
+    pub(crate) generation: u32,
+}
+
+#[inline]
+fn encode_handle(kind: RefKind, index: usize, generation: u32) -> jobject {
+    let tag = match kind {
+        RefKind::Local => TAG_LOCAL,
+        RefKind::Global => TAG_GLOBAL,
+        RefKind::WeakGlobal => TAG_WEAK_GLOBAL,
+    };
+    let shifted_gen = (generation as usize).wrapping_shl(2 + INDEX_BITS);
+    let raw = shifted_gen | ((index & INDEX_MASK) << 2) | tag;
+    std::ptr::without_provenance_mut::<c_void>(raw)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "generation occupies upper bits of handle word"
+)]
+pub(crate) fn decode_handle(handle: jobject) -> Option<DecodedHandle> {
+    if handle.is_null() {
+        return None;
+    }
+    let raw = handle.addr();
+    let kind = match raw & TAG_MASK {
+        TAG_LOCAL => RefKind::Local,
+        TAG_GLOBAL => RefKind::Global,
+        TAG_WEAK_GLOBAL => RefKind::WeakGlobal,
+        _ => return None,
+    };
+    let index = (raw >> 2) & INDEX_MASK;
+    let generation = raw.wrapping_shr(2 + INDEX_BITS) as u32;
+    Some(DecodedHandle {
+        kind,
+        index,
+        generation,
+    })
+}
+
+#[derive(Debug)]
+struct LocalSlot {
+    object: Option<GcObject>,
+    generation: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalFrame {
+    start: usize,
+    capacity: usize,
+}
+
+/// Per-thread stack of JNI local reference frames.
+#[derive(Debug)]
+pub(crate) struct LocalRefTable {
+    slots: Vec<LocalSlot>,
+    frames: Vec<LocalFrame>,
+}
+
+impl Default for LocalRefTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalRefTable {
+    /// Default JNI local reference frame capacity per JNI spec (§4: Local References).
+    pub(crate) const DEFAULT_FRAME_CAPACITY: usize = 16;
+
+    /// Creates a new local reference table with one root frame.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(Self::DEFAULT_FRAME_CAPACITY),
+            frames: vec![LocalFrame {
+                start: 0,
+                capacity: Self::DEFAULT_FRAME_CAPACITY,
+            }],
+        }
+    }
+
+    /// Pushes a new local reference frame with the requested capacity.
+    pub(crate) fn push_frame(&mut self, capacity: usize) {
+        let start = self.slots.len();
+        let cap = capacity.max(Self::DEFAULT_FRAME_CAPACITY);
+        self.slots.reserve(cap);
+        self.frames.push(LocalFrame {
+            start,
+            capacity: cap,
+        });
+    }
+
+    /// Ensures the current top local frame can hold at least `capacity` additional local refs.
+    pub(crate) fn ensure_capacity(&mut self, capacity: usize) -> bool {
+        if let Some(top) = self.frames.last_mut() {
+            top.capacity = top.capacity.max(capacity);
+        }
+        self.slots.try_reserve(capacity).is_ok()
+    }
+
+    /// Number of active local refs in the top frame (for `-Xcheck:jni` capacity diagnostics).
+    #[must_use]
+    pub(crate) fn top_frame_count(&self) -> (usize, usize) {
+        let Some(top) = self.frames.last() else {
+            return (0, Self::DEFAULT_FRAME_CAPACITY);
+        };
+        let active = self.slots.get(top.start..).map_or(0, |slice| {
+            slice.iter().filter(|slot| slot.object.is_some()).count()
+        });
+        (active, top.capacity)
+    }
+
+    /// Creates a new local reference in the top frame, returning `NULL` if `value` is null.
+    pub(crate) fn add(&mut self, value: &Value) -> jobject {
+        let Value::Object(Some(gc_obj)) = value else {
+            return null_mut();
+        };
+        self.add_gc(gc_obj.rooted_clone())
+    }
+
+    /// Creates a new local reference for a rooted [`GcObject`] in the top frame.
+    pub(crate) fn add_gc(&mut self, gc_obj: GcObject) -> jobject {
+        let start = self.frames.last().map_or(0, |f| f.start);
+        // Reuse any tombstoned slot inside the active top frame to avoid unbounded growth in loops.
+        if let Some(slice) = self.slots.get_mut(start..) {
+            for (offset, slot) in slice.iter_mut().enumerate() {
+                if slot.object.is_none() {
+                    slot.generation = slot.generation.wrapping_add(1).max(1);
+                    slot.object = Some(gc_obj);
+                    return encode_handle(RefKind::Local, start + offset, slot.generation);
+                }
+            }
+        }
+        let index = self.slots.len();
+        let generation = 1u32;
+        self.slots.push(LocalSlot {
+            object: Some(gc_obj),
+            generation,
+        });
+        encode_handle(RefKind::Local, index, generation)
+    }
+
+    /// Looks up a live local reference handle.
+    #[must_use]
+    pub(crate) fn get(&self, handle: jobject) -> Option<GcObject> {
+        let decoded = decode_handle(handle)?;
+        if decoded.kind != RefKind::Local {
+            return None;
+        }
+        let slot = self.slots.get(decoded.index)?;
+        if slot.generation != decoded.generation {
+            return None;
+        }
+        slot.object.as_ref().map(GcObject::rooted_clone)
+    }
+
+    /// Returns `true` if `handle` is currently a valid live local reference in this table.
+    #[must_use]
+    pub(crate) fn is_valid(&self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::Local {
+            return false;
+        }
+        self.slots
+            .get(decoded.index)
+            .is_some_and(|slot| slot.generation == decoded.generation && slot.object.is_some())
+    }
+
+    /// Deletes a local reference (clearing its slot and bumping generation).
+    /// Returns `true` if the handle existed and was removed.
+    pub(crate) fn delete(&mut self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::Local {
+            return false;
+        }
+        if let Some(slot) = self.slots.get_mut(decoded.index)
+            && slot.generation == decoded.generation
+            && slot.object.is_some()
+        {
+            slot.object = None;
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            return true;
+        }
+        false
+    }
+
+    /// Pops the top local reference frame, dropping all local references allocated in it.
+    ///
+    /// If `preserved` is `Some(gc_obj)`, re-registers it as a fresh local ref in the parent frame
+    /// and returns that handle. Never pops the root frame (only clears its contents).
+    pub(crate) fn pop_frame(&mut self, preserved: Option<GcObject>) -> jobject {
+        if self.frames.len() > 1 {
+            if let Some(frame) = self.frames.pop() {
+                self.slots.truncate(frame.start);
+            }
+        } else {
+            self.slots.clear();
+        }
+        match preserved {
+            Some(gc_obj) => self.add_gc(gc_obj),
+            None => null_mut(),
+        }
+    }
+
+    /// Clears all local references when detaching or destroying a thread's `JNIEnv`.
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.frames.truncate(1);
+    }
+}
+
+#[derive(Debug)]
+struct GlobalSlot {
+    object: Option<GcObject>,
+    generation: u32,
+}
+
+/// Per-VM table of strong JNI global references.
+#[derive(Debug, Default)]
+pub(crate) struct GlobalRefTable {
+    inner: RwLock<GlobalRefTableInner>,
+}
+
+#[derive(Debug, Default)]
+struct GlobalRefTableInner {
+    slots: Vec<GlobalSlot>,
+    free: Vec<usize>,
+}
+
+impl GlobalRefTable {
+    /// Creates a new global reference for `gc_obj`.
+    pub(crate) fn add(&self, gc_obj: GcObject) -> jobject {
+        let mut inner = self.inner.write();
+        if let Some(index) = inner.free.pop()
+            && let Some(slot) = inner.slots.get_mut(index)
+        {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.object = Some(gc_obj);
+            return encode_handle(RefKind::Global, index, slot.generation);
+        }
+        let index = inner.slots.len();
+        let generation = 1u32;
+        inner.slots.push(GlobalSlot {
+            object: Some(gc_obj),
+            generation,
+        });
+        encode_handle(RefKind::Global, index, generation)
+    }
+
+    /// Resolves a live global reference.
+    #[must_use]
+    pub(crate) fn get(&self, handle: jobject) -> Option<GcObject> {
+        let decoded = decode_handle(handle)?;
+        if decoded.kind != RefKind::Global {
+            return None;
+        }
+        let inner = self.inner.read();
+        let slot = inner.slots.get(decoded.index)?;
+        if slot.generation != decoded.generation {
+            return None;
+        }
+        slot.object.as_ref().map(GcObject::rooted_clone)
+    }
+
+    /// Returns `true` if `handle` is currently a live global reference.
+    #[must_use]
+    pub(crate) fn is_valid(&self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::Global {
+            return false;
+        }
+        let inner = self.inner.read();
+        inner
+            .slots
+            .get(decoded.index)
+            .is_some_and(|slot| slot.generation == decoded.generation && slot.object.is_some())
+    }
+
+    /// Deletes a global reference, returning `true` if it was live.
+    pub(crate) fn delete(&self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::Global {
+            return false;
+        }
+        let mut inner = self.inner.write();
+        if let Some(slot) = inner.slots.get_mut(decoded.index)
+            && slot.generation == decoded.generation
+            && slot.object.is_some()
+        {
+            slot.object = None;
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            inner.free.push(decoded.index);
+            return true;
+        }
+        false
+    }
+
+    /// Releases all global references during VM shutdown.
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.write();
+        inner.slots.clear();
+        inner.free.clear();
+    }
+}
+
+#[derive(Debug)]
+struct WeakGlobalSlot {
+    weak: Option<GcObjectWeak>,
+    generation: u32,
+}
+
+/// Per-VM table of GC-integrated weak global references (`jweak`).
+#[derive(Debug, Default)]
+pub(crate) struct WeakGlobalRefTable {
+    inner: RwLock<WeakGlobalRefTableInner>,
+}
+
+#[derive(Debug, Default)]
+struct WeakGlobalRefTableInner {
+    slots: Vec<WeakGlobalSlot>,
+    free: Vec<usize>,
+}
+
+impl WeakGlobalRefTable {
+    /// Creates a new weak global reference for `gc_obj`.
+    pub(crate) fn add(&self, gc_obj: &GcObject) -> jobject {
+        let weak = GcObjectWeak::new(gc_obj, ReferenceKind::Weak);
+        let mut inner = self.inner.write();
+        if let Some(index) = inner.free.pop()
+            && let Some(slot) = inner.slots.get_mut(index)
+        {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.weak = Some(weak);
+            return encode_handle(RefKind::WeakGlobal, index, slot.generation);
+        }
+        let index = inner.slots.len();
+        let generation = 1u32;
+        inner.slots.push(WeakGlobalSlot {
+            weak: Some(weak),
+            generation,
+        });
+        encode_handle(RefKind::WeakGlobal, index, generation)
+    }
+
+    /// Attempts to upgrade a live weak global reference into a rooted [`GcObject`].
+    /// Returns `None` if the handle is invalid OR if the referent has been garbage-collected.
+    #[must_use]
+    pub(crate) fn upgrade(&self, handle: jobject) -> Option<GcObject> {
+        let decoded = decode_handle(handle)?;
+        if decoded.kind != RefKind::WeakGlobal {
+            return None;
+        }
+        let inner = self.inner.read();
+        let slot = inner.slots.get(decoded.index)?;
+        if slot.generation != decoded.generation {
+            return None;
+        }
+        slot.weak.as_ref().and_then(GcObjectWeak::upgrade)
+    }
+
+    /// Returns `true` if `handle` is an allocated weak global reference (even if its referent was
+    /// already reclaimed by the GC).
+    #[must_use]
+    pub(crate) fn is_valid(&self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::WeakGlobal {
+            return false;
+        }
+        let inner = self.inner.read();
+        inner
+            .slots
+            .get(decoded.index)
+            .is_some_and(|slot| slot.generation == decoded.generation && slot.weak.is_some())
+    }
+
+    /// Deletes a weak global reference, returning `true` if it was allocated.
+    pub(crate) fn delete(&self, handle: jobject) -> bool {
+        let Some(decoded) = decode_handle(handle) else {
+            return false;
+        };
+        if decoded.kind != RefKind::WeakGlobal {
+            return false;
+        }
+        let mut inner = self.inner.write();
+        if let Some(slot) = inner.slots.get_mut(decoded.index)
+            && slot.generation == decoded.generation
+            && slot.weak.is_some()
+        {
+            if let Some(weak) = slot.weak.take() {
+                weak.clear();
+            }
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            inner.free.push(decoded.index);
+            return true;
+        }
+        false
+    }
+
+    /// Releases all weak global references during VM shutdown.
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.write();
+        for slot in &mut inner.slots {
+            if let Some(weak) = slot.weak.take() {
+                weak.clear();
+            }
+        }
+        inner.slots.clear();
+        inner.free.clear();
+    }
+}
+
+/// Classifies `handle` across the calling thread's local table and the VM's global/weak tables.
+#[must_use]
+pub(crate) fn classify_ref(
+    local: &LocalRefTable,
+    global: &GlobalRefTable,
+    weak: &WeakGlobalRefTable,
+    handle: jobject,
+) -> JObjectRefType {
+    let Some(decoded) = decode_handle(handle) else {
+        return JObjectRefType::Invalid;
+    };
+    match decoded.kind {
+        RefKind::Local if local.is_valid(handle) => JObjectRefType::Local,
+        RefKind::Global if global.is_valid(handle) => JObjectRefType::Global,
+        RefKind::WeakGlobal if weak.is_valid(handle) => JObjectRefType::WeakGlobal,
+        _ => JObjectRefType::Invalid,
+    }
+}
+
+/// Resolves any valid JNI reference (`Local`, `Global`, or live `WeakGlobal`) into a rooted
+/// [`GcObject`], returning `None` for `NULL`, invalid handles, or cleared weak globals.
+#[must_use]
+pub(crate) fn resolve_ref(
+    local: &LocalRefTable,
+    global: &GlobalRefTable,
+    weak: &WeakGlobalRefTable,
+    handle: jobject,
+) -> Option<GcObject> {
+    let decoded = decode_handle(handle)?;
+    match decoded.kind {
+        RefKind::Local => local.get(handle),
+        RefKind::Global => global.get(handle),
+        RefKind::WeakGlobal => weak.upgrade(handle),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    #[test]
+    fn reference_tables_handle_invalid_handles_and_edge_cases() {
+        let mut local = LocalRefTable::default();
+        let global = GlobalRefTable::default();
+        let weak = WeakGlobalRefTable::default();
+
+        // Null and malformed handles (tag bits = 0 / non-matching kind).
+        assert!(decode_handle(null_mut()).is_none());
+        let bad_tag = std::ptr::without_provenance_mut::<c_void>(0x1000);
+        assert!(decode_handle(bad_tag).is_none());
+        assert_eq!(
+            classify_ref(&local, &global, &weak, bad_tag),
+            JObjectRefType::Invalid
+        );
+        assert!(resolve_ref(&local, &global, &weak, bad_tag).is_none());
+
+        // Synthetic handles with valid tags but out-of-range indices.
+        let fake_local = encode_handle(RefKind::Local, 99, 1);
+        let fake_global = encode_handle(RefKind::Global, 99, 1);
+        let fake_weak = encode_handle(RefKind::WeakGlobal, 99, 1);
+
+        assert!(!local.is_valid(fake_local));
+        assert!(!local.is_valid(fake_global));
+        assert!(!local.delete(fake_local));
+        assert!(!local.delete(fake_global));
+        assert!(local.get(fake_local).is_none());
+
+        assert!(!global.is_valid(fake_global));
+        assert!(!global.is_valid(fake_local));
+        assert!(!global.delete(fake_global));
+        assert!(!global.delete(fake_local));
+        assert!(global.get(fake_global).is_none());
+
+        assert!(!weak.is_valid(fake_weak));
+        assert!(!weak.is_valid(fake_local));
+        assert!(!weak.delete(fake_weak));
+        assert!(!weak.delete(fake_local));
+        assert!(weak.upgrade(fake_weak).is_none());
+
+        assert_eq!(
+            classify_ref(&local, &global, &weak, fake_local),
+            JObjectRefType::Invalid
+        );
+        assert_eq!(
+            classify_ref(&local, &global, &weak, fake_global),
+            JObjectRefType::Invalid
+        );
+        assert_eq!(
+            classify_ref(&local, &global, &weak, fake_weak),
+            JObjectRefType::Invalid
+        );
+
+        // `ensure_capacity` increases capacity and `pop_frame` on root frame is a safe no-op.
+        local.ensure_capacity(64);
+        assert!(local.top_frame_count().1 >= 64);
+        assert!(local.pop_frame(None).is_null());
+        local.push_frame(8);
+        assert!(local.pop_frame(None).is_null());
+    }
+}

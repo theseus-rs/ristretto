@@ -19,11 +19,6 @@ use std::ptr::{self, null, null_mut};
 use std::sync::{Arc, Weak};
 use std::thread::ThreadId;
 
-const JNI_OK: c_int = 0;
-const JNI_ERR: c_int = -1;
-const JNI_EVERSION: c_int = -3;
-
-const JVMTI_VERSION_MASK_MAJOR: u32 = 0x3000_0000;
 const JVMTI_ENABLE: c_int = 1;
 const JVMTI_JLOCATION_JVMBCI: c_int = 1;
 
@@ -33,21 +28,6 @@ type AgentOnLoadFn = unsafe extern "system" fn(
     reserved: *mut c_void,
 ) -> c_int;
 type AgentOnUnloadFn = unsafe extern "system" fn(vm: *mut c_void);
-
-/// C-ABI `JNIInvokeInterface_` function table.
-#[repr(C)]
-struct JniInvokeInterface {
-    reserved0: *mut c_void,
-    reserved1: *mut c_void,
-    reserved2: *mut c_void,
-    destroy_java_vm: unsafe extern "system" fn(*mut c_void) -> c_int,
-    attach_current_thread:
-        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut c_void) -> c_int,
-    detach_current_thread: unsafe extern "system" fn(*mut c_void) -> c_int,
-    get_env: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, c_int) -> c_int,
-    attach_current_thread_as_daemon:
-        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut c_void) -> c_int,
-}
 
 /// C-ABI `jvmtiCapabilities` (16 bytes / four 32-bit words).
 #[repr(C)]
@@ -107,30 +87,46 @@ unsafe impl Send for JvmtiInterfaceTable {}
 // SAFETY: `JvmtiInterfaceTable` only contains immutable static function pointers.
 unsafe impl Sync for JvmtiInterfaceTable {}
 
-#[expect(
-    unsafe_code,
-    reason = "Static JNIInvokeInterface_ table contains only immutable function pointers"
-)]
-// SAFETY: `JniInvokeInterface` only contains immutable static function pointers.
-unsafe impl Sync for JniInvokeInterface {}
-
-/// Heap-allocated `JavaVM` struct whose first field is `*const JniInvokeInterface` so C agents can
-/// invoke `(*vm)->GetEnv(vm, &penv, version)`.
-#[repr(C)]
-struct NativeJavaVmBox {
-    functions: *const JniInvokeInterface,
-    vm: Weak<VM>,
-    manager: Arc<JvmtiManager>,
-    envs: Mutex<Vec<usize>>,
-}
-
 /// Heap-allocated `jvmtiEnv` struct whose first field is `*const JvmtiInterfaceTable` so C agents
 /// can invoke `(*jvmti)->GetVersionNumber(jvmti, &ver)` etc.
 #[repr(C)]
 struct NativeJvmtiEnvBox {
     functions: *const JvmtiInterfaceTable,
+    vm: Weak<VM>,
     env: JvmtiEnv,
     callbacks: Mutex<RawJvmtiEventCallbacks>,
+}
+
+/// Allocates a C-ABI `jvmtiEnv*` backed by [`JvmtiEnv`] for callers of the unified
+/// `(*JavaVM)->GetEnv(vm, &penv, JVMTI_VERSION_*)`.
+pub(crate) fn create_native_jvmti_env(vm: Weak<VM>, manager: Arc<JvmtiManager>) -> *mut c_void {
+    let env = JvmtiEnv::new(vm.clone(), manager);
+    let table_ptr: *const JvmtiInterfaceTable = ptr::from_ref(&*JVMTI_INTERFACE_TABLE);
+    let env_box = Box::into_raw(Box::new(NativeJvmtiEnvBox {
+        functions: table_ptr,
+        vm,
+        env,
+        callbacks: Mutex::new(RawJvmtiEventCallbacks::default()),
+    }));
+    env_box.cast()
+}
+
+/// Disposes and frees a C-ABI `jvmtiEnv*` previously allocated by [`create_native_jvmti_env`].
+pub(crate) fn dispose_native_jvmti_env(env_addr: usize) {
+    let env_ptr = ptr::with_exposed_provenance_mut::<NativeJvmtiEnvBox>(env_addr);
+    if env_ptr.is_null() {
+        return;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "reclaiming C-ABI NativeJvmtiEnvBox allocated by create_native_jvmti_env"
+    )]
+    // SAFETY: `env_addr` came from `Box::into_raw` in `create_native_jvmti_env` and is freed once
+    // during VM shutdown.
+    unsafe {
+        let env_box = Box::from_raw(env_ptr);
+        env_box.env.dispose();
+    }
 }
 
 /// Raw monitor backing `CreateRawMonitor` / `RawMonitorEnter` / `RawMonitorWait`.
@@ -208,17 +204,6 @@ impl RawMonitor {
     }
 }
 
-static JNI_INVOKE_INTERFACE: JniInvokeInterface = JniInvokeInterface {
-    reserved0: null_mut(),
-    reserved1: null_mut(),
-    reserved2: null_mut(),
-    destroy_java_vm: jni_destroy_java_vm,
-    attach_current_thread: jni_attach_current_thread,
-    detach_current_thread: jni_detach_current_thread,
-    get_env: jni_get_env,
-    attach_current_thread_as_daemon: jni_attach_current_thread,
-};
-
 fn build_jvmti_interface_table() -> JvmtiInterfaceTable {
     let stub = jvmti_not_available as *const c_void;
     let mut slots = [stub; 156];
@@ -272,7 +257,7 @@ static JVMTI_INTERFACE_TABLE: std::sync::LazyLock<JvmtiInterfaceTable> =
 pub(crate) struct LoadedNativeAgent {
     path: PathBuf,
     library: Library,
-    vm_box: usize,
+    java_vm_ptr: usize,
 }
 
 impl Debug for LoadedNativeAgent {
@@ -284,15 +269,15 @@ impl Debug for LoadedNativeAgent {
 }
 
 impl LoadedNativeAgent {
-    /// Loads a native JVMTI agent library described by `spec`, constructs a `JavaVM` C-ABI
-    /// interface, and invokes `Agent_OnLoad`.
+    /// Loads a native JVMTI agent library described by `spec` and invokes `Agent_OnLoad` with the
+    /// VM's unified `JavaVM*` interface.
     ///
     /// # Errors
     /// Returns [`ConfigurationError`] if the shared library cannot be loaded, lacks
     /// `Agent_OnLoad`, or `Agent_OnLoad` returns a non-zero status code.
     pub(crate) fn load(
         vm: &Arc<VM>,
-        manager: &Arc<JvmtiManager>,
+        _manager: &Arc<JvmtiManager>,
         spec: &JvmtiAgentSpec,
     ) -> Result<Self> {
         let path = resolve_agent_library_path(vm, spec);
@@ -308,12 +293,7 @@ impl LoadedNativeAgent {
             ))
         })?;
 
-        let vm_box = Box::into_raw(Box::new(NativeJavaVmBox {
-            functions: &raw const JNI_INVOKE_INTERFACE,
-            vm: Arc::downgrade(vm),
-            manager: manager.clone(),
-            envs: Mutex::new(Vec::new()),
-        }));
+        let java_vm_ptr = vm.java_vm_ptr().cast::<c_void>();
 
         let options_cstr = spec
             .options()
@@ -329,12 +309,11 @@ impl LoadedNativeAgent {
             reason = "resolving and invoking standard JVMTI Agent_OnLoad C entry point"
         )]
         // SAFETY: `Agent_OnLoad` has standard C-ABI signature `jint(JavaVM*, char*, void*)`.
-        // `vm_box` is a valid heap-allocated `NativeJavaVmBox` with `functions` as first field,
-        // and `options_ptr` is either NULL or a valid NUL-terminated C string alive for the call.
+        // `java_vm_ptr` is the VM's unified `JavaVM*` backed by `JniRuntime`, and `options_ptr`
+        // is either NULL or a valid NUL-terminated C string alive for the call.
         let status = unsafe {
             let on_load: libloading::Symbol<'_, AgentOnLoadFn> =
                 library.get(b"Agent_OnLoad\0").map_err(|error| {
-                    drop(Box::from_raw(vm_box));
                     ConfigurationError(format!(
                         "Native agent '{}' missing Agent_OnLoad symbol: {error}",
                         path.display()
@@ -343,14 +322,15 @@ impl LoadedNativeAgent {
             let options_ptr = options_cstr
                 .as_ref()
                 .map_or(null_mut(), |c| c.as_ptr().cast_mut());
-            on_load(vm_box.cast(), options_ptr, null_mut())
+            on_load(java_vm_ptr, options_ptr, null_mut())
         };
 
+        let java_vm_addr = java_vm_ptr.expose_provenance();
         if status != 0 {
             let agent = Self {
                 path: path.clone(),
                 library,
-                vm_box: vm_box as usize,
+                java_vm_ptr: java_vm_addr,
             };
             agent.unload();
             return Err(ConfigurationError(format!(
@@ -362,33 +342,23 @@ impl LoadedNativeAgent {
         Ok(Self {
             path,
             library,
-            vm_box: vm_box as usize,
+            java_vm_ptr: java_vm_addr,
         })
     }
 
-    /// Invokes optional `Agent_OnUnload` and frees all C-ABI `jvmtiEnv` and `JavaVM` allocations.
+    /// Invokes optional `Agent_OnUnload` and drops the agent dynamic library.
     pub(crate) fn unload(self) {
-        let vm_box = self.vm_box as *mut NativeJavaVmBox;
+        let java_vm_ptr = ptr::with_exposed_provenance_mut::<c_void>(self.java_vm_ptr);
         #[expect(
             unsafe_code,
-            reason = "invoking optional JVMTI Agent_OnUnload and releasing C-ABI heap boxes"
+            reason = "invoking optional JVMTI Agent_OnUnload entry point"
         )]
-        // SAFETY: `self` owns `vm_box` and `self.library`; `Agent_OnUnload` runs before freeing
-        // `vm_box` and any allocated `NativeJvmtiEnvBox` environments.
+        // SAFETY: `self.library` is alive and `java_vm_ptr` points to the VM's `JavaVmBox`,
+        // which outlives `JvmtiManager::shutdown()` in `VM::drop`.
         unsafe {
             if let Ok(on_unload) = self.library.get::<AgentOnUnloadFn>(b"Agent_OnUnload\0") {
-                on_unload(vm_box.cast());
+                on_unload(java_vm_ptr);
             }
-            let boxed = Box::from_raw(vm_box);
-            let envs: Vec<usize> = boxed.envs.lock().drain(..).collect();
-            for env_addr in envs {
-                let env_ptr = env_addr as *mut NativeJvmtiEnvBox;
-                if !env_ptr.is_null() {
-                    let env_box = Box::from_raw(env_ptr);
-                    env_box.env.dispose();
-                }
-            }
-            drop(boxed);
         }
         drop(self.library);
     }
@@ -427,71 +397,6 @@ fn platform_shared_lib_name(name: &str) -> String {
     {
         format!("lib{name}.so")
     }
-}
-
-#[expect(unsafe_code, reason = "C-ABI JNIInvokeInterface_ trampoline")]
-unsafe extern "system" fn jni_destroy_java_vm(_vm: *mut c_void) -> c_int {
-    JNI_OK
-}
-
-#[expect(unsafe_code, reason = "C-ABI JNIInvokeInterface_ trampoline")]
-unsafe extern "system" fn jni_attach_current_thread(
-    _vm: *mut c_void,
-    penv: *mut *mut c_void,
-    _args: *mut c_void,
-) -> c_int {
-    if !penv.is_null() {
-        // SAFETY: caller provided non-null output pointer.
-        unsafe {
-            *penv = null_mut();
-        }
-    }
-    JNI_OK
-}
-
-#[expect(unsafe_code, reason = "C-ABI JNIInvokeInterface_ trampoline")]
-unsafe extern "system" fn jni_detach_current_thread(_vm: *mut c_void) -> c_int {
-    JNI_OK
-}
-
-#[expect(unsafe_code, reason = "C-ABI JavaVM::GetEnv returning a jvmtiEnv*")]
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "JVMTI version bitmask uses unsigned hex constants passed as jint"
-)]
-unsafe extern "system" fn jni_get_env(
-    vm_ptr: *mut c_void,
-    penv: *mut *mut c_void,
-    version: c_int,
-) -> c_int {
-    if vm_ptr.is_null() || penv.is_null() {
-        return JNI_ERR;
-    }
-    let version_u32 = version as u32;
-    if (version_u32 & 0xF000_0000) != JVMTI_VERSION_MASK_MAJOR
-        || !(0x3001_0000..=0x3019_FFFF).contains(&version_u32)
-    {
-        // SAFETY: `penv` was checked non-null above.
-        unsafe {
-            *penv = null_mut();
-        }
-        return JNI_EVERSION;
-    }
-    // SAFETY: `vm_ptr` was allocated as `NativeJavaVmBox` in `LoadedNativeAgent::load`.
-    let vm_box = unsafe { &*vm_ptr.cast::<NativeJavaVmBox>() };
-    let env = JvmtiEnv::new(vm_box.vm.clone(), vm_box.manager.clone());
-    let table_ptr: *const JvmtiInterfaceTable = ptr::from_ref(&*JVMTI_INTERFACE_TABLE);
-    let env_box = Box::into_raw(Box::new(NativeJvmtiEnvBox {
-        functions: table_ptr,
-        env,
-        callbacks: Mutex::new(RawJvmtiEventCallbacks::default()),
-    }));
-    vm_box.envs.lock().push(env_box as usize);
-    // SAFETY: `penv` was checked non-null above.
-    unsafe {
-        *penv = env_box.cast();
-    }
-    JNI_OK
 }
 
 #[expect(
@@ -743,48 +648,75 @@ unsafe extern "system" fn jvmti_set_event_callbacks(
     }
     *env_box.callbacks.lock() = parsed;
 
-    let raw_env_addr = env_ptr as usize;
+    let raw_env_addr = env_ptr.expose_provenance();
+    let vm_weak = env_box.vm.clone();
     let rust_callbacks = JvmtiEventCallbacks::with_handler(move |event| {
-        let env_raw = raw_env_addr as *mut c_void;
+        let env_raw = ptr::with_exposed_provenance_mut::<c_void>(raw_env_addr);
         match event {
-            JvmtiEventData::VmStart { .. } => {
+            JvmtiEventData::VmStart { thread_id } => {
                 if let Some(cb) = parsed.vm_start {
-                    // SAFETY: agent registered a valid C callback function pointer.
-                    unsafe {
-                        cb(env_raw, null_mut());
-                    }
+                    with_callback_jni_env(&vm_weak, Some(*thread_id), None, |jni_env, _| {
+                        // SAFETY: agent registered a valid C callback function pointer.
+                        unsafe {
+                            cb(env_raw, jni_env);
+                        }
+                    });
                 }
             }
-            JvmtiEventData::VmInit { .. } => {
+            JvmtiEventData::VmInit { thread_id } => {
                 if let Some(cb) = parsed.vm_init {
-                    // SAFETY: agent registered a valid C callback function pointer.
-                    unsafe {
-                        cb(env_raw, null_mut(), null_mut());
-                    }
+                    with_callback_jni_env(&vm_weak, Some(*thread_id), None, |jni_env, jthread| {
+                        // SAFETY: agent registered a valid C callback function pointer.
+                        unsafe {
+                            cb(env_raw, jni_env, jthread);
+                        }
+                    });
                 }
             }
             JvmtiEventData::VmDeath => {
                 if let Some(cb) = parsed.vm_death {
-                    // SAFETY: agent registered a valid C callback function pointer.
-                    unsafe {
-                        cb(env_raw, null_mut());
-                    }
+                    with_callback_jni_env(&vm_weak, None, None, |jni_env, _| {
+                        // SAFETY: agent registered a valid C callback function pointer.
+                        unsafe {
+                            cb(env_raw, jni_env);
+                        }
+                    });
                 }
             }
-            JvmtiEventData::ThreadStart { .. } => {
+            JvmtiEventData::ThreadStart {
+                thread_id,
+                thread_object,
+            } => {
                 if let Some(cb) = parsed.thread_start {
-                    // SAFETY: agent registered a valid C callback function pointer.
-                    unsafe {
-                        cb(env_raw, null_mut(), null_mut());
-                    }
+                    with_callback_jni_env(
+                        &vm_weak,
+                        Some(*thread_id),
+                        Some(thread_object),
+                        |jni_env, jthread| {
+                            // SAFETY: agent registered a valid C callback function pointer.
+                            unsafe {
+                                cb(env_raw, jni_env, jthread);
+                            }
+                        },
+                    );
                 }
             }
-            JvmtiEventData::ThreadEnd { .. } => {
+            JvmtiEventData::ThreadEnd {
+                thread_id,
+                thread_object,
+            } => {
                 if let Some(cb) = parsed.thread_end {
-                    // SAFETY: agent registered a valid C callback function pointer.
-                    unsafe {
-                        cb(env_raw, null_mut(), null_mut());
-                    }
+                    with_callback_jni_env(
+                        &vm_weak,
+                        Some(*thread_id),
+                        Some(thread_object),
+                        |jni_env, jthread| {
+                            // SAFETY: agent registered a valid C callback function pointer.
+                            unsafe {
+                                cb(env_raw, jni_env, jthread);
+                            }
+                        },
+                    );
                 }
             }
             _ => {}
@@ -792,6 +724,38 @@ unsafe extern "system" fn jvmti_set_event_callbacks(
     });
     env_box.env.set_event_callbacks(rust_callbacks);
     JvmtiError::None.code()
+}
+
+/// Runs a native JVMTI event callback inside a scoped `JNIEnv*` frame, also creating a local
+/// `jthread` handle when a `java.lang.Thread` object is available.
+fn with_callback_jni_env(
+    vm_weak: &Weak<VM>,
+    thread_id: Option<u64>,
+    thread_object: Option<&ristretto_classloader::Value>,
+    callback: impl FnOnce(*mut c_void, *mut c_void),
+) {
+    let Some(vm) = vm_weak.upgrade() else {
+        callback(null_mut(), null_mut());
+        return;
+    };
+    let thread = thread_id
+        .and_then(|id| vm.try_thread_sync(id))
+        .or_else(|| vm.try_primordial_thread_sync());
+    let Some(thread) = thread else {
+        callback(null_mut(), null_mut());
+        return;
+    };
+    let guard = vm.jni_runtime().enter_native_call(thread.clone());
+    let jni_env_ptr = guard.env_ptr().cast::<c_void>();
+    let jthread_ptr = if let Some(obj) = thread_object {
+        guard.env_box().new_local_ref(obj).cast::<c_void>()
+    } else if let Some(obj) = thread.try_java_object_sync() {
+        guard.env_box().new_local_ref(&obj).cast::<c_void>()
+    } else {
+        null_mut()
+    };
+    callback(jni_env_ptr, jthread_ptr);
+    drop(guard);
 }
 
 #[expect(unsafe_code, reason = "C-ABI jvmtiEnv::SetEventNotificationMode")]

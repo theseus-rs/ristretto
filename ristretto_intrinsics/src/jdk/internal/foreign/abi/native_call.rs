@@ -76,28 +76,28 @@ pub(crate) mod capture_mask {
 /// Register and stack state marshalled across the native downcall assembly trampoline.
 #[repr(C, align(16))]
 #[derive(Debug)]
-pub(crate) struct DowncallFrame {
+pub struct DowncallFrame {
     /// Target native function address.
-    pub(crate) target: u64,
+    pub target: u64,
     /// Pointer to outgoing stack argument bytes (16-byte aligned length).
-    pub(crate) stack_args_ptr: *const u8,
+    pub stack_args_ptr: *const u8,
     /// Outgoing stack argument byte count (must be a multiple of 16).
-    pub(crate) stack_args_len: usize,
+    pub stack_args_len: usize,
     /// Architecture-specific extra word (on `x86_64` `SysV`: `rax` / XMM register count for varargs).
-    pub(crate) extra: u64,
+    pub extra: u64,
     /// Input GPRs:
     /// - `AArch64`: `[0..=8]` = `x0..=x8` (`x8` = indirect struct return pointer)
     /// - `x86_64` `SysV`: `[0]=rdi, [1]=rsi, [2]=rdx, [3]=rcx, [4]=r8, [5]=r9`
     /// - `x86_64` `Win64`: `[0]=rcx, [1]=rdx, [2]=r8, [3]=r9`
-    pub(crate) gpr_in: [u64; 10],
+    pub gpr_in: [u64; 10],
     /// Output GPRs:
     /// - `AArch64`: `[0..=3]` = `x0..=x3`
     /// - `x86_64`: `[0]=rax, [1]=rdx`
-    pub(crate) gpr_out: [u64; 4],
+    pub gpr_out: [u64; 4],
     /// Input 128-bit SIMD/FP registers (`q0..=q7` on `AArch64`, `xmm0..=xmm7` on `x86_64`).
-    pub(crate) vec_in: [[u8; 16]; 8],
+    pub vec_in: [[u8; 16]; 8],
     /// Output 128-bit SIMD/FP registers (`q0..=q3` on `AArch64`, `xmm0..=xmm1` on `x86_64`).
-    pub(crate) vec_out: [[u8; 16]; 4],
+    pub vec_out: [[u8; 16]; 4],
 }
 
 impl Default for DowncallFrame {
@@ -557,14 +557,15 @@ pub(crate) fn write_captured_call_state(
     Ok(())
 }
 
-/// Invokes a prepared [`DowncallFrame`] through the native assembly trampoline, handling GC
-/// safepoint detachment, active-thread TLS registration for re-entrant upcalls, and immediate
-/// capture of thread-local OS error state.
+/// Invokes a prepared [`DowncallFrame`] through the native assembly trampoline.
+///
+/// Handles GC safepoint detachment, active-thread TLS registration for re-entrant upcalls, and
+/// immediate capture of thread-local OS error state.
 ///
 /// # Errors
 ///
 /// Returns `UnsupportedOperationException` on targets without native FFM support.
-pub(crate) fn invoke_raw_downcall<T: Thread + 'static>(
+pub fn invoke_raw_downcall<T: Thread + 'static>(
     thread: &Arc<T>,
     frame: &mut DowncallFrame,
     needs_transition: bool,
@@ -1576,11 +1577,12 @@ extern "C" fn upcall_dispatch(stub_id: u64, frame: *mut UpcallFrame) {
 // Async Tokio bridge for running Java MethodHandles inside synchronous C upcalls
 // ---------------------------------------------------------------------------
 
-/// Runs an async future to completion from inside a synchronous `extern "C"` upcall callback,
-/// supporting multi-thread Tokio workers, single-thread (`current_thread`) runtimes, and foreign
-/// OS threads (`pthread_create`).
+/// Runs an async future to completion from inside a synchronous `extern "C"` upcall callback.
+///
+/// Supports multi-thread Tokio workers, single-thread (`current_thread`) runtimes, and foreign OS
+/// threads (`pthread_create`).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn block_on_upcall<F, R>(stored_handle: Option<&tokio::runtime::Handle>, future: F) -> R
+pub fn block_on_upcall<F, R>(stored_handle: Option<&tokio::runtime::Handle>, future: F) -> R
 where
     F: Future<Output = R> + Send,
     R: Send,

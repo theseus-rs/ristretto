@@ -106,6 +106,7 @@ pub use intrinsic_methods::{
 mod java_object;
 pub mod jdwp;
 mod jit;
+pub mod jni;
 pub mod jvmti;
 mod local_scheduler;
 mod local_variables;

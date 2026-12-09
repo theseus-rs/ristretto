@@ -1,0 +1,19 @@
+[package]
+description = "Example demonstrating SQLite JDBC in-memory CRUD running inside an embedded Ristretto JVM via JNI."
+edition.workspace = true
+license.workspace = true
+name = "sqlite_jdbc"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = { workspace = true }
+ristretto_javac = { path = "../../ristretto_javac" }
+ristretto_resolver = { path = "../../ristretto_resolver" }
+ristretto_vm = { path = "../../ristretto_vm" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+url = { workspace = true }

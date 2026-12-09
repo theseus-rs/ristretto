@@ -1,0 +1,428 @@
+//! JNI native method resolution, ABI argument marshalling, and invocation via the shared
+//! `naked_asm!` downcall trampoline.
+
+use super::mangling::candidate_symbol_names;
+use super::state::NativeCallEnvGuard;
+use crate::JavaError::UnsatisfiedLinkError;
+use crate::java_object::JavaObject;
+use crate::{Error, Result, Thread, VM};
+use ristretto_classfile::{BaseType, FieldType};
+use ristretto_classloader::{Class, Method, Value};
+use ristretto_intrinsics::native_library::{DowncallFrame, invoke_raw_downcall, libraries};
+use std::sync::Arc;
+
+/// Marshalled JNI argument with its C ABI classification.
+#[derive(Clone, Copy, Debug)]
+enum JniArg {
+    /// 64-bit pointer (`JNIEnv*`, `jclass`, `jobject`).
+    Ptr(u64),
+    /// 1-byte unsigned (`jboolean`).
+    Bool(u8),
+    /// 1-byte signed (`jbyte`).
+    Byte(i8),
+    /// 2-byte unsigned (`jchar`).
+    Char(u16),
+    /// 2-byte signed (`jshort`).
+    Short(i16),
+    /// 4-byte signed (`jint`).
+    Int(i32),
+    /// 8-byte signed (`jlong`).
+    Long(i64),
+    /// 4-byte float (`jfloat`).
+    Float(f32),
+    /// 8-byte double (`jdouble`).
+    Double(f64),
+}
+
+impl JniArg {
+    #[inline]
+    fn is_fp(self) -> bool {
+        matches!(self, Self::Float(_) | Self::Double(_))
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "JNI register word representation preserves bit pattern"
+    )]
+    fn as_gpr_word(self) -> u64 {
+        match self {
+            Self::Ptr(v) => v,
+            Self::Bool(v) => u64::from(v),
+            Self::Byte(v) => i64::from(v) as u64,
+            Self::Char(v) => u64::from(v),
+            Self::Short(v) => i64::from(v) as u64,
+            Self::Int(v) => i64::from(v) as u64,
+            Self::Long(v) => v as u64,
+            Self::Float(v) => u64::from(v.to_bits()),
+            Self::Double(v) => v.to_bits(),
+        }
+    }
+
+    #[inline]
+    fn as_vec16(self) -> [u8; 16] {
+        let mut reg = [0u8; 16];
+        match self {
+            Self::Float(v) => reg[..4].copy_from_slice(&v.to_ne_bytes()),
+            Self::Double(v) => reg[..8].copy_from_slice(&v.to_ne_bytes()),
+            _ => reg[..8].copy_from_slice(&self.as_gpr_word().to_ne_bytes()),
+        }
+        reg
+    }
+
+    /// Natural size and alignment for Apple Silicon (`aarch64-apple-darwin`) packed stack arguments.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn apple_stack_bytes(self) -> (usize, [u8; 8]) {
+        let mut buf = [0u8; 8];
+        match self {
+            Self::Bool(v) => {
+                buf[0] = v;
+                (1, buf)
+            }
+            Self::Byte(v) => {
+                buf[0] = v.cast_unsigned();
+                (1, buf)
+            }
+            Self::Char(v) => {
+                buf[..2].copy_from_slice(&v.to_ne_bytes());
+                (2, buf)
+            }
+            Self::Short(v) => {
+                buf[..2].copy_from_slice(&v.to_ne_bytes());
+                (2, buf)
+            }
+            Self::Int(v) => {
+                buf[..4].copy_from_slice(&v.to_ne_bytes());
+                (4, buf)
+            }
+            Self::Float(v) => {
+                buf[..4].copy_from_slice(&v.to_ne_bytes());
+                (4, buf)
+            }
+            Self::Long(v) => {
+                buf.copy_from_slice(&v.to_ne_bytes());
+                (8, buf)
+            }
+            Self::Double(v) => {
+                buf.copy_from_slice(&v.to_ne_bytes());
+                (8, buf)
+            }
+            Self::Ptr(v) => {
+                buf.copy_from_slice(&v.to_ne_bytes());
+                (8, buf)
+            }
+        }
+    }
+}
+
+/// Resolves a JNI native method function pointer (first checking `RegisterNatives`, then loaded
+/// dynamic and static native libraries using short and overloaded long JNI symbol names).
+pub(crate) fn resolve_jni_symbol(vm: &VM, class: &Arc<Class>, method: &Method) -> Option<usize> {
+    let class_ptr = Arc::as_ptr(class) as usize;
+    if let Some(fn_ptr) =
+        vm.jni_runtime()
+            .find_registered_native(class_ptr, method.name(), method.descriptor())
+    {
+        return Some(fn_ptr);
+    }
+
+    let libs = libraries(vm).ok()?;
+    let candidates = candidate_symbol_names(class.name(), method.name(), method.descriptor());
+    let address = libs.find_any(&candidates)?;
+    usize::try_from(address).ok()
+}
+
+/// Resolves and invokes a JNI native method for `(class, method)` with Java `parameters`.
+///
+/// # Errors
+/// Returns `UnsatisfiedLinkError` if no native symbol is bound, or propagates any Java exception
+/// left pending on `JNIEnv` when the native function returns.
+pub(crate) async fn invoke_jni_native_method(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    class: &Arc<Class>,
+    method: &Arc<Method>,
+    parameters: &[Value],
+) -> Result<Option<Value>> {
+    let Some(target_addr) = resolve_jni_symbol(vm, class, method) else {
+        return Err(UnsatisfiedLinkError(
+            [
+                "'",
+                class.name(),
+                ".",
+                method.name(),
+                method.descriptor(),
+                "'",
+            ]
+            .concat(),
+        )
+        .into());
+    };
+
+    // For static native methods, obtain the class mirror before entering the native frame.
+    let class_or_this = if method.is_static() {
+        match class.object()? {
+            Some(mirror) => mirror,
+            None => class.to_object(thread.as_ref()).await?,
+        }
+    } else {
+        parameters.first().cloned().unwrap_or(Value::Object(None))
+    };
+
+    let env_guard = vm.jni_runtime().enter_native_call(Arc::clone(thread));
+    let mut args = Vec::with_capacity(2 + method.parameters().len());
+    args.push(JniArg::Ptr(env_guard.env_ptr().expose_provenance() as u64));
+
+    let second_ref = env_guard.env_box().new_local_ref(&class_or_this);
+    args.push(JniArg::Ptr(second_ref.addr() as u64));
+
+    let param_offset = usize::from(!method.is_static());
+    for (idx, param_type) in method.parameters().iter().enumerate() {
+        let value = parameters
+            .get(param_offset + idx)
+            .cloned()
+            .unwrap_or(Value::Object(None));
+        args.push(marshal_arg(&env_guard, param_type, &value)?);
+    }
+
+    let (mut frame, _stack_buf) = build_downcall_frame(target_addr as u64, &args);
+    invoke_raw_downcall(thread, &mut frame, true, 0, 0)?;
+
+    // Check pending exception first: per JNI spec, if a native method returns with a pending
+    // exception, the return value is ignored and the exception is thrown to the Java caller.
+    if let Some(throwable) = env_guard.env_box().take_pending_exception() {
+        return Err(Error::Throwable(throwable));
+    }
+
+    // Decode return value BEFORE dropping `env_guard` so a returned local reference is converted
+    // into a GC-rooted `Value` before the native call's local reference frame is popped.
+    let result = decode_return(&env_guard, method.return_type(), &frame);
+    drop(env_guard);
+    Ok(result)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "JVM stack ints narrow to JNI byte/char/short/boolean"
+)]
+fn marshal_arg(
+    env_guard: &NativeCallEnvGuard,
+    param_type: &FieldType,
+    value: &Value,
+) -> Result<JniArg> {
+    match param_type {
+        FieldType::Base(BaseType::Boolean) => Ok(JniArg::Bool(u8::from(value.as_i32()? != 0))),
+        FieldType::Base(BaseType::Byte) => Ok(JniArg::Byte(value.as_i32()? as i8)),
+        FieldType::Base(BaseType::Char) => Ok(JniArg::Char(value.as_i32()?.cast_unsigned() as u16)),
+        FieldType::Base(BaseType::Short) => Ok(JniArg::Short(value.as_i32()? as i16)),
+        FieldType::Base(BaseType::Int) => Ok(JniArg::Int(value.as_i32()?)),
+        FieldType::Base(BaseType::Long) => Ok(JniArg::Long(value.as_i64()?)),
+        FieldType::Base(BaseType::Float) => Ok(JniArg::Float(value.as_f32()?)),
+        FieldType::Base(BaseType::Double) => Ok(JniArg::Double(value.as_f64()?)),
+        FieldType::Object(_) | FieldType::Array(_) => {
+            let handle = env_guard.env_box().new_local_ref(value);
+            Ok(JniArg::Ptr(handle.addr() as u64))
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "JNI C return register decoding to JVM value types"
+)]
+fn decode_return(
+    env_guard: &NativeCallEnvGuard,
+    return_type: Option<&FieldType>,
+    frame: &DowncallFrame,
+) -> Option<Value> {
+    let return_type = return_type?;
+    let word = frame.gpr_out[0];
+    match return_type {
+        FieldType::Base(BaseType::Boolean) => Some(Value::Int(i32::from((word & 0xFF) != 0))),
+        FieldType::Base(BaseType::Byte) => Some(Value::Int(i32::from((word as u8).cast_signed()))),
+        FieldType::Base(BaseType::Char) => Some(Value::Int(i32::from(word as u16))),
+        FieldType::Base(BaseType::Short) => {
+            Some(Value::Int(i32::from((word as u16).cast_signed())))
+        }
+        FieldType::Base(BaseType::Int) => Some(Value::Int((word as u32).cast_signed())),
+        FieldType::Base(BaseType::Long) => Some(Value::Long(word as i64)),
+        FieldType::Base(BaseType::Float) => {
+            let reg = frame.vec_out[0];
+            let bits = u32::from_ne_bytes([reg[0], reg[1], reg[2], reg[3]]);
+            Some(Value::Float(f32::from_bits(bits)))
+        }
+        FieldType::Base(BaseType::Double) => {
+            let reg = frame.vec_out[0];
+            let bits = u64::from_ne_bytes([
+                reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7],
+            ]);
+            Some(Value::Double(f64::from_bits(bits)))
+        }
+        FieldType::Object(_) | FieldType::Array(_) => {
+            let handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(word as usize);
+            Some(env_guard.env_box().resolve_value(handle))
+        }
+    }
+}
+
+/// Packs `args` into a platform-ABI [`DowncallFrame`] plus backing 16-byte-aligned stack buffer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "contains cfg-selected per-architecture C-ABI argument marshalling"
+)]
+fn build_downcall_frame(target: u64, args: &[JniArg]) -> (DowncallFrame, Vec<u8>) {
+    let mut frame = DowncallFrame {
+        target,
+        ..DowncallFrame::default()
+    };
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    let stack_buf = {
+        // System V AMD64 ABI: 6 GPRs (rdi, rsi, rdx, rcx, r8, r9), 8 XMMs (xmm0..xmm7),
+        // overflow arguments pushed in 8-byte slots on the stack.
+        let mut gpr_idx = 0usize;
+        let mut vec_idx = 0usize;
+        let mut stack_words: Vec<u64> = Vec::new();
+        for &arg in args {
+            if arg.is_fp() {
+                if let Some(slot) = frame.vec_in.get_mut(vec_idx) {
+                    *slot = arg.as_vec16();
+                    vec_idx += 1;
+                } else {
+                    stack_words.push(arg.as_gpr_word());
+                }
+            } else if gpr_idx < 6
+                && let Some(slot) = frame.gpr_in.get_mut(gpr_idx)
+            {
+                *slot = arg.as_gpr_word();
+                gpr_idx += 1;
+            } else {
+                stack_words.push(arg.as_gpr_word());
+            }
+        }
+        frame.extra = vec_idx as u64;
+        pack_8byte_stack_words(&stack_words, 0)
+    };
+
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    let stack_buf = {
+        // Microsoft x64 ABI: 4 positional register slots (rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3),
+        // 32-byte home/shadow space, overflow arguments at offset 32+ in 8-byte slots.
+        let mut stack_words: Vec<u64> = Vec::new();
+        for (slot, &arg) in args.iter().enumerate() {
+            if slot < 4 {
+                if arg.is_fp()
+                    && let Some(vslot) = frame.vec_in.get_mut(slot)
+                {
+                    *vslot = arg.as_vec16();
+                }
+                if let Some(gslot) = frame.gpr_in.get_mut(slot) {
+                    *gslot = arg.as_gpr_word();
+                }
+            } else {
+                stack_words.push(arg.as_gpr_word());
+            }
+        }
+        pack_8byte_stack_words(&stack_words, 32)
+    };
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let stack_buf = {
+        // Apple AAPCS64: 8 GPRs (x0..x7), 8 SIMD/FP regs (q0..q7),
+        // non-variadic stack overflow arguments are packed to their natural alignment.
+        let mut gpr_idx = 0usize;
+        let mut vec_idx = 0usize;
+        let mut stack_bytes: Vec<u8> = Vec::new();
+        for &arg in args {
+            if arg.is_fp() {
+                if let Some(slot) = frame.vec_in.get_mut(vec_idx) {
+                    *slot = arg.as_vec16();
+                    vec_idx += 1;
+                } else {
+                    let (size, bytes) = arg.apple_stack_bytes();
+                    let pad = (size - (stack_bytes.len() % size)) % size;
+                    stack_bytes.resize(stack_bytes.len() + pad, 0);
+                    if let Some(slice) = bytes.get(..size) {
+                        stack_bytes.extend_from_slice(slice);
+                    }
+                }
+            } else if gpr_idx < 8
+                && let Some(slot) = frame.gpr_in.get_mut(gpr_idx)
+            {
+                *slot = arg.as_gpr_word();
+                gpr_idx += 1;
+            } else {
+                let (size, bytes) = arg.apple_stack_bytes();
+                let pad = (size - (stack_bytes.len() % size)) % size;
+                stack_bytes.resize(stack_bytes.len() + pad, 0);
+                if let Some(slice) = bytes.get(..size) {
+                    stack_bytes.extend_from_slice(slice);
+                }
+            }
+        }
+        let aligned_len = stack_bytes.len().div_ceil(16) * 16;
+        stack_bytes.resize(aligned_len, 0);
+        stack_bytes
+    };
+
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    let stack_buf = {
+        // Standard AAPCS64 (Linux / Windows ARM64): 8 GPRs (x0..x7), 8 FP regs (q0..q7),
+        // stack overflow arguments occupy 8-byte slots.
+        let mut gpr_idx = 0usize;
+        let mut vec_idx = 0usize;
+        let mut stack_words: Vec<u64> = Vec::new();
+        for &arg in args {
+            if arg.is_fp() {
+                if let Some(slot) = frame.vec_in.get_mut(vec_idx) {
+                    *slot = arg.as_vec16();
+                    vec_idx += 1;
+                } else {
+                    stack_words.push(arg.as_gpr_word());
+                }
+            } else if gpr_idx < 8
+                && let Some(slot) = frame.gpr_in.get_mut(gpr_idx)
+            {
+                *slot = arg.as_gpr_word();
+                gpr_idx += 1;
+            } else {
+                stack_words.push(arg.as_gpr_word());
+            }
+        }
+        pack_8byte_stack_words(&stack_words, 0)
+    };
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let stack_buf: Vec<u8> = {
+        let _ = args;
+        Vec::new()
+    };
+
+    if !stack_buf.is_empty() {
+        frame.stack_args_ptr = stack_buf.as_ptr();
+        frame.stack_args_len = stack_buf.len();
+    }
+    (frame, stack_buf)
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(target_os = "macos"))
+))]
+fn pack_8byte_stack_words(words: &[u64], shadow_space: usize) -> Vec<u8> {
+    if words.is_empty() && shadow_space == 0 {
+        return Vec::new();
+    }
+    let total = shadow_space + words.len() * 8;
+    let aligned = total.div_ceil(16) * 16;
+    let mut buf = vec![0u8; aligned];
+    for (idx, &word) in words.iter().enumerate() {
+        let offset = shadow_space + idx * 8;
+        if let Some(dst) = buf.get_mut(offset..offset + 8) {
+            dst.copy_from_slice(&word.to_ne_bytes());
+        }
+    }
+    buf
+}
