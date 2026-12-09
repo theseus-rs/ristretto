@@ -1,0 +1,52 @@
+version = 2
+suite = "tools/jdeprscan"
+id_prefix = "TOOL.JDEPRSCAN."
+
+[spec]
+jdeprscan = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeprscan.html"
+
+[[case]]
+id = "TOOL.JDEPRSCAN.SCAN_DEPRECATED_APIS"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "differential"
+tool_args = [
+  "--release",
+  "{java_version}",
+  "{class_dir}/DeprUser.class",
+]
+stdout_contains = [
+  "java/util/Observable",
+  "java/util/Date::getYear",
+  "java/lang/Integer::<init>",
+]
+expect = "Detects deprecated class, constructor, and method usages matching reference jdeprscan."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.LIST_DEPRECATED_APIS"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "exit_code"
+tool_args = [
+  "--list",
+  "--for-removal",
+  "--release",
+  "{java_version}",
+]
+stdout_contains = [
+  "@Deprecated(",
+  "forRemoval=true",
+]
+expect = "Lists JDK APIs deprecated for removal for the target release."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.MISSING_TARGET_ERROR"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "exit_code"
+tool_args = ["{work_dir}/missing.jar"]
+stderr_contains = ["error:"]
+expect = "Exits with a non-zero status matching reference jdeprscan when given a missing JAR."

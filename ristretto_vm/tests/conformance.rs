@@ -1268,7 +1268,7 @@ fn latest_java_mtime(dir: &Path) -> Result<Option<SystemTime>> {
             && entry
                 .path()
                 .extension()
-                .is_some_and(|ext| matches!(ext.to_str(), Some("java" | "mf" | "c" | "h")))
+                .is_some_and(|ext| matches!(ext.to_str(), Some("java" | "mf" | "c" | "h" | "spec")))
         {
             let mtime = entry
                 .metadata()
@@ -1498,27 +1498,93 @@ fn compile_support_and_cases(
                 Duration::from_secs(120),
             )?;
         }
-        let agent_manifest = case.source_dir.join("agent_manifest.mf");
-        if agent_manifest.is_file() {
-            let tmp_jar = case.class_dir.with_extension("agent.tmp.jar");
-            let dest_jar = case.class_dir.join("agent.jar");
-            let _ = fs::remove_file(&dest_jar);
-            let _ = fs::remove_file(&tmp_jar);
-            let mut jar_cmd = java::command(&case.java_home, "jar");
-            jar_cmd
-                .arg("cfm")
-                .arg(&tmp_jar)
-                .arg(&agent_manifest)
-                .arg("-C")
-                .arg(&case.class_dir)
-                .arg(".");
-            let jar_out = process::run(&mut jar_cmd, Duration::from_secs(60))?;
-            jar_out.require_success()?;
-            fs::rename(&tmp_jar, &dest_jar)?;
-        }
+        prepare_case_artifacts(case)?;
         write_stamp(&stamp)?;
         Ok(())
     })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn prepare_case_artifacts(case: &ConformanceCase) -> Result<()> {
+    let agent_manifest = case.source_dir.join("agent_manifest.mf");
+    if agent_manifest.is_file() {
+        let tmp_jar = case.class_dir.with_extension("agent.tmp.jar");
+        let dest_jar = case.class_dir.join("agent.jar");
+        let _ = fs::remove_file(&dest_jar);
+        let _ = fs::remove_file(&tmp_jar);
+        let mut jar_cmd = java::command(&case.java_home, "jar");
+        jar_cmd
+            .arg("cfm")
+            .arg(&tmp_jar)
+            .arg(&agent_manifest)
+            .arg("-C")
+            .arg(&case.class_dir)
+            .arg(".");
+        let jar_out = process::run(&mut jar_cmd, Duration::from_secs(60))?;
+        jar_out.require_success()?;
+        fs::rename(&tmp_jar, &dest_jar)?;
+    }
+
+    let keystore_spec = case.source_dir.join("keystore.spec");
+    if keystore_spec.is_file() {
+        let dest_ks = case.class_dir.join("test.jks");
+        let _ = fs::remove_file(&dest_ks);
+        let mut keytool_cmd = java::command(&case.java_home, "keytool");
+        keytool_cmd
+            .args([
+                "-genkeypair",
+                "-alias",
+                "testkey",
+                "-keyalg",
+                "EC",
+                "-keysize",
+                "256",
+                "-dname",
+                "CN=Ristretto Test, O=Ristretto, C=US",
+                "-validity",
+                "365",
+                "-storetype",
+                "JKS",
+                "-storepass",
+                "changeit",
+                "-keypass",
+                "changeit",
+                "-keystore",
+            ])
+            .arg(&dest_ks);
+        let kt_out = process::run(&mut keytool_cmd, Duration::from_secs(60))?;
+        kt_out.require_success()?;
+
+        let signed_jar_spec = case.source_dir.join("signed_jar.spec");
+        if signed_jar_spec.is_file() {
+            let agent_jar = case.class_dir.join("agent.jar");
+            let tmp_signed = case.class_dir.with_extension("signed.tmp.jar");
+            let dest_signed = case.class_dir.join("signed.jar");
+            let _ = fs::remove_file(&dest_signed);
+            let _ = fs::remove_file(&tmp_signed);
+            let mut js_cmd = java::command(&case.java_home, "jarsigner");
+            js_cmd
+                .arg("-keystore")
+                .arg(&dest_ks)
+                .args([
+                    "-storetype",
+                    "JKS",
+                    "-storepass",
+                    "changeit",
+                    "-keypass",
+                    "changeit",
+                    "-signedjar",
+                ])
+                .arg(&tmp_signed)
+                .arg(&agent_jar)
+                .arg("testkey");
+            let js_out = process::run(&mut js_cmd, Duration::from_secs(60))?;
+            js_out.require_success()?;
+            fs::rename(&tmp_signed, &dest_signed)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]

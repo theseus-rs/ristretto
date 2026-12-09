@@ -79,16 +79,21 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 
 **JDK CLI Tools Layer (`tools/`)**
 - `docs/conformance/tools/jar.toml` ↔ `tests/conformance/tools/jar/`
+- `docs/conformance/tools/jarsigner.toml` ↔ `tests/conformance/tools/jarsigner/`
 - `docs/conformance/tools/javac.toml` ↔ `tests/conformance/tools/javac/`
 - `docs/conformance/tools/javadoc.toml` ↔ `tests/conformance/tools/javadoc/`
 - `docs/conformance/tools/javap.toml` ↔ `tests/conformance/tools/javap/`
 - `docs/conformance/tools/jdb.toml` ↔ `tests/conformance/tools/jdb/`
+- `docs/conformance/tools/jdeprscan.toml` ↔ `tests/conformance/tools/jdeprscan/`
 - `docs/conformance/tools/jdeps.toml` ↔ `tests/conformance/tools/jdeps/`
 - `docs/conformance/tools/jfr.toml` ↔ `tests/conformance/tools/jfr/`
 - `docs/conformance/tools/jimage.toml` ↔ `tests/conformance/tools/jimage/`
 - `docs/conformance/tools/jlink.toml` ↔ `tests/conformance/tools/jlink/`
 - `docs/conformance/tools/jmod.toml` ↔ `tests/conformance/tools/jmod/`
+- `docs/conformance/tools/jnativescan.toml` ↔ `tests/conformance/tools/jnativescan/`
 - `docs/conformance/tools/jshell.toml` ↔ `tests/conformance/tools/jshell/`
+- `docs/conformance/tools/keytool.toml` ↔ `tests/conformance/tools/keytool/`
+- `docs/conformance/tools/serialver.toml` ↔ `tests/conformance/tools/serialver/`
 
 Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tests/conformance.rs`:
 

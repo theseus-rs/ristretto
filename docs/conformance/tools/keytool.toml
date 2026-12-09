@@ -1,0 +1,105 @@
+version = 2
+suite = "tools/keytool"
+id_prefix = "TOOL.KEYTOOL."
+
+[spec]
+keytool = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/keytool.html"
+
+[[case]]
+id = "TOOL.KEYTOOL.GENKEYPAIR"
+spec = ["keytool"]
+java = "$all"
+tool = "keytool"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-genkeypair",
+  "-alias",
+  "testkey",
+  "-keyalg",
+  "EC",
+  "-keysize",
+  "256",
+  "-dname",
+  "CN=Ristretto Test, O=Ristretto, C=US",
+  "-validity",
+  "365",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-keystore",
+  "{work_dir}/test.jks",
+]
+expect_files = ["test.jks"]
+expect = "Generates a self-signed EC key pair and writes it to a new JKS keystore."
+
+[[case]]
+id = "TOOL.KEYTOOL.LIST_KEYSTORE"
+spec = ["keytool"]
+java = "$all"
+tool = "keytool"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-list",
+  "-v",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+]
+stdout_contains = [
+  "Alias name: testkey",
+  "CN=Ristretto Test, O=Ristretto, C=US",
+]
+expect = "Lists keystore entries and certificate subject details with -list -v."
+
+[[case]]
+id = "TOOL.KEYTOOL.EXPORT_CERT"
+spec = ["keytool"]
+java = "$all"
+tool = "keytool"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-exportcert",
+  "-rfc",
+  "-alias",
+  "testkey",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-file",
+  "{work_dir}/cert.pem",
+]
+expect_files = ["cert.pem"]
+expect = "Exports a keystore certificate in RFC PEM format using -exportcert -rfc."
+
+[[case]]
+id = "TOOL.KEYTOOL.MISSING_KEYSTORE_ERROR"
+spec = ["keytool"]
+java = "$all"
+tool = "keytool"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-list",
+  "-keystore",
+  "{work_dir}/missing.jks",
+  "-storepass",
+  "changeit",
+]
+stdout_contains = ["keytool error:"]
+expect = "Exits with a non-zero status matching reference keytool when the keystore file does not exist."

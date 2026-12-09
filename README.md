@@ -11,8 +11,9 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
-and JDK toolchain (`java`, `javac`, `javadoc`, `javap`, `jar`, `jdb`, `jdeps`, `jfr`, `jimage`,
-`jlink`, `jmod`, `jshell`) written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, a **zero-STW generational Immix
+and JDK toolchain (`java`, `javac`, `javadoc`, `javap`, `jar`, `jarsigner`, `jdb`, `jdeprscan`,
+`jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`, `serialver`)
+written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, a **zero-STW generational Immix
 garbage collector**, a **Cranelift fast-path JIT**, and **client-side
 WebAssembly (`wasm32-wasip3`)** execution.
 
@@ -43,7 +44,7 @@ WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate) + full JNI   | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,593 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,609 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -103,8 +104,8 @@ comparing both the **interpreter** and **JIT** directly against matching OpenJDK
 | **Core SE APIs**              |     24 |   **322** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                                                             |
 | **Standard Modules & JPMS**   |     15 |    **80** | JPMS, `java.beans`, `java.compiler`, `java.desktop` (headless & sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`                                       |
 | **JNI (Java 8–25)**           |      5 |    **20** | `JNI_OnLoad`/`JNI_OnUnload`, symbol mangling, `RegisterNatives`, JEP 472 native access, classes/objects/reflection, fields/methods/ABI, UTF-16/MUTF-8 strings, arrays/critical pinning, references/exceptions/monitors/NIO direct buffers, native OS threads, `GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong` |
-| **JDK CLI Tools**             |     11 |    **34** | `jar`, `javac`, `javadoc`, `javap`, `jdb`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jshell`                                                                                                                                                                      |
-| **Total**                     | **70** | **1,593** | Verified across JDK 8, 11, 17, 21, and 25 (`int` and `jit`)                                                                                                                                                                                                         |
+| **JDK CLI Tools**             |     16 |    **50** | `jar`, `jarsigner`, `javac`, `javadoc`, `javap`, `jdb`, `jdeprscan`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`, `serialver`                                                                                                       |
+| **Total**                     | **75** | **1,609** | Verified across JDK 8, 11, 17, 21, and 25 (`int`, `jit`, and `cli`)                                                                                                                                                                                                 |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -228,10 +229,13 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
     - `java` runtime (`ristretto_java`), `javac` compiler (`ristretto_javac`, file or in-memory),
       `javadoc` API docs (`ristretto_javadoc`), `javap` disassembler (`ristretto_javap`), and
       `jshell` REPL (`ristretto_jshell`).
-    - `jdb` debugger (`ristretto_jdb`) with JDWP/JVMTI support, `jfr` Flight Recorder CLI (`ristretto_jfr`), and `jdeps`
-      bytecode dependency analyzer (`ristretto_jdeps`).
-    - `jar` (`ristretto_jar`), `jmod` (`ristretto_jmod`), `jimage` (`ristretto_jimage`), and
-      `jlink` custom runtime image linker (`ristretto_jlink`).
+    - `jdb` debugger (`ristretto_jdb`) with JDWP/JVMTI support, `jfr` Flight Recorder CLI
+      (`ristretto_jfr`), `jdeps` bytecode dependency analyzer (`ristretto_jdeps`), `jdeprscan`
+      deprecated API scanner (`ristretto_jdeprscan`), `jnativescan` native-access scanner
+      (`ristretto_jnativescan`), and `serialver` `serialVersionUID` inspector (`ristretto_serialver`).
+    - `jar` (`ristretto_jar`), `jarsigner` JAR signer and verifier (`ristretto_jarsigner`),
+      `keytool` key and certificate manager (`ristretto_keytool`), `jmod` (`ristretto_jmod`),
+      `jimage` (`ristretto_jimage`), and `jlink` custom runtime image linker (`ristretto_jlink`).
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
 - Full `SecurityManager`, `AccessController`, dynamic `ProtectionDomain`, `Policy`, and signed JAR
