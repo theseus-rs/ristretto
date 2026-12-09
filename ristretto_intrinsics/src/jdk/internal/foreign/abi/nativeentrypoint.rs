@@ -295,7 +295,7 @@ pub(crate) fn decode_abi(reference: &GcObject) -> Result<AbiDescriptor> {
     })
 }
 
-fn validate_stub(stub: &DowncallStub, java_major_version: u16) -> Result<()> {
+pub(crate) fn validate_stub(stub: &DowncallStub, java_major_version: u16) -> Result<()> {
     if stub.method_type.parameters.len() != stub.argument_moves.len() {
         return Err(InternalError(format!(
             "downcall method type has {} parameters but {} argument moves",

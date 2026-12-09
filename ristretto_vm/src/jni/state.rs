@@ -460,7 +460,7 @@ impl JniRuntime {
             let env_ref = unsafe { &*existing };
             if Arc::ptr_eq(&env_ref.thread, &thread) {
                 let saved_exception = env_ref.take_pending_exception();
-                env_ref
+                let _ = env_ref
                     .local_refs
                     .lock()
                     .push_frame(LocalRefTable::DEFAULT_FRAME_CAPACITY);

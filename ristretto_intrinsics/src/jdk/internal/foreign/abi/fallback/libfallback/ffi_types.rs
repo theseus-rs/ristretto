@@ -251,12 +251,26 @@ fn decode_static_ffi_type(type_ptr: i64) -> Option<FfiTypeDesc> {
     None
 }
 
-pub(super) fn compute_and_decode_ffi_type(
+/// Maximum nesting depth permitted when decoding recursive `FFI_TYPE_STRUCT` graphs.
+const MAX_FFI_TYPE_DEPTH: usize = 64;
+/// Maximum number of fields permitted in a single `FFI_TYPE_STRUCT` descriptor.
+const MAX_FFI_STRUCT_FIELDS: usize = 4096;
+
+pub(in crate::jdk::internal::foreign::abi) fn compute_and_decode_ffi_type(
     native_mem: &NativeMemory,
     type_ptr: i64,
     offsets_ptr: i64,
 ) -> Option<FfiTypeDesc> {
-    if type_ptr == 0 {
+    compute_and_decode_ffi_type_inner(native_mem, type_ptr, offsets_ptr, 0)
+}
+
+fn compute_and_decode_ffi_type_inner(
+    native_mem: &NativeMemory,
+    type_ptr: i64,
+    offsets_ptr: i64,
+    depth: usize,
+) -> Option<FfiTypeDesc> {
+    if type_ptr == 0 || depth >= MAX_FFI_TYPE_DEPTH {
         return None;
     }
     if let Some(primitive) = decode_static_ffi_type(type_ptr) {
@@ -264,10 +278,11 @@ pub(super) fn compute_and_decode_ffi_type(
     }
     let size_off = 0i64;
     let align_off = i64::try_from(size_of::<usize>()).ok()?;
-    let tag_off = align_off + 2;
+    let tag_off = align_off.checked_add(2)?;
     let elems_off = i64::try_from(std::mem::offset_of!(RawFfiType, elements)).ok()?;
 
-    let tag = foreign_memory::read_i16(native_mem, type_ptr + tag_off)
+    let tag_addr = type_ptr.checked_add(tag_off)?;
+    let tag = foreign_memory::read_i16(native_mem, tag_addr)
         .ok()??
         .cast_unsigned();
     match tag {
@@ -284,8 +299,9 @@ pub(super) fn compute_and_decode_ffi_type(
         FFI_TYPE_DOUBLE_TAG => Some(FfiTypeDesc::F64),
         FFI_TYPE_POINTER_TAG => Some(FfiTypeDesc::Pointer),
         FFI_TYPE_STRUCT_TAG => {
+            let elems_field_addr = type_ptr.checked_add(elems_off)?;
             let elements_ptr =
-                i64::try_from(read_usize_from_mem(native_mem, type_ptr + elems_off)?).ok()?;
+                i64::try_from(read_usize_from_mem(native_mem, elems_field_addr)?).ok()?;
             if elements_ptr == 0 {
                 return None;
             }
@@ -295,35 +311,36 @@ pub(super) fn compute_and_decode_ffi_type(
             let mut max_align = 1usize;
             let mut idx = 0i64;
             loop {
-                let elem_ptr = i64::try_from(read_usize_from_mem(
-                    native_mem,
-                    elements_ptr + idx * ptr_size,
-                )?)
-                .ok()?;
+                if fields.len() >= MAX_FFI_STRUCT_FIELDS {
+                    return None;
+                }
+                let byte_idx = idx.checked_mul(ptr_size)?;
+                let elem_slot_addr = elements_ptr.checked_add(byte_idx)?;
+                let elem_ptr =
+                    i64::try_from(read_usize_from_mem(native_mem, elem_slot_addr)?).ok()?;
                 if elem_ptr == 0 {
                     break;
                 }
-                let elem_desc = compute_and_decode_ffi_type(native_mem, elem_ptr, 0)?;
+                let elem_desc =
+                    compute_and_decode_ffi_type_inner(native_mem, elem_ptr, 0, depth + 1)?;
                 let elem_align = elem_desc.alignment().max(1);
                 max_align = max_align.max(elem_align);
-                offset = offset.div_ceil(elem_align) * elem_align;
+                offset = offset.checked_next_multiple_of(elem_align)?;
                 if offsets_ptr != 0 {
-                    write_usize_to_mem(native_mem, offsets_ptr + idx * ptr_size, offset)?;
+                    let out_slot_addr = offsets_ptr.checked_add(byte_idx)?;
+                    write_usize_to_mem(native_mem, out_slot_addr, offset)?;
                 }
                 let elem_size = elem_desc.byte_size();
                 fields.push((offset, elem_desc));
                 offset = offset.checked_add(elem_size)?;
-                idx += 1;
+                idx = idx.checked_add(1)?;
             }
-            let total_size = offset.div_ceil(max_align) * max_align;
-            write_usize_to_mem(native_mem, type_ptr + size_off, total_size)?;
-            #[expect(clippy::cast_possible_truncation)]
-            foreign_memory::write_i16(
-                native_mem,
-                type_ptr + align_off,
-                (max_align as u16).cast_signed(),
-            )
-            .ok()?;
+            let total_size = offset.checked_next_multiple_of(max_align)?;
+            let align_u16 = u16::try_from(max_align).ok()?;
+            let size_addr = type_ptr.checked_add(size_off)?;
+            let align_addr = type_ptr.checked_add(align_off)?;
+            write_usize_to_mem(native_mem, size_addr, total_size)?;
+            foreign_memory::write_i16(native_mem, align_addr, align_u16.cast_signed()).ok()?;
             Some(FfiTypeDesc::Struct {
                 size: total_size,
                 alignment: max_align,
@@ -331,5 +348,238 @@ pub(super) fn compute_and_decode_ffi_type(
             })
         }
         _ => None,
+    }
+}
+
+fn select_fuzz_ffi_tag(tag_sel: u8) -> u16 {
+    match tag_sel % 16 {
+        0 => FFI_TYPE_VOID_TAG,
+        1 => FFI_TYPE_FLOAT_TAG,
+        2 => FFI_TYPE_DOUBLE_TAG,
+        3 => FFI_TYPE_UINT8_TAG,
+        4 => FFI_TYPE_SINT8_TAG,
+        5 => FFI_TYPE_UINT16_TAG,
+        6 => FFI_TYPE_SINT16_TAG,
+        7 => FFI_TYPE_UINT32_TAG,
+        8 => FFI_TYPE_SINT32_TAG,
+        9 => FFI_TYPE_UINT64_TAG,
+        10 => FFI_TYPE_SINT64_TAG,
+        11 => FFI_TYPE_POINTER_TAG,
+        12..=14 => FFI_TYPE_STRUCT_TAG,
+        _ => u16::from(tag_sel),
+    }
+}
+
+fn check_decoded_ffi_type(desc: &FfiTypeDesc) -> bool {
+    let size = desc.byte_size();
+    let align = desc.alignment();
+    if align == 0 {
+        return false;
+    }
+    if matches!(desc, FfiTypeDesc::Struct { .. }) && !size.is_multiple_of(align) {
+        return false;
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    let _ = desc.sysv_eightbytes();
+    #[cfg(target_arch = "aarch64")]
+    let _ = desc.hfa_info();
+    true
+}
+
+fn static_ffi_type_addrs() -> [i64; 12] {
+    [
+        static_ffi_type_addr(&FFI_TYPE_VOID_DESC),
+        static_ffi_type_addr(&FFI_TYPE_UINT8_DESC),
+        static_ffi_type_addr(&FFI_TYPE_SINT8_DESC),
+        static_ffi_type_addr(&FFI_TYPE_UINT16_DESC),
+        static_ffi_type_addr(&FFI_TYPE_SINT16_DESC),
+        static_ffi_type_addr(&FFI_TYPE_UINT32_DESC),
+        static_ffi_type_addr(&FFI_TYPE_SINT32_DESC),
+        static_ffi_type_addr(&FFI_TYPE_UINT64_DESC),
+        static_ffi_type_addr(&FFI_TYPE_SINT64_DESC),
+        static_ffi_type_addr(&FFI_TYPE_FLOAT_DESC),
+        static_ffi_type_addr(&FFI_TYPE_DOUBLE_DESC),
+        static_ffi_type_addr(&FFI_TYPE_POINTER_DESC),
+    ]
+}
+
+struct FuzzGraphLayout {
+    static_addrs: [i64; 12],
+    nodes_base: i64,
+    node_count: usize,
+    node_stride_i64: i64,
+    slots_per_node: usize,
+}
+
+impl FuzzGraphLayout {
+    fn select_elem_ptr(&self, sel: u8, slot: usize, next_byte: &mut impl FnMut() -> u8) -> usize {
+        if slot + 1 == self.slots_per_node && (sel & 0x80) == 0 {
+            return 0;
+        }
+        match sel % 16 {
+            0 => 0,
+            1..=12 => {
+                let raw = self
+                    .static_addrs
+                    .get(usize::from((sel % 16) - 1))
+                    .copied()
+                    .unwrap_or(0);
+                usize::try_from(raw).unwrap_or(0)
+            }
+            13 | 14 => {
+                let target_idx = usize::from(next_byte()) % self.node_count;
+                let target_addr =
+                    self.nodes_base + i64::try_from(target_idx).unwrap_or(0) * self.node_stride_i64;
+                usize::try_from(target_addr).unwrap_or(0)
+            }
+            _ => usize::from(next_byte()).wrapping_mul(0x0101_0101),
+        }
+    }
+}
+
+/// Fuzzing harness for the fallback binary `ffi_type` struct layout decoder.
+///
+/// Constructs an arbitrary graph of `RawFfiType` descriptors (including nested structs, cycles,
+/// primitive tags, invalid tags, and out-of-bounds addresses) inside isolated managed
+/// [`NativeMemory`] and verifies [`compute_and_decode_ffi_type`] never panics, overflows, or
+/// violates layout invariants. Returns `true` if all invariants hold.
+#[must_use]
+pub(in crate::jdk::internal::foreign::abi) fn fuzz_ffi_type_decode(data: &[u8]) -> bool {
+    let Some((&header, mut rest)) = data.split_first() else {
+        return true;
+    };
+    let node_count = usize::from(header & 0x0F).max(1);
+    let mem = NativeMemory::new();
+
+    let ptr_size_usize = size_of::<usize>();
+    let Ok(ptr_size) = i64::try_from(ptr_size_usize) else {
+        return true;
+    };
+    let tag_off = ptr_size + 2;
+    let Ok(elems_off) = i64::try_from(std::mem::offset_of!(RawFfiType, elements)) else {
+        return true;
+    };
+    let node_stride = size_of::<RawFfiType>().max(32);
+    let Ok(node_stride_i64) = i64::try_from(node_stride) else {
+        return true;
+    };
+
+    let Some(nodes_base) = mem.allocate(node_count * node_stride) else {
+        return true;
+    };
+    let slots_per_node = 8usize;
+    let Some(elems_base) = mem.allocate(node_count * slots_per_node * ptr_size_usize) else {
+        return true;
+    };
+    let Some(offsets_base) = mem.allocate(slots_per_node * ptr_size_usize) else {
+        return true;
+    };
+
+    let layout = FuzzGraphLayout {
+        static_addrs: static_ffi_type_addrs(),
+        nodes_base,
+        node_count,
+        node_stride_i64,
+        slots_per_node,
+    };
+    let mut next_byte = || -> u8 {
+        if let Some((&b, tail)) = rest.split_first() {
+            rest = tail;
+            b
+        } else {
+            0
+        }
+    };
+
+    for idx in 0..node_count {
+        let Ok(idx_i64) = i64::try_from(idx) else {
+            break;
+        };
+        let node_addr = nodes_base + idx_i64 * node_stride_i64;
+        let tag = select_fuzz_ffi_tag(next_byte());
+        mem.write_i16(node_addr + tag_off, tag.cast_signed());
+
+        let node_elems_addr =
+            elems_base + idx_i64 * i64::try_from(slots_per_node).unwrap_or(8) * ptr_size;
+        let elems_field_val = match next_byte() % 8 {
+            0 => 0usize,
+            1 => usize::MAX,
+            _ => usize::try_from(node_elems_addr).unwrap_or(0),
+        };
+        let _ = write_usize_to_mem(&mem, node_addr + elems_off, elems_field_val);
+
+        for slot in 0..slots_per_node {
+            let Ok(slot_i64) = i64::try_from(slot) else {
+                break;
+            };
+            let sel = next_byte();
+            let elem_ptr = layout.select_elem_ptr(sel, slot, &mut next_byte);
+            let _ = write_usize_to_mem(&mem, node_elems_addr + slot_i64 * ptr_size, elem_ptr);
+        }
+    }
+
+    if let Some(desc) = compute_and_decode_ffi_type(&mem, nodes_base, offsets_base)
+        && !check_decoded_ffi_type(&desc)
+    {
+        return false;
+    }
+    if let Some(desc) = compute_and_decode_ffi_type(&mem, nodes_base, 0)
+        && !check_decoded_ffi_type(&desc)
+    {
+        return false;
+    }
+    let raw_probe = i64::from(next_byte())
+        .wrapping_shl(56)
+        .wrapping_add(i64::from(next_byte()));
+    if raw_probe != 0
+        && let Some(desc) = compute_and_decode_ffi_type(&mem, raw_probe, 0)
+        && !check_decoded_ffi_type(&desc)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_and_decode_rejects_cyclic_struct_without_stack_overflow() {
+        let mem = NativeMemory::new();
+        let ptr_size = i64::try_from(size_of::<usize>()).expect("ptr size");
+        let tag_off = ptr_size + 2;
+        let elems_off = i64::try_from(std::mem::offset_of!(RawFfiType, elements)).expect("offset");
+
+        let struct_addr = mem.allocate(64).expect("struct");
+        let elems_addr = mem.allocate(32).expect("elements");
+        mem.write_i16(struct_addr + tag_off, FFI_TYPE_STRUCT_TAG.cast_signed());
+        assert!(
+            write_usize_to_mem(
+                &mem,
+                struct_addr + elems_off,
+                usize::try_from(elems_addr).expect("addr"),
+            )
+            .is_some()
+        );
+        // Self-referential element pointing back to `struct_addr`.
+        assert!(
+            write_usize_to_mem(
+                &mem,
+                elems_addr,
+                usize::try_from(struct_addr).expect("addr"),
+            )
+            .is_some()
+        );
+        assert!(write_usize_to_mem(&mem, elems_addr + ptr_size, 0).is_some());
+
+        assert!(compute_and_decode_ffi_type(&mem, struct_addr, 0).is_none());
+    }
+
+    #[test]
+    fn fuzz_ffi_type_decode_handles_malformed_and_cyclic_inputs() {
+        assert!(fuzz_ffi_type_decode(&[]));
+        assert!(fuzz_ffi_type_decode(&[0x03, 12, 2, 13, 0, 14, 0, 0, 0xFF]));
+        assert!(fuzz_ffi_type_decode(&[0x0F; 128]));
     }
 }

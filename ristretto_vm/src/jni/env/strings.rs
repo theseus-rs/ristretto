@@ -74,7 +74,8 @@ fn string_utf16_len(str_obj: &GcObject) -> Option<usize> {
 }
 
 /// Computes the exact Modified UTF-8 byte length for a slice of UTF-16 code units.
-fn mutf8_byte_len(units: &[u16]) -> usize {
+#[must_use]
+pub(crate) fn mutf8_byte_len(units: &[u16]) -> usize {
     let mut len = 0usize;
     for &u in units {
         if (0x0001..=0x007F).contains(&u) {
@@ -94,7 +95,8 @@ fn mutf8_byte_len(units: &[u16]) -> usize {
     clippy::cast_possible_truncation,
     reason = "MUTF-8 bit-slicing produces valid byte sequences"
 )]
-fn encode_utf16_to_mutf8(units: &[u16], with_nul: bool) -> Vec<u8> {
+#[must_use]
+pub(crate) fn encode_utf16_to_mutf8(units: &[u16], with_nul: bool) -> Vec<u8> {
     let byte_len = mutf8_byte_len(units);
     let mut out = Vec::with_capacity(byte_len + usize::from(with_nul));
     for &u in units {
@@ -121,7 +123,8 @@ fn encode_utf16_to_mutf8(units: &[u16], with_nul: bool) -> Vec<u8> {
     clippy::cast_possible_truncation,
     reason = "UTF-16 surrogate pair bit masking fits in u16"
 )]
-fn decode_mutf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
+#[must_use]
+pub(crate) fn decode_mutf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
     let mut units = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b0) = bytes.get(i) {

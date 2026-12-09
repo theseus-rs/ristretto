@@ -15,6 +15,7 @@ use crate::jdk::internal::foreign::abi::native_call::{
 };
 use crate::native_library::FFM_SUPPORTED;
 use downcall::{FallbackDowncallArgs, execute_fallback_downcall};
+pub(in crate::jdk::internal::foreign::abi) use ffi_types::fuzz_ffi_type_decode;
 use ffi_types::{
     FFI_BAD_ABI, FFI_BAD_TYPEDEF, FFI_DEFAULT_ABI, FFI_OK, FFI_TYPE_DOUBLE_DESC,
     FFI_TYPE_FLOAT_DESC, FFI_TYPE_POINTER_DESC, FFI_TYPE_SINT8_DESC, FFI_TYPE_SINT16_DESC,

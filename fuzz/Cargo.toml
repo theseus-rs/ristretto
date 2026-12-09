@@ -13,6 +13,10 @@ libfuzzer-sys = "0.4"
 [dependencies.ristretto_classfile]
 path = "../ristretto_classfile"
 
+[dependencies.ristretto_intrinsics]
+default-features = false
+path = "../ristretto_intrinsics"
+
 [dependencies.ristretto_jar]
 default-features = false
 path = "../ristretto_jar"
@@ -34,6 +38,10 @@ path = "../ristretto_jmod"
 
 [dependencies.ristretto_pom]
 path = "../ristretto_pom"
+
+[dependencies.ristretto_vm]
+default-features = false
+path = "../ristretto_vm"
 
 # Prevent this from interfering with workspaces
 [workspace]
@@ -270,3 +278,24 @@ path = "fuzz_targets/jmod/jmod_module_info_from_bytes.rs"
 [[bin]]
 name = "pom_from_str"
 path = "fuzz_targets/pom/pom_from_str.rs"
+
+# ffi (JNI & FFM) fuzz targets
+[[bin]]
+name = "ffm_abi_descriptors"
+path = "fuzz_targets/ffi/ffm_abi_descriptors.rs"
+
+[[bin]]
+name = "ffm_ffi_type_decode"
+path = "fuzz_targets/ffi/ffm_ffi_type_decode.rs"
+
+[[bin]]
+name = "jni_mutf8_utf16"
+path = "fuzz_targets/ffi/jni_mutf8_utf16.rs"
+
+[[bin]]
+name = "jni_reference_handles"
+path = "fuzz_targets/ffi/jni_reference_handles.rs"
+
+[[bin]]
+name = "jni_symbol_mangling"
+path = "fuzz_targets/ffi/jni_symbol_mangling.rs"

@@ -406,7 +406,9 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
                 ))
             })?;
             // VMStorage offsets start at the first stack argument, after the ABI home area.
-            let offset = shadow_space + offset;
+            let offset = shadow_space
+                .checked_add(offset)
+                .ok_or_else(|| InternalError("downcall stack offset overflow".to_string()))?;
             let slot_size = if storage.segment_mask_or_size > 0 {
                 usize::try_from(storage.segment_mask_or_size).unwrap_or(8)
             } else {
@@ -421,7 +423,10 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
             {
                 dst.copy_from_slice(src);
             }
-            max_stack_end = max_stack_end.max(offset + slot_size);
+            let slot_end = offset
+                .checked_add(slot_size)
+                .ok_or_else(|| InternalError("downcall stack frame size overflow".to_string()))?;
+            max_stack_end = max_stack_end.max(slot_end);
             stack_writes.push((offset, bytes));
         } else {
             return Err(InternalError(format!(
@@ -437,7 +442,9 @@ pub(crate) fn invoke_downcall<T: Thread + 'static>(
         frame.extra = max_vec_regs_used;
     }
 
-    let aligned_stack_len = max_stack_end.div_ceil(16) * 16;
+    let aligned_stack_len = max_stack_end
+        .checked_next_multiple_of(16)
+        .ok_or_else(|| InternalError("downcall aligned stack length overflow".to_string()))?;
     let mut stack_buf = vec![0u8; aligned_stack_len];
     for (offset, bytes) in stack_writes {
         if let Some(dst) = stack_buf.get_mut(offset..offset + bytes.len()) {

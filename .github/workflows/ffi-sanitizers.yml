@@ -1,0 +1,187 @@
+name: FFI sanitizers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ristretto_vm/src/jni/**'
+      - 'ristretto_vm/src/jni.rs'
+      - 'ristretto_vm/tests/jni.rs'
+      - 'ristretto_vm/tests/ffm_native_linker.rs'
+      - 'ristretto_intrinsics/src/jdk/internal/foreign/**'
+      - 'ristretto_intrinsics/src/foreign_memory.rs'
+      - 'ristretto_intrinsics/src/native_library.rs'
+      - 'tests/conformance/jni/**'
+      - 'tests/conformance/api/foreign/**'
+      - 'docs/conformance/jni/**'
+      - 'docs/conformance/api/foreign/ffm.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ffi-sanitizers.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ristretto_vm/src/jni/**'
+      - 'ristretto_vm/src/jni.rs'
+      - 'ristretto_vm/tests/jni.rs'
+      - 'ristretto_vm/tests/ffm_native_linker.rs'
+      - 'ristretto_intrinsics/src/jdk/internal/foreign/**'
+      - 'ristretto_intrinsics/src/foreign_memory.rs'
+      - 'ristretto_intrinsics/src/native_library.rs'
+      - 'tests/conformance/jni/**'
+      - 'tests/conformance/api/foreign/**'
+      - 'docs/conformance/jni/**'
+      - 'docs/conformance/api/foreign/ffm.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ffi-sanitizers.yml'
+  schedule:
+    # Weekly sanitizer sweep (Monday 04:00 UTC) to catch toolchain/runtime regressions.
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan:
+    name: ASan (JNI & FFM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=address"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ffi-asan
+          shared-key: ffi-asan
+
+      - name: Run ASan (with leak detection) on JNI and FFM unit tests
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Include both packages in one invocation so `ristretto_vm` unifies
+          # `ristretto_classloader/tls-rustls-ring` into `ristretto_intrinsics` for JDK downloads
+          # and avoids recompiling shared dependencies with mismatched features.
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm -p ristretto_intrinsics --lib -- jni:: foreign
+
+      - name: Run ASan on JNI and FFM integration tests
+        env:
+          # LeakSanitizer cannot scan pointers stored inside mmap-allocated Immix GC arena blocks
+          # or Cranelift JIT inline-cache cycles; heap/stack/global OOB and UAF checks stay active.
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test jni --test ffm_native_linker
+
+      - name: Run ASan on JNI and FFM conformance suites
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TIMEOUT_SCALE: "4"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CONFORMANCE_SUITE="jni/" CONFORMANCE_JAVA="8,25" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
+          CONFORMANCE_SUITE="api/foreign/ffm" CONFORMANCE_JAVA="17,25" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
+
+  tsan:
+    name: TSan (JNI & FFM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=thread"
+      TSAN_OPTIONS: "halt_on_error=1"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ffi-tsan
+          shared-key: ffi-tsan
+
+      - name: Configure ThreadSanitizer suppressions
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/tsan.supp"
+          # Tokio's epoll reactor synchronizes ScheduledIo publication across threads via
+          # epoll_ctl -> epoll_wait, which ThreadSanitizer does not model as happens-before.
+          race:tokio::runtime::io::registration_set::RegistrationSet
+          race:tokio::runtime::io::scheduled_io::ScheduledIo
+          EOF
+          echo "TSAN_OPTIONS=halt_on_error=1:suppressions=$RUNNER_TEMP/tsan.supp" >> "$GITHUB_ENV"
+
+      - name: Run TSan on JNI and FFM unit and JNI integration tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm -p ristretto_intrinsics --lib -- jni:: foreign
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test jni
+
+      - name: Run TSan on JNI and FFM conformance suites
+        env:
+          # Run interpreted under TSan because Cranelift JIT-emitted machine code is not
+          # TSan-instrumented and its object-publication stores are invisible to TSan against
+          # concurrent GC threads; interpreted execution keeps 100% of VM/GC/JNI/FFM code under TSan.
+          CONFORMANCE_ENGINE: "int"
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TIMEOUT_SCALE: "4"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CONFORMANCE_SUITE="jni/" CONFORMANCE_JAVA="8,25" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
+          CONFORMANCE_SUITE="api/foreign/ffm" CONFORMANCE_JAVA="17,25" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture

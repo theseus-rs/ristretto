@@ -418,6 +418,7 @@ struct HarnessConfig {
     shard: Option<(usize, usize)>,
     report_path: PathBuf,
     num_threads: usize,
+    timeout_scale: u64,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -498,6 +499,12 @@ impl HarnessConfig {
             .filter(|&v| v > 0)
             .map_or(default_threads, |v| v.min(available_threads));
 
+        let timeout_scale = std::env::var("CONFORMANCE_TIMEOUT_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1);
+
         Ok(Self {
             filter,
             suite_prefix,
@@ -506,6 +513,7 @@ impl HarnessConfig {
             shard,
             report_path,
             num_threads,
+            timeout_scale,
         })
     }
 }
@@ -1060,7 +1068,8 @@ fn parse_single_case(
         case.get("timeout_secs")
             .and_then(toml::Value::as_i64)
             .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(120),
+            .unwrap_or(120)
+            .saturating_mul(config.timeout_scale),
     );
     let xfails = parse_xfails(case, sets, &id, tool.is_some())?;
 
