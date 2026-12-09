@@ -65,12 +65,14 @@ pub async fn nest_host<T: Thread + ?Sized>(thread: &T, class: &Arc<Class>) -> Re
             host_class_index, ..
         } = attribute
         {
-            let host = thread
-                .load_referenced_class(
-                    class,
-                    class.constant_pool().try_get_class(*host_class_index)?,
+            let host_name = class.constant_pool().try_get_class(*host_class_index)?;
+            if host_name.as_bytes().starts_with(b"[") {
+                return Err(JavaError::IllegalAccessError(
+                    ["Invalid nest host for ", class.name()].concat(),
                 )
-                .await?;
+                .into());
+            }
+            let host = thread.load_referenced_class(class, host_name).await?;
             if class.same_runtime_package(&host)? {
                 for attribute in &host.class_file().attributes {
                     if let Attribute::NestMembers { class_indexes, .. } = attribute {

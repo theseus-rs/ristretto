@@ -1511,3 +1511,139 @@ async fn test_platform_class_loader_detection_and_fallback() -> Result<()> {
     assert!(for_name_0(thread, params).await.is_err());
     Ok(())
 }
+
+async fn make_nest_class<T: Thread + 'static>(
+    thread: &Arc<T>,
+    name: &str,
+    member_names: &[&str],
+    extra_raw_indexes: &[u16],
+) -> Result<Arc<Class>> {
+    use ristretto_classfile::JAVA_11;
+
+    let mut cp = ConstantPool::new();
+    let this_idx = cp.add_class(name)?;
+    let super_idx = cp.add_class("java/lang/Object")?;
+    let mut attributes = Vec::new();
+    if !member_names.is_empty() || !extra_raw_indexes.is_empty() {
+        let attr_name = cp.add_utf8("NestMembers")?;
+        let mut class_indexes = Vec::new();
+        for &member in member_names {
+            class_indexes.push(cp.add_class(member)?);
+        }
+        class_indexes.extend_from_slice(extra_raw_indexes);
+        attributes.push(Attribute::NestMembers {
+            name_index: attr_name,
+            class_indexes,
+        });
+    }
+    let class_file = ClassFile {
+        version: JAVA_11,
+        constant_pool: cp,
+        this_class: this_idx,
+        super_class: super_idx,
+        attributes,
+        ..Default::default()
+    };
+    let vm = thread.vm()?;
+    let loader = vm.class_loader().read().await.clone();
+    let class = Class::from(Some(Arc::downgrade(&loader)), class_file)?;
+    let object_class = thread.class("java/lang/Object").await?;
+    class.set_parent(Some(object_class))?;
+    thread.register_class(class.clone()).await?;
+    Ok(class)
+}
+
+#[tokio::test]
+async fn test_get_nest_members_0_invalid_entries_java11_and_java25() -> Result<()> {
+    use ristretto_types::JavaError::IncompatibleClassChangeError;
+
+    // Java 25 (ignore_invalid = true): skips bad CP index, array name, unresolvable class,
+    // cross-package class, duplicate host, and same-package class without matching NestHost.
+    let (_vm25, thread25) = crate::test::thread().await?;
+    let _non_member25 = make_nest_class(&thread25, "nesttest/NonMember", &[], &[]).await?;
+    let host25 = make_nest_class(
+        &thread25,
+        "nesttest/HostSkip",
+        &[
+            "[Ljava/lang/String;",
+            "nesttest/MissingMember",
+            "java/lang/Object",
+            "nesttest/HostSkip",
+            "nesttest/NonMember",
+        ],
+        &[u16::MAX],
+    )
+    .await?;
+    let host25_obj = host25.to_object(&thread25).await?;
+    let result25 = get_nest_members_0(thread25, Parameters::new(vec![host25_obj]))
+        .await?
+        .expect("members array");
+    let (_arr_class, elements25) = result25.as_class_vec_ref()?;
+    assert_eq!(elements25.len(), 1);
+
+    // Java 11 (ignore_invalid = false): every invalid NestMembers entry fails strictly.
+    let (_vm11, thread11) = crate::test::java11_thread().await?;
+    let _non_member11 = make_nest_class(&thread11, "nesttest/NonMember", &[], &[]).await?;
+
+    let bad_cp_host = make_nest_class(&thread11, "nesttest/HostBadCp", &[], &[u16::MAX]).await?;
+    let bad_cp_obj = bad_cp_host.to_object(&thread11).await?;
+    assert!(
+        get_nest_members_0(thread11.clone(), Parameters::new(vec![bad_cp_obj]))
+            .await
+            .is_err()
+    );
+
+    let array_host = make_nest_class(
+        &thread11,
+        "nesttest/HostArray",
+        &["[Ljava/lang/String;"],
+        &[],
+    )
+    .await?;
+    let array_obj = array_host.to_object(&thread11).await?;
+    assert!(matches!(
+        get_nest_members_0(thread11.clone(), Parameters::new(vec![array_obj])).await,
+        Err(JavaError(IncompatibleClassChangeError(_)))
+    ));
+
+    let missing_host = make_nest_class(
+        &thread11,
+        "nesttest/HostMissing",
+        &["nesttest/DoesNotExist"],
+        &[],
+    )
+    .await?;
+    let missing_obj = missing_host.to_object(&thread11).await?;
+    assert!(
+        get_nest_members_0(thread11.clone(), Parameters::new(vec![missing_obj]))
+            .await
+            .is_err()
+    );
+
+    let cross_pkg_host = make_nest_class(
+        &thread11,
+        "nesttest/HostCrossPkg",
+        &["java/lang/Object"],
+        &[],
+    )
+    .await?;
+    let cross_pkg_obj = cross_pkg_host.to_object(&thread11).await?;
+    assert!(matches!(
+        get_nest_members_0(thread11.clone(), Parameters::new(vec![cross_pkg_obj])).await,
+        Err(JavaError(IncompatibleClassChangeError(_)))
+    ));
+
+    let mismatch_host = make_nest_class(
+        &thread11,
+        "nesttest/HostMismatch",
+        &["nesttest/NonMember"],
+        &[],
+    )
+    .await?;
+    let mismatch_obj = mismatch_host.to_object(&thread11).await?;
+    assert!(matches!(
+        get_nest_members_0(thread11, Parameters::new(vec![mismatch_obj])).await,
+        Err(JavaError(IncompatibleClassChangeError(_)))
+    ));
+    Ok(())
+}

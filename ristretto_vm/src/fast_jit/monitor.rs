@@ -350,4 +350,87 @@ mod tests {
         assert_eq!(jit_ctx.pending_exception, 0);
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_and_pinned_monitors_inflate_header_against_thin_locks() -> crate::Result<()> {
+        use ristretto_gc::header::{INFLATED_LOCK_BIT, THIN_CONTENDED_BITS};
+        use ristretto_types::VM as _;
+
+        let (vm, thread_a) = crate::test::thread().await?;
+        let thread_b = vm.create_thread(vm.next_thread_id()?)?;
+        let gc = vm.garbage_collector();
+        let obj_class = thread_a.class("java/lang/Object").await?;
+
+        // 1. `try_enter_monitor_raw` on an unlocked object inflates `mark_word` (`00 -> 10`) so
+        //    a contending JIT thread cannot acquire a thin lock simultaneously.
+        let val_raw = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let Value::Object(Some(obj_raw)) = &val_raw else {
+            return Err(InternalError("expected raw object".to_owned()));
+        };
+        assert!(thread_a.try_enter_monitor_raw(&vm, gc, obj_raw.heap_ref())?);
+        // SAFETY: `obj_raw` is rooted for the duration of this test.
+        let lock_bits =
+            unsafe { (*obj_raw.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(lock_bits, INFLATED_LOCK_BIT);
+        assert!(!thread_b.try_enter_monitor(obj_raw)?);
+        thread_a.exit_monitor_raw(&vm, gc, obj_raw.heap_ref())?;
+
+        // 2. When another thread holds a thin lock (`01`), `try_enter_monitor_raw` marks it
+        //    contended (`11`) and returns `Ok(false)` (both on `01 -> 11` and subsequent `11`),
+        //    and `inflate_monitor_async` waits across yields + sleep until the thin lock clears.
+        let val_thin = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let Value::Object(Some(obj_thin)) = &val_thin else {
+            return Err(InternalError("expected thin object".to_owned()));
+        };
+        // SAFETY: `obj_thin` is rooted; simulate active thin lock (`01`).
+        unsafe {
+            (*obj_thin.header_ptr())
+                .mark_word
+                .fetch_or(THIN_LOCK_BIT, Ordering::AcqRel);
+        }
+        assert!(!thread_b.try_enter_monitor_raw(&vm, gc, obj_thin.heap_ref())?);
+        // SAFETY: `obj_thin` is rooted.
+        let contended_bits =
+            unsafe { (*obj_thin.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(contended_bits, THIN_CONTENDED_BITS);
+        // Second call hits the already-contended (`11`) branch.
+        assert!(!thread_b.try_enter_monitor_raw(&vm, gc, obj_thin.heap_ref())?);
+
+        let releaser_obj = obj_thin.rooted_clone();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            // SAFETY: `releaser_obj` keeps the header rooted; release contended thin lock (`11 -> 00`).
+            let mw = unsafe { &(*releaser_obj.header_ptr()).mark_word };
+            let mut word = mw.load(Ordering::Relaxed);
+            loop {
+                let unlocked = word & !LOCK_MASK;
+                match mw.compare_exchange_weak(word, unlocked, Ordering::Release, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(observed) => word = observed,
+                }
+            }
+        });
+        obj_thin.inflate_monitor_async().await;
+        releaser
+            .await
+            .map_err(|err| InternalError(err.to_string()))?;
+        // SAFETY: `obj_thin` is rooted.
+        let inflated_bits =
+            unsafe { (*obj_thin.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(inflated_bits, INFLATED_LOCK_BIT);
+
+        // 3. `enter_monitor_pinned` inflates an unlocked object before acquiring the heavy monitor.
+        let val_pinned = Value::from_object(gc, Object::new(obj_class)?);
+        let Value::Object(Some(obj_pinned)) = &val_pinned else {
+            return Err(InternalError("expected pinned object".to_owned()));
+        };
+        thread_a.enter_monitor_pinned(obj_pinned).await?;
+        // SAFETY: `obj_pinned` is rooted.
+        let pinned_bits =
+            unsafe { (*obj_pinned.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(pinned_bits, INFLATED_LOCK_BIT);
+        thread_a.exit_monitor(obj_pinned)?;
+        Ok(())
+    }
 }

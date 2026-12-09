@@ -1010,6 +1010,7 @@ impl VM {
         if let Value::Object(Some(reference)) = &thread_object
             && let Some(monitor_id) = ristretto_intrinsics::get_monitor_id(reference)
         {
+            reference.inflate_monitor_async().await;
             let monitor = self.monitor_registry.monitor(monitor_id);
             if monitor.acquire(thread_id).await.is_ok() {
                 let _ = monitor.notify_all(thread_id);

@@ -608,22 +608,27 @@ impl GcObject {
         self.identity().to_i64().cast_unsigned() as usize
     }
 
-    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
+    /// Attempts to ensure a raw `ObjectHeader`'s monitor header state is inflated
+    /// (`INFLATED_LOCK_BIT`).
     ///
     /// - If already inflated (`10`), returns `true`.
     /// - If unlocked (`00`), atomically transitions `00 -> 10` and returns `true`.
     /// - If thin-locked by another thread (`01`), marks contended (`01 -> 11`) and returns `false`.
     /// - If already thin-locked + contended (`11`), returns `false`.
+    ///
+    /// # Safety
+    /// `header` must point to a live, initialized [`ObjectHeader`] that remains valid for the
+    /// duration of this call.
     #[inline]
     #[must_use]
-    pub fn try_inflate_monitor_sync(&self) -> bool {
+    pub unsafe fn try_inflate_header_sync(header: *const ObjectHeader) -> bool {
         use ristretto_gc::header::{
             INFLATED_LOCK_BIT, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT,
         };
         use std::sync::atomic::Ordering;
 
-        // SAFETY: `self` keeps `self.header` rooted and live.
-        let mw = unsafe { &(*self.header).mark_word };
+        // SAFETY: caller guarantees `header` points to a live, initialized `ObjectHeader`.
+        let mw = unsafe { &(*header).mark_word };
         let mut word = mw.load(Ordering::Acquire);
         loop {
             match word & LOCK_MASK {
@@ -645,6 +650,42 @@ impl GcObject {
                     }
                 }
                 _ => return false,
+            }
+        }
+    }
+
+    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
+    ///
+    /// - If already inflated (`10`), returns `true`.
+    /// - If unlocked (`00`), atomically transitions `00 -> 10` and returns `true`.
+    /// - If thin-locked by another thread (`01`), marks contended (`01 -> 11`) and returns `false`.
+    /// - If already thin-locked + contended (`11`), returns `false`.
+    #[inline]
+    #[must_use]
+    pub fn try_inflate_monitor_sync(&self) -> bool {
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        unsafe { Self::try_inflate_header_sync(self.header) }
+    }
+
+    /// Ensures this object's monitor header state is inflated (`INFLATED_LOCK_BIT`), cooperatively
+    /// waiting if another thread currently owns a Fast-JIT thin lock on this object.
+    pub async fn inflate_monitor_async(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut spin = 0u32;
+            while !self.try_inflate_monitor_sync() {
+                if spin < 8 {
+                    spin += 1;
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+                }
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            while !self.try_inflate_monitor_sync() {
+                tokio::task::yield_now().await;
             }
         }
     }
