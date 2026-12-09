@@ -253,7 +253,12 @@ pub async fn write_bytes<T: Thread + 'static>(
     };
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
-    let end = offset + length;
+    if length == 0 {
+        return Ok(None);
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
 
     match fd {
         1 => {

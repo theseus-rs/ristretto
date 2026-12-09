@@ -338,11 +338,11 @@ pub async fn open_0<T: Thread + 'static>(
                         ErrorKind::NotFound => {
                             FileNotFoundException([&path, " (No such file or directory)"].concat())
                         }
-                        ErrorKind::PermissionDenied => {
-                            AccessControlException(["Access denied: ", &path].concat())
-                        }
                         ErrorKind::IsADirectory => {
                             FileNotFoundException([&path, " (Is a directory)"].concat())
+                        }
+                        ErrorKind::PermissionDenied => {
+                            AccessControlException(["Access denied: ", &path].concat())
                         }
                         ErrorKind::InvalidInput => {
                             IllegalArgumentException(["Invalid file path: ", &path].concat())
@@ -429,6 +429,9 @@ pub async fn read_bytes<T: Thread + 'static>(
     };
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    if length == 0 {
+        return Ok(Some(Value::Int(0)));
+    }
     let mut buffer = vec![0u8; length];
 
     let bytes_read = if fd == 0 {
@@ -584,9 +587,8 @@ pub async fn skip_0<T: Thread + 'static>(
             .map_err(|error| IoException(error.to_string()))?;
     }
 
-    let original_position = i64::try_from(original_position)?;
-    let current_position = i64::try_from(current_position)?;
-    let skipped_bytes = current_position - original_position;
+    let skipped_bytes =
+        i64::try_from(i128::from(current_position) - i128::from(original_position))?;
     Ok(Some(Value::Long(skipped_bytes)))
 }
 

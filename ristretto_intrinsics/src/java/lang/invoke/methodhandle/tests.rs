@@ -5,13 +5,15 @@ use super::holder::{
 };
 use super::lambda_form::{
     box_primitive, get_object_class_name, get_zero_value, interpret_lambda_form, is_object_type,
+    is_primitive_basic_type, is_primitive_class_mirror, member_name_param_is_primitive,
+    method_type_param_is_primitive, named_function_param_is_primitive,
     resolve_lambda_form_argument,
 };
 use super::*;
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_17,
-    JavaString, ReferenceKind,
+    JavaString, MethodAccessFlags, ReferenceKind,
 };
 use ristretto_classloader::{Class, Object, Reference};
 use ristretto_types::{JavaObject, VM};
@@ -380,11 +382,13 @@ async fn lambda_form_constant_arguments_retain_their_primitive_values() -> Resul
     ] {
         let boxed = box_primitive(&thread, value.clone()).await?;
         assert_eq!(get_object_class_name(&boxed).as_deref(), Some(wrapper));
-        assert_eq!(resolve_lambda_form_argument(&boxed, &[])?, value);
+        assert_eq!(resolve_lambda_form_argument(&boxed, &[], true)?, value);
+        assert_eq!(resolve_lambda_form_argument(&boxed, &[], false)?, boxed);
     }
     for value in [Value::Object(None), "reference".to_object(&thread).await?] {
         assert_eq!(box_primitive(&thread, value.clone()).await?, value);
-        assert_eq!(resolve_lambda_form_argument(&value, &[])?, value);
+        assert_eq!(resolve_lambda_form_argument(&value, &[], true)?, value);
+        assert_eq!(resolve_lambda_form_argument(&value, &[], false)?, value);
     }
     Ok(())
 }
@@ -940,7 +944,7 @@ async fn test_lambda_form_wrapper_unboxing_and_bounds() -> Result<()> {
     assert_eq!(get_zero_value(&Value::Int(99)), Value::Object(None));
     assert!(!is_object_type(&Value::Int(99)));
     assert_eq!(
-        resolve_lambda_form_argument(&Value::Int(5), &[])?,
+        resolve_lambda_form_argument(&Value::Int(5), &[], true)?,
         Value::Int(5)
     );
 
@@ -959,7 +963,7 @@ async fn test_lambda_form_wrapper_unboxing_and_bounds() -> Result<()> {
             .await?,
     ] {
         assert!(matches!(
-            resolve_lambda_form_argument(&boxed, &[])?,
+            resolve_lambda_form_argument(&boxed, &[], true)?,
             Value::Int(_)
         ));
     }
@@ -1010,6 +1014,220 @@ async fn test_lambda_form_wrapper_unboxing_and_bounds() -> Result<()> {
     assert_eq!(
         interpret_lambda_form(thread, &zero_form, vec![zero_mh]).await?,
         Value::Object(None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_member_name_param_is_primitive_field_and_method_variants() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let int_cls = thread.class("int").await?.to_object(&thread).await?;
+    let str_cls = thread
+        .class("java/lang/String")
+        .await?
+        .to_object(&thread)
+        .await?;
+    assert!(!is_primitive_class_mirror(&Value::Int(1)));
+    assert!(is_primitive_class_mirror(&int_cls));
+    assert!(!is_primitive_class_mirror(&str_cls));
+    assert_eq!(method_type_param_is_primitive(&str_cls), None);
+
+    let member_cls = thread.class("java/lang/invoke/MemberName").await?;
+    let make_member = |flags: i32, ty: Value| -> Result<Value> {
+        let mut o = Object::new(member_cls.clone())?;
+        o.set_value("flags", Value::Int(flags))?;
+        o.set_value("type", ty)?;
+        Ok(Value::new_object(gc, Reference::Object(o)))
+    };
+
+    // Field reference kinds: GetStatic, PutStatic, GetField, PutField, unknown.
+    let field_flag = |rk: ReferenceKind| {
+        MemberNameFlags::IS_FIELD.bits()
+            | (i32::from(rk.kind()) << MemberNameFlags::REFERENCE_KIND_SHIFT.bits())
+    };
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            field_flag(ReferenceKind::GetStatic),
+            int_cls.clone()
+        )?),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            field_flag(ReferenceKind::PutStatic),
+            "I".to_object(&thread).await?
+        )?),
+        Some(vec![true])
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            field_flag(ReferenceKind::GetField),
+            str_cls.clone()
+        )?),
+        Some(vec![false])
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            field_flag(ReferenceKind::PutField),
+            int_cls.clone()
+        )?),
+        Some(vec![false, true])
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            MemberNameFlags::IS_FIELD.bits(),
+            int_cls.clone()
+        )?),
+        None
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(
+            field_flag(ReferenceKind::PutStatic),
+            Value::Object(None)
+        )?),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_member_name_param_is_primitive_methods() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let int_cls = thread.class("int").await?.to_object(&thread).await?;
+    let str_cls = thread
+        .class("java/lang/String")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let void_cls = thread.class("void").await?.to_object(&thread).await?;
+    let member_cls = thread.class("java/lang/invoke/MemberName").await?;
+    let make_member = |flags: i32, ty: Value| -> Result<Value> {
+        let mut o = Object::new(member_cls.clone())?;
+        o.set_value("flags", Value::Int(flags))?;
+        o.set_value("type", ty)?;
+        Ok(Value::new_object(gc, Reference::Object(o)))
+    };
+
+    // Method type encodings: String descriptor, Object[]{rtype, Class[]}, Class[]{rtype, p0}, empty, unknown.
+    let static_flags = i32::from(MethodAccessFlags::STATIC.bits())
+        | (i32::from(ReferenceKind::InvokeStatic.kind())
+            << MemberNameFlags::REFERENCE_KIND_SHIFT.bits());
+    let str_desc = "(ILjava/lang/String;)V".to_object(&thread).await?;
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(static_flags, str_desc)?),
+        Some(vec![true, false])
+    );
+
+    let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+    let cls_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+    let ptypes_arr = Value::new_object(
+        gc,
+        Reference::try_from((cls_arr_cls.clone(), vec![int_cls.clone(), str_cls.clone()]))?,
+    );
+    let nested_type = Value::new_object(
+        gc,
+        Reference::try_from((obj_arr_cls.clone(), vec![void_cls.clone(), ptypes_arr]))?,
+    );
+    let inst_flags = i32::from(ReferenceKind::InvokeVirtual.kind())
+        << MemberNameFlags::REFERENCE_KIND_SHIFT.bits();
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(inst_flags, nested_type)?),
+        Some(vec![false, true, false])
+    );
+
+    let flat_type = Value::new_object(
+        gc,
+        Reference::try_from((cls_arr_cls, vec![void_cls, int_cls]))?,
+    );
+    let ctor_flags = MemberNameFlags::IS_CONSTRUCTOR.bits()
+        | (i32::from(ReferenceKind::NewInvokeSpecial.kind())
+            << MemberNameFlags::REFERENCE_KIND_SHIFT.bits());
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(ctor_flags, flat_type)?),
+        Some(vec![true])
+    );
+
+    let empty_arr = Value::new_object(gc, Reference::try_from((obj_arr_cls, Vec::<Value>::new()))?);
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(static_flags, empty_arr)?),
+        None
+    );
+    assert_eq!(
+        member_name_param_is_primitive(&make_member(static_flags, Value::Object(None))?),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_named_function_param_is_primitive_and_basic_types() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let bt_cls = thread
+        .class("java/lang/invoke/LambdaForm$BasicType")
+        .await?;
+    assert!(is_primitive_basic_type(&Value::Int(1)));
+    assert!(!is_primitive_basic_type(&Value::Int(0)));
+    assert!(is_primitive_basic_type(&bt_cls.static_value("I_TYPE")?));
+    assert!(!is_primitive_basic_type(&bt_cls.static_value("L_TYPE")?));
+    let text = "not-bt".to_object(&thread).await?;
+    assert!(!is_primitive_basic_type(&text));
+
+    // IDENTITY intrinsic fallback & None fallback.
+    let i_type = bt_cls.static_value("I_TYPE")?;
+    assert_eq!(
+        named_function_param_is_primitive(
+            &Value::Object(None),
+            &Value::Object(None),
+            None,
+            Some("IDENTITY"),
+            Some(&i_type),
+        ),
+        Some(vec![true])
+    );
+    assert_eq!(
+        named_function_param_is_primitive(
+            &Value::Object(None),
+            &Value::Object(None),
+            None,
+            None,
+            None,
+        ),
+        None
+    );
+
+    // resolvedHandle.type fallback.
+    let int_type = thread
+        .class("java/lang/Integer")
+        .await?
+        .static_value("TYPE")?;
+    let id_mh = thread
+        .try_invoke(
+            "java/lang/invoke/MethodHandles",
+            "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+            &[int_type],
+        )
+        .await?;
+    assert_eq!(
+        named_function_param_is_primitive(
+            &Value::Object(None),
+            &Value::Object(None),
+            Some(&id_mh),
+            None,
+            None,
+        ),
+        Some(vec![true])
+    );
+
+    // resolve_lambda_form_argument preserves boxed wrappers when expects_primitive is false.
+    let boxed = thread
+        .object("java/lang/Integer", "I", &[Value::Int(42)])
+        .await?;
+    assert_eq!(resolve_lambda_form_argument(&boxed, &[], false)?, boxed);
+    assert_eq!(
+        resolve_lambda_form_argument(&boxed, &[], true)?,
+        Value::Int(42)
     );
     Ok(())
 }

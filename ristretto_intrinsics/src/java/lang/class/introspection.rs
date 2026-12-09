@@ -434,3 +434,21 @@ pub async fn set_signers<T: Thread + 'static>(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_get_class_file_version_0_arrays_and_primitives() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        for name in ["int", "[I", "[Ljava/lang/String;"] {
+            let class_obj = thread.class(name).await?.to_object(&thread).await?;
+            let result = get_class_file_version_0(thread.clone(), Parameters::new(vec![class_obj]))
+                .await?
+                .ok_or_else(|| InternalError("missing class file version".to_string()))?;
+            assert!(result.as_i32()? > 0);
+        }
+        Ok(())
+    }
+}

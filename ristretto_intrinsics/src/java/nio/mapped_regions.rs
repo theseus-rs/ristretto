@@ -1,17 +1,24 @@
 //! Per-VM registry of memory-mapped file regions.
 //!
-//! Ristretto's `NativeMemory` is a virtualized allocator (a `BTreeMap` of `Vec<u8>` blocks),
-//! not a real OS-level memory mapping. To expose a `MappedByteBuffer` that behaves correctly to
-//! Java code, `sun/nio/ch/FileChannelImpl.map0` allocates a `NativeMemory` block, copies the
-//! file's bytes into it, and registers the (address -> region) entry here. `force0` looks the
-//! region up to write the bytes back to the file and `unmap0` removes the registration.
+//! On native targets, `MappedRegions::map_file` creates real OS memory mappings (`mmap` on Unix,
+//! `CreateFileMappingW` + `MapViewOfFile` on Windows) registered directly inside
+//! [`ristretto_types::NativeMemory`], giving live cross-mapping and `FileChannel` coherence,
+//! copy-on-write `PRIVATE` semantics, and real `msync`/`mincore`/`madvise`/`munmap` behavior.
+//! On WebAssembly targets, it falls back to a copy-emulated `NativeMemory` allocation flushed back
+//! on `force0` and channel reads.
 
+#[cfg(not(target_family = "wasm"))]
+use crate::java::nio::os_mapping::OsMapping;
 use crate::sun::nio::fs::managed_files;
 use ahash::AHashMap;
 use ristretto_gc::sync::Mutex;
+use ristretto_types::JavaError::{IoException, OutOfMemoryError};
 use ristretto_types::handles::{FileHandle, HandleManager};
 use ristretto_types::{Result, VM};
 use std::io;
+
+/// Maximum mapped region size accepted by `map_file` (matches `NativeMemory` limit).
+const MAX_MAPPED_REGION_BYTES: usize = 512 * 1024 * 1024;
 
 /// The protection / access mode for a memory-mapped region.
 ///
@@ -96,21 +103,120 @@ impl MappedRegions {
         }
     }
 
-    /// Publish a mapping after retaining its backing file for writeback.
+    /// Creates and registers a memory mapping for `[position, position + length)` of `fd`.
+    ///
+    /// On native targets this creates a real OS memory mapping (`mmap` / `MapViewOfFile`).
+    /// On WebAssembly it falls back to a copy-emulated `NativeMemory` allocation.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn map_file<V: VM>(
+        &self,
+        vm: &V,
+        fd: i64,
+        mode: MapMode,
+        position: u64,
+        length: usize,
+        file_key: Option<(u64, u64)>,
+        path: Option<String>,
+    ) -> Result<i64> {
+        if length > MAX_MAPPED_REGION_BYTES {
+            return Err(OutOfMemoryError(format!("Unable to map {length} bytes")).into());
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        let address = if length == 0 {
+            vm.native_memory()
+                .allocate(1)
+                .ok_or_else(|| OutOfMemoryError("Unable to map 0 bytes".to_string()))?
+        } else {
+            let cloned = managed_files::clone_file_handle(vm.file_handles(), fd)
+                .await
+                .map_err(|error| IoException(format!("map0: {error}")))?;
+            let std_file = cloned.file.into_std().await;
+            let mapping = OsMapping::map_file(&std_file, mode, position, length).map_err(
+                |error| match error.kind() {
+                    io::ErrorKind::OutOfMemory => ristretto_types::Error::from(OutOfMemoryError(
+                        format!("Unable to map {length} bytes: {error}"),
+                    )),
+                    _ => ristretto_types::Error::from(IoException(format!("map0: {error}"))),
+                },
+            )?;
+            vm.native_memory()
+                .register_backing(Box::new(mapping))
+                .ok_or_else(|| OutOfMemoryError(format!("Unable to map {length} bytes")))?
+        };
+
+        #[cfg(target_family = "wasm")]
+        let address = {
+            let address = vm
+                .native_memory()
+                .allocate(length.max(1))
+                .ok_or_else(|| OutOfMemoryError(format!("Unable to map {length} bytes")))?;
+            if length > 0 {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(length).is_err() {
+                    vm.native_memory().free(address);
+                    return Err(OutOfMemoryError(format!("Unable to map {length} bytes")).into());
+                }
+                buf.resize(length, 0);
+                let n =
+                    match managed_files::read_at(vm.file_handles(), fd, &mut buf, position).await {
+                        Ok(n) => n,
+                        Err(error) => {
+                            vm.native_memory().free(address);
+                            return Err(IoException(format!("map0: {error}")).into());
+                        }
+                    };
+                if n < length {
+                    for byte in buf.iter_mut().skip(n) {
+                        *byte = 0;
+                    }
+                }
+                vm.native_memory().write_bytes(address, &buf);
+            }
+            address
+        };
+
+        self.register(
+            vm,
+            address,
+            MappedRegion {
+                channel_fd: Some(fd),
+                position,
+                length,
+                mode,
+                file_key,
+                path,
+            },
+        )
+        .await?;
+        Ok(address)
+    }
+
+    /// Publish a mapping after retaining its backing file when needed for writeback or flush.
     pub(crate) async fn register<V: VM>(
         &self,
         vm: &V,
         address: i64,
         region: MappedRegion,
     ) -> Result<()> {
-        if region.mode.is_writable_back_to_file()
+        // On Unix, real OS `mmap` mappings keep the kernel file description alive until `munmap`
+        // and `msync` does not require an open fd. Retain `backing_files` only on Windows (for
+        // `FlushFileBuffers` after `FlushViewOfFile`), on WebAssembly, or for heap-emulated test
+        // regions.
+        #[cfg(unix)]
+        let needs_backing_file = !vm.native_memory().is_external_backing(address);
+        #[cfg(not(unix))]
+        let needs_backing_file = true;
+
+        if needs_backing_file
+            && region.mode.is_writable_back_to_file()
             && let Some(fd) = region.channel_fd
         {
             let file = managed_files::clone_file_handle(vm.file_handles(), fd)
                 .await
                 .map_err(|error| {
                     vm.native_memory().free(address);
-                    ristretto_types::JavaError::IoException(format!("map0: {error}"))
+                    IoException(format!("map0: {error}"))
                 })?;
             if let Err(error) = self.backing_files.insert(address, file).await {
                 vm.native_memory().free(address);
@@ -326,5 +432,83 @@ mod tests {
         assert!(regions.release_path("/x"));
         assert!(!regions.is_path_mapped("/x"));
         assert!(!regions.release_path("/x"));
+    }
+
+    #[tokio::test]
+    async fn test_map_file_zero_length_and_error_paths() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let regions = MappedRegions::new();
+
+        // Zero-length mapping allocates a 1-byte sentinel and unmaps cleanly.
+        let zero_addr = regions
+            .map_file(&*vm, 999_999, MapMode::ReadOnly, 0, 0, None, None)
+            .await?;
+        assert!(zero_addr != 0);
+        assert_eq!(regions.get(zero_addr).map(|r| r.length), Some(0));
+        regions.unmap(&*vm, zero_addr, 0).await;
+        assert!(regions.get(zero_addr).is_none());
+
+        // Non-zero length with invalid fd fails cleanly.
+        assert!(
+            regions
+                .map_file(&*vm, 999_999, MapMode::ReadOnly, 0, 64, None, None)
+                .await
+                .is_err()
+        );
+
+        // Registering a writable heap-emulated region with an invalid fd frees the address and errors.
+        let heap_addr = vm
+            .native_memory()
+            .allocate(16)
+            .ok_or_else(|| OutOfMemoryError("alloc".to_string()))?;
+        assert!(
+            regions
+                .register(
+                    &*vm,
+                    heap_addr,
+                    MappedRegion {
+                        channel_fd: Some(999_999),
+                        position: 0,
+                        length: 16,
+                        mode: MapMode::ReadWrite,
+                        file_key: None,
+                        path: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Mapping a read-only file descriptor with `MapMode::ReadWrite` exercises OS map error mapping.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use ristretto_types::handles::{FileHandle, FileModeFlags};
+            let temp = tempfile::NamedTempFile::new()
+                .map_err(|e| IoException(format!("tempfile: {e}")))?;
+            std::fs::write(temp.path(), b"hello world")
+                .map_err(|e| IoException(format!("write: {e}")))?;
+            let ro_file = tokio::fs::File::open(temp.path())
+                .await
+                .map_err(|e| IoException(format!("open: {e}")))?;
+            let ro_fd = 888_888i64;
+            vm.file_handles()
+                .insert(
+                    ro_fd,
+                    FileHandle {
+                        file: ro_file,
+                        append: false,
+                        mode: FileModeFlags::empty(),
+                    },
+                )
+                .await?;
+            assert!(
+                regions
+                    .map_file(&*vm, ro_fd, MapMode::ReadWrite, 0, 11, None, None)
+                    .await
+                    .is_err()
+            );
+            vm.file_handles().remove(&ro_fd).await;
+        }
+        Ok(())
     }
 }

@@ -50,6 +50,21 @@ pub async fn force_0<T: Thread + 'static>(
         return Ok(None);
     }
     let clamped_len = usize::try_from(clamped_end - clamped_start)?;
+
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(sync_result) = vm.native_memory().sync_external(clamped_start, clamped_len) {
+        if let Err(e) = sync_result {
+            return Err(IoException(format!("force0: {e}")).into());
+        }
+        #[cfg(target_os = "windows")]
+        if regions.backing_files.get(&base).await.is_some()
+            && let Err(e) = managed_files::sync_data(&regions.backing_files, base).await
+        {
+            return Err(IoException(format!("force0: {e}")).into());
+        }
+        return Ok(None);
+    }
+
     let offset_in_region = u64::try_from(clamped_start - base)?;
     let file_position = region.position + offset_in_region;
     let bytes = vm.native_memory().read_bytes(clamped_start, clamped_len);
@@ -63,23 +78,61 @@ pub async fn force_0<T: Thread + 'static>(
     Ok(None)
 }
 
+/// Shared residency check backing `MappedMemoryUtils.isLoaded0` and `MappedByteBuffer.isLoaded0`.
+#[cfg_attr(
+    not(all(unix, not(target_family = "wasm"))),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Unix path queries VM state fallibly"
+    )
+)]
+pub(super) fn is_loaded_range<T: Thread + 'static>(
+    #[cfg_attr(not(all(unix, not(target_family = "wasm"))), expect(unused_variables))] thread: &Arc<
+        T,
+    >,
+    #[cfg_attr(not(all(unix, not(target_family = "wasm"))), expect(unused_variables))] address: i64,
+    #[cfg_attr(not(all(unix, not(target_family = "wasm"))), expect(unused_variables))] length: i64,
+) -> Result<bool> {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    {
+        let vm = thread.vm()?;
+        let Some((start, len)) = clamp_mapped_range(&*vm, address, length) else {
+            return Ok(false);
+        };
+        if let Some(loaded) = vm.native_memory().is_external_loaded(start, len) {
+            return Ok(loaded);
+        }
+        Ok(vm.native_memory().contains_range(start, len))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Ok(false)
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        Ok(true)
+    }
+}
+
 /// `MappedMemoryUtils.isLoaded0(long address, long length, long pageCount)` (Java >= 17).
 ///
-/// Returns whether the entire region is resident in physical memory. Always `true` in our
-/// model.
+/// Returns whether the entire region is resident in physical memory (`mincore` on Unix, `false`
+/// on Windows, `true` on WebAssembly).
 #[intrinsic_method(
     "java/nio/MappedMemoryUtils.isLoaded0(JJJ)Z",
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn is_loaded_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(target_os = "windows")]
-    let loaded = 0;
-    #[cfg(not(target_os = "windows"))]
-    let loaded = 1;
-    Ok(Some(Value::Int(loaded)))
+    let _page_count = parameters.pop_long()?;
+    let length = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+    let loaded = is_loaded_range(&thread, address, length)?;
+    Ok(Some(Value::Int(i32::from(loaded))))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -121,7 +174,9 @@ pub fn load_0<T: Thread + 'static>(
     #[cfg(unix)]
     {
         let vm = thread.vm()?;
-        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length)
+            && !vm.native_memory().advise_external(start, len, true)
+        {
             vm.native_memory().with_host_range(start, len, |ptr, len| {
                 #[expect(unsafe_code)]
                 // SAFETY: `ptr` points to `len` valid bytes of a pinned allocation whose read lock
@@ -137,7 +192,9 @@ pub fn load_0<T: Thread + 'static>(
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         let vm = thread.vm()?;
-        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length)
+            && !vm.native_memory().advise_external(start, len, true)
+        {
             vm.native_memory().with_host_range(start, len, |ptr, len| {
                 let entry = WIN32_MEMORY_RANGE_ENTRY {
                     VirtualAddress: ptr.cast_mut().cast(),
@@ -186,7 +243,9 @@ pub fn unload_0<T: Thread + 'static>(
     #[cfg(all(unix, not(target_os = "android")))]
     {
         let vm = thread.vm()?;
-        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length) {
+        if let Some((start, len)) = clamp_mapped_range(&*vm, address, length)
+            && !vm.native_memory().advise_external(start, len, false)
+        {
             vm.native_memory().with_host_range(start, len, |ptr, len| {
                 #[expect(unsafe_code)]
                 // SAFETY: `ptr` points to `len` valid bytes of a pinned allocation whose read lock
@@ -240,10 +299,10 @@ mod tests {
         params.push_long(16);
         params.push_long(1);
         let result = is_loaded_0(thread, params)?;
-        #[cfg(target_os = "windows")]
-        let expected = 0;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_family = "wasm")]
         let expected = 1;
+        #[cfg(not(target_family = "wasm"))]
+        let expected = 0;
         assert_eq!(result, Some(Value::Int(expected)));
         Ok(())
     }

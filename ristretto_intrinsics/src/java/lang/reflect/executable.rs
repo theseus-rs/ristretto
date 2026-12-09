@@ -123,20 +123,16 @@ pub async fn get_type_annotation_bytes_0<T: Thread + 'static>(
         ristretto_types::Error::InternalError(format!("Method slot {slot} out of bounds"))
     })?;
 
-    // Collect all type annotations from both visible and invisible attributes
+    // Collect runtime-visible type annotations only (JVMS §4.7.21 forbids exposing
+    // RuntimeInvisibleTypeAnnotations via reflection).
     let mut all_type_annotations = Vec::new();
 
     for attribute in method.attributes() {
-        match attribute {
-            Attribute::RuntimeVisibleTypeAnnotations {
-                type_annotations, ..
-            }
-            | Attribute::RuntimeInvisibleTypeAnnotations {
-                type_annotations, ..
-            } => {
-                all_type_annotations.extend(type_annotations.iter().cloned());
-            }
-            _ => {}
+        if let Attribute::RuntimeVisibleTypeAnnotations {
+            type_annotations, ..
+        } = attribute
+        {
+            all_type_annotations.extend(type_annotations.iter().cloned());
         }
     }
 

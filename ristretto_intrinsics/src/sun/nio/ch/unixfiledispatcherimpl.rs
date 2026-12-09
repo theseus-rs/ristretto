@@ -1,6 +1,6 @@
 use crate::bounds;
 use crate::java::io::socketfiledescriptor::get_fd;
-use crate::java::nio::mapped_regions::{MapMode, MappedRegion, MappedRegions};
+use crate::java::nio::mapped_regions::{MapMode, MappedRegions};
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{JAVA_21, JAVA_25};
@@ -48,6 +48,12 @@ async fn flush_writable_mappings<V: VM>(vm: &V, fd: i64) {
     let current_file_key = file_key(vm, fd).await;
     if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
         for (address, region) in regions.writable_entries_for_fd(fd) {
+            // Real OS `mmap` mappings are coherent with the OS page cache directly; only flush
+            // heap-emulated (WebAssembly / synthetic) mappings back to the file.
+            #[cfg(not(target_family = "wasm"))]
+            if vm.native_memory().is_external_backing(address) {
+                continue;
+            }
             if region.file_key.is_some() && region.file_key != current_file_key {
                 continue;
             }
@@ -165,6 +171,20 @@ pub async fn close_int_fd<T: Thread + 'static>(
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForceSyncMode {
+    DataOnly,
+    DataAndMetadata,
+}
+
+fn force_sync_mode(meta_data: bool) -> ForceSyncMode {
+    if meta_data {
+        ForceSyncMode::DataAndMetadata
+    } else {
+        ForceSyncMode::DataOnly
+    }
+}
+
 #[intrinsic_method(
     "sun/nio/ch/UnixFileDispatcherImpl.force0(Ljava/io/FileDescriptor;Z)I",
     GreaterThanOrEqual(JAVA_21)
@@ -173,20 +193,23 @@ pub async fn force_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let metadata_only = parameters.pop_int()? != 0;
+    let meta_data = parameters.pop_int()? != 0;
     let fd_value = parameters.pop()?;
     let fd = i64::from(get_fd(&fd_value)?);
     let vm = thread.vm()?;
     let file_handles = vm.file_handles();
     flush_writable_mappings(&*vm, fd).await;
-    if metadata_only {
-        managed_files::sync_data(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
-    } else {
-        managed_files::sync_all(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
+    match force_sync_mode(meta_data) {
+        ForceSyncMode::DataAndMetadata => {
+            managed_files::sync_all(file_handles, fd)
+                .await
+                .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
+        }
+        ForceSyncMode::DataOnly => {
+            managed_files::sync_data(file_handles, fd)
+                .await
+                .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
+        }
     }
     Ok(Some(Value::Int(0)))
 }
@@ -273,42 +296,11 @@ pub async fn map_0<T: Thread + 'static>(
 
     let len =
         usize::try_from(length).map_err(|_| InternalError("map0: length too large".to_string()))?;
-    let address = vm
-        .native_memory()
-        .allocate(len.max(1))
-        .ok_or_else(|| JavaError::OutOfMemoryError(format!("Unable to map {len} bytes")))?;
-    let file_handles = vm.file_handles();
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(len).is_err() {
-        vm.native_memory().free(address);
-        return Err(JavaError::OutOfMemoryError(format!("Unable to map {len} bytes")).into());
-    }
-    buf.resize(len, 0);
-    if len > 0
-        && let Err(error) = managed_files::read_at(file_handles, fd, &mut buf, position).await
-    {
-        vm.native_memory().free(address);
-        return Err(JavaError::IoException(format!("map0: {error}")).into());
-    }
-    if len > 0 {
-        vm.native_memory().write_bytes(address, &buf);
-    }
     let mode = MapMode::from_int(prot).unwrap_or(MapMode::ReadOnly);
     let file_key = file_key(&*vm, fd).await;
     let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;
-    regions
-        .register(
-            &*vm,
-            address,
-            MappedRegion {
-                channel_fd: Some(fd),
-                position,
-                length: len,
-                mode,
-                file_key,
-                path: None,
-            },
-        )
+    let address = regions
+        .map_file(&*vm, fd, mode, position, len, file_key, None)
         .await?;
     Ok(Some(Value::Long(address)))
 }
@@ -712,6 +704,55 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = force_0(thread, Parameters::default()).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_force_sync_mode_metadata_flag() {
+        assert_eq!(force_sync_mode(true), ForceSyncMode::DataAndMetadata);
+        assert_eq!(force_sync_mode(false), ForceSyncMode::DataOnly);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_force_0_metadata_true_and_false() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+        use std::io::Write;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        tmp.write_all(b"force0 metadata test")?;
+        tmp.flush()?;
+        let std_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp.path())?;
+        let tokio_file = tokio::fs::File::from_std(std_file);
+        let fd = vm.next_nio_fd();
+        vm.file_handles()
+            .insert(
+                i64::from(fd),
+                FileHandle::from((tokio_file, FileModeFlags::READ_WRITE)),
+            )
+            .await?;
+
+        let fd_class = thread.class("java/io/FileDescriptor").await?;
+        let mut fd_obj = Object::new(fd_class)?;
+        fd_obj.set_value("fd", Value::Int(fd))?;
+        let fd_val = Value::new_object(vm.garbage_collector(), Reference::Object(fd_obj));
+
+        // metaData = true -> sync_all (data + metadata)
+        let res_all = force_0(
+            thread.clone(),
+            Parameters::new(vec![fd_val.clone(), Value::Int(1)]),
+        )
+        .await?;
+        assert_eq!(res_all, Some(Value::Int(0)));
+
+        // metaData = false -> sync_data (data only)
+        let res_data = force_0(thread, Parameters::new(vec![fd_val, Value::Int(0)])).await?;
+        assert_eq!(res_data, Some(Value::Int(0)));
+        Ok(())
     }
 
     #[tokio::test]

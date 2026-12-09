@@ -111,7 +111,12 @@ async fn test_multi_new_array_empty_dimensions() -> Result<()> {
     );
     let parameters = Parameters::new(vec![class_object, dimensions]);
     let result = multi_new_array(thread.clone(), parameters).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(ristretto_types::Error::JavaError(IllegalArgumentException(
+            _
+        )))
+    ));
     Ok(())
 }
 

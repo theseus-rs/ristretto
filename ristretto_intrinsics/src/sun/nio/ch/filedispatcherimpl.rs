@@ -1,8 +1,10 @@
 use crate::bounds;
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
+#[cfg(target_os = "windows")]
+use crate::java::nio::mapped_regions::MapMode;
 use crate::java::nio::mapped_regions::MappedRegions;
 #[cfg(target_os = "windows")]
-use crate::java::nio::mapped_regions::{MapMode, MappedRegion};
+use crate::java::nio::os_mapping;
 #[cfg(target_os = "windows")]
 use crate::sun::nio::ch::iocp::mark_closed;
 use crate::sun::nio::fs::managed_files;
@@ -173,23 +175,27 @@ pub async fn force_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let metadata_only = parameters.pop_int()? != 0;
+    let meta_data = parameters.pop_int()? != 0;
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
     let file_handles = vm.file_handles();
     if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
         for (address, region) in regions.writable_entries_for_fd(fd) {
+            #[cfg(not(target_family = "wasm"))]
+            if vm.native_memory().is_external_backing(address) {
+                continue;
+            }
             let bytes = vm.native_memory().read_bytes(address, region.length);
             let _ = regions.write_back(address, &bytes, region.position).await;
         }
     }
-    if metadata_only {
-        managed_files::sync_data(file_handles, fd)
+    if meta_data {
+        managed_files::sync_all(file_handles, fd)
             .await
             .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
     } else {
-        managed_files::sync_all(file_handles, fd)
+        managed_files::sync_data(file_handles, fd)
             .await
             .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
     }
@@ -205,23 +211,27 @@ pub async fn force_0_linux<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let metadata_only = parameters.pop_int()? != 0;
+    let meta_data = parameters.pop_int()? != 0;
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
     let file_handles = vm.file_handles();
     if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
         for (address, region) in regions.writable_entries_for_fd(fd) {
+            #[cfg(not(target_family = "wasm"))]
+            if vm.native_memory().is_external_backing(address) {
+                continue;
+            }
             let bytes = vm.native_memory().read_bytes(address, region.length);
             let _ = regions.write_back(address, &bytes, region.position).await;
         }
     }
-    if metadata_only {
-        managed_files::sync_data(file_handles, fd)
+    if meta_data {
+        managed_files::sync_all(file_handles, fd)
             .await
             .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
     } else {
-        managed_files::sync_all(file_handles, fd)
+        managed_files::sync_data(file_handles, fd)
             .await
             .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
     }
@@ -879,7 +889,8 @@ pub fn allocation_granularity0<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(65536)))
+    let granularity = i64::try_from(os_mapping::allocation_granularity()).unwrap_or(65536);
+    Ok(Some(Value::Long(granularity)))
 }
 
 #[cfg(target_os = "windows")]
@@ -976,43 +987,12 @@ pub async fn map0<T: Thread + 'static>(
         .map_err(|_| InternalError("map0: negative position".to_string()))?;
     let len =
         usize::try_from(length).map_err(|_| InternalError("map0: length too large".to_string()))?;
-
-    let address = vm
-        .native_memory()
-        .allocate(len.max(1))
-        .ok_or_else(|| JavaError::OutOfMemoryError(format!("Unable to map {len} bytes")))?;
     let file_handles = vm.file_handles();
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(len).is_err() {
-        vm.native_memory().free(address);
-        return Err(JavaError::OutOfMemoryError(format!("Unable to map {len} bytes")).into());
-    }
-    buf.resize(len, 0);
-    if len > 0
-        && let Err(error) = managed_files::read_at(file_handles, fd, &mut buf, position).await
-    {
-        vm.native_memory().free(address);
-        return Err(JavaError::IoException(format!("map0: {error}")).into());
-    }
-    if len > 0 {
-        vm.native_memory().write_bytes(address, &buf);
-    }
     let mode = MapMode::from_int(prot).unwrap_or(MapMode::ReadOnly);
     let path = path_for_fd(file_handles, fd).await;
     let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;
-    regions
-        .register(
-            &*vm,
-            address,
-            MappedRegion {
-                channel_fd: Some(fd),
-                position,
-                length: len,
-                mode,
-                file_key: None,
-                path,
-            },
-        )
+    let address = regions
+        .map_file(&*vm, fd, mode, position, len, None, path)
         .await?;
     Ok(Some(Value::Long(address)))
 }

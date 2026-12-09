@@ -335,6 +335,9 @@ pub async fn read_bytes_0<T: Thread + 'static>(
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
     }
+    if length == 0 {
+        return Ok(Some(Value::Int(0)));
+    }
 
     let file_handles = vm.file_handles();
     let mut file_handle = file_handles
@@ -536,6 +539,7 @@ pub async fn write_bytes<T: Thread + 'static>(
     "java/io/RandomAccessFile.writeBytes0([BII)V",
     GreaterThanOrEqual(JAVA_21)
 )]
+#[expect(clippy::too_many_lines)]
 pub async fn write_bytes_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -561,6 +565,9 @@ pub async fn write_bytes_0<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
+    }
+    if length == 0 {
+        return Ok(None);
     }
 
     let file_handles = vm.file_handles();

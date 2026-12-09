@@ -193,3 +193,17 @@ spec = ["mh", "mhs", "cs"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "LambdaMetafactory.metafactory constructs an executable functional interface CallSite from a standard Lookup."
+
+[[case]]
+id = "API.INVOKE.WRAPPER_CONSTANT_BOXING"
+spec = ["mh", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.insertArguments, constant, and bindTo preserve boxed Integer, Boolean, and other primitive wrapper instances when targeting Object or reference parameters while unboxing for primitive parameters."
+
+[[case]]
+id = "API.INVOKE.UNREFLECT_REFERENCE_KINDS"
+spec = ["mh", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Lookup.unreflect, unreflectSpecial, unreflectConstructor, and revealDirect report accurate reference kinds (REF_invokeStatic, REF_invokeVirtual, REF_invokeSpecial, REF_invokeInterface, REF_newInvokeSpecial) and preserve non-virtual dispatch for private methods."

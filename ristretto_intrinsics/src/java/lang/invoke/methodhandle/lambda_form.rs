@@ -1,5 +1,8 @@
 use super::{call_method_handle_target, invoke_handle};
 use crate::bounds;
+use crate::java::lang::class::get_class_name;
+use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
+use ristretto_classfile::{FieldType, JavaStr, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::Value;
 use ristretto_macros::async_method;
 use ristretto_types::Error::InternalError;
@@ -89,15 +92,9 @@ async fn interpret_name<T: Thread + 'static>(
         (args_elements, function, type_val_opt)
     };
 
-    // Resolve each argument; if it's a Name, look it up in values
-    let mut resolved_args: Vec<Value> = Vec::with_capacity(args_elements.len());
-    for arg_val in &args_elements {
-        let resolved = resolve_lambda_form_argument(arg_val, values)?;
-        resolved_args.push(resolved);
-    }
-
-    // Extract function information
-    let (intrinsic_name, member, resolved_handle) = {
+    // Extract function information before resolving arguments so wrapper constants are only
+    // unboxed when the target parameter expects a primitive type.
+    let (intrinsic_name, member, resolved_handle, param_is_primitive) = {
         let function_ref = function.as_object_ref()?;
 
         // Check for intrinsic operations first by enum name (ordinals differ across JDKs;
@@ -116,8 +113,27 @@ async fn interpret_name<T: Thread + 'static>(
 
         let member = function_ref.value("member")?;
         let resolved_handle = function_ref.value("resolvedHandle").ok();
-        (intrinsic_name, member, resolved_handle)
+        let param_is_primitive = named_function_param_is_primitive(
+            &function,
+            &member,
+            resolved_handle.as_ref(),
+            intrinsic_name.as_deref(),
+            type_val_opt.as_ref(),
+        );
+        (intrinsic_name, member, resolved_handle, param_is_primitive)
     };
+
+    // Resolve each argument; if it's a Name, look it up in values.
+    let mut resolved_args: Vec<Value> = Vec::with_capacity(args_elements.len());
+    for (arg_index, arg_val) in args_elements.iter().enumerate() {
+        let expects_primitive = param_is_primitive
+            .as_ref()
+            .and_then(|flags| flags.get(arg_index))
+            .copied()
+            .unwrap_or(false);
+        let resolved = resolve_lambda_form_argument(arg_val, values, expects_primitive)?;
+        resolved_args.push(resolved);
+    }
 
     // Handle intrinsic operations
     if let Some(intrinsic) = &intrinsic_name {
@@ -177,8 +193,197 @@ fn get_object_array_elements(value: &Value) -> Result<Vec<Value>> {
     Ok(elements)
 }
 
-/// Resolve a `LambdaForm` argument; if it's a `Name`, look up its value
-pub(super) fn resolve_lambda_form_argument(arg_val: &Value, values: &[Value]) -> Result<Value> {
+/// Returns `true` if `value` is a `java.lang.Class` mirror representing a primitive type.
+pub(super) fn is_primitive_class_mirror(value: &Value) -> bool {
+    let Ok(class_obj) = value.as_object_ref() else {
+        return false;
+    };
+    get_class_name(&class_obj).is_ok_and(|name| {
+        matches!(
+            name.as_str(),
+            "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
+        )
+    })
+}
+
+/// Extract per-parameter primitive flags from a `java.lang.invoke.MethodType`.
+pub(super) fn method_type_param_is_primitive(method_type: &Value) -> Option<Vec<bool>> {
+    let mt_ref = method_type.as_object_ref().ok()?;
+    if mt_ref.class().name() != "java/lang/invoke/MethodType" {
+        return None;
+    }
+    let ptypes = mt_ref.value("ptypes").ok()?;
+    if ptypes.is_null() {
+        return Some(Vec::new());
+    }
+    let elements = get_object_array_elements(&ptypes).ok()?;
+    Some(elements.iter().map(is_primitive_class_mirror).collect())
+}
+
+/// Extract per-parameter primitive flags from a `java.lang.invoke.MemberName`, matching
+/// `MemberName.getInvocationType()`.
+pub(super) fn member_name_param_is_primitive(member: &Value) -> Option<Vec<bool>> {
+    let member_ref = member.as_object_ref().ok()?;
+    let flags = member_ref.value("flags").ok()?.as_i32().ok()?;
+    let is_field = (flags & MemberNameFlags::IS_FIELD.bits()) != 0;
+    let is_constructor = (flags & MemberNameFlags::IS_CONSTRUCTOR.bits()) != 0;
+    let is_static = (flags & i32::from(MethodAccessFlags::STATIC.bits())) != 0;
+    let ref_kind_bits = (flags
+        & (MemberNameFlags::REFERENCE_KIND_MASK.bits()
+            << MemberNameFlags::REFERENCE_KIND_SHIFT.bits()))
+        >> MemberNameFlags::REFERENCE_KIND_SHIFT.bits();
+    let ref_kind = u8::try_from(ref_kind_bits)
+        .ok()
+        .and_then(|v| ReferenceKind::try_from(v).ok());
+
+    let member_type = member_ref.value("type").ok().filter(|v| !v.is_null());
+    let member_descriptor = member_ref
+        .value("descriptor")
+        .ok()
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_string().ok());
+
+    if is_field {
+        let field_is_primitive = if let Some(type_val) = &member_type {
+            if get_object_class_name(type_val).as_deref() == Some("java/lang/String") {
+                type_val
+                    .as_string()
+                    .ok()
+                    .and_then(|desc| FieldType::parse(&desc).ok())
+                    .is_some_and(|ft| matches!(ft, FieldType::Base(_)))
+            } else {
+                is_primitive_class_mirror(type_val)
+            }
+        } else if let Some(desc) = &member_descriptor {
+            FieldType::parse(desc).is_ok_and(|ft| matches!(ft, FieldType::Base(_)))
+        } else {
+            return None;
+        };
+
+        return match ref_kind {
+            Some(ReferenceKind::GetStatic) => Some(Vec::new()),
+            Some(ReferenceKind::PutStatic) => Some(vec![field_is_primitive]),
+            Some(ReferenceKind::GetField) => Some(vec![false]),
+            Some(ReferenceKind::PutField) => Some(vec![false, field_is_primitive]),
+            _ => None,
+        };
+    }
+
+    let mut params = if let Some(type_val) = &member_type {
+        if let Some(ptypes) = method_type_param_is_primitive(type_val) {
+            ptypes
+        } else if get_object_class_name(type_val).as_deref() == Some("java/lang/String") {
+            let desc = type_val.as_string().ok()?;
+            let (parsed_params, _) =
+                FieldType::parse_method_descriptor(&JavaStr::cow_from_str(&desc)).ok()?;
+            parsed_params
+                .iter()
+                .map(|ft| matches!(ft, FieldType::Base(_)))
+                .collect()
+        } else if let Ok(elements) = get_object_array_elements(type_val) {
+            // OpenJDK lazily stores either `Object[] { rtype, ptypes[] }` or `Class[] { rtype, p0, ... }`.
+            if elements.len() == 2
+                && let Some(second) = elements.get(1)
+                && let Ok(ptypes) = get_object_array_elements(second)
+            {
+                ptypes.iter().map(is_primitive_class_mirror).collect()
+            } else if !elements.is_empty() {
+                elements
+                    .iter()
+                    .skip(1)
+                    .map(is_primitive_class_mirror)
+                    .collect()
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else if let Some(desc) = &member_descriptor {
+        let (parsed_params, _) =
+            FieldType::parse_method_descriptor(&JavaStr::cow_from_str(desc)).ok()?;
+        parsed_params
+            .iter()
+            .map(|ft| matches!(ft, FieldType::Base(_)))
+            .collect()
+    } else {
+        return None;
+    };
+
+    // Match MemberName.getInvocationType(): non-static methods and non-NewInvokeSpecial
+    // constructors take the declaring class receiver as parameter 0 (always a reference).
+    let is_new_invoke_special =
+        is_constructor && matches!(ref_kind, Some(ReferenceKind::NewInvokeSpecial));
+    if !is_new_invoke_special && !is_static {
+        params.insert(0, false);
+    }
+
+    Some(params)
+}
+
+/// Determine for each parameter index of a `LambdaForm$NamedFunction` whether the target
+/// parameter expects a primitive type (as opposed to an `Object` / reference type).
+pub(super) fn named_function_param_is_primitive(
+    function: &Value,
+    member: &Value,
+    resolved_handle: Option<&Value>,
+    intrinsic_name: Option<&str>,
+    name_type: Option<&Value>,
+) -> Option<Vec<bool>> {
+    if let Ok(function_ref) = function.as_object_ref()
+        && let Ok(fn_type) = function_ref.value("type")
+        && !fn_type.is_null()
+        && let Some(params) = method_type_param_is_primitive(&fn_type)
+    {
+        return Some(params);
+    }
+
+    if let Some(handle) = resolved_handle.filter(|v| !v.is_null())
+        && let Ok(handle_ref) = handle.as_object_ref()
+        && let Ok(handle_type) = handle_ref.value("type")
+        && !handle_type.is_null()
+        && let Some(params) = method_type_param_is_primitive(&handle_type)
+    {
+        return Some(params);
+    }
+
+    if !member.is_null()
+        && let Some(params) = member_name_param_is_primitive(member)
+    {
+        return Some(params);
+    }
+
+    if intrinsic_name == Some("IDENTITY")
+        && let Some(type_val) = name_type.filter(|v| !v.is_null())
+    {
+        return Some(vec![is_primitive_basic_type(type_val)]);
+    }
+
+    None
+}
+
+/// Check if a `BasicType` value indicates a primitive type (`I_TYPE`=1..=`D_TYPE`=4).
+pub(super) fn is_primitive_basic_type(type_val: &Value) -> bool {
+    if let Ok(basic_type) = type_val.as_i32() {
+        return matches!(basic_type, 1..=4);
+    }
+    if let Ok(obj_ref) = type_val.as_object_ref()
+        && obj_ref.class().name() == "java/lang/invoke/LambdaForm$BasicType"
+        && let Ok(ordinal) = obj_ref.value("ordinal").and_then(|v| v.as_i32())
+    {
+        return matches!(ordinal, 1..=4);
+    }
+    false
+}
+
+/// Resolve a `LambdaForm` argument; if it's a `Name`, look up its value.
+/// Wrapper constants in `Name.arguments` are only unboxed when `expects_primitive` is `true`,
+/// preserving boxed objects (such as `Integer` or `Boolean`) for `Object` / reference parameters.
+pub(super) fn resolve_lambda_form_argument(
+    arg_val: &Value,
+    values: &[Value],
+    expects_primitive: bool,
+) -> Result<Value> {
     if arg_val.is_null() {
         return Ok(arg_val.clone());
     }
@@ -193,8 +398,10 @@ pub(super) fn resolve_lambda_form_argument(arg_val: &Value, values: &[Value]) ->
             let index = usize::try_from(arg_ref.value("index")?.as_i32()?)?;
             return Ok(bounds::index(values, index, "LambdaForm name")?.clone());
         }
-        // It's a constant value; unbox if needed
-        return unbox_if_wrapper(arg_val);
+        // It's a constant value; only unbox primitive wrappers when the target expects a primitive.
+        if expects_primitive {
+            return unbox_if_wrapper(arg_val);
+        }
     }
 
     Ok(arg_val.clone())

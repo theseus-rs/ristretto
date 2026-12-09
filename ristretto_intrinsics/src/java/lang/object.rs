@@ -74,9 +74,6 @@ pub async fn clone<T: Thread + 'static>(
         _ => None,
     };
     if let Some(object_class) = &object_class {
-        if object_class.name() == "java/lang/Class" {
-            return Ok(Some(Value::Object(Some(reference.rooted_clone()))));
-        }
         let cloneable_class = thread.class("java.lang.Cloneable").await?;
         if !cloneable_class
             .is_assignable_from(&thread, object_class)
@@ -350,6 +347,22 @@ mod tests {
         // This should fail because Object doesn't implement Cloneable
         let result = clone(thread, parameters).await;
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clone_class_throws_clone_not_supported() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let string_class = thread.class("java/lang/String").await?;
+        let class_object = string_class.to_object(&thread).await?;
+        let parameters = Parameters::new(vec![class_object]);
+        let result = clone(thread, parameters).await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                CloneNotSupportedException(_)
+            ))
+        ));
         Ok(())
     }
 
