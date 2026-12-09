@@ -180,6 +180,9 @@ pub struct Class {
     /// These are initialized during object construction (`<init>`).
     /// Zero values are set during allocation; actual initialization happens in constructors.
     object_fields: Vec<Arc<Field>>,
+    /// True if this class declares at least one non-static `final` field (requires a JLS §17.5
+    /// freeze fence on normal return from `<init>`).
+    has_final_instance_fields: bool,
     /// Methods declared in this class, stored in class file order to match JVM behavior.
     /// Using `IndexMap` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
@@ -379,6 +382,10 @@ impl Class {
             _ => {}
         }
 
+        let has_final_instance_fields = object_fields
+            .iter()
+            .any(|f| f.access_flags().contains(FieldAccessFlags::FINAL));
+
         Ok(Arc::new(Self {
             class_loader,
             name,
@@ -405,6 +412,7 @@ impl Class {
             static_fields,
             static_values,
             object_fields,
+            has_final_instance_fields,
             methods,
             mirror_header: AtomicPtr::new(std::ptr::null_mut()),
             object: RwLock::new(None),

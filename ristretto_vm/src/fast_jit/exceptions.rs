@@ -7,7 +7,7 @@ use crate::JavaError::{
     ArithmeticException, ArrayIndexOutOfBoundsException, NullPointerException, StackOverflowError,
 };
 use crate::Thread;
-use crate::instruction::{convert_error_to_throwable, is_instance_of};
+use crate::instruction::{convert_error_to_throwable, is_instance_of, resolve_symbolic_class};
 use ristretto_classloader::{Class, GcObject, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{FastIcTable, FastJitContext, FastShadowFrame};
@@ -276,8 +276,10 @@ pub(super) extern "C" fn jit_fast_exception_matches(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            if vm_ctx.pending_host_error.is_some() {
-                return 0;
+            if vm_ctx.pending_host_error.is_some()
+                || jit_ctx.pending_exception == FastJitContext::HOST_ERROR_SENTINEL
+            {
+                return -1;
             }
             let Some(exc_obj) = vm_ctx.pending_exception_root.clone() else {
                 return 0;
@@ -290,13 +292,18 @@ pub(super) extern "C" fn jit_fast_exception_matches(
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(catch_type_idx)?;
                 let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                let catch_class = thread
-                    .load_referenced_class(&caller_class, class_name)
-                    .await?;
+                let catch_class =
+                    resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 let ok = is_instance_of(&thread, &exc_obj, &catch_class).await?;
                 Ok::<_, crate::Error>(i32::from(ok))
             });
-            res.unwrap_or(0)
+            match res {
+                Ok(matched) => matched,
+                Err(err) => {
+                    record_error(jit_ctx, vm_ctx, 0, err);
+                    -1
+                }
+            }
         }),
     )
 }

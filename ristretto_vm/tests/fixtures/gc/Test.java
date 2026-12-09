@@ -125,4 +125,16 @@ public class Test {
             return original.length == 9 * 1024 * 1024;
         }
     }
+    public static boolean oversizedOomClearsSoftReference(int oversizedBytes) {
+        SoftReference<byte[]> soft = new SoftReference<byte[]>(new byte[64 * 1024]);
+        if (soft.get() == null) {
+            return false;
+        }
+        try {
+            byte[] impossible = new byte[oversizedBytes];
+            return impossible.length == -1;
+        } catch (OutOfMemoryError expected) {
+            return soft.get() == null;
+        }
+    }
 }

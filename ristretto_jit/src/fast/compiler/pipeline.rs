@@ -7,7 +7,8 @@ use super::dispatch::{
 use super::{
     ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, MAX_INLINE_DEPTH,
     MAX_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
-    ThrowPolicy, call_target_info, classify_intrinsic, method_inline_key,
+    ThrowPolicy, call_target_info, class_has_final_instance_fields, classify_intrinsic,
+    method_inline_key,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, UnsupportedTargetISA};
 use crate::Result;
@@ -934,6 +935,8 @@ fn compile_to_ir_and_code(
         "<clinit>" => 1 << 29,
         _ => 0,
     };
+    let emit_final_freeze =
+        method_name.as_ref() == "<init>" && class_has_final_instance_fields(class_file);
     {
         let mut emit = EmitCtx {
             isa: target_isa,
@@ -961,6 +964,7 @@ fn compile_to_ir_and_code(
             throw_policy: ThrowPolicy::Local,
             ic_table: &ic_table,
             method_kind_flags,
+            emit_final_freeze,
             return_base_type,
             scope_id: 0,
             cursors: &mut cursors,
@@ -1038,8 +1042,19 @@ fn compile_to_ir_and_code(
                 .ins()
                 .call(helpers.exception_matches, &[ctx_ptr, class_ptr, catch_idx]);
             let is_match = builder.inst_results(call)[0];
+            // A negative return value signals that resolving the catch class threw an error
+            // (e.g. `NoClassDefFoundError`, `IllegalAccessError`, `OutOfMemoryError`, or a host
+            // error); propagate that error immediately out of this method without consulting any
+            // subsequent handlers (including catch-all `finally` blocks), matching the interpreter.
+            let is_err = builder.ins().icmp_imm_s(IntCC::SignedLessThan, is_match, 0);
+            let check_match = builder.create_block();
             let take_block = builder.create_block();
             let next_entry = builder.create_block();
+            builder
+                .ins()
+                .brif(is_err, host_unwind_block, &[], check_match, &[]);
+
+            builder.switch_to_block(check_match);
             builder
                 .ins()
                 .brif(is_match, take_block, &[], next_entry, &[]);
@@ -1496,5 +1511,210 @@ mod windows_abi_tests {
         // Large 16 KiB shadow frames charge proportionally so recursion stays well below 1 MiB.
         assert!(frame_depth_cost(2048, 0) >= 8);
         assert!(frame_depth_cost(4096, 0) >= 16);
+    }
+
+    fn ir_fence_count(compiled: &CompiledFastIr) -> usize {
+        let func = &compiled.module_ctx.func;
+        let mut count = 0usize;
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                if func.dfg.insts[inst].opcode() == codegen::ir::Opcode::Fence {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn build_init_class(
+        class_name: &str,
+        field_flags: Option<ristretto_classfile::FieldAccessFlags>,
+    ) -> Result<ClassFile<'static>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(class_name)?;
+        let code_idx = pool.add_utf8("Code")?;
+        let init_name = pool.add_utf8("<init>")?;
+        let init_desc = pool.add_utf8("()V")?;
+        let mut fields = Vec::new();
+        if let Some(flags) = field_flags {
+            let f_name = pool.add_utf8("x")?;
+            let f_desc = pool.add_utf8("I")?;
+            fields.push(ristretto_classfile::Field {
+                access_flags: flags,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: FieldType::Base(ristretto_classfile::BaseType::Int),
+                attributes: vec![],
+            });
+        }
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: init_name,
+            descriptor_index: init_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Return],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        Ok(ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            fields,
+            methods: vec![method],
+            ..Default::default()
+        })
+    }
+
+    struct SingleInitInliner {
+        callee_cf: ClassFile<'static>,
+        cp_idx: u16,
+    }
+
+    impl InlineProvider for SingleInitInliner {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            cp_index: u16,
+            f: &mut crate::fast::InlineCalleeCallback<'_>,
+        ) -> bool {
+            if cp_index == self.cp_idx {
+                f(
+                    &self.callee_cf,
+                    &self.callee_cf.methods[0],
+                    0x3000,
+                    0x4000,
+                    None,
+                );
+                return true;
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn init_emits_final_field_freeze_fence_for_x64_and_aarch64() -> Result<()> {
+        use ristretto_classfile::FieldAccessFlags;
+
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let isa = windows_target_isa(triple)?;
+            let helpers = HelperDecls::for_isa_only(isa.as_ref())?;
+
+            // 1. Class with instance `final` field: `<init>` MUST emit a freeze fence.
+            let with_final = build_init_class(
+                "WithFinal",
+                Some(FieldAccessFlags::PRIVATE | FieldAccessFlags::FINAL),
+            )?;
+            let compiled_final = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &with_final,
+                &with_final.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert!(
+                ir_fence_count(&compiled_final) >= 1,
+                "{triple}: <init> on class with final instance field must emit a Fence instruction"
+            );
+
+            // 2. Class without `final` fields: `<init>` should NOT emit a freeze fence.
+            let without_final = build_init_class("WithoutFinal", Some(FieldAccessFlags::PRIVATE))?;
+            let compiled_plain = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &without_final,
+                &without_final.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_eq!(
+                ir_fence_count(&compiled_plain),
+                0,
+                "{triple}: <init> on class without final instance fields should not emit a Fence"
+            );
+
+            // 3. Class with ONLY a `static final` field: `<init>` should NOT emit a freeze fence.
+            let static_final = build_init_class(
+                "StaticFinalOnly",
+                Some(FieldAccessFlags::STATIC | FieldAccessFlags::FINAL),
+            )?;
+            let compiled_static_final = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &static_final,
+                &static_final.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+            )?;
+            assert_eq!(
+                ir_fence_count(&compiled_static_final),
+                0,
+                "{triple}: <init> on class with only static final fields should not emit a Fence"
+            );
+
+            // 4. Inlined `<init>` on class with instance `final` field MUST also emit a fence.
+            let mut caller_pool = ConstantPool::default();
+            let caller_cls = caller_pool.add_class("FactoryCaller")?;
+            let target_cls = caller_pool.add_class("WithFinal")?;
+            let init_ref = caller_pool.add_method_ref(target_cls, "<init>", "()V")?;
+            let code_idx = caller_pool.add_utf8("Code")?;
+            let m_name = caller_pool.add_utf8("callInit")?;
+            let m_desc = caller_pool.add_utf8("(LWithFinal;)V")?;
+            let caller_method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(init_ref),
+                        Instruction::Return,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            };
+            let caller_cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: caller_pool,
+                this_class: caller_cls,
+                methods: vec![caller_method],
+                ..Default::default()
+            };
+            let inliner = SingleInitInliner {
+                callee_cf: with_final,
+                cp_idx: init_ref,
+            };
+            let compiled_inlined = compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &caller_cf,
+                &caller_cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &inliner,
+            )?;
+            assert!(
+                ir_fence_count(&compiled_inlined) >= 1,
+                "{triple}: inlined <init> on class with final instance field must emit a Fence"
+            );
+        }
+        Ok(())
     }
 }

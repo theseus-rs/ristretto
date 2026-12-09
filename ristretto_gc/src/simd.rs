@@ -505,7 +505,7 @@ pub(crate) unsafe fn visit_dirty_cards_scalar(
             std::sync::atomic::fence(Ordering::Acquire);
             for off in 0..8 {
                 // SAFETY: `i + off < len`.
-                if unsafe { (&*cards.add(i + off)).load(Ordering::Relaxed) } != clean_byte {
+                if unsafe { (&*cards.add(i + off)).load(Ordering::Acquire) } != clean_byte {
                     on_dirty(i + off);
                 }
             }
@@ -803,8 +803,11 @@ pub(crate) unsafe fn scan_ref_slots_scalar(
             )
         };
         if ((c0 as usize) | (c1 as usize) | (c2 as usize) | (c3 as usize)) != 0 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            for child in [c0, c1, c2, c3] {
+            for lane in 0..4 {
+                // Reload with `Ordering::Acquire` so ThreadSanitizer models the happens-before
+                // edge with mutator `Release` publication stores (matching the SIMD paths below).
+                // SAFETY: `i + lane < len`.
+                let child = unsafe { (&*slots.add(i + lane)).load(Ordering::Acquire) };
                 if !child.is_null() {
                     on_non_null(child);
                 }

@@ -216,7 +216,11 @@ pub unsafe fn flat_read_field_ordered(
         FlatFieldKind::Reference => {
             let raw = if is_referent {
                 // SAFETY: caller identified this slot as `Reference.referent`.
-                unsafe { gc.read_referent_barrier(header, byte_offset as usize) }
+                let ptr = unsafe { gc.read_referent_barrier(header, byte_offset as usize) };
+                if matches!(ordering, Ordering::SeqCst) {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                ptr
             } else {
                 // SAFETY: pointer-aligned inside live flat object.
                 unsafe { (&*ptr.cast::<AtomicPtr<ObjectHeader>>()).load(ordering) }
@@ -337,6 +341,9 @@ pub unsafe fn flat_write_field_ordered(
                 unsafe {
                     gc.write_referent_barrier(header, byte_offset as usize, new_ref.0);
                 }
+                if matches!(ordering, Ordering::SeqCst) {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
                 return Ok(());
             }
             let seq_cst = matches!(ordering, Ordering::SeqCst);
@@ -403,6 +410,32 @@ pub unsafe fn flat_write_field_raw(
     unsafe { flat_write_field_ordered(gc, header, byte_offset, kind, value, ord, is_referent) }
 }
 
+/// Reads element `index` from a flat reference array (`AtomicPtr<ObjectHeader>`) with at least
+/// `ordering` memory ordering (minimum `Ordering::Acquire`).
+///
+/// # Safety
+/// `header` must point to a live flat reference array and `index < (*header).aux as usize`.
+#[inline]
+#[must_use]
+pub unsafe fn flat_read_ref_elem_ordered(
+    header: *mut ObjectHeader,
+    index: usize,
+    ordering: Ordering,
+) -> HeapRef {
+    let ref_ord = if matches!(ordering, Ordering::SeqCst) {
+        Ordering::SeqCst
+    } else {
+        Ordering::Acquire
+    };
+    // SAFETY: inline payload starts at `header + HEADER_SIZE` and `index < len`.
+    let slot = unsafe {
+        &*ObjectHeader::payload_ptr(header)
+            .cast::<AtomicPtr<ObjectHeader>>()
+            .add(index)
+    };
+    HeapRef::from_header(slot.load(ref_ord))
+}
+
 /// Reads element `index` from a flat reference array (`AtomicPtr<ObjectHeader>`).
 ///
 /// # Safety
@@ -410,13 +443,57 @@ pub unsafe fn flat_write_field_raw(
 #[inline]
 #[must_use]
 pub unsafe fn flat_read_ref_elem(header: *mut ObjectHeader, index: usize) -> HeapRef {
+    // SAFETY: caller upholds `flat_read_ref_elem_ordered` preconditions.
+    unsafe { flat_read_ref_elem_ordered(header, index, Ordering::Acquire) }
+}
+
+/// Writes element `index` in a flat reference array with SATB + generational card barrier and
+/// at least `ordering` memory ordering (upgraded to `SeqCst` when requested, minimum `Release`).
+///
+/// # Safety
+/// `header` must point to a live flat reference array in `gc` and `index < (*header).aux as usize`.
+#[inline]
+pub unsafe fn flat_write_ref_elem_ordered(
+    gc: &GarbageCollector,
+    header: *mut ObjectHeader,
+    index: usize,
+    new_ref: HeapRef,
+    ordering: Ordering,
+) {
+    let seq_cst = matches!(ordering, Ordering::SeqCst);
     // SAFETY: inline payload starts at `header + HEADER_SIZE` and `index < len`.
     let slot = unsafe {
         &*ObjectHeader::payload_ptr(header)
             .cast::<AtomicPtr<ObjectHeader>>()
             .add(index)
     };
-    HeapRef::from_header(slot.load(Ordering::Acquire))
+    let old = if gc.satb_is_active() {
+        slot.swap(
+            new_ref.0,
+            if seq_cst {
+                Ordering::SeqCst
+            } else {
+                Ordering::AcqRel
+            },
+        )
+    } else {
+        slot.store(
+            new_ref.0,
+            if seq_cst {
+                Ordering::SeqCst
+            } else {
+                Ordering::Release
+            },
+        );
+        std::ptr::null_mut()
+    };
+    if !old.is_null() || !new_ref.is_null() {
+        let slot_addr =
+            (header as usize).saturating_add(HEADER_SIZE + index * size_of::<HeapRef>());
+        // `write_barrier_ref` issues a `SeqCst` fence before checking/dirtying the card,
+        // closing the Dekker store-load race against concurrent card clearing.
+        gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
+    }
 }
 
 /// Writes element `index` in a flat reference array with SATB + generational card barrier.
@@ -430,25 +507,8 @@ pub unsafe fn flat_write_ref_elem(
     index: usize,
     new_ref: HeapRef,
 ) {
-    // SAFETY: inline payload starts at `header + HEADER_SIZE` and `index < len`.
-    let slot = unsafe {
-        &*ObjectHeader::payload_ptr(header)
-            .cast::<AtomicPtr<ObjectHeader>>()
-            .add(index)
-    };
-    let old = if gc.satb_is_active() {
-        slot.swap(new_ref.0, Ordering::AcqRel)
-    } else {
-        slot.store(new_ref.0, Ordering::Release);
-        std::ptr::null_mut()
-    };
-    if !old.is_null() || !new_ref.is_null() {
-        let slot_addr =
-            (header as usize).saturating_add(HEADER_SIZE + index * size_of::<HeapRef>());
-        // `write_barrier_ref` issues a `SeqCst` fence before checking/dirtying the card,
-        // closing the Dekker store-load race against concurrent card clearing.
-        gc.write_barrier_ref(HeapRef(header), slot_addr, HeapRef(old));
-    }
+    // SAFETY: caller upholds `flat_write_ref_elem_ordered` preconditions.
+    unsafe { flat_write_ref_elem_ordered(gc, header, index, new_ref, Ordering::Release) }
 }
 
 /// Outcome of a lock-free direct flat array access on an unrooted [`HeapRef`].
