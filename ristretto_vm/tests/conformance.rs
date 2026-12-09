@@ -1767,9 +1767,15 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
     let cps = case_classpaths(case);
     let cp_str = std::env::join_paths(&cps).map_err(|e| InternalError(e.to_string()))?;
     let mut base_args = vec![
+        // Before JDK 18 redirected streams use the default charset on Windows.
+        "-Dfile.encoding=UTF-8".to_string(),
         "-Dstdout.encoding=UTF-8".to_string(),
         "-Dstderr.encoding=UTF-8".to_string(),
     ];
+    if case.java_version == "8" {
+        // HotSpot 8 can print code-cache diagnostics on stdout alongside the fixture output.
+        base_args.push("-XX:+DisplayVMOutputToStderr".to_string());
+    }
     base_args.extend(expand_case_jvm_args(case));
     base_args.extend(
         expand_case_system_properties(case)

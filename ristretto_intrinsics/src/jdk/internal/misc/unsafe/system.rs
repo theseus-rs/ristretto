@@ -88,19 +88,7 @@ pub fn page_size<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let page_size;
-
-    #[cfg(target_os = "macos")]
-    {
-        page_size = 16_384;
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        // The page size is typically 4096 bytes on most systems.
-        page_size = 4_096;
-    }
-
+    let page_size = i32::try_from(ristretto_types::NativeMemory::PAGE_ALIGNMENT)?;
     Ok(Some(Value::Int(page_size)))
 }
 
@@ -175,7 +163,8 @@ pub async fn register_natives<T: Thread + 'static>(
         class.set_static_value("BIG_ENDIAN", Value::from(big_endian))?;
         let unaligned = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
         class.set_static_value("UNALIGNED_ACCESS", Value::from(unaligned))?;
-        class.set_static_value("PAGE_SIZE", Value::Int(4096))?;
+        let page_size = i32::try_from(ristretto_types::NativeMemory::PAGE_ALIGNMENT)?;
+        class.set_static_value("PAGE_SIZE", Value::Int(page_size))?;
     }
     Ok(None)
 }

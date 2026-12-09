@@ -4,17 +4,13 @@ use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::{Parameters, Result, Thread, VM};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const KEVENT_SIZE: i32 = 32;
 const IDENT_OFFSET: i32 = 0;
 const FILTER_OFFSET: i32 = 8;
 const FLAGS_OFFSET: i32 = 10;
-
-#[derive(Debug, Default)]
-struct Registrations(Mutex<HashMap<(i32, usize, i16), i32>>);
 
 #[expect(unsafe_code)]
 pub(crate) fn create_queue<V: VM + ?Sized>(vm: &V) -> Result<i32> {
@@ -42,7 +38,9 @@ pub(crate) async fn change<V: VM + ?Sized>(
         flags: u16::try_from(flags).unwrap_or_default(),
         fflags: 0,
         data: 0,
-        udata: std::ptr::null_mut(),
+        // kqueue returns this opaque value with the event, even if readiness is
+        // delivered on another thread before this registration call returns.
+        udata: std::ptr::without_provenance_mut(usize::try_from(fd).unwrap_or_default()),
     };
     // SAFETY: event is one readable kevent change record.
     let result = unsafe {
@@ -59,21 +57,6 @@ pub(crate) async fn change<V: VM + ?Sized>(
         return Ok(std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EIO));
-    }
-    let registrations = vm.resource_manager().get_or_init(Registrations::default)?;
-    let mut registrations = registrations
-        .0
-        .lock()
-        .map_err(|error| InternalError(error.to_string()))?;
-    let key = (
-        kqfd,
-        usize::try_from(raw_fd).unwrap_or_default(),
-        event.filter,
-    );
-    if event.flags & libc::EV_DELETE != 0 {
-        registrations.remove(&key);
-    } else {
-        registrations.insert(key, fd);
     }
     Ok(0)
 }
@@ -149,12 +132,11 @@ pub(crate) async fn wait<T: Thread + 'static>(
                 .into_iter()
                 .map(|event| {
                     (
-                        event.ident,
+                        event.udata.addr(),
                         event.filter,
                         event.flags,
                         event.fflags,
                         event.data,
-                        event.udata.addr(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -180,12 +162,7 @@ pub(crate) async fn wait<T: Thread + 'static>(
         }
     };
     let vm = thread.vm()?;
-    let registrations = vm.resource_manager().get_or_init(Registrations::default)?;
-    let registrations = registrations
-        .0
-        .lock()
-        .map_err(|error| InternalError(error.to_string()))?;
-    for (index, (ident, filter, flags, fflags, data, udata)) in events
+    for (index, (fd, filter, flags, fflags, data)) in events
         .into_iter()
         .take(usize::try_from(result).unwrap_or_default())
         .enumerate()
@@ -193,17 +170,13 @@ pub(crate) async fn wait<T: Thread + 'static>(
         let base = address
             .checked_add(i64::try_from(index).unwrap_or(i64::MAX) * i64::from(KEVENT_SIZE))
             .ok_or_else(|| InternalError("kqueue result address overflow".to_string()))?;
-        let ident = registrations
-            .get(&(kqfd, ident, filter))
-            .copied()
-            .map_or(ident, |fd| usize::try_from(fd).unwrap_or_default());
         let mut bytes = [0u8; KEVENT_SIZE as usize];
-        bytes[0..8].copy_from_slice(&u64::try_from(ident).unwrap_or_default().to_ne_bytes());
+        bytes[0..8].copy_from_slice(&u64::try_from(fd).unwrap_or_default().to_ne_bytes());
         bytes[8..10].copy_from_slice(&filter.to_ne_bytes());
         bytes[10..12].copy_from_slice(&flags.to_ne_bytes());
         bytes[12..16].copy_from_slice(&fflags.to_ne_bytes());
         bytes[16..24].copy_from_slice(&i64::try_from(data).unwrap_or_default().to_ne_bytes());
-        bytes[24..32].copy_from_slice(&u64::try_from(udata).unwrap_or_default().to_ne_bytes());
+        // The guest registration supplied no user data. Keep its udata field zero.
         if !vm.native_memory().try_write_bytes(base, &bytes) {
             return Err(InternalError("invalid kqueue result address".to_string()));
         }

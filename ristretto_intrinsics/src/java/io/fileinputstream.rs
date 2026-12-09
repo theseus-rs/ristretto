@@ -278,6 +278,13 @@ pub async fn open_0<T: Thread + 'static>(
 
         match file_result {
             Ok(file) => {
+                #[cfg(target_os = "wasi")]
+                let metadata = file.metadata()?;
+                #[cfg(not(target_family = "wasm"))]
+                let metadata = file.metadata().await?;
+                if metadata.is_dir() {
+                    return Err(FileNotFoundException(format!("{path} (Is a directory)")).into());
+                }
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();

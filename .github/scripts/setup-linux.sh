@@ -28,5 +28,15 @@ run_apt() {
     return 1
 }
 
-run_apt update
-run_apt install -y build-essential libasound2-dev libfontconfig-dev pkg-config xvfb
+# Hosted images already supply many of these packages. Request only missing
+# ones so apt does not upgrade the preinstalled toolchain on every test shard.
+missing=()
+for package in build-essential libasound2-dev libfontconfig-dev pkg-config xvfb xauth; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
+        missing+=("$package")
+    fi
+done
+if (( ${#missing[@]} )); then
+    run_apt update
+    run_apt install -y --no-install-recommends "${missing[@]}"
+fi

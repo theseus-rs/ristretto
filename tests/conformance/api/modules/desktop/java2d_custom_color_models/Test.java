@@ -116,7 +116,9 @@ public class Test {
             graphics.dispose();
         }
         for (int i = 0; i < colors.length; i++) {
-            check(colors[i], frame.getRGB(i % 3, i / 3), "animated pixel " + i);
+            int actual = frame.getRGB(i % 3, i / 3);
+            // A fully transparent pixel may retain its source RGB on some pipelines.
+            check(colors[i], (actual >>> 24) == 0 ? 0 : actual, "animated pixel " + i);
         }
     }
 

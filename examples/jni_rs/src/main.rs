@@ -221,7 +221,12 @@ async fn main() -> native_app::ExampleResult {
     Ok(())
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+// Java-to-Rust calls in this example require the VM's native downcall trampoline.
+#[cfg(all(
+    test,
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 mod tests {
     use super::native_app::run_demo;
     use ristretto_vm::ConfigurationBuilder;

@@ -18,6 +18,22 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+/// A library search can skip paths that the host loader cannot open. Once the
+/// library has been opened, errors from `JNI_OnLoad` must reach the Java caller.
+pub(crate) enum LibraryLoadError {
+    Open(String),
+    Initialization(ristretto_types::Error),
+}
+
+impl From<LibraryLoadError> for ristretto_types::Error {
+    fn from(error: LibraryLoadError) -> Self {
+        match error {
+            LibraryLoadError::Open(message) => UnsatisfiedLinkError(message).into(),
+            LibraryLoadError::Initialization(error) => error,
+        }
+    }
+}
+
 /// JNI interface versions defined by the JNI specification.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(i32)]
@@ -261,6 +277,17 @@ impl NativeLibraries {
         is_static: bool,
         is_jni: bool,
     ) -> Result<(i64, JniVersion)> {
+        self.try_load_with_options(name, intrinsic, is_static, is_jni)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn try_load_with_options(
+        &self,
+        name: &str,
+        intrinsic: bool,
+        is_static: bool,
+        is_jni: bool,
+    ) -> std::result::Result<(i64, JniVersion), LibraryLoadError> {
         if let Some((&handle, library)) = self
             .libraries
             .read()
@@ -279,15 +306,14 @@ impl NativeLibraries {
         } else if is_static {
             #[cfg(target_family = "wasm")]
             {
-                return Err(UnsatisfiedLinkError(
+                return Err(LibraryLoadError::Open(
                     "static native libraries are not supported on WebAssembly".to_string(),
-                )
-                .into());
+                ));
             }
             #[cfg(not(target_family = "wasm"))]
             {
                 let library = open_current_process_library().ok_or_else(|| {
-                    UnsatisfiedLinkError(format!(
+                    LibraryLoadError::Open(format!(
                         "Cannot open process handle for static library {name}"
                     ))
                 })?;
@@ -296,17 +322,16 @@ impl NativeLibraries {
         } else {
             #[cfg(target_family = "wasm")]
             {
-                return Err(UnsatisfiedLinkError(
+                return Err(LibraryLoadError::Open(
                     "dynamic native libraries are not supported on WebAssembly".to_string(),
-                )
-                .into());
+                ));
             }
             #[cfg(not(target_family = "wasm"))]
             {
                 // SAFETY: loading arbitrary native code is the operation requested by
                 // System.load/System.loadLibrary. The Library value remains stored until unload.
                 let library = unsafe { Library::new(Path::new(name)) }
-                    .map_err(|error| UnsatisfiedLinkError(error.to_string()))?;
+                    .map_err(|error| LibraryLoadError::Open(error.to_string()))?;
                 LibraryKind::Dynamic(library)
             }
         };
@@ -336,7 +361,7 @@ impl NativeLibraries {
                         self.initialized.write().remove(&handle);
                         self.load_order.write().retain(|&h| h != handle);
                         self.libraries.write().remove(&handle);
-                        return Err(error);
+                        return Err(LibraryLoadError::Initialization(error));
                     }
                 }
             } else {

@@ -68,22 +68,16 @@ pub fn load_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let is_jni = parameters.pop_bool()?;
-    let is_builtin = parameters.pop_bool()?;
-    let name = parameters.pop()?.as_string()?;
-    let native_library_value = parameters.pop()?;
-    let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
-    let is_static = is_builtin && !intrinsic;
-    let vm = thread.vm()?;
-    let (handle, jni_version) = crate::native_library::libraries(vm.as_ref())?
-        .load_with_options(&name, intrinsic, is_static, is_jni)?;
-    let mut native_library = native_library_value.as_object_mut()?;
-    native_library.set_value("handle", Value::Long(handle))?;
-    native_library.set_value("jniVersion", Value::Int(i32::from(jni_version)))?;
-    Ok(Some(Value::from(true)))
+    let throw_exception_if_fail = parameters.pop_bool()?;
+    crate::jdk::internal::loader::nativelibraries::load_native_library(
+        thread.as_ref(),
+        parameters,
+        true,
+        throw_exception_if_fail,
+    )
 }
 
-// Early Java 11 updates used a single boolean; later updates added an isJNI parameter.
+// Early Java 11 updates used a single boolean; later updates added a throwExceptionIfFail parameter.
 #[intrinsic_method(
     "java/lang/ClassLoader$NativeLibrary.load0(Ljava/lang/String;Z)Z",
     Equal(JAVA_11)
@@ -257,6 +251,33 @@ mod tests {
             native_library.value("jniVersion")?,
             Value::Int(i32::from(JniVersion::V1_6))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_java_11_missing_library_probe() -> Result<()> {
+        let (_vm, thread) = crate::test::java11_thread().await?;
+        let missing = "ristretto-conformance-no-such-library"
+            .to_object(&thread)
+            .await?;
+        for throw_if_missing in [false, true] {
+            let mut parameters = Parameters::default();
+            parameters.push(Value::Object(None));
+            parameters.push(missing.clone());
+            parameters.push_bool(false);
+            parameters.push_bool(throw_if_missing);
+            let result = load_0(thread.clone(), parameters);
+            if throw_if_missing {
+                assert!(matches!(
+                    result,
+                    Err(ristretto_types::Error::JavaError(
+                        ristretto_types::JavaError::UnsatisfiedLinkError(_)
+                    ))
+                ));
+            } else {
+                assert_eq!(result?, Some(Value::from(false)));
+            }
+        }
         Ok(())
     }
 

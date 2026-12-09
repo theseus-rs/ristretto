@@ -203,10 +203,6 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Constructing a FileInputStream on a directory path throws FileNotFoundException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "FileInputStream constructor succeeds on a directory path instead of throwing FileNotFoundException"
 
 [[case]]
 id = "API.IONIO.FILE_INPUT_STREAM_NEGATIVE_SKIP"
