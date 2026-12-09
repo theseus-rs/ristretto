@@ -109,7 +109,7 @@ pub async fn get_all_loaded_classes_0<T: Thread + 'static>(
     }
 
     // 2. Custom class loaders
-    for loader in registry.all_loaders().await {
+    for loader in registry.all_loaders() {
         for class in loader.loaded_classes().await {
             if !class.is_primitive()
                 && !class.is_hidden()

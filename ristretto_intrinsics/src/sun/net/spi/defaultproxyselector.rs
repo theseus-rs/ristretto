@@ -1036,7 +1036,9 @@ pub async fn get_system_proxies<T: Thread + 'static>(
     }
     let array_class = thread.class("[Ljava/net/Proxy;").await?;
     let reference = Reference::try_from((array_class, elements))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 #[intrinsic_method(

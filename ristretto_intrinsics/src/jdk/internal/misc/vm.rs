@@ -44,7 +44,9 @@ pub async fn get_runtime_arguments<T: Thread + 'static>(
     }
     let string_array_class = thread.class("[Ljava/lang/String;").await?;
     let reference = Reference::try_from((string_array_class, values))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 #[intrinsic_method("jdk/internal/misc/VM.getegid()J", GreaterThanOrEqual(JAVA_11))]

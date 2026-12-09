@@ -176,6 +176,10 @@ impl RustValue for f64 {
 
 impl RustValue for &str {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
+    }
+
+    fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
         use ristretto_classfile::{ClassFile, ConstantPool};
         use ristretto_classloader::{Class, Object};
 
@@ -189,8 +193,8 @@ impl RustValue for &str {
             ..Default::default()
         };
         match Class::from(None, class_file).and_then(Object::new) {
-            Ok(object) => Value::from_object(collector, object),
-            Err(_) => Value::null(),
+            Ok(object) => Ok(Value::try_from_object(collector, object)?),
+            Err(_) => Ok(Value::null()),
         }
     }
 
@@ -202,6 +206,10 @@ impl RustValue for &str {
 impl RustValue for String {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
         self.as_str().to_value(collector)
+    }
+
+    fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
+        self.as_str().try_to_value(collector)
     }
 
     fn as_rust_string(&self) -> Option<&str> {
@@ -217,7 +225,7 @@ impl RustValue for Value {
 
 impl RustValue for Vec<bool> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -236,7 +244,7 @@ impl RustValue for Vec<bool> {
 
 impl RustValue for Vec<char> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -255,7 +263,7 @@ impl RustValue for Vec<char> {
 
 impl RustValue for Vec<i8> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -274,8 +282,7 @@ impl RustValue for Vec<i8> {
 
 impl RustValue for Vec<u8> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: &[i8] = zerocopy::transmute_ref!(self.as_slice());
-        Value::new_object(collector, Reference::from(values.to_vec()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -295,7 +302,7 @@ impl RustValue for Vec<u8> {
 
 impl RustValue for Vec<i16> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -314,9 +321,7 @@ impl RustValue for Vec<i16> {
 
 impl RustValue for Vec<u16> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: Vec<i64> = self.iter().map(|&x| i64::from(x)).collect();
-
-        Value::new_object(collector, Reference::from(values))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -334,7 +339,7 @@ impl RustValue for Vec<u16> {
 
 impl RustValue for Vec<i32> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -353,8 +358,7 @@ impl RustValue for Vec<i32> {
 
 impl RustValue for Vec<u32> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: Vec<i64> = self.iter().map(|&x| i64::from(x)).collect();
-        Value::new_object(collector, Reference::from(values))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -371,7 +375,7 @@ impl RustValue for Vec<u32> {
 
 impl RustValue for Vec<i64> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -390,8 +394,7 @@ impl RustValue for Vec<i64> {
 
 impl RustValue for Vec<u64> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: &[i64] = zerocopy::transmute_ref!(self.as_slice());
-        Value::new_object(collector, Reference::from(values.to_vec()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -411,8 +414,7 @@ impl RustValue for Vec<u64> {
 
 impl RustValue for Vec<isize> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: Vec<i64> = self.iter().map(|&x| x as i64).collect();
-        Value::new_object(collector, Reference::from(values))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -428,10 +430,8 @@ impl RustValue for Vec<isize> {
 }
 
 impl RustValue for Vec<usize> {
-    #[expect(clippy::cast_possible_wrap)]
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        let values: Vec<i64> = self.iter().map(|&x| x as i64).collect();
-        Value::new_object(collector, Reference::from(values))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     #[expect(clippy::cast_possible_wrap)]
@@ -453,7 +453,7 @@ impl RustValue for Vec<usize> {
 
 impl RustValue for Vec<f32> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {
@@ -472,7 +472,7 @@ impl RustValue for Vec<f32> {
 
 impl RustValue for Vec<f64> {
     fn to_value(&self, collector: &Arc<GarbageCollector>) -> Value {
-        Value::new_object(collector, Reference::from(self.clone()))
+        self.try_to_value(collector).unwrap_or(Value::Object(None))
     }
 
     fn try_to_value(&self, collector: &Arc<GarbageCollector>) -> crate::Result<Value> {

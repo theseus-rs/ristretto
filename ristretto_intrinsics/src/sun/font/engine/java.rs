@@ -222,10 +222,7 @@ pub(crate) async fn build_strike_metrics<T: Thread + 'static>(
     object.set_value("leadingY", Value::Float(metrics.leading_y))?;
     object.set_value("maxAdvanceX", Value::Float(metrics.max_advance_x))?;
     object.set_value("maxAdvanceY", Value::Float(metrics.max_advance_y))?;
-    Ok(Value::new_object(
-        vm.garbage_collector(),
-        Reference::Object(object),
-    ))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), Reference::Object(object)).await?)
 }
 
 /// Allocates and populates a `java/awt/geom/GeneralPath` Java object.
@@ -254,17 +251,16 @@ pub(crate) async fn build_general_path<T: Thread + 'static>(
     } else {
         float_coords
     };
-    let types_val = Value::new_object(vm.garbage_collector(), Reference::from(types_vec));
-    let coords_val = Value::new_object(vm.garbage_collector(), Reference::from(coords_vec));
+    let types_val =
+        Value::try_new_object_async(vm.garbage_collector(), Reference::from(types_vec)).await?;
+    let coords_val =
+        Value::try_new_object_async(vm.garbage_collector(), Reference::from(coords_vec)).await?;
     object.set_value("windingRule", Value::Int(WIND_NON_ZERO))?;
     object.set_value("pointTypes", types_val)?;
     object.set_value("numTypes", Value::Int(num_types))?;
     object.set_value("floatCoords", coords_val)?;
     object.set_value("numCoords", Value::Int(num_coords))?;
-    Ok(Value::new_object(
-        vm.garbage_collector(),
-        Reference::Object(object),
-    ))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), Reference::Object(object)).await?)
 }
 
 /// Allocates and populates a `java/awt/geom/Rectangle2D$Float` Java object.
@@ -283,10 +279,7 @@ pub(crate) async fn build_rect_2d_float<T: Thread + 'static>(
     object.set_value("y", Value::Float(bounds[1]))?;
     object.set_value("width", Value::Float(bounds[2]))?;
     object.set_value("height", Value::Float(bounds[3]))?;
-    Ok(Value::new_object(
-        vm.garbage_collector(),
-        Reference::Object(object),
-    ))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), Reference::Object(object)).await?)
 }
 
 /// Allocates and populates a `java/awt/geom/Point2D$Float` Java object.
@@ -304,10 +297,7 @@ pub(crate) async fn build_point_2d_float<T: Thread + 'static>(
     let mut object = Object::new(class)?;
     object.set_value("x", Value::Float(x))?;
     object.set_value("y", Value::Float(y))?;
-    Ok(Value::new_object(
-        vm.garbage_collector(),
-        Reference::Object(object),
-    ))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), Reference::Object(object)).await?)
 }
 
 #[cfg(all(test, unix))]

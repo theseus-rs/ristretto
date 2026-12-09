@@ -5,6 +5,7 @@ mod common;
 use ristretto_classloader::{
     JAVA_8_VERSION, JAVA_11_VERSION, JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION, Value,
 };
+use ristretto_types::VM as _;
 use ristretto_vm::{
     ClassPath, ConfigurationBuilder, Error, JavaError, JavaObject, Result, Thread, VM,
 };
@@ -291,4 +292,239 @@ async fn check_runtime_object_pressure(vm: &Arc<VM>) -> Result<()> {
     assert!(gc.managed_bytes() <= limit);
     assert!(live.0.iter().all(|&byte| byte == 7));
     Ok(())
+}
+
+fn compile_named_fixture(
+    fixture_subdir: &str,
+    file_name: &str,
+    output_name: &str,
+    java_release: Option<&str>,
+) -> Result<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tests/fixtures").join(fixture_subdir);
+    let output = root.join("../target").join(output_name);
+    let home = common::java::home(JAVA_25_VERSION)?;
+    let result = common::java::compile_sources(
+        &home,
+        &source,
+        &output,
+        &[source.join(file_name)],
+        &[],
+        java_release,
+        false,
+        Duration::from_secs(30),
+    )?;
+    assert!(
+        result.success(),
+        "javac failed for {fixture_subdir}/{file_name}: {}",
+        result.stderr
+    );
+    Ok(output)
+}
+
+fn java_byte_array(vm: &Arc<VM>, bytes: &[u8]) -> Result<Value> {
+    let signed: Vec<i8> = bytes.iter().map(|&b| b.cast_signed()).collect();
+    Ok(Value::try_new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(signed),
+    )?)
+}
+
+#[test]
+fn custom_classloader_unloading_string_intern_and_type_table_recycling() -> Result<()> {
+    let harness_dir = compile_named_fixture(
+        "gc_unloading",
+        "UnloadingTest.java",
+        "gc-unloading-harness",
+        Some("8"),
+    )?;
+    let payload_dir = compile_named_fixture(
+        "gc_unloading",
+        "SelfCyclePayload.java",
+        "gc-unloading-payload",
+        Some("8"),
+    )?;
+    let payload_bytes = std::fs::read(payload_dir.join("SelfCyclePayload.class"))?;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            for version in [JAVA_8_VERSION, JAVA_25_VERSION] {
+                let config = ConfigurationBuilder::new()
+                    .java_version(version)
+                    .class_path(ClassPath::from(std::slice::from_ref(&harness_dir)))
+                    .build()?;
+                let vm = VM::new(config).await?;
+                let gc = vm.garbage_collector();
+                let bytes_arg = java_byte_array(&vm, &payload_bytes)?;
+                let no_args: &[Value] = &[];
+
+                // 1. Custom ClassLoader with static self-cycle (SelfCyclePayload.INSTANCE = new SelfCyclePayload()):
+                //    must stay alive while an instance is reachable, then unload completely once released.
+                vm.invoke(
+                    "UnloadingTest",
+                    "setupSelfCycle([B)V",
+                    std::slice::from_ref(&bytes_arg),
+                )
+                .await?;
+                gc.collect_full_async().await?;
+                gc.collect_full_async().await?;
+                assert!(
+                    vm.try_invoke("UnloadingTest", "allSelfCycleRefsAlive()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "live instance must keep ClassLoader, Class mirror, and static fields alive on {version}"
+                );
+
+                vm.invoke("UnloadingTest", "releaseSelfCycleInstance()V", no_args)
+                    .await?;
+                gc.collect_full_async().await?;
+                gc.collect_full_async().await?;
+                assert!(
+                    vm.try_invoke("UnloadingTest", "allSelfCycleRefsCleared()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "unreachable ClassLoader + static self-cycle must unload cleanly on {version}"
+                );
+
+                // 2. String.intern() weak pool reclamation & == identity preservation.
+                assert!(
+                    vm.try_invoke("UnloadingTest", "setupInternTest()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "intern() must preserve == identity on {version}"
+                );
+                gc.collect_full_async().await?;
+                gc.collect_full_async().await?;
+                assert!(
+                    vm.try_invoke("UnloadingTest", "verifyInternAfterGc()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "unreachable interned string must be reclaimed while live interned string keeps == identity on {version}"
+                );
+
+                // 3. Repeated load/unload must recycle TypeTable IDs rather than leaking monotonically.
+                if version == JAVA_25_VERSION {
+                    check_type_table_recycling(&vm, &bytes_arg).await?;
+                }
+            }
+            Ok(())
+        })
+}
+
+async fn check_type_table_recycling(vm: &Arc<VM>, bytes_arg: &Value) -> Result<()> {
+    let gc = vm.garbage_collector();
+    // Warm up reflection / loader paths once before sampling TypeTable high-water mark.
+    assert!(
+        vm.try_invoke(
+            "UnloadingTest",
+            "loadAndDropEphemeral([B)Z",
+            std::slice::from_ref(bytes_arg),
+        )
+        .await?
+        .as_bool()?
+    );
+    gc.collect_full_async().await?;
+    gc.collect_full_async().await?;
+
+    let baseline_high_water = gc.types().high_water_type_id();
+    let baseline_unloaded = vm
+        .metrics()
+        .unloaded_classes
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let rounds = 30u64;
+    for _ in 0..rounds {
+        assert!(
+            vm.try_invoke(
+                "UnloadingTest",
+                "loadAndDropEphemeral([B)Z",
+                std::slice::from_ref(bytes_arg),
+            )
+            .await?
+            .as_bool()?
+        );
+        gc.collect_full_async().await?;
+        gc.collect_full_async().await?;
+    }
+
+    let after_high_water = gc.types().high_water_type_id();
+    let after_unloaded = vm
+        .metrics()
+        .unloaded_classes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        after_unloaded >= baseline_unloaded + rounds,
+        "expected at least {rounds} unloaded classes, got {baseline_unloaded} -> {after_unloaded}"
+    );
+    assert!(
+        after_high_water <= baseline_high_water + 8,
+        "TypeTable high-water mark leaked across {rounds} unload rounds: {baseline_high_water} -> {after_high_water}"
+    );
+    Ok(())
+}
+
+#[test]
+fn weak_hidden_class_unloads_while_defining_loader_stays_live() -> Result<()> {
+    let harness_dir = compile_named_fixture(
+        "gc_hidden",
+        "HiddenTest.java",
+        "gc-hidden-harness",
+        Some("17"),
+    )?;
+    let payload_dir = compile_named_fixture(
+        "gc_hidden",
+        "HiddenPayload.java",
+        "gc-hidden-payload",
+        Some("17"),
+    )?;
+    let payload_bytes = std::fs::read(payload_dir.join("HiddenPayload.class"))?;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            for version in [JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION] {
+                let config = ConfigurationBuilder::new()
+                    .java_version(version)
+                    .class_path(ClassPath::from(std::slice::from_ref(&harness_dir)))
+                    .build()?;
+                let vm = VM::new(config).await?;
+                let gc = vm.garbage_collector();
+                let bytes_arg = java_byte_array(&vm, &payload_bytes)?;
+                let no_args: &[Value] = &[];
+
+                assert!(
+                    vm.try_invoke(
+                        "HiddenTest",
+                        "setupHiddenClasses([B)Z",
+                        std::slice::from_ref(&bytes_arg),
+                    )
+                    .await?
+                    .as_bool()?,
+                    "failed to define hidden classes on {version}"
+                );
+                gc.collect_full_async().await?;
+                gc.collect_full_async().await?;
+                assert!(
+                    vm.try_invoke("HiddenTest", "weakHiddenAlive()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "live instance must keep weak hidden class and static fields alive on {version}"
+                );
+
+                vm.invoke("HiddenTest", "releaseWeakHiddenInstance()V", no_args)
+                    .await?;
+                gc.collect_full_async().await?;
+                gc.collect_full_async().await?;
+                assert!(
+                    vm.try_invoke("HiddenTest", "weakHiddenUnloadedAndStrongAlive()Z", no_args)
+                        .await?
+                        .as_bool()?,
+                    "weak hidden class must unload while defining loader and STRONG hidden class remain live on {version}"
+                );
+            }
+            Ok(())
+        })
 }

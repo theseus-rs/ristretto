@@ -165,10 +165,11 @@ impl GarbageCollector {
             discovered_roots.push(hdr);
         });
 
-        // 2b. During Young collections, keep all custom-classloader-managed young objects alive
-        // (JLS §12.7 class unloading only runs on Full collections).
-        if kind == CollectionKind::Young {
-            self.collect_young_hook_roots(&mut discovered_roots);
+        // 2b. On Young collections, treat all off-heap references held by unloadable classes and
+        //     custom class loaders as roots so minor GCs never reclaim young objects referenced
+        //     from old unloadable metadata (class unloading runs strictly on Full collections).
+        if kind == CollectionKind::Young && self.has_class_unloading_hooks.load(Ordering::Acquire) {
+            self.visit_class_unloading_young_roots(&mut discovered_roots);
         }
 
         // 3. Mark all discovered roots, coalescing Immix roots into 8 KiB Green Tea pages.
@@ -1003,6 +1004,9 @@ impl GarbageCollector {
         self.global_roots.visit_all(|hdr| {
             satb_roots.push(hdr);
         });
+        if kind == CollectionKind::Young && self.has_class_unloading_hooks.load(Ordering::Acquire) {
+            self.visit_class_unloading_young_roots(&mut satb_roots);
+        }
         let mut pages = Vec::new();
         let mut chunks = Vec::new();
         let mut local_marked = 0usize;
@@ -1030,10 +1034,8 @@ impl GarbageCollector {
         if !self.drain_mark_queue(kind, cycle_id, false) {
             return;
         }
-        // During Full collections, run conditional reachability hooks (e.g., custom ClassLoader ->
-        // defined classes/statics/mirrors) to a fixed point before entering RefProcess.
-        if kind == CollectionKind::Full && !self.drain_full_conditional_hooks(kind, cycle_id, false)
-        {
+        // Converge JLS §12.7 conditional class/loader reachability fixpoint on Full GC.
+        if !self.drain_class_unloading_fixpoint(kind, cycle_id, false) {
             return;
         }
 
@@ -1145,64 +1147,6 @@ impl GarbageCollector {
                 .saturating_add(local_pages_scanned);
         }
         result
-    }
-
-    /// Runs registered [`crate::GcReachabilityHook::trace_full_conditional`] hooks to a fixed
-    /// point, draining newly discovered objects' transitive closures between iterations.
-    pub(super) fn drain_full_conditional_hooks(
-        &self,
-        kind: CollectionKind,
-        cycle_id: u64,
-        force_complete: bool,
-    ) -> bool {
-        if kind != CollectionKind::Full || !self.has_reachability_hooks.load(Ordering::Acquire) {
-            return true;
-        }
-        let hooks = self.snapshot_reachability_hooks();
-        if hooks.is_empty() {
-            return true;
-        }
-        loop {
-            let mut discovered = Vec::new();
-            let mut any_new = false;
-            let is_marked = |hdr: *mut ObjectHeader| self.is_live_for_cycle(hdr, kind, cycle_id);
-            for hook in &hooks {
-                let mut mark = |child: *mut ObjectHeader| {
-                    if !child.is_null() && !self.is_live_for_cycle(child, kind, cycle_id) {
-                        discovered.push(child);
-                        any_new = true;
-                    }
-                };
-                if hook.trace_full_conditional(&is_marked, &mut mark) {
-                    any_new = true;
-                }
-            }
-            if !any_new || discovered.is_empty() {
-                return true;
-            }
-            let mut pages = Vec::new();
-            let mut chunks = Vec::new();
-            let mut local_marked = 0usize;
-            for hdr in discovered {
-                self.mark_header_collect(
-                    hdr,
-                    kind,
-                    cycle_id,
-                    &mut pages,
-                    &mut chunks,
-                    &mut local_marked,
-                );
-            }
-            if local_marked > 0 {
-                self.objects_marked_total
-                    .fetch_add(local_marked, Ordering::Relaxed);
-            }
-            self.work_pool.push_global_pages(&pages);
-            self.work_pool.push_global_chunks(chunks);
-            if !self.drain_mark_queue(kind, cycle_id, force_complete) {
-                return false;
-            }
-        }
     }
 
     /// Returns true if a non-external-LOS `hdr` is live for `cycle_id` (marked, old during Young,
@@ -1372,6 +1316,35 @@ impl GarbageCollector {
         }
     }
 
+    /// Marks the defining `java.lang.Class` mirror (and array base component mirror) of an
+    /// unloadable class when any live instance or array of that type is marked during Full GC.
+    /// Deduplicated to O(1) per class per cycle via `mirror_marked_cycle_id`.
+    #[inline]
+    fn mark_unloadable_type_mirrors(
+        &self,
+        entry: &crate::header::CompiledTypeEntry,
+        kind: CollectionKind,
+        cycle_id: u64,
+    ) {
+        if kind == CollectionKind::Full
+            && entry.is_unloadable.load(Ordering::Relaxed)
+            && entry.mirror_marked_cycle_id.load(Ordering::Relaxed) != cycle_id
+            && entry
+                .mirror_marked_cycle_id
+                .swap(cycle_id, Ordering::AcqRel)
+                != cycle_id
+        {
+            let mirror = entry.mirror_header.load(Ordering::Acquire);
+            if !mirror.is_null() {
+                self.mark_header(mirror, kind, cycle_id);
+            }
+            let base_mirror = entry.base_mirror_header.load(Ordering::Acquire);
+            if !base_mirror.is_null() && base_mirror != mirror {
+                self.mark_header(base_mirror, kind, cycle_id);
+            }
+        }
+    }
+
     /// Marks a single header in Green Tea `mark_bitmap` (`seen`) for `cycle_id`,
     /// coalescing non-leaf Immix objects onto their 8 KiB marking page and marking leaf objects
     /// immediately scanned so page scans skip them without touching their headers.
@@ -1449,10 +1422,11 @@ impl GarbageCollector {
                 (HEADER_SIZE, HEADER_SIZE, false)
             }
         } else if let Some(entry) = self.types.get_compiled(hdr.type_id) {
+            self.mark_unloadable_type_mirrors(entry, kind, cycle_id);
             let sz = entry.descriptor.total_alloc_size(hdr.aux);
             let refs = match entry.descriptor.kind {
                 FlatObjectKind::Instance => !entry.is_leaf,
-                FlatObjectKind::ReferenceArray => hdr.aux > 0 || !entry.keep_alive_header.is_null(),
+                FlatObjectKind::ReferenceArray => hdr.aux > 0,
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
             (sz, sz, refs)
@@ -1563,23 +1537,9 @@ impl GarbageCollector {
         );
     }
 
-    fn collect_young_hook_roots(&self, discovered_roots: &mut Vec<*mut ObjectHeader>) {
-        if !self.has_reachability_hooks.load(Ordering::Acquire) {
-            return;
-        }
-        for hook in self.snapshot_reachability_hooks() {
-            hook.visit_young_roots(&mut |hdr| {
-                if !hdr.is_null() {
-                    discovered_roots.push(hdr);
-                }
-            });
-        }
-    }
-
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "hot flat object scanner shared between Green Tea marking and dirty-card scanning"
     )]
     fn trace_flat_object_into_inner(
@@ -1598,25 +1558,12 @@ impl GarbageCollector {
             return;
         };
         let desc = &entry.descriptor;
-        if kind == CollectionKind::Full && !entry.keep_alive_header.is_null() {
-            self.mark_header_for_worker(
-                entry.keep_alive_header.0,
-                kind,
-                cycle_id,
-                worker_slot,
-                local_chunks,
-                local_marked,
-            );
-        }
         match desc.kind {
             FlatObjectKind::Instance => {
                 if entry.is_leaf {
                     return;
                 }
                 if !entry.has_overflow_refs {
-                    if entry.ref_word_bitmap == 0 {
-                        return;
-                    }
                     // Fast Green Tea inline 64-word pointer-bitmap kernel (zero ref_offsets indirection!).
                     let payload_words =
                         ObjectHeader::payload_ptr(header).cast::<AtomicPtr<ObjectHeader>>();
@@ -1805,9 +1752,73 @@ impl GarbageCollector {
         }
     }
 
+    /// Visits all off-heap references held by unloadable classes/loaders during a Young GC.
+    pub(super) fn visit_class_unloading_young_roots(&self, out: &mut Vec<*mut ObjectHeader>) {
+        let hooks: Vec<std::sync::Arc<dyn super::ClassUnloadingHook>> = self
+            .class_unloading_hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for hook in hooks {
+            hook.trace_all_for_young(&mut |hdr| {
+                if !hdr.is_null() {
+                    out.push(hdr);
+                }
+            });
+        }
+    }
+
+    /// Iterates JLS §12.7 / JEP 371 conditional class/loader tracing hooks until a Full GC
+    /// reachability fixpoint is reached (no newly marked loader/class reveals new heap edges).
+    pub(super) fn drain_class_unloading_fixpoint(
+        &self,
+        kind: CollectionKind,
+        cycle_id: u64,
+        force_complete: bool,
+    ) -> bool {
+        if kind != CollectionKind::Full || !self.has_class_unloading_hooks.load(Ordering::Acquire) {
+            return true;
+        }
+        let hooks: Vec<std::sync::Arc<dyn super::ClassUnloadingHook>> = self
+            .class_unloading_hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if hooks.is_empty() {
+            return true;
+        }
+        let mut discovered = Vec::new();
+        loop {
+            discovered.clear();
+            let mut any_traced = false;
+            let is_live = |hdr: *mut ObjectHeader| self.is_live_for_cycle(hdr, kind, cycle_id);
+            for hook in &hooks {
+                if hook.trace_marked_full(cycle_id, &is_live, &mut |hdr| {
+                    if !hdr.is_null() {
+                        discovered.push(hdr);
+                    }
+                }) {
+                    any_traced = true;
+                }
+            }
+            if !any_traced && discovered.is_empty() {
+                return true;
+            }
+            for &hdr in &discovered {
+                self.mark_header(hdr, kind, cycle_id);
+            }
+            if !self.drain_mark_queue(kind, cycle_id, force_complete) {
+                return false;
+            }
+        }
+    }
+
     pub(super) fn close_mark_barriers(&self, kind: CollectionKind, cycle_id: u64) -> bool {
         loop {
             if !self.drain_mark_queue(kind, cycle_id, true) {
+                return false;
+            }
+            if !self.drain_class_unloading_fixpoint(kind, cycle_id, true) {
                 return false;
             }
             // Atomically verify both lanes & all worker rings are empty while closing

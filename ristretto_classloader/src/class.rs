@@ -1,5 +1,5 @@
 use crate::Error::{InternalError, PoisonedLock};
-use crate::{ClassLoader, ClassValueSlot, Field, Method, Result};
+use crate::{ClassHeapValue, ClassLoader, Field, GcObjectWeak, Method, Result};
 use ahash::AHashMap;
 use indexmap::IndexMap;
 use portable_atomic::AtomicU64;
@@ -8,9 +8,10 @@ use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, FieldAccessFlags, FieldType, JavaStr,
     JavaString, MethodAccessFlags,
 };
+use ristretto_gc::ObjectHeader;
 use std::fmt::Display;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Notify;
 
@@ -123,17 +124,26 @@ pub enum InitializationAction {
 /// - Static fields: initialized via `<clinit>` during class initialization
 /// - Instance fields: initialized via `<init>` during object construction
 /// - `Unsafe.allocateInstance()`: allocates and zeroes memory but does NOT call constructors
-#[expect(clippy::struct_field_names)]
+#[expect(
+    clippy::struct_field_names,
+    clippy::struct_excessive_bools,
+    reason = "distinct immutable class classification flags"
+)]
 #[derive(Debug)]
 pub struct Class {
     class_loader: Option<Weak<ClassLoader>>,
-    /// True when defined by an unloadable custom class loader (JLS §12.7).
-    unloadable: bool,
     name: JavaString,
     /// Cached lossy UTF-8 conversion of the class name for APIs requiring `&str`.
     name_str: String,
     /// Set only by an explicit hidden-class definition.
     hidden: bool,
+    /// Set for hidden classes defined with `ClassOption.STRONG` (JEP 371 `STRONG_LOADER_LINK`).
+    strong_loader_link: bool,
+    /// True for weak hidden classes (and arrays whose base component is a weak hidden class)
+    /// that can unload independently while their defining loader remains live.
+    weak_hidden: bool,
+    /// True if this class (or its defining loader) is eligible for JLS §12.7 / JEP 371 unloading.
+    unloadable: bool,
     /// Set only by an explicit VM-anonymous class definition (`Unsafe.defineAnonymousClass`).
     anonymous: bool,
     dynamic_nest_host: OnceLock<Arc<Self>>,
@@ -174,11 +184,13 @@ pub struct Class {
     /// Using `IndexMap` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
     methods: IndexMap<String, Arc<Method>>,
-    object: RwLock<Option<ClassValueSlot>>,
-    protection_domain: RwLock<Option<ClassValueSlot>>,
-    signers: RwLock<Option<ClassValueSlot>>,
+    /// Raw [`ObjectHeader`] pointer of the `java.lang.Class` mirror for lock-free GC tracing.
+    mirror_header: AtomicPtr<ObjectHeader>,
+    object: RwLock<Option<ClassHeapValue>>,
+    protection_domain: RwLock<Option<ClassHeapValue>>,
+    signers: RwLock<Option<ClassHeapValue>>,
     /// Live-object constant pool patches installed by `Unsafe.defineAnonymousClass`.
-    constant_pool_patches: RwLock<Option<AHashMap<u16, ClassValueSlot>>>,
+    constant_pool_patches: RwLock<Option<AHashMap<u16, ClassHeapValue>>>,
     /// Fast-path guard avoiding lock acquisition when no constant pool patches are installed.
     has_constant_pool_patches: AtomicBool,
     /// The initialization state of the class
@@ -224,7 +236,7 @@ impl Class {
         class_loader: Option<Weak<ClassLoader>>,
         class_file: Arc<ClassFile<'static>>,
     ) -> Result<Arc<Self>> {
-        Self::from_definition(class_loader, class_file, false, false, None)
+        Self::from_definition(class_loader, class_file, false, false, false, None)
     }
 
     /// Construct a VM-generated array class with its resolved base element metadata.
@@ -236,6 +248,7 @@ impl Class {
         let class = Self::from_definition(
             class_loader,
             Arc::new(class_file),
+            false,
             false,
             false,
             array_base_class,
@@ -255,9 +268,23 @@ impl Class {
         class_loader: Option<Weak<ClassLoader>>,
         mut class_file: Arc<ClassFile<'static>>,
         hidden: bool,
+        strong_loader_link: bool,
         anonymous: bool,
         array_base_class: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
+        let base_weak_hidden = array_base_class
+            .as_ref()
+            .is_some_and(|base| base.weak_hidden);
+        let weak_hidden = (hidden && !strong_loader_link) || base_weak_hidden;
+        let base_unloadable = array_base_class
+            .as_ref()
+            .is_some_and(|base| base.unloadable);
+        let loader_unloadable = class_loader
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|loader| loader.is_unloadable());
+        let unloadable = weak_hidden || base_unloadable || loader_unloadable;
+
         let mut source_file = None;
 
         for attribute in &class_file.attributes {
@@ -289,11 +316,6 @@ impl Class {
             _ => {}
         }
 
-        let unloadable = class_loader
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|loader| loader.is_unloadable());
-
         let mut static_fields = Vec::new();
         let mut static_values = Vec::new();
         let mut object_fields = Vec::new();
@@ -305,9 +327,12 @@ impl Class {
                 static_fields.push(field.clone());
                 let value = field.default_static_value(constant_pool)?;
                 let kind = FlatFieldKind::from_field_type(field.field_type());
-                static_values.push(Arc::new(StaticFieldStorage::new_with_weak(
-                    kind, value, unloadable,
-                )));
+                let storage = if unloadable {
+                    StaticFieldStorage::new_unrooted(kind, value)
+                } else {
+                    StaticFieldStorage::new(kind, value)
+                };
+                static_values.push(Arc::new(storage));
             } else {
                 object_fields.push(field);
             }
@@ -356,10 +381,12 @@ impl Class {
 
         Ok(Arc::new(Self {
             class_loader,
-            unloadable,
             name,
             name_str,
             hidden,
+            strong_loader_link,
+            weak_hidden,
+            unloadable,
             anonymous,
             array_base_class,
             source_file,
@@ -379,6 +406,7 @@ impl Class {
             static_values,
             object_fields,
             methods,
+            mirror_header: AtomicPtr::new(std::ptr::null_mut()),
             object: RwLock::new(None),
             protection_domain: RwLock::new(None),
             signers: RwLock::new(None),
@@ -397,7 +425,43 @@ impl Class {
         }))
     }
 
-    /// Creates a Class from a `ClassFile` with a custom name suffix.
+    /// Creates a hidden class from a `ClassFile` with a custom name suffix and explicit
+    /// JEP 371 `STRONG_LOADER_LINK` linkage flag.
+    ///
+    /// The name will be formatted as `{original_name}+0x{suffix:016x}` internally, so
+    /// `Class::getName` can report `{binary_name}/0x{suffix:016x}` as required for hidden
+    /// classes by JEP 371.
+    ///
+    /// # Errors
+    ///
+    /// if the class file cannot be read.
+    pub fn from_hidden_with_options(
+        class_loader: Option<Weak<ClassLoader>>,
+        mut class_file: ClassFile<'static>,
+        suffix: u64,
+        strong_loader_link: bool,
+    ) -> Result<Arc<Self>> {
+        let original_name = class_file.class_name()?.to_rust_string();
+        let hidden_name = format!("{original_name}+0x{suffix:016x}");
+
+        // Redirect the self-class entry while preserving the original UTF-8: string
+        // literals and other metadata may share that entry with the class name.
+        let hidden_name_index = class_file.constant_pool.add_utf8(&hidden_name)?;
+        class_file
+            .constant_pool
+            .set(class_file.this_class, Constant::Class(hidden_name_index))?;
+
+        Self::from_definition(
+            class_loader,
+            Arc::new(class_file),
+            true,
+            strong_loader_link,
+            false,
+            None,
+        )
+    }
+
+    /// Creates a weak hidden class from a `ClassFile` with a custom name suffix.
     /// This is used for hidden classes which need unique names even though
     /// the class file contains a shared name.
     ///
@@ -410,20 +474,10 @@ impl Class {
     /// if the class file cannot be read.
     pub fn from_hidden(
         class_loader: Option<Weak<ClassLoader>>,
-        mut class_file: ClassFile<'static>,
+        class_file: ClassFile<'static>,
         suffix: u64,
     ) -> Result<Arc<Self>> {
-        let original_name = class_file.class_name()?.to_rust_string();
-        let hidden_name = format!("{original_name}+0x{suffix:016x}");
-
-        // Redirect the self-class entry while preserving the original UTF-8: string
-        // literals and other metadata may share that entry with the class name.
-        let hidden_name_index = class_file.constant_pool.add_utf8(&hidden_name)?;
-        class_file
-            .constant_pool
-            .set(class_file.this_class, Constant::Class(hidden_name_index))?;
-
-        Self::from_definition(class_loader, Arc::new(class_file), true, false, None)
+        Self::from_hidden_with_options(class_loader, class_file, suffix, false)
     }
 
     /// Creates a VM-anonymous class (`Unsafe.defineAnonymousClass`) with a unique name suffix.
@@ -448,7 +502,7 @@ impl Class {
             .constant_pool
             .set(class_file.this_class, Constant::Class(anonymous_name_index))?;
 
-        Self::from_definition(class_loader, Arc::new(class_file), false, true, None)
+        Self::from_definition(class_loader, Arc::new(class_file), false, false, true, None)
     }
 
     /// Add synthetic fields for the class. Ensures no duplicates are added.
@@ -521,95 +575,12 @@ impl Class {
         Ok(Some(class_loader))
     }
 
-    /// Returns true if this class is defined by an unloadable custom class loader (JLS §12.7).
-    #[must_use]
-    pub const fn is_unloadable(&self) -> bool {
-        self.unloadable
-    }
-
-    /// Returns true if this class's defining custom class loader has been unloaded by GC.
+    /// Returns `true` if this class's defining custom class loader has been unloaded.
     #[must_use]
     pub fn is_unloaded(&self) -> bool {
-        if !self.unloadable {
-            return false;
-        }
         self.class_loader
             .as_ref()
-            .is_none_or(|weak| weak.upgrade().is_none_or(|loader| loader.is_unloaded()))
-    }
-
-    /// Lock-free lookup of this class's defining custom `ClassLoader`'s raw `ObjectHeader`
-    /// pointer (for stack-frame root scanning and GC keep-alive tracking).
-    ///
-    /// Returns `None` for non-unloadable built-in classes or unloaded loaders.
-    #[must_use]
-    pub fn defining_loader_header_raw(&self) -> Option<*mut ristretto_gc::ObjectHeader> {
-        if !self.unloadable {
-            return None;
-        }
-        let loader = self.class_loader.as_ref()?.upgrade()?;
-        let ptr = loader.object_header_raw();
-        (!ptr.is_null()).then_some(ptr)
-    }
-
-    /// Visits all non-null weak heap headers owned by this class (mirror, metadata, static
-    /// reference fields, and defining loaders of supertypes/base elements) for GC reachability
-    /// hooks.
-    pub fn visit_weak_headers(&self, visitor: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader)) {
-        let mut emit = |hdr: *mut ristretto_gc::ObjectHeader| {
-            if !hdr.is_null() {
-                visitor(hdr);
-            }
-        };
-        if let Ok(guard) = self.object.read()
-            && let Some(slot) = guard.as_ref()
-        {
-            emit(slot.weak_header_raw());
-        }
-        if let Ok(guard) = self.protection_domain.read()
-            && let Some(slot) = guard.as_ref()
-        {
-            emit(slot.weak_header_raw());
-        }
-        if let Ok(guard) = self.signers.read()
-            && let Some(slot) = guard.as_ref()
-        {
-            emit(slot.weak_header_raw());
-        }
-        if self.has_constant_pool_patches.load(Ordering::Acquire)
-            && let Ok(guard) = self.constant_pool_patches.read()
-            && let Some(patches) = guard.as_ref()
-        {
-            for slot in patches.values() {
-                emit(slot.weak_header_raw());
-            }
-        }
-        for storage in &self.static_values {
-            emit(storage.weak_header_raw());
-        }
-        if let Ok(guard) = self.parent.read()
-            && let Some(parent) = guard.as_ref()
-            && let Some(hdr) = parent.defining_loader_header_raw()
-        {
-            emit(hdr);
-        }
-        if let Ok(guard) = self.interfaces.read() {
-            for iface in guard.iter() {
-                if let Some(hdr) = iface.defining_loader_header_raw() {
-                    emit(hdr);
-                }
-            }
-        }
-        if let Some(base) = self.array_base_class.as_ref()
-            && let Some(hdr) = base.defining_loader_header_raw()
-        {
-            emit(hdr);
-        }
-        if let Some(host) = self.dynamic_nest_host.get()
-            && let Some(hdr) = host.defining_loader_header_raw()
-        {
-            emit(hdr);
-        }
+            .is_some_and(|weak| weak.upgrade().is_none_or(|loader| loader.is_unloaded()))
     }
 
     /// Get the class name as a string slice.
@@ -1016,6 +987,160 @@ impl Class {
         self.hidden
     }
 
+    /// Returns `true` if this hidden class was defined with JEP 371 `ClassOption.STRONG`.
+    #[inline]
+    #[must_use]
+    pub const fn is_strong_loader_link(&self) -> bool {
+        self.strong_loader_link
+    }
+
+    /// Returns `true` if this is a weak hidden class (or an array thereof) that may unload while
+    /// its defining class loader remains live.
+    #[inline]
+    #[must_use]
+    pub const fn is_weak_hidden(&self) -> bool {
+        self.weak_hidden
+    }
+
+    /// Returns `true` if this class is eligible for JLS §12.7 / JEP 371 class unloading.
+    #[inline]
+    #[must_use]
+    pub const fn is_unloadable(&self) -> bool {
+        self.unloadable
+    }
+
+    /// Returns the raw [`ObjectHeader`] pointer of this class's `java.lang.Class` mirror, or null
+    /// if no mirror has been attached or the class has been cleared for unloading.
+    #[inline]
+    #[must_use]
+    pub fn mirror_header_raw(&self) -> *mut ObjectHeader {
+        self.mirror_header.load(Ordering::Acquire)
+    }
+
+    /// Returns the weak handle to this unloadable class's `java.lang.Class` mirror, if attached.
+    #[must_use]
+    pub fn mirror_weak(&self) -> Option<GcObjectWeak> {
+        let guard = self
+            .object
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(ClassHeapValue::Unrooted { weak, .. }) => Some(weak.clone()),
+            _ => None,
+        }
+    }
+
+    /// Estimates this class's metaspace footprint in bytes (matching VM metaspace accounting).
+    #[must_use]
+    pub fn estimated_metaspace_bytes(&self) -> u64 {
+        let method_bytes: u64 = self
+            .methods()
+            .iter()
+            .map(|m| m.code().len() as u64 + 64)
+            .sum();
+        256u64
+            .saturating_add((self.class_file.constant_pool.len() as u64).saturating_mul(24))
+            .saturating_add((self.class_file.fields.len() as u64).saturating_mul(48))
+            .saturating_add(method_bytes)
+    }
+
+    /// Visits all off-heap managed references owned by this unloadable class during GC marking.
+    ///
+    /// Called synchronously by the GC class-unloading hook (for Young GC root scanning and during
+    /// Full GC fixpoint marking once this class's mirror is reachable). Never calls weak upgrades
+    /// or acquires GC reference-processing locks.
+    pub fn visit_unloadable_heap_refs(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        for storage in &self.static_values {
+            let hdr = storage.raw_header_for_gc();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        if let Some(pd) = self
+            .protection_domain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let hdr = pd.raw_header();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        if let Some(signers) = self
+            .signers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let hdr = signers.raw_header();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        if self.has_constant_pool_patches.load(Ordering::Acquire)
+            && let Some(patches) = self
+                .constant_pool_patches
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            for value in patches.values() {
+                let hdr = value.raw_header();
+                if !hdr.is_null() {
+                    visit(hdr);
+                }
+            }
+        }
+        if let Some(base) = &self.array_base_class {
+            let hdr = base.mirror_header_raw();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        if let Some(parent) = self
+            .parent
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && parent.is_unloadable()
+        {
+            let hdr = parent.mirror_header_raw();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        for iface in self
+            .interfaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            if iface.is_unloadable() {
+                let hdr = iface.mirror_header_raw();
+                if !hdr.is_null() {
+                    visit(hdr);
+                }
+            }
+        }
+        if let Some(host) = self.dynamic_nest_host.get()
+            && host.is_unloadable()
+        {
+            let hdr = host.mirror_header_raw();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+        if let Some(loader) = self.class_loader.as_ref().and_then(Weak::upgrade)
+            && loader.is_unloadable()
+        {
+            let hdr = loader.object_header_raw();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+    }
+
     /// Get the class file.
     #[must_use]
     pub fn class_file(&self) -> &ClassFile<'static> {
@@ -1193,8 +1318,10 @@ impl PartialEq for Class {
 impl ristretto_gc::HeapOwner for Class {
     fn release_heap_roots(&self) {
         for value in &self.static_values {
-            value.clear_reference();
+            value.clear_for_unload();
         }
+        self.mirror_header
+            .store(std::ptr::null_mut(), Ordering::Release);
         *self
             .object
             .write()
@@ -1220,3 +1347,96 @@ impl ristretto_gc::HeapOwner for Class {
 mod layout_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unloading_tests {
+    use super::*;
+    use crate::{ClassLoader, ClassPath, GcObject, Value};
+    use ristretto_classfile::{BaseType, ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_gc::GarbageCollector;
+
+    fn make_cf(name: &str, is_interface: bool) -> Result<ClassFile<'static>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        let mut flags = ClassAccessFlags::PUBLIC;
+        if is_interface {
+            flags |= ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT;
+        }
+        Ok(ClassFile {
+            constant_pool: pool,
+            access_flags: flags,
+            this_class,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_unloadable_class_visit_heap_refs_and_mirror_weak() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let custom_loader = ClassLoader::new_custom("unloadable", ClassPath::new(Vec::new()));
+        let loader_weak = Arc::downgrade(&custom_loader);
+
+        let parent = Class::from(Some(loader_weak.clone()), make_cf("UnloadParent", false)?)?;
+        let iface = Class::from(Some(loader_weak.clone()), make_cf("UnloadIface", true)?)?;
+        let host = Class::from(Some(loader_weak.clone()), make_cf("UnloadHost", false)?)?;
+        let child = Class::from(Some(loader_weak), make_cf("UnloadChild", false)?)?;
+
+        let parent_mirror = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let iface_mirror = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let host_mirror = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let child_mirror = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let pd = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let signers = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        let patch_val = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+
+        parent.set_object(Some(parent_mirror))?;
+        iface.set_object(Some(iface_mirror))?;
+        host.set_object(Some(host_mirror))?;
+        child.set_object(Some(child_mirror))?;
+        child.set_parent(Some(parent))?;
+        child.set_interfaces(vec![iface])?;
+        child.set_dynamic_nest_host(host)?;
+        child.set_protection_domain(Some(pd))?;
+        child.set_signers(Some(signers))?;
+        let mut patches = AHashMap::default();
+        patches.insert(1, patch_val);
+        child.set_constant_pool_patches(patches)?;
+
+        assert!(!child.is_strong_loader_link());
+        assert!(child.mirror_weak().is_some());
+
+        let mut visited = Vec::new();
+        child.visit_unloadable_heap_refs(&mut |hdr| visited.push(hdr));
+        // Must visit protection_domain, signers, cp patch, parent mirror, interface mirror, nest host mirror.
+        assert!(visited.len() >= 6);
+        Ok(())
+    }
+}

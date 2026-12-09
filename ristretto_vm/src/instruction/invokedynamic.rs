@@ -586,18 +586,20 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
     let Some(entry) = entries.get(index) else {
         return Err(crate::Error::InvalidConstantIndex(index));
     };
-    if let Some(value) = entry.get() {
-        return match value {
-            Ok(slot) => Ok(slot.to_value().unwrap_or(Value::Object(None))),
-            Err(slot) => Err(crate::Error::Throwable(
-                slot.to_value().unwrap_or(Value::Object(None)),
+    if let Some(cached) = entry.get() {
+        return match cached {
+            Ok(value) => value
+                .to_value()
+                .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
+            Err(cause) => Err(crate::Error::Throwable(
+                cause.to_value().unwrap_or(Value::Object(None)),
             )),
         };
     }
-    let weak = caller.is_unloadable();
+    let unrooted = caller.is_unloadable();
     let resolved = match resolve().await {
-        Ok(value) => Ok(ristretto_classloader::ClassValueSlot::from_value(
-            value, weak,
+        Ok(value) => Ok(ristretto_classloader::ClassHeapValue::from_value(
+            unrooted, value,
         )),
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
@@ -609,15 +611,17 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
             {
                 return Err(crate::Error::Throwable(cause));
             }
-            Err(ristretto_classloader::ClassValueSlot::from_value(
-                cause, weak,
+            Err(ristretto_classloader::ClassHeapValue::from_value(
+                unrooted, cause,
             ))
         }
     };
     match entry.get_or_init(|| resolved) {
-        Ok(slot) => Ok(slot.to_value().unwrap_or(Value::Object(None))),
-        Err(slot) => Err(crate::Error::Throwable(
-            slot.to_value().unwrap_or(Value::Object(None)),
+        Ok(value) => value
+            .to_value()
+            .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
+        Err(cause) => Err(crate::Error::Throwable(
+            cause.to_value().unwrap_or(Value::Object(None)),
         )),
     }
 }

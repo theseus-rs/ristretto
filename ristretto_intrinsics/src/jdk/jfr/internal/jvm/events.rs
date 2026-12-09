@@ -340,7 +340,8 @@ pub async fn retransform_classes<T: Thread + 'static>(
         };
 
         let signed: Vec<i8> = base_bytes.iter().map(|&b| b.cast_signed()).collect();
-        let old_bytes_val = Value::new_object(vm.garbage_collector(), Reference::from(signed));
+        let old_bytes_val =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(signed)).await?;
 
         let call_result = if use_v21_sig {
             thread

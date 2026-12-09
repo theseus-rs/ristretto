@@ -110,16 +110,38 @@ impl Reference {
         }
     }
 
+    /// Fallibly creates a new object array reference directly backed by flat Immix storage.
+    ///
+    /// # Errors
+    /// Returns a managed allocation error if the heap cannot satisfy the allocation.
+    pub fn try_new_array(
+        collector: &Arc<GarbageCollector>,
+        class: &Arc<Class>,
+        value: Vec<Option<Self>>,
+    ) -> Result<Self> {
+        let elements: Vec<Value> = value
+            .into_iter()
+            .map(|opt_ref| Value::try_new_opt_object(collector, opt_ref))
+            .collect::<Result<Vec<_>>>()?;
+        let flat = GcObject::try_from_reference_values(collector, class, &elements)?;
+        Ok(Self::Flat(flat))
+    }
+
     /// Creates a new object array reference directly backed by flat Immix storage.
+    ///
+    /// Prefer [`Reference::try_new_array`] in fallible runtime paths so OOM propagates cleanly.
     pub fn new_array(
         collector: &Arc<GarbageCollector>,
         class: Arc<Class>,
         value: Vec<Option<Self>>,
     ) -> Self {
-        let elements: Vec<Value> = value
-            .into_iter()
-            .map(|opt_ref| Value::new_opt_object(collector, opt_ref))
-            .collect();
+        let mut elements = Vec::with_capacity(value.len());
+        for opt_ref in value {
+            match Value::try_new_opt_object(collector, opt_ref) {
+                Ok(val) => elements.push(val),
+                Err(_) => elements.push(Value::Object(None)),
+            }
+        }
         match GcObject::try_from_reference_values(collector, &class, &elements) {
             Ok(flat) => Self::Flat(flat),
             Err(_) => Self::Array(ObjectArray { class, elements }),
@@ -683,6 +705,28 @@ mod tests {
         assert_eq!(values[5].as_long_vec_ref()?, &[-4]);
         assert_eq!(values[6].as_float_vec_ref()?, &[5.0]);
         assert_eq!(values[7].as_double_vec_ref()?, &[6.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_try_new_array_and_new_array() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let mut cp = ristretto_classfile::ConstantPool::new();
+        let this_class = cp.add_class("[Ljava/lang/Object;")?;
+        let arr_class = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                constant_pool: cp,
+                this_class,
+                ..Default::default()
+            },
+        )?;
+        let elem = Reference::from(vec![1i32, 2i32]);
+        let flat = Reference::try_new_array(&gc, &arr_class, vec![Some(elem.clone()), None])?;
+        assert_eq!(flat.class_name()?, "[Ljava/lang/Object;");
+        let fallback = Reference::new_array(&gc, arr_class, vec![Some(elem), None]);
+        assert_eq!(fallback.class_name()?, "[Ljava/lang/Object;");
+        gc.stop()?;
         Ok(())
     }
 }

@@ -58,6 +58,46 @@ impl GarbageCollector {
         self.satb_active.load(Ordering::Acquire) != 0
     }
 
+    /// SATB/incremental-update write barrier for off-heap VM metadata slots (such as unloadable
+    /// class static fields, protection domains, constant-pool caches, and class-loader tables).
+    ///
+    /// No-op when concurrent marking is idle; shades both `old_ref` and `new_ref` when marking
+    /// is active so neither overwritten nor newly installed references can be missed.
+    #[inline]
+    pub fn write_barrier_off_heap(&self, old_ref: *mut ObjectHeader, new_ref: *mut ObjectHeader) {
+        if self.satb_active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.satb_record_if_active(old_ref);
+        self.satb_record_if_active(new_ref);
+    }
+
+    /// Shades a live flat `ObjectHeader` if concurrent marking is currently active.
+    #[inline]
+    pub fn shade_flat_header(&self, header: *mut ObjectHeader) {
+        if self.satb_active.load(Ordering::Acquire) != 0 {
+            self.satb_record_if_active(header);
+        }
+    }
+
+    /// Shades the unloadable mirror header(s) associated with `type_id` when a flat instance or
+    /// array of an unloadable class is allocated concurrently during a Full GC.
+    #[inline]
+    pub(super) fn shade_type_mirror_if_unloadable(&self, type_id: u32) {
+        if let Some(entry) = self.types.get_compiled(type_id)
+            && entry.is_unloadable.load(Ordering::Acquire)
+        {
+            let mirror = entry.mirror_header.load(Ordering::Acquire);
+            if !mirror.is_null() {
+                self.satb_record_if_active(mirror);
+            }
+            let base = entry.base_mirror_header.load(Ordering::Acquire);
+            if !base.is_null() && base != mirror {
+                self.satb_record_if_active(base);
+            }
+        }
+    }
+
     /// Inserts a global root for a live flat JVM object header.
     #[inline]
     #[must_use]
@@ -360,7 +400,6 @@ impl GarbageCollector {
     #[inline]
     pub(crate) fn shade_for_resurrection(&self, header: *mut ObjectHeader) {
         if self.satb_active.load(Ordering::Acquire) != 0 {
-            self.resurrection_epoch.fetch_add(1, Ordering::Release);
             self.satb_record_slow(header);
         }
     }

@@ -12,7 +12,7 @@ pub(super) struct VmInlineProvider<'a> {
     /// Pointer to the root `CompiledClassOwner` when compiling `<clinit>`, allowing the class
     /// initializer to fold writes to its own `static final` primitive fields while `BeingInitialized`.
     root_is_clinit_ptr: Option<usize>,
-    by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
+    pub(super) by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
 }
 

@@ -167,6 +167,38 @@ pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
     Arc::as_ptr(method) as usize
 }
 
+/// Cached compilation result tagged with declaring and inlined class pointers for unloading.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+struct FastCacheEntry {
+    declaring_class_ptr: usize,
+    inlined_class_ptrs: Vec<usize>,
+    function: Option<Arc<ristretto_jit::fast::FastFunction>>,
+}
+
+/// Retired fast-JIT function along with its declaring and inlined class pointers.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+type RetiredFastEntry = (usize, Vec<usize>, Arc<ristretto_jit::fast::FastFunction>);
+
 /// Thread-safe per-VM flat-heap Cranelift JIT compiler managing tiered compilation, inline caches,
 /// and per-VM compiled-function caching.
 pub struct Compiler {
@@ -196,8 +228,8 @@ pub struct Compiler {
             target_os = "solaris"
         ))
     ))]
-    fast_cache: Arc<DashMap<usize, Option<Arc<ristretto_jit::fast::FastFunction>>>>,
-    /// Invocation counters for tiered compilation of hot methods.
+    fast_cache: Arc<DashMap<usize, FastCacheEntry>>,
+    /// Invocation counters for tiered compilation of hot methods, tagged with declaring class ptr.
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -209,7 +241,7 @@ pub struct Compiler {
             target_os = "solaris"
         ))
     ))]
-    fast_invocations: DashMap<usize, std::sync::atomic::AtomicU32>,
+    fast_invocations: DashMap<usize, (usize, std::sync::atomic::AtomicU32)>,
     /// Retired `FastFunction`s kept alive after class redefinition so in-flight native frames
     /// remain valid while their `CallIc` tables have been reset.
     #[cfg(all(
@@ -223,7 +255,7 @@ pub struct Compiler {
             target_os = "solaris"
         ))
     ))]
-    retired_fast_functions: std::sync::Mutex<Vec<Arc<ristretto_jit::fast::FastFunction>>>,
+    retired_fast_functions: std::sync::Mutex<Vec<RetiredFastEntry>>,
     /// Compilations which span a class redefinition cannot publish their old inline targets.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -387,18 +419,141 @@ impl Compiler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
-            for existing in retired.iter() {
+            for (_, _, existing) in retired.iter() {
                 existing.ic_table().reset_calls();
             }
             for entry in self.fast_cache.iter() {
-                if let Some(func) = entry.value() {
+                if let Some(func) = &entry.value().function {
                     func.ic_table().reset_calls();
-                    retired.push(func.clone());
+                    retired.push((
+                        entry.value().declaring_class_ptr,
+                        entry.value().inlined_class_ptrs.clone(),
+                        func.clone(),
+                    ));
                 }
             }
             self.fast_cache.clear();
             self.fast_invocations.clear();
             drop(retired);
+        }
+    }
+
+    /// Evicts compiled functions and resets inline caches referencing unloaded classes or
+    /// `TypeTable` IDs before those `type_id`s are recycled.
+    #[cfg_attr(
+        not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        expect(
+            clippy::unused_self,
+            reason = "no-op on targets without FastCompiler JIT"
+        )
+    )]
+    pub(crate) fn on_classes_unloaded(
+        &self,
+        unloaded_class_ptrs: &ahash::AHashSet<usize>,
+        unloaded_type_ids: &ahash::AHashSet<u32>,
+    ) {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            let mut retired = self
+                .retired_fast_functions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+
+            retired.retain(|(decl_ptr, inlined, func)| {
+                let belongs_to_unloaded = unloaded_class_ptrs.contains(decl_ptr)
+                    || inlined.iter().any(|p| unloaded_class_ptrs.contains(p));
+                if belongs_to_unloaded {
+                    func.ic_table()
+                        .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
+                    false
+                } else {
+                    if func
+                        .ic_table()
+                        .references_type_ids(|tid| unloaded_type_ids.contains(&tid))
+                    {
+                        func.ic_table()
+                            .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
+                    }
+                    true
+                }
+            });
+
+            let mut evict_drop = Vec::new();
+            let mut evict_retire = Vec::new();
+            for entry in self.fast_cache.iter() {
+                let val = entry.value();
+                let belongs_to_unloaded = unloaded_class_ptrs.contains(&val.declaring_class_ptr)
+                    || val
+                        .inlined_class_ptrs
+                        .iter()
+                        .any(|p| unloaded_class_ptrs.contains(p));
+                if belongs_to_unloaded {
+                    if let Some(func) = &val.function {
+                        func.ic_table()
+                            .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
+                    }
+                    evict_drop.push(*entry.key());
+                } else if let Some(func) = &val.function
+                    && func
+                        .ic_table()
+                        .references_type_ids(|tid| unloaded_type_ids.contains(&tid))
+                {
+                    func.ic_table()
+                        .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
+                    evict_retire.push((
+                        *entry.key(),
+                        val.declaring_class_ptr,
+                        val.inlined_class_ptrs.clone(),
+                        func.clone(),
+                    ));
+                }
+            }
+            for key in evict_drop {
+                self.fast_cache.remove(&key);
+            }
+            for (key, decl_ptr, inlined, func) in evict_retire {
+                self.fast_cache.remove(&key);
+                retired.push((decl_ptr, inlined, func));
+            }
+            self.fast_invocations
+                .retain(|_, (class_ptr, _)| !unloaded_class_ptrs.contains(class_ptr));
+            drop(retired);
+        }
+        #[cfg(not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )))]
+        {
+            let _ = (unloaded_class_ptrs, unloaded_type_ids);
         }
     }
 
@@ -433,7 +588,7 @@ impl Compiler {
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         let key = cache_key(method);
         let entry = self.fast_cache.get(&key)?;
-        entry.clone()
+        entry.function.clone()
     }
 
     /// Returns `true` if `method` is permanently ineligible for fast JIT compilation (interpreted
@@ -460,7 +615,7 @@ impl Compiler {
         let key = cache_key(method);
         self.fast_cache
             .get(&key)
-            .is_some_and(|entry| entry.is_none())
+            .is_some_and(|entry| entry.function.is_none())
     }
 
     /// Tiered lookup / compilation for the production flat-heap fast JIT tier.
@@ -495,8 +650,9 @@ impl Compiler {
             return None;
         }
         let key = cache_key(method);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
         if let Some(entry) = self.fast_cache.get(&key) {
-            return entry.clone();
+            return entry.function.clone();
         }
         let class_file = method
             .class_file()
@@ -507,7 +663,14 @@ impl Compiler {
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
-            self.fast_cache.insert(key, None);
+            self.fast_cache.insert(
+                key,
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs: Vec::new(),
+                    function: None,
+                },
+            );
             return None;
         }
         let name = class.name();
@@ -527,7 +690,8 @@ impl Compiler {
             let count = self
                 .fast_invocations
                 .entry(key)
-                .or_insert_with(|| std::sync::atomic::AtomicU32::new(0))
+                .or_insert_with(|| (declaring_class_ptr, std::sync::atomic::AtomicU32::new(0)))
+                .1
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if count < 15 {
                 return None;
@@ -594,6 +758,10 @@ impl Compiler {
             target_os = "solaris"
         ))
     ))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "eager fast-JIT compilation with inline dependency tracking and synchronized publication"
+    )]
     pub(crate) async fn compile_fast_eager(
         &self,
         vm: &VM,
@@ -609,8 +777,9 @@ impl Compiler {
         }
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let key = cache_key(method);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
         if let Some(entry) = self.fast_cache.get(&key) {
-            return entry.clone();
+            return entry.function.clone();
         }
         let class_file = method
             .class_file()
@@ -621,7 +790,14 @@ impl Compiler {
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
-            self.fast_cache.insert(key, None);
+            self.fast_cache.insert(
+                key,
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs: Vec::new(),
+                    function: None,
+                },
+            );
             return None;
         }
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
@@ -636,7 +812,7 @@ impl Compiler {
         self.execution_recorder.starting(class, method);
         #[cfg(feature = "execution-profile")]
         let started = std::time::Instant::now();
-        let compiled = match self.compile_fast_detached(
+        let (compiled, inlined_class_ptrs) = match self.compile_fast_detached(
             thread,
             &class_file,
             method.definition(),
@@ -650,6 +826,13 @@ impl Compiler {
                 });
                 self.metrics
                     .record_compile(elapsed_ns, method.code().len() as u64, true);
+                let inlined_ptrs: Vec<usize> = function
+                    .ic_table()
+                    .inline_frames
+                    .iter()
+                    .filter_map(|frame| inliner.by_ptr.get(&frame.class_ptr))
+                    .map(|owner| Arc::as_ptr(&owner.class) as usize)
+                    .collect();
                 // Keep `CompiledClassOwner` (class + exact ClassFile) and `method` alive for as long
                 // as the compiled code exists so `FastShadowFrame` raw pointers remain valid.
                 function
@@ -663,7 +846,7 @@ impl Compiler {
                     started.elapsed(),
                 );
                 log_fast_jit_outcome(class, method, None);
-                Some(Arc::new(function))
+                (Some(Arc::new(function)), inlined_ptrs)
             }
             Err(error) => {
                 let elapsed_ns = compile_started.map_or(0, |s| {
@@ -678,7 +861,7 @@ impl Compiler {
                     started.elapsed(),
                 );
                 log_fast_jit_outcome(class, method, Some(&error));
-                None
+                (None, Vec::new())
             }
         };
         // Publish under the same lock as invalidation. Concurrent compilations of the
@@ -690,6 +873,14 @@ impl Compiler {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return None;
         }
-        self.fast_cache.entry(key).or_insert(compiled).clone()
+        self.fast_cache
+            .entry(key)
+            .or_insert(FastCacheEntry {
+                declaring_class_ptr,
+                inlined_class_ptrs,
+                function: compiled,
+            })
+            .function
+            .clone()
     }
 }

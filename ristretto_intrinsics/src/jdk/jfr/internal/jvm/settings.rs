@@ -303,7 +303,7 @@ pub fn drain_stale_method_tracer_ids<T: Thread + 'static>(
         let mut inner = state.lock()?;
         std::mem::take(&mut inner.stale_method_tracer_ids)
     };
-    let arr = Value::new_object(vm.garbage_collector(), Reference::from(drained));
+    let arr = Value::try_new_object(vm.garbage_collector(), Reference::from(drained))?;
     Ok(Some(arr))
 }
 
@@ -368,6 +368,7 @@ pub fn set_method_trace_filters<T: Thread + 'static>(
                 modification: modifications.get(i).copied().unwrap_or(0),
             });
     }
-    let ids = Value::new_object(vm.garbage_collector(), Reference::from(Vec::<i64>::new()));
+    drop(inner);
+    let ids = Value::try_new_object(vm.garbage_collector(), Reference::from(Vec::<i64>::new()))?;
     Ok(Some(ids))
 }

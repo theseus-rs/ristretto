@@ -22,9 +22,10 @@ use crate::Error::InternalError;
 use crate::JavaError::IllegalAccessError;
 use crate::intrinsic_methods::{IntrinsicMethod, MethodRegistry};
 use crate::reference_cache::ReferenceCache;
+use ahash::AHashSet;
 use ristretto_classfile::{FieldType, JavaStr};
 use ristretto_classloader::{
-    Class, ClassValueSlot, Method, POLYMORPHIC_METHODS, ResolvedMethod, Value,
+    Class, ClassHeapValue, Method, POLYMORPHIC_METHODS, ResolvedMethod, Value,
 };
 use ristretto_gc::ObjectHeader;
 use std::sync::{Arc, OnceLock};
@@ -70,7 +71,7 @@ pub struct ResolvedMethodRef {
     /// `HashMap` lookup at invocation time.
     pub is_polymorphic: bool,
     /// Caller-resolved signature of a signature-polymorphic invocation.
-    call_site_type: Option<ClassValueSlot>,
+    pub(crate) call_site_type: Option<ClassHeapValue>,
     /// Number of parameters to pop from the operand stack. For polymorphic methods, this is
     /// computed from the call site descriptor. For regular methods, this is the method's declared
     /// parameter count.
@@ -138,30 +139,47 @@ impl ResolvedMethodRef {
         }
     }
 
-    /// Returns true if a polymorphic call-site `MethodType` is attached to this entry.
+    /// Returns `true` if a signature-polymorphic call-site `MethodType` is attached to this entry.
     #[inline]
     pub(crate) fn has_call_site_type(&self) -> bool {
         self.call_site_type.is_some()
     }
 
-    /// Sets the caller-resolved polymorphic call-site `MethodType` (weak when caller is unloadable).
-    pub(crate) fn set_call_site_type(&mut self, value: Value, weak: bool) {
-        self.call_site_type = Some(ClassValueSlot::from_value(value, weak));
-    }
-
-    /// Returns the caller-resolved polymorphic call-site `MethodType` if present and live.
-    pub(crate) fn call_site_type(&self) -> Option<Value> {
-        self.call_site_type
-            .as_ref()
-            .and_then(ClassValueSlot::to_value)
-    }
-
-    /// Returns the raw weak `ObjectHeader` pointer of `call_site_type`, or null if absent/strong.
+    /// Returns the rooted `MethodType` for a signature-polymorphic call site, if any.
     #[inline]
-    pub(crate) fn call_site_type_weak_header_raw(&self) -> *mut ObjectHeader {
+    pub(crate) fn call_site_type_value(&self) -> Option<Value> {
         self.call_site_type
             .as_ref()
-            .map_or(std::ptr::null_mut(), ClassValueSlot::weak_header_raw)
+            .and_then(ClassHeapValue::to_value)
+    }
+
+    /// Visits any unrooted heap references stored in this resolved method reference.
+    pub(crate) fn visit_heap_refs(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        if let Some(site_type) = &self.call_site_type {
+            let hdr = site_type.raw_header();
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+    }
+
+    /// Returns `true` if any cached class pointer in this entry belongs to `unloaded_class_ptrs`.
+    pub(crate) fn references_unloaded_classes(
+        &self,
+        unloaded_class_ptrs: &AHashSet<usize>,
+    ) -> bool {
+        if unloaded_class_ptrs.contains(&(Arc::as_ptr(&self.referenced_class) as usize))
+            || unloaded_class_ptrs.contains(&(Arc::as_ptr(&self.declaring_class) as usize))
+        {
+            return true;
+        }
+        if let Some((special, _)) = self.special_target.get()
+            && unloaded_class_ptrs.contains(&(Arc::as_ptr(&special.declaring_class) as usize))
+        {
+            return true;
+        }
+        self.dispatch
+            .references_unloaded_classes(unloaded_class_ptrs)
     }
 
     /// Select after checking the receiver for null, and cache only successful selections.
@@ -223,8 +241,8 @@ impl MethodRefEntry {
             .clone()
     }
 
-    /// Visits every populated `ResolvedMethodRef` slot synchronously (for GC hooks).
-    pub(crate) fn for_each_resolved(&self, mut f: impl FnMut(&ResolvedMethodRef)) {
+    /// Visits unrooted heap references across all populated invoke kinds in this slot.
+    pub(crate) fn visit_heap_refs(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         for slot in [
             &self.r#static,
             &self.special,
@@ -232,9 +250,27 @@ impl MethodRefEntry {
             &self.interface,
         ] {
             if let Some(resolved) = slot.get() {
-                f(resolved);
+                resolved.visit_heap_refs(visit);
             }
         }
+    }
+
+    /// Returns `true` if any populated invoke slot references an unloaded class.
+    pub(crate) fn references_unloaded_classes(
+        &self,
+        unloaded_class_ptrs: &AHashSet<usize>,
+    ) -> bool {
+        [
+            &self.r#static,
+            &self.special,
+            &self.r#virtual,
+            &self.interface,
+        ]
+        .into_iter()
+        .any(|slot| {
+            slot.get()
+                .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+        })
     }
 }
 
@@ -276,6 +312,12 @@ impl ReceiverCache {
     }
 
     pub fn store(&self, mut target: ReceiverTarget) {
+        // Avoid pinning ephemeral unloadable receiver/target subclasses in a permanent
+        // (non-unloadable) caller's receiver cache, preventing `Arc<Class>` retention across
+        // long-running frames during class unloading.
+        if target.receiver_class.is_unloadable() || target.class.is_unloadable() {
+            return;
+        }
         for slot in &self.targets {
             if let Some(cached) = slot.get() {
                 if Arc::ptr_eq(&cached.receiver_class, &target.receiver_class) {
@@ -296,6 +338,19 @@ impl ReceiverCache {
                 }
             }
         }
+    }
+
+    /// Returns `true` if any cached receiver or dispatch target class is in `unloaded_class_ptrs`.
+    pub(crate) fn references_unloaded_classes(
+        &self,
+        unloaded_class_ptrs: &AHashSet<usize>,
+    ) -> bool {
+        self.targets.iter().any(|slot| {
+            slot.get().is_some_and(|target| {
+                unloaded_class_ptrs.contains(&(Arc::as_ptr(&target.receiver_class) as usize))
+                    || unloaded_class_ptrs.contains(&(Arc::as_ptr(&target.class) as usize))
+            })
+        })
     }
 }
 
