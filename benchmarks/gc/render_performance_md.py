@@ -179,6 +179,12 @@ def build_markdown(native, wasi, pause_audit):
         lines.append(
             f"| `{wl}` | {WORKLOAD_DESC[wl]} | `{native['scheduled_rates'][wl]:,}` ops/s | `{wasi['scheduled_rates'][wl]:,}` ops/s |"
         )
+    alloc_wls = [wl for wl in native["workloads"] if wl != "control"]
+    r_alloc_rss = [n_idx[("saturation", wl, "ristretto-candidate-jit")]["metrics"]["process_peak_rss_mib"]["median"] for wl in alloc_wls]
+    g1_alloc_rss = [n_idx[("saturation", wl, "g1")]["metrics"]["process_peak_rss_mib"]["median"] for wl in alloc_wls]
+    zgc_alloc_rss = [n_idx[("saturation", wl, "zgc")]["metrics"]["process_peak_rss_mib"]["median"] for wl in alloc_wls]
+    g1_rss_ratios = [r / g for r, g in zip(r_alloc_rss, g1_alloc_rss) if g]
+    zgc_rss_ratios = [r / z for r, z in zip(r_alloc_rss, zgc_alloc_rss) if z]
     lines += [
         f"| `multi-thread` *(stress)* | {WORKLOAD_DESC['multi-thread']} | `1,000,000` ops/s | *(native multi-thread only)* |",
         f"| `fragmentation` *(stress)* | {WORKLOAD_DESC['fragmentation']} | `250,000` ops/s | `10,000` ops/s |",
@@ -187,7 +193,7 @@ def build_markdown(native, wasi, pause_audit):
         "",
         "- **Single-threaded mutator & low live-set ratio in the core 4 allocating workloads**: `allocation`, `roots`, `mixed`, and `reference-array` execute a single mutator thread and retain `<7%` of the 64 MiB heap (`~0.5 MiB` on `allocation`, `~1 MiB` on `roots`, up to `~4 MiB` on `mixed`/`reference-array`). These workloads primarily stress nursery allocation, write barriers, and young-generation reclamation rather than multi-thread coordination or old-generation compaction. `GcBench.java` also includes `multi-thread` (4 concurrent mutators) and `fragmentation` (`~20.5 MiB` / `~32%` live set with sparse old-gen survivors and densely written arrays) to stress those regimes explicitly (see Section 2).",
         "- **Sparse `reference-array` favors selective card-tracked re-zeroing**: `reference-array` writes only 2 of 4,097 slots (`values[0]` and `values[4096]`), which specifically rewards Ristretto's card-tracked selective re-zeroing of recycled 64 KiB LOS blocks. Dense reference-array writes across all cards (exercised by `fragmentation`) pay full zeroing cost.",
-        "- **`2×` heap commit / higher peak RSS tradeoff**: Ristretto's non-compacting Immix `Arena` reserves `2× max_heap_bytes` of virtual address space and retains up to `2× max_heap_bytes` of initialized blocks before `madvise` decommit to avoid repeated OS page faults during rapid block recycling. On a 64 MiB heap, this yields `101.7–149.4 MiB` whole-process peak RSS (`1.23–1.83×` OpenJDK G1's `81.8–95.1 MiB`, and `0.94–1.38×` ZGC's `108.5–108.8 MiB`).",
+        f"- **`2×` heap commit / higher peak RSS tradeoff**: Ristretto's non-compacting Immix `Arena` reserves `2× max_heap_bytes` of virtual address space and retains up to `2× max_heap_bytes` of initialized blocks before `madvise` decommit to avoid repeated OS page faults during rapid block recycling. On a {n_env['heap_mib']} MiB heap, this yields `{min(r_alloc_rss):.1f}–{max(r_alloc_rss):.1f} MiB` whole-process peak RSS on allocating workloads (`{min(g1_rss_ratios):.2f}–{max(g1_rss_ratios):.2f}×` OpenJDK G1's `{min(g1_alloc_rss):.1f}–{max(g1_alloc_rss):.1f} MiB`, and `{min(zgc_rss_ratios):.2f}–{max(zgc_rss_ratios):.2f}×` ZGC's `{min(zgc_alloc_rss):.1f}–{max(zgc_alloc_rss):.1f} MiB`).",
         "- **Pause metric comparability**: HotSpot's `-Xlog:gc*` logs **GC-phase global STW pauses** (which halt all mutators globally, omitting safepoint rendezvous time). Ristretto has **no global STW rendezvous by design**, so comparing HotSpot STW logs against a hardcoded `0 ms` for Ristretto would be misleading; instead, Section 1 reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us`)** and Section 2 reports per-kind mutator stalls from `--features pause-recorder`.",
     ]
 
@@ -218,12 +224,14 @@ def build_markdown(native, wasi, pause_audit):
         return n_idx[("saturation", wl, rt)]["metrics"]["throughput_ops_s"]["median"]
 
     alloc_r = sat_tp("allocation", "ristretto-candidate-jit")
+    roots_r = sat_tp("roots", "ristretto-candidate-jit")
     mixed_r = sat_tp("mixed", "ristretto-candidate-jit")
     refarr_r = sat_tp("reference-array", "ristretto-candidate-jit")
     lines += [
         "",
         "**Key saturation takeaways:**",
-        f"- On `allocation`, Ristretto reaches **{fmt_ops_compact(alloc_r)}** (**{fmt_ratio(alloc_r, sat_tp('allocation', 'g1'))} of G1**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah'))} Shenandoah**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah-gen'))} Gen Shenandoah**).",
+        f"- On `allocation`, Ristretto reaches **{fmt_ops_compact(alloc_r)}** (**{fmt_ratio(alloc_r, sat_tp('allocation', 'g1'))} of G1**, **{fmt_ratio(alloc_r, sat_tp('allocation', 'zgc'))} of ZGC**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah'))} Shenandoah**, **{fmt_factor(alloc_r, sat_tp('allocation', 'shenandoah-gen'))} Gen Shenandoah**).",
+        f"- On `roots` (16-node linked-list allocation + traversal with JIT write-barrier elision), Ristretto reaches **{fmt_ops_compact(roots_r)}** (**{fmt_ratio(roots_r, sat_tp('roots', 'g1'))} of G1**, **{fmt_ratio(roots_r, sat_tp('roots', 'zgc'))} of ZGC**, **{fmt_factor(roots_r, sat_tp('roots', 'shenandoah'))} Shenandoah**, **{fmt_factor(roots_r, sat_tp('roots', 'shenandoah-gen'))} Gen Shenandoah**).",
         f"- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **{fmt_ops_compact(mixed_r)}** — **{fmt_ratio(mixed_r, sat_tp('mixed', 'g1'))} of G1**, **{fmt_ratio(mixed_r, sat_tp('mixed', 'zgc'))} of ZGC**, **{fmt_ratio(mixed_r, sat_tp('mixed', 'parallel'))} of Parallel**, and **{fmt_factor(mixed_r, sat_tp('mixed', 'shenandoah'))}–{fmt_factor(mixed_r, sat_tp('mixed', 'shenandoah-gen'))} Shenandoah / Gen Shenandoah**.",
         f"- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **{fmt_ops_compact(refarr_r)}** — **{fmt_ratio(refarr_r, sat_tp('reference-array', 'g1'))} of G1**, **{fmt_ratio(refarr_r, sat_tp('reference-array', 'zgc'))} of ZGC**, and **{fmt_factor(refarr_r, sat_tp('reference-array', 'shenandoah'))}–{fmt_factor(refarr_r, sat_tp('reference-array', 'shenandoah-gen'))} Shenandoah** (see caveat above regarding sparse 2-slot writes).",
         "",
@@ -278,7 +286,7 @@ def build_markdown(native, wasi, pause_audit):
         if r_unfin >= 100:
             r_sat = sat_tp(wl, "ristretto-candidate-jit")
             lines.append(
-                f"- **`{wl}` @ {rate:,}/s**: Ristretto saturates at **{fmt_ops_compact(r_sat)}** (`{r_unfin:,.0f}` unfinished), reflecting barrier overhead on this pointer-write-dense loop (targeted for write-barrier elision in the follow-up JIT pass)."
+                f"- **`{wl}` @ {rate:,}/s**: Ristretto saturates at **{fmt_ops_compact(r_sat)}** (`{r_unfin:,.0f}` unfinished), below the offered rate on a {n_env['heap_mib']} MiB heap."
             )
             continue
         comps = []
@@ -343,8 +351,9 @@ def build_markdown(native, wasi, pause_audit):
     total_dropped = sum(x["dropped_events"] for x in audit_rows)
     all_complete = all(x["instrumented_capture_complete"] for x in audit_rows)
 
+    audit_cpus = f", pinned CPUs `{audit_env['cpus']}`" if audit_env.get("cpus") else ""
     audit_host_desc = (
-        f"`{audit_env.get('cpu_model', 'unknown')}`, `{audit_env.get('host', 'unknown')}`, "
+        f"`{audit_env.get('cpu_model', 'unknown')}`, `{audit_env.get('host', 'unknown')}`{audit_cpus}, "
         f"`{audit_env.get('heap_mib', 64)} MiB` heap, `{audit_env.get('workers', 2)}` GC workers, "
         f"runtime `{audit_env.get('runtime', 'ristretto-candidate-jit')}`, "
         f"`{audit_env.get('warmup_seconds', 2)}s` warmup + `{audit_env.get('measured_seconds', 5)}s` measured window, saturation"

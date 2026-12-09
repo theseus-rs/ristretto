@@ -65,27 +65,30 @@ and `Generational Shenandoah`).
   <img src="benchmarks/gc/results/graphs/memory_peak_rss.svg" alt="Ristretto vs OpenJDK 25 GC whole-process peak RSS memory">
 </p>
 
-| Workload (`GcBench.java`)                 |                  Ristretto Immix JIT |       OpenJDK 25 G1 | OpenJDK 25 ZGC (Gen) | Highlight                                                                             |
-|-------------------------------------------|-------------------------------------:|--------------------:|---------------------:|---------------------------------------------------------------------------------------|
-| `allocation` @ 10M/s (p99.9 / p99.99)     |                 **161.0 / 776.0 µs** | 1,824.0 / 3,648.0 µs |     173.0 / 483.0 µs | **11.3×** lower p99.9 than G1, **1.07×** lower than ZGC                               |
-| `mixed` @ 5M/s (p99.9 / p99.99)           |                  **54.0 / 302.0 µs** |   955.0 / 2,208.0 µs |   235.0 / 1,216.0 µs | **17.7×** lower p99.9 than G1, **4.35×** lower than ZGC                               |
-| `reference-array` @ 350k/s (p99.9/p99.99) |                  **26.0 / 157.0 µs** | 2,304.0 / 4,800.0 µs |   814.0 / 1,936.0 µs | **88.6×** lower p99.9 than G1, **31.3×** lower than ZGC                               |
-| `mixed` saturation throughput             |                     **12.10M ops/s** |         12.46M ops/s |         15.32M ops/s | **97.1%** of G1, **7.6×** Shenandoah                                                  |
-| `reference-array` saturation throughput   |                     **955.4k ops/s** |          1.53M ops/s |          0.82M ops/s | **116.8%** of ZGC, **8.4×** Shenandoah                                                |
-| `control` peak RSS (baseline)             |                             82.5 MiB |         **42.0 MiB** |             43.7 MiB | Whole-process RSS (VM, JIT, metadata, 64 MiB heap)                                    |
-| `allocation` peak RSS (saturation)        |                            111.5 MiB |         **83.0 MiB** |            108.3 MiB | 1.03× ZGC, 1.34× G1                                                                   |
-| `roots` peak RSS (saturation)             |                            112.1 MiB |         **83.5 MiB** |             97.0 MiB | 1.16× ZGC, 1.34× G1                                                                   |
-| `mixed` peak RSS (saturation)             |                            123.7 MiB |         **95.1 MiB** |            108.2 MiB | 1.14× ZGC, 1.30× G1                                                                   |
-| `reference-array` peak RSS (saturation)   |                            109.9 MiB |         **81.8 MiB** |            108.3 MiB | 1.01× ZGC, 1.34× G1                                                                   |
-| Max mutator stall vs. HotSpot GC STW*     | **0.17–0.18 ms** (`service_max_us`)  |  0.73–2.35 ms (STW)  |   0.02–0.03 ms (STW) | No global STW rendezvous by design; **0.44 ms** max sched response on `reference-array` |
-| WASM/WASI (`wasm32-wasip3`, 0 GC threads) | **131.0 µs** (`allocation` p99.9)    |                    — |                    — | **30/30** passed (`0` unfinished), **84.6–91.3 MiB** RSS (Wasmtime 51.0.0)            |
+| Workload (`GcBench.java`)                 |                  Ristretto Immix JIT |        OpenJDK 25 G1 | OpenJDK 25 ZGC (Gen) | Highlight                                                                               |
+|-------------------------------------------|-------------------------------------:|---------------------:|---------------------:|-----------------------------------------------------------------------------------------|
+| `allocation` @ 10M/s (p99.9 / p99.99)     |                  **52.0 / 553.0 µs** |   884.0 / 1,856.0 µs | 4,352.0 / 6,016.0 µs | **17.0×** lower p99.9 than G1, **83.7×** lower than ZGC                                 |
+| `roots` @ 5M/s (p99.9 / p99.99)           |                 **584.0 / 761.0 µs** | 1,696.0 / 2,080.0 µs |     155.0 / 546.0 µs | **2.90×** lower p99.9 than G1, **2.16×** lower than Parallel                            |
+| `mixed` @ 5M/s (p99.9 / p99.99)           |                  **47.0 / 527.0 µs** | 1,456.0 / 3,648.0 µs | 2,592.0 / 3,136.0 µs | **31.0×** lower p99.9 than G1, **55.1×** lower than ZGC                                 |
+| `reference-array` @ 350k/s (p99.9/p99.99) |                 **414.0 / 906.0 µs** | 2,240.0 / 4,544.0 µs | 3,264.0 / 4,352.0 µs | **5.41×** lower p99.9 than G1, **7.88×** lower than ZGC                                 |
+| `allocation` saturation throughput        |                     **24.00M ops/s** |         28.59M ops/s |         32.80M ops/s | **83.9%** of G1, **3.16×** Shenandoah                                                   |
+| `roots` saturation throughput             |                      **7.85M ops/s** |         17.86M ops/s |         17.51M ops/s | **43.9%** of G1, **1.33×** Shenandoah                                                   |
+| `mixed` saturation throughput             |                     **13.91M ops/s** |         12.02M ops/s |         13.38M ops/s | **115.7%** of G1, **103.9%** of ZGC, **7.68×** Shenandoah                               |
+| `reference-array` saturation throughput   |                     **732.5k ops/s** |          1.35M ops/s |         729.7k ops/s | **100.4%** of ZGC, **4.91×** Shenandoah                                                 |
+| `control` peak RSS (baseline)             |                             74.8 MiB |         **41.9 MiB** |             43.3 MiB | Whole-process RSS (VM, JIT, metadata, 64 MiB heap)                                      |
+| `allocation` peak RSS (saturation)        |                            108.1 MiB |         **83.4 MiB** |            108.6 MiB | 1.00× ZGC, 1.30× G1                                                                     |
+| `roots` peak RSS (saturation)             |                            130.9 MiB |         **83.7 MiB** |            109.0 MiB | 1.20× ZGC, 1.56× G1                                                                     |
+| `mixed` peak RSS (saturation)             |                            132.5 MiB |         **94.6 MiB** |            108.9 MiB | 1.22× ZGC, 1.40× G1                                                                     |
+| `reference-array` peak RSS (saturation)   |                            132.1 MiB |         **81.1 MiB** |            108.5 MiB | 1.22× ZGC, 1.63× G1                                                                     |
+| Max mutator stall vs. HotSpot GC STW*     | **0.17–1.39 ms** (`service_max_us`)  |  2.08–4.79 ms (STW)  |   0.02–0.03 ms (STW) | No global STW rendezvous by design; **1.09 ms** max sched response on `reference-array` |
+| WASM/WASI (`wasm32-wasip3`, 0 GC threads) | **94.0 µs** (`allocation` p99.9)     |                    — |                    — | **30/30** passed (`0` unfinished), **86.4–89.8 MiB** RSS (Wasmtime 51.0.0)              |
 
 *\* Methodology note: HotSpot rows report `-Xlog:gc*` GC-phase global STW pauses (omitting safepoint
 rendezvous), whereas Ristretto has no global STW rendezvous and instead incurs per-mutator stalls
 (`handshake_self_scan`, `allocation_assist`, `make_room_recovery`, measured via
 `--features pause-recorder`). The four core allocating workloads run a single mutator with `<7%`
 retained live set (`reference-array` writes 2 of 4,097 slots, favoring selective card-tracked
-re-zeroing) and trade `~1.3×` G1 peak RSS for low nursery tail latency; `GcBench.java` also includes
+re-zeroing) and trade `1.30–1.63×` G1 peak RSS for low nursery tail latency; `GcBench.java` also includes
 `multi-thread` and `fragmentation` (~32% live set, dense arrays) stress workloads.*
 
 See [benchmarks/gc/PERFORMANCE.md](benchmarks/gc/PERFORMANCE.md) for the complete dataset, all six

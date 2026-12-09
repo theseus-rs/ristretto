@@ -16,7 +16,7 @@ All charts below are vector SVGs generated directly from the recorded JSON datas
 | **Memory** | 61.5 GiB RAM | 61.5 GiB RAM |
 | **OS / Kernel** | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` |
 | **Rust Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
-| **OpenJDK** | `openjdk version "25.0.3" 2026-04-21 LTS` (OpenJDK Runtime Environment Corretto-25.0.3.9.1 (build 25.0.3+9-LTS)) | `openjdk version "25.0.3" 2026-04-21 LTS` |
+| **OpenJDK** | `openjdk version "25.0.5.1" 2026-11-17 LTS` (OpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)) | `openjdk version "25.0.5.1" 2026-11-17 LTS` |
 | **Wasmtime** | — | `wasmtime 51.0.0 (32656dc48 2026-11-20)` (`wasm32-wasip3`) |
 | **CPU Affinity** | Pinned Linux CPUs `[0, 2]` (`-XX:ActiveProcessorCount=2`) | Pinned Linux CPUs `[0, 2]` (`-XX:ActiveProcessorCount=2`) |
 | **Managed Heap Limit** | `64 MiB` (`-Xms64m -Xmx64m`) | `64 MiB` (`-Xms64m -Xmx64m`) |
@@ -55,7 +55,7 @@ All runtimes execute identical Java 8 bytecode compiled once with JDK 25 `javac 
 
 - **Single-threaded mutator & low live-set ratio in the core 4 allocating workloads**: `allocation`, `roots`, `mixed`, and `reference-array` execute a single mutator thread and retain `<7%` of the 64 MiB heap (`~0.5 MiB` on `allocation`, `~1 MiB` on `roots`, up to `~4 MiB` on `mixed`/`reference-array`). These workloads primarily stress nursery allocation, write barriers, and young-generation reclamation rather than multi-thread coordination or old-generation compaction. `GcBench.java` also includes `multi-thread` (4 concurrent mutators) and `fragmentation` (`~20.5 MiB` / `~32%` live set with sparse old-gen survivors and densely written arrays) to stress those regimes explicitly (see Section 2).
 - **Sparse `reference-array` favors selective card-tracked re-zeroing**: `reference-array` writes only 2 of 4,097 slots (`values[0]` and `values[4096]`), which specifically rewards Ristretto's card-tracked selective re-zeroing of recycled 64 KiB LOS blocks. Dense reference-array writes across all cards (exercised by `fragmentation`) pay full zeroing cost.
-- **`2×` heap commit / higher peak RSS tradeoff**: Ristretto's non-compacting Immix `Arena` reserves `2× max_heap_bytes` of virtual address space and retains up to `2× max_heap_bytes` of initialized blocks before `madvise` decommit to avoid repeated OS page faults during rapid block recycling. On a 64 MiB heap, this yields `101.7–149.4 MiB` whole-process peak RSS (`1.23–1.83×` OpenJDK G1's `81.8–95.1 MiB`, and `0.94–1.38×` ZGC's `108.5–108.8 MiB`).
+- **`2×` heap commit / higher peak RSS tradeoff**: Ristretto's non-compacting Immix `Arena` reserves `2× max_heap_bytes` of virtual address space and retains up to `2× max_heap_bytes` of initialized blocks before `madvise` decommit to avoid repeated OS page faults during rapid block recycling. On a 64 MiB heap, this yields `108.1–132.5 MiB` whole-process peak RSS on allocating workloads (`1.30–1.63×` OpenJDK G1's `81.1–94.6 MiB`, and `1.00–1.22×` ZGC's `108.5–109.0 MiB`).
 - **Pause metric comparability**: HotSpot's `-Xlog:gc*` logs **GC-phase global STW pauses** (which halt all mutators globally, omitting safepoint rendezvous time). Ristretto has **no global STW rendezvous by design**, so comparing HotSpot STW logs against a hardcoded `0 ms` for Ristretto would be misleading; instead, Section 1 reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us`)** and Section 2 reports per-kind mutator stalls from `--features pause-recorder`.
 
 ---
@@ -68,16 +68,17 @@ All runtimes execute identical Java 8 bytecode compiled once with JDK 25 `javac 
 
 | Workload | Ristretto Immix JIT | Serial | Parallel | G1 | ZGC (Gen) | Shenandoah | Shenandoah (Gen) | Ristretto vs G1 | Ristretto vs ZGC |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `control` | **27,663,342** | 38,486,765 | 38,677,194 | 38,309,383 | 38,397,383 | 38,390,374 | 38,570,232 | **72.2%** | **72.0%** |
-| `allocation` | **19,403,109** | 37,357,246 | 36,185,933 | 29,034,895 | 35,725,496 | 5,856,457 | 5,643,247 | **66.8%** | **54.3%** |
-| `roots` | **3,214,189** | 18,110,893 | 17,926,028 | 18,650,779 | 19,005,330 | 3,996,642 | 4,065,646 | **17.2%** | **16.9%** |
-| `mixed` | **12,099,682** | 16,851,983 | 15,130,736 | 12,463,607 | 15,320,462 | 1,585,367 | 1,598,257 | **97.1%** | **79.0%** |
-| `reference-array` | **955,439** | 2,376,963 | 1,850,649 | 1,533,152 | 817,682 | 114,087 | 122,578 | **62.3%** | **116.8%** |
+| `control` | **23,510,335** | 38,493,767 | 38,753,795 | 38,721,794 | 38,763,043 | 38,849,266 | 38,472,706 | **60.7%** | **60.7%** |
+| `allocation` | **23,995,223** | 35,514,142 | 34,414,957 | 28,585,799 | 32,797,287 | 7,593,760 | 4,976,314 | **83.9%** | **73.2%** |
+| `roots` | **7,849,603** | 17,551,353 | 17,632,221 | 17,862,463 | 17,508,121 | 5,899,256 | 4,570,726 | **43.9%** | **44.8%** |
+| `mixed` | **13,907,205** | 16,364,804 | 15,431,124 | 12,017,975 | 13,384,904 | 1,811,944 | 1,063,247 | **115.7%** | **103.9%** |
+| `reference-array` | **732,514** | 2,275,039 | 1,852,719 | 1,346,400 | 729,675 | 149,125 | 92,633 | **54.4%** | **100.4%** |
 
 **Key saturation takeaways:**
-- On `allocation`, Ristretto reaches **19.40M ops/s** (**66.8% of G1**, **3.31× Shenandoah**, **3.44× Gen Shenandoah**).
-- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **12.10M ops/s** — **97.1% of G1**, **79.0% of ZGC**, **80.0% of Parallel**, and **7.63×–7.57× Shenandoah / Gen Shenandoah**.
-- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **955.4k ops/s** — **62.3% of G1**, **116.8% of ZGC**, and **8.37×–7.79× Shenandoah** (see caveat above regarding sparse 2-slot writes).
+- On `allocation`, Ristretto reaches **24.00M ops/s** (**83.9% of G1**, **73.2% of ZGC**, **3.16× Shenandoah**, **4.82× Gen Shenandoah**).
+- On `roots` (16-node linked-list allocation + traversal with JIT write-barrier elision), Ristretto reaches **7.85M ops/s** (**43.9% of G1**, **44.8% of ZGC**, **1.33× Shenandoah**, **1.72× Gen Shenandoah**).
+- On `mixed` (Immix line recycling + 1 MiB LOS), Ristretto achieves **13.91M ops/s** — **115.7% of G1**, **103.9% of ZGC**, **90.1% of Parallel**, and **7.68×–13.1× Shenandoah / Gen Shenandoah**.
+- On `reference-array` (4,097-element sparse LOS `Object[]`), selective card-tracked LOS re-zeroing delivers **732.5k ops/s** — **54.4% of G1**, **100.4% of ZGC**, and **4.91×–7.91× Shenandoah** (see caveat above regarding sparse 2-slot writes).
 
 ### Scheduled-Arrival Tail Latency (`rate > 0`, µs — lower is better)
 
@@ -89,18 +90,18 @@ Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 indep
 
 | Workload @ Rate | Ristretto Immix JIT | Serial | Parallel | G1 | ZGC (Gen) | Shenandoah | Shenandoah (Gen) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `control` @ 10,000,000/s | **5.0 / 166.0** | 28.0 / 436.0 | 66.0 / 634.0 | 54.0 / 643.0 | 26.0 / 380.0 | 63.0 / 664.0 | 16.0 / 514.0 |
-| `allocation` @ 10,000,000/s | **161.0 / 776.0** | 297.0 / 1,472.0 | 1,168.0 / 2,624.0 | 1,824.0 / 3,648.0 | 173.0 / 483.0 | 2,260,992 / 2,260,992 (22,357,822 unfin) | 2,326,528 / 2,326,528 (23,183,981 unfin) |
-| `roots` @ 5,000,000/s | **1,851,392 / 1,851,392 (9,230,504 unfin)** | 511.0 / 1,072.0 | 1,360.0 / 3,040.0 | 2,240.0 / 3,520.0 | 105.0 / 189.0 | 1,040,384 / 1,040,384 (5,189,215 unfin) | 925,696 / 925,696 (4,570,927 unfin) |
-| `mixed` @ 5,000,000/s | **54.0 / 302.0** | 3,392.0 / 3,648.0 | 2,240.0 / 2,976.0 | 955.0 / 2,208.0 | 235.0 / 1,216.0 | 3,440,640 / 3,440,640 (17,134,532 unfin) | 3,440,640 / 3,440,640 (17,199,828 unfin) |
-| `reference-array` @ 350,000/s | **26.0 / 157.0** | 423.0 / 2,144.0 | 956.0 / 3,040.0 | 2,304.0 / 4,800.0 | 814.0 / 1,936.0 | 3,375,104 / 3,375,104 (1,172,917 unfin) | 3,211,264 / 3,211,264 (1,119,862 unfin) |
+| `control` @ 10,000,000/s | **88.0 / 605.0** | 82.0 / 714.0 | 109.0 / 1,344.0 | 73.0 / 728.0 | 81.0 / 822.0 | 589.0 / 1,712.0 | 212.0 / 1,424.0 |
+| `allocation` @ 10,000,000/s | **52.0 / 553.0** | 1,168.0 / 1,648.0 | 1,136.0 / 2,560.0 | 884.0 / 1,856.0 | 4,352.0 / 6,016.0 | 1,441,792 / 1,441,792 (14,372,834 unfin) | 2,588,672 / 2,588,672 (25,812,876 unfin) |
+| `roots` @ 5,000,000/s | **584.0 / 761.0** | 658.0 / 2,272.0 | 1,264.0 / 3,104.0 | 1,696.0 / 2,080.0 | 155.0 / 546.0 | 90,112 / 92,160 (148,461 unfin) | 491,520 / 491,520 (2,449,227 unfin) |
+| `mixed` @ 5,000,000/s | **47.0 / 527.0** | 4,032.0 / 5,824.0 (476 unfin) | 3,232.0 / 5,120.0 | 1,456.0 / 3,648.0 | 2,592.0 / 3,136.0 | 3,309,568 / 3,309,568 (16,440,932 unfin) | 3,964,928 / 3,964,928 (19,750,711 unfin) |
+| `reference-array` @ 350,000/s | **414.0 / 906.0** | 1,184.0 / 2,912.0 | 1,392.0 / 3,264.0 | 2,240.0 / 4,544.0 | 3,264.0 / 4,352.0 | 2,949,120 / 2,949,120 (1,032,112 unfin) | 3,670,016 / 3,670,016 (1,278,960 unfin) |
 
 **Key tail-latency takeaways:**
-- **`control` @ 10,000,000/s**: Ristretto completes 100% of offered arrivals at **5.0 µs p99.9 / 166.0 µs p99.99** — **10.8× lower p99.9 than G1** (54.0 µs), **5.20× lower than ZGC** (26.0 µs), **5.60× lower than Serial** and **13.2× lower than Parallel**.
-- **`allocation` @ 10,000,000/s**: Ristretto completes 100% of offered arrivals at **161.0 µs p99.9 / 776.0 µs p99.99** — **11.3× lower p99.9 than G1** (1,824.0 µs), **1.07× lower than ZGC** (173.0 µs), **1.84× lower than Serial** and **7.25× lower than Parallel**.
-- **`roots` @ 5,000,000/s**: Ristretto saturates at **3.21M ops/s** (`9,230,504` unfinished), reflecting barrier overhead on this pointer-write-dense loop (targeted for write-barrier elision in the follow-up JIT pass).
-- **`mixed` @ 5,000,000/s**: Ristretto completes 100% of offered arrivals at **54.0 µs p99.9 / 302.0 µs p99.99** — **17.7× lower p99.9 than G1** (955.0 µs), **4.35× lower than ZGC** (235.0 µs), **62.8× lower than Serial** and **41.5× lower than Parallel**.
-- **`reference-array` @ 350,000/s**: Ristretto completes 100% of offered arrivals at **26.0 µs p99.9 / 157.0 µs p99.99** — **88.6× lower p99.9 than G1** (2,304.0 µs), **31.3× lower than ZGC** (814.0 µs), **16.3× lower than Serial** and **36.8× lower than Parallel**.
+- **`control` @ 10,000,000/s**: Ristretto completes 100% of offered arrivals at **88.0 µs p99.9 / 605.0 µs p99.99** — G1 73.0 µs, ZGC 81.0 µs.
+- **`allocation` @ 10,000,000/s**: Ristretto completes 100% of offered arrivals at **52.0 µs p99.9 / 553.0 µs p99.99** — **17.0× lower p99.9 than G1** (884.0 µs), **83.7× lower than ZGC** (4,352.0 µs), **22.5× lower than Serial** and **21.8× lower than Parallel**.
+- **`roots` @ 5,000,000/s**: Ristretto completes 100% of offered arrivals at **584.0 µs p99.9 / 761.0 µs p99.99** — **2.90× lower p99.9 than G1** (1,696.0 µs), ZGC 155.0 µs, **1.13× lower than Serial** and **2.16× lower than Parallel**.
+- **`mixed` @ 5,000,000/s**: Ristretto completes 100% of offered arrivals at **47.0 µs p99.9 / 527.0 µs p99.99** — **31.0× lower p99.9 than G1** (1,456.0 µs), **55.1× lower than ZGC** (2,592.0 µs), **85.8× lower than Serial** and **68.8× lower than Parallel**.
+- **`reference-array` @ 350,000/s**: Ristretto completes 100% of offered arrivals at **414.0 µs p99.9 / 906.0 µs p99.99** — **5.41× lower p99.9 than G1** (2,240.0 µs), **7.88× lower than ZGC** (3,264.0 µs), **2.86× lower than Serial** and **3.36× lower than Parallel**.
 
 ### Throughput vs. Tail-Latency Frontier
 
@@ -112,13 +113,13 @@ Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 indep
 
 | Workload | Ristretto RSS / GCs / Max Mutator Stall* | Serial RSS / Max GC Pause† | Parallel RSS / Max GC Pause† | G1 RSS / Max GC Pause† | ZGC RSS / Max GC Pause† | Shenandoah RSS / Max GC Pause† | Gen Shenandoah RSS / Max GC Pause† |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `control` | **82.5 MiB** / 0 / **0.17 ms** | 40.6 MiB / 0.000 ms | 41.0 MiB / 0.000 ms | 42.0 MiB / 0.000 ms | 43.7 MiB / 0.000 ms | 43.4 MiB / 0.000 ms | 43.5 MiB / 0.000 ms |
-| `allocation` | **111.5 MiB** / 1,618 / **0.18 ms** | 59.4 MiB / 0.407 ms | 62.6 MiB / 0.671 ms | 83.0 MiB / 0.725 ms | 108.3 MiB / 0.028 ms | 103.9 MiB / 0.143 ms | 108.9 MiB / 0.695 ms |
-| `roots` | **112.1 MiB** / 472 / **0.18 ms** | 60.2 MiB / 0.742 ms | 63.3 MiB / 1.505 ms | 83.5 MiB / 1.374 ms | 97.0 MiB / 0.030 ms | 103.7 MiB / 1.306 ms | 108.4 MiB / 0.683 ms |
-| `mixed` | **123.7 MiB** / 5,136 / **0.18 ms** | 102.7 MiB / 3.649 ms | 63.1 MiB / 1.476 ms | 95.1 MiB / 2.347 ms | 108.2 MiB / 0.027 ms | 105.5 MiB / 5.903 ms | 109.1 MiB / 1.818 ms |
-| `reference-array` | **109.9 MiB** / 19,437 / **0.18 ms** | 59.7 MiB / 0.414 ms | 63.0 MiB / 2.002 ms | 81.8 MiB / 0.918 ms | 108.3 MiB / 0.020 ms | 104.1 MiB / 6.161 ms | 107.3 MiB / 1.657 ms |
+| `control` | **74.8 MiB** / 0 / **0.17 ms** | 40.8 MiB / 0.000 ms | 41.2 MiB / 0.000 ms | 41.9 MiB / 0.000 ms | 43.3 MiB / 0.000 ms | 43.5 MiB / 0.000 ms | 44.0 MiB / 0.000 ms |
+| `allocation` | **108.1 MiB** / 1,807 / **0.21 ms** | 59.8 MiB / 0.414 ms | 62.9 MiB / 1.274 ms | 83.4 MiB / 2.246 ms | 108.6 MiB / 0.029 ms | 104.9 MiB / 1.695 ms | 109.0 MiB / 0.722 ms |
+| `roots` | **130.9 MiB** / 1,099 / **0.54 ms** | 60.5 MiB / 0.801 ms | 63.6 MiB / 2.004 ms | 83.7 MiB / 2.083 ms | 109.0 MiB / 0.029 ms | 105.5 MiB / 3.144 ms | 110.4 MiB / 1.564 ms |
+| `mixed` | **132.5 MiB** / 5,415 / **1.35 ms** | 102.4 MiB / 5.287 ms | 63.3 MiB / 2.438 ms | 94.6 MiB / 2.288 ms | 108.9 MiB / 0.018 ms | 105.7 MiB / 1.489 ms | 109.2 MiB / 0.831 ms |
+| `reference-array` | **132.1 MiB** / 17,521 / **1.39 ms** | 59.7 MiB / 0.450 ms | 62.7 MiB / 2.008 ms | 81.1 MiB / 4.787 ms | 108.5 MiB / 0.029 ms | 105.9 MiB / 2.234 ms | 107.6 MiB / 0.622 ms |
 
-*\* Ristretto has **no global STW rendezvous by design**; this column reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us` median across forks)**: **0.18 ms** on `roots`, **0.18 ms** on `mixed`, and **0.18 ms** on `reference-array` saturation (and **0.44 ms** max scheduled-arrival response on `reference-array` @ 350k/s). This includes per-mutator handshake self-scans, proportional allocation assists, `100%` occupancy `make_room` recovery, and OS scheduling jitter.*
+*\* Ristretto has **no global STW rendezvous by design**; this column reports Ristretto's actual **max observed single-operation mutator stall (`service_max_us` median across forks)**: **0.54 ms** on `roots`, **1.35 ms** on `mixed`, and **1.39 ms** on `reference-array` saturation (and **1.09 ms** max scheduled-arrival response on `reference-array` @ 350k/s). This includes per-mutator handshake self-scans, proportional allocation assists, `100%` occupancy `make_room` recovery, and OS scheduling jitter.*
 
 *† HotSpot columns report `-Xlog:gc*` **GC-phase STW pause maxima** (global stop-the-world pauses halting all mutator threads, excluding time-to-safepoint rendezvous).*
 
@@ -126,7 +127,7 @@ Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 indep
 
 ## 2. Mutator Stall Telemetry Audit (`--features pause-recorder`)
 
-Captured with the cross-platform `ristretto-mutator-stall-v3` recorder (`Apple M3 Max`, `macOS-27.2.1-arm64-arm-64bit-Mach-O`, `64 MiB` heap, `2` GC workers, runtime `ristretto-candidate-jit`, `2s` warmup + `5s` measured window, saturation).
+Captured with the cross-platform `ristretto-mutator-stall-v3` recorder (`Intel(R) Core(TM) i9-14900`, `Linux-7.0.0-44-generic-x86_64-with-glibc2.43`, pinned CPUs `[0, 2]`, `64 MiB` heap, `2` GC workers, runtime `ristretto-candidate-jit`, `2s` warmup + `5s` measured window, saturation).
 
 Ristretto has **no global STW rendezvous by design** (`global_stw_rendezvous_by_design = false`), so mutators never wait on each other at global safepoints. Instead, `--features pause-recorder` instruments the **three concrete per-mutator GC stall sources**:
 - **`handshake_self_scan`**: mutator time spent acknowledging a thread-local handshake and scanning its own stack/handle/SATB roots (`handshake.rs` / `tlab.rs`).
@@ -135,13 +136,13 @@ Ristretto has **no global STW rendezvous by design** (`global_stw_rendezvous_by_
 
 | Workload | Measured Window (s) | Measured GCs | Lifetime GCs | Handshake Self-Scans (`count (p99 / max)`) | Allocation Assists (`count (p99 / max)`) | `make_room` Recoveries (`count (p99 / max)`) | Max Op `service_max` | Dropped | Complete |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `allocation` | 5 | 720 | 1,207 | 2,414 (1.3 µs / 5.4 µs) | 0 | 0 | 0.13 ms | 0 | `True` |
-| `roots` | 5 | 690 | 1,025 | 2,050 (1.3 µs / 7.2 µs) | 0 | 0 | 0.13 ms | 0 | `True` |
-| `mixed` | 5 | 3,636 | 5,294 | 10,588 (958 ns / 5.6 µs) | 0 | 0 | 0.17 ms | 0 | `True` |
-| `reference-array` | 5 | 17,102 | 23,714 | 41,311 (458 ns / 6.6 µs) | 0 | 1 (647.7 µs / 647.7 µs) | 0.20 ms | 0 | `True` |
-| `multi-thread` | 5 | 1,092 | 1,670 | 6,201 (3.8 µs / 34.3 µs) | 0 | 0 | 0.16 ms | 0 | `True` |
-| `fragmentation` | 5 | 8,485 | 11,955 | 21,493 (541 ns / 5.7 µs) | 0 | 0 | 0.18 ms | 0 | `True` |
-| **Total** | **30** | **31,725** | **44,865** | **84,057** | **0** | **1** | — | **0** | **`True`** |
+| `allocation` | 5 | 1,255 | 1,780 | 3,560 (650 ns / 25.1 µs) | 0 | 0 | 0.17 ms | 0 | `True` |
+| `roots` | 5 | 720 | 1,033 | 2,064 (791 ns / 3.1 µs) | 0 | 0 | 3.00 ms | 0 | `True` |
+| `mixed` | 5 | 3,406 | 4,830 | 9,660 (596 ns / 13.6 µs) | 38 (3.79 ms / 3.79 ms) | 0 | 3.79 ms | 0 | `True` |
+| `reference-array` | 5 | 13,175 | 18,539 | 33,096 (408 ns / 4.5 µs) | 0 | 0 | 0.19 ms | 0 | `True` |
+| `multi-thread` | 5 | 357 | 497 | 3,753 (766 ns / 4.7 µs) | 2,840 (18.86 ms / 48.11 ms) | 7 (36.49 ms / 36.49 ms) | 33.47 ms | 0 | `True` |
+| `fragmentation` | 5 | 4,224 | 6,003 | 10,840 (509 ns / 11.0 µs) | 0 | 0 | 1.03 ms | 0 | `True` |
+| **Total** | **30** | **23,137** | **32,682** | **62,973** | **2,878** | **7** | — | **0** | **`True`** |
 
 *Per-kind stall columns cover the full instrumented collector lifetime (including warmup and teardown, e.g., any warmup `make_room_recovery`), while `Max Op service_max` covers the measured Java window.*
 
@@ -157,11 +158,11 @@ WebAssembly targets (`wasm32-wasip3` under `wasmtime 51.0.0 (32656dc48 2026-11-2
 
 | Workload | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `control` | **239,055** | 413,022 | 5,633,881 | 5,708,698 | 5,976,469 | 5,853,456 | 5,380,923 | 5,444,628 |
-| `allocation` | **201,665** | 346,667 | 4,494,947 | 4,466,346 | 4,605,215 | 4,472,717 | 4,120,594 | 4,332,468 |
-| `roots` | **42,121** | 57,089 | 1,606,292 | 1,612,745 | 1,655,678 | 1,602,701 | 1,572,332 | 1,552,969 |
-| `mixed` | **187,244** | 329,486 | 3,532,111 | 3,602,354 | 3,480,925 | 3,522,056 | 1,133,454 | 1,036,936 |
-| `reference-array` | **95,935** | 159,492 | 1,554,575 | 1,381,975 | 1,134,081 | 664,183 | 107,246 | 109,620 |
+| `control` | **212,082** | 310,376 | 5,675,344 | 5,733,863 | 6,001,346 | 5,776,539 | 5,477,122 | 5,795,573 |
+| `allocation` | **178,259** | 274,660 | 4,422,940 | 4,405,470 | 4,568,879 | 4,335,044 | 4,186,024 | 4,432,975 |
+| `roots` | **38,710** | 48,211 | 1,592,294 | 1,582,312 | 1,654,788 | 1,599,899 | 1,580,466 | 1,580,081 |
+| `mixed` | **167,271** | 262,139 | 3,552,484 | 3,624,835 | 3,457,294 | 3,402,972 | 1,297,318 | 981,551 |
+| `reference-array` | **80,386** | 132,104 | 1,573,358 | 1,426,219 | 1,125,673 | 668,886 | 137,852 | 112,557 |
 
 ### Scheduled-Arrival Tail Latency (`rate > 0`, µs — lower is better)
 
@@ -173,20 +174,20 @@ Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 indep
 
 | Workload @ Rate | Ristretto WASI (`wasm32-wasip3`) | Ristretto Native (Interp) | Serial (`-Xint`) | Parallel (`-Xint`) | G1 (`-Xint`) | ZGC (`-Xint`) | Shenandoah (`-Xint`) | Shenandoah Gen (`-Xint`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `control` @ 100,000/s | **12.0 / 112.0** | 5.0 / 69.0 | 3.0 / 74.0 | 3.0 / 79.0 | 3.0 / 35.0 | 3.0 / 72.0 | 3.0 / 30.0 | 2.0 / 9.0 |
-| `allocation` @ 100,000/s | **131.0 / 186.0** | 8.0 / 110.0 | 9.0 / 631.0 | 6.0 / 346.0 | 3.0 / 243.0 | 8.0 / 113.0 | 3.0 / 89.0 | 3.0 / 66.0 |
-| `roots` @ 20,000/s | **80.0 / 166.0** | 52.0 / 656.0 | 3.0 / 211.0 | 10.0 / 923.0 | 3.0 / 727.0 | 85.0 / 1,136.0 | 5.0 / 51.0 | 5.0 / 266.0 |
-| `mixed` @ 80,000/s | **259.0 / 531.0** | 31.0 / 77.0 | 275.0 / 457.0 | 304.0 / 611.0 | 160.0 / 819.0 | 75.0 / 192.0 | 30.0 / 110.0 | 47.0 / 139.0 |
-| `reference-array` @ 40,000/s | **308.0 / 377.0** | 14.0 / 73.0 | 234.0 / 309.0 | 419.0 / 722.0 | 312.0 / 1,040.0 | 89.0 / 190.0 | 354.0 / 997.0 | 46.0 / 147.0 |
+| `control` @ 100,000/s | **8.0 / 108.0** | 6.0 / 81.0 | 2.0 / 44.0 | 2.0 / 60.0 | 2.0 / 70.0 | 2.0 / 78.0 | 2.0 / 67.0 | 2.0 / 19.0 |
+| `allocation` @ 100,000/s | **94.0 / 174.0** | 9.0 / 112.0 | 3.0 / 180.0 | 3.0 / 310.0 | 3.0 / 221.0 | 9.0 / 129.0 | 3.0 / 111.0 | 3.0 / 58.0 |
+| `roots` @ 20,000/s | **62.0 / 141.0** | 35.0 / 148.0 | 3.0 / 337.0 | 4.0 / 390.0 | 3.0 / 23.0 | 47.0 / 1,296.0 | 4.0 / 37.0 | 3.0 / 42.0 |
+| `mixed` @ 80,000/s | **63.0 / 137.0** | 33.0 / 101.0 | 252.0 / 426.0 | 311.0 / 562.0 | 126.0 / 709.0 | 62.0 / 187.0 | 31.0 / 117.0 | 41.0 / 782.0 |
+| `reference-array` @ 40,000/s | **290.0 / 418.0** | 16.0 / 88.0 | 252.0 / 323.0 | 400.0 / 575.0 | 336.0 / 771.0 | 98.0 / 194.0 | 186.0 / 973.0 | 122.0 / 899.0 |
 
 **Key WASM/WASI (`wasm32-wasip3`) takeaways:**
-- **Complete `wasm32-wasip3` execution (30/30 WASI runs passed)** with `0` unfinished scheduled operations and cooperative GC active across allocating workloads (`14`–`1,045` collections/run in saturation).
+- **Complete `wasm32-wasip3` execution (30/30 WASI runs passed)** with `0` unfinished scheduled operations and cooperative GC active across allocating workloads (`24`–`1,546` collections/run in saturation).
 - **Cooperative single-threaded tail latency (`workers = 0`)**:
-  - `allocation` @ 100,000/s: **131.0 µs p99.9 / 186.0 µs p99.99**.
-  - `mixed` @ 80,000/s: **259.0 µs p99.9 / 531.0 µs p99.99**.
-  - `reference-array` @ 40,000/s: **308.0 µs p99.9 / 377.0 µs p99.99**.
-- **Max observed WASI cooperative mutator stalls (`service_max_us`, saturation)**: **0.03–0.42 ms** across all 5 workloads.
-- Across all 5 workloads, `wasm-candidate` delivers **57–74%** of native interpreted Ristretto throughput inside Wasmtime while holding Peak RSS to **84.6–91.3 MiB** (including the Wasmtime runtime).
+  - `allocation` @ 100,000/s: **94.0 µs p99.9 / 174.0 µs p99.99**.
+  - `mixed` @ 80,000/s: **63.0 µs p99.9 / 137.0 µs p99.99**.
+  - `reference-array` @ 40,000/s: **290.0 µs p99.9 / 418.0 µs p99.99**.
+- **Max observed WASI cooperative mutator stalls (`service_max_us`, saturation)**: **0.11–0.19 ms** across all 5 workloads.
+- Across all 5 workloads, `wasm-candidate` delivers **61–80%** of native interpreted Ristretto throughput inside Wasmtime while holding Peak RSS to **86.4–89.8 MiB** (including the Wasmtime runtime).
 
 ### WASM/WASI Throughput vs. Tail-Latency & Peak RSS
 
@@ -196,11 +197,11 @@ Values are **arrival-to-completion p99.9 / p99.99 (µs)** medians across 3 indep
 
 | Workload | Ristretto WASI RSS / GCs / Max Stall | Ristretto Native Interp RSS / GCs / Max Stall | Serial `-Xint` RSS | Parallel `-Xint` RSS | G1 `-Xint` RSS | ZGC `-Xint` RSS | Shenandoah `-Xint` RSS | Gen Shenandoah `-Xint` RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `control` | **84.6 MiB** / 2 / 0.03 ms | 51.4 MiB / 0 / 0.17 ms | 35.5 MiB | 35.6 MiB | 36.3 MiB | 37.1 MiB | 37.7 MiB | 38.1 MiB |
-| `allocation` | **88.2 MiB** / 55 / 0.19 ms | 79.4 MiB / 51 / 0.17 ms | 54.0 MiB | 56.9 MiB | 77.1 MiB | 99.6 MiB | 97.8 MiB | 100.2 MiB |
-| `roots` | **87.3 MiB** / 14 / 0.25 ms | 68.9 MiB / 11 / 0.18 ms | 54.2 MiB | 57.2 MiB | 75.8 MiB | 100.1 MiB | 97.9 MiB | 99.7 MiB |
-| `mixed` | **91.3 MiB** / 477 / 0.42 ms | 86.1 MiB / 296 / 0.17 ms | 96.7 MiB | 58.6 MiB | 88.4 MiB | 100.8 MiB | 98.4 MiB | 101.7 MiB |
-| `reference-array` | **85.5 MiB** / 1,045 / 0.30 ms | 85.6 MiB / 2,519 / 0.52 ms | 53.6 MiB | 56.6 MiB | 75.3 MiB | 101.6 MiB | 97.2 MiB | 101.7 MiB |
+| `control` | **86.6 MiB** / 2 / 0.11 ms | 53.2 MiB / 0 / 0.34 ms | 35.3 MiB | 35.6 MiB | 36.3 MiB | 37.0 MiB | 37.7 MiB | 38.0 MiB |
+| `allocation` | **88.3 MiB** / 80 / 0.16 ms | 81.5 MiB / 47 / 0.17 ms | 53.8 MiB | 56.8 MiB | 77.3 MiB | 99.6 MiB | 98.3 MiB | 102.0 MiB |
+| `roots` | **87.7 MiB** / 24 / 0.19 ms | 71.3 MiB / 9 / 0.19 ms | 54.3 MiB | 57.4 MiB | 75.8 MiB | 100.1 MiB | 98.0 MiB | 99.9 MiB |
+| `mixed` | **89.8 MiB** / 434 / 0.18 ms | 88.0 MiB / 195 / 0.26 ms | 97.0 MiB | 57.3 MiB | 88.4 MiB | 101.5 MiB | 98.9 MiB | 102.3 MiB |
+| `reference-array` | **86.4 MiB** / 1,546 / 0.19 ms | 62.7 MiB / 1,856 / 0.38 ms | 53.8 MiB | 56.4 MiB | 74.9 MiB | 101.6 MiB | 97.4 MiB | 101.6 MiB |
 
 ---
 
