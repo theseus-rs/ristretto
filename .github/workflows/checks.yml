@@ -42,10 +42,10 @@ jobs:
 
       - name: Audit dependencies
         run: |
+          # Keep ignored IDs synchronized with `[advisories].ignore` in `deny.toml`.
           cargo audit \
             --ignore RUSTSEC-2024-0384 \
-            --ignore RUSTSEC-2026-0192 \
-            --ignore RUSTSEC-2026-0235
+            --ignore RUSTSEC-2026-0192
 
-      - name: Check licenses
-        run: cargo deny check --allow duplicate
+      - name: Check dependencies and licenses
+        run: cargo deny check

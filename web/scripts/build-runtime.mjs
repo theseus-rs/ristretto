@@ -34,7 +34,6 @@ if (!process.argv.includes('--skip-rust')) {
     {
       env: {
         ...process.env,
-        RUSTC_BOOTSTRAP: '1',
         CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS: '-C link-arg=-zstack-size=8388608',
       },
     },

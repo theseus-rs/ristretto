@@ -15,8 +15,6 @@ jobs:
   fuzz:
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
-    env:
-      RUSTC_BOOTSTRAP: 1
     strategy:
       fail-fast: false
       matrix:
@@ -91,9 +89,9 @@ jobs:
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
+      - name: Install Rust nightly
+        run: rustup toolchain install nightly --no-self-update
       - name: Install cargo fuzz
-        run: cargo install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz
       - name: Fuzz Tests
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=600 -rss_limit_mb=8192 ${{ matrix.option }}
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -rss_limit_mb=8192 ${{ matrix.option }}

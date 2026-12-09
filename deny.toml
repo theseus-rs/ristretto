@@ -6,6 +6,8 @@ targets = [
     { triple = "aarch64-apple-darwin" },
     { triple = "aarch64-unknown-linux-gnu" },
     { triple = "aarch64-unknown-linux-musl" },
+    { triple = "wasm32-unknown-unknown" },
+    { triple = "wasm32-wasip3" },
     { triple = "x86_64-apple-darwin" },
     { triple = "x86_64-pc-windows-msvc" },
     { triple = "x86_64-unknown-linux-gnu" },
@@ -29,13 +31,18 @@ allow = [
     "Zlib",
 ]
 
+# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+# Keep ignored IDs synchronized with the `cargo audit` step in `.github/workflows/checks.yml`.
 [advisories]
 ignore = [
+    { id = "RUSTSEC-2024-0384", reason = "Unmaintained instant is a wasm32-non-WASI dependency of fastrand 1.9 (pulled in via wstd -> futures-lite 1.13 for WASI); never compiled into WASI binaries, and no patched fastrand 1.x release is available." },
     { id = "RUSTSEC-2026-0192", reason = "Unmaintained ttf-parser is required by Plotters for interpreter benchmark PNG charts; no patched version is available." },
 ]
 
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]
-multiple-versions = "deny"
+# Transitive dependencies pull in multiple versions of shared crates
+# (matches `multiple_crate_versions = "allow"` in Cargo.toml).
+multiple-versions = "allow"
 wildcards = "allow"
 deny = []

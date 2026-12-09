@@ -204,7 +204,6 @@ jobs:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
-          RUSTC_BOOTSTRAP: 1
           RUST_LOG: info
         run: |
           cargo clippy --workspace --tests --target wasm32-wasip3 -- -D warnings
@@ -229,7 +228,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
-          RUSTC_BOOTSTRAP: 1
           CARGO_TARGET_WASM32_WASIP3_RUNNER: "wasmtime -W max-wasm-stack=8388608 -W component-model-async -S p3 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
         run: |
           cargo test --profile release-tests --workspace --tests --target wasm32-wasip3 -- --test-threads=1
