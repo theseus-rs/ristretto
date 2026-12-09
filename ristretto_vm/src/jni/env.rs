@@ -299,13 +299,26 @@ pub(crate) unsafe fn env_ref<'a>(env: *mut JNIEnv) -> Option<&'a JniEnvBox> {
     Some(unsafe { &*env.cast::<JniEnvBox>() })
 }
 
-/// Runs an async VM future synchronously from inside a JNI C function.
+/// Runs an async VM future synchronously from inside a JNI C function, marking `in_upcall_depth`
+/// so cross-OS-thread logical reuse on `current_thread` Tokio helpers is authorized strictly while
+/// this OS thread is blocked inside the upcall.
 #[inline]
 pub(crate) fn run_async<F, R>(env: &JniEnvBox, future: F) -> R
 where
     F: Future<Output = R> + Send,
     R: Send,
 {
+    struct UpcallGuard<'a>(&'a JniEnvBox);
+    impl Drop for UpcallGuard<'_> {
+        fn drop(&mut self) {
+            self.0
+                .in_upcall_depth
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    env.in_upcall_depth
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _guard = UpcallGuard(env);
     block_on_upcall(env.runtime.tokio_handle.as_ref(), future)
 }
 
@@ -325,6 +338,13 @@ pub(crate) unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Runs an FFI body inside `catch_unwind` so an internal Rust panic never aborts the host
+/// process across a C-ABI `extern "system"` / `extern "C"` boundary.
+#[inline]
+pub(crate) fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 /// Converts a Ristretto [`Error`] into a pending Java `Throwable` on `env`.
 pub(crate) fn set_error_as_exception(env: &JniEnvBox, error: Error) {
     match error {
@@ -333,10 +353,13 @@ pub(crate) fn set_error_as_exception(env: &JniEnvBox, error: Error) {
         }
         other => {
             let thread = Arc::clone(&env.thread);
-            if let Ok(throwable) = run_async(env, async move {
+            match run_async(env, async move {
                 convert_error_to_throwable(&thread, other).await
             }) {
-                env.set_pending_exception(throwable);
+                Ok(throwable) | Err(Error::Throwable(throwable)) => {
+                    env.set_pending_exception(throwable);
+                }
+                Err(_) => {}
             }
         }
     }
@@ -367,19 +390,32 @@ pub(crate) fn throw_exception_by_name(env: &JniEnvBox, class_name: &str, message
 }
 
 /// Resolves a `jclass` mirror to its [`Class`], optionally initializing the class.
+///
+/// Rejects non-`java.lang.Class` instances (preventing `get_class`'s non-mirror fallback from
+/// silently accepting arbitrary object instances where JNI requires a `jclass`).
 pub(crate) fn resolve_jclass(
     env: &JniEnvBox,
     clazz: jclass,
     initialize: bool,
 ) -> Option<Arc<Class>> {
-    let value = env.resolve_value(clazz);
-    if value.is_null() {
+    let Some(gc_obj) = env.resolve_object(clazz) else {
         throw_java_error(
             env,
             JavaError::NullPointerException(Some("jclass is null".to_string())),
         );
         return None;
+    };
+    if !gc_obj
+        .as_object_view()
+        .is_ok_and(|view| view.class().name() == "java/lang/Class")
+    {
+        throw_java_error(
+            env,
+            JavaError::IllegalArgumentException("Expected java.lang.Class jclass".to_string()),
+        );
+        return None;
     }
+    let value = ristretto_classloader::Value::Object(Some(gc_obj));
     let thread = Arc::clone(&env.thread);
     let result = run_async(env, async move {
         if initialize {

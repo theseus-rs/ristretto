@@ -21,8 +21,8 @@ JNIEXPORT jstring JNICALL Java_Test_roundTripMutf8(JNIEnv *env, jclass cls, jstr
 
 JNIEXPORT jstring JNICALL Java_Test_inspectLengthsAndRegions(JNIEnv *env, jclass cls, jstring s) {
     char out[128];
-    jchar u16buf[32];
-    char u8buf[128];
+    jchar u16buf[32] = {0};
+    char u8buf[128] = {0};
     (void)cls;
     jsize len16 = (*env)->GetStringLength(env, s);
     jsize len8 = (*env)->GetStringUTFLength(env, s);
@@ -41,8 +41,14 @@ JNIEXPORT jstring JNICALL Java_Test_readCritical(JNIEnv *env, jclass cls, jstrin
     jchar tmp[64];
     (void)cls;
     jsize len = (*env)->GetStringLength(env, s);
+    if (len < 0 || len > 64) {
+        return NULL;
+    }
     const jchar *crit = (*env)->GetStringCritical(env, s, NULL);
-    if (crit != NULL && len > 0) {
+    if (crit == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
         memcpy(tmp, crit, (size_t)len * sizeof(jchar));
     }
     (*env)->ReleaseStringCritical(env, s, crit);

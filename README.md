@@ -44,7 +44,7 @@ WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate) + full JNI   | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,609 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,621 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -105,10 +105,10 @@ comparing both the **interpreter** and **JIT** directly against matching OpenJDK
 | **JVMS (Chapters 1–7 & JIT)** |      8 | **1,027** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                                                                        |
 | **JLS**                       |      7 |   **110** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                                                                                                        |
 | **Core SE APIs**              |     24 |   **322** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                                                             |
-| **Standard Modules & JPMS**   |     15 |    **80** | JPMS, `java.beans`, `java.compiler`, `java.desktop` (headless & sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`                                       |
-| **JNI (Java 8–25)**           |      5 |    **20** | `JNI_OnLoad`/`JNI_OnUnload`, symbol mangling, `RegisterNatives`, JEP 472 native access, classes/objects/reflection, fields/methods/ABI, UTF-16/MUTF-8 strings, arrays/critical pinning, references/exceptions/monitors/NIO direct buffers, native OS threads, `GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong` |
+| **Standard Modules & JPMS**   |     15 |    **87** | JPMS, `java.beans`, `java.compiler`, `java.desktop` (headless & sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`                                       |
+| **JNI (Java 8–25)**           |      5 |    **25** | `JNI_OnLoad`, symbol mangling, `RegisterNatives`, JEP 472 native access (unnamed & named modules), ClassLoader isolation, classes/objects/reflection, fields/methods/ABI, UTF-16/MUTF-8 strings, arrays/critical pinning, references/exceptions/monitors/NIO direct buffers, concurrent native OS threads, `GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong` |
 | **JDK CLI Tools**             |     16 |    **50** | `jar`, `jarsigner`, `javac`, `javadoc`, `javap`, `jdb`, `jdeprscan`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`, `serialver`                                                                                                       |
-| **Total**                     | **75** | **1,609** | Verified across JDK 8, 11, 17, 21, and 25 (`int`, `jit`, and `cli`)                                                                                                                                                                                                 |
+| **Total**                     | **75** | **1,621** | Verified across JDK 8, 11, 17, 21, and 25 (`int`, `jit`, and `cli`)                                                                                                                                                                                                 |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -246,7 +246,8 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
   `-Djava.security.policy`, [JEP 411](https://openjdk.org/jeps/411) `allow`/`disallow` & deprecation
   warnings on Java 17/21, and [JEP 486](https://openjdk.org/jeps/486) permanent disablement on Java 25).
 - Full **Java Native Interface (JNI)** support across Java 8–25 (`ristretto_vm::jni`): all 236
-  `JNINativeInterface_` functions (`GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong`),
+  `JNINativeInterface_` slots (232 JNI functions + 4 reserved slots, including `GetModule`,
+  `IsVirtualThread`, and `GetStringUTFLengthAsLong`),
   Invocation API (`VM::java_vm_ptr()`, Rust-namespaced entry points, and opt-in `jni-c-api` C
   symbols), unified JNI+JVMTI `JavaVM*`, `-Xcheck:jni`, JEP 178 static native libraries, and
   JEP 472 native access controls (`--enable-native-access`, `--illegal-native-access`)—compatible
@@ -281,6 +282,10 @@ unsupported native method throws `java.lang.UnsatisfiedLinkError`. The unsupport
   management, ImageIO, `javax.sound`, and Unix/macOS CUPS printing are supported.)*
 - **JVMCI / HotSpot compiler internals:** `jdk.vm.ci.runtime.JVMCI` (Ristretto uses Cranelift
   rather than HotSpot/Graal JVMCI).
+- **JNI native downcalls & Invocation API hooks:** Dynamic JNI native method dispatch targets
+  `x86_64` and `aarch64` hosts (Linux, macOS, Windows); architectures without native downcall
+  trampolines (such as `riscv64` and `s390x`) do not support dynamic JNI downcalls. Invocation API
+  `vfprintf`, `exit`, and `abort` VM option hooks are accepted as no-ops.
 - **WebAssembly (`wasm32-wasip3`) targets:** Host-only capabilities such as dynamic JNI native
   libraries/FFM, child processes, and OS-native security/printing backends are unavailable under
   WASI.

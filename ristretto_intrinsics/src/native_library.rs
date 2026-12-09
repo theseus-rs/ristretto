@@ -7,32 +7,18 @@ pub use crate::jdk::internal::foreign::abi::native_call::block_on_upcall;
 pub use crate::jdk::internal::foreign::abi::native_call::{DowncallFrame, invoke_raw_downcall};
 #[cfg(not(target_family = "wasm"))]
 use libloading::Library;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use portable_atomic::{AtomicI64, Ordering};
+use ristretto_classloader::Value;
 use ristretto_types::JavaError::UnsatisfiedLinkError;
-use ristretto_types::{Result, VM};
+use ristretto_types::{Error, Result, VM};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::sync::Arc;
-
-/// A library search can skip paths that the host loader cannot open. Once the
-/// library has been opened, errors from `JNI_OnLoad` must reach the Java caller.
-pub(crate) enum LibraryLoadError {
-    Open(String),
-    Initialization(ristretto_types::Error),
-}
-
-impl From<LibraryLoadError> for ristretto_types::Error {
-    fn from(error: LibraryLoadError) -> Self {
-        match error {
-            LibraryLoadError::Open(message) => UnsatisfiedLinkError(message).into(),
-            LibraryLoadError::Initialization(error) => error,
-        }
-    }
-}
+use std::thread::ThreadId;
 
 /// JNI interface versions defined by the JNI specification.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -120,29 +106,138 @@ impl From<JniVersion> for i32 {
 /// when dynamic or statically linked native libraries are loaded and unloaded.
 pub trait JniLibraryHook: Send + Sync + fmt::Debug {
     /// Invokes `JNI_OnLoad` (or `JNI_OnLoad_<lib>` for static libraries) for a newly loaded
-    /// library handle and returns the negotiated [`JniVersion`].
+    /// library handle on the calling Java thread (`caller_thread_id`) and returns the negotiated
+    /// [`JniVersion`].
     ///
     /// # Errors
     /// Returns an error if `JNI_OnLoad` throws a Java exception or returns an unsupported version.
-    fn on_load(&self, handle: i64, library_name: &str, is_static: bool) -> Result<JniVersion>;
+    fn on_load(
+        &self,
+        handle: i64,
+        library_name: &str,
+        is_static: bool,
+        caller_thread_id: Option<u64>,
+    ) -> Result<JniVersion>;
 
     /// Invokes `JNI_OnUnload` (or `JNI_OnUnload_<lib>` for static libraries) before a library is
-    /// unloaded.
-    fn on_unload(&self, handle: i64, library_name: &str, is_static: bool);
+    /// unloaded, optionally identifying the calling Java thread (`caller_thread_id`).
+    fn on_unload(
+        &self,
+        handle: i64,
+        library_name: &str,
+        is_static: bool,
+        caller_thread_id: Option<u64>,
+    );
+}
+
+/// Categorizes native library loading errors.
+///
+/// Distinguishes dynamic-linker open failures, cross-classloader load conflicts, and `JNI_OnLoad`
+/// failures (conflicts and `JNI_OnLoad` failures must always be propagated to Java even when
+/// `throwExceptionIfFail == false`).
+#[derive(Debug)]
+pub enum NativeLoadError {
+    /// Host loader failed to open the library (e.g., missing file).
+    Open(Error),
+    /// Library is already loaded (or currently loading) in another `ClassLoader`.
+    Conflict(Error),
+    /// Library opened, but `JNI_OnLoad` failed (unsupported version or Java exception).
+    OnLoad(Error),
+}
+
+impl NativeLoadError {
+    /// Unwraps the inner [`Error`].
+    #[must_use]
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Open(err) | Self::Conflict(err) | Self::OnLoad(err) => err,
+        }
+    }
+}
+
+/// Extracts the canonical `ClassLoader` identity from a Java `NativeLibraryImpl` /
+/// `ClassLoader$NativeLibrary` instance (`Some(0)` for bootstrap/null loader or `fromClass == null`,
+/// `Some(id)` for a specific Java `ClassLoader`, `None` when the `fromClass` field is absent).
+#[must_use]
+pub(crate) fn extract_loader_id(native_library_value: &Value) -> Option<u64> {
+    let lib_obj = native_library_value.as_object_ref().ok()?;
+    let from_class = lib_obj.value("fromClass").ok()?;
+    match from_class {
+        Value::Object(Some(cls_gc)) => {
+            let cls_view = cls_gc.as_object_view().ok()?;
+            match cls_view.value("classLoader").ok()? {
+                Value::Object(Some(loader_gc)) => {
+                    Some(loader_gc.identity().to_i64().cast_unsigned())
+                }
+                Value::Object(None) => Some(0),
+                _ => None,
+            }
+        }
+        // OpenJDK: `(fromClass == null) ? null : fromClass.getClassLoader()` -> bootstrap loader.
+        Value::Object(None) => Some(0),
+        _ => None,
+    }
+}
+
+struct InFlightLoad {
+    owner_os_tid: ThreadId,
+    owner_java_tid: Option<u64>,
+    state: Mutex<bool>,
+    cvar: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<InFlightLoad>>>,
+    name: String,
+    entry: Arc<InFlightLoad>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        // Remove the map entry BEFORE waking waiters so woken threads never observe a stale
+        // `done == true` entry and spin contending on `self.map`.
+        {
+            let mut map = self.map.lock();
+            if map
+                .get(&self.name)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.entry))
+            {
+                map.remove(&self.name);
+            }
+        }
+        let mut done = self.entry.state.lock();
+        *done = true;
+        self.entry.cvar.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LibraryLifecycle {
+    Initializing,
+    Ready,
+    Unloading,
 }
 
 enum LibraryKind {
     Intrinsic,
     #[cfg(not(target_family = "wasm"))]
-    Dynamic(Library),
+    Dynamic(Arc<Library>),
     #[cfg(not(target_family = "wasm"))]
-    StaticSelf(Library),
+    StaticSelf(Arc<Library>),
 }
 
 struct LoadedLibrary {
     name: String,
     kind: LibraryKind,
     jni_version: JniVersion,
+    /// True for `RawNativeLibraries` (`SymbolLookup.libraryLookup`), isolated from JNI loads and
+    /// JNI native method dispatch.
+    is_raw: bool,
+    /// Lifecycle state preventing premature `dlclose()` during `JNI_OnLoad` or `JNI_OnUnload`.
+    lifecycle: LibraryLifecycle,
+    /// Owning `ClassLoader` identity (`Some(0)` = bootstrap, `Some(id)` = loader object,
+    /// `None` = loader-agnostic).
+    loader_id: Option<u64>,
 }
 
 impl fmt::Debug for LoadedLibrary {
@@ -150,6 +245,9 @@ impl fmt::Debug for LoadedLibrary {
         f.debug_struct("LoadedLibrary")
             .field("name", &self.name)
             .field("jni_version", &self.jni_version)
+            .field("is_raw", &self.is_raw)
+            .field("lifecycle", &self.lifecycle)
+            .field("loader_id", &self.loader_id)
             .field(
                 "kind",
                 &match self.kind {
@@ -170,6 +268,7 @@ pub struct NativeLibraries {
     libraries: RwLock<HashMap<i64, LoadedLibrary>>,
     load_order: RwLock<Vec<i64>>,
     initialized: RwLock<HashSet<i64>>,
+    in_flight: Mutex<HashMap<String, Arc<InFlightLoad>>>,
     jni_hook: RwLock<Option<Arc<dyn JniLibraryHook>>>,
 }
 
@@ -190,6 +289,7 @@ impl Default for NativeLibraries {
             libraries: RwLock::new(HashMap::new()),
             load_order: RwLock::new(Vec::new()),
             initialized: RwLock::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             jni_hook: RwLock::new(None),
         }
     }
@@ -277,25 +377,126 @@ impl NativeLibraries {
         is_static: bool,
         is_jni: bool,
     ) -> Result<(i64, JniVersion)> {
-        self.try_load_with_options(name, intrinsic, is_static, is_jni)
-            .map_err(Into::into)
+        self.load_for_loader(name, intrinsic, is_static, is_jni, None, None)
+            .map_err(NativeLoadError::into_error)
     }
 
-    pub(crate) fn try_load_with_options(
+    /// Loads a native library associated with an optional `ClassLoader` identity (`loader_id`) and
+    /// calling Java thread (`caller_thread_id`), serializing concurrent loads of the same path and
+    /// keeping `RawNativeLibraries` (`load_raw`) isolated from JNI deduplication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeLoadError::Open`] if the host loader fails, [`NativeLoadError::Conflict`]
+    /// if the library is already loaded/loading in another classloader, or
+    /// [`NativeLoadError::OnLoad`] if `JNI_OnLoad` fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates cache lookup, per-path concurrent load serialization, dlopen, and JNI_OnLoad rollback"
+    )]
+    pub fn load_for_loader(
         &self,
         name: &str,
         intrinsic: bool,
         is_static: bool,
         is_jni: bool,
-    ) -> std::result::Result<(i64, JniVersion), LibraryLoadError> {
-        if let Some((&handle, library)) = self
-            .libraries
-            .read()
-            .iter()
-            .find(|(_, library)| library.name == name)
-        {
-            return Ok((handle, library.jni_version));
+        loader_id: Option<u64>,
+        caller_thread_id: Option<u64>,
+    ) -> std::result::Result<(i64, JniVersion), NativeLoadError> {
+        // Java 17 non-JNI `NativeLibraries.rawNativeLibraries` loads (`is_jni == false`) must stay
+        // completely isolated from JNI cache deduplication and `JNI_OnUnload` lifecycle.
+        if !is_jni && !intrinsic && !is_static {
+            let handle = self.load_raw(name).map_err(NativeLoadError::Open)?;
+            return Ok((handle, JniVersion::V1_6));
         }
+
+        let current_os_tid = std::thread::current().id();
+        let check_cached = |libs: &HashMap<i64, LoadedLibrary>| -> Option<std::result::Result<(i64, JniVersion), NativeLoadError>> {
+            let (&handle, lib) = libs.iter().find(|(_, lib)| {
+                !lib.is_raw && lib.lifecycle == LibraryLifecycle::Ready && lib.name == name
+            })?;
+            if !intrinsic
+                && let (Some(existing), Some(requested)) = (lib.loader_id, loader_id)
+                && existing != requested
+            {
+                return Some(Err(NativeLoadError::Conflict(
+                    UnsatisfiedLinkError(format!(
+                        "Native Library {name} already loaded in another classloader"
+                    ))
+                    .into(),
+                )));
+            }
+            Some(Ok((handle, lib.jni_version)))
+        };
+
+        let _in_flight_guard = loop {
+            // Fast path: check completed non-raw JNI libraries first.
+            let cached = check_cached(&self.libraries.read());
+            if let Some(result) = cached {
+                return result;
+            }
+
+            let waiter = {
+                let mut map = self.in_flight.lock();
+                if let Some(existing) = map.get(name) {
+                    let is_reentrant = existing.owner_os_tid == current_os_tid
+                        || (caller_thread_id.is_some()
+                            && existing.owner_java_tid == caller_thread_id);
+                    if is_reentrant {
+                        // Re-entrant load of the same library from inside its own `JNI_OnLoad`.
+                        let libs = self.libraries.read();
+                        if let Some((&handle, lib)) = libs.iter().find(|(_, lib)| {
+                            !lib.is_raw
+                                && lib.lifecycle != LibraryLifecycle::Unloading
+                                && lib.name == name
+                        }) {
+                            if !intrinsic
+                                && let (Some(existing_loader), Some(requested)) =
+                                    (lib.loader_id, loader_id)
+                                && existing_loader != requested
+                            {
+                                return Err(NativeLoadError::Conflict(
+                                    UnsatisfiedLinkError(format!(
+                                        "Native Library {name} is already being loaded in another classloader"
+                                    ))
+                                    .into(),
+                                ));
+                            }
+                            return Ok((handle, lib.jni_version));
+                        }
+                        break None;
+                    }
+                    Some(Arc::clone(existing))
+                } else {
+                    // Re-check `self.libraries` while holding `self.in_flight` (preserving
+                    // `in_flight -> libraries` lock order) to close the TOCTOU window where an
+                    // in-flight loader completed between the fast path and locking `in_flight`.
+                    let cached = check_cached(&self.libraries.read());
+                    if let Some(result) = cached {
+                        return result;
+                    }
+                    let entry = Arc::new(InFlightLoad {
+                        owner_os_tid: current_os_tid,
+                        owner_java_tid: caller_thread_id,
+                        state: Mutex::new(false),
+                        cvar: Condvar::new(),
+                    });
+                    map.insert(name.to_string(), Arc::clone(&entry));
+                    break Some(InFlightGuard {
+                        map: &self.in_flight,
+                        name: name.to_string(),
+                        entry,
+                    });
+                }
+            };
+
+            if let Some(waiter) = waiter {
+                let mut done = waiter.state.lock();
+                while !*done {
+                    waiter.cvar.wait(&mut done);
+                }
+            }
+        };
 
         let kind = if intrinsic {
             #[cfg(target_family = "unix")]
@@ -306,35 +507,47 @@ impl NativeLibraries {
         } else if is_static {
             #[cfg(target_family = "wasm")]
             {
-                return Err(LibraryLoadError::Open(
-                    "static native libraries are not supported on WebAssembly".to_string(),
+                return Err(NativeLoadError::Open(
+                    UnsatisfiedLinkError(
+                        "static native libraries are not supported on WebAssembly".to_string(),
+                    )
+                    .into(),
                 ));
             }
             #[cfg(not(target_family = "wasm"))]
             {
                 let library = open_current_process_library().ok_or_else(|| {
-                    LibraryLoadError::Open(format!(
-                        "Cannot open process handle for static library {name}"
-                    ))
+                    NativeLoadError::Open(
+                        UnsatisfiedLinkError(format!(
+                            "Cannot open process handle for static library {name}"
+                        ))
+                        .into(),
+                    )
                 })?;
-                LibraryKind::StaticSelf(library)
+                LibraryKind::StaticSelf(Arc::new(library))
             }
         } else {
             #[cfg(target_family = "wasm")]
             {
-                return Err(LibraryLoadError::Open(
-                    "dynamic native libraries are not supported on WebAssembly".to_string(),
+                return Err(NativeLoadError::Open(
+                    UnsatisfiedLinkError(
+                        "dynamic native libraries are not supported on WebAssembly".to_string(),
+                    )
+                    .into(),
                 ));
             }
             #[cfg(not(target_family = "wasm"))]
             {
                 // SAFETY: loading arbitrary native code is the operation requested by
                 // System.load/System.loadLibrary. The Library value remains stored until unload.
-                let library = unsafe { Library::new(Path::new(name)) }
-                    .map_err(|error| LibraryLoadError::Open(error.to_string()))?;
-                LibraryKind::Dynamic(library)
+                let library = unsafe { Library::new(Path::new(name)) }.map_err(|error| {
+                    NativeLoadError::Open(UnsatisfiedLinkError(error.to_string()).into())
+                })?;
+                LibraryKind::Dynamic(Arc::new(library))
             }
         };
+
+        let needs_onload = !intrinsic && is_jni;
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.libraries.write().insert(
             handle,
@@ -342,29 +555,43 @@ impl NativeLibraries {
                 name: name.to_string(),
                 kind,
                 jni_version: JniVersion::V1_6,
+                is_raw: false,
+                lifecycle: if needs_onload {
+                    LibraryLifecycle::Initializing
+                } else {
+                    LibraryLifecycle::Ready
+                },
+                loader_id,
             },
         );
         self.load_order.write().push(handle);
 
-        let jni_version = if !intrinsic && is_jni {
+        let jni_version = if needs_onload {
             let hook = self.jni_hook.read().clone();
             if let Some(hook) = hook {
-                match hook.on_load(handle, name, is_static) {
+                match hook.on_load(handle, name, is_static, caller_thread_id) {
                     Ok(version) => {
                         self.mark_initialized(handle);
                         if let Some(entry) = self.libraries.write().get_mut(&handle) {
                             entry.jni_version = version;
+                            entry.lifecycle = LibraryLifecycle::Ready;
                         }
                         version
                     }
                     Err(error) => {
                         self.initialized.write().remove(&handle);
                         self.load_order.write().retain(|&h| h != handle);
-                        self.libraries.write().remove(&handle);
-                        return Err(LibraryLoadError::Initialization(error));
+                        // Drop removed `LoadedLibrary` OUTSIDE `libraries.write()` so `dlclose()`
+                        // and C++ destructors never execute while holding the lock.
+                        let removed = self.libraries.write().remove(&handle);
+                        drop(removed);
+                        return Err(NativeLoadError::OnLoad(error));
                     }
                 }
             } else {
+                if let Some(entry) = self.libraries.write().get_mut(&handle) {
+                    entry.lifecycle = LibraryLifecycle::Ready;
+                }
                 JniVersion::V1_6
             }
         } else {
@@ -404,8 +631,11 @@ impl NativeLibraries {
                 handle,
                 LoadedLibrary {
                     name: name.to_string(),
-                    kind: LibraryKind::Dynamic(library),
+                    kind: LibraryKind::Dynamic(Arc::new(library)),
                     jni_version: JniVersion::V1_6,
+                    is_raw: true,
+                    lifecycle: LibraryLifecycle::Ready,
+                    loader_id: None,
                 },
             );
             self.load_order.write().push(handle);
@@ -437,45 +667,63 @@ impl NativeLibraries {
         }
     }
 
-    /// Looks up a native symbol in the loaded dynamic and static libraries.
+    /// Looks up a native symbol in the loaded JNI dynamic and static libraries (all classloaders).
     #[must_use]
     pub fn find_any(&self, names: &[String]) -> Option<i64> {
-        self.resolve(names).map(|(_, address)| address)
+        self.resolve_for_loader(None, names)
+            .map(|(_, address)| address)
     }
 
-    /// Resolves a symbol and returns both its owning library and address.
+    /// Looks up a JNI native method symbol restricted to libraries loaded by `loader_id`
+    /// (excluding `RawNativeLibraries` and in-flight uninitialized libraries).
+    #[must_use]
+    pub fn find_any_for_loader(&self, loader_id: Option<u64>, names: &[String]) -> Option<i64> {
+        self.resolve_for_loader(loader_id, names)
+            .map(|(_, address)| address)
+    }
+
+    /// Resolves a symbol across all non-raw loaded JNI libraries and returns `(handle, address)`.
     #[must_use]
     pub fn resolve(&self, names: &[String]) -> Option<(i64, i64)> {
+        self.resolve_for_loader(None, names)
+    }
+
+    /// Resolves a JNI symbol in non-raw, initialized libraries owned by `loader_id` (or all
+    /// non-raw libraries when `loader_id` is `None`).
+    ///
+    /// Per JNI Spec §2, searches for each candidate name in order (short name across all matching
+    /// libraries first, then overloaded long name).
+    #[must_use]
+    pub fn resolve_for_loader(
+        &self,
+        loader_id: Option<u64>,
+        names: &[String],
+    ) -> Option<(i64, i64)> {
         #[cfg(not(target_family = "wasm"))]
         {
             let order: Vec<i64> = self.load_order.read().clone();
             let libraries = self.libraries.read();
-            for handle in order {
-                let Some(library) = libraries.get(&handle) else {
-                    continue;
-                };
-                let dynamic = match &library.kind {
-                    LibraryKind::Dynamic(dynamic) | LibraryKind::StaticSelf(dynamic) => dynamic,
-                    LibraryKind::Intrinsic => continue,
-                };
-                for name in names {
-                    // SAFETY: the symbol is not invoked here and the library remains loaded.
-                    let symbol = unsafe { dynamic.get::<unsafe extern "C" fn()>(name.as_bytes()) };
-                    if let Ok(symbol) = symbol {
-                        let address = (*symbol as *const ()).addr();
-                        if let Ok(address) = i64::try_from(address) {
-                            return Some((handle, address));
-                        }
-                    }
+            let matches_loader = |lib: &LoadedLibrary| -> bool {
+                if lib.is_raw || lib.lifecycle != LibraryLifecycle::Ready {
+                    return false;
                 }
-            }
-            // Fallback for handles inserted directly in tests without updating `load_order`.
-            for (&handle, library) in libraries.iter() {
-                let dynamic = match &library.kind {
-                    LibraryKind::Dynamic(dynamic) | LibraryKind::StaticSelf(dynamic) => dynamic,
-                    LibraryKind::Intrinsic => continue,
-                };
-                for name in names {
+                match (loader_id, lib.loader_id) {
+                    (Some(req), Some(owner)) => req == owner,
+                    _ => true,
+                }
+            };
+            for name in names {
+                for &handle in &order {
+                    let Some(library) = libraries.get(&handle) else {
+                        continue;
+                    };
+                    if !matches_loader(library) {
+                        continue;
+                    }
+                    let dynamic = match &library.kind {
+                        LibraryKind::Dynamic(dynamic) | LibraryKind::StaticSelf(dynamic) => dynamic,
+                        LibraryKind::Intrinsic => continue,
+                    };
                     // SAFETY: the symbol is not invoked here and the library remains loaded.
                     let symbol = unsafe { dynamic.get::<unsafe extern "C" fn()>(name.as_bytes()) };
                     if let Ok(symbol) = symbol {
@@ -490,7 +738,7 @@ impl NativeLibraries {
         }
         #[cfg(target_family = "wasm")]
         {
-            let _ = names;
+            let _ = (loader_id, names);
             None
         }
     }
@@ -510,29 +758,48 @@ impl NativeLibraries {
     pub fn unload_all(&self) {
         let handles: Vec<i64> = self.load_order.read().iter().rev().copied().collect();
         for handle in handles {
-            self.unload(handle);
+            self.unload_for_thread(handle, None);
         }
     }
 
     /// Unloads a library. Invokes `JNI_OnUnload` if initialized, then drops the stored `Library`.
     pub fn unload(&self, handle: i64) {
-        let was_initialized = self.initialized.write().remove(&handle);
-        if was_initialized {
-            let meta = self.libraries.read().get(&handle).map(|lib| {
-                #[cfg(not(target_family = "wasm"))]
-                let is_static = matches!(lib.kind, LibraryKind::StaticSelf(_));
-                #[cfg(target_family = "wasm")]
-                let is_static = false;
-                (lib.name.clone(), is_static)
-            });
-            if let Some((name, is_static)) = meta
-                && let Some(hook) = self.jni_hook.read().clone()
-            {
-                hook.on_unload(handle, &name, is_static);
+        self.unload_for_thread(handle, None);
+    }
+
+    /// Unloads a library on behalf of an optional calling Java thread (`caller_thread_id`).
+    ///
+    /// Transitions the handle atomically from `Ready` -> `Unloading` so concurrent `unload` /
+    /// `unload_all` callers cannot `dlclose()` the library while `JNI_OnLoad` or `JNI_OnUnload`
+    /// is still executing, and drops the underlying `Library` strictly outside `libraries.write()`.
+    pub fn unload_for_thread(&self, handle: i64, caller_thread_id: Option<u64>) {
+        let claimed = {
+            let mut libraries = self.libraries.write();
+            let Some(lib) = libraries.get_mut(&handle) else {
+                return;
+            };
+            if lib.lifecycle != LibraryLifecycle::Ready {
+                // Either still inside `JNI_OnLoad` or already being unloaded by another thread.
+                return;
             }
+            lib.lifecycle = LibraryLifecycle::Unloading;
+            #[cfg(not(target_family = "wasm"))]
+            let is_static = matches!(lib.kind, LibraryKind::StaticSelf(_));
+            #[cfg(target_family = "wasm")]
+            let is_static = false;
+            (lib.name.clone(), is_static)
+        };
+
+        let was_initialized = self.initialized.write().remove(&handle);
+        if was_initialized && let Some(hook) = self.jni_hook.read().clone() {
+            hook.on_unload(handle, &claimed.0, claimed.1, caller_thread_id);
         }
+
         self.load_order.write().retain(|&h| h != handle);
-        self.libraries.write().remove(&handle);
+        // Drop the removed `LoadedLibrary` OUTSIDE `libraries.write()` so `dlclose()` and any
+        // native destructors cannot deadlock on `self.libraries`.
+        let removed = self.libraries.write().remove(&handle);
+        drop(removed);
     }
 }
 
@@ -556,15 +823,25 @@ pub const FFM_SUPPORTED: bool = cfg!(all(
     )
 ));
 
-/// Extracts the logical library stem from a library path or filename (e.g. `libfoo.so` -> `foo`).
+/// Extracts the logical library stem from a library path or filename (e.g. `libfoo.so` -> `foo`,
+/// `libfoo.dll` -> `libfoo`).
 #[must_use]
 pub fn library_stem(path: &str) -> &str {
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let without_prefix = file_name.strip_prefix("lib").unwrap_or(file_name);
-    [".dylib", ".jnilib", ".dll", ".so", ".a"]
-        .iter()
-        .find_map(|suffix| without_prefix.strip_suffix(suffix))
-        .unwrap_or(without_prefix)
+    if let Some((prefix, ext)) = file_name.rsplit_once('.')
+        && !prefix.is_empty()
+        && ext.eq_ignore_ascii_case("dll")
+    {
+        // Windows DLL names do not carry a platform `lib` prefix (`System.mapLibraryName("libfoo")`
+        // -> `libfoo.dll`), and Windows extensions are case-insensitive.
+        return prefix;
+    }
+    for suffix in [".dylib", ".jnilib", ".so", ".a"] {
+        if let Some(stem) = file_name.strip_suffix(suffix) {
+            return stem.strip_prefix("lib").unwrap_or(stem);
+        }
+    }
+    file_name
 }
 
 /// Returns true for standard-library native libraries implemented by Ristretto intrinsics.
@@ -621,7 +898,6 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classloader::Value;
     use ristretto_types::{JavaObject, Parameters};
 
     #[test]
@@ -707,10 +983,14 @@ mod tests {
             7,
             LoadedLibrary {
                 name: "test".to_string(),
-                kind: LibraryKind::Dynamic(library),
+                kind: LibraryKind::Dynamic(Arc::new(library)),
                 jni_version: JniVersion::V1_6,
+                is_raw: false,
+                lifecycle: LibraryLifecycle::Ready,
+                loader_id: None,
             },
         );
+        libraries.load_order.write().push(7);
 
         let address = libraries.find(7, symbol_name).expect("system symbol");
         assert_ne!(address, 0);
@@ -921,5 +1201,224 @@ mod tests {
 
         libs.unload_all();
         Ok(())
+    }
+
+    #[test]
+    fn test_library_stem_preserves_windows_lib_prefix() {
+        assert_eq!(library_stem("libfoo.dll"), "libfoo");
+        assert_eq!(
+            library_stem(r"C:\Windows\System32\libcrypto.dll"),
+            "libcrypto"
+        );
+        assert_eq!(library_stem("foo.dll"), "foo");
+        assert_eq!(library_stem("libfoo.so"), "foo");
+        assert_eq!(library_stem("libfoo.dylib"), "foo");
+        assert_eq!(library_stem("libfoo.jnilib"), "foo");
+        assert_eq!(library_stem("libfoo.a"), "foo");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_load_raw_does_not_poison_jni_load_cache_or_lookup() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingHook(AtomicUsize);
+
+        impl JniLibraryHook for CountingHook {
+            fn on_load(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) -> Result<JniVersion> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(JniVersion::V1_8)
+            }
+
+            fn on_unload(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) {
+            }
+        }
+
+        let host_lib = if cfg!(target_os = "macos") {
+            "/usr/lib/libSystem.B.dylib"
+        } else if cfg!(target_os = "windows") {
+            "kernel32.dll"
+        } else {
+            "libc.so.6"
+        };
+
+        let libs = NativeLibraries::default();
+        let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
+        libs.set_jni_hook(hook.clone());
+
+        // Raw load (e.g. RawNativeLibraries / FFM) must not invoke JNI_OnLoad and must not
+        // poison JNI cache or be searched by JNI symbol lookup.
+        let Ok(raw_handle) = libs.load_raw(host_lib) else {
+            // Skip gracefully on exotic platforms where the probe system library name differs.
+            return Ok(());
+        };
+        assert_eq!(hook.0.load(Ordering::SeqCst), 0);
+        assert!(
+            libs.find_any_for_loader(Some(0), &["strlen".to_string()])
+                .is_none()
+        );
+
+        // Subsequent JNI load of the same path must run JNI_OnLoad and return a distinct handle.
+        let (jni_handle, ver) = libs
+            .load_for_loader(host_lib, false, false, true, Some(0), None)
+            .map_err(NativeLoadError::into_error)?;
+        assert_eq!(ver, JniVersion::V1_8);
+        assert_ne!(raw_handle, jni_handle);
+        assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+
+        // A different class loader cannot load the same JNI library (returns `Conflict`, never `Open`).
+        let other_loader = libs.load_for_loader(host_lib, false, false, true, Some(99), None);
+        assert!(matches!(other_loader, Err(NativeLoadError::Conflict(_))));
+
+        // Java 17 non-JNI load (`is_jni = false`) must stay isolated from the JNI cache.
+        let (non_jni_handle, _) = libs
+            .load_for_loader(host_lib, false, false, false, Some(99), None)
+            .map_err(NativeLoadError::into_error)?;
+        assert_ne!(non_jni_handle, jni_handle);
+        libs.unload(non_jni_handle);
+        assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+
+        libs.unload_all();
+        Ok(())
+    }
+
+    #[test]
+    fn test_library_stem_handles_uppercase_dll_and_extensionless_lib_prefix() {
+        assert_eq!(library_stem("libfoo.DLL"), "libfoo");
+        assert_eq!(library_stem("EXTNET.DLL"), "EXTNET");
+        assert_eq!(library_stem("libzip"), "libzip");
+        assert!(!is_intrinsic_native_library("libzip"));
+    }
+
+    #[tokio::test]
+    async fn test_extract_loader_id_null_from_class_returns_bootstrap_zero() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let class = thread
+            .class("jdk.internal.loader.NativeLibraries$NativeLibraryImpl")
+            .await?;
+        let native_library = ristretto_classloader::Object::new(class)?;
+        let value = Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::Object(native_library),
+        );
+        // `fromClass` defaults to `null` -> OpenJDK bootstrap loader (`Some(0)`), NOT wildcard `None`.
+        assert_eq!(extract_loader_id(&value), Some(0));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_concurrent_unload_and_reentrant_cross_os_thread_load() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ReentrantAndUnloadHook {
+            libs: Arc<NativeLibraries>,
+            host_lib: String,
+            unload_calls: AtomicUsize,
+            on_unload_entered: Barrier,
+            on_unload_release: Barrier,
+        }
+
+        impl JniLibraryHook for ReentrantAndUnloadHook {
+            fn on_load(
+                &self,
+                _handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                caller_thread_id: Option<u64>,
+            ) -> Result<JniVersion> {
+                // Simulate a `current_thread` Tokio `block_on_upcall` helper running on a DIFFERENT
+                // OS thread with the SAME Java `caller_thread_id`: must succeed for same loader and
+                // reject a different loader with `Conflict` (no self-deadlock!).
+                let libs = Arc::clone(&self.libs);
+                let host = self.host_lib.clone();
+                std::thread::spawn(move || {
+                    let same =
+                        libs.load_for_loader(&host, false, false, true, Some(7), caller_thread_id);
+                    assert!(same.is_ok(), "same-loader reentrant load failed: {same:?}");
+                    let diff =
+                        libs.load_for_loader(&host, false, false, true, Some(8), caller_thread_id);
+                    assert!(
+                        matches!(diff, Err(NativeLoadError::Conflict(_))),
+                        "cross-loader reentrant load must return Conflict, got: {diff:?}"
+                    );
+                })
+                .join()
+                .map_err(|_| {
+                    Error::InternalError("reentrant helper thread panicked".to_string())
+                })?;
+                Ok(JniVersion::V1_8)
+            }
+
+            fn on_unload(
+                &self,
+                handle: i64,
+                _library_name: &str,
+                _is_static: bool,
+                _caller_thread_id: Option<u64>,
+            ) {
+                self.unload_calls.fetch_add(1, Ordering::SeqCst);
+                // Signal second thread to attempt concurrent `unload(handle)` while we are mid-`on_unload`.
+                self.on_unload_entered.wait();
+                self.on_unload_release.wait();
+                // Library handle must still be present (not prematurely dropped / dlclose'd).
+                assert!(self.libs.libraries.read().contains_key(&handle));
+            }
+        }
+
+        let host_lib = if cfg!(target_os = "macos") {
+            "/usr/lib/libSystem.B.dylib"
+        } else if cfg!(target_os = "windows") {
+            "kernel32.dll"
+        } else {
+            "libc.so.6"
+        };
+
+        let libs = Arc::new(NativeLibraries::default());
+        let hook = Arc::new(ReentrantAndUnloadHook {
+            libs: Arc::clone(&libs),
+            host_lib: host_lib.to_string(),
+            unload_calls: AtomicUsize::new(0),
+            on_unload_entered: Barrier::new(2),
+            on_unload_release: Barrier::new(2),
+        });
+        libs.set_jni_hook(hook.clone());
+
+        let Ok((handle, ver)) =
+            libs.load_for_loader(host_lib, false, false, true, Some(7), Some(42))
+        else {
+            return;
+        };
+        assert_eq!(ver, JniVersion::V1_8);
+
+        let libs_bg = Arc::clone(&libs);
+        let hook_bg = Arc::clone(&hook);
+        let racer = std::thread::spawn(move || {
+            hook_bg.on_unload_entered.wait();
+            // Concurrent `unload` and `unload_all` must be no-ops while `Unloading` is owned.
+            libs_bg.unload(handle);
+            libs_bg.unload_all();
+            hook_bg.on_unload_release.wait();
+        });
+        libs.unload_for_thread(handle, Some(42));
+        racer.join().expect("racer join");
+
+        assert_eq!(hook.unload_calls.load(Ordering::SeqCst), 1);
+        assert!(!libs.libraries.read().contains_key(&handle));
     }
 }

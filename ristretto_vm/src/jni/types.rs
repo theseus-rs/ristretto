@@ -158,9 +158,9 @@ pub union JValue {
 
 impl Debug for JValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        // SAFETY: `j` reads raw 64-bit representation for debugging.
-        let bits = unsafe { self.j };
-        f.debug_struct("JValue").field("raw_bits", &bits).finish()
+        // Do not read union payload bytes because narrower variants leave upper bytes
+        // uninitialized (reading `self.j` would be Undefined Behavior).
+        f.debug_struct("JValue").finish_non_exhaustive()
     }
 }
 

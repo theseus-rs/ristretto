@@ -27,11 +27,19 @@ JNIEXPORT jboolean JNICALL Java_Test_runUnderNativeMonitor(
 
 JNIEXPORT jobject JNICALL Java_Test_createNativeDirectBuffer(JNIEnv *env, jclass cls, jint size) {
     (void)cls;
-    void *mem = calloc((size_t)size, 1);
+    if (size < 0) {
+        return NULL;
+    }
+    void *mem = calloc((size_t)(size > 0 ? size : 1), 1);
     if (mem == NULL) {
         return NULL;
     }
-    return (*env)->NewDirectByteBuffer(env, mem, (jlong)size);
+    jobject buf = (*env)->NewDirectByteBuffer(env, mem, (jlong)size);
+    if (buf == NULL) {
+        free(mem);
+        return NULL;
+    }
+    return buf;
 }
 
 JNIEXPORT void JNICALL Java_Test_freeNativeDirectBuffer(JNIEnv *env, jclass cls, jobject buf) {

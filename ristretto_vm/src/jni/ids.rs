@@ -14,7 +14,7 @@ use super::types::{jfieldID, jmethodID};
 use parking_lot::RwLock;
 use ristretto_classfile::FieldAccessFlags;
 use ristretto_classloader::{Class, Field, Method};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -48,10 +48,10 @@ struct MemberKey {
 pub(crate) struct IdRegistry {
     methods: RwLock<HashMap<MemberKey, usize>>,
     fields: RwLock<HashMap<MemberKey, usize>>,
-    /// All allocated `MethodIdEntry` raw pointers for validation (`-Xcheck:jni`) and cleanup.
-    method_ptrs: RwLock<Vec<usize>>,
-    /// All allocated `FieldIdEntry` raw pointers for validation (`-Xcheck:jni`) and cleanup.
-    field_ptrs: RwLock<Vec<usize>>,
+    /// All allocated `MethodIdEntry` raw pointers for O(1) validation (`-Xcheck:jni`) and cleanup.
+    method_ptrs: RwLock<HashSet<usize>>,
+    /// All allocated `FieldIdEntry` raw pointers for O(1) validation (`-Xcheck:jni`) and cleanup.
+    field_ptrs: RwLock<HashSet<usize>>,
 }
 
 impl IdRegistry {
@@ -83,7 +83,7 @@ impl IdRegistry {
         let raw = Box::into_raw(entry);
         let addr = raw.expose_provenance();
         map.insert(key, addr);
-        self.method_ptrs.write().push(addr);
+        self.method_ptrs.write().insert(addr);
         raw.cast::<c_void>()
     }
 
@@ -113,7 +113,7 @@ impl IdRegistry {
         let raw = Box::into_raw(entry);
         let addr = raw.expose_provenance();
         map.insert(key, addr);
-        self.field_ptrs.write().push(addr);
+        self.field_ptrs.write().insert(addr);
         raw.cast::<c_void>()
     }
 

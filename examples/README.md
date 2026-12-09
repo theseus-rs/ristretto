@@ -56,7 +56,9 @@ Keep these notes in mind:
   `HelloWorld.class` into the current working directory. Run both from inside their own directory
   so paths resolve cleanly (and generated files stay ignored by `.gitignore`).
 - **Compiler performance:** [`compiler`](compiler/README.md),
-  [`in_memory_compiler`](in_memory_compiler/README.md), and
+  [`in_memory_compiler`](in_memory_compiler/README.md),
+  [`jni_rs`](jni_rs/README.md),
+  [`sqlite_jdbc`](sqlite_jdbc/README.md), and
   [`spring_boot`](spring_boot/README.md) run the JDK `javac` compiler inside the embedded JVM; pass
   `--release` (or `--profile release-tests`) for faster execution and lower stack usage.
 - **Audio hardware:** [`sound_midi`](sound_midi/README.md) and [`sound_wav`](sound_wav/README.md)
@@ -106,5 +108,5 @@ environment variables (checked in order):
 All example crates compile under workspace checks for both native targets and WebAssembly
 (`wasm32-unknown-unknown` and `wasm32-wasip3`). The `ristretto_vm` examples automatically switch to
 a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
-[`resolver`](resolver/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
+[`resolver`](resolver/README.md), [`jni_native`](jni_native/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
 expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` targets native hosts).

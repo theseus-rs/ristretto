@@ -9,12 +9,19 @@ use super::events::{
 };
 use ahash::{AHashMap, AHashSet};
 use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use portable_atomic::AtomicU64;
 use ristretto_classloader::{Class, GcObjectWeak, Method, Value};
 use ristretto_gc::ObjectId;
 use ristretto_types::{JvmtiHookRegistry, JvmtiNotifier};
+use std::cell::Cell;
 use std::collections::VecDeque;
+
+thread_local! {
+    /// Nesting depth of `JvmtiManager::fire_event` on the current OS thread so `shutdown()` can
+    /// drain every OTHER thread's in-flight callbacks without self-deadlocking if triggered re-entrantly.
+    static IN_FIRE_EVENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -470,6 +477,11 @@ pub struct JvmtiManager {
     phase: AtomicU8,
     next_env_id: AtomicU64,
     environments: RwLock<Vec<Arc<JvmtiEnvState>>>,
+    /// Number of threads currently executing inside [`Self::fire_event`], drained by `shutdown()`
+    /// before unloading agent shared libraries (`dlclose`) and freeing `NativeJvmtiEnvBox`es.
+    in_flight_events: AtomicUsize,
+    in_flight_zero_lock: Mutex<()>,
+    in_flight_zero_cvar: Condvar,
     breakpoints: DashMap<BreakpointKey, usize>,
     field_access_watches: DashMap<FieldWatchKey, usize>,
     field_modification_watches: DashMap<FieldWatchKey, usize>,
@@ -526,6 +538,9 @@ impl JvmtiManager {
             phase: AtomicU8::new(JvmtiPhase::Primordial as u8),
             next_env_id: AtomicU64::new(1),
             environments: RwLock::new(Vec::new()),
+            in_flight_events: AtomicUsize::new(0),
+            in_flight_zero_lock: Mutex::new(()),
+            in_flight_zero_cvar: Condvar::new(),
             breakpoints: DashMap::new(),
             field_access_watches: DashMap::new(),
             field_modification_watches: DashMap::new(),
@@ -915,6 +930,25 @@ impl JvmtiManager {
 
     /// Dispatches a JVMTI event synchronously to every environment that has enabled it.
     pub(crate) fn fire_event(&self, event: &JvmtiEventData) {
+        struct InFlightGuard<'a>(&'a JvmtiManager);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                IN_FIRE_EVENT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                let prev = self.0.in_flight_events.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 {
+                    let _guard = self.0.in_flight_zero_lock.lock();
+                    self.0.in_flight_zero_cvar.notify_all();
+                }
+            }
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        // Increment in-flight counter BEFORE re-checking `active` so `shutdown()`'s store-release
+        // (`active = false`) + drain loop cannot race with a thread entering `callbacks.dispatch`.
+        self.in_flight_events.fetch_add(1, Ordering::AcqRel);
+        IN_FIRE_EVENT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        let _in_flight = InFlightGuard(self);
         if !self.active.load(Ordering::Acquire) {
             return;
         }
@@ -1055,15 +1089,22 @@ impl JvmtiManager {
             entry.value().wake();
         }
 
-        #[cfg(not(target_family = "wasm"))]
+        // Disable event dispatch and mark all environments disposed BEFORE draining in-flight
+        // callbacks and unloading native agent libraries (`dlclose`) so no concurrent thread can
+        // invoke a callback in unmapped memory or dereference a freed `NativeJvmtiEnvBox`.
+        self.active.store(false, Ordering::Release);
         {
-            let handle = self.jdwp_task.lock().take();
-            if let Some(handle) = handle {
-                handle.abort();
+            let mut envs = self.environments.write();
+            for env in envs.iter() {
+                env.disposed.store(true, Ordering::Release);
             }
-            let agents: Vec<_> = self.native_agents.lock().drain(..).collect();
-            for agent in agents {
-                agent.unload();
+            envs.clear();
+        }
+        let self_depth = IN_FIRE_EVENT_DEPTH.with(Cell::get);
+        {
+            let mut guard = self.in_flight_zero_lock.lock();
+            while self.in_flight_events.load(Ordering::Acquire) > self_depth {
+                self.in_flight_zero_cvar.wait(&mut guard);
             }
         }
 
@@ -1080,8 +1121,18 @@ impl JvmtiManager {
                 });
         }
         self.has_field_watches.store(false, Ordering::Release);
-        self.environments.write().clear();
-        self.active.store(false, Ordering::Release);
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let handle = self.jdwp_task.lock().take();
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+            let agents: Vec<_> = self.native_agents.lock().drain(..).collect();
+            for agent in agents {
+                agent.unload();
+            }
+        }
     }
 }
 

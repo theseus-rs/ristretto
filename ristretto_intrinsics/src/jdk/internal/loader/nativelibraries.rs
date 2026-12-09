@@ -92,15 +92,31 @@ pub(crate) fn load_native_library<T: Thread + 'static>(
     let native_library_value = parameters.pop()?;
     let intrinsic = is_builtin && crate::native_library::is_intrinsic_native_library(name.as_str());
     let is_static = is_builtin && !intrinsic;
+    let loader_id = crate::native_library::extract_loader_id(&native_library_value);
     let vm = thread.vm()?;
-    let (handle, jni_version) = match crate::native_library::libraries(vm.as_ref())?
-        .try_load_with_options(&name, intrinsic, is_static, is_jni)
-    {
+    let libs = crate::native_library::libraries(vm.as_ref())?;
+    let mut load_result = None;
+    let tid = thread.id();
+    thread.detach_gc_scope(&mut || {
+        load_result =
+            Some(libs.load_for_loader(&name, intrinsic, is_static, is_jni, loader_id, Some(tid)));
+    });
+    let (handle, jni_version) = match load_result.ok_or_else(|| {
+        ristretto_types::Error::InternalError("detach_gc_scope did not execute".into())
+    })? {
         Ok(loaded) => loaded,
-        Err(crate::native_library::LibraryLoadError::Open(_)) if !throw_exception_if_fail => {
-            return Ok(Some(Value::from(false)));
+        Err(
+            crate::native_library::NativeLoadError::OnLoad(error)
+            | crate::native_library::NativeLoadError::Conflict(error),
+        ) => {
+            return Err(error);
         }
-        Err(error) => return Err(error.into()),
+        Err(crate::native_library::NativeLoadError::Open(error)) => {
+            if throw_exception_if_fail || matches!(error, ristretto_types::Error::Throwable(_)) {
+                return Err(error);
+            }
+            return Ok(Some(Value::Int(0)));
+        }
     };
     let mut native_library = native_library_value.as_object_mut()?;
     native_library.set_value("handle", Value::Long(handle))?;
@@ -121,7 +137,11 @@ pub fn unload_0<T: Thread + 'static>(
     let _is_jni = parameters.pop_bool()?;
     let _name = parameters.pop()?.as_string()?;
     let vm = thread.vm()?;
-    crate::native_library::libraries(vm.as_ref())?.unload(handle);
+    let libs = crate::native_library::libraries(vm.as_ref())?;
+    let tid = thread.id();
+    thread.detach_gc_scope(&mut || {
+        libs.unload_for_thread(handle, Some(tid));
+    });
     Ok(None)
 }
 
@@ -137,7 +157,11 @@ pub fn unload_1<T: Thread + 'static>(
     let _is_builtin = parameters.pop_bool()?;
     let _name = parameters.pop()?.as_string()?;
     let vm = thread.vm()?;
-    crate::native_library::libraries(vm.as_ref())?.unload(handle);
+    let libs = crate::native_library::libraries(vm.as_ref())?;
+    let tid = thread.id();
+    thread.detach_gc_scope(&mut || {
+        libs.unload_for_thread(handle, Some(tid));
+    });
     Ok(None)
 }
 

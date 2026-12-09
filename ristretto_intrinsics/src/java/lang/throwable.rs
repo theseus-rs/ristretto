@@ -45,19 +45,22 @@ pub async fn fill_in_stack_trace<T: Thread + 'static>(
                 Object::new_in_async(collector, stack_element_class.clone()).await?;
             stack_element_object.set_value("declaringClass", class_name)?;
 
-            if let Some(source_file) = class.source_file() {
-                let source_file = thread.intern_string(source_file).await?;
-                stack_element_object.set_value("fileName", source_file)?;
-            }
-
             let method = frame.method();
             let method_name = thread.intern_string(method.name()).await?;
             stack_element_object.set_value("methodName", method_name)?;
 
-            let program_counter = frame.program_counter();
-            let line_number = method.line_number(program_counter);
-            stack_element_object
-                .set_value("lineNumber", Value::Int(i32::try_from(line_number)?))?;
+            if let Some(source_file) = class.source_file() {
+                let source_file = thread.intern_string(source_file).await?;
+                stack_element_object.set_value("fileName", source_file)?;
+            }
+            if method.is_native() {
+                stack_element_object.set_value("lineNumber", Value::Int(-2))?;
+            } else {
+                let program_counter = frame.program_counter();
+                let line_number = method.line_number(program_counter);
+                stack_element_object
+                    .set_value("lineNumber", Value::Int(i32::try_from(line_number)?))?;
+            }
 
             stack_elements.push(
                 Value::try_new_object_async(collector, Reference::Object(stack_element_object))

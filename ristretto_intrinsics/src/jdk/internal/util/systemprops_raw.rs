@@ -140,40 +140,12 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties.insert("java.vm.vendor".to_string(), "ristretto".to_string());
     system_properties.insert("java.vm.version".to_string(), vm_version.to_string());
     system_properties.insert("java.vm.name".to_string(), vm_name);
-    let illegal_native_access = properties::illegal_native_access_mode(&*vm);
-    system_properties
-        .entry("jdk.module.illegal.native.access".to_string())
-        .or_insert(illegal_native_access);
     system_properties
         .entry("java.library.path".to_string())
         .or_insert_with(|| properties::default_java_library_path(&*vm));
-    // Propagate `--enable-native-access=...` runtime arguments into JDK `jdk.module.enable.native.access.<n>`
-    // properties so `ModuleBootstrap.decodeEnableNativeAccess()` observes them directly.
-    let mut enable_idx: usize = 0;
-    while system_properties.contains_key(&format!("jdk.module.enable.native.access.{enable_idx}")) {
-        enable_idx += 1;
-    }
-    let runtime_args = vm.runtime_arguments();
-    let mut arg_idx = 0;
-    while let Some(arg) = runtime_args.get(arg_idx) {
-        if let Some(spec) = arg.strip_prefix("--enable-native-access=") {
-            system_properties.insert(
-                format!("jdk.module.enable.native.access.{enable_idx}"),
-                spec.to_string(),
-            );
-            enable_idx += 1;
-        } else if arg == "--enable-native-access"
-            && let Some(spec) = runtime_args.get(arg_idx + 1)
-        {
-            system_properties.insert(
-                format!("jdk.module.enable.native.access.{enable_idx}"),
-                spec.clone(),
-            );
-            enable_idx += 1;
-            arg_idx += 1;
-        }
-        arg_idx += 1;
-    }
+    // Propagate `--illegal-native-access` and `--enable-native-access` runtime arguments into
+    // `jdk.module.*` system properties so `ModuleBootstrap` observes them directly.
+    properties::apply_native_access_properties(&*vm, &mut system_properties);
     #[cfg(target_os = "windows")]
     let boot_library_path = java_home.join("bin");
     #[cfg(not(target_os = "windows"))]

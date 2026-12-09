@@ -891,6 +891,27 @@ impl GcObject {
         Ok(FlatSliceMut(slice))
     }
 
+    /// Returns the raw payload pointer and byte length of a primitive array without creating a
+    /// Rust `&[u8]` or `&mut [u8]` reference (for JNI `GetPrimitiveArrayCritical` / pinning).
+    ///
+    /// # Safety Contract for Callers
+    /// - The returned pointer is valid only while this array remains GC-rooted.
+    /// - Callers must not dereference the pointer concurrently with `&[u8]` / `&mut [u8]` slice
+    ///   views (`as_bytes`, `as_bytes_mut`, `as_primitive_slice`, `as_primitive_slice_mut`).
+    /// - Rust-side concurrent reads/writes must use element-width `Ordering::Relaxed` atomics
+    ///   (prefer [`Self::atomic_read_primitive_bytes`] / [`Self::atomic_write_primitive_bytes`]).
+    ///
+    /// # Errors
+    /// Returns `InvalidValueType` if this is not a primitive array.
+    #[inline]
+    pub fn primitive_array_raw_bytes(&self) -> Result<(*mut u8, usize)> {
+        let Some(elem_size) = primitive_array_element_size(self.type_id()) else {
+            return Err(InvalidValueType("Expected primitive array".to_owned()));
+        };
+        let byte_len = self.array_length().saturating_mul(elem_size);
+        Ok((ObjectHeader::payload_ptr(self.header), byte_len))
+    }
+
     /// Direct zero-lock view over a flat Java class instance.
     ///
     /// # Errors

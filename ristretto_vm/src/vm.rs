@@ -733,6 +733,53 @@ impl VM {
         handles.get(&thread_id).map(|h| h.thread.clone())
     }
 
+    /// Async lookup of a thread by ID (used when synchronous `try_read_sync` hits contention).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn thread(&self, thread_id: u64) -> Option<Arc<Thread>> {
+        self.thread_handles
+            .get(&thread_id)
+            .await
+            .map(|h| h.thread.clone())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn resolve_native_thread_group(
+        &self,
+        thread: &Arc<Thread>,
+        group: Option<Value>,
+        java_version: &Version,
+    ) -> Result<Value> {
+        use ristretto_classfile::JAVA_17;
+
+        if let Some(group) = group
+            && !group.is_null()
+        {
+            return Ok(group);
+        }
+        // Default to the primordial thread's main ThreadGroup when available.
+        let mut found_group = None;
+        if let Ok(primordial) = self.primordial_thread().await {
+            let primordial_obj = primordial.java_object().await;
+            if let Ok(obj) = primordial_obj.as_object_ref() {
+                if java_version <= &JAVA_17 {
+                    found_group = obj.value("group").ok();
+                } else if let Ok(holder) = obj.value("holder")
+                    && let Ok(holder_obj) = holder.as_object_ref()
+                {
+                    found_group = holder_obj.value("group").ok();
+                }
+            }
+        }
+        match found_group {
+            Some(g) if !g.is_null() => Ok(g),
+            _ => {
+                thread
+                    .object("java.lang.ThreadGroup", "", &[] as &[Value])
+                    .await
+            }
+        }
+    }
+
     /// Attaches a foreign native OS thread (e.g. from `JavaVM::AttachCurrentThread`) as a live
     /// Java `Thread` registered in this VM.
     ///
@@ -756,34 +803,12 @@ impl VM {
         thread.set_name(&thread_name).await;
 
         let java_version = self.java_class_file_version();
-        let thread_group = match group {
-            Some(group) if !group.is_null() => group,
-            _ => {
-                // Default to the primordial thread's main ThreadGroup when available.
-                let mut found_group = None;
-                if let Ok(primordial) = self.primordial_thread().await {
-                    let primordial_obj = primordial.java_object().await;
-                    if let Ok(obj) = primordial_obj.as_object_ref() {
-                        if java_version <= &JAVA_17 {
-                            found_group = obj.value("group").ok();
-                        } else if let Ok(holder) = obj.value("holder")
-                            && let Ok(holder_obj) = holder.as_object_ref()
-                        {
-                            found_group = holder_obj.value("group").ok();
-                        }
-                    }
-                }
-                match found_group {
-                    Some(g) if !g.is_null() => g,
-                    _ => {
-                        thread
-                            .object("java.lang.ThreadGroup", "", &[] as &[Value])
-                            .await?
-                    }
-                }
-            }
-        };
+        let thread_group = self
+            .resolve_native_thread_group(&thread, group, java_version)
+            .await?;
 
+        // Match HotSpot (`JavaThread::allocate_threadObj`): attached native OS threads have no
+        // parent Java thread and start with `contextClassLoader == null` unless explicitly set.
         let thread_class = thread.class("java.lang.Thread").await?;
         let mut new_thread = Object::new_in_async(&self.garbage_collector, thread_class).await?;
         new_thread.set_value("eetop", Value::Long(thread_id_i64))?;
@@ -793,7 +818,7 @@ impl VM {
 
         if java_version <= &JAVA_17 {
             new_thread.set_value("daemon", Value::Int(i32::from(daemon)))?;
-            new_thread.set_value("group", thread_group)?;
+            new_thread.set_value("group", thread_group.clone())?;
             new_thread.set_value("priority", Value::Int(5))?;
             new_thread.set_value("stackSize", Value::Long(0))?;
             new_thread.set_value("threadStatus", Value::Int(4))?; // Runnable
@@ -802,7 +827,7 @@ impl VM {
             let mut field_holder =
                 Object::new_in_async(&self.garbage_collector, field_holder_class).await?;
             field_holder.set_value("daemon", Value::Int(i32::from(daemon)))?;
-            field_holder.set_value("group", thread_group)?;
+            field_holder.set_value("group", thread_group.clone())?;
             field_holder.set_value("priority", Value::Int(5))?;
             field_holder.set_value("stackSize", Value::Long(0))?;
             field_holder.set_value("threadStatus", Value::Int(4))?; // Runnable
@@ -829,17 +854,113 @@ impl VM {
 
         let java_thread_obj =
             Value::try_from_object_async(&self.garbage_collector, new_thread).await?;
-        thread.set_java_object(java_thread_obj).await;
+        thread.set_java_object(java_thread_obj.clone()).await;
         let mut handle = ThreadHandle::from(thread.clone());
         handle.daemon = daemon;
         self.thread_handles.insert(thread_id, handle).await?;
+
+        // Register the thread with its ThreadGroup on JDK 8-17 (`addUnstarted()` before `add(Thread)`
+        // so `ThreadGroup.nUnstartedThreads` does not underflow). JDK 19+ removed `ThreadGroup.add(Thread)`.
+        if java_version <= &JAVA_17 && !thread_group.is_null() {
+            let _ = thread
+                .invoke(
+                    "java.lang.ThreadGroup",
+                    "addUnstarted()V",
+                    std::slice::from_ref(&thread_group),
+                )
+                .await;
+            let _ = thread
+                .invoke(
+                    "java.lang.ThreadGroup",
+                    "add(Ljava/lang/Thread;)V",
+                    &[thread_group, java_thread_obj.clone()],
+                )
+                .await;
+        }
+
+        // Notify JVMTI `ThreadStart` listeners.
+        if let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self)
+            && hooks.is_active()
+        {
+            hooks.notify_thread_start(thread_id, java_thread_obj);
+        }
+
         Ok(thread)
     }
 
-    /// Detaches a foreign native OS thread previously attached by [`Self::attach_native_thread`].
+    /// Detaches a foreign native OS thread previously attached by [`Self::attach_native_thread`],
+    /// releasing any Java monitors held by the thread, marking it `TERMINATED`, notifying
+    /// `Thread.join()` waiters, and emitting JVMTI `ThreadEnd`.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn detach_native_thread(&self, thread_id: u64) {
-        let _ = self.thread_handles.remove(&thread_id).await;
+        use ristretto_intrinsics::java::lang::thread::{ThreadState, set_thread_status};
+
+        let Some(handle) = self.thread_handles.get(&thread_id).await else {
+            return;
+        };
+        let thread = handle.thread.clone();
+        drop(handle);
+
+        // Per JNI spec, all Java monitors held by the thread are released on detach.
+        thread.release_all_explicit_monitors();
+
+        let thread_object = thread.java_object().await;
+
+        let vm_dead = self.jvmti.phase() == crate::jvmti::JvmtiPhase::Dead;
+
+        // Notify JVMTI `ThreadEnd` listeners before marking terminated (never after `VmDeath`).
+        if !vm_dead
+            && let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self)
+            && hooks.is_active()
+        {
+            hooks.notify_thread_end(thread_id, thread_object.clone());
+        }
+
+        // Mark `TERMINATED` and clear `eetop = 0` so `Thread.isAlive()` returns `false`.
+        let _ = set_thread_status(&thread_object, ThreadState::TERMINATED);
+        if let Ok(mut thread_obj) = thread_object.as_object_mut() {
+            let _ = thread_obj.set_value("eetop", Value::Long(0));
+        }
+
+        // Notify ThreadGroup on JDK 8-17 so `ThreadGroup.activeCount()` decrements cleanly
+        // (skip when the VM has already entered `Dead` phase during `DestroyJavaVM`).
+        if !vm_dead && self.java_class_file_version() <= &ristretto_classfile::JAVA_17 {
+            let group = thread_object
+                .as_object_ref()
+                .ok()
+                .and_then(|obj| obj.value("group").ok())
+                .filter(|group| !group.is_null());
+            if let Some(group) = group {
+                let _ = thread
+                    .invoke(
+                        "java.lang.ThreadGroup",
+                        "threadTerminated(Ljava/lang/Thread;)V",
+                        &[group, thread_object.clone()],
+                    )
+                    .await;
+            }
+        }
+
+        // Notify any threads waiting in `Thread.join()` on the `Thread` object's monitor.
+        if let Value::Object(Some(reference)) = &thread_object
+            && let Some(monitor_id) = ristretto_intrinsics::get_monitor_id(reference)
+        {
+            let monitor = self.monitor_registry.monitor(monitor_id);
+            if monitor.acquire(thread_id).await.is_ok() {
+                let _ = monitor.notify_all(thread_id);
+                let _ = monitor.release(thread_id);
+            }
+        }
+
+        if thread_id == 1 {
+            // Keep primordial thread handle #1 in `thread_handles` (marked daemon) so subsequent
+            // `DestroyJavaVM` / shutdown hooks / `AttachCurrentThread` can still resolve it.
+            if let Some(mut handle) = self.thread_handles.get_mut(&1).await {
+                handle.daemon = true;
+            }
+        } else {
+            let _ = self.thread_handles.remove(&thread_id).await;
+        }
     }
 
     /// Get the primordial thread
