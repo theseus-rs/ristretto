@@ -1,0 +1,56 @@
+version = 2
+suite = "tools/serialver"
+id_prefix = "TOOL.SERIALVER."
+
+[spec]
+serialver = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/serialver.html"
+
+[[case]]
+id = "TOOL.SERIALVER.EXPLICIT_AND_JDK_SUID"
+spec = ["serialver"]
+java = "$all"
+tool = "serialver"
+oracle = "differential"
+tool_args = [
+  "-classpath",
+  "{class_dir}",
+  "ExplicitSer",
+  "java.lang.String",
+]
+stdout_contains = [
+  "ExplicitSer:    private static final long serialVersionUID = 42L;",
+  "java.lang.String:    private static final long serialVersionUID = -6849794470754667710L;",
+]
+expect = "Reports explicit serialVersionUID values for user and JDK classes matching reference serialver."
+
+[[case]]
+id = "TOOL.SERIALVER.COMPUTED_SUID"
+spec = ["serialver"]
+java = "$all"
+tool = "serialver"
+oracle = "differential"
+tool_args = [
+  "-classpath",
+  "{class_dir}",
+  "ComputedSer",
+  "ComputedSer$Inner",
+]
+stdout_contains = [
+  "ComputedSer:    private static final long serialVersionUID =",
+  "ComputedSer$Inner:    private static final long serialVersionUID =",
+]
+expect = "Computes default SHA-1 serialVersionUIDs for top-level and nested Serializable classes matching reference serialver."
+
+[[case]]
+id = "TOOL.SERIALVER.NON_SERIALIZABLE_ERROR"
+spec = ["serialver"]
+java = "$all"
+tool = "serialver"
+oracle = "exit_code"
+tool_args = [
+  "-classpath",
+  "{class_dir}",
+  "PlainClass",
+]
+stderr_contains = ["is not Serializable"]
+expect = "Exits with a non-zero status matching reference serialver for a non-Serializable class."

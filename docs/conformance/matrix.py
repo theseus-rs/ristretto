@@ -23,8 +23,9 @@ BUILTIN_SETS = {
 VALID_ORACLES = {"differential", "spec", "exit_code"}
 VALID_ENGINES = {"int", "jit", "cli", "all"}
 VALID_TOOLS = {
-    "javac", "javap", "jar", "javadoc", "jdb", "jdeps",
-    "jfr", "jimage", "jlink", "jmod", "jshell",
+    "jar", "jarsigner", "javac", "javadoc", "javap", "jdb", "jdeprscan",
+    "jdeps", "jfr", "jimage", "jlink", "jmod", "jnativescan", "jshell",
+    "keytool", "serialver",
 }
 
 

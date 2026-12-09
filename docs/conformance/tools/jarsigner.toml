@@ -1,0 +1,69 @@
+version = 2
+suite = "tools/jarsigner"
+id_prefix = "TOOL.JARSIGNER."
+
+[spec]
+jarsigner = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jarsigner.html"
+
+[[case]]
+id = "TOOL.JARSIGNER.SIGN_JAR"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-signedjar",
+  "{work_dir}/signed.jar",
+  "{class_dir}/agent.jar",
+  "testkey",
+]
+stdout_contains = ["jar signed."]
+expect_files = ["signed.jar"]
+expect = "Signs an archive using a JKS keystore and emits a signed JAR with exit code 0."
+
+[[case]]
+id = "TOOL.JARSIGNER.VERIFY_SIGNED_JAR"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "-strict",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "{class_dir}/signed.jar",
+  "testkey",
+]
+stdout_contains = ["jar verified."]
+expect = "Verifies a signed JAR archive under -strict against the signing keystore and alias."
+
+[[case]]
+id = "TOOL.JARSIGNER.MISSING_JAR_ERROR"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "{work_dir}/missing.jar",
+]
+expect = "Exits with a non-zero status matching reference jarsigner when given a missing archive."

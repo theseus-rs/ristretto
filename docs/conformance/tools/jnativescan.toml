@@ -1,0 +1,46 @@
+version = 2
+suite = "tools/jnativescan"
+id_prefix = "TOOL.JNATIVESCAN."
+
+[spec]
+jnativescan = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/jnativescan.html"
+
+[[case]]
+id = "TOOL.JNATIVESCAN.NATIVE_AND_RESTRICTED"
+spec = ["jnativescan"]
+java = "$jdk25"
+tool = "jnativescan"
+oracle = "differential"
+tool_args = ["--class-path", "{class_dir}"]
+stdout_contains = [
+  "nativeOp()void is a native method declaration",
+  "java.lang.System::loadLibrary(String)void",
+  "java.lang.foreign.MemorySegment::reinterpret(long)MemorySegment",
+]
+expect = "Reports native method declarations and restricted JNI/FFM method calls matching reference jnativescan."
+
+[[case]]
+id = "TOOL.JNATIVESCAN.PRINT_NATIVE_ACCESS"
+spec = ["jnativescan"]
+java = "$jdk25"
+tool = "jnativescan"
+oracle = "differential"
+tool_args = [
+  "--module-path",
+  "{class_dir}/modules",
+  "--add-modules",
+  "com.example.natmod",
+  "--print-native-access",
+]
+stdout_contains = ["com.example.natmod"]
+expect = "Lists named modules requiring native access when invoked with --print-native-access."
+
+[[case]]
+id = "TOOL.JNATIVESCAN.INVALID_TARGET_ERROR"
+spec = ["jnativescan"]
+java = "$jdk25"
+tool = "jnativescan"
+oracle = "exit_code"
+tool_args = ["--class-path", "{work_dir}/missing.jar"]
+stderr_contains = ["ERROR:"]
+expect = "Exits with a non-zero status matching reference jnativescan when given a missing classpath entry."

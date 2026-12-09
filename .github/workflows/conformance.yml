@@ -66,11 +66,13 @@ jobs:
           set -euo pipefail
           mkdir -p target/conformance-bin
           cargo build --profile release-tests \
-            -p ristretto_jar -p ristretto_javac -p ristretto_javadoc -p ristretto_javap \
-            -p ristretto_jdb -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage \
-            -p ristretto_jlink -p ristretto_jmod -p ristretto_jshell --bins \
+            -p ristretto_jar -p ristretto_jarsigner -p ristretto_javac -p ristretto_javadoc \
+            -p ristretto_javap -p ristretto_jdb -p ristretto_jdeprscan -p ristretto_jdeps \
+            -p ristretto_jfr -p ristretto_jimage -p ristretto_jlink -p ristretto_jmod \
+            -p ristretto_jnativescan -p ristretto_jshell -p ristretto_keytool \
+            -p ristretto_serialver --bins \
             --message-format=json > target/tools-build.json
-          for tool in jar javac javadoc javap jdb jdeps jfr jimage jlink jmod jshell; do
+          for tool in jar jarsigner javac javadoc javap jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
             TOOL_BIN=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' target/tools-build.json | tail -n 1)
             test -n "$TOOL_BIN"
             cp "$TOOL_BIN" "target/conformance-bin/$tool"
@@ -215,11 +217,13 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           cp "$binary" "target/native-bin/conformance${ext}"
           cargo build --profile release-tests \
-            -p ristretto_jar -p ristretto_javac -p ristretto_javadoc -p ristretto_javap \
-            -p ristretto_jdb -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage \
-            -p ristretto_jlink -p ristretto_jmod -p ristretto_jshell --bins \
+            -p ristretto_jar -p ristretto_jarsigner -p ristretto_javac -p ristretto_javadoc \
+            -p ristretto_javap -p ristretto_jdb -p ristretto_jdeprscan -p ristretto_jdeps \
+            -p ristretto_jfr -p ristretto_jimage -p ristretto_jlink -p ristretto_jmod \
+            -p ristretto_jnativescan -p ristretto_jshell -p ristretto_keytool \
+            -p ristretto_serialver --bins \
             --message-format=json > tools-build.json
-          for tool in jar javac javadoc javap jdb jdeps jfr jimage jlink jmod jshell; do
+          for tool in jar jarsigner javac javadoc javap jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
             tool_bin=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' tools-build.json | tail -n 1)
             test -n "$tool_bin"
             cp "$tool_bin" "target/native-bin/${tool}${ext}"
