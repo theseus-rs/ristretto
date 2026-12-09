@@ -1,0 +1,152 @@
+use crate::VM;
+use ristretto_classloader::{Class, Method};
+use tracing::{debug, info};
+
+pub(super) fn log_fast_jit_outcome(
+    class: &Class,
+    method: &Method,
+    error: Option<&dyn std::fmt::Display>,
+) {
+    let trace = std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some();
+    match error {
+        None => {
+            if trace {
+                #[expect(clippy::print_stderr, reason = "opt-in diagnostic trace")]
+                {
+                    eprintln!(
+                        "[fast-jit OK] {}.{}{}",
+                        class.name(),
+                        method.name(),
+                        method.descriptor()
+                    );
+                }
+            }
+            info!(
+                "fast-JIT compiled {}.{}{}",
+                class.name(),
+                method.name(),
+                method.descriptor()
+            );
+        }
+        Some(error) => {
+            if trace {
+                #[expect(clippy::print_stderr, reason = "opt-in diagnostic trace")]
+                {
+                    eprintln!(
+                        "[fast-jit ERR] {}.{}{}: {error}",
+                        class.name(),
+                        method.name(),
+                        method.descriptor()
+                    );
+                }
+            }
+            debug!(
+                "fast-JIT skipped {}.{}{}: {error}",
+                class.name(),
+                method.name(),
+                method.descriptor()
+            );
+        }
+    }
+}
+
+pub(super) fn is_jdk_class_name(name: &str) -> bool {
+    name.starts_with("java/")
+        || name.starts_with("javax/")
+        || name.starts_with("jdk/")
+        || name.starts_with("sun/")
+        || name.starts_with("com/sun/")
+        || name.starts_with("org/w3c/")
+        || name.starts_with("org/xml/")
+        || name.starts_with("org/ietf/")
+        || name.starts_with("org/jcp/")
+}
+
+/// Returns `true` if `method` is a thread entrypoint, JDK daemon loop, or blocking wait/park
+/// wrapper that must remain on the async interpreter so Tokio task cancellation (`VM::drop`,
+/// `Shutdown.halt0`, and runtime teardown) is never blocked inside synchronous `block_in_place`
+/// calls holding a strong `Arc<VM>`.
+pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool {
+    let cname = class.name();
+    let mname = method.name();
+    (cname == "java/lang/ref/Reference"
+        && matches!(
+            mname,
+            "processPendingReferences" | "waitForReferenceProcessing" | "tryHandlePending"
+        ))
+        || cname.starts_with("java/lang/ref/Reference$")
+        || cname == "java/lang/ref/Finalizer"
+        || cname.starts_with("java/lang/ref/Finalizer$")
+        || cname == "java/lang/ref/ReferenceQueue"
+        || cname.starts_with("java/lang/ref/ReferenceQueue$")
+        || cname == "java/lang/ref/NativeReferenceQueue"
+        || cname.starts_with("java/lang/ref/NativeReferenceQueue$")
+        || cname.starts_with("jdk/internal/ref/CleanerImpl")
+        || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))
+        || (cname == "java/lang/Thread" && matches!(mname, "run" | "sleep" | "join"))
+        || (cname == "java/util/concurrent/locks/LockSupport"
+            && matches!(mname, "park" | "parkNanos" | "parkUntil"))
+        || (cname == "java/util/concurrent/ForkJoinWorkerThread" && mname == "run")
+        || (cname == "java/util/concurrent/ThreadPoolExecutor" && mname == "runWorker")
+        || (cname == "java/util/TimerThread" && matches!(mname, "run" | "mainLoop"))
+}
+
+/// Returns `true` if `method` is `@CallerSensitive` or part of stack-walking / reflection /
+/// `AccessController` machinery whose frames must remain visible on `Thread`'s Java call stack
+/// (so it must execute via normal VM dispatch rather than direct fast-JIT calls or inlining).
+pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool {
+    let cname = class.name();
+    if cname.starts_with("jdk/internal/reflect/")
+        || cname.starts_with("sun/reflect/")
+        || cname == "java/security/AccessController"
+        || cname == "java/lang/SecurityManager"
+        || cname.starts_with("java/lang/StackWalker")
+        || cname.starts_with("java/lang/StackStreamFactory")
+        || cname.starts_with("jdk/internal/vm/Continuation")
+        || cname.starts_with("java/lang/VirtualThread")
+        || cname.starts_with("java/lang/ScopedValue")
+        || cname.starts_with("jdk/internal/misc/CarrierThread")
+        || cname.starts_with("java/util/concurrent/ForkJoinPool")
+        || cname.starts_with("java/util/concurrent/ForkJoinWorkerThread")
+        || (cname == "java/lang/Thread" && method.name() == "runWith")
+    {
+        return true;
+    }
+    let class_file = method
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| class.current_class_file());
+    let cp = &class_file.constant_pool;
+    for attr in &method.definition().attributes {
+        let (ristretto_classfile::attributes::Attribute::RuntimeVisibleAnnotations {
+            annotations,
+            ..
+        }
+        | ristretto_classfile::attributes::Attribute::RuntimeInvisibleAnnotations {
+            annotations,
+            ..
+        }) = attr
+        else {
+            continue;
+        };
+        for ann in annotations {
+            if let Ok(ann_type) = cp.try_get_utf8(ann.type_index)
+                && (ann_type == "Ljdk/internal/reflect/CallerSensitive;"
+                    || ann_type == "Lsun/reflect/CallerSensitive;")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn can_redefine_classes(vm: &VM) -> bool {
+    vm.is_debug_active()
+        || ristretto_types::InstrumentationManager::for_vm(vm).is_ok_and(|manager| {
+            manager.agents().iter().any(|agent| {
+                let caps = agent.capabilities();
+                caps.can_redefine_classes || caps.can_retransform_classes
+            })
+        })
+}
