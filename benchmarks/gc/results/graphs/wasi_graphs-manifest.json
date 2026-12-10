@@ -1,12 +1,12 @@
 {
   "generator": "plot_openjdk_comparison.py",
   "python": "3.14.4",
-  "input_sha256": "594e413ed8ce2e845ec2ce3725c73bed55125c3e7064b372ef5fa61d9d9cc316",
+  "input_sha256": "72f1b4af0aca92aa60cf3f30e4c91aa9d8cc353f9f4984317109131c895b7f4c",
   "graphs_sha256": {
-    "wasi_throughput_saturation.svg": "41f28674b6c0a540039982600acd806131bf8b0e42a552e1eead936a7f36fc61",
-    "wasi_latency_p999_scheduled.svg": "0b7673d53f01ae1b865960d5cf45888b48454f50b84a3a2b91acb546061ff23d",
-    "wasi_latency_p9999_scheduled.svg": "d82e2c764deb66b0adda890ba3998b08c050dc12b7788fb6c0eef3cd14a9027e",
-    "wasi_memory_peak_rss.svg": "a1cdc3d8ef0832d0d59a166d00d30702ba7f5c8ac4f8bbecdffe4e4c1f390a3f",
-    "wasi_throughput_vs_latency_tradeoff.svg": "36e9e85f0dee2792f42be5ba9a808e686f69bbd677ebb884964be95496a2ea26"
+    "wasi_throughput_saturation.svg": "e284ea0854267049554d3d87a981848e43b67adad4a0f27e58d64517a6a494c2",
+    "wasi_latency_p999_scheduled.svg": "03362da7e35f3bc9304c6a77470c9a53584c4990223e88fd269da1d278939fda",
+    "wasi_latency_p9999_scheduled.svg": "663e13a384075868799ddaadb354e6992e34f36fb6b953a3d743e52555140404",
+    "wasi_memory_peak_rss.svg": "cb1025c48014656696552e05e63e3ab11642297379ede67d896e704bb04f7818",
+    "wasi_throughput_vs_latency_tradeoff.svg": "89e3b07710c770813e9b288f39052b6f32c91b2f2a1ead7d53e9d9e507fffd25"
   }
 }
