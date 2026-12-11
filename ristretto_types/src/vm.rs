@@ -10,7 +10,7 @@ use crate::resource_manager::ResourceManager;
 use crate::{Result, StringFactory};
 use ahash::AHashMap;
 use ristretto_classfile::{VerifyMode, Version};
-use ristretto_classloader::{Class, ClassLoader, ClassPath, Value};
+use ristretto_classloader::{Class, ClassLoader, ClassPath, GcObject, Value};
 use ristretto_gc::GarbageCollector;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -152,6 +152,15 @@ pub trait VM: Send + Sync {
     fn is_jit_enabled(&self) -> bool {
         false
     }
+
+    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`),
+    /// if already materialized.
+    fn cached_primitive_array_mirror(&self, _type_id: u32) -> Option<GcObject> {
+        None
+    }
+
+    /// Caches the materialized `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
+    fn cache_primitive_array_mirror(&self, _type_id: u32, _mirror: &GcObject) {}
 
     /// Get the file handles manager.
     fn file_handles(&self) -> &HandleManager<i64, FileHandle>;
@@ -327,6 +336,14 @@ impl<V: VM> VM for Arc<V> {
 
     fn is_jit_enabled(&self) -> bool {
         (**self).is_jit_enabled()
+    }
+
+    fn cached_primitive_array_mirror(&self, type_id: u32) -> Option<GcObject> {
+        (**self).cached_primitive_array_mirror(type_id)
+    }
+
+    fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {
+        (**self).cache_primitive_array_mirror(type_id, mirror);
     }
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>> {

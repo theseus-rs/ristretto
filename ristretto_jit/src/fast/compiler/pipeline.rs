@@ -7,7 +7,8 @@ use super::dispatch::{
 use super::{
     ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, MAX_INLINE_DEPTH,
     MAX_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
-    ThrowPolicy, call_target_info, classify_intrinsic, method_inline_key,
+    ThrowPolicy, call_target_info, classify_intrinsic, emit_inline_thin_monitorenter,
+    emit_inline_thin_monitorexit, method_inline_key,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, UnsupportedTargetISA};
 use crate::Result;
@@ -28,7 +29,7 @@ use cranelift::codegen::isa::TargetIsa;
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
-use ristretto_classfile::{ClassFile, FieldType, Method, MethodAccessFlags};
+use ristretto_classfile::{ClassFile, Constant, FieldType, Method, MethodAccessFlags};
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +73,29 @@ fn precount_method(
             Instruction::Getfield(_) | Instruction::Putfield(_) => state.field_count += 1,
             Instruction::Getstatic(_) | Instruction::Putstatic(_) => state.static_count += 1,
             Instruction::Checkcast(_) | Instruction::Instanceof(_) => state.type_check_count += 1,
+            Instruction::Aastore => state.aastore_count += 1,
+            Instruction::Ldc(idx) => {
+                if !matches!(
+                    constant_pool.try_get(u16::from(*idx))?,
+                    Constant::Integer(_)
+                        | Constant::Float(_)
+                        | Constant::Long(_)
+                        | Constant::Double(_)
+                ) {
+                    state.ldc_count += 1;
+                }
+            }
+            Instruction::Ldc_w(idx) => {
+                if !matches!(
+                    constant_pool.try_get(*idx)?,
+                    Constant::Integer(_)
+                        | Constant::Float(_)
+                        | Constant::Long(_)
+                        | Constant::Double(_)
+                ) {
+                    state.ldc_count += 1;
+                }
+            }
             Instruction::Multianewarray(_, dims) => {
                 let d = usize::from(*dims);
                 self_max_call_args = self_max_call_args.max(d);
@@ -83,7 +107,8 @@ fn precount_method(
                 let (_, desc_idx) = constant_pool.try_get_name_and_type(*nat_idx)?;
                 let desc = constant_pool.try_get_utf8(*desc_idx)?;
                 let (ps, _) = FieldType::parse_method_descriptor(desc)?;
-                let nargs = ps.len();
+                // Reserve +1 slot for prepending newly allocated receiver in `IndyIc::CONSTRUCT_FAST`.
+                let nargs = ps.len() + 1;
                 self_max_call_args = self_max_call_args.max(nargs);
                 state.max_call_args = state.max_call_args.max(nargs);
             }
@@ -93,6 +118,7 @@ fn precount_method(
                         constant_pool,
                         target,
                         inliner.is_object_init_noop(declaring_class_ptr),
+                        isa.has_native_fma(),
                     )
                     .is_none()
                 {
@@ -117,10 +143,14 @@ fn precount_method(
                                            callee_method_ptr: usize,
                                            owner: Option<Arc<dyn Any + Send + Sync>>| {
                             let callee_key = method_inline_key(callee_class_ptr, callee_method);
-                            if active_methods.contains(&callee_key)
-                                || callee_method
+                            let is_sync_static = callee_method
+                                .access_flags
+                                .contains(MethodAccessFlags::SYNCHRONIZED)
+                                && callee_method
                                     .access_flags
-                                    .contains(MethodAccessFlags::SYNCHRONIZED)
+                                    .contains(MethodAccessFlags::STATIC);
+                            if active_methods.contains(&callee_key)
+                                || is_sync_static
                                 || !FastCompiler::can_compile(callee_cf, callee_method)
                             {
                                 return;
@@ -191,8 +221,19 @@ fn precount_method(
                                 callee_class_ptr,
                             );
                             active_methods.remove(&callee_key);
+                            let extra_sync_roots = if callee_method
+                                .access_flags
+                                .contains(MethodAccessFlags::SYNCHRONIZED)
+                            {
+                                2usize
+                            } else {
+                                0usize
+                            };
                             match res {
-                                Ok(child_shadow) if child_shadow <= child_budget => {
+                                Ok(child_shadow)
+                                    if child_shadow.saturating_add(extra_sync_roots)
+                                        <= child_budget =>
+                                {
                                     state.inline_plan.insert(
                                         (scope_id, bci),
                                         (child_scope_id, child_inline_frame_id),
@@ -200,7 +241,8 @@ fn precount_method(
                                     if let Some(o) = owner {
                                         state.retained_owners.push(o);
                                     }
-                                    attempt_res = Ok(Some(child_shadow));
+                                    attempt_res =
+                                        Ok(Some(child_shadow.saturating_add(extra_sync_roots)));
                                 }
                                 Ok(_) => {
                                     state.inline_frames.truncate(saved_inline_frames);
@@ -452,6 +494,141 @@ impl FastCompiler {
             arena,
         ))
     }
+
+    /// Compiles a generic fast-JIT trampoline for any synchronous (or `FastSync`) VM intrinsic.
+    ///
+    /// Exposes the standard fast-JIT ABI (`(ctx, a0..a_{k-1}) -> i64` for `k <= MAX_REG_ARGS`, or
+    /// `(ctx, args_ptr) -> i64` for `k > MAX_REG_ARGS`), packs register arguments onto a stack
+    /// slot when `1 <= k <= MAX_REG_ARGS` (or forwards `args_ptr` directly with zero copies for
+    /// `k > MAX_REG_ARGS`), and invokes `symbols::CALL_SYNC_INTRINSIC(ctx, desc_ptr, args_ptr)`.
+    ///
+    /// `owner` is pinned inside the trampoline's [`FastIcTable`] so `desc_ptr` stays valid for as
+    /// long as the returned [`FastFunction`] or any inline cache referencing it remains alive.
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift IR verification, compilation, or arena publishing fails.
+    pub fn compile_sync_intrinsic_trampoline(
+        &self,
+        arg_kinds: Vec<FastValueKind>,
+        return_kind: FastValueKind,
+        desc_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let target_isa = self.target_isa.as_ref();
+        let ptr_type = target_isa.pointer_type();
+        let call_conv = target_isa.default_call_conv();
+        let arity = arg_kinds.len();
+
+        let mut signature = Signature::new(call_conv);
+        signature.params.push(AbiParam::new(ptr_type));
+        if arity <= MAX_REG_ARGS {
+            for _ in 0..arity {
+                signature.params.push(AbiParam::new(types::I64));
+            }
+        } else {
+            signature.params.push(AbiParam::new(ptr_type));
+        }
+        signature.returns.push(AbiParam::new(types::I64));
+
+        let mut module_ctx = codegen::Context::new();
+        module_ctx.func.signature = signature.clone();
+        module_ctx.func.name = UserFuncName::default();
+
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
+            let call_sync_intrinsic = arena
+                .helper_decls()
+                .import_call_sync_intrinsic(builder.func);
+
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+
+            let params: Vec<Value> = builder.block_params(entry).to_vec();
+            let ctx_ptr = params[0];
+            let desc_val = builder.ins().iconst(ptr_type, desc_ptr as i64);
+            let args_ptr = if arity == 0 {
+                builder.ins().iconst(ptr_type, 0)
+            } else if arity <= MAX_REG_ARGS {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (arity * 8) as u32,
+                    3,
+                ));
+                for i in 0..arity {
+                    builder
+                        .ins()
+                        .stack_store(types::I64, params[i + 1], slot, (i * 8) as i32);
+                }
+                builder.ins().stack_addr(ptr_type, slot, 0)
+            } else {
+                params[1]
+            };
+
+            let call = builder
+                .ins()
+                .call(call_sync_intrinsic, &[ctx_ptr, desc_val, args_ptr]);
+            let ret = builder.inst_results(call)[0];
+            builder.ins().return_(&[ret]);
+            builder.finalize(target_isa.frontend_config());
+        }
+
+        if let Err(errors) = codegen::verify_function(&module_ctx.func, target_isa) {
+            return Err(InternalError(format!(
+                "fast JIT sync-intrinsic trampoline IR verification failed: {errors}"
+            )));
+        }
+
+        let mut ctrl_plane = codegen::control::ControlPlane::default();
+        let (alignment, code_bytes) = {
+            let compiled = module_ctx
+                .compile(target_isa, &mut ctrl_plane)
+                .map_err(|error| {
+                    InternalError(format!(
+                        "fast JIT sync-intrinsic trampoline compilation failed: {error:?}"
+                    ))
+                })?;
+            (
+                u64::from(compiled.buffer.min_alignment),
+                compiled.code_buffer().len(),
+            )
+        };
+        let compiled_code = module_ctx
+            .compiled_code()
+            .ok_or_else(|| InternalError("missing compiled trampoline code buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &signature,
+            &module_ctx.func,
+            alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
+
+        let ic_table = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        ic_table.retain_owner(owner);
+        Ok(FastFunction::new(
+            code,
+            code_bytes,
+            arg_kinds,
+            return_kind,
+            ic_table,
+            arena,
+        ))
+    }
 }
 
 fn compile_to_ir_and_code(
@@ -544,11 +721,13 @@ fn compile_to_ir_and_code(
         ));
     }
 
-    let ic_table = Arc::new(FastIcTable::new(
+    let ic_table = Arc::new(FastIcTable::with_extended(
         precount.alloc_count,
         precount.field_count,
         precount.static_count,
         precount.type_check_count,
+        precount.aastore_count,
+        precount.ldc_count,
         precount.call_count,
         precount.indy_count,
         precount.inline_frames,
@@ -849,55 +1028,79 @@ fn compile_to_ir_and_code(
         return Err(InvalidBlockAddress(0));
     };
     let sync_monitor_obj = if is_synchronized {
-        // Root all incoming reference parameters before potentially blocking on a contended
-        // monitor so concurrent GC never collects live arguments during acquisition.
-        if let Some(rs) = shadow.roots_slot {
-            let mut ref_idx = 0usize;
-            for (&raw_arg, &kind) in raw_entry_args.iter().zip(&arg_kinds) {
-                if kind == FastValueKind::Object && ref_idx < shadow.capacity {
-                    builder
-                        .ins()
-                        .stack_store(types::I64, raw_arg, rs, (ref_idx * 8) as i32);
-                    ref_idx += 1;
+        let spill_entry_refs = |b: &mut FunctionBuilder<'_>| -> Result<()> {
+            if let Some(rs) = shadow.roots_slot {
+                let mut ref_idx = 0usize;
+                for (&raw_arg, &kind) in raw_entry_args.iter().zip(&arg_kinds) {
+                    if kind == FastValueKind::Object && ref_idx < shadow.capacity {
+                        b.ins()
+                            .stack_store(types::I64, raw_arg, rs, (ref_idx * 8) as i32);
+                        ref_idx += 1;
+                    }
                 }
+                let cnt = b.ins().iconst(types::I64, ref_idx as i64);
+                b.ins().stack_store(
+                    types::I64,
+                    cnt,
+                    shadow.frame_slot,
+                    FastShadowFrame::COUNT_OFFSET,
+                );
             }
-            let cnt = builder.ins().iconst(types::I64, ref_idx as i64);
-            builder.ins().stack_store(
-                types::I64,
-                cnt,
-                shadow.frame_slot,
-                FastShadowFrame::COUNT_OFFSET,
-            );
-        }
+            Ok(())
+        };
         let monitor_obj = if is_static {
+            spill_entry_refs(&mut builder)?;
             let call = builder
                 .ins()
                 .call(helpers.monitorenter_static, &[ctx_ptr, class_ptr]);
-            builder.inst_results(call)[0]
+            let m_obj = builder.inst_results(call)[0];
+            let pending = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::PENDING_EXCEPTION_OFFSET,
+            );
+            let zero_ret = builder.ins().iconst(types::I64, 0);
+            builder.ins().brif(
+                pending,
+                epilogue_no_unlock,
+                &[BlockArg::Value(zero_ret)],
+                block_zero,
+                &[],
+            );
+            m_obj
         } else {
             let this_obj = *raw_entry_args
                 .first()
                 .ok_or_else(|| InternalError("missing synchronized receiver".to_owned()))?;
-            let bci_zero_sync = builder.ins().iconst(types::I32, 0);
-            builder
-                .ins()
-                .call(helpers.monitorenter, &[ctx_ptr, bci_zero_sync, this_obj]);
+            emit_inline_thin_monitorenter(
+                &mut builder,
+                ctx_ptr,
+                heap,
+                this_obj,
+                0,
+                helpers.monitorenter,
+                spill_entry_refs,
+                |b, done| {
+                    let pending = b.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        ctx_ptr,
+                        FastJitContext::PENDING_EXCEPTION_OFFSET,
+                    );
+                    let zero_ret = b.ins().iconst(types::I64, 0);
+                    b.ins().brif(
+                        pending,
+                        epilogue_no_unlock,
+                        &[BlockArg::Value(zero_ret)],
+                        done,
+                        &[],
+                    );
+                },
+            )?;
+            builder.ins().jump(block_zero, &[]);
             this_obj
         };
-        let pending = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::PENDING_EXCEPTION_OFFSET,
-        );
-        let zero_ret = builder.ins().iconst(types::I64, 0);
-        builder.ins().brif(
-            pending,
-            epilogue_no_unlock,
-            &[BlockArg::Value(zero_ret)],
-            block_zero,
-            &[],
-        );
         // Keep the locked monitor object rooted across every GC safepoint/call in the method
         // even if bytecode overwrites local 0 (`this`).
         shadow.inherited_roots.push(monitor_obj);
@@ -1061,40 +1264,60 @@ fn compile_to_ir_and_code(
     builder.switch_to_block(epilogue_block);
     let ret_val = builder.block_params(epilogue_block)[0];
     if let Some(monitor_obj) = sync_monitor_obj {
-        // Root both the locked monitor object and any returned reference while releasing the
-        // monitor (in case an unbalanced unlock triggers `IllegalMonitorStateException`).
-        if let Some(rs) = shadow.roots_slot {
-            builder.ins().stack_store(types::I64, monitor_obj, rs, 0);
-            let root_cnt = if return_kind == FastValueKind::Object {
-                builder.ins().stack_store(types::I64, ret_val, rs, 8);
-                2i64
-            } else {
-                1i64
-            };
-            let cnt = builder.ins().iconst(types::I64, root_cnt);
-            builder.ins().stack_store(
-                types::I64,
-                cnt,
+        let spill_exit_roots = |b: &mut FunctionBuilder<'_>| -> Result<()> {
+            // Root both the locked monitor object and any returned reference while releasing the
+            // monitor (in case an unbalanced unlock triggers `IllegalMonitorStateException`).
+            if let Some(rs) = shadow.roots_slot {
+                b.ins().stack_store(types::I64, monitor_obj, rs, 0);
+                let root_cnt = if return_kind == FastValueKind::Object {
+                    b.ins().stack_store(types::I64, ret_val, rs, 8);
+                    2i64
+                } else {
+                    1i64
+                };
+                let cnt = b.ins().iconst(types::I64, root_cnt);
+                b.ins().stack_store(
+                    types::I64,
+                    cnt,
+                    shadow.frame_slot,
+                    FastShadowFrame::COUNT_OFFSET,
+                );
+            }
+            let zero_u32 = b.ins().iconst(types::I32, 0);
+            b.ins().stack_store(
+                ptr_type,
+                zero_u32,
                 shadow.frame_slot,
-                FastShadowFrame::COUNT_OFFSET,
+                FastShadowFrame::CURRENT_BCI_OFFSET,
             );
+            b.ins().stack_store(
+                ptr_type,
+                zero_u32,
+                shadow.frame_slot,
+                FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+            );
+            Ok(())
+        };
+        if is_static {
+            spill_exit_roots(&mut builder)?;
+            let zero_u32 = builder.ins().iconst(types::I32, 0);
+            builder
+                .ins()
+                .call(helpers.monitorexit, &[ctx_ptr, zero_u32, monitor_obj]);
+        } else {
+            emit_inline_thin_monitorexit(
+                &mut builder,
+                ctx_ptr,
+                heap,
+                monitor_obj,
+                0,
+                helpers.monitorexit,
+                spill_exit_roots,
+                |b, done| {
+                    b.ins().jump(done, &[]);
+                },
+            )?;
         }
-        let zero_u32 = builder.ins().iconst(types::I32, 0);
-        builder.ins().stack_store(
-            ptr_type,
-            zero_u32,
-            shadow.frame_slot,
-            FastShadowFrame::CURRENT_BCI_OFFSET,
-        );
-        builder.ins().stack_store(
-            ptr_type,
-            zero_u32,
-            shadow.frame_slot,
-            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
-        );
-        builder
-            .ins()
-            .call(helpers.monitorexit, &[ctx_ptr, zero_u32, monitor_obj]);
         builder
             .ins()
             .jump(epilogue_no_unlock, &[BlockArg::Value(ret_val)]);

@@ -21,7 +21,7 @@ use crate::Result;
 use crate::fast::abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
     FAST_INVOKE_VIRTUAL, FastIcTable, FastJitContext, FastShadowFrame, FieldIc, FlatHeapAbi,
-    IndyIc, InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc,
+    IndyIc, InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
 };
 use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
@@ -50,6 +50,16 @@ pub(crate) extern "C" fn jit_frem(a: f32, b: f32) -> f32 {
 /// Exact IEEE-754 double-precision remainder matching JVMS §6.5.drem.
 pub(crate) extern "C" fn jit_drem(a: f64, b: f64) -> f64 {
     a % b
+}
+
+/// Deterministic IEEE-754 `fdlibm` `Math.sin(double)` helper matching `OpenJDK` across platforms.
+pub(crate) extern "C" fn jit_sin(a: f64) -> f64 {
+    libm::sin(a)
+}
+
+/// Deterministic IEEE-754 `fdlibm` `Math.cos(double)` helper matching `OpenJDK` across platforms.
+pub(crate) extern "C" fn jit_cos(a: f64) -> f64 {
+    libm::cos(a)
 }
 
 /// Maximum recursive bytecode inlining depth for small hot callees.
@@ -254,21 +264,37 @@ pub(crate) struct FastHelpers {
     pub(crate) athrow: FuncRef,
     pub(crate) exception_matches: FuncRef,
     pub(crate) take_exception: FuncRef,
-    pub(crate) nano_time: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
+    pub(crate) sin: FuncRef,
+    pub(crate) cos: FuncRef,
 }
 
-/// Compile-time recognized Java intrinsic calls lowered directly to native IR.
+/// Compile-time recognized Java intrinsic calls lowered directly to native ISA ops.
 #[derive(Clone, Copy)]
 enum KnownIntrinsic {
-    SystemNanoTime,
     LongNumberOfLeadingZeros,
     IntNumberOfLeadingZeros,
+    LongNumberOfTrailingZeros,
+    IntNumberOfTrailingZeros,
+    LongBitCount,
+    IntBitCount,
     MathMinInt,
     MathMaxInt,
     MathMinLong,
     MathMaxLong,
+    MathAbsInt,
+    MathAbsLong,
+    MathAbsFloat,
+    MathAbsDouble,
+    MathSqrt,
+    MathSin,
+    MathCos,
+    MathFmaDouble,
+    DoubleToRawLongBits,
+    DoubleLongBitsToDouble,
+    FloatToRawIntBits,
+    FloatIntBitsToFloat,
     ObjectInit,
 }
 
@@ -276,6 +302,7 @@ fn classify_intrinsic(
     pool: &ConstantPool<'_>,
     target: CallTarget,
     object_init_noop: bool,
+    has_native_fma: bool,
 ) -> Option<KnownIntrinsic> {
     let index = target.constant_pool_index();
     let (class_idx, nat_idx) = match pool.get(index)? {
@@ -295,14 +322,23 @@ fn classify_intrinsic(
     let descriptor = pool.try_get_utf8(*desc_idx).ok()?.as_bytes();
 
     match (target, class_name, method_name, descriptor) {
-        (CallTarget::Static(_), b"java/lang/System", b"nanoTime", b"()J") => {
-            Some(KnownIntrinsic::SystemNanoTime)
-        }
         (CallTarget::Static(_), b"java/lang/Long", b"numberOfLeadingZeros", b"(J)I") => {
             Some(KnownIntrinsic::LongNumberOfLeadingZeros)
         }
         (CallTarget::Static(_), b"java/lang/Integer", b"numberOfLeadingZeros", b"(I)I") => {
             Some(KnownIntrinsic::IntNumberOfLeadingZeros)
+        }
+        (CallTarget::Static(_), b"java/lang/Long", b"numberOfTrailingZeros", b"(J)I") => {
+            Some(KnownIntrinsic::LongNumberOfTrailingZeros)
+        }
+        (CallTarget::Static(_), b"java/lang/Integer", b"numberOfTrailingZeros", b"(I)I") => {
+            Some(KnownIntrinsic::IntNumberOfTrailingZeros)
+        }
+        (CallTarget::Static(_), b"java/lang/Long", b"bitCount", b"(J)I") => {
+            Some(KnownIntrinsic::LongBitCount)
+        }
+        (CallTarget::Static(_), b"java/lang/Integer", b"bitCount", b"(I)I") => {
+            Some(KnownIntrinsic::IntBitCount)
         }
         (CallTarget::Static(_), b"java/lang/Math", b"min", b"(II)I") => {
             Some(KnownIntrinsic::MathMinInt)
@@ -315,6 +351,42 @@ fn classify_intrinsic(
         }
         (CallTarget::Static(_), b"java/lang/Math", b"max", b"(JJ)J") => {
             Some(KnownIntrinsic::MathMaxLong)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"abs", b"(I)I") => {
+            Some(KnownIntrinsic::MathAbsInt)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"abs", b"(J)J") => {
+            Some(KnownIntrinsic::MathAbsLong)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"abs", b"(F)F") => {
+            Some(KnownIntrinsic::MathAbsFloat)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"abs", b"(D)D") => {
+            Some(KnownIntrinsic::MathAbsDouble)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"sqrt", b"(D)D") => {
+            Some(KnownIntrinsic::MathSqrt)
+        }
+        (CallTarget::Static(_), b"java/lang/Math", b"sin", b"(D)D") => {
+            Some(KnownIntrinsic::MathSin)
+        }
+        (CallTarget::Static(_), b"java/lang/Math", b"cos", b"(D)D") => {
+            Some(KnownIntrinsic::MathCos)
+        }
+        (CallTarget::Static(_), b"java/lang/Math", b"fma", b"(DDD)D") if has_native_fma => {
+            Some(KnownIntrinsic::MathFmaDouble)
+        }
+        (CallTarget::Static(_), b"java/lang/Double", b"doubleToRawLongBits", b"(D)J") => {
+            Some(KnownIntrinsic::DoubleToRawLongBits)
+        }
+        (CallTarget::Static(_), b"java/lang/Double", b"longBitsToDouble", b"(J)D") => {
+            Some(KnownIntrinsic::DoubleLongBitsToDouble)
+        }
+        (CallTarget::Static(_), b"java/lang/Float", b"floatToRawIntBits", b"(F)I") => {
+            Some(KnownIntrinsic::FloatToRawIntBits)
+        }
+        (CallTarget::Static(_), b"java/lang/Float", b"intBitsToFloat", b"(I)F") => {
+            Some(KnownIntrinsic::FloatIntBitsToFloat)
         }
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
@@ -400,6 +472,50 @@ impl ShadowState {
         );
         Ok(())
     }
+
+    fn spill_inherited_and_extra(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        extra_refs: &[Value],
+        bci: usize,
+    ) {
+        let bci_val = builder.ins().iconst(types::I32, bci as i64);
+        builder.ins().stack_store(
+            types::I64,
+            bci_val,
+            self.frame_slot,
+            FastShadowFrame::CURRENT_BCI_OFFSET,
+        );
+        let inline_val = builder
+            .ins()
+            .iconst(types::I32, i64::from(self.inline_frame_id));
+        builder.ins().stack_store(
+            types::I64,
+            inline_val,
+            self.frame_slot,
+            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+        );
+        let Some(roots_slot) = self.roots_slot else {
+            return;
+        };
+        let mut idx = 0usize;
+        for &val in self.inherited_roots.iter().chain(extra_refs.iter()) {
+            if idx >= self.capacity {
+                break;
+            }
+            builder
+                .ins()
+                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
+            idx += 1;
+        }
+        let count_val = builder.ins().iconst(types::I64, idx as i64);
+        builder.ins().stack_store(
+            types::I64,
+            count_val,
+            self.frame_slot,
+            FastShadowFrame::COUNT_OFFSET,
+        );
+    }
 }
 
 #[derive(Default)]
@@ -408,6 +524,8 @@ struct IcCursors {
     field: usize,
     static_slot: usize,
     type_check: usize,
+    aastore: usize,
+    ldc: usize,
     call: usize,
     indy: usize,
 }
@@ -417,6 +535,8 @@ struct PrecountState {
     field_count: usize,
     static_count: usize,
     type_check_count: usize,
+    aastore_count: usize,
+    ldc_count: usize,
     call_count: usize,
     indy_count: usize,
     max_call_args: usize,
@@ -433,6 +553,8 @@ impl PrecountState {
             field_count: 0,
             static_count: 0,
             type_check_count: 0,
+            aastore_count: 0,
+            ldc_count: 0,
             call_count: 0,
             indy_count: 0,
             max_call_args: 0,
@@ -696,6 +818,30 @@ impl EmitCtx<'_> {
             .get(self.cursors.type_check)
             .ok_or_else(|| InternalError("type-check IC index overflow".to_owned()))?;
         self.cursors.type_check += 1;
+        Ok(builder
+            .ins()
+            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+    }
+
+    fn next_aastore_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
+        let ptr = self
+            .ic_table
+            .aastores
+            .get(self.cursors.aastore)
+            .ok_or_else(|| InternalError("aastore IC index overflow".to_owned()))?;
+        self.cursors.aastore += 1;
+        Ok(builder
+            .ins()
+            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+    }
+
+    fn next_ldc_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
+        let ptr = self
+            .ic_table
+            .ldcs
+            .get(self.cursors.ldc)
+            .ok_or_else(|| InternalError("ldc IC index overflow".to_owned()))?;
+        self.cursors.ldc += 1;
         Ok(builder
             .ins()
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
@@ -1146,6 +1292,247 @@ impl EmitCtx<'_> {
     }
 }
 
+/// Emits an inline uncontended thin-lock monitor acquisition (`00 -> 01` CAS on
+/// `ObjectHeader::mark_word[12..14]` plus single-slot re-entrancy on `FastJitContext`), falling
+/// back to `monitorenter_helper` only on nested distinct locks, contention, or inflated monitors.
+///
+/// The caller must guarantee `obj != 0`. On return, `builder` is positioned in the post-acquire
+/// continuation block.
+pub(super) fn emit_inline_thin_monitorenter(
+    builder: &mut FunctionBuilder<'_>,
+    ctx_ptr: Value,
+    heap: FlatHeapAbi,
+    obj: Value,
+    bci: usize,
+    monitorenter_helper: FuncRef,
+    emit_slow_spill: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<()>,
+    emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
+) -> Result<()> {
+    let reenter_block = builder.create_block();
+    let inc_block = builder.create_block();
+    let try_fresh_block = builder.create_block();
+    let cas_check_block = builder.create_block();
+    let cas_block = builder.create_block();
+    let acquire_done_block = builder.create_block();
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+
+    let cur_obj = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+    );
+    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj);
+    builder
+        .ins()
+        .brif(is_same, reenter_block, &[], try_fresh_block, &[]);
+
+    builder.switch_to_block(reenter_block);
+    let depth = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    let not_max = builder
+        .ins()
+        .icmp_imm_u(IntCC::NotEqual, depth, i64::from(u32::MAX));
+    builder.ins().brif(not_max, inc_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(inc_block);
+    let next_depth = builder.ins().iadd_imm_s(depth, 1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next_depth,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(try_fresh_block);
+    builder
+        .ins()
+        .brif(cur_obj, slow_block, &[], cas_check_block, &[]);
+
+    builder.switch_to_block(cas_check_block);
+    let mw_addr = if heap.mark_word_offset == 0 {
+        obj
+    } else {
+        builder
+            .ins()
+            .iadd_imm_s(obj, i64::from(heap.mark_word_offset))
+    };
+    let mw = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), mw_addr, 0);
+    let lock_bits = builder.ins().band_imm_s(mw, header_bits::LOCK_MASK as i64);
+    builder
+        .ins()
+        .brif(lock_bits, slow_block, &[], cas_block, &[]);
+
+    builder.switch_to_block(cas_block);
+    let desired = builder
+        .ins()
+        .bor_imm_s(mw, header_bits::THIN_LOCK_BIT as i64);
+    let actual = builder
+        .ins()
+        .atomic_cas(MemFlagsData::trusted(), mw_addr, mw, desired);
+    let won = builder.ins().icmp(IntCC::Equal, actual, mw);
+    builder
+        .ins()
+        .brif(won, acquire_done_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(acquire_done_block);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        obj,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+    );
+    let one = builder.ins().iconst(types::I32, 1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        one,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
+    emit_slow_spill(builder)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder
+        .ins()
+        .call(monitorenter_helper, &[ctx_ptr, bci_v, obj]);
+    emit_slow_after_call(builder, done_block);
+
+    builder.switch_to_block(done_block);
+    Ok(())
+}
+
+/// Emits an inline uncontended thin-lock monitor release (`depth > 1` decrement or `01 -> 00` CAS
+/// on `ObjectHeader::mark_word[12..14]`), falling back to `monitorexit_helper` only for inflated,
+/// contended (`11`), nested, or unbalanced monitors.
+///
+/// The caller must guarantee `obj != 0`. On return, `builder` is positioned in the post-release
+/// continuation block.
+pub(super) fn emit_inline_thin_monitorexit(
+    builder: &mut FunctionBuilder<'_>,
+    ctx_ptr: Value,
+    heap: FlatHeapAbi,
+    obj: Value,
+    bci: usize,
+    monitorexit_helper: FuncRef,
+    emit_slow_spill: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<()>,
+    emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
+) -> Result<()> {
+    let check_depth_block = builder.create_block();
+    let dec_block = builder.create_block();
+    let release_check_block = builder.create_block();
+    let cas_release_block = builder.create_block();
+    let clear_slot_block = builder.create_block();
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+
+    let cur_obj = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+    );
+    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj);
+    builder
+        .ins()
+        .brif(is_same, check_depth_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_depth_block);
+    let depth = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    let is_reentrant = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, depth, 1);
+    builder
+        .ins()
+        .brif(is_reentrant, dec_block, &[], release_check_block, &[]);
+
+    builder.switch_to_block(dec_block);
+    let dec_depth = builder.ins().iadd_imm_s(depth, -1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        dec_depth,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(release_check_block);
+    let mw_addr = if heap.mark_word_offset == 0 {
+        obj
+    } else {
+        builder
+            .ins()
+            .iadd_imm_s(obj, i64::from(heap.mark_word_offset))
+    };
+    let mw = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), mw_addr, 0);
+    let lock_bits = builder.ins().band_imm_s(mw, header_bits::LOCK_MASK as i64);
+    let is_uncontended_thin =
+        builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, lock_bits, header_bits::THIN_LOCK_BIT as i64);
+    builder
+        .ins()
+        .brif(is_uncontended_thin, cas_release_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(cas_release_block);
+    let unlocked = builder
+        .ins()
+        .band_imm_s(mw, !(header_bits::LOCK_MASK as i64));
+    let actual = builder
+        .ins()
+        .atomic_cas(MemFlagsData::trusted(), mw_addr, mw, unlocked);
+    let won = builder.ins().icmp(IntCC::Equal, actual, mw);
+    builder
+        .ins()
+        .brif(won, clear_slot_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(clear_slot_block);
+    let zero64 = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        zero64,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+    );
+    let zero32 = builder.ins().iconst(types::I32, 0);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        zero32,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(slow_block);
+    emit_slow_spill(builder)?;
+    let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    builder
+        .ins()
+        .call(monitorexit_helper, &[ctx_ptr, bci_v, obj]);
+    emit_slow_after_call(builder, done_block);
+
+    builder.switch_to_block(done_block);
+    Ok(())
+}
+
 #[cfg(test)]
 mod barrier_elision_tests {
     use super::BarrierElisionState;
@@ -1242,5 +1629,73 @@ mod barrier_elision_tests {
         assert!(child.can_elide_card_mark_and_record(fresh, Some(24), arg));
         // Known null passed into callee skips card mark.
         assert!(child.can_elide_card_mark_and_record(arg, Some(16), null_v));
+    }
+
+    #[test]
+    fn jit_sin_cos_match_openjdk_fdlibm_fft_signs_and_remainder() {
+        use super::{jit_cos, jit_drem, jit_frem, jit_sin};
+        fn fft(a: &mut [(f64, f64)]) {
+            let n = a.len();
+            if n <= 1 {
+                return;
+            }
+            let mut even: Vec<(f64, f64)> = (0..n / 2).map(|i| a[2 * i]).collect();
+            let mut odd: Vec<(f64, f64)> = (0..n / 2).map(|i| a[2 * i + 1]).collect();
+            fft(&mut even);
+            fft(&mut odd);
+            for k in 0..n / 2 {
+                #[expect(clippy::cast_precision_loss)]
+                let angle = -2.0 * std::f64::consts::PI * (k as f64) / (n as f64);
+                let (wr, wi) = (jit_cos(angle), jit_sin(angle));
+                let (or, oi) = odd[k];
+                #[expect(clippy::suboptimal_flops, reason = "match Java dmul + dadd/dsub")]
+                let (tr, ti) = (wr * or - wi * oi, wr * oi + wi * or);
+                let (er, ei) = even[k];
+                a[k] = (er + tr, ei + ti);
+                a[k + n / 2] = (er - tr, ei - ti);
+            }
+        }
+
+        let mut signal = [
+            (1.0, 0.0),
+            (2.0, 0.0),
+            (3.0, 0.0),
+            (4.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+        ];
+        fft(&mut signal);
+        for c in &mut signal {
+            c.1 = -c.1;
+        }
+        fft(&mut signal);
+        let n = 8.0f64;
+        for c in &mut signal {
+            c.1 = -c.1;
+            c.0 /= n;
+            c.1 /= n;
+        }
+        // Matches OpenJDK `FdLibm` output across Linux, macOS, and Windows.
+        let formatted: Vec<String> = signal
+            .iter()
+            .map(|(r, i)| format!("{r:.3} + {i:.3}i"))
+            .collect();
+        assert_eq!(
+            formatted,
+            vec![
+                "1.000 + -0.000i",
+                "2.000 + -0.000i",
+                "3.000 + 0.000i",
+                "4.000 + 0.000i",
+                "0.000 + -0.000i",
+                "0.000 + 0.000i",
+                "0.000 + -0.000i",
+                "0.000 + -0.000i",
+            ]
+        );
+        assert!((jit_frem(7.5, 2.0) - 1.5).abs() < f32::EPSILON);
+        assert!((jit_drem(7.5, 2.0) - 1.5).abs() < f64::EPSILON);
     }
 }

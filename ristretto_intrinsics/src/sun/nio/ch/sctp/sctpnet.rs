@@ -1777,6 +1777,14 @@ async fn java8_socket_operations_report_sctp_unavailable() -> Result<()> {
         let parameters = Parameters::new(arguments);
         let result = match method {
             IntrinsicMethod::Sync(call) => call(thread.clone(), parameters),
+            IntrinsicMethod::FastSync {
+                try_sync,
+                async_fallback,
+            } => match try_sync(&thread, &parameters) {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => async_fallback(thread.clone(), parameters).await,
+                Err(error) => Err(error),
+            },
             IntrinsicMethod::Async(call) => call(thread.clone(), parameters).await,
         };
         assert!(

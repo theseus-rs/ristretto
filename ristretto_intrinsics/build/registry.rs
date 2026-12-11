@@ -17,6 +17,7 @@ const VERSIONS: [Version; 5] = [JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25];
 struct Arguments {
     signature: LitStr,
     version: Expr,
+    fast_sync: Option<syn::Ident>,
 }
 
 impl Parse for Arguments {
@@ -24,16 +25,39 @@ impl Parse for Arguments {
         let signature = input.parse()?;
         input.parse::<Token![,]>()?;
         let version = input.parse()?;
+        let mut fast_sync = None;
         if input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
+            if !input.is_empty() {
+                let key: syn::Ident = input.parse()?;
+                if key != "fast_sync" {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown intrinsic_method option `{key}`, expected `fast_sync`"),
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                fast_sync = Some(input.parse::<syn::Ident>()?);
+                if input.peek(Token![,]) {
+                    input.parse::<Token![,]>()?;
+                }
+            }
         }
-        Ok(Self { signature, version })
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in intrinsic_method attribute"));
+        }
+        Ok(Self {
+            signature,
+            version,
+            fast_sync,
+        })
     }
 }
 
 struct Entry {
     signature: String,
     function: syn::Path,
+    fast_sync: Option<syn::Path>,
     source: String,
     versions: u8,
     is_async: bool,
@@ -231,9 +255,25 @@ fn scan_function(
         let versions = version_mask(&args.version)?;
         let name = &function.sig.ident;
         let path = quote!(crate::#(#module::)*#name);
+        let fast_sync = match &args.fast_sync {
+            Some(try_name) => {
+                if function.sig.asyncness.is_none() {
+                    return Err(format!(
+                        "{}::{}: `fast_sync` is only valid on `async` intrinsic methods",
+                        file.display(),
+                        function.sig.ident
+                    )
+                    .into());
+                }
+                let try_path = quote!(crate::#(#module::)*#try_name);
+                Some(syn::parse2(try_path)?)
+            }
+            None => None,
+        };
         entries.push(Entry {
             signature,
             function: syn::parse2(path)?,
+            fast_sync,
             source: file
                 .strip_prefix(root)?
                 .to_string_lossy()
@@ -456,16 +496,22 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
         let Entry {
             signature,
             function,
+            fast_sync,
             source,
             versions,
             is_async,
             conditions,
         } = entry;
         let function_name = quote!(#function).to_string();
-        let method = if *is_async {
-            quote!(IntrinsicMethod::Async(|thread, parameters| Box::pin(#function::<T>(thread, parameters))))
-        } else {
-            quote!(IntrinsicMethod::Sync(#function::<T>))
+        let method = match (fast_sync, *is_async) {
+            (Some(try_sync), true) => quote!(IntrinsicMethod::FastSync {
+                try_sync: #try_sync::<T>,
+                async_fallback: |thread, parameters| Box::pin(#function::<T>(thread, parameters)),
+            }),
+            (None, true) => quote!(IntrinsicMethod::Async(|thread, parameters| Box::pin(
+                #function::<T>(thread, parameters)
+            ))),
+            _ => quote!(IntrinsicMethod::Sync(#function::<T>)),
         };
         registrations.push(quote! {
             #[cfg(all(#(#conditions),*))]

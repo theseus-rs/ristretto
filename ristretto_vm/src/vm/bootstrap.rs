@@ -151,6 +151,7 @@ impl VM {
                     field_ref_cache: FieldRefCache::new(),
                     alloc_ref_cache: AllocRefCache::new(),
                     object_array_type_id: std::sync::atomic::AtomicU32::new(0),
+                    primitive_array_mirrors: std::array::from_fn(|_| OnceLock::new()),
                     #[cfg(all(
                         not(target_family = "wasm"),
                         target_endian = "little",

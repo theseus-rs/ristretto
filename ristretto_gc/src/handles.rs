@@ -6,8 +6,9 @@
 
 use crate::header::{HeapRef, ObjectHeader};
 use portable_atomic::AtomicU64;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Root registry occupancy statistics (preserved for public API compatibility).
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,13 +83,13 @@ const MAX_HANDLE_CHUNKS: usize = 64;
 /// One bump-allocated block of temporary handles belonging to a single mutator.
 #[derive(Debug)]
 struct HandleChunk {
-    slots: [std::sync::atomic::AtomicPtr<ObjectHeader>; HANDLE_CHUNK_SLOTS],
+    slots: [AtomicPtr<ObjectHeader>; HANDLE_CHUNK_SLOTS],
 }
 
 impl HandleChunk {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
-            slots: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+            slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
         })
     }
 }
@@ -99,7 +100,7 @@ impl HandleChunk {
 /// Safe to re-enter during `collect_full()` inside an active [`HandleScope`] with zero deadlock.
 #[derive(Debug)]
 pub struct HandleStorage {
-    chunks: [std::sync::atomic::AtomicPtr<HandleChunk>; MAX_HANDLE_CHUNKS],
+    chunks: [AtomicPtr<HandleChunk>; MAX_HANDLE_CHUNKS],
     /// Total active handles across `chunks`.
     len: AtomicUsize,
 }
@@ -134,9 +135,7 @@ impl HandleStorage {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            chunks: std::array::from_fn(
-                |_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            ),
+            chunks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             len: AtomicUsize::new(0),
         }
     }
@@ -341,28 +340,310 @@ impl GlobalRootSlot {
     }
 }
 
-#[derive(Debug, Default)]
-struct GlobalShard {
-    /// Each slot holds either null (`std::ptr::null_mut()`) or a live `*mut ObjectHeader`.
-    /// Stored as raw pointers (not `usize`) to preserve strict provenance under Miri!
-    slots: Vec<*mut ObjectHeader>,
-    free: Vec<usize>,
-    active: usize,
-    reuses: u64,
+#[cfg(not(miri))]
+const GLOBAL_CHUNK_SLOTS: usize = 512;
+#[cfg(not(miri))]
+const GLOBAL_CHUNK_SHIFT: u32 = 9;
+#[cfg(not(miri))]
+const MAX_GLOBAL_CHUNKS: usize = 512;
+#[cfg(miri)]
+const GLOBAL_CHUNK_SLOTS: usize = 64;
+#[cfg(miri)]
+const GLOBAL_CHUNK_SHIFT: u32 = 6;
+#[cfg(miri)]
+const MAX_GLOBAL_CHUNKS: usize = 64;
+const GLOBAL_CHUNK_MASK: usize = GLOBAL_CHUNK_SLOTS - 1;
+const LOCAL_ROOT_CACHE_CAP: usize = 32;
+
+struct GlobalChunk {
+    slots: [AtomicPtr<ObjectHeader>; GLOBAL_CHUNK_SLOTS],
 }
 
-// SAFETY: pointers in `GlobalShard` belong to the collector heap and are synchronized by `Mutex`.
+impl GlobalChunk {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            slots: [const { AtomicPtr::new(std::ptr::null_mut()) }; GLOBAL_CHUNK_SLOTS],
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct GlobalShardFree {
+    next_fresh: usize,
+    free: Vec<usize>,
+}
+
+/// One shard of lock-free chunked atomic root slots with a cold mutex guarding only chunk
+/// growth, global free-list overflow, and legacy `remove_by_header` scans.
+#[repr(align(64))]
+struct GlobalShard {
+    chunks: [AtomicPtr<GlobalChunk>; MAX_GLOBAL_CHUNKS],
+    allocated_chunks: AtomicUsize,
+    free_list: Mutex<GlobalShardFree>,
+}
+
+// SAFETY: `GlobalChunk` allocations are owned by `GlobalShard` and freed in `Drop`; slot pointers
+// belong to the collector heap and are accessed through `AtomicPtr`.
 unsafe impl Send for GlobalShard {}
-// SAFETY: guarded by `Mutex`.
+// SAFETY: all fields are atomic or guarded by `Mutex`.
 unsafe impl Sync for GlobalShard {}
 
-/// 16-way sharded global root registry backing owning `Gc<T>` handles, `GcRootGuard<T>`,
-/// `add_root`/`remove_root_by_id`, Java static references, and persistent VM roots.
+impl Drop for GlobalShard {
+    fn drop(&mut self) {
+        let allocated = *self.allocated_chunks.get_mut();
+        for slot in self.chunks.iter_mut().take(allocated) {
+            let ptr = *slot.get_mut();
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was allocated via `Box::into_raw(GlobalChunk::new_boxed())`.
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for GlobalShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalShard")
+            .field(
+                "allocated_chunks",
+                &self.allocated_chunks.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl GlobalShard {
+    fn new() -> Self {
+        Self {
+            chunks: [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_GLOBAL_CHUNKS],
+            allocated_chunks: AtomicUsize::new(0),
+            free_list: Mutex::new(GlobalShardFree::default()),
+        }
+    }
+
+    #[inline]
+    fn cell_for(&self, index: usize) -> Option<&AtomicPtr<ObjectHeader>> {
+        let chunk_idx = index >> GLOBAL_CHUNK_SHIFT;
+        let slot_idx = index & GLOBAL_CHUNK_MASK;
+        let ptr = self.chunks.get(chunk_idx)?.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+        unsafe { (&*ptr).slots.get(slot_idx) }
+    }
+
+    fn ensure_chunk(&self, chunk_idx: usize) -> Option<&GlobalChunk> {
+        let slot = self.chunks.get(chunk_idx)?;
+        let mut ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let fresh = Box::into_raw(GlobalChunk::new_boxed());
+            match slot.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    ptr = fresh;
+                    self.allocated_chunks
+                        .fetch_max(chunk_idx + 1, Ordering::Release);
+                }
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published.
+                    unsafe {
+                        drop(Box::from_raw(fresh));
+                    }
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+        Some(unsafe { &*ptr })
+    }
+
+    fn alloc_slot(&self) -> Option<(usize, *const AtomicPtr<ObjectHeader>, bool)> {
+        let mut free_guard = self
+            .free_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (index, reused) = if let Some(recycled) = free_guard.free.pop() {
+            (recycled, true)
+        } else {
+            let fresh = free_guard.next_fresh;
+            let chunk_idx = fresh >> GLOBAL_CHUNK_SHIFT;
+            if chunk_idx >= MAX_GLOBAL_CHUNKS {
+                return None;
+            }
+            free_guard.next_fresh = fresh + 1;
+            (fresh, false)
+        };
+        drop(free_guard);
+        let chunk_idx = index >> GLOBAL_CHUNK_SHIFT;
+        let slot_idx = index & GLOBAL_CHUNK_MASK;
+        let chunk = self.ensure_chunk(chunk_idx)?;
+        let cell = chunk.slots.get(slot_idx)?;
+        Some((index, std::ptr::from_ref(cell), reused))
+    }
+
+    fn push_free(&self, index: usize) {
+        let mut free_guard = self
+            .free_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        free_guard.free.push(index);
+    }
+}
+
+/// Single-writer per-thread statistics block avoiding cross-thread atomic RMWs on `insert`/`remove`.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct ThreadCounterSlot {
+    active: AtomicIsize,
+    registrations: AtomicU64,
+    reuses: AtomicU64,
+}
+
+impl ThreadCounterSlot {
+    #[inline]
+    fn record_insert(&self, reused: bool) {
+        let active = self.active.load(Ordering::Relaxed);
+        self.active.store(active + 1, Ordering::Relaxed);
+        let regs = self.registrations.load(Ordering::Relaxed);
+        self.registrations
+            .store(regs.wrapping_add(1), Ordering::Relaxed);
+        if reused {
+            let r = self.reuses.load(Ordering::Relaxed);
+            self.reuses.store(r.wrapping_add(1), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_remove(&self) {
+        let active = self.active.load(Ordering::Relaxed);
+        self.active.store(active - 1, Ordering::Relaxed);
+    }
+}
+
+static NEXT_GLOBAL_ROOTS_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct GlobalRootsInner {
+    id: u64,
+    shards: [GlobalShard; GLOBAL_SHARDS],
+    thread_counters: Mutex<Vec<Arc<ThreadCounterSlot>>>,
+    shared_active: AtomicIsize,
+    shared_registrations: AtomicU64,
+    shared_reuses: AtomicU64,
+}
+
+impl GlobalRootsInner {
+    fn register_thread_counter(&self) -> Arc<ThreadCounterSlot> {
+        let slot = Arc::new(ThreadCounterSlot::default());
+        let mut list = self
+            .thread_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.push(Arc::clone(&slot));
+        slot
+    }
+
+    fn retire_thread_counter(&self, slot: &Arc<ThreadCounterSlot>) {
+        let mut list = self
+            .thread_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = list.iter().position(|entry| Arc::ptr_eq(entry, slot)) {
+            list.swap_remove(pos);
+        }
+        drop(list);
+        let active = slot.active.load(Ordering::Relaxed);
+        if active != 0 {
+            self.shared_active.fetch_add(active, Ordering::Relaxed);
+        }
+        let regs = slot.registrations.load(Ordering::Relaxed);
+        if regs != 0 {
+            self.shared_registrations.fetch_add(regs, Ordering::Relaxed);
+        }
+        let reuses = slot.reuses.load(Ordering::Relaxed);
+        if reuses != 0 {
+            self.shared_reuses.fetch_add(reuses, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedRootSlot {
+    slot: GlobalRootSlot,
+    cell: *const AtomicPtr<ObjectHeader>,
+}
+
+struct ThreadRootCache {
+    roots_id: u64,
+    owner: Weak<GlobalRootsInner>,
+    counters: Option<Arc<ThreadCounterSlot>>,
+    slots: Vec<CachedRootSlot>,
+}
+
+impl ThreadRootCache {
+    const fn empty() -> Self {
+        Self {
+            roots_id: 0,
+            owner: Weak::new(),
+            counters: None,
+            slots: Vec::new(),
+        }
+    }
+
+    fn flush_to_owner(&mut self) {
+        if let Some(inner) = self.owner.upgrade() {
+            for cached in self.slots.drain(..) {
+                if let Some((shard_idx, index)) = cached.slot.decode()
+                    && let Some(shard) = inner.shards.get(shard_idx)
+                {
+                    shard.push_free(index);
+                }
+            }
+            if let Some(counters) = self.counters.take() {
+                inner.retire_thread_counter(&counters);
+            }
+        } else {
+            self.slots.clear();
+            self.counters = None;
+        }
+        self.roots_id = 0;
+        self.owner = Weak::new();
+    }
+
+    #[inline]
+    fn ensure_bound(&mut self, inner: &Arc<GlobalRootsInner>) {
+        if self.roots_id != inner.id {
+            if self.roots_id != 0 {
+                self.flush_to_owner();
+            }
+            self.roots_id = inner.id;
+            self.owner = Arc::downgrade(inner);
+            self.counters = Some(inner.register_thread_counter());
+        }
+    }
+}
+
+impl Drop for ThreadRootCache {
+    fn drop(&mut self) {
+        if self.roots_id != 0 {
+            self.flush_to_owner();
+        }
+    }
+}
+
+/// 16-way sharded lock-free global root registry backing owning `Gc<T>` / `GcObject` handles,
+/// `GcRootGuard<T>`, `add_root`/`remove_root_by_id`, Java static references, and persistent VM
+/// roots.
 #[derive(Debug)]
 pub struct GlobalRoots {
-    shards: [Mutex<GlobalShard>; GLOBAL_SHARDS],
-    total_active: AtomicUsize,
-    total_registrations: AtomicU64,
+    inner: Arc<GlobalRootsInner>,
 }
 
 impl Default for GlobalRoots {
@@ -373,6 +654,7 @@ impl Default for GlobalRoots {
 
 thread_local! {
     static SHARD_HINT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static THREAD_ROOT_CACHE: RefCell<ThreadRootCache> = const { RefCell::new(ThreadRootCache::empty()) };
 }
 
 static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -395,104 +677,189 @@ impl GlobalRoots {
     /// Creates an empty 16-way sharded global root table.
     #[must_use]
     pub fn new() -> Self {
+        let id = NEXT_GLOBAL_ROOTS_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(GlobalShard::default())),
-            total_active: AtomicUsize::new(0),
-            total_registrations: AtomicU64::new(0),
+            inner: Arc::new(GlobalRootsInner {
+                id,
+                shards: std::array::from_fn(|_| GlobalShard::new()),
+                thread_counters: Mutex::new(Vec::new()),
+                shared_active: AtomicIsize::new(0),
+                shared_registrations: AtomicU64::new(0),
+                shared_reuses: AtomicU64::new(0),
+            }),
         }
     }
 
     /// Registers `header` as a global root and returns its [`GlobalRootSlot`].
     #[inline]
     pub fn insert(&self, header: *mut ObjectHeader) -> GlobalRootSlot {
+        let cached = THREAD_ROOT_CACHE
+            .try_with(|cell| {
+                let Ok(mut cache) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                cache.ensure_bound(&self.inner);
+                if let Some(entry) = cache.slots.pop() {
+                    // SAFETY: `cache.roots_id == self.inner.id` guarantees `entry.cell` belongs to
+                    // `self.inner`, which is borrowed live for the duration of `insert`.
+                    unsafe {
+                        (*entry.cell).store(header, Ordering::Release);
+                    }
+                    if let Some(counters) = cache.counters.as_ref() {
+                        counters.record_insert(true);
+                    }
+                    return Some(Some(entry.slot));
+                }
+                let shard_idx = current_shard_index();
+                let Some(shard) = self.inner.shards.get(shard_idx) else {
+                    return Some(Some(GlobalRootSlot(0)));
+                };
+                let Some((index, slot_ptr, reused)) = shard.alloc_slot() else {
+                    return Some(Some(GlobalRootSlot(0)));
+                };
+                // SAFETY: `slot_ptr` points into a freshly allocated or recycled chunk slot owned
+                // by `self.inner`.
+                unsafe {
+                    (*slot_ptr).store(header, Ordering::Release);
+                }
+                if let Some(counters) = cache.counters.as_ref() {
+                    counters.record_insert(reused);
+                }
+                Some(Some(GlobalRootSlot::encode(shard_idx, index)))
+            })
+            .ok()
+            .flatten()
+            .flatten();
+        if let Some(slot) = cached {
+            return slot;
+        }
+
+        // Fallback during thread-local destruction or unexpected re-entrancy.
         let shard_idx = current_shard_index();
-        let Some(shard_lock) = self.shards.get(shard_idx) else {
+        let Some(shard) = self.inner.shards.get(shard_idx) else {
             return GlobalRootSlot(0);
         };
-        let mut shard = shard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = if let Some(reused) = shard.free.pop() {
-            if let Some(slot) = shard.slots.get_mut(reused) {
-                *slot = header;
-            }
-            shard.reuses += 1;
-            reused
-        } else {
-            let idx = shard.slots.len();
-            shard.slots.push(header);
-            idx
+        let Some((index, slot_ptr, reused)) = shard.alloc_slot() else {
+            return GlobalRootSlot(0);
         };
-        shard.active += 1;
-        drop(shard);
-        self.total_active.fetch_add(1, Ordering::Relaxed);
-        self.total_registrations.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `slot_ptr` points into a chunk slot owned by `self.inner`.
+        unsafe {
+            (*slot_ptr).store(header, Ordering::Release);
+        }
+        self.inner.shared_active.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .shared_registrations
+            .fetch_add(1, Ordering::Relaxed);
+        if reused {
+            self.inner.shared_reuses.fetch_add(1, Ordering::Relaxed);
+        }
         GlobalRootSlot::encode(shard_idx, index)
+    }
+
+    #[inline]
+    fn recycle_slot(
+        &self,
+        shard: &GlobalShard,
+        index: usize,
+        slot: GlobalRootSlot,
+        cell_ptr: *const AtomicPtr<ObjectHeader>,
+    ) {
+        let handled = THREAD_ROOT_CACHE
+            .try_with(|tls| {
+                let Ok(mut cache) = tls.try_borrow_mut() else {
+                    return false;
+                };
+                if cache.roots_id != self.inner.id {
+                    return false;
+                }
+                if let Some(counters) = cache.counters.as_ref() {
+                    counters.record_remove();
+                }
+                if cache.slots.len() < LOCAL_ROOT_CACHE_CAP {
+                    cache.slots.push(CachedRootSlot {
+                        slot,
+                        cell: cell_ptr,
+                    });
+                } else {
+                    shard.push_free(index);
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !handled {
+            self.inner.shared_active.fetch_sub(1, Ordering::Relaxed);
+            shard.push_free(index);
+        }
     }
 
     /// Removes a previously registered `slot` and returns the header it held (if any).
     #[inline]
+    #[must_use]
     pub fn remove(&self, slot: GlobalRootSlot) -> Option<*mut ObjectHeader> {
         let (shard_idx, index) = slot.decode()?;
-        let shard_lock = self.shards.get(shard_idx)?;
-        let mut shard = shard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = shard.slots.get_mut(index)?;
-        let prev = *entry;
+        let shard = self.inner.shards.get(shard_idx)?;
+        let cell = shard.cell_for(index)?;
+        let prev = cell.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if prev.is_null() {
             return None;
         }
-        *entry = std::ptr::null_mut();
-        shard.free.push(index);
-        shard.active = shard.active.saturating_sub(1);
-        drop(shard);
-        self.total_active.fetch_sub(1, Ordering::Relaxed);
+        self.recycle_slot(shard, index, slot, std::ptr::from_ref(cell));
         Some(prev)
     }
 
     /// Removes one global root matching `header` (compatibility for `remove_root(&T)`).
     pub fn remove_by_header(&self, header: *mut ObjectHeader) -> bool {
-        for shard_lock in &self.shards {
-            let mut shard = shard_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = shard.slots.iter().position(|&ptr| ptr == header) {
-                if let Some(slot) = shard.slots.get_mut(index) {
-                    *slot = std::ptr::null_mut();
+        if header.is_null() {
+            return false;
+        }
+        for (shard_idx, shard) in self.inner.shards.iter().enumerate() {
+            let chunk_count = shard.allocated_chunks.load(Ordering::Acquire);
+            for (chunk_idx, chunk_slot) in shard.chunks.iter().take(chunk_count).enumerate() {
+                let chunk_ptr = chunk_slot.load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
+                    continue;
                 }
-                shard.free.push(index);
-                shard.active = shard.active.saturating_sub(1);
-                drop(shard);
-                self.total_active.fetch_sub(1, Ordering::Relaxed);
-                return true;
+                // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+                let chunk = unsafe { &*chunk_ptr };
+                for (slot_idx, cell) in chunk.slots.iter().enumerate() {
+                    if cell.load(Ordering::Acquire) == header
+                        && cell
+                            .compare_exchange(
+                                header,
+                                std::ptr::null_mut(),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        let index = (chunk_idx << GLOBAL_CHUNK_SHIFT) | slot_idx;
+                        let encoded = GlobalRootSlot::encode(shard_idx, index);
+                        self.recycle_slot(shard, index, encoded, std::ptr::from_ref(cell));
+                        return true;
+                    }
+                }
             }
         }
         false
     }
 
-    /// Visits every currently registered global root across all 16 shards.
-    ///
-    /// Snapshots each shard briefly under its per-shard lock, releasing the lock before
-    /// invoking `visitor` so mutators on other shards never contend.
+    /// Visits every currently registered global root across all 16 shards without taking any lock.
     pub fn visit_all(&self, mut visitor: impl FnMut(*mut ObjectHeader)) {
-        let mut batch = Vec::with_capacity(256);
-        for shard_lock in &self.shards {
-            {
-                let shard = shard_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if shard.active == 0 {
+        for shard in &self.inner.shards {
+            let chunk_count = shard.allocated_chunks.load(Ordering::Acquire);
+            for chunk_slot in shard.chunks.iter().take(chunk_count) {
+                let chunk_ptr = chunk_slot.load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
                     continue;
                 }
-                for &ptr in &shard.slots {
-                    if !ptr.is_null() {
-                        batch.push(ptr);
+                // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+                let chunk = unsafe { &*chunk_ptr };
+                for cell in &chunk.slots {
+                    let obj = cell.load(Ordering::Acquire);
+                    if !obj.is_null() {
+                        visitor(obj);
                     }
                 }
-            }
-            for ptr in batch.drain(..) {
-                visitor(ptr);
             }
         }
     }
@@ -501,29 +868,54 @@ impl GlobalRoots {
     #[inline]
     #[must_use]
     pub fn active_count(&self) -> usize {
-        self.total_active.load(Ordering::Relaxed)
+        let mut sum = self.inner.shared_active.load(Ordering::Relaxed);
+        let list = self
+            .inner
+            .thread_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in list.iter() {
+            sum += slot.active.load(Ordering::Relaxed);
+        }
+        usize::try_from(sum).unwrap_or(0)
     }
 
     /// Cumulative root registrations since collector creation.
     #[inline]
     #[must_use]
     pub fn total_registrations(&self) -> u64 {
-        self.total_registrations.load(Ordering::Relaxed)
+        let mut sum = self.inner.shared_registrations.load(Ordering::Relaxed);
+        let list = self
+            .inner
+            .thread_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in list.iter() {
+            sum = sum.wrapping_add(slot.registrations.load(Ordering::Relaxed));
+        }
+        sum
     }
 
     /// Snapshots root occupancy statistics.
     #[must_use]
     pub fn statistics(&self) -> RootStatistics {
         let mut stats = RootStatistics::default();
-        for shard_lock in &self.shards {
-            let shard = shard_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stats.slot_roots += shard.active;
-            stats.slot_capacity += shard.slots.capacity();
-            stats.slot_reuses += shard.reuses;
-            stats.page_bytes += shard.slots.capacity() * size_of::<*mut ObjectHeader>();
+        for shard in &self.inner.shards {
+            let cap = shard.allocated_chunks.load(Ordering::Acquire) * GLOBAL_CHUNK_SLOTS;
+            stats.slot_capacity += cap;
+            stats.page_bytes += cap * size_of::<AtomicPtr<ObjectHeader>>();
         }
+        stats.slot_roots = self.active_count();
+        let mut reuses = self.inner.shared_reuses.load(Ordering::Relaxed);
+        let list = self
+            .inner
+            .thread_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in list.iter() {
+            reuses = reuses.wrapping_add(slot.reuses.load(Ordering::Relaxed));
+        }
+        stats.slot_reuses = reuses;
         stats.pages = GLOBAL_SHARDS;
         stats.resident_pages = GLOBAL_SHARDS;
         stats.resident_page_bytes = stats.page_bytes;
@@ -598,5 +990,57 @@ mod tests {
         assert_eq!(table.remove(reused), Some(second));
         assert_eq!(table.remove(reused), None);
         assert_eq!(table.active_count(), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn global_roots_multithreaded_cache_flush_chunk_growth_and_rebind() {
+        let table = Arc::new(GlobalRoots::default());
+        let other = Arc::new(GlobalRoots::default());
+        assert!(format!("{table:?}").contains("GlobalRoots"));
+
+        // Exercise thread-local cache creation, multi-chunk growth, cross-thread removal,
+        // and cache flush on thread exit + rebind to a second GlobalRoots instance.
+        let total = GLOBAL_CHUNK_SLOTS + 32;
+        let remove_count = LOCAL_ROOT_CACHE_CAP + 40;
+        let reuse_count = LOCAL_ROOT_CACHE_CAP + 8;
+        let t1 = Arc::clone(&table);
+        let t2 = Arc::clone(&other);
+        let handle = std::thread::spawn(move || {
+            let mut hdrs: Vec<Box<ObjectHeader>> = std::iter::repeat_with(|| Box::new(header()))
+                .take(total)
+                .collect();
+            let slots: Vec<GlobalRootSlot> = hdrs
+                .iter_mut()
+                .map(|h| t1.insert(std::ptr::from_mut(&mut **h)))
+                .collect();
+            assert_eq!(t1.active_count(), total);
+            // Remove enough slots to fill the thread-local free list and trigger overflow flush.
+            for slot in slots.iter().take(remove_count) {
+                assert!(t1.remove(*slot).is_some());
+            }
+            // Re-insert from thread-local free list and global shard free list, then rebind TLS
+            // cache to `other`.
+            let reused: Vec<GlobalRootSlot> = hdrs
+                .iter_mut()
+                .take(reuse_count)
+                .map(|h| t1.insert(std::ptr::from_mut(&mut **h)))
+                .collect();
+            if let Some(first) = hdrs.first_mut() {
+                let other_slot = t2.insert(std::ptr::from_mut(&mut **first));
+                assert!(t2.remove(other_slot).is_some());
+            }
+            for slot in slots.iter().skip(remove_count).chain(reused.iter()) {
+                assert!(t1.remove(*slot).is_some());
+            }
+        });
+        handle.join().expect("worker thread completed");
+
+        assert_eq!(table.active_count(), 0);
+        assert_eq!(other.active_count(), 0);
+        let stats = table.statistics();
+        assert!(stats.slot_capacity >= GLOBAL_CHUNK_SLOTS);
+        assert!(stats.slot_reuses >= reuse_count as u64);
+        assert!(table.total_registrations() >= (total + reuse_count) as u64);
     }
 }

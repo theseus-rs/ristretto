@@ -8,17 +8,37 @@
 )]
 
 use crate::fast::arena::SharedJitArena;
+use ahash::AHashMap;
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Maximum native call depth for fast JIT-to-JIT calls before throwing `StackOverflowError`.
 pub const MAX_FAST_CALL_DEPTH: u32 = 512;
 
 /// Maximum logical parameter count (including receiver) passed directly in CPU registers.
 pub const MAX_REG_ARGS: usize = 4;
+
+/// `ObjectHeader::mark_word` bit positions shared with `ristretto_gc::header` and verified at
+/// compile time in `ristretto_vm`.
+pub mod header_bits {
+    /// Bit shift of the 2-bit monitor lock state (`00` unlocked, `01` thin, `10` inflated, `11` thin+contended).
+    pub const LOCK_SHIFT: u32 = 12;
+    /// Bitmask selecting the 2-bit monitor lock state.
+    pub const LOCK_MASK: u64 = 0b11 << LOCK_SHIFT;
+    /// Lock state `01`: owned as an uncontended per-thread thin lock.
+    pub const THIN_LOCK_BIT: u64 = 0b01 << LOCK_SHIFT;
+    /// Lock state `10`: inflated into `vm.monitor_registry()`.
+    pub const INFLATED_LOCK_BIT: u64 = 0b10 << LOCK_SHIFT;
+    /// Lock state `11`: thin-locked with another thread waiting to inflate.
+    pub const THIN_CONTENDED_BITS: u64 = 0b11 << LOCK_SHIFT;
+    /// Bit 14: bits 16..63 hold an initialized 48-bit identity hash / `ObjectId`.
+    pub const HASH_BIT: u64 = 1 << 14;
+    /// Bit shift of the 48-bit `ObjectId` stored in `mark_word[16..64]`.
+    pub const ID_HASH_SHIFT: u32 = 16;
+}
 
 /// Discriminant for JVM value representations carried across the fast native ABI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +174,13 @@ pub struct FastJitContext {
     pub object_array_type_id: u32,
     pub call_depth: u32,
     pub vector_tids: *const FastVectorTypeIds,
+    /// Raw `ObjectHeader` pointer of the single monitor currently held via uncontended thin-lock
+    /// by this thread (`0` if none). Always inflated before leaving JIT or blocking.
+    pub thin_lock_obj: u64,
+    /// Re-entrant acquisition depth of `thin_lock_obj` (`>= 1` while `thin_lock_obj != 0`).
+    pub thin_lock_depth: u32,
+    /// Reserved alignment padding.
+    pub thin_lock_pad: u32,
 }
 
 impl FastJitContext {
@@ -175,6 +202,8 @@ impl FastJitContext {
     pub const OBJECT_ARRAY_TYPE_ID_OFFSET: i32 = offset_of!(Self, object_array_type_id) as i32;
     pub const CALL_DEPTH_OFFSET: i32 = offset_of!(Self, call_depth) as i32;
     pub const VECTOR_TIDS_OFFSET: i32 = offset_of!(Self, vector_tids) as i32;
+    pub const THIN_LOCK_OBJ_OFFSET: i32 = offset_of!(Self, thin_lock_obj) as i32;
+    pub const THIN_LOCK_DEPTH_OFFSET: i32 = offset_of!(Self, thin_lock_depth) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -288,19 +317,24 @@ impl StaticIc {
     pub const CELL_PTR_OFFSET: i32 = offset_of!(Self, cell_ptr) as i32;
 }
 
+/// Number of inline positive subtype cache slots per [`TypeCheckIc`] (`checkcast`/`instanceof`).
+pub const TYPE_CHECK_CACHE_LEN: usize = 6;
+
 /// Inline cache slot for `checkcast` and `instanceof`.
 ///
 /// `state`:
 /// - `0` = unresolved
-/// - `1` = concrete class / reference array (`header.type_id == target_type_id` guarantees match)
+/// - `1` = concrete non-final class / reference array (`header.type_id == target_type_id` or `pos_tids` match)
 /// - `2` = `java/lang/Object` (matches every non-null reference)
 /// - `3` = primitive array (`header.type_id == target_type_id` is exact iff)
 /// - `4` = final non-array class (`header.type_id == target_type_id` is exact iff)
+/// - `5` = interface or abstract class (`pos_tids` caches proven positive concrete `type_id`s)
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct TypeCheckIc {
     pub state: AtomicU32,
     pub target_type_id: AtomicU32,
+    pub pos_tids: [AtomicU32; TYPE_CHECK_CACHE_LEN],
 }
 
 impl TypeCheckIc {
@@ -309,9 +343,104 @@ impl TypeCheckIc {
     pub const ANY_OBJECT: u32 = 2;
     pub const EXACT_IFF_PRIM_ARRAY: u32 = 3;
     pub const EXACT_IFF_FINAL: u32 = 4;
+    pub const SUBTYPE_CACHE: u32 = 5;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const TARGET_TYPE_ID_OFFSET: i32 = offset_of!(Self, target_type_id) as i32;
+
+    /// Byte offset of `pos_tids[slot]`.
+    #[inline]
+    #[must_use]
+    pub const fn pos_tid_offset(slot: usize) -> i32 {
+        (offset_of!(Self, pos_tids) + slot * size_of::<AtomicU32>()) as i32
+    }
+
+    /// Records a verified positive concrete `type_id` into the first free `pos_tids` slot.
+    ///
+    /// Because Java class/interface inheritance is immutable once loaded (even across class
+    /// redefinition), published positive entries never become stale.
+    #[inline]
+    pub fn record_positive_tid(&self, tid: u32) {
+        if tid == 0 {
+            return;
+        }
+        for slot in &self.pos_tids {
+            let cur = slot.load(Ordering::Acquire);
+            if cur == tid {
+                return;
+            }
+            if cur == 0 {
+                match slot.compare_exchange(0, tid, Ordering::Release, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(observed) if observed == tid => return,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Inline cache slot for non-primitive `ldc` / `ldc_w` constants (`String`, `Class`, `MethodType`,
+/// `MethodHandle`, `ConstantDynamic`).
+///
+/// Stores the raw `ObjectHeader` pointer (`0` = unresolved) of the immutable constant object,
+/// whose `GcObject` root is retained in `FastIcTable::owners`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct LdcIc {
+    pub value: AtomicU64,
+}
+
+/// 2-entry lock-free inline cache for typed reference array stores (`aastore`).
+///
+/// Each slot holds a packed `(arr_type_id << 32) | val_type_id` pair (`0` = empty) that has
+/// already passed JVMS `aastore` subtype assignability. Because Java class inheritance and array
+/// element types are immutable once loaded (even across JVMS class redefinition), cached valid
+/// pairs never become stale and require no epoch seqlock.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct AastoreIc {
+    pub pair0: AtomicU64,
+    pub pair1: AtomicU64,
+}
+
+impl AastoreIc {
+    pub const PAIR0_OFFSET: i32 = offset_of!(Self, pair0) as i32;
+    pub const PAIR1_OFFSET: i32 = offset_of!(Self, pair1) as i32;
+
+    /// Packs a nonzero `(arr_type_id, val_type_id)` pair into a single 64-bit key.
+    #[inline]
+    #[must_use]
+    pub const fn pack(arr_type_id: u32, val_type_id: u32) -> u64 {
+        ((arr_type_id as u64) << 32) | (val_type_id as u64)
+    }
+
+    /// Records a verified `(arr_type_id, val_type_id)` pair into the first free slot.
+    #[inline]
+    pub fn record_valid_pair(&self, arr_type_id: u32, val_type_id: u32) {
+        if arr_type_id == 0 || val_type_id == 0 {
+            return;
+        }
+        let packed = Self::pack(arr_type_id, val_type_id);
+        let p0 = self.pair0.load(Ordering::Relaxed);
+        if p0 == packed {
+            return;
+        }
+        if p0 == 0
+            && self
+                .pair0
+                .compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+        let p1 = self.pair1.load(Ordering::Relaxed);
+        if p1 == 0 {
+            let _ = self
+                .pair1
+                .compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Number of polymorphic `(receiver_type_id, fn_ptr)` slots stored inline in each [`CallIc`].
@@ -433,7 +562,10 @@ impl CallIc {
 /// - `3` (`DIRECT_RECEIVER_FAST`) = frozen `ConstantCallSite` targeting a direct instance
 ///   `FastFunction` (null-checks argument 0 before direct `call_indirect`)
 /// - `4` (`SLOW_ONLY`) = dynamic or adapted call site (`MutableCallSite`, `VolatileCallSite`,
-///   capturing lambda constructor, `StringConcatFactory` recipe, or non-JIT target)
+///   `StringConcatFactory` recipe, or non-JIT target)
+/// - `5` (`CONSTRUCT_FAST`) = frozen `ConstantCallSite` targeting a `DirectMethodHandle$Constructor`
+///   (e.g., capturing `LambdaMetafactory` lambda): `fn_ptr` holds the compiled `<init>` entry point
+///   and `payload` packs `(type_id as u64) | ((alloc_size as u64) << 32)` for inline TLAB alloc.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct IndyIc {
@@ -451,6 +583,7 @@ impl IndyIc {
     pub const DIRECT_STATIC_FAST: u32 = 2;
     pub const DIRECT_RECEIVER_FAST: u32 = 3;
     pub const SLOW_ONLY: u32 = 4;
+    pub const CONSTRUCT_FAST: u32 = 5;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const EPOCH_OFFSET: i32 = offset_of!(Self, epoch) as i32;
@@ -634,12 +767,17 @@ pub struct FastIcTable {
     pub fields: Box<[FieldIc]>,
     pub statics: Box<[StaticIc]>,
     pub type_checks: Box<[TypeCheckIc]>,
+    pub aastores: Box<[AastoreIc]>,
+    pub ldcs: Box<[LdcIc]>,
     pub calls: Box<[CallIc]>,
     pub indys: Box<[IndyIc]>,
     pub inline_frames: Box<[InlineFrameEntry]>,
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     call_epoch: AtomicU64,
+    /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
+    /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
+    megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -650,6 +788,8 @@ impl Debug for FastIcTable {
             .field("fields", &self.fields.len())
             .field("statics", &self.statics.len())
             .field("type_checks", &self.type_checks.len())
+            .field("aastores", &self.aastores.len())
+            .field("ldcs", &self.ldcs.len())
             .field("calls", &self.calls.len())
             .field("indys", &self.indys.len())
             .field("inline_frames", &self.inline_frames.len())
@@ -657,9 +797,9 @@ impl Debug for FastIcTable {
     }
 }
 
-// SAFETY: All IC slots use atomics and `owners` is protected by a `Mutex`.
+// SAFETY: All IC slots use atomics; `megamorphic` uses `RwLock`; `owners` uses `Mutex`.
 unsafe impl Send for FastIcTable {}
-// SAFETY: All IC slots use atomics and `owners` is protected by a `Mutex`.
+// SAFETY: All IC slots use atomics; `megamorphic` uses `RwLock`; `owners` uses `Mutex`.
 unsafe impl Sync for FastIcTable {}
 
 impl FastIcTable {
@@ -670,6 +810,33 @@ impl FastIcTable {
         field_count: usize,
         static_count: usize,
         type_check_count: usize,
+        call_count: usize,
+        indy_count: usize,
+        inline_frames: Vec<InlineFrameEntry>,
+    ) -> Self {
+        Self::with_extended(
+            alloc_count,
+            field_count,
+            static_count,
+            type_check_count,
+            0,
+            0,
+            call_count,
+            indy_count,
+            inline_frames,
+        )
+    }
+
+    /// Creates a new pinned IC table including typed `aastore` and `ldc` inline-cache slots.
+    #[expect(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn with_extended(
+        alloc_count: usize,
+        field_count: usize,
+        static_count: usize,
+        type_check_count: usize,
+        aastore_count: usize,
+        ldc_count: usize,
         call_count: usize,
         indy_count: usize,
         inline_frames: Vec<InlineFrameEntry>,
@@ -691,6 +858,14 @@ impl FastIcTable {
                 .take(type_check_count)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            aastores: std::iter::repeat_with(AastoreIc::default)
+                .take(aastore_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            ldcs: std::iter::repeat_with(LdcIc::default)
+                .take(ldc_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             calls: std::iter::repeat_with(CallIc::default)
                 .take(call_count)
                 .collect::<Vec<_>>()
@@ -701,8 +876,44 @@ impl FastIcTable {
                 .into_boxed_slice(),
             inline_frames: inline_frames.into_boxed_slice(),
             call_epoch: AtomicU64::new(0),
+            megamorphic: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Looks up a previously cached fast-JIT entry point for a `CallIc::MEGAMORPHIC` site.
+    #[inline]
+    #[must_use]
+    pub fn lookup_megamorphic(&self, ic_addr: usize, recv_tid: u32) -> Option<usize> {
+        let guard = self
+            .megamorphic
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&(ic_addr, recv_tid)).copied()
+    }
+
+    /// Inserts a compiled target into the megamorphic dispatch cache under `call_epoch` fencing.
+    pub fn insert_megamorphic(
+        &self,
+        expected_epoch: u64,
+        ic_addr: usize,
+        recv_tid: u32,
+        fn_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> bool {
+        if recv_tid == 0 || fn_ptr == 0 {
+            return false;
+        }
+        let mut guard = self
+            .megamorphic
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        self.retain_owner(owner);
+        guard.insert((ic_addr, recv_tid), fn_ptr);
+        true
     }
 
     /// Retains a strong reference (`Arc<Class>`, `Arc<StaticFieldStorage>`, `Arc<FastFunction>`,
@@ -772,6 +983,10 @@ impl FastIcTable {
     /// to publish a stale pre-redefinition target.
     pub fn reset_calls(&self) {
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
+        self.megamorphic
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         for ic in &self.calls {
             ic.reset();
         }
@@ -810,9 +1025,11 @@ pub mod symbols {
     pub const ATHROW: &str = "jit_fast_athrow";
     pub const EXCEPTION_MATCHES: &str = "jit_fast_exception_matches";
     pub const TAKE_EXCEPTION: &str = "jit_fast_take_exception";
-    pub const NANO_TIME: &str = "jit_fast_nano_time";
+    pub const CALL_SYNC_INTRINSIC: &str = "jit_fast_call_sync_intrinsic";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";
+    pub const SIN: &str = "__ristretto_sin";
+    pub const COS: &str = "__ristretto_cos";
 }
 
 /// Owning handle to a compiled flat-heap fast native function.
@@ -893,6 +1110,61 @@ impl FastFunction {
         &self.ic_table
     }
 
+    /// Invokes a compiled fast-JIT entry point synchronously with raw 64-bit JVM argument cells.
+    ///
+    /// # Safety
+    /// `addr` must be a live compiled [`FastFunction`] entry point whose signature matches
+    /// `args.len()` and argument kinds, `ctx` must be a properly initialized, attached
+    /// [`FastJitContext`], and object entries in `args` must be valid live flat `HeapRef`s.
+    #[inline]
+    pub unsafe fn call_raw_addr(addr: usize, ctx: *mut FastJitContext, args: &[u64]) -> u64 {
+        match args {
+            [] => {
+                // SAFETY: compiled with 0-arg register signature `(ctx) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx) }
+            }
+            [a0] => {
+                // SAFETY: compiled with 1-arg register signature `(ctx, a0) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0) }
+            }
+            [a0, a1] => {
+                // SAFETY: compiled with 2-arg register signature `(ctx, a0, a1) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1) }
+            }
+            [a0, a1, a2] => {
+                // SAFETY: compiled with 3-arg register signature `(ctx, a0, a1, a2) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1, *a2) }
+            }
+            [a0, a1, a2, a3] => {
+                // SAFETY: compiled with 4-arg register signature `(ctx, a0, a1, a2, a3) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`.
+                unsafe { f(ctx, *a0, *a1, *a2, *a3) }
+            }
+            _ => {
+                // SAFETY: compiled with wide pointer signature `(ctx, args_ptr) -> u64`.
+                let f: unsafe extern "C" fn(*mut FastJitContext, *const u64) -> u64 =
+                    unsafe { std::mem::transmute(addr) };
+                // SAFETY: caller upholds `call_raw_addr`'s safety contract for `ctx` and `args`,
+                // and `args` has at least 5 elements matching the wide ABI pointer contract.
+                unsafe { f(ctx, args.as_ptr()) }
+            }
+        }
+    }
+
     /// Invokes this compiled function synchronously with raw 64-bit JVM argument cells.
     ///
     /// # Safety
@@ -901,51 +1173,7 @@ impl FastFunction {
     #[inline]
     pub unsafe fn call_raw(&self, ctx: *mut FastJitContext, args: &[u64]) -> u64 {
         debug_assert_eq!(args.len(), self.arg_kinds.len());
-        let addr = self.entry_point;
-        match args {
-            [] => {
-                // SAFETY: compiled with 0-arg register signature `(ctx) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
-                unsafe { f(ctx) }
-            }
-            [a0] => {
-                // SAFETY: compiled with 1-arg register signature `(ctx, a0) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext, u64) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
-                unsafe { f(ctx, *a0) }
-            }
-            [a0, a1] => {
-                // SAFETY: compiled with 2-arg register signature `(ctx, a0, a1) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
-                unsafe { f(ctx, *a0, *a1) }
-            }
-            [a0, a1, a2] => {
-                // SAFETY: compiled with 3-arg register signature `(ctx, a0, a1, a2) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
-                unsafe { f(ctx, *a0, *a1, *a2) }
-            }
-            [a0, a1, a2, a3] => {
-                // SAFETY: compiled with 4-arg register signature `(ctx, a0, a1, a2, a3) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext, u64, u64, u64, u64) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`.
-                unsafe { f(ctx, *a0, *a1, *a2, *a3) }
-            }
-            _ => {
-                // SAFETY: compiled with wide pointer signature `(ctx, args_ptr) -> u64`.
-                let f: unsafe extern "C" fn(*mut FastJitContext, *const u64) -> u64 =
-                    unsafe { std::mem::transmute(addr) };
-                // SAFETY: caller upholds `call_raw`'s safety contract for `ctx` and `args`,
-                // and `args` has at least 5 elements matching the wide ABI pointer contract.
-                unsafe { f(ctx, args.as_ptr()) }
-            }
-        }
+        // SAFETY: `self.entry_point` is alive for `&self` and matches `self.arg_kinds()`.
+        unsafe { Self::call_raw_addr(self.entry_point, ctx, args) }
     }
 }

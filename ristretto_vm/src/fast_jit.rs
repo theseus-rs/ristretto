@@ -17,8 +17,11 @@ mod alloc;
 mod exceptions;
 mod fields;
 mod indy;
+mod intrinsics;
 mod invoke;
 mod monitor;
+
+pub(crate) use intrinsics::SyncIntrinsicDesc;
 
 use crate::Error::InternalError;
 use crate::{Result, Thread, VM};
@@ -48,6 +51,22 @@ const _: () = assert!(size_of::<FastShadowFrame>() >= size_of::<ShadowFrame>());
 const _: () = assert!(FastShadowFrame::PREV_OFFSET as usize == offset_of!(ShadowFrame, prev));
 const _: () = assert!(FastShadowFrame::COUNT_OFFSET as usize == offset_of!(ShadowFrame, count));
 const _: () = assert!(FastShadowFrame::SLOTS_OFFSET as usize == offset_of!(ShadowFrame, slots));
+const _: () =
+    assert!(ristretto_jit::fast::header_bits::LOCK_SHIFT == ristretto_gc::header::LOCK_SHIFT);
+const _: () =
+    assert!(ristretto_jit::fast::header_bits::LOCK_MASK == ristretto_gc::header::LOCK_MASK);
+const _: () =
+    assert!(ristretto_jit::fast::header_bits::THIN_LOCK_BIT == ristretto_gc::header::THIN_LOCK_BIT);
+const _: () = assert!(
+    ristretto_jit::fast::header_bits::INFLATED_LOCK_BIT == ristretto_gc::header::INFLATED_LOCK_BIT
+);
+const _: () = assert!(
+    ristretto_jit::fast::header_bits::THIN_CONTENDED_BITS
+        == ristretto_gc::header::THIN_CONTENDED_BITS
+);
+const _: () = assert!(ristretto_jit::fast::header_bits::HASH_BIT == ristretto_gc::header::HASH_BIT);
+const _: () =
+    assert!(ristretto_jit::fast::header_bits::ID_HASH_SHIFT == ristretto_gc::header::ID_HASH_SHIFT);
 
 /// Returns the flat Immix heap geometry constants for [`ristretto_jit::fast::FastCompiler`].
 #[must_use]
@@ -181,8 +200,26 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::TAKE_EXCEPTION,
             exceptions::jit_fast_take_exception as *const u8,
         ),
-        (symbols::NANO_TIME, jit_fast_nano_time as *const u8),
+        (
+            symbols::CALL_SYNC_INTRINSIC,
+            intrinsics::jit_fast_call_sync_intrinsic as *const u8,
+        ),
     ]
+}
+
+/// Converts a JVM [`FieldType`] into its corresponding fast-JIT ABI [`FastValueKind`].
+#[inline]
+#[must_use]
+pub(crate) fn field_type_to_fast_kind(ft: &FieldType) -> FastValueKind {
+    match ft {
+        FieldType::Base(
+            BaseType::Boolean | BaseType::Byte | BaseType::Char | BaseType::Short | BaseType::Int,
+        ) => FastValueKind::Int,
+        FieldType::Base(BaseType::Long) => FastValueKind::Long,
+        FieldType::Base(BaseType::Float) => FastValueKind::Float,
+        FieldType::Base(BaseType::Double) => FastValueKind::Double,
+        FieldType::Object(_) | FieldType::Array(_) => FastValueKind::Object,
+    }
 }
 
 /// Lazily populates `FastVectorTypeIds` from already-loaded `jdk.incubator.vector` and
@@ -442,6 +479,9 @@ pub(crate) async fn execute_fast(
         object_array_type_id,
         call_depth: 0,
         vector_tids,
+        thin_lock_obj: 0,
+        thin_lock_depth: 0,
+        thin_lock_pad: 0,
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -455,6 +495,11 @@ pub(crate) async fn execute_fast(
         }
         impl Drop for SyncOutGuard<'_, '_> {
             fn drop(&mut self) {
+                if self.jit_ctx.thin_lock_obj != 0 {
+                    // SAFETY: `vm_ctx` lives on `execute_fast`'s stack until after `SyncOutGuard` drops.
+                    let vm_ctx = unsafe { &*self.jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+                    monitor::inflate_current_thread_thin_lock(self.jit_ctx, vm_ctx);
+                }
                 self.gc_ctx.jit_tlab_sync_out(
                     self.jit_ctx.tlab_cursor,
                     self.jit_ctx.tlab_span_start,
@@ -615,6 +660,7 @@ where
     F: Future<Output = Result<T>> + Send,
     T: Send,
 {
+    monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
     let exit_state = vm_ctx
         .thread
         .vm()
@@ -710,10 +756,17 @@ fn guard_ffi<R: Default>(
 // Core Runtime `extern "C"` Helpers
 // ---------------------------------------------------------------------------
 
-extern "C" fn jit_fast_nano_time() -> i64 {
-    ristretto_gc::clock::monotonic_time_ns()
-        .unwrap_or(0)
-        .cast_signed()
+/// Temporarily roots the current thread's active thin-locked monitor object (if any) across
+/// synchronous GC safepoint polls or slow-path allocations so unstructured `monitorenter` blocks
+/// that overwrite their Java local never allow the locked object to be collected.
+#[inline]
+pub(super) fn root_thin_lock(
+    jit_ctx: &FastJitContext,
+    gc: &Arc<GarbageCollector>,
+) -> Option<GcObject> {
+    (jit_ctx.thin_lock_obj != 0).then(|| {
+        GcObject::from_live_header_rooted(gc, jit_ctx.thin_lock_obj as usize as *mut ObjectHeader)
+    })
 }
 
 extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {
@@ -723,6 +776,7 @@ extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
             let (cur, lim, mw) = vm_ctx.gc_ctx.jit_poll_safepoint(
                 jit_ctx.tlab_cursor,
                 jit_ctx.tlab_span_start,
