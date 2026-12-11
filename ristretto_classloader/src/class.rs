@@ -318,7 +318,7 @@ impl Class {
             }
         }
 
-        let mut methods = IndexMap::new();
+        let mut methods = IndexMap::with_capacity(class_file.methods.len());
         for index in 0..class_file.methods.len() {
             let method = Method::from_shared(&class_file, index)?;
             let signature = method.signature();

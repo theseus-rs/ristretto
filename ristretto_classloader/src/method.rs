@@ -1,9 +1,9 @@
 use crate::Result;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction, LineNumber};
-use ristretto_classfile::{ClassFile, FieldType, MethodAccessFlags};
+use ristretto_classfile::{ClassFile, FieldType, JavaStr, MethodAccessFlags};
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Methods borrow immutable definitions from their class; standalone/synthetic methods own theirs.
 #[derive(Clone)]
@@ -45,23 +45,101 @@ impl PartialEq for MethodDefinition {
     }
 }
 
+/// Lazily built execution lookup tables for a method's bytecode.
 #[derive(Clone, Debug, PartialEq)]
+struct MethodCodeTables {
+    instruction_offsets: Box<[u16]>,
+    instruction_indices: Box<[u16]>,
+    branch_targets: Box<[u16]>,
+}
+
+impl MethodCodeTables {
+    fn build(code: &[Instruction]) -> Self {
+        let mut instruction_offsets = Vec::with_capacity(code.len() + 1);
+        let mut instruction_indices = Vec::new();
+        for (index, (offset, instruction)) in Instruction::with_offsets(code).enumerate() {
+            let offset_u16 = u16::try_from(offset).unwrap_or(u16::MAX);
+            let index_u16 = u16::try_from(index).unwrap_or(u16::MAX);
+            instruction_offsets.push(offset_u16);
+            instruction_indices.push(index_u16);
+            instruction_indices.resize(offset + instruction.byte_len(offset), u16::MAX);
+        }
+        instruction_offsets.push(u16::try_from(instruction_indices.len()).unwrap_or(u16::MAX));
+
+        // Execution-only cache. The classfile instructions retain signed byte displacements.
+        let branch_targets: Vec<u16> = code
+            .iter()
+            .zip(&instruction_offsets)
+            .map(|(instruction, &offset)| {
+                instruction
+                    .branch_offsets()
+                    .next()
+                    .and_then(|relative| {
+                        usize::try_from(i64::from(offset) + i64::from(relative)).ok()
+                    })
+                    .and_then(|target| instruction_indices.get(target).copied())
+                    .unwrap_or(u16::MAX)
+            })
+            .collect();
+
+        Self {
+            instruction_offsets: instruction_offsets.into_boxed_slice(),
+            instruction_indices: instruction_indices.into_boxed_slice(),
+            branch_targets: branch_targets.into_boxed_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Method {
     definition: MethodDefinition,
     access_flags: MethodAccessFlags,
     scoped_memory_access: bool,
     name: String,
     descriptor: String,
-    parameters: Vec<FieldType>,
-    return_type: Option<FieldType>,
+    parsed_descriptor: OnceLock<(Vec<FieldType>, Option<FieldType>)>,
     max_stack: usize,
     max_locals: usize,
     code_attribute: Option<usize>,
-    instruction_offsets: Vec<u16>,
-    instruction_indices: Vec<u16>,
-    branch_targets: Vec<u16>,
-    line_numbers: Vec<LineNumber>,
-    exception_table: Vec<ExceptionTableEntry>,
+    code_tables: OnceLock<MethodCodeTables>,
+}
+
+impl Clone for Method {
+    fn clone(&self) -> Self {
+        let parsed_descriptor = OnceLock::new();
+        if let Some(parsed) = self.parsed_descriptor.get() {
+            let _ = parsed_descriptor.set(parsed.clone());
+        }
+        let code_tables = OnceLock::new();
+        if let Some(tables) = self.code_tables.get() {
+            let _ = code_tables.set(tables.clone());
+        }
+        Self {
+            definition: self.definition.clone(),
+            access_flags: self.access_flags,
+            scoped_memory_access: self.scoped_memory_access,
+            name: self.name.clone(),
+            descriptor: self.descriptor.clone(),
+            parsed_descriptor,
+            max_stack: self.max_stack,
+            max_locals: self.max_locals,
+            code_attribute: self.code_attribute,
+            code_tables,
+        }
+    }
+}
+
+impl PartialEq for Method {
+    fn eq(&self, other: &Self) -> bool {
+        self.definition == other.definition
+            && self.access_flags == other.access_flags
+            && self.scoped_memory_access == other.scoped_memory_access
+            && self.name == other.name
+            && self.descriptor == other.descriptor
+            && self.max_stack == other.max_stack
+            && self.max_locals == other.max_locals
+            && self.code_attribute == other.code_attribute
+    }
 }
 
 impl Method {
@@ -107,64 +185,19 @@ impl Method {
             .attributes
             .iter()
             .position(|attribute| matches!(attribute, Attribute::Code { .. }));
-        let (max_stack, max_locals, code, line_numbers, exception_table) =
+        let (max_stack, max_locals) =
             match code_attribute.and_then(|index| definition.attributes.get(index)) {
                 Some(Attribute::Code {
                     max_stack,
                     max_locals,
-                    code,
-                    attributes,
-                    exception_table,
                     ..
-                }) => {
-                    let line_numbers = match attributes
-                        .iter()
-                        .find(|attribute| matches!(attribute, Attribute::LineNumberTable { .. }))
-                    {
-                        Some(Attribute::LineNumberTable { line_numbers, .. }) => {
-                            // TODO: avoid cloning line numbers
-                            line_numbers.clone()
-                        }
-                        _ => Vec::new(),
-                    };
-                    (
-                        usize::from(*max_stack),
-                        usize::from(*max_locals),
-                        code.as_slice(),
-                        line_numbers,
-                        exception_table.clone(), // TODO: avoid cloning exception_table
-                    )
-                }
-                _ => (0, 0, &[][..], Vec::new(), Vec::new()),
+                }) => (usize::from(*max_stack), usize::from(*max_locals)),
+                _ => (0, 0),
             };
 
-        // Keep bytecode operands intact. These tables only locate decoded instructions.
-        let mut instruction_offsets = Vec::with_capacity(code.len() + 1);
-        let mut instruction_indices = Vec::new();
-        for (index, (offset, instruction)) in Instruction::with_offsets(code).enumerate() {
-            instruction_offsets.push(u16::try_from(offset)?);
-            instruction_indices.push(u16::try_from(index)?);
-            instruction_indices.resize(offset + instruction.byte_len(offset), u16::MAX);
-        }
-        instruction_offsets.push(u16::try_from(instruction_indices.len())?);
-
-        // Execution-only cache. The classfile instructions retain signed byte displacements.
-        let branch_targets = code
-            .iter()
-            .zip(&instruction_offsets)
-            .map(|(instruction, &offset)| {
-                instruction
-                    .branch_offsets()
-                    .next()
-                    .and_then(|relative| {
-                        usize::try_from(i64::from(offset) + i64::from(relative)).ok()
-                    })
-                    .and_then(|target| instruction_indices.get(target).copied())
-                    .unwrap_or(u16::MAX)
-            })
-            .collect();
-
-        let (parameters, return_type) = FieldType::parse_method_descriptor(descriptor)?;
+        // Validate method descriptor grammar without allocating parameter vectors/strings;
+        // `parameters()` / `return_type()` materialize the parsed representation lazily on demand.
+        FieldType::validate_method_descriptor(descriptor)?;
         let scoped_memory_access = class_file
             .class_name()
             .is_ok_and(|name| name == "jdk/internal/misc/ScopedMemoryAccess")
@@ -184,16 +217,11 @@ impl Method {
             scoped_memory_access,
             name: name.to_rust_string(),
             descriptor: descriptor.to_rust_string(),
-            parameters,
-            return_type,
+            parsed_descriptor: OnceLock::new(),
             max_stack,
             max_locals,
             code_attribute,
-            instruction_offsets,
-            instruction_indices,
-            branch_targets,
-            line_numbers,
-            exception_table,
+            code_tables: OnceLock::new(),
         })
     }
 
@@ -208,22 +236,19 @@ impl Method {
         return_type: Option<FieldType>,
     ) -> Self {
         let access_flags = definition.access_flags;
+        let parsed_descriptor = OnceLock::new();
+        let _ = parsed_descriptor.set((parameters, return_type));
         Self {
             definition: MethodDefinition::Owned(Box::new(definition)),
             access_flags,
             scoped_memory_access: false,
             name,
             descriptor,
-            parameters,
-            return_type,
+            parsed_descriptor,
             max_stack: 0,
             max_locals: 0,
             code_attribute: None,
-            instruction_offsets: vec![0],
-            instruction_indices: Vec::new(),
-            branch_targets: Vec::new(),
-            line_numbers: Vec::new(),
-            exception_table: Vec::new(),
+            code_tables: OnceLock::new(),
         }
     }
 
@@ -296,16 +321,29 @@ impl Method {
         &self.descriptor
     }
 
+    fn parsed_descriptor(&self) -> &(Vec<FieldType>, Option<FieldType>) {
+        self.parsed_descriptor.get_or_init(|| {
+            let descriptor = JavaStr::cow_from_str(&self.descriptor);
+            FieldType::parse_method_descriptor(&descriptor).unwrap_or_else(|_| (Vec::new(), None))
+        })
+    }
+
+    #[inline]
+    fn code_tables(&self) -> &MethodCodeTables {
+        self.code_tables
+            .get_or_init(|| MethodCodeTables::build(self.code()))
+    }
+
     /// Get the method parameters.
     #[must_use]
     pub fn parameters(&self) -> &Vec<FieldType> {
-        &self.parameters
+        &self.parsed_descriptor().0
     }
 
     /// Get the method return type.
     #[must_use]
     pub fn return_type(&self) -> Option<&FieldType> {
-        self.return_type.as_ref()
+        self.parsed_descriptor().1.as_ref()
     }
 
     /// Get the method signature.
@@ -343,7 +381,7 @@ impl Method {
     #[inline]
     #[must_use]
     pub fn instruction_index(&self, byte_offset: usize) -> Option<usize> {
-        let index = *self.instruction_indices.get(byte_offset)?;
+        let index = *self.code_tables().instruction_indices.get(byte_offset)?;
         (index != u16::MAX).then_some(usize::from(index))
     }
 
@@ -351,7 +389,8 @@ impl Method {
     #[inline]
     #[must_use]
     pub fn instruction_offset(&self, index: usize) -> Option<usize> {
-        self.instruction_offsets
+        self.code_tables()
+            .instruction_offsets
             .get(index)
             .copied()
             .map(usize::from)
@@ -362,7 +401,7 @@ impl Method {
     #[inline]
     #[must_use]
     pub fn branch_target_index(&self, index: usize) -> Option<usize> {
-        let target = *self.branch_targets.get(index)?;
+        let target = *self.code_tables().branch_targets.get(index)?;
         (target != u16::MAX).then_some(usize::from(target))
     }
 
@@ -380,6 +419,25 @@ impl Method {
         self.instruction_offset(self.instruction_index(byte_offset)? + 1)
     }
 
+    /// Returns the borrowed `LineNumberTable` slice from this method's `Code` attribute, if any.
+    fn line_numbers(&self) -> &[LineNumber] {
+        match self
+            .code_attribute
+            .and_then(|index| self.definition.attributes.get(index))
+        {
+            Some(Attribute::Code { attributes, .. }) => attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    Attribute::LineNumberTable { line_numbers, .. } => {
+                        Some(line_numbers.as_slice())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
     /// Get the line number for a given program counter.
     ///
     /// # Errors
@@ -387,13 +445,12 @@ impl Method {
     /// if the program counter does not index into a valid line number
     #[must_use]
     pub fn line_number(&self, program_counter: usize) -> usize {
+        let line_numbers = self.line_numbers();
         let program_counter = u16::try_from(program_counter).unwrap_or(0);
-        let index = self
-            .line_numbers
+        let index = line_numbers
             .binary_search_by(|line_number| line_number.start_pc.cmp(&program_counter))
             .unwrap_or_else(|index| index.saturating_sub(1));
-        let line_number = self
-            .line_numbers
+        let line_number = line_numbers
             .get(index)
             .map_or(0, |line_number| line_number.line_number);
         usize::from(line_number)
@@ -402,7 +459,16 @@ impl Method {
     /// Get the exception table.
     #[must_use]
     pub fn exception_table(&self) -> &Vec<ExceptionTableEntry> {
-        &self.exception_table
+        static EMPTY: Vec<ExceptionTableEntry> = Vec::new();
+        match self
+            .code_attribute
+            .and_then(|index| self.definition.attributes.get(index))
+        {
+            Some(Attribute::Code {
+                exception_table, ..
+            }) => exception_table,
+            _ => &EMPTY,
+        }
     }
 
     /// Get the attributes.
@@ -415,12 +481,12 @@ impl Method {
 impl Display for Method {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let parameters = self
-            .parameters
+            .parameters()
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<String>>()
             .join(", ");
-        let return_type = match &self.return_type {
+        let return_type = match self.return_type() {
             Some(field_type) => field_type.to_string(),
             None => "void".to_string(),
         };
@@ -534,16 +600,11 @@ mod tests {
             scoped_memory_access: false,
             name: "test".to_string(),
             descriptor: "()V".to_string(),
-            parameters: Vec::new(),
-            return_type: None,
+            parsed_descriptor: OnceLock::new(),
             max_stack: 1,
             max_locals: 2,
             code_attribute: None,
-            instruction_offsets: vec![0],
-            instruction_indices: Vec::new(),
-            branch_targets: Vec::new(),
-            line_numbers: Vec::new(),
-            exception_table: Vec::new(),
+            code_tables: OnceLock::new(),
         };
         assert_eq!("test() -> void", method.to_string());
     }

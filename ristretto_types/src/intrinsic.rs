@@ -149,6 +149,78 @@ impl<T> IntrinsicRegistry<T> {
     }
 }
 
+/// Zero-allocation, compile-time sorted static registry of compiler-confirmed intrinsics.
+///
+/// Stores a `&'static` slice sorted lexicographically by Java signature in `.rodata` (plus an
+/// optional tiny static override slice for optional telemetry hooks), eliminating startup heap
+/// allocation and hash-table population while preserving O(log N) lookup.
+#[derive(Debug)]
+pub struct StaticIntrinsicRegistry<T: 'static> {
+    entries: &'static [(&'static str, IntrinsicMethod<T>)],
+    overrides: &'static [(&'static str, IntrinsicMethod<T>)],
+}
+
+impl<T: 'static> Copy for StaticIntrinsicRegistry<T> {}
+impl<T: 'static> Clone for StaticIntrinsicRegistry<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: 'static> StaticIntrinsicRegistry<T> {
+    /// Construct a static registry backed by a compile-time sorted slice.
+    #[must_use]
+    pub const fn new(entries: &'static [(&'static str, IntrinsicMethod<T>)]) -> Self {
+        Self {
+            entries,
+            overrides: &[],
+        }
+    }
+
+    /// Construct a static registry with an additional small override slice checked first.
+    #[must_use]
+    pub const fn with_overrides(
+        entries: &'static [(&'static str, IntrinsicMethod<T>)],
+        overrides: &'static [(&'static str, IntrinsicMethod<T>)],
+    ) -> Self {
+        Self { entries, overrides }
+    }
+
+    /// Look up an intrinsic implementation by fully qualified signature without allocating.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, signature: &str) -> Option<&'static IntrinsicMethod<T>> {
+        for (key, method) in self.overrides {
+            if *key == signature {
+                return Some(method);
+            }
+        }
+        let idx = self
+            .entries
+            .binary_search_by_key(&signature, |&(k, _)| k)
+            .ok()?;
+        self.entries.get(idx).map(|(_, method)| method)
+    }
+
+    /// Returns the total number of registered intrinsic entries.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len() + self.overrides.len()
+    }
+
+    /// Returns `true` if the registry contains no entries.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.overrides.is_empty()
+    }
+
+    /// Returns the underlying compile-time sorted entries slice.
+    #[must_use]
+    pub const fn entries(&self) -> &'static [(&'static str, IntrinsicMethod<T>)] {
+        self.entries
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

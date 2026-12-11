@@ -427,6 +427,16 @@ impl FieldType {
         Self::parse_method_descriptor_bytes(descriptor.as_bytes(), descriptor)
     }
 
+    /// Validate a method descriptor using the exact same grammar as [`Self::parse_method_descriptor`]
+    /// without allocating parameter vectors or class name strings.
+    ///
+    /// # Errors
+    /// - Returns `InvalidMethodDescriptor` if the descriptor format is invalid.
+    pub fn validate_method_descriptor(descriptor: &JavaStr) -> Result<()> {
+        let _ = Self::scan_method_descriptor(descriptor.as_bytes(), descriptor, |_| {})?;
+        Ok(())
+    }
+
     /// Validate a method descriptor and count slots using the same grammar as the owned parser.
     pub(crate) fn method_descriptor_info(descriptor: &JavaStr) -> Result<MethodDescriptorInfo> {
         let (parameter_slots, return_type) =
